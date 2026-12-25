@@ -19,8 +19,9 @@ use super::{
     BlockedPollCount, BoundedListError, CompiledStepList, InDoubtJobList, InDoubtJobSummary,
     MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, PlanLoopParams,
     SyntheticStepPresence, build_plan_router, compiled_binding_for_job, execute_plan_with_ports,
-    execute_plan_with_spawner_clock_and_temp_id, finalize_plan_summary, format_completed_ndjson,
-    format_fact_progress_ndjson, format_fact_progress_ndjson_with_diagnostic, format_halted_ndjson,
+    execute_plan_with_spawner_clock_and_temp_id, finalize_plan_summary_dyn,
+    format_completed_ndjson, format_fact_progress_ndjson,
+    format_fact_progress_ndjson_with_diagnostic, format_halted_ndjson,
     format_in_doubt_halted_ndjson, format_report_dropped_ndjson, format_report_refused_ndjson,
     format_session_recovered_ndjson, load_and_compile_plan, validate_concurrent_write_workdirs,
 };
@@ -1973,7 +1974,7 @@ tasks:
                 max_blocked_polls: opts.max_blocked_polls,
             };
             let mut events = Vec::new();
-            let summary = finalize_plan_summary(
+            let summary = finalize_plan_summary_dyn(
                 &params,
                 symbiote_kernel::SessionId::const_new::<1>(),
                 &coord,
@@ -5232,10 +5233,13 @@ tasks:
             // Zero leftover .tmp file after verified cleanup!
             assert!(!tmp_meta_path.exists());
             let state_dir = tmp.state_dir("state")?;
+            let temp_id = symbiote_runtime::OsTempIdPort::new();
             assert!(
-                super::super::open_session_persistence_and_anchor_with(&state_dir, |_| {
-                    Err(AppError::Io { operation: "anchor", detail: "fail".to_owned() })
-                })
+                super::super::open_session_persistence_and_anchor_with_dyn(
+                    &state_dir,
+                    &temp_id,
+                    &mut |_| Err(AppError::Io { operation: "anchor", detail: "fail".to_owned() }),
+                )
                 .is_err()
             );
             Some(())
@@ -7504,9 +7508,10 @@ tasks:
 
             // In doubt 2, the first synthetic recovery step MUST record fresh evidence (not retry
             // on the stale evidence from doubt 1), and the second step MUST retry on that fresh id.
-            let step1 =
-                super::super::execution::step_synthetic_in_doubt_recovery(&mut coord, &compiled)
-                    .ok()?;
+            let step1 = super::super::execution::step_synthetic_in_doubt_recovery_dyn(
+                &mut coord, &compiled,
+            )
+            .ok()?;
             let fresh_id = match step1 {
                 Some(acc)
                     if matches!(
@@ -7518,9 +7523,10 @@ tasks:
                 }
                 _ => return None,
             };
-            let step2 =
-                super::super::execution::step_synthetic_in_doubt_recovery(&mut coord, &compiled)
-                    .ok()?;
+            let step2 = super::super::execution::step_synthetic_in_doubt_recovery_dyn(
+                &mut coord, &compiled,
+            )
+            .ok()?;
             assert!(matches!(
                 step2.as_ref().map(symbiote_event_log::Accepted::payload),
                 Some(symbiote_kernel::Fact::JobRetried {

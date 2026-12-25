@@ -315,40 +315,8 @@ pub(super) fn unrecoverable_in_doubt_at_budget(
     Some(InDoubtJobList::from_proven_bounded(admitted.external_in_doubt))
 }
 
-#[cfg(test)]
-pub(super) fn step_synthetic_in_doubt_recovery<S, C, W, A>(
-    coord: &mut Coordinator<
-        String,
-        S,
-        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
-        W,
-        DeterministicEnv,
-        CausalFifoRanker,
-        C,
-        A,
-    >,
-    compiled: &CompiledPlan,
-) -> Result<Option<Accepted<Fact>>, AppError>
-where
-    S: EventLogStore,
-    C: ContextStoreSink<String>,
-    W: symbiote_runtime::WorkerPort<String>,
-{
-    let admitted = classify_admitted_jobs(coord.view(), compiled);
-    let Some((job_id, existing_evidence)) = admitted.synthetic_in_doubt else {
-        return Ok(None);
-    };
-    let res = if let Some(evidence_event) = existing_evidence {
-        coord.retry_job(job_id, evidence_event)
-    } else {
-        let witness_id = RetryWitnessId::from(job_id);
-        coord.record_retry_evidence(job_id, RetrySafetyEvidence::typed_semantics(witness_id))
-    };
-    res.map(Some).map_err(AppError::from)
-}
-
-fn step_synthetic_in_doubt_recovery_dyn(
-    coord: &mut dyn PlanCoordinatorOps,
+pub(super) fn step_synthetic_in_doubt_recovery_dyn(
+    coord: &mut dyn SyntheticInDoubtRecoveryOps,
     compiled: &CompiledPlan,
 ) -> Result<Option<Accepted<Fact>>, AppError> {
     let admitted = classify_admitted_jobs(coord.view(), compiled);
@@ -548,18 +516,49 @@ pub(super) type PlanCoordinator<S, C, SP, Clk, T, A = InMemoryArtifactStore> = C
     A,
 >;
 
-trait PlanCoordinatorOps {
+pub(super) trait PlanSummaryCoordinatorOps {
     fn view(&self) -> ExecutionView<'_>;
-    fn policy(&self) -> SchedulerPolicy<CausalFifoRanker>;
     fn contexts(&self) -> &ContextStore<String>;
     fn load_snapshot(
         &self,
     ) -> Result<symbiote_runtime::EventLogSnapshot, symbiote_runtime::StoreError>;
     fn max_stored_refusals_of_job(&self) -> usize;
-    fn steering_state(&self) -> symbiote_kernel::CoordinatorSteeringState;
-    fn pending_guidance_len(&self) -> usize;
-    fn pause_admissions(&mut self) -> Result<Accepted<Fact>, RuntimeError>;
-    fn request_cancel(&mut self, job_id: JobId) -> Result<Accepted<Fact>, RuntimeError>;
+}
+
+impl<S, C, W, A> PlanSummaryCoordinatorOps
+    for Coordinator<
+        String,
+        S,
+        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+        C,
+        A,
+    >
+where
+    S: EventLogStore,
+{
+    fn view(&self) -> ExecutionView<'_> {
+        Self::view(self)
+    }
+
+    fn contexts(&self) -> &ContextStore<String> {
+        Self::contexts(self)
+    }
+
+    fn load_snapshot(
+        &self,
+    ) -> Result<symbiote_runtime::EventLogSnapshot, symbiote_runtime::StoreError> {
+        self.store().load_snapshot()
+    }
+
+    fn max_stored_refusals_of_job(&self) -> usize {
+        Self::max_stored_refusals_of_job(self)
+    }
+}
+
+pub(super) trait SyntheticInDoubtRecoveryOps: PlanSummaryCoordinatorOps {
     fn retry_job(
         &mut self,
         job_id: JobId,
@@ -570,6 +569,47 @@ trait PlanCoordinatorOps {
         job_id: JobId,
         evidence: RetrySafetyEvidence,
     ) -> Result<Accepted<Fact>, RuntimeError>;
+}
+
+impl<S, C, W, A> SyntheticInDoubtRecoveryOps
+    for Coordinator<
+        String,
+        S,
+        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+        C,
+        A,
+    >
+where
+    S: EventLogStore,
+    C: ContextStoreSink<String>,
+    W: symbiote_runtime::WorkerPort<String>,
+{
+    fn retry_job(
+        &mut self,
+        job_id: JobId,
+        evidence_event: EventId,
+    ) -> Result<Accepted<Fact>, RuntimeError> {
+        Self::retry_job(self, job_id, evidence_event)
+    }
+
+    fn record_retry_evidence(
+        &mut self,
+        job_id: JobId,
+        evidence: RetrySafetyEvidence,
+    ) -> Result<Accepted<Fact>, RuntimeError> {
+        Self::record_retry_evidence(self, job_id, evidence)
+    }
+}
+
+trait PlanCoordinatorOps: SyntheticInDoubtRecoveryOps {
+    fn policy(&self) -> SchedulerPolicy<CausalFifoRanker>;
+    fn steering_state(&self) -> symbiote_kernel::CoordinatorSteeringState;
+    fn pending_guidance_len(&self) -> usize;
+    fn pause_admissions(&mut self) -> Result<Accepted<Fact>, RuntimeError>;
+    fn request_cancel(&mut self, job_id: JobId) -> Result<Accepted<Fact>, RuntimeError>;
     fn tick_with_mode(&mut self, tick_mode: TickMode) -> Result<TickOutcome, RuntimeError>;
     fn send_cancel(&mut self, job_id: JobId, signal: symbiote_runtime::CancelSignal);
     fn active_job_telemetry(&self) -> Vec<symbiote_adapter_cli::WorkerProgressTelemetry>;
@@ -592,26 +632,8 @@ where
     T: TempIdPort,
     A: ArtifactStore,
 {
-    fn view(&self) -> ExecutionView<'_> {
-        Self::view(self)
-    }
-
     fn policy(&self) -> SchedulerPolicy<CausalFifoRanker> {
         *Self::policy(self)
-    }
-
-    fn contexts(&self) -> &ContextStore<String> {
-        Self::contexts(self)
-    }
-
-    fn load_snapshot(
-        &self,
-    ) -> Result<symbiote_runtime::EventLogSnapshot, symbiote_runtime::StoreError> {
-        self.store().load_snapshot()
-    }
-
-    fn max_stored_refusals_of_job(&self) -> usize {
-        Self::max_stored_refusals_of_job(self)
     }
 
     fn steering_state(&self) -> symbiote_kernel::CoordinatorSteeringState {
@@ -628,22 +650,6 @@ where
 
     fn request_cancel(&mut self, job_id: JobId) -> Result<Accepted<Fact>, RuntimeError> {
         Self::request_cancel(self, job_id)
-    }
-
-    fn retry_job(
-        &mut self,
-        job_id: JobId,
-        evidence_event: EventId,
-    ) -> Result<Accepted<Fact>, RuntimeError> {
-        Self::retry_job(self, job_id, evidence_event)
-    }
-
-    fn record_retry_evidence(
-        &mut self,
-        job_id: JobId,
-        evidence: RetrySafetyEvidence,
-    ) -> Result<Accepted<Fact>, RuntimeError> {
-        Self::record_retry_evidence(self, job_id, evidence)
     }
 
     fn tick_with_mode(&mut self, tick_mode: TickMode) -> Result<TickOutcome, RuntimeError> {
@@ -1263,10 +1269,10 @@ fn build_plan_run_summary(
     })
 }
 
-fn finalize_plan_summary_dyn(
+pub(super) fn finalize_plan_summary_dyn(
     params: &PlanLoopParams<'_>,
     session_id: SessionId,
-    coord: &dyn PlanCoordinatorOps,
+    coord: &dyn PlanSummaryCoordinatorOps,
     progress_ticks: usize,
     blocked_polls: BlockedPollCount,
     exit_tokens: &[symbiote_kernel::KernelToken],
@@ -1277,47 +1283,6 @@ fn finalize_plan_summary_dyn(
         &mut std::io::stderr(),
     );
     coord.load_snapshot().map_err(store_err_to_app).and_then(|snapshot| {
-        build_plan_run_summary(
-            params,
-            session_id,
-            coord.view(),
-            coord.contexts(),
-            &snapshot,
-            progress_ticks,
-            blocked_polls,
-            exit_tokens,
-            progress,
-        )
-    })
-}
-
-#[cfg(test)]
-pub(super) fn finalize_plan_summary<S, C, W, A>(
-    params: &PlanLoopParams<'_>,
-    session_id: SessionId,
-    coord: &Coordinator<
-        String,
-        S,
-        symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
-        W,
-        DeterministicEnv,
-        CausalFifoRanker,
-        C,
-        A,
-    >,
-    progress_ticks: usize,
-    blocked_polls: BlockedPollCount,
-    exit_tokens: &[symbiote_kernel::KernelToken],
-    progress: &mut dyn FnMut(&str),
-) -> Result<PlanRunSummary, AppError>
-where
-    S: EventLogStore,
-{
-    crate::session::log_refusal_soft_limit(
-        coord.max_stored_refusals_of_job(),
-        &mut std::io::stderr(),
-    );
-    coord.store().load_snapshot().map_err(store_err_to_app).and_then(|snapshot| {
         build_plan_run_summary(
             params,
             session_id,

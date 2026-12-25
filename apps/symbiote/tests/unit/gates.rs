@@ -776,9 +776,12 @@ fn open_session_persistence_and_dangling_context_log_cover_unit_paths() {
     let state_dir_dom =
         crate::cli::StateDirPath::try_new(state_dir_path.to_str().expect("utf8").to_owned())
             .expect("state dir");
-    let (persistence, _anchor) = super::super::open_session_persistence_and_anchor_with(
+    let temp_id = symbiote_runtime::OsTempIdPort::new();
+    let mut open_anchor = super::super::platform::PlanDirAnchor::open;
+    let (persistence, _anchor) = super::super::open_session_persistence_and_anchor_with_dyn(
         &state_dir_dom,
-        super::super::platform::PlanDirAnchor::open,
+        &temp_id,
+        &mut open_anchor,
     )
     .expect("open persistence and anchor ok");
     #[cfg(unix)]
@@ -786,8 +789,11 @@ fn open_session_persistence_and_dangling_context_log_cover_unit_paths() {
         use std::os::unix::fs::symlink;
         symlink(root.path().join("missing-context-log"), persistence.context_log_path())
             .expect("dangling context.log symlink");
+        let ro_persistence =
+            symbiote_runtime::SessionPersistence::open_readonly(state_dir_dom.as_str())
+                .expect("open readonly persistence");
         assert!(matches!(
-            super::super::load_readonly_context_log(&state_dir_dom, &persistence),
+            super::super::load_readonly_context_log(&state_dir_dom, &ro_persistence),
             super::super::LoadedContextLog::Unreadable(_)
         ));
     }
@@ -879,19 +885,19 @@ fn step_synthetic_in_doubt_recovery_recovers_gate_pass_step() {
     ));
 
     let ev_fact =
-        super::super::execution::step_synthetic_in_doubt_recovery(&mut recovered, &compiled)
+        super::super::execution::step_synthetic_in_doubt_recovery_dyn(&mut recovered, &compiled)
             .expect("record evidence")
             .expect("evidence accepted");
     assert!(matches!(ev_fact.payload(), Fact::RetryEvidenceRecorded { .. }));
 
     let retry_fact =
-        super::super::execution::step_synthetic_in_doubt_recovery(&mut recovered, &compiled)
+        super::super::execution::step_synthetic_in_doubt_recovery_dyn(&mut recovered, &compiled)
             .expect("retry gate pass")
             .expect("retry accepted");
     assert!(matches!(retry_fact.payload(), Fact::JobRetried { .. }));
 
     assert!(
-        super::super::execution::step_synthetic_in_doubt_recovery(&mut recovered, &compiled)
+        super::super::execution::step_synthetic_in_doubt_recovery_dyn(&mut recovered, &compiled)
             .expect("no more synthetic in-doubt")
             .is_none()
     );

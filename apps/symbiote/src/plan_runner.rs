@@ -85,7 +85,8 @@ use self::bindings::{
 };
 #[cfg(test)]
 use self::execution::{
-    BudgetStopDisposition, check_normal_in_doubt_halt, classify_budget_stop, finalize_plan_summary,
+    BudgetStopDisposition, check_normal_in_doubt_halt, classify_budget_stop,
+    finalize_plan_summary_dyn,
 };
 use self::execution::{
     PlanLoopParams, WorktreeProvenanceTracker, active_worktree_starts, catalog_for_mode,
@@ -126,19 +127,6 @@ fn open_session_persistence_and_anchor_with_dyn<'a>(
         .and_then(|persistence| {
             anchor_fn(Path::new(state_dir.as_str())).map(|dir_anchor| (persistence, dir_anchor))
         })
-}
-
-#[cfg(test)]
-fn open_session_persistence_and_anchor_with<A>(
-    state_dir: &StateDirPath,
-    mut anchor_fn: A,
-) -> Result<(SessionPersistence, PlanDirAnchor), AppError>
-where
-    A: FnMut(&Path) -> Result<PlanDirAnchor, AppError>,
-{
-    SessionPersistence::open(state_dir.as_str()).map_err(store_err_to_app).and_then(|persistence| {
-        anchor_fn(Path::new(state_dir.as_str())).map(|dir_anchor| (persistence, dir_anchor))
-    })
 }
 
 fn open_session_persistence_and_anchor<'a>(
