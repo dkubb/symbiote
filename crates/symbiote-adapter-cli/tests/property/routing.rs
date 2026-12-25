@@ -149,3 +149,72 @@ mod render_routed_job_prompt_for_profile {
         }
     }
 }
+
+mod router_bounds_and_builders {
+    use std::collections::BTreeMap;
+
+    use symbiote_kernel::{CapabilityId, ROOT_SCOPE_ID};
+    use symbiote_petri::{GuardTag, TransitionId};
+
+    use super::super::{CliTaskRoute, MAX_TASK_ROUTES, UnroutedJobPolicy};
+    use super::*;
+    use crate::answer_rule::AnswerRule;
+    use crate::runner::WorkingDir;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn router_capacity_overrides_synthetic_empty_and_policy_enforce_contracts(
+            dir_seg in "[a-z0-9]{1,8}",
+            tag_raw in 1u16..=16,
+        ) {
+            prop_assert_eq!(UnroutedJobPolicy::default(), UnroutedJobPolicy::AllowFallback);
+
+            if let (Ok(dir), Some(tag)) = (
+                WorkingDir::try_new(format!("/tmp/rt-{dir_seg}")),
+                core::num::NonZeroU16::new(tag_raw).and_then(|nz| GuardTag::try_new(nz).ok()),
+            ) {
+                let route = CliTaskRoute::new(None, None)
+                    .with_working_dir_override(dir.clone())
+                    .with_answer_rule(AnswerRule::DoneOrNotDone);
+                prop_assert_eq!(route.working_dir(), Some(&dir));
+                prop_assert_eq!(route.answer_rule(), AnswerRule::DoneOrNotDone);
+
+                let syn = SyntheticOutcome::empty(tag);
+                let syn_full = SyntheticOutcome::new(tag, Context::empty());
+                prop_assert_eq!(&syn, &syn_full);
+                prop_assert_eq!(syn.outcome(), tag);
+                prop_assert!(syn.context_delta().is_empty());
+
+                let mut map = BTreeMap::new();
+                for idx in 1u16..=1024 {
+                    if let (Some(tr), Some(cap)) = (
+                        core::num::NonZeroU16::new(idx).and_then(|nz| TransitionId::try_new(nz).ok()),
+                        core::num::NonZeroU16::new(idx).and_then(|nz| CapabilityId::try_new(nz).ok()),
+                    ) {
+                        drop(map.insert(TaskRouteKey::new(ROOT_SCOPE_ID, tr, cap), TaskRoute::Synthetic(syn.clone())));
+                    }
+                }
+                let ok_router = CapabilityTaskRouter::try_from_map(map.clone());
+                prop_assert!(ok_router.is_ok());
+                if let Ok(mut router) = ok_router {
+                    prop_assert_eq!(router.len(), MAX_TASK_ROUTES);
+                    prop_assert!(!router.is_empty());
+                    router = router.with_unrouted_policy(UnroutedJobPolicy::FailClosed);
+                    prop_assert_eq!(router.unrouted_policy(), UnroutedJobPolicy::FailClosed);
+
+                    // Updating existing key at MAX_TASK_ROUTES succeeds; inserting a 1025th distinct key fails!
+                    let existing = TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<1>());
+                    prop_assert!(router.insert(existing, TaskRoute::Cli(route)).is_ok());
+                    let overflow_key = TaskRouteKey::root(TransitionId::const_new::<2000>(), CapabilityId::const_new::<2000>());
+                    prop_assert!(router.insert(overflow_key, TaskRoute::Synthetic(syn.clone())).is_err());
+
+                    // try_from_map with MAX_TASK_ROUTES + 1 entries fails closed!
+                    drop(map.insert(overflow_key, TaskRoute::Synthetic(syn)));
+                    prop_assert!(CapabilityTaskRouter::try_from_map(map).is_err());
+                }
+            }
+        }
+    }
+}

@@ -4137,3 +4137,2830 @@ fn is_killed_in_time(handle: &mut impl crate::SpawnedProcess) -> bool {
     }
     true
 }
+
+mod batch_c2_runner_leaf_contracts {
+    use core::hash::{Hash as _, Hasher as _};
+    use core::num::{NonZeroU8, NonZeroU16};
+    use core::str::FromStr as _;
+    use core::sync::atomic::AtomicBool;
+    use core::time::Duration;
+    use std::collections::VecDeque;
+    use std::collections::hash_map::DefaultHasher;
+    use std::ffi::OsString;
+    use std::io::{self, Read as _, Write as _};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    use schemars::JsonSchema as _;
+    use symbiote_provider_contract::PromptText;
+    use symbiote_runtime::ManualClock;
+
+    use super::*;
+    use crate::cgroup::{
+        CgroupControlFile, CgroupLeafName, CgroupV2Fs, CgroupV2Leaf, CgroupV2Root,
+    };
+    use crate::env_policy::{ChildEnvPolicy, OperationalEnvVarName, SharedBuildCacheMode};
+    use crate::runner::containment::{
+        ContainmentTier, ProcessError, ProcessFailure, ProcessOutput, SessionEscapeStatus,
+        StdinDeliveryState,
+    };
+    use crate::runner::input_writer::{RoomyPipe, Wanted, write_while_wanted};
+    use crate::runner::output_reader::{
+        LeaderExit, LeaderOutputRead, ReadyPipe, never_wait, read_bounded_stream_chunks,
+        read_watched_stream_chunks,
+    };
+    use crate::runner::ports::{
+        BoxedSpawnedProcess, ManagedChildPort, ProcessControlPort, ProcessRunner, ProcessSpawner,
+        SpawnedProcess, build_std_command, build_std_command_with_env, is_allowed_child_env_key,
+        refuse_launcher_injection, spawn_in_cgroup_leaf, spawn_in_cgroup_leaf_with_env,
+    };
+    use crate::runner::process_group::{GroupKillOutcome, LeaderPollStatus};
+    use crate::runner::run_end::RunEnd;
+    use crate::runner::streams::{
+        ChildOutputStream, ChildStdinStream, OutputStreamSlot, PIPE_HOLDS_AT_MOST, StreamChunk,
+        StreamSlots, output_limit_exceeded_detail,
+    };
+    use crate::runner::types::{
+        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, FailedProcessExit,
+        LivenessPolicy, LivenessTimeoutSecs, MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode,
+        ProcessExit, ProgramName, ValidCommandStdin, WorkingDir,
+    };
+    use crate::runner::wrappers::{FakeProcessRunner, SharedProcessRunner};
+
+    struct ScriptedRoomyPipe {
+        room: VecDeque<io::Result<bool>>,
+        writes: VecDeque<io::Result<usize>>,
+        written: Vec<u8>,
+    }
+
+    impl io::Write for ScriptedRoomyPipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match self.writes.pop_front() {
+                Some(Ok(n)) => {
+                    let take = n.min(buf.len());
+                    self.written.extend_from_slice(&buf[..take]);
+                    Ok(take)
+                }
+                Some(Err(err)) => Err(err),
+                None => {
+                    self.written.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl RoomyPipe for ScriptedRoomyPipe {
+        fn has_room(&self, _wait_ms: u8) -> io::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    struct MutexRoomyPipe(Arc<Mutex<ScriptedRoomyPipe>>);
+
+    impl io::Write for MutexRoomyPipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl RoomyPipe for MutexRoomyPipe {
+        fn has_room(&self, _wait_ms: u8) -> io::Result<bool> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .room
+                .pop_front()
+                .unwrap_or(Ok(true))
+        }
+    }
+
+    struct ScriptedReadyPipeState {
+        ready: VecDeque<io::Result<bool>>,
+        reads: VecDeque<io::Result<Vec<u8>>>,
+        on_step: VecDeque<Box<dyn FnOnce() + Send>>,
+    }
+
+    struct ScriptedReadyPipe(Arc<Mutex<ScriptedReadyPipeState>>);
+
+    impl io::Read for ScriptedReadyPipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let next = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reads
+                .pop_front()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            match next {
+                Ok(bytes) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    impl ReadyPipe for ScriptedReadyPipe {
+        fn is_ready(&self, _wait_ms: u8) -> io::Result<bool> {
+            let (res, hook) = {
+                let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (g.ready.pop_front().unwrap_or(Ok(true)), g.on_step.pop_front())
+            };
+            if let Some(f) = hook {
+                f();
+            }
+            res
+        }
+    }
+
+    struct MinimalRunner {
+        calls: usize,
+    }
+
+    impl ProcessRunner for MinimalRunner {
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            self.calls += 1;
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "ok", ""))
+        }
+    }
+
+    struct MinimalSpawnHandle;
+
+    impl SpawnedProcess for MinimalSpawnHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "ok", "")))
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    struct MinimalSpawner;
+
+    impl ProcessSpawner for MinimalSpawner {
+        type Handle = MinimalSpawnHandle;
+
+        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            Ok(MinimalSpawnHandle)
+        }
+    }
+
+    struct MinimalManagedChild(ContainmentTier);
+
+    impl ManagedChildPort for MinimalManagedChild {
+        fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+            Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))
+        }
+
+        fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+            Ok(Some(ProcessExit::SUCCESS))
+        }
+
+        fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+            Ok(GroupKillOutcome::Signaled)
+        }
+
+        fn kill_direct_child(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn containment_tier(&self) -> ContainmentTier {
+            self.0
+        }
+    }
+
+    struct DefaultTierManagedChild;
+
+    impl ManagedChildPort for DefaultTierManagedChild {
+        fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+            Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))
+        }
+
+        fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+            Ok(Some(ProcessExit::SUCCESS))
+        }
+
+        fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+            Ok(GroupKillOutcome::Signaled)
+        }
+
+        fn kill_direct_child(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct DefaultControlPort;
+
+    impl ProcessControlPort for DefaultControlPort {
+        type Child = DefaultTierManagedChild;
+
+        fn spawn_child(
+            &mut self,
+            _spec: &CommandSpec,
+            _env_policy: &ChildEnvPolicy,
+        ) -> io::Result<Self::Child> {
+            Err(io::Error::other("unused"))
+        }
+
+        fn start_stdin(
+            &mut self,
+            _child: &mut Self::Child,
+            _stdin: &CommandStdin,
+        ) -> io::Result<Option<ChildStdinStream>> {
+            Ok(None)
+        }
+
+        fn start_stdout(
+            &mut self,
+            _child: &mut Self::Child,
+        ) -> io::Result<Option<ChildOutputStream>> {
+            Ok(None)
+        }
+
+        fn start_stderr(
+            &mut self,
+            _child: &mut Self::Child,
+        ) -> io::Result<Option<ChildOutputStream>> {
+            Ok(None)
+        }
+    }
+
+    struct OkCgroupFs;
+
+    impl CgroupV2Fs for OkCgroupFs {
+        fn create_leaf_dir(&self, _leaf_dir: &std::path::Path) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn remove_leaf_dir(&self, _leaf_dir: &std::path::Path) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn control_file_exists(
+            &self,
+            _leaf_dir: &std::path::Path,
+            _file: CgroupControlFile,
+        ) -> bool {
+            true
+        }
+
+        fn write_control_file(
+            &self,
+            _leaf_dir: &std::path::Path,
+            _file: CgroupControlFile,
+            _bytes: &[u8],
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn read_control_file(
+            &self,
+            _leaf_dir: &std::path::Path,
+            _file: CgroupControlFile,
+        ) -> io::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn runner_types_containment_run_end_and_wrappers_enforce_all_contracts(
+            code_raw in 1u8..=255,
+            timeout_raw in 1u16..=600,
+            prog_seg in "[a-z0-9]{1,8}",
+        ) {
+            // 1. containment.rs defaults & run_end.rs unconfirmed paths!
+            prop_assert_eq!(StdinDeliveryState::default(), StdinDeliveryState::NotProvided);
+            prop_assert_eq!(ContainmentTier::default(), ContainmentTier::ProcessGroupOnly);
+            prop_assert_eq!(SessionEscapeStatus::default(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
+            let unconf = ProcessFailure::Terminal(ProcessError::RunnerPanicked).confirm_stop();
+            prop_assert!(unconf.is_err());
+            let end_panicked = RunEnd::panicked().without_result();
+            prop_assert!(matches!(end_panicked, RunEnd::Unconfirmed(_)), "unconfirmed stays unconfirmed");
+
+            // 2. types.rs full trait/constructor/serde/schema surface!
+            prop_assert_eq!(CliTimeoutSecs::from_str(&timeout_raw.to_string()).ok().map(CliTimeoutSecs::as_u16), Some(timeout_raw));
+            prop_assert!(CliTimeoutSecs::from_str("0").is_err());
+            if let Some(ct) = NonZeroU16::new(timeout_raw).and_then(|nz| CliTimeoutSecs::try_new(nz).ok()) {
+                prop_assert_eq!(ct.as_duration(), Duration::from_secs(u64::from(timeout_raw)));
+                let lp = LivenessPolicy::new(ct, Some(LivenessTimeoutSecs::default()));
+                prop_assert_eq!(lp.hard_timeout(), ct);
+            }
+            prop_assert_eq!(LivenessTimeoutSecs::from_str(&timeout_raw.to_string()).ok().map(LivenessTimeoutSecs::as_u16), Some(timeout_raw));
+            prop_assert!(LivenessTimeoutSecs::from_str("0").is_err());
+            prop_assert_eq!(LivenessTimeoutSecs::default().as_duration(), Duration::from_secs(u64::from(LivenessTimeoutSecs::default().as_u16())));
+
+            if let (Ok(pn), Ok(prompt)) = (
+                ProgramName::try_from(format!("tool-{prog_seg}").as_str()),
+                PromptText::try_new(format!("hello-{prog_seg}")),
+            ) {
+                prop_assert_eq!(ProgramName::from_str(pn.as_str()), Ok(pn.clone()));
+                prop_assert_eq!(pn.to_string(), pn.as_str());
+                let pdbg = format!("{pn:?}");
+                prop_assert!(pdbg.contains("ProgramName"));
+                prop_assert_eq!(pn.partial_cmp(&pn), Some(core::cmp::Ordering::Equal));
+                let mut h = DefaultHasher::new();
+                pn.hash(&mut h);
+                let _ = h.finish();
+                let pj = serde_json::to_string(&pn).ok();
+                prop_assert_eq!(pj.as_deref().and_then(|s| serde_json::from_str::<ProgramName>(s).ok()), Some(pn));
+                prop_assert!(schemars::schema_for!(ProgramName).as_object().is_some());
+
+                let args = CommandArgs::from_array(["--flag".to_owned()]);
+                let aslice: &[String] = &args;
+                prop_assert_eq!(aslice.len(), 1);
+                prop_assert!(CommandArgs::empty().is_empty());
+                let aj = serde_json::to_string(&args).ok();
+                prop_assert_eq!(aj.as_deref().and_then(|s| serde_json::from_str::<CommandArgs>(s).ok()), Some(args));
+                prop_assert!(schemars::schema_for!(CommandArgs).as_object().is_some());
+
+                if let Ok(vcs) = ValidCommandStdin::try_new("secret".to_owned()) {
+                    let vdbg = format!("{vcs:?}");
+                    prop_assert!(vdbg.contains("redacted"));
+                }
+                let cs_def = CommandStdin::default();
+                prop_assert_eq!(cs_def, CommandStdin::empty());
+                let cs_owned = CommandStdin::from(prompt.clone());
+                let cs_ref = CommandStdin::from(&prompt);
+                let cs_borrow = CommandStdin::from_prompt(&prompt);
+                prop_assert_eq!(cs_owned.clone(), cs_ref);
+                prop_assert_eq!(cs_borrow.as_str(), prompt.as_str());
+                let arr_args = CommandArgs::from_array([prompt.as_str().to_owned()]);
+                prop_assert_eq!(arr_args.len(), 1);
+                prop_assert!(CommandArgs::try_new(vec![String::new(); crate::runner::MAX_COMMAND_ARGS + 1]).is_err());
+                prop_assert!(CommandStdin::try_new("x".repeat(crate::runner::MAX_COMMAND_STDIN_BYTES + 1)).is_err());
+                let model = symbiote_provider_contract::ModelName::try_new("test-model".to_owned()).ok();
+                let extra_non_empty = crate::provider::CliArg::try_new("--extra".to_owned())
+                    .ok()
+                    .and_then(|a| crate::provider::ExtraCliArgs::try_new(vec![a]).ok())
+                    .unwrap_or_else(crate::provider::ExtraCliArgs::empty);
+                let prov_full = CommandArgs::from_provider_parts(
+                    ["--flag"],
+                    Some((crate::provider::BuiltInOption::OutputSchema, "s.json".to_owned())),
+                    model.as_ref(),
+                    prompt.as_str().to_owned(),
+                    &extra_non_empty,
+                );
+                let prov_min = CommandArgs::from_provider_parts(
+                    ["--flag"],
+                    None,
+                    None,
+                    prompt.as_str().to_owned(),
+                    &crate::provider::ExtraCliArgs::empty(),
+                );
+                prop_assert!(prov_full.len() > prov_min.len());
+                let sref: &str = &cs_owned;
+                prop_assert_eq!(sref, prompt.as_str());
+                let cdbg = format!("{cs_owned:?}");
+                let cdis = format!("{cs_owned}");
+                prop_assert!(cdbg.contains("redacted") && cdis.contains("redacted"));
+                prop_assert_eq!(CommandStdin::from_str(prompt.as_str()), Ok(cs_owned));
+            }
+
+            let ec = ExitCode::new(code_raw);
+            prop_assert_eq!(ExitCode::const_new::<1>().as_u8(), 1);
+            prop_assert_eq!(ExitCode::from(code_raw), ec);
+            prop_assert_eq!(ec.to_string(), code_raw.to_string());
+            let ecj = serde_json::to_string(&ec).ok();
+            prop_assert_eq!(ecj.as_deref().and_then(|s| serde_json::from_str::<ExitCode>(s).ok()), Some(ec));
+            let _ = ExitCode::inline_schema();
+            drop(ExitCode::schema_name());
+            drop(ExitCode::schema_id());
+            prop_assert!(schemars::schema_for!(ExitCode).as_object().is_some());
+
+            prop_assert!(NonZeroExitCode::try_new(0).is_err());
+            prop_assert_eq!(NonZeroExitCode::const_new::<1>().as_u8(), 1);
+            if let Some(nz) = NonZeroU8::new(code_raw) {
+                let nzec = NonZeroExitCode::new(nz);
+                prop_assert_eq!(NonZeroExitCode::from(nz), nzec);
+                prop_assert_eq!(NonZeroExitCode::try_new(code_raw), Ok(nzec));
+                prop_assert_eq!(nzec.as_non_zero(), nz);
+                prop_assert_eq!(nzec.as_u8(), code_raw);
+                prop_assert_eq!(ExitCode::from(nzec), ec);
+                prop_assert_eq!(nzec.to_string(), code_raw.to_string());
+                let nzj = serde_json::to_string(&nzec).ok();
+                prop_assert_eq!(nzj.as_deref().and_then(|s| serde_json::from_str::<NonZeroExitCode>(s).ok()), Some(nzec));
+                let _ = NonZeroExitCode::inline_schema();
+                drop(NonZeroExitCode::schema_name());
+                drop(NonZeroExitCode::schema_id());
+                prop_assert!(schemars::schema_for!(NonZeroExitCode).as_object().is_some());
+
+                let f_ex = FailedProcessExit::Exited(nzec);
+                let f_sig = FailedProcessExit::Signaled;
+                prop_assert_eq!(f_ex.exit_code(), Some(nzec));
+                prop_assert_eq!(f_sig.exit_code(), None);
+                prop_assert_eq!(f_ex.into_process_exit(), ProcessExit::Exited(ec));
+                prop_assert_eq!(f_sig.into_process_exit(), ProcessExit::Signaled);
+                prop_assert!(!f_ex.to_string().is_empty() && !f_sig.to_string().is_empty());
+
+                prop_assert_eq!(ProcessExit::SUCCESS.exit_code(), Some(ExitCode::SUCCESS));
+                prop_assert_eq!(ProcessExit::Signaled.exit_code(), None);
+                prop_assert_eq!(ProcessExit::SUCCESS.into_failed(), None);
+                prop_assert_eq!(ProcessExit::Exited(ec).into_failed(), Some(f_ex));
+                prop_assert_eq!(ProcessExit::Signaled.into_failed(), Some(f_sig));
+                prop_assert!(ProcessExit::Exited(ec).to_string().contains("exit code"));
+                prop_assert!(ProcessExit::Signaled.to_string().contains("signal"));
+            }
+
+            // 3. wrappers.rs: FakeProcessRunner + SharedProcessRunner!
+            let Ok(echo_prog) = ProgramName::try_new("echo".to_owned()) else {
+                return Err(TestCaseError::fail("echo program name must validate"));
+            };
+            let spec = CommandSpec {
+                program: echo_prog,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let mut fake = FakeProcessRunner::new();
+            fake.push_stdout("one");
+            fake.push_stdout("two");
+            fake.push_error(ProcessError::IoFailed("scripted-err".to_owned()));
+            prop_assert_eq!(fake.remaining(), 3);
+            drop(fake.prepare_threaded_with(&spec, FakeProcessRunner::new()));
+            prop_assert_eq!(fake.remaining(), 2);
+            drop(fake.run_with_env_policy(&spec, &ChildEnvPolicy::minimal(), None, None, None));
+            prop_assert_eq!(fake.recorded_env_policies().len(), 1);
+            prop_assert!(matches!(fake.run(&spec), Err(ProcessError::IoFailed(_))), "push_error yields scripted error");
+
+            let clock = Arc::new(ManualClock::new());
+            let mut shared_sys = SharedProcessRunner::new(FakeProcessRunner::with_responses([
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "sys", "")),
+            ]));
+            prop_assert_eq!(shared_sys.max_timeout(), None);
+            prop_assert!(shared_sys.run(&spec).is_ok());
+
+            let mut shared_base = FakeProcessRunner::new();
+            for _ in 0..8 {
+                shared_base.push_stdout("ok");
+            }
+            let mut shared = SharedProcessRunner::with_clock(shared_base, Arc::clone(&clock));
+            let _ = shared.clock();
+            let shared_clone = shared.clone();
+            prop_assert_eq!(shared_clone.inspect(FakeProcessRunner::remaining), Ok(8));
+
+            let c_false = AtomicBool::new(false);
+            let c_true = AtomicBool::new(true);
+            let t5 = CliTimeoutSecs::const_new::<5>();
+            prop_assert!(shared.run(&spec).is_ok());
+            prop_assert!(shared.run_with_timeout(&spec, t5).is_ok());
+            prop_assert!(shared.run_with_budget(&spec, t5, 1_000).is_ok());
+            prop_assert!(matches!(shared.run_with_budget(&spec, t5, 0), Err(ProcessError::TimedOut { .. })), "zero budget times out");
+            prop_assert!(shared.run_cancellable(&spec, &c_false).ok().flatten().is_some());
+            prop_assert_eq!(shared.run_cancellable(&spec, &c_true), Ok(None));
+            prop_assert!(shared.run_cancellable_with_timeout(&spec, t5, &c_false).ok().flatten().is_some());
+            prop_assert!(shared.run_cancellable_with_budget(&spec, t5, 1_000, &c_false).ok().flatten().is_some());
+            prop_assert!(matches!(
+                shared.run_cancellable_with_budget(&spec, t5, 0, &c_false),
+                Err(ProcessError::TimedOut { .. })
+            ), "zero cancellable budget times out");
+            prop_assert!(shared.run_with_env_policy(&spec, &ChildEnvPolicy::minimal(), None, None, None).is_ok());
+
+            // Cancel while waiting for SharedProcessRunner lock via set_after_pre_lock_signal!
+            let c_delayed = Arc::new(AtomicBool::new(false));
+            let (pre_tx, pre_rx) = mpsc::sync_channel::<()>(1);
+            let (hold_tx, hold_rx) = mpsc::sync_channel::<()>(1);
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let shared_holder = shared.clone();
+            let holder_thread = std::thread::spawn(move || {
+                drop(shared_holder.inspect(|_| {
+                    let _ = entered_tx.send(());
+                    let _ = hold_rx.recv();
+                }));
+            });
+            let _ = entered_rx.recv();
+            shared.set_after_pre_lock_signal(pre_tx);
+            let mut shared_waiter = shared.clone();
+            let spec_w = spec.clone();
+            let c_w = Arc::clone(&c_delayed);
+            let waiter_thread = std::thread::spawn(move || {
+                shared_waiter.run_cancellable(&spec_w, &c_w)
+            });
+            let _ = pre_rx.recv();
+            c_delayed.store(true, core::sync::atomic::Ordering::Release);
+            let _ = hold_tx.send(());
+            drop(holder_thread.join());
+            prop_assert_eq!(waiter_thread.join().ok(), Some(Ok(None)));
+
+            // Poison SharedProcessRunner lock without panic! macro -> inspect, run, run_cancellable all return Err!
+            let shared_poison = shared.clone();
+            let poison_thread = std::thread::spawn(move || {
+                drop(shared_poison.inspect(|r| {
+                    assert_eq!(r.remaining(), usize::MAX);
+                }));
+            });
+            drop(poison_thread.join());
+            prop_assert!(shared.inspect(FakeProcessRunner::remaining).is_err());
+            prop_assert!(shared.run(&spec).is_err());
+            prop_assert!(shared.run_cancellable(&spec, &c_false).is_err());
+        }
+
+        #[test]
+        fn input_writer_output_reader_streams_helper_and_ports_enforce_all_contracts(
+            payload_seg in "[a-z0-9]{1,12}",
+        ) {
+            // 1. input_writer.rs: real PipeWriter::has_room + write_while_wanted (multi-chunk, not-ready, Interrupted, WouldBlock, unwatched, fatal error)!
+            if let Ok((mut r_end, w_end)) = io::pipe() {
+                prop_assert!(never_wait(&r_end).is_ok());
+                prop_assert_eq!(r_end.is_ready(0).ok(), Some(false));
+                prop_assert_eq!(w_end.has_room(10).ok(), Some(true));
+                let mut w_end_mut = w_end;
+                prop_assert!(w_end_mut.write_all(b"x").is_ok());
+                prop_assert_eq!(r_end.is_ready(10).ok(), Some(true));
+                let mut one = [0u8; 1];
+                prop_assert_eq!(r_end.read(&mut one).ok(), Some(1));
+            }
+
+            let wanted = Wanted::default();
+            let weak = wanted.watch();
+            let state = Arc::new(Mutex::new(ScriptedRoomyPipe {
+                room: VecDeque::from([
+                    Ok(false),
+                    Ok(true),
+                    Ok(true),
+                    Ok(true),
+                ]),
+                writes: VecDeque::from([
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "intr")),
+                    Err(io::Error::new(io::ErrorKind::WouldBlock, "wb")),
+                    Ok(512),
+                    Ok(100),
+                ]),
+                written: Vec::new(),
+            }));
+            let big_payload = vec![b'a'; 600];
+            prop_assert!(write_while_wanted(MutexRoomyPipe(Arc::clone(&state)), &big_payload, &weak).is_ok());
+            prop_assert_eq!(state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).written.len(), 600);
+
+            // Fatal write error -> returns Err!
+            let state_err = Arc::new(Mutex::new(ScriptedRoomyPipe {
+                room: VecDeque::from([Ok(true)]),
+                writes: VecDeque::from([Err(io::Error::new(io::ErrorKind::BrokenPipe, "bp"))]),
+                written: Vec::new(),
+            }));
+            prop_assert!(write_while_wanted(MutexRoomyPipe(state_err), b"abc", &weak).is_err());
+
+            // Unwatched -> returns Err!
+            drop(wanted);
+            let state_unw = Arc::new(Mutex::new(ScriptedRoomyPipe {
+                room: VecDeque::new(),
+                writes: VecDeque::new(),
+                written: Vec::new(),
+            }));
+            prop_assert!(write_while_wanted(MutexRoomyPipe(state_unw), b"abc", &weak).is_err());
+
+            // 2. output_reader.rs: read_watched_stream_chunks (all branches!) + read_bounded_stream_chunks (ok, over limit, err, disconnected)!
+            let leader = Arc::new(Mutex::new(Some(LeaderExit::default())));
+            let watch = leader
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(LeaderExit::watch);
+            if let Some(watch) = watch {
+                let (tx, rx) = mpsc::channel();
+                let l1 = Arc::clone(&leader);
+                let l2 = Arc::clone(&leader);
+                let rstate = Arc::new(Mutex::new(ScriptedReadyPipeState {
+                    ready: VecDeque::from([
+                        Ok(false), // MayRun -> LookAgain
+                        Err(io::Error::new(io::ErrorKind::Interrupted, "i")), // MayRun -> Interrupted
+                        Ok(true),  // MayRun -> Read (WouldBlock via WaitsAgain -> retry!)
+                        Ok(true),  // MayRun -> Read (Data "hi"), hook marks leader exited!
+                        Ok(true),  // Exited -> ask -> Read (Data "!")
+                        Ok(false), // Exited -> ask -> Tell(LeaderOutputRead)!
+                        Ok(false), // Exited (told=true) -> wait_for_output -> LookAgain, hook drops leader -> Unwatched!
+                    ]),
+                    reads: VecDeque::from([
+                        Err(io::Error::new(io::ErrorKind::WouldBlock, "wb")),
+                        Ok(b"hi".to_vec()),
+                        Ok(b"!".to_vec()),
+                    ]),
+                    on_step: VecDeque::from([
+                        Box::new(|| {}) as Box<dyn FnOnce() + Send>,
+                        Box::new(|| {}),
+                        Box::new(|| {}),
+                        Box::new(move || {
+                            if let Some(l) = l1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+                                l.tell();
+                            }
+                        }),
+                        Box::new(|| {}),
+                        Box::new(|| {}),
+                        Box::new(move || {
+                            drop(l2.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+                        }),
+                    ]),
+                }));
+                read_watched_stream_chunks(ScriptedReadyPipe(rstate), 1024, &tx, &watch);
+                let mut saw_mark = false;
+                while let Ok(chunk) = rx.try_recv() {
+                    if matches!(chunk, StreamChunk::LeaderOutputRead(_)) {
+                        saw_mark = true;
+                    }
+                }
+                prop_assert!(saw_mark);
+            }
+
+            // CannotTell error branch (before & after exit), non-WouldBlock read error, over-limit in watched pipe,
+            // and unified read_bounded_stream_chunks (both under & over limit on same concrete Reader types)!
+            let leader_ct = LeaderExit::default();
+            let watch_ct = leader_ct.watch();
+            let (tx_ct, rx_ct) = mpsc::channel();
+            let rstate_ct = Arc::new(Mutex::new(ScriptedReadyPipeState {
+                ready: VecDeque::from([Err(io::Error::other("poll-err"))]),
+                reads: VecDeque::new(),
+                on_step: VecDeque::new(),
+            }));
+            read_watched_stream_chunks(ScriptedReadyPipe(rstate_ct), 1024, &tx_ct, &watch_ct);
+            prop_assert!(matches!(rx_ct.try_recv(), Ok(StreamChunk::CannotTell(_))), "must emit CannotTell");
+
+            let leader_ask_err = LeaderExit::default();
+            leader_ask_err.tell();
+            let (tx_ae, rx_ae) = mpsc::channel();
+            let rstate_ae = Arc::new(Mutex::new(ScriptedReadyPipeState {
+                ready: VecDeque::from([Err(io::Error::other("ask-err"))]),
+                reads: VecDeque::new(),
+                on_step: VecDeque::new(),
+            }));
+            read_watched_stream_chunks(ScriptedReadyPipe(rstate_ae), 1024, &tx_ae, &leader_ask_err.watch());
+            prop_assert!(matches!(rx_ae.try_recv(), Ok(StreamChunk::CannotTell(_))), "ask error emits CannotTell");
+
+            let leader_we = LeaderExit::default();
+            let (tx_we, rx_we) = mpsc::channel();
+            let rstate_we = Arc::new(Mutex::new(ScriptedReadyPipeState {
+                ready: VecDeque::from([Ok(true)]),
+                reads: VecDeque::from([Err(io::Error::other("hard-read-err"))]),
+                on_step: VecDeque::new(),
+            }));
+            read_watched_stream_chunks(ScriptedReadyPipe(rstate_we), 1024, &tx_we, &leader_we.watch());
+            prop_assert!(matches!(rx_we.try_recv(), Ok(StreamChunk::Err(_))), "non-WouldBlock read error emits Err");
+
+            let leader_wol = LeaderExit::default();
+            let (tx_wol, rx_wol) = mpsc::channel();
+            let rstate_wol = Arc::new(Mutex::new(ScriptedReadyPipeState {
+                ready: VecDeque::from([Ok(true)]),
+                reads: VecDeque::from([Ok(b"12345".to_vec())]),
+                on_step: VecDeque::new(),
+            }));
+            read_watched_stream_chunks(ScriptedReadyPipe(rstate_wol), 3, &tx_wol, &leader_wol.watch());
+            prop_assert!(matches!(rx_wol.try_recv(), Ok(StreamChunk::Err(_))), "watched over-limit emits Err");
+
+            // Watched EOF (Ok(0)) on ScriptedReadyPipe!
+            let leader_weof = LeaderExit::default();
+            let (tx_weof, rx_weof) = mpsc::channel();
+            let rstate_weof = Arc::new(Mutex::new(ScriptedReadyPipeState {
+                ready: VecDeque::from([Ok(true), Ok(true)]),
+                reads: VecDeque::from([Ok(b"ok".to_vec()), Ok(Vec::new())]),
+                on_step: VecDeque::new(),
+            }));
+            read_watched_stream_chunks(ScriptedReadyPipe(rstate_weof), 1024, &tx_weof, &leader_weof.watch());
+            prop_assert!(matches!(rx_weof.try_recv(), Ok(StreamChunk::Data(_))), "watched data");
+            prop_assert!(matches!(rx_weof.try_recv(), Ok(StreamChunk::Eof)), "watched eof");
+
+            let (tx_b_ok, rx_b_ok) = mpsc::channel();
+            read_bounded_stream_chunks(io::Cursor::new(b"12345".as_slice()), 10, &tx_b_ok);
+            prop_assert!(matches!(rx_b_ok.try_recv(), Ok(StreamChunk::Data(_))), "under-limit emits Data");
+            let (tx_b, rx_b) = mpsc::channel();
+            read_bounded_stream_chunks(io::Cursor::new(b"12345".as_slice()), 3, &tx_b);
+            prop_assert!(matches!(rx_b.try_recv(), Ok(StreamChunk::Err(_))), "over-limit emits Err");
+
+            let (tx_be, rx_be) = mpsc::channel();
+            let bad_r = ScriptedReadyPipe(Arc::new(Mutex::new(ScriptedReadyPipeState {
+                ready: VecDeque::new(),
+                reads: VecDeque::from([
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "i")),
+                    Ok(b"ab".to_vec()),
+                    Ok(b"12345".to_vec()),
+                ]),
+                on_step: VecDeque::new(),
+            })));
+            read_bounded_stream_chunks(bad_r, 4, &tx_be);
+            prop_assert!(matches!(rx_be.try_recv(), Ok(StreamChunk::Data(_))), "first chunk fits");
+            prop_assert!(matches!(rx_be.try_recv(), Ok(StreamChunk::Err(_))), "second chunk exceeds max_bytes");
+
+            let (tx_beof, rx_beof) = mpsc::channel();
+            let eof_r = ScriptedReadyPipe(Arc::new(Mutex::new(ScriptedReadyPipeState {
+                ready: VecDeque::new(),
+                reads: VecDeque::from([Ok(b"ok".to_vec()), Ok(Vec::new())]),
+                on_step: VecDeque::new(),
+            })));
+            read_bounded_stream_chunks(eof_r, 1024, &tx_beof);
+            prop_assert!(matches!(rx_beof.try_recv(), Ok(StreamChunk::Data(_))), "bounded data");
+            prop_assert!(matches!(rx_beof.try_recv(), Ok(StreamChunk::Eof)), "bounded eof");
+
+            let (tx_be2, rx_be2) = mpsc::channel();
+            let bad_r2 = ScriptedReadyPipe(Arc::new(Mutex::new(ScriptedReadyPipeState {
+                ready: VecDeque::new(),
+                reads: VecDeque::from([Err(io::Error::other("read-err"))]),
+                on_step: VecDeque::new(),
+            })));
+            read_bounded_stream_chunks(bad_r2, 1024, &tx_be2);
+            prop_assert!(matches!(rx_be2.try_recv(), Ok(StreamChunk::Err(_))), "read error emits Err");
+
+            // 3. streams.rs: OutputStreamSlot, StreamSlots, ChildStdinStream, ChildOutputSender!
+            prop_assert!(output_limit_exceeded_detail(10).contains("10"));
+            let (_stx, srx) = mpsc::channel::<io::Result<()>>();
+            let cs_p = ChildStdinStream::pending(srx);
+            let cs_ok = ChildStdinStream::ready(Ok(()));
+            let cs_err = ChildStdinStream::ready(Err(io::Error::other("e")));
+            let dbg_p = format!("{cs_p:?}");
+            let dbg_ok = format!("{cs_ok:?}");
+            let dbg_err = format!("{cs_err:?}");
+            prop_assert!(dbg_p.contains("Pending") && dbg_ok.contains("Ready(Ok)") && dbg_err.contains("Ready(Err)"));
+            prop_assert!(ChildStdinStream::from_writer(Vec::new(), b"hi".to_vec()).is_ok());
+            if let Ok((_pr, pw)) = io::pipe() {
+                prop_assert!(ChildStdinStream::from_pipe(pw, b"hi".to_vec()).is_ok());
+            }
+
+            let (sender, _ostream) = ChildOutputStream::paired();
+            prop_assert!(sender.leader_output_was_read());
+
+            // OutputStreamSlot ready_ok (ok + over limit), ready_err, watched + kept_coming > PIPE_HOLDS_AT_MOST + CannotTell + Disconnected + Err + Data over limit!
+            let mut slot_over = OutputStreamSlot::ready_ok(vec![0u8; MAX_PROCESS_OUTPUT_BYTES + 1]);
+            prop_assert!(slot_over.poll("stdout").is_err());
+            prop_assert_eq!(slot_over.observed_bytes(), 0);
+            prop_assert!(slot_over.into_bytes().is_empty());
+
+            let mut slot_rerr = OutputStreamSlot::ready_err("boom".to_owned());
+            prop_assert!(slot_rerr.poll("stdout").is_err());
+
+            let (wtx, wrx) = mpsc::channel();
+            let mut wslots = StreamSlots::empty();
+            wslots.stdout = Some(OutputStreamSlot::watched(wrx, LeaderExit::default()));
+            wslots.stderr = Some(OutputStreamSlot::pending(mpsc::channel().1));
+            wslots.tell_leader_exit();
+            prop_assert!(!wslots.has_whole_answer());
+            prop_assert!(wslots.answer_may_still_be_whole());
+            drop(wtx.send(StreamChunk::Data(vec![b'x'; PIPE_HOLDS_AT_MOST + 1])));
+            drop(wslots.poll_all());
+            prop_assert!(!wslots.answer_may_still_be_whole());
+            // Subsequent poll hits kept_coming() == true early return!
+            drop(wslots.poll_all());
+            let _ = wslots.observed_output_bytes();
+            let (out_b, _) = wslots.take_ready_outputs();
+            prop_assert!(out_b.len() > PIPE_HOLDS_AT_MOST);
+            wslots.clear();
+
+            let mut non_watched = StreamSlots {
+                stdin: None,
+                stdout: Some(OutputStreamSlot::pending(mpsc::channel().1)),
+                stderr: None,
+            };
+            prop_assert!(!non_watched.answer_may_still_be_whole());
+            let mut out_err_slots = StreamSlots {
+                stdin: None,
+                stdout: Some(OutputStreamSlot::ready_err("stdout-err".to_owned())),
+                stderr: None,
+            };
+            prop_assert!(out_err_slots.poll_all().is_err());
+            let mut err_err_slots = StreamSlots {
+                stdin: None,
+                stdout: None,
+                stderr: Some(OutputStreamSlot::ready_err("stderr-err".to_owned())),
+            };
+            prop_assert!(err_err_slots.poll_all().is_err());
+
+            // StreamSlots poll_all across all stdin and output states!
+            for (stdin_opt, expect_ok) in [
+                (Some(ChildStdinStream::ready(Ok(()))), true),
+                (Some(ChildStdinStream::ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "bp")))), true),
+                (Some(ChildStdinStream::ready(Err(io::Error::other("io")))), false),
+            ] {
+                let mut sl = StreamSlots { stdin: stdin_opt.map(ChildStdinStream::into_slot), stdout: None, stderr: None };
+                prop_assert_eq!(sl.poll_all().is_ok(), expect_ok);
+            }
+            for pending_res in [
+                Some(Ok(())),
+                Some(Err(io::Error::new(io::ErrorKind::BrokenPipe, "bp"))),
+                Some(Err(io::Error::other("io"))),
+                None,
+            ] {
+                let (ptx, prx) = mpsc::channel();
+                if let Some(r) = pending_res {
+                    drop(ptx.send(r));
+                } else {
+                    drop(ptx);
+                }
+                let mut sl = StreamSlots { stdin: Some(ChildStdinStream::pending(prx).into_slot()), stdout: None, stderr: None };
+                drop(sl.poll_all());
+            }
+            // OutputStreamSlot: CannotTell, Data over limit, Err, Disconnected, LeaderOutputRead + Complete!
+            for chunk_case in 0u8..5 {
+                let (ctx, crx) = mpsc::channel();
+                let mut slot = OutputStreamSlot::pending(crx);
+                match chunk_case {
+                    0 => { drop(ctx.send(StreamChunk::CannotTell(io::Error::other("ct")))); }
+                    1 => { drop(ctx.send(StreamChunk::Data(vec![0u8; MAX_PROCESS_OUTPUT_BYTES + 1]))); }
+                    2 => { drop(ctx.send(StreamChunk::Err(io::Error::other("e")))); }
+                    3 => { drop(ctx); }
+                    _ => {
+                        drop(ctx.send(StreamChunk::LeaderOutputRead(LeaderOutputRead::scripted())));
+                        drop(ctx.send(StreamChunk::Data(b"ok".to_vec())));
+                        drop(ctx.send(StreamChunk::Eof));
+                    }
+                }
+                let res = slot.poll("stdout");
+                if chunk_case == 4 {
+                    prop_assert_eq!(res, Ok(true));
+                    prop_assert_eq!(slot.poll("stdout"), Ok(true));
+                } else {
+                    prop_assert!(res.is_err());
+                }
+            }
+
+            // 4. ports.rs: default ProcessRunner, ProcessSpawner, BoxedSpawnedProcess::observed_output_bytes,
+            //    build_std_command, spawn_in_cgroup_leaf, refuse_launcher_injection, ManagedChildPort & ProcessControlPort defaults!
+            let Ok(echo_prog) = ProgramName::try_new("echo".to_owned()) else {
+                return Err(TestCaseError::fail("echo program name must validate"));
+            };
+            let spec = CommandSpec {
+                program: echo_prog,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: WorkingDir::try_new("/tmp".to_owned()).ok(),
+            };
+            let mut mr = MinimalRunner { calls: 0 };
+            let c_f = AtomicBool::new(false);
+            let c_t = AtomicBool::new(true);
+            let t5 = CliTimeoutSecs::const_new::<5>();
+            prop_assert!(mr.run_with_env_policy(&spec, &ChildEnvPolicy::minimal(), Some(t5), Some(1_000), Some(&c_f)).is_ok());
+            prop_assert!(mr.run_with_stop_handle(&spec, None, Some(1_000), Some(&c_f)).is_ok());
+            prop_assert!(mr.run_with_stop_handle(&spec, Some(t5), None, Some(&c_f)).is_ok());
+            prop_assert!(mr.run_with_stop_handle(&spec, None, None, Some(&c_f)).is_ok());
+            prop_assert!(
+                matches!(mr.run_with_stop_handle(&spec, None, None, Some(&c_t)), Ok(None)),
+                "pre-cancelled run_with_stop_handle returns Ok(None)"
+            );
+            prop_assert!(mr.run_with_stop_handle(&spec, None, Some(0), None).is_err());
+            prop_assert!(mr.run_with_stop_handle(&spec, Some(t5), Some(1_000), None).is_ok());
+            prop_assert!(mr.run_with_stop_handle(&spec, None, Some(1_000), None).is_ok());
+            prop_assert!(mr.run_with_stop_handle(&spec, Some(t5), None, None).is_ok());
+            prop_assert!(mr.run_with_stop_handle(&spec, None, None, None).is_ok());
+            prop_assert_eq!(mr.run_cancellable(&spec, &c_t), Ok(None));
+
+            let boxed_sp = BoxedSpawnedProcess::new(Box::new(MinimalSpawnHandle));
+            prop_assert_eq!(boxed_sp.observed_output_bytes(), 0);
+
+            let mut ms = MinimalSpawner;
+            prop_assert_eq!(ms.max_timeout(), None);
+            prop_assert!(ms.spawn_with_env_policy(&spec, &ChildEnvPolicy::minimal(), Some(t5), Some(1_000)).is_ok());
+            prop_assert!(ms.spawn_with_stop_handle(&spec, None, Some(1_000)).is_ok());
+            prop_assert!(ms.spawn_with_stop_handle(&spec, Some(t5), None).is_ok());
+            prop_assert!(ms.spawn_with_stop_handle(&spec, None, None).is_ok());
+            prop_assert!(ms.spawn_with_stop_handle(&spec, None, Some(0)).is_err());
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt as _;
+                let bad_os = OsString::from_vec(vec![0xff, 0xfe]);
+                prop_assert!(!is_allowed_child_env_key(&bad_os, &ChildEnvPolicy::minimal()));
+            }
+            let cache_pol = ChildEnvPolicy::minimal().with_build_cache(SharedBuildCacheMode::Sccache);
+            drop(build_std_command(&spec, &cache_pol));
+            let cmd_with_env = build_std_command_with_env(
+                &spec,
+                &cache_pol,
+                vec![(OsString::from("PATH"), OsString::from("/bin:/usr/bin")), (OsString::from("SECRET_KEY"), OsString::from("no"))],
+            );
+            prop_assert!(refuse_launcher_injection(&cmd_with_env).is_ok());
+
+            // spawn_in_cgroup_leaf + refuse_launcher_injection + require_executable (LD_PRELOAD, missing program, absolute /bin/echo, PATH echo, no PATH)!
+            if let (Ok(cg_root), Ok(cg_leaf_name), Ok(ld_var)) = (
+                CgroupV2Root::try_new("/sys/fs/cgroup/symbiote".to_owned()),
+                CgroupLeafName::try_new(format!("cg-{payload_seg}")),
+                OperationalEnvVarName::try_new("LD_PRELOAD".to_owned()),
+            ) {
+                if let Ok(pol_ld) = ChildEnvPolicy::minimal().try_with_operational_var(ld_var)
+                    && let Ok(leaf_ld) = CgroupV2Leaf::prepare(&cg_root, &cg_leaf_name, OkCgroupFs)
+                {
+                    prop_assert!(spawn_in_cgroup_leaf_with_env(
+                        &spec,
+                        &pol_ld,
+                        leaf_ld,
+                        vec![(OsString::from("LD_PRELOAD"), OsString::from("/x.so"))],
+                    ).is_err());
+                }
+                if let Ok(missing_prog) = ProgramName::try_new("/nonexistent/symbiote-bin".to_owned())
+                    && let Ok(leaf_m) = CgroupV2Leaf::prepare(&cg_root, &cg_leaf_name, OkCgroupFs)
+                {
+                    let mspec = CommandSpec { program: missing_prog, ..spec.clone() };
+                    prop_assert!(spawn_in_cgroup_leaf(&mspec, &ChildEnvPolicy::minimal(), leaf_m).is_err());
+                }
+                if let Ok(abs_prog) = ProgramName::try_new("/bin/echo".to_owned())
+                    && let Ok(leaf_ok) = CgroupV2Leaf::prepare(&cg_root, &cg_leaf_name, OkCgroupFs)
+                {
+                    let aspec = CommandSpec { program: abs_prog, working_dir: None, ..spec.clone() };
+                    if let Ok((mut child, _leaf)) = spawn_in_cgroup_leaf_with_env(&aspec, &ChildEnvPolicy::minimal(), leaf_ok, Vec::new()) {
+                        drop(child.wait());
+                    }
+                }
+                if let Ok(leaf_path) = CgroupV2Leaf::prepare(&cg_root, &cg_leaf_name, OkCgroupFs) {
+                    let pspec = CommandSpec { working_dir: None, ..spec.clone() };
+                    if let Ok((mut child, _leaf)) = spawn_in_cgroup_leaf_with_env(
+                        &pspec,
+                        &ChildEnvPolicy::minimal(),
+                        leaf_path,
+                        vec![(OsString::from("PATH"), OsString::from("/bin:/usr/bin"))],
+                    ) {
+                        drop(child.wait());
+                    }
+                }
+                if let Ok(missing_bare) = ProgramName::try_new("symbiote-not-on-path".to_owned())
+                    && let Ok(leaf_nb) = CgroupV2Leaf::prepare(&cg_root, &cg_leaf_name, OkCgroupFs)
+                {
+                    let nbspec = CommandSpec { program: missing_bare, working_dir: None, ..spec.clone() };
+                    prop_assert!(spawn_in_cgroup_leaf_with_env(
+                        &nbspec,
+                        &ChildEnvPolicy::minimal(),
+                        leaf_nb,
+                        vec![(OsString::from("PATH"), OsString::from("/nonexistent-symbiote-dir"))],
+                    ).is_err());
+                }
+                if let Ok(mut entered_leaf) = CgroupV2Leaf::prepare(&cg_root, &cg_leaf_name, OkCgroupFs)
+                    && entered_leaf.enter_by_launcher().is_ok()
+                {
+                    let es = CommandSpec { working_dir: None, ..spec.clone() };
+                    prop_assert!(spawn_in_cgroup_leaf_with_env(
+                        &es,
+                        &ChildEnvPolicy::minimal(),
+                        entered_leaf,
+                        vec![(OsString::from("PATH"), OsString::from("/bin:/usr/bin"))],
+                    ).is_err());
+                }
+                // Non-executable file + directory path for require_executable, and nonexistent working_dir for command.spawn()?!
+                let tmp_noexec = std::env::temp_dir().join(format!("sym-noexec-{}-{payload_seg}", std::process::id()));
+                drop(std::fs::write(&tmp_noexec, b"not-exec"));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    drop(std::fs::set_permissions(&tmp_noexec, std::fs::Permissions::from_mode(0o644)));
+                }
+                if let Ok(noexec_prog) = ProgramName::try_new(tmp_noexec.to_string_lossy().into_owned())
+                    && let Ok(leaf_ne) = CgroupV2Leaf::prepare(&cg_root, &cg_leaf_name, OkCgroupFs)
+                {
+                    let nespec = CommandSpec { program: noexec_prog, working_dir: None, ..spec.clone() };
+                    prop_assert!(spawn_in_cgroup_leaf_with_env(&nespec, &ChildEnvPolicy::minimal(), leaf_ne, Vec::new()).is_err());
+                }
+                drop(std::fs::remove_file(&tmp_noexec));
+                if let Ok(dir_prog) = ProgramName::try_new("/tmp".to_owned())
+                    && let Ok(leaf_d) = CgroupV2Leaf::prepare(&cg_root, &cg_leaf_name, OkCgroupFs)
+                {
+                    let dspec = CommandSpec { program: dir_prog, working_dir: None, ..spec.clone() };
+                    prop_assert!(spawn_in_cgroup_leaf_with_env(&dspec, &ChildEnvPolicy::minimal(), leaf_d, Vec::new()).is_err());
+                }
+                if let (Ok(abs_prog), Ok(bad_cwd), Ok(leaf_cwd)) = (
+                    ProgramName::try_new("/bin/echo".to_owned()),
+                    WorkingDir::try_new("/nonexistent-symbiote-cwd-dir".to_owned()),
+                    CgroupV2Leaf::prepare(&cg_root, &cg_leaf_name, OkCgroupFs),
+                ) {
+                    let cspec = CommandSpec { program: abs_prog, working_dir: Some(bad_cwd), ..spec };
+                    prop_assert!(spawn_in_cgroup_leaf_with_env(&cspec, &ChildEnvPolicy::minimal(), leaf_cwd, Vec::new()).is_err());
+                }
+            }
+
+            let mc_full = MinimalManagedChild(ContainmentTier::FullContainment);
+            let mut mc_pg = DefaultTierManagedChild;
+            prop_assert_eq!(mc_full.session_escape_status(), SessionEscapeStatus::Contained);
+            prop_assert_eq!(mc_pg.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            prop_assert_eq!(mc_pg.session_escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
+            prop_assert_eq!(mc_pg.probe_group_has_only_zombies().ok(), Some(false));
+            prop_assert!(mc_pg.probe_group_stopped().is_err());
+            prop_assert!(mc_pg.probe_reaped_group_absent().is_err());
+            prop_assert!(mc_pg.adopt_orphan_on_drop());
+            prop_assert!(mc_pg.finalize_containment().is_ok());
+            let ctrl = DefaultControlPort;
+            prop_assert_eq!(ctrl.containment_tier(), ContainmentTier::ProcessGroupOnly);
+        }
+    }
+}
+
+mod batch_c3_runner_core_contracts {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    use proptest::prelude::*;
+    use symbiote_runtime::{ClockPort, ManualClock, MonotonicInstant, SystemClock};
+
+    use super::super::*;
+    use crate::cgroup::CgroupV2Root;
+    use crate::env_policy::ChildEnvPolicy;
+    use crate::orphans::{FailedTries, Orphan};
+    use crate::runner::lifecycle::{
+        ActiveChild, ChildReapState, ManagedLifecycle, ManagedProcess,
+        cleanup_managed_on_init_error, confirm_managed_abort, drive_managed_to_completion,
+        drive_managed_to_completion_uncancellable, execute_group_kill, kill_and_reap,
+    };
+    use crate::runner::output_reader::LeaderExit;
+    use crate::runner::streams::{OutputStreamSlot, StreamChunk, StreamSlots};
+
+    struct ScriptedChildInner {
+        poll_leader: VecDeque<io::Result<LeaderPollStatus>>,
+        try_wait: VecDeque<io::Result<Option<ProcessExit>>>,
+        kill_group: VecDeque<io::Result<GroupKillOutcome>>,
+        kill_direct: VecDeque<io::Result<()>>,
+        only_zombies: VecDeque<io::Result<bool>>,
+        probe_stopped: VecDeque<io::Result<GroupProbeStatus>>,
+        probe_absent: VecDeque<io::Result<bool>>,
+        finalize: VecDeque<io::Result<()>>,
+        tier: ContainmentTier,
+        adopt_on_drop: bool,
+        on_poll_leader: Option<Box<dyn FnMut() + Send>>,
+        on_try_wait: Option<Box<dyn FnMut() + Send>>,
+    }
+
+    impl ScriptedChildInner {
+        fn new() -> Self {
+            Self {
+                poll_leader: VecDeque::new(),
+                try_wait: VecDeque::new(),
+                kill_group: VecDeque::new(),
+                kill_direct: VecDeque::new(),
+                only_zombies: VecDeque::new(),
+                probe_stopped: VecDeque::new(),
+                probe_absent: VecDeque::new(),
+                finalize: VecDeque::new(),
+                tier: ContainmentTier::ProcessGroupOnly,
+                adopt_on_drop: false,
+                on_poll_leader: None,
+                on_try_wait: None,
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct ScriptedManagedChild(Arc<Mutex<ScriptedChildInner>>);
+
+    impl ScriptedManagedChild {
+        fn new() -> (Self, Arc<Mutex<ScriptedChildInner>>) {
+            let inner = Arc::new(Mutex::new(ScriptedChildInner::new()));
+            (Self(Arc::clone(&inner)), inner)
+        }
+    }
+
+    impl ManagedChildPort for ScriptedManagedChild {
+        fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+            let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cb) = g.on_poll_leader.as_mut() {
+                cb();
+            }
+            g.poll_leader.pop_front().unwrap_or(Ok(LeaderPollStatus::ExitedUnreaped))
+        }
+
+        fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+            let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cb) = g.on_try_wait.as_mut() {
+                cb();
+            }
+            g.try_wait.pop_front().unwrap_or(Ok(Some(ProcessExit::SUCCESS)))
+        }
+
+        fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+            let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.kill_group.pop_front().unwrap_or(Ok(GroupKillOutcome::Signaled))
+        }
+
+        fn kill_direct_child(&mut self) -> io::Result<()> {
+            let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.kill_direct.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn probe_group_has_only_zombies(&mut self) -> io::Result<bool> {
+            let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.only_zombies.pop_front().unwrap_or(Ok(false))
+        }
+
+        fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+            let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.probe_stopped.pop_front().unwrap_or(Ok(GroupProbeStatus::NoLiveMembers))
+        }
+
+        fn probe_reaped_group_absent(&mut self) -> io::Result<bool> {
+            let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.probe_absent.pop_front().unwrap_or(Ok(true))
+        }
+
+        fn containment_tier(&self) -> ContainmentTier {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tier
+        }
+
+        fn adopt_orphan_on_drop(&self) -> bool {
+            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).adopt_on_drop
+        }
+
+        fn finalize_containment(&mut self) -> io::Result<()> {
+            let mut g = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.finalize.pop_front().unwrap_or(Ok(()))
+        }
+    }
+
+    struct ScriptedControl {
+        spawn_queue: VecDeque<io::Result<ScriptedManagedChild>>,
+        stdin_res: VecDeque<io::Result<Option<ChildStdinStream>>>,
+        stdout_res: VecDeque<io::Result<Option<ChildOutputStream>>>,
+        stderr_res: VecDeque<io::Result<Option<ChildOutputStream>>>,
+        tier: ContainmentTier,
+    }
+
+    impl ScriptedControl {
+        fn new() -> Self {
+            Self {
+                spawn_queue: VecDeque::new(),
+                stdin_res: VecDeque::new(),
+                stdout_res: VecDeque::new(),
+                stderr_res: VecDeque::new(),
+                tier: ContainmentTier::ProcessGroupOnly,
+            }
+        }
+    }
+
+    impl ProcessControlPort for ScriptedControl {
+        type Child = ScriptedManagedChild;
+
+        fn containment_tier(&self) -> ContainmentTier {
+            self.tier
+        }
+
+        fn spawn_child(
+            &mut self,
+            _spec: &CommandSpec,
+            _env_policy: &ChildEnvPolicy,
+        ) -> io::Result<Self::Child> {
+            self.spawn_queue.pop_front().unwrap_or_else(|| Ok(ScriptedManagedChild::new().0))
+        }
+
+        fn start_stdin(
+            &mut self,
+            _child: &mut Self::Child,
+            _stdin: &CommandStdin,
+        ) -> io::Result<Option<ChildStdinStream>> {
+            self.stdin_res.pop_front().unwrap_or(Ok(None))
+        }
+
+        fn start_stdout(
+            &mut self,
+            _child: &mut Self::Child,
+        ) -> io::Result<Option<ChildOutputStream>> {
+            self.stdout_res.pop_front().unwrap_or(Ok(None))
+        }
+
+        fn start_stderr(
+            &mut self,
+            _child: &mut Self::Child,
+        ) -> io::Result<Option<ChildOutputStream>> {
+            self.stderr_res.pop_front().unwrap_or(Ok(None))
+        }
+    }
+
+    struct ScriptedStopHandle {
+        kill_res: VecDeque<Result<(), ProcessError>>,
+        poll_res: VecDeque<ProcessStopStatus>,
+        exhaust_res: VecDeque<ProcessStopStatus>,
+        adopt: bool,
+    }
+
+    impl SpawnedProcess for ScriptedStopHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            self.kill_res.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn poll_stop_status(&mut self) -> ProcessStopStatus {
+            self.poll_res.pop_front().unwrap_or(ProcessStopStatus::Inconclusive)
+        }
+
+        fn poll_stop_status_after_kill_exhaustion(&mut self) -> ProcessStopStatus {
+            self.exhaust_res.pop_front().unwrap_or(ProcessStopStatus::Inconclusive)
+        }
+
+        fn adopt_orphan_on_drop(&self) -> bool {
+            self.adopt
+        }
+    }
+
+    enum ThreadedAction {
+        Ok(Option<ProcessOutput>),
+        Err(ProcessFailure),
+        Panic,
+        BlockThenOk {
+            entered: mpsc::SyncSender<()>,
+            release: mpsc::Receiver<()>,
+            out: Option<ProcessOutput>,
+        },
+        SetCancelAndOk(ProcessOutput),
+    }
+
+    struct ScriptedThreadedRunner {
+        max_to: Option<CliTimeoutSecs>,
+        actions: Arc<Mutex<VecDeque<ThreadedAction>>>,
+    }
+
+    impl Clone for ScriptedThreadedRunner {
+        fn clone(&self) -> Self {
+            Self { max_to: self.max_to, actions: Arc::clone(&self.actions) }
+        }
+    }
+
+    impl ProcessRunner for ScriptedThreadedRunner {
+        fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+            self.max_to
+        }
+
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "default", ""))
+        }
+
+        fn run_with_stop_handle(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+            cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            let action =
+                self.actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop_front();
+            match action {
+                Some(ThreadedAction::Ok(out)) => Ok(out),
+                Some(ThreadedAction::Err(fail)) => Err(fail),
+                Some(ThreadedAction::Panic) => {
+                    std::panic::resume_unwind(Box::new("scripted worker panic"))
+                }
+                Some(ThreadedAction::BlockThenOk { entered, release, out }) => {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                    Ok(out)
+                }
+                Some(ThreadedAction::SetCancelAndOk(out)) => {
+                    if let Some(flag) = cancelled {
+                        flag.store(true, AtomicOrdering::Release);
+                    }
+                    Ok(Some(out))
+                }
+                None => Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "ok", ""))),
+            }
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &CommandSpec,
+            _env_policy: &ChildEnvPolicy,
+            timeout: Option<CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+            cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            self.run_with_stop_handle(spec, timeout, budget_ms, cancelled)
+        }
+    }
+
+    fn unified_start_streams(c: &mut ScriptedManagedChild, _s: &mut StreamSlots) -> io::Result<()> {
+        c.finalize_containment()
+    }
+
+    fn make_managed(
+        child: ScriptedManagedChild,
+        clock: Arc<ManualClock>,
+        deadline_ms: u64,
+        streams: StreamSlots,
+    ) -> ManagedProcess<ScriptedManagedChild, Arc<ManualClock>> {
+        ManagedProcess {
+            lifecycle: ManagedLifecycle::Active(ActiveChild::running(child)),
+            streams,
+            clock,
+            deadline: MonotonicInstant::from_millis(deadline_ms),
+            timeout: CliTimeoutSecs::const_new::<5>(),
+            post_exit_grace_ms: 50,
+            leader_probe_interval_ms: 10,
+            last_leader_probe: None,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4))]
+
+        #[test]
+        fn process_group_parsers_and_probes_enforce_all_containment_contracts(
+            pid_raw in 10u32..50_000,
+        ) {
+            // 1. classify_kill_output & classify_kill_zero_output!
+            prop_assert_eq!(classify_kill_output(true, "").ok(), Some(GroupKillOutcome::Signaled));
+            prop_assert_eq!(
+                classify_kill_output(false, "kill: No such process").ok(),
+                Some(GroupKillOutcome::NoSuchProcessGroup)
+            );
+            prop_assert_eq!(
+                classify_kill_output(false, "kill: Operation not permitted").ok(),
+                Some(GroupKillOutcome::PermissionDenied)
+            );
+            prop_assert!(classify_kill_output(false, "unknown").is_err());
+
+            prop_assert_eq!(classify_kill_zero_output(true, "").ok(), Some(false));
+            prop_assert_eq!(classify_kill_zero_output(false, "No such process").ok(), Some(true));
+            prop_assert!(classify_kill_zero_output(false, "Operation not permitted").is_err());
+
+            // 2. parse_ps_group_has_only_zombies & parse_ps_group_stop_state!
+            let z_ok = format!("\n{pid_raw} {pid_raw} Z+\n{} {pid_raw} ?E\n", pid_raw + 1);
+            prop_assert_eq!(parse_ps_group_has_only_zombies(&z_ok, pid_raw), Some(true));
+            prop_assert_eq!(parse_ps_group_has_only_zombies("", pid_raw), Some(false));
+            let z_no_leader = format!("{} {pid_raw} Z\n", pid_raw + 1);
+            prop_assert_eq!(parse_ps_group_has_only_zombies(&z_no_leader, pid_raw), Some(false));
+            let z_live = format!("{pid_raw} {pid_raw} S\n");
+            prop_assert_eq!(parse_ps_group_has_only_zombies(&z_live, pid_raw), Some(false));
+            prop_assert_eq!(parse_ps_group_has_only_zombies("bad 1 Z", pid_raw), None);
+            prop_assert_eq!(parse_ps_group_has_only_zombies("1", pid_raw), None);
+            prop_assert_eq!(parse_ps_group_has_only_zombies("1 bad Z", pid_raw), None);
+            prop_assert_eq!(parse_ps_group_has_only_zombies("1 1", pid_raw), None);
+            prop_assert_eq!(parse_ps_group_has_only_zombies(&format!("{pid_raw} {pid_raw} Z extra"), pid_raw), None);
+            prop_assert_eq!(parse_ps_group_has_only_zombies(&format!("{pid_raw} {} Z", pid_raw + 1), pid_raw), None);
+
+            let ps_z = format!("\n{pid_raw} {pid_raw} Z\n");
+            prop_assert_eq!(parse_ps_group_stop_state(&ps_z, pid_raw), Some(GroupProbeStatus::NoLiveMembers));
+            let ps_live = format!("{pid_raw} {pid_raw} S+\n");
+            prop_assert_eq!(parse_ps_group_stop_state(&ps_live, pid_raw), Some(GroupProbeStatus::LiveMembersRemain));
+            prop_assert_eq!(parse_ps_group_stop_state("", pid_raw), None);
+            prop_assert_eq!(parse_ps_group_stop_state("x 1 Z", pid_raw), None);
+            prop_assert_eq!(parse_ps_group_stop_state("1", pid_raw), None);
+            prop_assert_eq!(parse_ps_group_stop_state("1 x Z", pid_raw), None);
+            prop_assert_eq!(parse_ps_group_stop_state("1 1", pid_raw), None);
+            prop_assert_eq!(parse_ps_group_stop_state(&format!("{pid_raw} {pid_raw} Z extra"), pid_raw), None);
+            prop_assert_eq!(parse_ps_group_stop_state(&format!("{pid_raw} {} Z", pid_raw + 1), pid_raw), None);
+
+            // 3. resolve_macos_group_probe!
+            prop_assert_eq!(
+                resolve_macos_group_probe(true, &ps_z, pid_raw, &mut || Ok(false)).ok(),
+                Some(GroupProbeStatus::NoLiveMembers)
+            );
+            prop_assert!(resolve_macos_group_probe(true, "", pid_raw, &mut || Ok(false)).is_err());
+            prop_assert_eq!(
+                resolve_macos_group_probe(false, "", pid_raw, &mut || Ok(true)).ok(),
+                Some(GroupProbeStatus::NoLiveMembers)
+            );
+            prop_assert!(resolve_macos_group_probe(false, "", pid_raw, &mut || Ok(false)).is_err());
+            prop_assert!(
+                resolve_macos_group_probe(false, "", pid_raw, &mut || Err(io::Error::other("e"))).is_err()
+            );
+
+            // 4. parse_proc_stat_pgid & proc_mountinfo_has_unrestricted_visibility!
+            let stat_ok = format!("{pid_raw} (a)b) Z 1 {pid_raw} 0");
+            prop_assert_eq!(parse_proc_stat_pgid(stat_ok.as_bytes()), Some(pid_raw));
+            prop_assert_eq!(parse_proc_stat_pgid(b"no-paren"), None);
+            prop_assert_eq!(parse_proc_stat_pgid(&[b')', b' ', 0xff]), None);
+            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a)"), None);
+            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a) Z"), None);
+            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a) Z 1"), None);
+            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a) Z 1 bad"), None);
+
+            let valid_mi = "no-sep\n - proc\n1 - proc\n1 2 0:1 / /other rw - proc proc rw\n10 1 0:4 / /proc rw,hidepid=0 - proc proc rw,hidepid=off\n20 10 0:4 / /proc rw - proc proc rw\n";
+            prop_assert!(proc_mountinfo_has_unrestricted_visibility(valid_mi));
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility(""));
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 1 0:4 / /proc rw,hidepid=2 - proc proc rw\n"));
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 1 0:4 / /proc rw - tmpfs tmpfs rw\n"));
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("bad 1 0:4 / /proc rw - proc proc rw\n"));
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 bad 0:4 / /proc rw - proc proc rw\n"));
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 1 0:4 / /proc - proc proc rw\n"));
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 1 0:4 / /proc rw - \n"));
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 1 0:4 / /proc rw - proc proc\n"));
+            // Duplicate mount_id, multiple active leaves, cycle, disconnected chain!
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 1 0:4 / /proc rw - proc proc rw\n10 1 0:4 / /proc rw - proc proc rw\n"));
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 1 0:4 / /proc rw - proc proc rw\n20 2 0:4 / /proc rw - proc proc rw\n"));
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 20 0:4 / /proc rw - proc proc rw\n20 10 0:4 / /proc rw - proc proc rw\n"));
+            // Cycle with one tail + one cycle node: 30->10, 10->20, 20->10 -> visited > mounts.len()!
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 20 0:4 / /proc rw - proc proc rw\n20 10 0:4 / /proc rw - proc proc rw\n30 10 0:4 / /proc rw - proc proc rw\n"));
+            // Disconnected: 30->1 (active), plus cycle 10<->20 -> visited == 1 != 3!
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 20 0:4 / /proc rw - proc proc rw\n20 10 0:4 / /proc rw - proc proc rw\n30 1 0:4 / /proc rw - proc proc rw\n"));
+            // Line with <5 left fields (no mount_point)!
+            prop_assert!(!proc_mountinfo_has_unrestricted_visibility("10 1 0:4 / - proc proc rw\n"));
+
+            // 5. is_proc_vanished_error, parse_ps_leader_is_zombie, parse_proc_status_is_waitable_zombie, parse_ps_linux_is_waitable_zombie!
+            prop_assert!(is_proc_vanished_error(&io::Error::new(io::ErrorKind::NotFound, "nf")));
+            prop_assert!(is_proc_vanished_error(&io::Error::from_raw_os_error(3)));
+            prop_assert!(!is_proc_vanished_error(&io::Error::new(io::ErrorKind::PermissionDenied, "pd")));
+
+            prop_assert_eq!(parse_ps_leader_is_zombie("Z+\n"), Some(true));
+            prop_assert_eq!(parse_ps_leader_is_zombie("S\n"), Some(false));
+            prop_assert_eq!(parse_ps_leader_is_zombie(" \n "), None);
+            prop_assert_eq!(parse_ps_leader_is_zombie("Z\nS\n"), None);
+
+            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tZ (zombie)\nThreads:\t1\n"), Some(true));
+            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tX (dead)\nThreads:\t1\n"), Some(true));
+            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tZ\nThreads:\t2\n"), Some(false));
+            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tS\nThreads:\t1\n"), Some(false));
+            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tZ\nThreads:\t0\n"), None);
+            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tZ\n"), None);
+            prop_assert_eq!(parse_proc_status_is_waitable_zombie("Threads:\t1\n"), None);
+
+            prop_assert_eq!(parse_ps_linux_is_waitable_zombie("\nZ 1\n"), Some(true));
+            prop_assert_eq!(parse_ps_linux_is_waitable_zombie("S 1\n"), Some(false));
+            prop_assert_eq!(parse_ps_linux_is_waitable_zombie("Z 2\n"), Some(false));
+            prop_assert_eq!(parse_ps_linux_is_waitable_zombie("Z 0\n"), None);
+            prop_assert_eq!(parse_ps_linux_is_waitable_zombie("Z 1 extra\n"), None);
+            prop_assert_eq!(parse_ps_linux_is_waitable_zombie("Z 1\nS 1\n"), None);
+            prop_assert_eq!(parse_ps_linux_is_waitable_zombie(""), None);
+
+            // 6. probe_linux_process_group_stopped_in + read_proc_dir_entries + probe_linux_leader_is_zombie_in!
+            let Some(pgid) = PosixPid::try_from_u32(pid_raw) else {
+                return Err(TestCaseError::fail("pid_raw must be valid PosixPid"));
+            };
+            let fake_proc = std::env::temp_dir().join(format!("symbiote-prop-proc-{}-{pid_raw}", std::process::id()));
+            drop(fs::remove_dir_all(&fake_proc));
+            prop_assert!(fs::create_dir_all(fake_proc.join("self")).is_ok());
+
+            // is_absent true & Err
+            prop_assert_eq!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(true), &mut read_proc_dir_entries).ok(),
+                Some(GroupProbeStatus::NoLiveMembers)
+            );
+            prop_assert!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Err(io::Error::other("e")), &mut read_proc_dir_entries).is_err()
+            );
+            // Missing mountinfo -> Err
+            prop_assert!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(false), &mut read_proc_dir_entries).is_err()
+            );
+            // Restricted mountinfo -> RestrictedVisibility
+            prop_assert!(fs::write(fake_proc.join("self/mountinfo"), "10 1 0:4 / /proc rw,hidepid=2 - proc proc rw\n").is_ok());
+            prop_assert_eq!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(false), &mut read_proc_dir_entries).ok(),
+                Some(GroupProbeStatus::RestrictedVisibility)
+            );
+            // Unrestricted mountinfo
+            prop_assert!(fs::write(fake_proc.join("self/mountinfo"), "10 1 0:4 / /proc rw - proc proc rw\n").is_ok());
+            // read_entries Err & entry Err & non-UTF-8 entry!
+            prop_assert!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(false), &mut |_| Err(io::Error::other("dir"))).is_err()
+            );
+            prop_assert!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(false), &mut |_| Ok(vec![Err(io::Error::other("ent"))])).is_err()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt as _;
+                let bad_name = OsString::from_vec(vec![0xff, 0xfe]);
+                prop_assert_eq!(
+                    probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(false), &mut |_| Ok(vec![Ok(bad_name.clone())])).ok(),
+                    Some(GroupProbeStatus::NoLiveMembers)
+                );
+            }
+            // Populate entries: non-numeric ("self"), vanished stat (pid+1), different pgid (pid+2), vanished status (pid+3), zombie (pid)!
+            prop_assert!(fs::create_dir_all(fake_proc.join((pid_raw + 1).to_string())).is_ok());
+            prop_assert!(fs::create_dir_all(fake_proc.join((pid_raw + 2).to_string())).is_ok());
+            let stat_other = format!("{} (x) S 1 {} 0", pid_raw + 2, pid_raw + 99);
+            prop_assert!(fs::write(fake_proc.join((pid_raw + 2).to_string()).join("stat"), stat_other).is_ok());
+            prop_assert!(fs::create_dir_all(fake_proc.join((pid_raw + 3).to_string())).is_ok());
+            let stat_vanished = format!("{} (x) Z 1 {pid_raw} 0", pid_raw + 3);
+            prop_assert!(fs::write(fake_proc.join((pid_raw + 3).to_string()).join("stat"), stat_vanished).is_ok());
+            prop_assert!(fs::create_dir_all(fake_proc.join(pid_raw.to_string())).is_ok());
+            let stat_self = format!("{pid_raw} (x) Z 1 {pid_raw} 0");
+            prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("stat"), stat_self).is_ok());
+            prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("status"), "State:\tZ\nThreads:\t1\n").is_ok());
+            prop_assert_eq!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(false), &mut read_proc_dir_entries).ok(),
+                Some(GroupProbeStatus::NoLiveMembers)
+            );
+            // Live member -> LiveMembersRemain!
+            prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("status"), "State:\tS\nThreads:\t1\n").is_ok());
+            prop_assert_eq!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(false), &mut read_proc_dir_entries).ok(),
+                Some(GroupProbeStatus::LiveMembersRemain)
+            );
+            // Malformed status -> Err!
+            prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("status"), "bad").is_ok());
+            prop_assert!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(false), &mut read_proc_dir_entries).is_err()
+            );
+            // Unreadable status (directory) -> Err!
+            drop(fs::remove_file(fake_proc.join(pid_raw.to_string()).join("status")));
+            prop_assert!(fs::create_dir_all(fake_proc.join(pid_raw.to_string()).join("status")).is_ok());
+            prop_assert!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(false), &mut read_proc_dir_entries).is_err()
+            );
+            drop(fs::remove_dir_all(fake_proc.join(pid_raw.to_string()).join("status")));
+            // Malformed stat -> Err!
+            prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("stat"), "malformed").is_ok());
+            prop_assert!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(false), &mut read_proc_dir_entries).is_err()
+            );
+            // Unreadable stat (directory) -> Err!
+            drop(fs::remove_file(fake_proc.join(pid_raw.to_string()).join("stat")));
+            prop_assert!(fs::create_dir_all(fake_proc.join(pid_raw.to_string()).join("stat")).is_ok());
+            prop_assert!(
+                probe_linux_process_group_stopped_in(&fake_proc, pgid, &mut || Ok(false), &mut read_proc_dir_entries).is_err()
+            );
+            // read_proc_dir_entries on missing path -> Err!
+            prop_assert!(read_proc_dir_entries(&fake_proc.join("nonexistent")).is_err());
+
+            // probe_linux_leader_is_zombie_in: valid status, malformed status, missing status -> ask_ps (err, failed, ok valid, ok malformed)!
+            prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("status"), "State:\tZ\nThreads:\t1\n").is_ok());
+            prop_assert_eq!(
+                probe_linux_leader_is_zombie_in(&fake_proc, pgid, &mut |_| Err(io::Error::other("unused"))).ok(),
+                Some(true)
+            );
+            prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("status"), "bad").is_ok());
+            prop_assert!(
+                probe_linux_leader_is_zombie_in(&fake_proc, pgid, &mut |_| Err(io::Error::other("unused"))).is_err()
+            );
+            drop(fs::remove_file(fake_proc.join(pid_raw.to_string()).join("status")));
+            prop_assert!(
+                probe_linux_leader_is_zombie_in(&fake_proc, pgid, &mut |_| Err(io::Error::other("ps-err"))).is_err()
+            );
+            let ps_fail = probe_linux_leader_is_zombie_in(&fake_proc, pgid, &mut |_| Ok(Answer { succeeded: false, text: String::new() }));
+            prop_assert!(ps_fail.is_err());
+            let ps_bad = probe_linux_leader_is_zombie_in(&fake_proc, pgid, &mut |_| Ok(Answer { succeeded: true, text: "bad".to_owned() }));
+            prop_assert!(ps_bad.is_err());
+            let ps_ok = probe_linux_leader_is_zombie_in(&fake_proc, pgid, &mut |_| Ok(Answer { succeeded: true, text: "Z 1\n".to_owned() }));
+            prop_assert_eq!(ps_ok.ok(), Some(true));
+            drop(fs::remove_dir_all(&fake_proc));
+
+            // 7. status_to_process_exit for both Exited and Signaled + nonexistent PID probes on macOS!
+            if let Ok(mut c) = Command::new("/bin/sleep").arg("10").spawn() {
+                drop(c.kill());
+                if let Ok(st) = c.wait() {
+                    prop_assert_eq!(status_to_process_exit(st), ProcessExit::Signaled);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                prop_assert_eq!(process_group_has_only_zombies(PosixPid::MAX).ok(), Some(false));
+                prop_assert!(probe_leader_is_zombie(PosixPid::MAX).is_err());
+            }
+        }
+
+        #[test]
+        fn managed_lifecycle_state_machine_enforces_all_reap_drain_and_abort_invariants(
+            exit_raw in 0u8..=3,
+        ) {
+            let exit = ProcessExit::Exited(ExitCode::new(exit_raw));
+            let clock = Arc::new(ManualClock::new());
+
+            // 1. execute_group_kill: Signaled, NoSuchProcessGroup, PermissionDenied (zombies true/false/err), Err!
+            {
+                let (mut child, inner) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.kill_group.push_back(Ok(GroupKillOutcome::Signaled));
+                    g.kill_group.push_back(Ok(GroupKillOutcome::NoSuchProcessGroup));
+                    g.kill_group.push_back(Ok(GroupKillOutcome::PermissionDenied));
+                    g.only_zombies.push_back(Ok(true));
+                    g.kill_group.push_back(Ok(GroupKillOutcome::PermissionDenied));
+                    g.only_zombies.push_back(Ok(false));
+                    g.kill_group.push_back(Err(io::Error::other("kg-err")));
+                }
+                prop_assert!(execute_group_kill(&mut child).is_ok());
+                prop_assert!(execute_group_kill(&mut child).is_ok());
+                prop_assert!(execute_group_kill(&mut child).is_ok());
+                prop_assert!(execute_group_kill(&mut child).is_err());
+                prop_assert!(execute_group_kill(&mut child).is_err());
+            }
+
+            // 2. ActiveChild::poll_leader_exit + terminate across all ChildReapState transitions!
+            {
+                let (child, inner) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.poll_leader.push_back(Err(io::Error::other("pl")));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::Reaped(exit)));
+                }
+                let mut ac = ActiveChild::running(child);
+                prop_assert!(ac.poll_leader_exit(&clock).is_err());
+                prop_assert_eq!(ac.poll_leader_exit(&clock).ok(), Some(None));
+                prop_assert!(ac.poll_leader_exit(&clock).ok().flatten().is_some());
+                // Subsequent poll on already-reaped state returns cached exited_at!
+                prop_assert!(ac.poll_leader_exit(&clock).ok().flatten().is_some());
+
+                // GroupKillSentUnreaped -> Reaped!
+                let (child2, inner2) = ScriptedManagedChild::new();
+                inner2.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll_leader.push_back(Ok(LeaderPollStatus::Reaped(exit)));
+                let mut ac2 = ActiveChild::running(child2);
+                ac2.reap_state = ChildReapState::GroupKillSentUnreaped;
+                prop_assert!(ac2.poll_leader_exit(&clock).ok().flatten().is_some());
+                prop_assert_eq!(ac2.reap_state, ChildReapState::LeaderReapedAfterGroupKill(exit));
+
+                // terminate from FullyReaped: finalize Ok and Err!
+                let (child3, inner3) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner3.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.finalize.push_back(Ok(()));
+                    g.finalize.push_back(Err(io::Error::other("fin")));
+                }
+                let mut ac3 = ActiveChild::running(child3);
+                ac3.reap_state = ChildReapState::FullyReaped(exit);
+                let mut mp3 = ManagedProcess {
+                    lifecycle: ManagedLifecycle::Active(ac3),
+                    streams: StreamSlots::empty(),
+                    clock: Arc::clone(&clock),
+                    deadline: MonotonicInstant::from_millis(1_000),
+                    timeout: CliTimeoutSecs::const_new::<5>(),
+                    post_exit_grace_ms: 50,
+                    leader_probe_interval_ms: 10,
+                    last_leader_probe: None,
+                };
+                prop_assert!(mp3.abort().is_ok());
+                let (child3b, inner3b) = ScriptedManagedChild::new();
+                inner3b.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finalize.push_back(Err(io::Error::other("fin")));
+                let mut ac3b = ActiveChild::running(child3b);
+                ac3b.reap_state = ChildReapState::FullyReaped(exit);
+                let mut mp3b = make_managed(ScriptedManagedChild::new().0, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                mp3b.lifecycle = ManagedLifecycle::Active(ac3b);
+                prop_assert!(mp3b.abort().is_err());
+            }
+
+            // 3. reap_after_group_kill (via kill_and_reap & ManagedProcess::abort) across all branches:
+            //    LeaderReapedUnkilled -> LeaderReapedAfterGroupKill (LiveMembersRemain + pause_reap_attempt yield/sleep -> RestrictedVisibility -> LeaderReapedAwaitingGroup -> probe_absent false/true/err, probe_stopped err, finalize err);
+            //    GroupKillSentUnreaped (LiveMembersRemain, RestrictedVisibility -> try_wait None/Some/Err, NoLiveMembers -> try_wait None/Some/Err/exhausted, group_confirmed=false exhausted)!
+            {
+                // GroupKillSentUnreaped: 5 LiveMembersRemain (hits both yield and sleep in pause_reap_attempt!), then RestrictedVisibility + try_wait None + Some, then probe_absent false + true!
+                let (mut ch, inner) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for _ in 0..5 {
+                        g.probe_stopped.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+                    }
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                    g.try_wait.push_back(Ok(None));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                    g.try_wait.push_back(Ok(Some(exit)));
+                    g.probe_absent.push_back(Ok(false));
+                    g.probe_absent.push_back(Ok(true));
+                }
+                prop_assert!(kill_and_reap(&mut ch, &clock).is_ok());
+
+                // RestrictedVisibility -> try_wait Err; probe_stopped Err; probe_absent Err; finalize Err on absent & on normal;
+                // NoLiveMembers -> try_wait None then Err; NoLiveMembers -> try_wait None x 50 (reap window exhausted);
+                // LiveMembersRemain x 50 (group_confirmed=false exhausted)!
+                for case_idx in 0u8..8 {
+                    let (mut ch_c, inner_c) = ScriptedManagedChild::new();
+                    {
+                        let mut g = inner_c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match case_idx {
+                            0 => {
+                                g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                                g.try_wait.push_back(Err(io::Error::other("tw")));
+                            }
+                            1 => {
+                                g.probe_stopped.push_back(Err(io::Error::other("ps")));
+                            }
+                            2 => {
+                                g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                                g.try_wait.push_back(Ok(Some(exit)));
+                                g.probe_absent.push_back(Err(io::Error::other("pa")));
+                            }
+                            3 => {
+                                g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                                g.try_wait.push_back(Ok(Some(exit)));
+                                g.probe_absent.push_back(Ok(true));
+                                g.finalize.push_back(Err(io::Error::other("fin")));
+                            }
+                            4 => {
+                                g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                                g.try_wait.push_back(Ok(None));
+                                g.try_wait.push_back(Err(io::Error::other("tw2")));
+                            }
+                            5 => {
+                                g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                                g.try_wait.push_back(Ok(Some(exit)));
+                                g.finalize.push_back(Err(io::Error::other("fin2")));
+                            }
+                            6 => {
+                                g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                                for _ in 0..=BOUNDED_REAP_ATTEMPTS {
+                                    g.try_wait.push_back(Ok(None));
+                                }
+                            }
+                            _ => {
+                                for _ in 0..=BOUNDED_REAP_ATTEMPTS {
+                                    g.probe_stopped.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+                                }
+                            }
+                        }
+                    }
+                    prop_assert!(kill_and_reap(&mut ch_c, &clock).is_err());
+                }
+
+                // LeaderReapedUnkilled -> LeaderReapedAfterGroupKill paths (NoLiveMembers ok & fin err, LiveMembersRemain -> RestrictedVisibility -> absent true, probe_stopped err, kill_group err) + LeaderReapedAwaitingGroup!
+                for case_idx in 0u8..6 {
+                    let (ch_l, inner_l) = ScriptedManagedChild::new();
+                    {
+                        let mut g = inner_l.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match case_idx {
+                            0 => {
+                                g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                            }
+                            1 => {
+                                g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                                g.finalize.push_back(Err(io::Error::other("fin")));
+                            }
+                            2 => {
+                                g.probe_stopped.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+                                g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                                g.probe_absent.push_back(Ok(true));
+                            }
+                            3 => {
+                                g.probe_stopped.push_back(Err(io::Error::other("ps")));
+                            }
+                            4 => {
+                                g.kill_group.push_back(Err(io::Error::other("kg-l")));
+                            }
+                            _ => {
+                                g.probe_absent.push_back(Ok(true));
+                            }
+                        }
+                    }
+                    let mut mp = make_managed(ch_l, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                    if let ManagedLifecycle::Active(a) = &mut mp.lifecycle {
+                        a.reap_state = if case_idx == 5 {
+                            ChildReapState::LeaderReapedAwaitingGroup(exit)
+                        } else {
+                            ChildReapState::LeaderReapedUnkilled(exit)
+                        };
+                    }
+                    let res = mp.abort();
+                    if case_idx == 0 || case_idx == 2 || case_idx == 5 {
+                        prop_assert!(res.is_ok());
+                        // Calling abort() and start_streams() when already Confirmed covers non-Active arms!
+                        prop_assert!(mp.abort().is_ok());
+                        prop_assert!(mp.start_streams(|_, _| Ok(())).is_ok());
+                    } else {
+                        prop_assert!(res.is_err());
+                    }
+                }
+                // probe_reaped_leader_stop with RestrictedVisibility + can_reap_restricted=true returning Ok(true) and Err directly!
+                for direct_abs in [Ok(true), Err(io::Error::other("pa-dir"))] {
+                    let (ch_da, inner_da) = ScriptedManagedChild::new();
+                    {
+                        let mut g = inner_da.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                        g.probe_absent.push_back(direct_abs);
+                    }
+                    let mut mp_da = make_managed(ch_da, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                    if let ManagedLifecycle::Active(a) = &mut mp_da.lifecycle {
+                        a.reap_state = ChildReapState::LeaderReapedAfterGroupKill(exit);
+                    }
+                    drop(mp_da.poll_stop_status());
+                }
+            }
+
+            // 4. poll_stop_status & poll_stop_status_after_kill_exhaustion across ALL 6 ChildReapState variants!
+            {
+                // Unified ManagedChildPort::session_escape_status across BOTH ContainmentTiers on ScriptedManagedChild!
+                let (ch_tier, inner_tier) = ScriptedManagedChild::new();
+                prop_assert_eq!(ch_tier.session_escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
+                inner_tier.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tier = ContainmentTier::FullContainment;
+                prop_assert_eq!(ch_tier.session_escape_status(), SessionEscapeStatus::Contained);
+
+                // Unified start_streams closure across Active+Ok, Active+Err, and Confirmed+Ok!
+                let (ch_ss, inner_ss) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner_ss.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.finalize.push_back(Ok(()));
+                    g.finalize.push_back(Err(io::Error::other("ss-err")));
+                }
+                let mut mp_ss = make_managed(ch_ss, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                prop_assert!(mp_ss.start_streams(unified_start_streams).is_ok());
+                prop_assert!(mp_ss.start_streams(unified_start_streams).is_err());
+                prop_assert!(mp_ss.abort().is_ok());
+                prop_assert!(mp_ss.start_streams(unified_start_streams).is_ok());
+
+                // LeaderReapedAwaitingGroup -> probe_reaped_group_absent Ok(false) (StillRunning)!
+                let (ch_aw, inner_aw) = ScriptedManagedChild::new();
+                inner_aw.lock().unwrap_or_else(std::sync::PoisonError::into_inner).probe_absent.push_back(Ok(false));
+                let mut mp_aw = make_managed(ch_aw, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                if let ManagedLifecycle::Active(a) = &mut mp_aw.lifecycle {
+                    a.reap_state = ChildReapState::LeaderReapedAwaitingGroup(exit);
+                }
+                prop_assert_eq!(mp_aw.poll_stop_status(), ProcessStopStatus::StillRunning);
+
+                // FullyReaped -> finalize Ok and Err
+                let (ch, inner) = ScriptedManagedChild::new();
+                inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finalize.push_back(Err(io::Error::other("f")));
+                let mut mp = make_managed(ch, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                if let ManagedLifecycle::Active(a) = &mut mp.lifecycle {
+                    a.reap_state = ChildReapState::FullyReaped(exit);
+                    a.exited_at = Some(clock.now());
+                }
+                prop_assert_eq!(mp.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                prop_assert!(mp.poll_stop_status().is_confirmed());
+
+                // LeaderReapedUnkilled + kill_refused=true -> RestrictedVisibility (allow_reap=false -> Inconclusive; after_kill_exhaustion -> probe_absent false/err/fin-err/true)!
+                let (ch2, inner2) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                    g.probe_absent.push_back(Ok(false));
+                    g.probe_absent.push_back(Err(io::Error::other("pa")));
+                    g.probe_absent.push_back(Ok(true));
+                    g.finalize.push_back(Err(io::Error::other("fin")));
+                    g.probe_absent.push_back(Ok(true));
+                }
+                let mut mp2 = make_managed(ch2, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                if let ManagedLifecycle::Active(a) = &mut mp2.lifecycle {
+                    a.reap_state = ChildReapState::LeaderReapedUnkilled(exit);
+                    a.kill_refused = true;
+                }
+                prop_assert_eq!(mp2.poll_stop_status(), ProcessStopStatus::StillRunning);
+                prop_assert_eq!(mp2.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                prop_assert_eq!(mp2.poll_stop_status_after_kill_exhaustion(), ProcessStopStatus::StillRunning);
+                prop_assert_eq!(mp2.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                prop_assert_eq!(mp2.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                prop_assert!(mp2.poll_stop_status().is_confirmed());
+
+                // LeaderReapedAfterGroupKill -> NoLiveMembers
+                let (ch3, _) = ScriptedManagedChild::new();
+                let mut mp3 = make_managed(ch3, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                if let ManagedLifecycle::Active(a) = &mut mp3.lifecycle {
+                    a.reap_state = ChildReapState::LeaderReapedAfterGroupKill(exit);
+                }
+                prop_assert!(mp3.poll_stop_status().is_confirmed());
+
+                // Unreaped & GroupKillSentUnreaped: poll_leader Running, Err, Reaped, ExitedUnreaped (LiveMembersRemain, RestrictedVisibility not-allowed & allowed -> try_wait None/Err/Some -> absent false/err/true, NoLiveMembers -> try_wait None/Err/Some)!
+                let (ch4, inner4) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner4.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                    g.poll_leader.push_back(Err(io::Error::other("pl")));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                    g.try_wait.push_back(Ok(None));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                    g.try_wait.push_back(Err(io::Error::other("tw")));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                    g.try_wait.push_back(Ok(Some(exit)));
+                }
+                let mut mp4 = make_managed(ch4, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                prop_assert_eq!(mp4.poll_stop_status(), ProcessStopStatus::StillRunning);
+                prop_assert_eq!(mp4.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                prop_assert_eq!(mp4.poll_stop_status(), ProcessStopStatus::StillRunning);
+                prop_assert_eq!(mp4.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                prop_assert_eq!(mp4.poll_stop_status(), ProcessStopStatus::StillRunning);
+                prop_assert_eq!(mp4.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                prop_assert!(mp4.poll_stop_status().is_confirmed());
+
+                // GroupKillSentUnreaped + ExitedUnreaped + RestrictedVisibility (try_wait None, Err, Some -> absent false/err/true)!
+                let (ch5, inner5) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner5.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                    g.try_wait.push_back(Ok(None));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                    g.try_wait.push_back(Err(io::Error::other("tw")));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                    g.try_wait.push_back(Ok(Some(exit)));
+                    g.probe_absent.push_back(Ok(false));
+                }
+                let mut mp5 = make_managed(ch5, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                if let ManagedLifecycle::Active(a) = &mut mp5.lifecycle {
+                    a.reap_state = ChildReapState::GroupKillSentUnreaped;
+                }
+                prop_assert_eq!(mp5.poll_stop_status(), ProcessStopStatus::StillRunning);
+                prop_assert_eq!(mp5.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                prop_assert_eq!(mp5.poll_stop_status(), ProcessStopStatus::StillRunning);
+
+                // GroupKillSentUnreaped + ExitedUnreaped + RestrictedVisibility -> absent Err & absent true directly!
+                for abs_res in [Err(io::Error::other("pa")), Ok(true)] {
+                    let (ch5b, inner5b) = ScriptedManagedChild::new();
+                    {
+                        let mut g = inner5b.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                        g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                        g.try_wait.push_back(Ok(Some(exit)));
+                        g.probe_absent.push_back(abs_res);
+                    }
+                    let mut mp5b = make_managed(ch5b, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                    if let ManagedLifecycle::Active(a) = &mut mp5b.lifecycle {
+                        a.reap_state = ChildReapState::GroupKillSentUnreaped;
+                    }
+                    drop(mp5b.poll_stop_status());
+                }
+
+                // Unreaped -> poll_leader returns Reaped(exit)!
+                let (ch6, inner6) = ScriptedManagedChild::new();
+                inner6.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll_leader.push_back(Ok(LeaderPollStatus::Reaped(exit)));
+                let mut mp6 = make_managed(ch6, Arc::clone(&clock), 1_000, StreamSlots::empty());
+                prop_assert!(mp6.poll_stop_status().is_confirmed());
+            }
+
+            // 5. ManagedProcess::kill + Draining + drain() + try_wait() across all branches!
+            {
+                let dclock = Arc::new(ManualClock::new());
+                // kill when leader exited by itself + pending stdout -> Draining -> kill returns Err, poll_stop_status returns Inconclusive while draining, then EOF -> ConfirmedWithOutput!
+                let (ch, inner) = ScriptedManagedChild::new();
+                inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                let (otx, orx) = mpsc::channel();
+                let mut slots = StreamSlots::empty();
+                slots.stdout = Some(OutputStreamSlot::watched(orx, LeaderExit::default()));
+                let mut mp = make_managed(ch, Arc::clone(&dclock), 1_000, slots);
+                prop_assert!(mp.kill().is_err());
+                prop_assert_eq!(mp.try_wait().ok(), Some(None));
+                prop_assert_eq!(mp.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                drop(otx.send(StreamChunk::Data(b"hi".to_vec())));
+                drop(otx.send(StreamChunk::Eof));
+                prop_assert!(matches!(mp.poll_stop_status(), ProcessStopStatus::ConfirmedWithOutput { .. }), "drain yields ConfirmedWithOutput");
+                // Subsequent try_wait after output taken -> already completed error!
+                prop_assert!(mp.try_wait().is_err());
+
+                // drain() hits deadline -> TimedOut stored for try_wait, poll_stop_status returns ConfirmedStopped!
+                let (ch_d, inner_d) = ScriptedManagedChild::new();
+                inner_d.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                let (_otx_d, orx_d) = mpsc::channel();
+                let mut slots_d = StreamSlots::empty();
+                slots_d.stdout = Some(OutputStreamSlot::pending(orx_d));
+                let mut mp_d = make_managed(ch_d, Arc::clone(&dclock), 100, slots_d);
+                prop_assert!(mp_d.kill().is_err());
+                let _ = dclock.advance(core::time::Duration::from_millis(200));
+                prop_assert!(matches!(mp_d.poll_stop_status(), ProcessStopStatus::ConfirmedStopped(_)), "drain timeout stores error for try_wait");
+                prop_assert!(matches!(mp_d.try_wait(), Err(ProcessError::TimedOut { .. })), "try_wait surfaces drain timeout");
+
+                // drain() after post_exit_grace_ms with whole answer (LeaderOutputRead) vs without whole answer vs stream error!
+                for drain_mode in 0u8..3 {
+                    let c_m = Arc::new(ManualClock::new());
+                    let (ch_m, inner_m) = ScriptedManagedChild::new();
+                    inner_m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    let (tx_m, rx_m) = mpsc::channel();
+                    let mut sl_m = StreamSlots::empty();
+                    sl_m.stdout = Some(OutputStreamSlot::pending(rx_m));
+                    let mut mp_m = make_managed(ch_m, Arc::clone(&c_m), 1_000, sl_m);
+                    prop_assert!(mp_m.kill().is_err());
+                    match drain_mode {
+                        0 => {
+                            drop(tx_m.send(StreamChunk::LeaderOutputRead(crate::runner::output_reader::LeaderOutputRead::scripted())));
+                            let _ = c_m.advance(core::time::Duration::from_millis(100));
+                            prop_assert!(mp_m.try_wait().ok().flatten().is_some());
+                        }
+                        1 => {
+                            let _ = c_m.advance(core::time::Duration::from_millis(100));
+                            prop_assert!(mp_m.try_wait().is_err());
+                        }
+                        _ => {
+                            drop(tx_m.send(StreamChunk::Err(io::Error::other("stream-boom"))));
+                            let _ = c_m.advance(core::time::Duration::from_millis(100));
+                            prop_assert!(mp_m.try_wait().is_err());
+                        }
+                    }
+                }
+
+                // kill when leader still running -> leave_active discards output -> ConfirmedStopped!
+                let (ch_r, inner_r) = ScriptedManagedChild::new();
+                inner_r.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                let mut mp_r = make_managed(ch_r, Arc::clone(&dclock), 1_000, StreamSlots::empty());
+                prop_assert!(mp_r.kill().is_ok());
+
+                // kill when terminate fails after leader reaped (exercises inspect_err note_reaped_exit = true)
+                // AND when terminate fails before leader reaped (note_reaped_exit = false) + kill when already Confirmed + kill when leader_end != Unknown!
+                let (ch_tf, inner_tf) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner_tf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                    g.try_wait.push_back(Ok(Some(exit)));
+                    g.probe_absent.push_back(Err(io::Error::other("pa")));
+                }
+                let mut mp_tf = make_managed(ch_tf, Arc::clone(&dclock), 1_000, StreamSlots::empty());
+                prop_assert!(mp_tf.kill().is_err());
+                // Second kill sees leader_end == Signalled (skips Unknown poll) and fails before reaping!
+                let (ch_tf2, inner_tf2) = ScriptedManagedChild::new();
+                inner_tf2.lock().unwrap_or_else(std::sync::PoisonError::into_inner).kill_group.push_back(Err(io::Error::other("kg")));
+                let mut mp_tf2 = make_managed(ch_tf2, Arc::clone(&dclock), 1_000, StreamSlots::empty());
+                if let ManagedLifecycle::Active(a) = &mut mp_tf2.lifecycle {
+                    a.leader_end = crate::runner::lifecycle::LeaderEnd::Signalled;
+                }
+                prop_assert!(mp_tf2.kill().is_err());
+                prop_assert!(mp_r.kill().is_ok()); // already Confirmed
+
+                // drain() after `until` with watched stdout where answer_may_still_be_whole() == true!
+                let c_w = Arc::new(ManualClock::new());
+                let (ch_w, inner_w) = ScriptedManagedChild::new();
+                inner_w.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                let (_wtx_d, wrx_d) = mpsc::channel();
+                let mut wsl_d = StreamSlots::empty();
+                wsl_d.stdout = Some(OutputStreamSlot::watched(wrx_d, LeaderExit::default()));
+                let mut mp_wd = make_managed(ch_w, Arc::clone(&c_w), 1_000, wsl_d);
+                prop_assert!(mp_wd.kill().is_err());
+                let _ = c_w.advance(core::time::Duration::from_millis(100)); // past post_exit_grace_ms=50, before deadline=1000
+                prop_assert_eq!(mp_wd.try_wait().ok(), Some(None)); // answer_may_still_be_whole() keeps Draining!
+            }
+
+            // 6. ManagedProcess::try_wait edge branches: deadline hit before/after probe/after terminate,
+            //    stream error with abort Ok & abort Err, leader probe interval skip, poll_leader_exit Err,
+            //    post-exit stream error, post-exit grace wait, unresolved stdin after drain, incomplete stdout!
+            {
+                // Stream error + abort Ok and abort Err!
+                for abort_fails in [false, true] {
+                    let (ch, inner) = ScriptedManagedChild::new();
+                    if abort_fails {
+                        inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).kill_group.push_back(Err(io::Error::other("kg")));
+                    }
+                    let mut sl = StreamSlots::empty();
+                    sl.stdout = Some(OutputStreamSlot::ready_err("boom".to_owned()));
+                    let mut mp = make_managed(ch, Arc::clone(&clock), 1_000, sl);
+                    prop_assert!(mp.try_wait().is_err());
+                }
+
+                // Leader probe interval skip + deadline hit after poll_leader_exit returns None + deadline hit when already past deadline!
+                let c_tw = Arc::new(ManualClock::new());
+                let (ch, inner) = ScriptedManagedChild::new();
+                {
+                    let c_cb = Arc::clone(&c_tw);
+                    let mut g = inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                    g.poll_leader.push_back(Err(io::Error::other("pl-err")));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                    let mut n = 0usize;
+                    g.on_poll_leader = Some(Box::new(move || {
+                        n += 1;
+                        if n == 3 {
+                            let _ = c_cb.advance(core::time::Duration::from_millis(200));
+                        }
+                    }));
+                }
+                let (_tx, rx) = mpsc::channel();
+                let mut sl = StreamSlots::empty();
+                sl.stdout = Some(OutputStreamSlot::pending(rx));
+                let mut mp = make_managed(ch, Arc::clone(&c_tw), 100, sl);
+                prop_assert_eq!(mp.try_wait().ok(), Some(None)); // probes (n=1), sets last_leader_probe
+                prop_assert_eq!(mp.try_wait().ok(), Some(None)); // skips probe (< leader_probe_interval_ms)
+                let _ = c_tw.advance(core::time::Duration::from_millis(20));
+                prop_assert!(mp.try_wait().is_err()); // probes (n=2) -> Err
+                let _ = c_tw.advance(core::time::Duration::from_millis(20));
+                prop_assert!(matches!(mp.try_wait(), Err(ProcessError::TimedOut { .. })), "deadline reached during poll");
+
+                // Pre-poll deadline hit (top of try_wait) with abort Ok AND abort Err (abort_on_timeout Err arm)!
+                for abort_err in [false, true] {
+                    let c_top = Arc::new(ManualClock::new());
+                    let _ = c_top.advance(core::time::Duration::from_millis(200));
+                    let (ch_top, inner_top) = ScriptedManagedChild::new();
+                    if abort_err {
+                        inner_top.lock().unwrap_or_else(std::sync::PoisonError::into_inner).kill_group.push_back(Err(io::Error::other("kg-to")));
+                    }
+                    let mut mp_top = make_managed(ch_top, Arc::clone(&c_top), 100, StreamSlots::empty());
+                    prop_assert!(mp_top.try_wait().is_err());
+                }
+
+                // try_wait: !stream_status.all_ready() -> leader exits -> second poll_all Ok -> watched stdout answer_may_still_be_whole() past wait_ends_at + terminate Err!
+                {
+                    let c_s2 = Arc::new(ManualClock::new());
+                    let (ch_s2, inner_s2) = ScriptedManagedChild::new();
+                    inner_s2.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    let (_stx2, srx2) = mpsc::channel();
+                    let mut sl_s2 = StreamSlots::empty();
+                    sl_s2.stdout = Some(OutputStreamSlot::watched(srx2, LeaderExit::default()));
+                    let mut mp_s2 = make_managed(ch_s2, Arc::clone(&c_s2), 1_000, sl_s2);
+                    prop_assert_eq!(mp_s2.try_wait().ok(), Some(None)); // second poll_all Ok + within grace
+                    let _ = c_s2.advance(core::time::Duration::from_millis(100)); // past grace, answer_may_still_be_whole() == true!
+                    prop_assert_eq!(mp_s2.try_wait().ok(), Some(None));
+
+                    let (ch_te, inner_te) = ScriptedManagedChild::new();
+                    {
+                        let mut g = inner_te.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                        g.kill_group.push_back(Err(io::Error::other("term-err")));
+                    }
+                    let mut mp_te = make_managed(ch_te, Arc::clone(&c_s2), 2_000, StreamSlots::empty());
+                    prop_assert!(mp_te.try_wait().is_err());
+                }
+
+                // Post-exit stream error + deadline reached after exited_at + deadline reached after terminate + unresolved stdin + incomplete stdout!
+                for post_case in 0u8..5 {
+                    let c_p = Arc::new(ManualClock::new());
+                    let (ch_p, inner_p) = ScriptedManagedChild::new();
+                    let mut sl_p = StreamSlots::empty();
+                    match post_case {
+                        0 => {
+                            // Stream becomes Err on second poll_all right after leader exits!
+                            let (tx_p, rx_p) = mpsc::channel();
+                            sl_p.stdout = Some(OutputStreamSlot::pending(rx_p));
+                            let mut g = inner_p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                            g.on_poll_leader = Some(Box::new(move || {
+                                drop(tx_p.send(StreamChunk::Err(io::Error::other("post-exit-stream-err"))));
+                            }));
+                        }
+                        1 => {
+                            // Deadline reached right when leader exits!
+                            let c_cb = Arc::clone(&c_p);
+                            let mut g = inner_p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                            g.on_poll_leader = Some(Box::new(move || { let _ = c_cb.advance(core::time::Duration::from_millis(200)); }));
+                        }
+                        2 => {
+                            // Deadline reached during terminate!
+                            let c_cb = Arc::clone(&c_p);
+                            let mut g = inner_p.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                            g.on_try_wait = Some(Box::new(move || { let _ = c_cb.advance(core::time::Duration::from_millis(200)); }));
+                        }
+                        3 => {
+                            // Unresolved stdin after post-exit grace!
+                            let (_stx, srx) = mpsc::channel::<io::Result<()>>();
+                            sl_p.stdin = Some(ChildStdinStream::pending(srx).into_slot());
+                            let mut mp_p = make_managed(ch_p, Arc::clone(&c_p), 500, sl_p);
+                            if let ManagedLifecycle::Active(a) = &mut mp_p.lifecycle {
+                                a.exited_at = Some(MonotonicInstant::ZERO);
+                            }
+                            prop_assert_eq!(mp_p.try_wait().ok(), Some(None)); // within grace
+                            let _ = c_p.advance(core::time::Duration::from_millis(100));
+                            prop_assert!(mp_p.try_wait().is_err()); // unresolved stdin error!
+                            continue;
+                        }
+                        _ => {
+                            // Incomplete stdout (no LeaderOutputRead) after post-exit grace!
+                            let (_otx, orx) = mpsc::channel();
+                            sl_p.stdout = Some(OutputStreamSlot::pending(orx));
+                            let mut mp_p = make_managed(ch_p, Arc::clone(&c_p), 500, sl_p);
+                            if let ManagedLifecycle::Active(a) = &mut mp_p.lifecycle {
+                                a.exited_at = Some(MonotonicInstant::ZERO);
+                            }
+                            let _ = c_p.advance(core::time::Duration::from_millis(100));
+                            prop_assert!(matches!(mp_p.try_wait(), Err(ProcessError::IncompleteOutput(_))), "incomplete stdout rejected");
+                            continue;
+                        }
+                    }
+                    let mut mp_p = make_managed(ch_p, Arc::clone(&c_p), 100, sl_p);
+                    prop_assert!(mp_p.try_wait().is_err());
+                }
+            }
+
+            // 7. confirm_managed_abort, drive_managed_to_completion*, cleanup_managed_on_init_error!
+            {
+                let c_d = Arc::new(ManualClock::new());
+                // confirm_managed_abort: already inactive, resolves on poll_stop_status, resolves on poll_stop_status_after_kill_exhaustion, and exhausts all retries!
+                let (ch0, _) = ScriptedManagedChild::new();
+                let mut mp0 = make_managed(ch0, Arc::clone(&c_d), 1_000, StreamSlots::empty());
+                prop_assert!(mp0.abort().is_ok());
+                prop_assert!(confirm_managed_abort(&mut mp0, None).is_ok());
+
+                // Resolves via poll_stop_status when abort fails once!
+                let (ch1, inner1) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner1.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.kill_group.push_back(Err(io::Error::other("kg")));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                    g.try_wait.push_back(Ok(Some(exit)));
+                }
+                let mut mp1 = make_managed(ch1, Arc::clone(&c_d), 1_000, StreamSlots::empty());
+                prop_assert!(confirm_managed_abort(&mut mp1, None).is_ok());
+
+                // Exhausts retries -> Err & cleanup_managed_on_init_error returns UnconfirmedTermination!
+                let (ch2, inner2) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for _ in 0..=(MAX_SYNC_CLEANUP_RETRIES + 2) {
+                        g.kill_group.push_back(Err(io::Error::new(io::ErrorKind::PermissionDenied, "eperm")));
+                        g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                    }
+                }
+                let mut mp2 = make_managed(ch2, Arc::clone(&c_d), 1_000, StreamSlots::empty());
+                let init_err = cleanup_managed_on_init_error(&mut mp2, &io::Error::other("init"));
+                prop_assert!(matches!(init_err, ProcessError::UnconfirmedTermination(_)), "exhausted init cleanup is UnconfirmedTermination");
+
+                // drive_managed_to_completion_uncancellable (>8 yields -> sleep -> succeeds) + drive_managed_to_completion (cancelled + active error with & without deadline hit + inactive error)!
+                let (ch3, inner3) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner3.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for _ in 0..10 {
+                        g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                    }
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                }
+                let mut mp3 = make_managed(ch3, Arc::clone(&c_d), 5_000, StreamSlots::empty());
+                mp3.leader_probe_interval_ms = 0;
+                prop_assert!(drive_managed_to_completion_uncancellable(&mut mp3).is_ok());
+
+                let (ch4, _) = ScriptedManagedChild::new();
+                let mut mp4 = make_managed(ch4, Arc::clone(&c_d), 5_000, StreamSlots::empty());
+                let c_true = AtomicBool::new(true);
+                prop_assert_eq!(drive_managed_to_completion(&mut mp4, Some(&c_true)), Ok(None));
+                let (ch4_ok, inner4_ok) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner4_ok.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                }
+                let mut mp4_ok = make_managed(ch4_ok, Arc::clone(&c_d), 5_000, StreamSlots::empty());
+                mp4_ok.leader_probe_interval_ms = 0;
+                prop_assert!(drive_managed_to_completion(&mut mp4_ok, None).ok().flatten().is_some());
+
+                // drive_managed_to_completion cancelled when confirm_managed_abort fails + drive_managed_to_completion_uncancellable Err + drive_managed_step when !managed.is_active()!
+                let (ch_ce, inner_ce) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner_ce.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for _ in 0..=(MAX_SYNC_CLEANUP_RETRIES + 2) {
+                        g.kill_group.push_back(Err(io::Error::other("kg")));
+                        g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                    }
+                }
+                let mut mp_ce = make_managed(ch_ce, Arc::clone(&c_d), 5_000, StreamSlots::empty());
+                prop_assert!(drive_managed_to_completion(&mut mp_ce, Some(&c_true)).is_err());
+
+                // Stream error aborts & transitions to Confirmed (!is_active), hitting drive_managed_step !managed.is_active() AND uncancellable Err?
+                let (ch_inact, _) = ScriptedManagedChild::new();
+                let mut sl_inact = StreamSlots::empty();
+                sl_inact.stdout = Some(OutputStreamSlot::ready_err("boom".to_owned()));
+                let mut mp_inact = make_managed(ch_inact, Arc::clone(&c_d), 5_000, sl_inact);
+                prop_assert!(drive_managed_to_completion_uncancellable(&mut mp_inact).is_err());
+
+                // Error while active: hit_deadline = false vs true!
+                for advance_past in [false, true] {
+                    let c_e = Arc::new(ManualClock::new());
+                    let (ch_e, inner_e) = ScriptedManagedChild::new();
+                    {
+                        let c_cb = Arc::clone(&c_e);
+                        let mut g = inner_e.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.poll_leader.push_back(Err(io::Error::other("pl")));
+                        if advance_past {
+                            g.on_poll_leader = Some(Box::new(move || { let _ = c_cb.advance(core::time::Duration::from_millis(500)); }));
+                        }
+                    }
+                    let mut mp_e = make_managed(ch_e, Arc::clone(&c_e), 100, StreamSlots::empty());
+                    let res = drive_managed_to_completion(&mut mp_e, None);
+                    if advance_past {
+                        prop_assert!(matches!(res, Err(ProcessError::TimedOut { .. })), "hit_deadline converts error to TimedOut");
+                    } else {
+                        prop_assert!(matches!(res, Err(ProcessError::IoFailed(_))), "active error preserved");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn std_and_threaded_process_runners_enforce_containment_and_cancellation_contracts(
+            msg in "[a-z0-9]{1,8}",
+        ) {
+            let Ok(sh_prog) = ProgramName::try_new("/bin/sh".to_owned()) else {
+                return Err(TestCaseError::fail("/bin/sh program name must validate"));
+            };
+            let Ok(sh_args) = CommandArgs::try_new(vec!["-c".to_owned(), "cat".to_owned()]) else {
+                return Err(TestCaseError::fail("cat args must validate"));
+            };
+            let Ok(sh_stdin) = CommandStdin::try_new(msg.clone()) else {
+                return Err(TestCaseError::fail("stdin must validate"));
+            };
+            let cat_spec = CommandSpec {
+                program: sh_prog,
+                args: sh_args,
+                stdin: sh_stdin,
+                working_dir: None,
+            };
+
+            // 1. Real StdProcessRunner + OsProcessControl + OsManagedChild contracts!
+            let mut os_runner = StdProcessRunner::new()
+                .with_timeout(CliTimeoutSecs::const_new::<5>())
+                .with_env_policy(ChildEnvPolicy::minimal());
+            prop_assert_eq!(os_runner.timeout(), CliTimeoutSecs::const_new::<5>());
+            prop_assert_eq!(os_runner.env_policy(), &ChildEnvPolicy::minimal());
+            prop_assert_eq!(ProcessRunner::max_timeout(&os_runner), Some(CliTimeoutSecs::const_new::<5>()));
+            prop_assert_eq!(os_runner.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            let _ = os_runner.clock();
+            let _ = os_runner.control();
+            let _ = os_runner.control_mut();
+            drop(StdProcessRunner::with_clock_and_timeout(SystemClock::new(), CliTimeoutSecs::const_new::<5>()));
+            let detected = StdProcessRunner::with_detected_containment(SystemClock::new());
+            let _ = detected.containment_tier();
+
+            // with_containment_root / with_containment_root_and_probe (Some + probe true/false, None) + probe_full_containment!
+            if let Ok(fake_root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote-test".to_owned()) {
+                let ctrl_cg = OsProcessControl::with_cgroup_v2_root(fake_root.clone());
+                prop_assert_eq!(ctrl_cg.cgroup_v2_root(), Some(&fake_root));
+                let r_t = StdProcessRunner::with_containment_root_and_probe(SystemClock::new(), Some(fake_root.clone()), |_| true);
+                prop_assert_eq!(r_t.control().cgroup_v2_root(), Some(&fake_root));
+                let r_f = StdProcessRunner::with_containment_root_and_probe(SystemClock::new(), Some(fake_root.clone()), |_| false);
+                prop_assert_eq!(r_f.control().cgroup_v2_root(), None);
+                drop(StdProcessRunner::with_containment_root(SystemClock::new(), Some(fake_root)));
+            }
+            let mut fake_probe_runner = FakeProcessRunner::new();
+            fake_probe_runner.push_output(
+                ProcessOutput::new(ProcessExit::SUCCESS, "", "").with_containment_tier(ContainmentTier::FullContainment),
+            );
+            fake_probe_runner.push_output(
+                ProcessOutput::new(ProcessExit::Signaled, "", "").with_containment_tier(ContainmentTier::FullContainment),
+            );
+            prop_assert!(probe_full_containment(&mut fake_probe_runner));
+            prop_assert!(!probe_full_containment(&mut fake_probe_runner));
+            prop_assert!(parse_child_posix_pid(0).is_err());
+
+            // Real OS run + run_cancellable + spawn + Debug + observed_output_bytes + adopt_orphan_on_drop + OsManagedChild::probe_group_has_only_zombies!
+            let run_out = os_runner.run(&cat_spec);
+            prop_assert!(run_out.is_ok());
+            if let Ok(out) = run_out {
+                prop_assert_eq!(out.stdout, msg);
+            }
+            let c_false = AtomicBool::new(false);
+            let c_true = AtomicBool::new(true);
+            let t3 = CliTimeoutSecs::const_new::<3>();
+            let t10 = CliTimeoutSecs::const_new::<10>();
+            prop_assert!(os_runner.run_with_timeout(&cat_spec, t3).is_ok());
+            prop_assert!(os_runner.run_with_timeout(&cat_spec, t10).is_ok());
+            prop_assert!(os_runner.run_cancellable(&cat_spec, &c_false).ok().flatten().is_some());
+            prop_assert_eq!(os_runner.run_cancellable(&cat_spec, &c_true), Ok(None));
+            prop_assert!(os_runner.run_cancellable_with_timeout(&cat_spec, t3, &c_false).ok().flatten().is_some());
+            prop_assert!(os_runner.run_cancellable_with_timeout(&cat_spec, t10, &c_false).ok().flatten().is_some());
+            prop_assert!(os_runner.run_with_budget(&cat_spec, t3, 0).is_err());
+
+            if let Ok(mut spawned) = os_runner.spawn(&cat_spec) {
+                let sdbg = format!("{spawned:?}");
+                prop_assert!(sdbg.contains("StdSpawnedProcess"));
+                let _ = spawned.observed_output_bytes();
+                let _ = spawned.adopt_orphan_on_drop();
+                prop_assert!(spawned.kill().is_ok());
+                // Calling adopt_orphan_on_drop() after kill covers ManagedLifecycle::as_active() -> None!
+                prop_assert!(!spawned.adopt_orphan_on_drop());
+            }
+            // Drop an active StdSpawnedProcess cleanly (covers abort_or_adopt_on_drop Ok path)!
+            if let Ok(active_drop) = os_runner.spawn(&cat_spec) {
+                drop(active_drop);
+            }
+            // OsProcessControl::spawn_child error (missing binary) + run_with_env_policy zero budget!
+            if let Ok(missing_prog) = ProgramName::try_new("/nonexistent/symbiote-missing-os".to_owned()) {
+                let mspec = CommandSpec { program: missing_prog, ..cat_spec.clone() };
+                prop_assert!(os_runner.run(&mspec).is_err());
+            }
+            prop_assert!(os_runner.run_with_env_policy(&cat_spec, &ChildEnvPolicy::minimal(), Some(t3), Some(0), None).is_err());
+            if let Ok(mut spawned_t) = os_runner.spawn_with_timeout(&cat_spec, t3) {
+                prop_assert!(spawned_t.kill().is_ok());
+            }
+            if let Ok(mut spawned_b) = os_runner.spawn_with_budget(&cat_spec, t3, 3_000) {
+                prop_assert!(spawned_b.kill().is_ok());
+            }
+            prop_assert!(os_runner.spawn_with_budget(&cat_spec, t3, 0).is_err());
+            prop_assert_eq!(ProcessSpawner::max_timeout(&os_runner), Some(CliTimeoutSecs::const_new::<5>()));
+
+            // OsProcessControl start_stdin/stdout/stderr when pipes are None or stdin is empty + Debug on OsManagedChild + probe_group_has_only_zombies!
+            let mut os_ctrl = OsProcessControl::new();
+            let empty_spec = CommandSpec { stdin: CommandStdin::empty(), ..cat_spec.clone() };
+            if let Ok(mut mc) = os_ctrl.spawn_child(&empty_spec, &ChildEnvPolicy::minimal()) {
+                let mdbg = format!("{mc:?}");
+                prop_assert!(mdbg.contains("OsManagedChild"));
+                prop_assert!(os_ctrl.start_stdin(&mut mc, &CommandStdin::empty()).ok().flatten().is_none());
+                prop_assert!(os_ctrl.start_stdin(&mut mc, &cat_spec.stdin).ok().flatten().is_none());
+                prop_assert!(os_ctrl.start_stdout(&mut mc).ok().flatten().is_some());
+                prop_assert!(os_ctrl.start_stdout(&mut mc).ok().flatten().is_none());
+                prop_assert!(os_ctrl.start_stderr(&mut mc).ok().flatten().is_some());
+                prop_assert!(os_ctrl.start_stderr(&mut mc).ok().flatten().is_none());
+                drop(mc.probe_group_has_only_zombies());
+                drop(mc.kill_process_group());
+                drop(mc.try_wait_exit());
+                drop(mc.probe_reaped_group_absent());
+                drop(mc.finalize_containment());
+            }
+
+            // 2. StdProcessRunner with ScriptedControl: spawn_child Err, start_stdin/stdout/stderr Err (confirmed & unconfirmed init abort),
+            //    finish_drive_error (active vs inactive), adopt_failure_stop_handle, Orphan impls on BoxedSpawnedProcess & ManagedProcess, abort_or_adopt_on_drop!
+            let sclock = Arc::new(ManualClock::new());
+            let mut sctrl = ScriptedControl::new();
+            sctrl.spawn_queue.push_back(Err(io::Error::other("spawn-fail")));
+            // Second spawn: start_stdin fails, abort succeeds
+            sctrl.spawn_queue.push_back(Ok(ScriptedManagedChild::new().0));
+            sctrl.stdin_res.push_back(Err(io::Error::other("stdin-fail")));
+            // Third spawn: start_stdout fails, abort fails -> unconfirmed stop handle
+            let (ch_u, inner_u) = ScriptedManagedChild::new();
+            {
+                let mut g = inner_u.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for _ in 0..=(MAX_SYNC_CLEANUP_RETRIES + 2) {
+                    g.kill_group.push_back(Err(io::Error::other("kg")));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                }
+            }
+            sctrl.spawn_queue.push_back(Ok(ch_u));
+            sctrl.stdin_res.push_back(Ok(None));
+            sctrl.stdout_res.push_back(Err(io::Error::other("stdout-fail")));
+            // Fourth spawn: start_stderr fails
+            sctrl.spawn_queue.push_back(Ok(ScriptedManagedChild::new().0));
+            sctrl.stdin_res.push_back(Ok(None));
+            sctrl.stdout_res.push_back(Ok(None));
+            sctrl.stderr_res.push_back(Err(io::Error::other("stderr-fail")));
+            // Fifth spawn: active drive error -> finish_drive_error(active = true)
+            let (ch_d, inner_d) = ScriptedManagedChild::new();
+            {
+                let mut g = inner_d.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.poll_leader.push_back(Err(io::Error::other("pl")));
+                for _ in 0..=(MAX_SYNC_CLEANUP_RETRIES + 2) {
+                    g.kill_group.push_back(Err(io::Error::other("kg")));
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                }
+            }
+            sctrl.spawn_queue.push_back(Ok(ch_d));
+            sctrl.stdin_res.push_back(Ok(None));
+            sctrl.stdout_res.push_back(Ok(None));
+            sctrl.stderr_res.push_back(Ok(None));
+            // Sixth spawn: run_with_budget drive error where handle becomes inactive (covers finish_drive_error active=false + run_with_budget map_err)!
+            let (ch_f, _) = ScriptedManagedChild::new();
+            sctrl.spawn_queue.push_back(Ok(ch_f));
+            sctrl.stdin_res.push_back(Ok(Some(ChildStdinStream::ready(Err(io::Error::other("stdin-drive-err"))))));
+            sctrl.stdout_res.push_back(Ok(None));
+            sctrl.stderr_res.push_back(Ok(None));
+            // Seventh spawn: drop active handle where abort fails and adopt_orphan_on_drop=true (covers abort_or_adopt_on_drop adopt_orphan path, and next abort succeeds so orphan cleans up immediately)!
+            let (ch_ad, inner_ad) = ScriptedManagedChild::new();
+            {
+                let mut g = inner_ad.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.adopt_on_drop = true;
+                g.kill_group.push_back(Err(io::Error::other("kg-drop")));
+                g.kill_group.push_back(Ok(GroupKillOutcome::Signaled));
+            }
+            sctrl.spawn_queue.push_back(Ok(ch_ad));
+            sctrl.stdin_res.push_back(Ok(None));
+            sctrl.stdout_res.push_back(Ok(None));
+            sctrl.stderr_res.push_back(Ok(None));
+            // Eighth spawn: drop active handle where abort SUCCEEDS (same ScriptedManagedChild instantiation hits both arms of L878)!
+            sctrl.spawn_queue.push_back(Ok(ScriptedManagedChild::new().0));
+            sctrl.stdin_res.push_back(Ok(None));
+            sctrl.stdout_res.push_back(Ok(None));
+            sctrl.stderr_res.push_back(Ok(None));
+            // Ninth spawn: run_with_env_policy succeeding with Some(out) on ScriptedControl!
+            let (ch_ok_env, inner_ok_env) = ScriptedManagedChild::new();
+            inner_ok_env.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+            sctrl.spawn_queue.push_back(Ok(ch_ok_env));
+            sctrl.stdin_res.push_back(Ok(None));
+            sctrl.stdout_res.push_back(Ok(None));
+            sctrl.stderr_res.push_back(Ok(None));
+
+            let mut srunner = StdProcessRunner::with_clock_control_and_timeout(
+                Arc::clone(&sclock),
+                sctrl,
+                CliTimeoutSecs::const_new::<5>(),
+            );
+            prop_assert!(matches!(srunner.spawn(&cat_spec), Err(ProcessError::SpawnFailed { .. })), "spawn_child Err maps to SpawnFailed");
+            prop_assert!(srunner.spawn(&cat_spec).is_err());
+            let unconf_init = srunner.spawn_with_stop_handle(&cat_spec, None, None);
+            prop_assert!(matches!(unconf_init, Err(ProcessFailure::Unconfirmed { .. })), "unconfirmed init returns stop handle");
+            if let Err(fail) = unconf_init {
+                drop(adopt_failure_stop_handle(fail));
+            }
+            prop_assert!(srunner.spawn(&cat_spec).is_err());
+            let unconf_drive = srunner.run_with_stop_handle(&cat_spec, None, None, None);
+            prop_assert!(matches!(unconf_drive, Err(ProcessFailure::Unconfirmed { .. })), "active drive failure returns stop handle");
+            prop_assert!(srunner.run_with_budget(&cat_spec, t3, 3_000).is_err());
+            if let Ok(drop_adopt_h) = srunner.spawn(&cat_spec) {
+                drop(drop_adopt_h);
+            }
+            if let Ok(drop_ok_h) = srunner.spawn(&cat_spec) {
+                drop(drop_ok_h);
+            }
+            // Same ScriptedControl instantiation covers all run_with_env_policy & spawn_and_clamp_budget branches!
+            prop_assert!(matches!(
+                srunner.run_with_env_policy(&cat_spec, &ChildEnvPolicy::minimal(), None, None, Some(&c_true)),
+                Ok(None)
+            ), "pre-cancelled returns Ok(None)");
+            prop_assert!(srunner.run_with_env_policy(&cat_spec, &ChildEnvPolicy::minimal(), Some(t3), Some(0), None).is_err());
+            prop_assert!(srunner.run_with_env_policy(&cat_spec, &ChildEnvPolicy::minimal(), Some(t3), Some(3_000), None).ok().flatten().is_some());
+
+            // Orphan impls on BoxedSpawnedProcess and ManagedProcess<ScriptedManagedChild, SystemClock>!
+            let mut boxed_o = BoxedSpawnedProcess::new(Box::new(ScriptedStopHandle {
+                kill_res: VecDeque::from([Ok(()), Ok(())]),
+                poll_res: VecDeque::from([ProcessStopStatus::Inconclusive]),
+                exhaust_res: VecDeque::from([ProcessStopStatus::ConfirmedStopped(
+                    ConfirmedTermination::from_reaped_group(ContainmentTier::ProcessGroupOnly, SessionEscapeStatus::UnverifiedProcessGroupOnly),
+                )]),
+                adopt: false,
+            }));
+            prop_assert!(!boxed_o.needs_cleanup());
+            prop_assert!(!boxed_o.try_confirm_stopped(FailedTries::Few));
+            prop_assert!(boxed_o.try_confirm_stopped(FailedTries::Many));
+
+            let (ch_o, inner_o) = ScriptedManagedChild::new();
+            {
+                let mut g = inner_o.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.kill_group.push_back(Err(io::Error::other("kg")));
+                g.poll_leader.push_back(Ok(LeaderPollStatus::Running));
+                g.kill_group.push_back(Ok(GroupKillOutcome::Signaled));
+            }
+            let mut mp_o = ManagedProcess {
+                lifecycle: ManagedLifecycle::Active(ActiveChild::running(ch_o)),
+                streams: StreamSlots::empty(),
+                clock: SystemClock::new(),
+                deadline: MonotonicInstant::ZERO,
+                timeout: CliTimeoutSecs::const_new::<5>(),
+                post_exit_grace_ms: 50,
+                leader_probe_interval_ms: 10,
+                last_leader_probe: None,
+            };
+            prop_assert!(!mp_o.try_confirm_stopped(FailedTries::Few));
+            prop_assert!(mp_o.try_confirm_stopped(FailedTries::Many));
+
+            // 3. ThreadedProcessSpawner & ThreadedProcessHandle contracts!
+            prop_assert_eq!(shortest_cli_limit(None, None, None), None);
+            prop_assert_eq!(shortest_cli_limit(Some(t3), None, None), Some((t3, t3.as_millis())));
+            prop_assert_eq!(shortest_cli_limit(None, Some(t3), None), Some((t3, t3.as_millis())));
+            prop_assert_eq!(shortest_cli_limit(Some(t10), Some(t3), Some(500)), Some((t3, 500)));
+            prop_assert_eq!(shortest_cli_limit(None, None, Some(250)), Some((CliTimeoutSecs::DEFAULT, 250)));
+
+            // Direct run_threaded_worker: pre-cancelled, remaining_budget_ms == 0, env_policy Some vs None, cancelled during run!
+            let wclock = Arc::new(ManualClock::new());
+            let actions = Arc::new(Mutex::new(VecDeque::new()));
+            let mut tr = ScriptedThreadedRunner { max_to: Some(t3), actions: Arc::clone(&actions) };
+            drop(run_threaded_worker(&mut tr, &cat_spec, None, None, MonotonicInstant::ZERO, wclock.as_ref(), &c_true));
+            let _ = wclock.advance(core::time::Duration::from_millis(500));
+            drop(run_threaded_worker(&mut tr, &cat_spec, None, Some((t3, 100)), MonotonicInstant::ZERO, wclock.as_ref(), &c_false));
+            actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(ThreadedAction::SetCancelAndOk(ProcessOutput::new(ProcessExit::SUCCESS, "x", "")));
+            let c_dyn = AtomicBool::new(false);
+            drop(run_threaded_worker(&mut tr, &cat_spec, Some(&ChildEnvPolicy::minimal()), Some((t3, 5_000)), MonotonicInstant::ZERO, wclock.as_ref(), &c_dyn));
+            prop_assert!(c_dyn.load(AtomicOrdering::Acquire));
+
+            // ThreadedProcessSpawner::new, with_clock, runner, runner_mut, clock, max_timeout, spawn_inner_with_thread_spawner errors!
+            let mut sp_sys = ThreadedProcessSpawner::new(tr.clone());
+            prop_assert_eq!(sp_sys.max_timeout(), Some(t3));
+            let _ = sp_sys.runner();
+            let _ = sp_sys.runner_mut();
+            let _ = sp_sys.clock();
+
+            let mut sp = ThreadedProcessSpawner::with_clock(tr, Arc::clone(&wclock));
+            prop_assert!(sp.spawn_inner_with_thread_spawner(&cat_spec, None, None, None, None, &mut |_| Err(io::Error::other("t1"))).is_err());
+            let mut spawn_n = 0usize;
+            let second_spawn_err = sp.spawn_inner_with_thread_spawner(&cat_spec, None, None, None, None, &mut |task| {
+                spawn_n += 1;
+                if spawn_n == 1 {
+                    std::thread::Builder::new().spawn(task)
+                } else {
+                    Err(io::Error::other("t2"))
+                }
+            });
+            prop_assert!(second_spawn_err.is_err());
+
+            // spawn, spawn_with_timeout, spawn_with_budget, spawn_with_stop_handle, spawn_with_env_policy, spawn_with_join_signal!
+            let (jtx, jrx) = mpsc::sync_channel(1);
+            actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(ThreadedAction::Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "ok", ""))));
+            if let Ok(mut h) = sp.spawn_with_join_signal(&cat_spec, None, None, None, jtx) {
+                let hdbg = format!("{h:?}");
+                prop_assert!(hdbg.contains("ThreadedProcessHandle"));
+                let _ = jrx.recv();
+                prop_assert!(h.try_wait().ok().flatten().is_some());
+                prop_assert!(h.try_wait().is_err()); // already completed
+                prop_assert!(h.kill().is_ok()); // already stopped
+                prop_assert!(!h.adopt_orphan_on_drop());
+                prop_assert!(h.retain_resource(Box::new(1u8)).is_some()); // stopped rejects resource
+            }
+            for call_kind in 0u8..5 {
+                let h_res = match call_kind {
+                    0 => sp.spawn(&cat_spec),
+                    1 => sp.spawn_with_timeout(&cat_spec, t3),
+                    2 => sp.spawn_with_budget(&cat_spec, t3, 2_000),
+                    3 => sp.spawn_with_stop_handle(&cat_spec, None, None).map_err(adopt_failure_stop_handle),
+                    _ => sp.spawn_with_env_policy(&cat_spec, &ChildEnvPolicy::minimal(), None, None).map_err(adopt_failure_stop_handle),
+                };
+                prop_assert!(h_res.is_ok());
+            }
+
+            // Worker returning Ok(None) (exited without output), Worker panicking (Unconfirmed without stop handle),
+            // Worker blocking (Running -> try_wait None, kill Err, poll StillRunning, adopt_orphan_on_drop true, retain_resource empty & full),
+            // Worker returning Unconfirmed with stop handle (kill Err, kill poll Inconclusive, kill poll ConfirmedWithOutput, poll_stop_status & after_kill_exhaustion)!
+            let (jtx_n, jrx_n) = mpsc::sync_channel(1);
+            actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(ThreadedAction::Ok(None));
+            if let Ok(mut hn) = sp.spawn_with_join_signal(&cat_spec, None, None, None, jtx_n) {
+                let _ = jrx_n.recv();
+                prop_assert!(hn.try_wait().is_err()); // worker exited without output
+            }
+
+            let (jtx_p, jrx_p) = mpsc::sync_channel(1);
+            actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(ThreadedAction::Panic);
+            if let Ok(mut hp) = sp.spawn_with_join_signal(&cat_spec, None, None, None, jtx_p) {
+                let _ = jrx_p.recv();
+                prop_assert!(matches!(hp.kill(), Err(ProcessError::UnconfirmedTermination(_))), "panicked worker has no stop handle");
+                prop_assert_eq!(hp.poll_stop_status(), ProcessStopStatus::Inconclusive);
+                prop_assert!(hp.try_wait().is_err());
+                prop_assert!(hp.try_wait().is_err()); // second call falls back to UnconfirmedTermination
+            }
+
+            let (etx, erx) = mpsc::sync_channel(1);
+            let (rtx, rrx) = mpsc::sync_channel(1);
+            let (jtx_b, jrx_b) = mpsc::sync_channel(1);
+            actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(ThreadedAction::BlockThenOk {
+                entered: etx,
+                release: rrx,
+                out: Some(ProcessOutput::new(ProcessExit::SUCCESS, "done", "")),
+            });
+            if let Ok(mut hb) = sp.spawn_with_join_signal(&cat_spec, None, None, None, jtx_b) {
+                let _ = erx.recv();
+                prop_assert_eq!(hb.try_wait().ok(), Some(None));
+                prop_assert_eq!(hb.poll_stop_status(), ProcessStopStatus::StillRunning);
+                prop_assert!(hb.adopt_orphan_on_drop());
+                prop_assert!(hb.retain_resource(Box::new(1u8)).is_none());
+                prop_assert!(hb.retain_resource(Box::new(2u8)).is_some()); // already occupied
+                prop_assert!(hb.kill().is_err()); // running cooperative cancel error
+                let _ = rtx.send(());
+                let _ = jrx_b.recv();
+                prop_assert!(hb.poll_stop_status().is_confirmed());
+            }
+
+            // Worker returning Unconfirmed with stop handle: exercise kill (Err, inconclusive poll, confirmed poll), poll_stop_status, poll_stop_status_after_kill_exhaustion, adopt_orphan_on_drop, retain_resource!
+            let confirmed_w = ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            );
+            let stop_h = BoxedSpawnedProcess::new(Box::new(ScriptedStopHandle {
+                kill_res: VecDeque::from([Err(ProcessError::IoFailed("kfail".to_owned())), Ok(()), Ok(())]),
+                poll_res: VecDeque::from([
+                    ProcessStopStatus::Inconclusive,
+                    ProcessStopStatus::StillRunning,
+                    ProcessStopStatus::ConfirmedWithOutput {
+                        output: ProcessOutput::new(ProcessExit::SUCCESS, "saved", ""),
+                        termination: confirmed_w,
+                    },
+                ]),
+                exhaust_res: VecDeque::from([ProcessStopStatus::Inconclusive]),
+                adopt: false,
+            }));
+            let (jtx_u, jrx_u) = mpsc::sync_channel(1);
+            actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(ThreadedAction::Err(
+                ProcessFailure::with_unconfirmed_stop(ProcessError::IoFailed("unconf".to_owned()), stop_h),
+            ));
+            if let Ok(mut hu) = sp.spawn_with_join_signal(&cat_spec, None, None, None, jtx_u) {
+                let _ = jrx_u.recv();
+                prop_assert!(hu.kill().is_err()); // stop.kill() fails
+                prop_assert!(hu.kill().is_err()); // stop.poll_stop_status() Inconclusive
+                prop_assert_eq!(hu.poll_stop_status(), ProcessStopStatus::StillRunning);
+                prop_assert_eq!(hu.poll_stop_status_after_kill_exhaustion(), ProcessStopStatus::Inconclusive);
+                prop_assert!(!hu.adopt_orphan_on_drop());
+                prop_assert!(hu.retain_resource(Box::new(7u8)).is_none());
+                prop_assert!(hu.kill().is_ok()); // stop.poll_stop_status() ConfirmedWithOutput!
+                prop_assert!(matches!(hu.poll_stop_status(), ProcessStopStatus::ConfirmedWithOutput { .. }), "confirmed output returned via poll_stop_status");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn make_prop_linux_leaf(
+        root: &CgroupV2Root,
+    ) -> io::Result<crate::cgroup::CgroupV2Leaf<crate::cgroup::OsCgroupV2Fs>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static PROP_LEAF_SEQ: AtomicU64 = AtomicU64::new(0);
+        let idx = PROP_LEAF_SEQ.fetch_add(1, Ordering::Relaxed);
+        let leaf_dir = root.as_path().join(format!("prop-leaf-{idx}"));
+        fs::create_dir_all(&leaf_dir)?;
+        fs::write(leaf_dir.join("cgroup.procs"), "")?;
+        fs::write(leaf_dir.join("cgroup.kill"), "")?;
+        Ok(crate::cgroup::CgroupV2Leaf::prepared_os_leaf_in_existing_dir(leaf_dir))
+    }
+
+    #[cfg(target_os = "linux")]
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2))]
+
+        #[test]
+        fn linux_cgroup_os_process_control_and_managed_child_enforce_containment_contracts(
+            tag in "[a-z0-9]{1,6}",
+        ) {
+            let base = std::env::temp_dir().join(format!("symbiote-prop-linux-cg-{}-{tag}", std::process::id()));
+            drop(fs::remove_dir_all(&base));
+            let ready_dir = base.join("ready");
+            let unready_dir = base.join("unready");
+            prop_assert!(fs::create_dir_all(&ready_dir).is_ok());
+            prop_assert!(fs::create_dir_all(&unready_dir).is_ok());
+            prop_assert!(fs::write(ready_dir.join("cgroup.procs"), "").is_ok());
+            prop_assert!(fs::write(ready_dir.join("cgroup.kill"), "").is_ok());
+
+            let (Ok(ready_root), Ok(unready_root)) = (
+                CgroupV2Root::try_new(ready_dir.to_string_lossy().as_ref()),
+                CgroupV2Root::try_new(unready_dir.to_string_lossy().as_ref()),
+            ) else {
+                return Err(TestCaseError::fail("temp cgroup roots must validate"));
+            };
+
+            let ready_ctrl = OsProcessControl::with_cgroup_v2_root(ready_root.clone());
+            prop_assert_eq!(ready_ctrl.containment_tier(), ContainmentTier::FullContainment);
+            let mut unready_ctrl = OsProcessControl::with_cgroup_v2_root(unready_root);
+            prop_assert_eq!(unready_ctrl.containment_tier(), ContainmentTier::ProcessGroupOnly);
+
+            let (Ok(sleep_prog), Ok(sleep_args)) = (
+                ProgramName::try_new("/bin/sleep".to_owned()),
+                CommandArgs::try_new(vec!["5".to_owned()]),
+            ) else {
+                return Err(TestCaseError::fail("/bin/sleep spec must validate"));
+            };
+            let sleep_spec = CommandSpec {
+                program: sleep_prog,
+                args: sleep_args,
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let policy = ChildEnvPolicy::minimal();
+            prop_assert!(unready_ctrl.spawn_child(&sleep_spec, &policy).is_err());
+
+            if let Ok(missing_prog) = ProgramName::try_new("/nonexistent/symbiote-prop-missing-bin".to_owned()) {
+                let bad_spec = CommandSpec {
+                    program: missing_prog,
+                    args: CommandArgs::empty(),
+                    stdin: CommandStdin::empty(),
+                    working_dir: None,
+                };
+                prop_assert!(
+                    OsProcessControl::spawn_child_in_cgroup_with(
+                        &ready_root,
+                        &bad_spec,
+                        &policy,
+                        make_prop_linux_leaf,
+                    )
+                    .is_err()
+                );
+            }
+
+            if let Ok(mut managed) = OsProcessControl::spawn_child_in_cgroup_with(
+                &ready_root,
+                &sleep_spec,
+                &policy,
+                make_prop_linux_leaf,
+            ) {
+                let ldir = managed.cgroup.as_ref().map(|leaf| leaf.leaf_dir().to_path_buf());
+                prop_assert_eq!(managed.containment_tier(), ContainmentTier::FullContainment);
+                prop_assert_eq!(managed.probe_group_has_only_zombies().ok(), Some(false));
+                if let Some(ref leaf_dir) = ldir {
+                    let deadline = std::time::Instant::now() + core::time::Duration::from_secs(5);
+                    let pid_str = managed.child.id().to_string();
+                    let cmdline = format!("/proc/{pid_str}/cmdline");
+                    while std::time::Instant::now() < deadline {
+                        let wrote = fs::read_to_string(leaf_dir.join("cgroup.procs"))
+                            .is_ok_and(|s| s.trim() == pid_str);
+                        let execed = fs::read(&cmdline)
+                            .is_ok_and(|b| b.starts_with(b"/bin/sleep\0"));
+                        if wrote && execed {
+                            break;
+                        }
+                        std::thread::sleep(core::time::Duration::from_millis(5));
+                    }
+                    prop_assert!(fs::write(leaf_dir.join("cgroup.procs"), "12345\n").is_ok());
+                    prop_assert_eq!(
+                        managed.probe_group_stopped().ok(),
+                        Some(GroupProbeStatus::LiveMembersRemain)
+                    );
+                    prop_assert!(fs::write(leaf_dir.join("cgroup.procs"), "bad\n").is_ok());
+                    prop_assert!(managed.probe_group_stopped().is_err());
+                    prop_assert!(fs::write(leaf_dir.join("cgroup.procs"), "").is_ok());
+                    prop_assert_eq!(
+                        managed.probe_group_stopped().ok(),
+                        Some(GroupProbeStatus::LiveMembersRemain)
+                    );
+                }
+                prop_assert!(managed.kill_process_group().is_ok());
+                drop(managed.child.wait());
+                prop_assert_eq!(managed.probe_group_stopped().ok(), Some(GroupProbeStatus::NoLiveMembers));
+                prop_assert!(managed.finalize_containment().is_err());
+                if let Some(ref leaf_dir) = ldir {
+                    drop(fs::remove_file(leaf_dir.join("cgroup.procs")));
+                    drop(fs::remove_file(leaf_dir.join("cgroup.kill")));
+                }
+                prop_assert_eq!(managed.finalize_containment().ok(), Some(()));
+            }
+
+            if let Ok(mut err_managed) = OsProcessControl::spawn_child_in_cgroup_with(
+                &ready_root,
+                &sleep_spec,
+                &policy,
+                make_prop_linux_leaf,
+            ) {
+                if let Some(leaf_dir) = err_managed.cgroup.as_ref().map(|leaf| leaf.leaf_dir().to_path_buf()) {
+                    let deadline = std::time::Instant::now() + core::time::Duration::from_secs(5);
+                    let pid_str = err_managed.child.id().to_string();
+                    let cmdline = format!("/proc/{pid_str}/cmdline");
+                    while std::time::Instant::now() < deadline {
+                        let wrote = fs::read_to_string(leaf_dir.join("cgroup.procs"))
+                            .is_ok_and(|s| s.trim() == pid_str);
+                        let execed = fs::read(&cmdline)
+                            .is_ok_and(|b| b.starts_with(b"/bin/sleep\0"));
+                        if wrote && execed {
+                            break;
+                        }
+                        std::thread::sleep(core::time::Duration::from_millis(5));
+                    }
+                    drop(fs::remove_file(leaf_dir.join("cgroup.kill")));
+                    prop_assert!(fs::create_dir_all(leaf_dir.join("cgroup.kill")).is_ok());
+                    prop_assert!(err_managed.kill_process_group().is_err());
+                    drop(fs::remove_dir_all(leaf_dir.join("cgroup.kill")));
+                    drop(fs::remove_file(leaf_dir.join("cgroup.procs")));
+                }
+                drop(err_managed.child.kill());
+                drop(err_managed.child.wait());
+                prop_assert_eq!(err_managed.finalize_containment().ok(), Some(()));
+            }
+            drop(fs::remove_dir_all(&base));
+        }
+    }
+}

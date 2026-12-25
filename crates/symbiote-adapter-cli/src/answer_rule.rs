@@ -92,3 +92,7 @@ impl RefusedAnswer {
 #[cfg(test)]
 #[path = "../tests/unit/answer_rule.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/answer_rule.rs"]
+mod proptests;

@@ -241,3 +241,7 @@ fn wait_for_with(
 #[cfg(test)]
 #[path = "../../tests/unit/helper.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/helper.rs"]
+mod proptests;

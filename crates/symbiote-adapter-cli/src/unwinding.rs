@@ -14,3 +14,7 @@ fn drop_payload(payload: Box<dyn Any + Send>) {
         core::mem::forget(second);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/property/unwinding.rs"]
+mod proptests;
