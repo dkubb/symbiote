@@ -2113,6 +2113,7 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
 
     let ok_handlers = super::CommandHandlers {
         check: ok_path,
+        isolated_check: ok_path,
         fmt_check: ok_path,
         lint: ok_path,
         test: ok_path,
@@ -2138,8 +2139,8 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
     // Verify every `?` short-circuit inside `TaskCommand::Ci`.
     let ci_fail_variants = [
         super::CommandHandlers { fmt_check: fail_path, ..ok_handlers },
-        super::CommandHandlers { check: fail_path, ..ok_handlers },
         super::CommandHandlers { lint: fail_path, ..ok_handlers },
+        super::CommandHandlers { isolated_check: fail_path, ..ok_handlers },
         super::CommandHandlers { test: fail_path, ..ok_handlers },
         super::CommandHandlers { docs: fail_path, ..ok_handlers },
         super::CommandHandlers { doc_build: fail_path, ..ok_handlers },

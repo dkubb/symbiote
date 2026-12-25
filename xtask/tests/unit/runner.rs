@@ -7,8 +7,9 @@ use super::{
     collect_manifest_feature_flags, discover_isolated_lib_feature_checks,
     discover_isolated_schemars_test_packages, discover_unified_check_features, has_library_crates,
     plan_test_invocations, read_manifest_file, resolve_rti_mutants_bin, rti_env_vars, run_check,
-    run_check_with, run_deny, run_doc_build, run_docs, run_fmt_check, run_fmt_check_with, run_lint,
-    run_lint_with, run_rti, run_rti_with, run_status, run_test, run_test_with,
+    run_check_with, run_deny, run_doc_build, run_docs, run_fmt_check, run_fmt_check_with,
+    run_isolated_check, run_isolated_check_with, run_lint, run_lint_with, run_rti, run_rti_with,
+    run_status, run_test, run_test_with,
 };
 
 static RUNNER_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -111,6 +112,8 @@ fn run_status_and_public_wrappers_handle_spawn_and_exit_errors() -> Result<(), S
     // Nonexistent working directory fails spawn cleanly without executing real tools.
     let missing = Path::new("/nonexistent/symbiote-runner-missing-cwd");
     assert!(run_check(missing).is_err());
+    // Library discovery is skipped when the directory is absent, so nothing is spawned.
+    assert_eq!(run_isolated_check(missing), Ok(()));
     assert!(run_fmt_check(missing).is_err());
     assert!(run_lint(missing).is_err());
     assert!(run_test(missing).is_err());
@@ -170,6 +173,19 @@ fn run_rti_fmt_check_lint_and_test_with_record_and_propagate_failures() -> Resul
     for step in 1..=5 {
         assert!(run_check_with(&dir.path, &mut fail_on_call_runner(Some(step))).is_err());
     }
+
+    // `run_isolated_check_with` type-checks one feature at a time and nothing else.
+    let mut isolated = Vec::new();
+    assert_eq!(
+        run_isolated_check_with(&dir.path, &mut |_, _, args, _| {
+            isolated.push(args.join(" "));
+            Ok(())
+        }),
+        Ok(())
+    );
+    assert_ne!(isolated, Vec::<String>::new());
+    assert!(isolated.iter().all(|cmd| cmd.contains("--lib --no-default-features --features")));
+    assert!(run_isolated_check_with(&dir.path, &mut fail_on_call_runner(Some(1))).is_err());
 
     // `run_lint_with` ok + failure.
     assert_eq!(run_lint_with(&dir.path, &mut fail_on_call_runner(None)), Ok(()));

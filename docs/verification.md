@@ -67,6 +67,9 @@ or specialized mirror, bridged to runtime code via tests and DST).
     `cfg!(...)`, and conditional `ignore`). `cargo xtask lint` type-checks the
     default-feature build, and `cargo xtask coverage` runs its tests except
     doctests.
+- **No repeated type-checks in `ci`:** `cargo xtask ci` relies on `lint` to
+    type-check the default, unified, and `xtask` builds, and adds only the
+    isolated single-feature checks from `cargo xtask check`.
 - **Coverage suites:** `cargo xtask coverage` runs
     `cargo llvm-cov nextest --workspace --all-targets --branch --no-report`
     under the pinned nightly toolchain (`nightly-2026-12-09`) with default

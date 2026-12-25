@@ -121,6 +121,25 @@ fn run_check_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), Stri
             &[],
         )?;
     }
+    run_isolated_check_with(repo_root, runner)?;
+    runner(
+        repo_root,
+        "cargo",
+        &["check", "--manifest-path", "xtask/Cargo.toml", "--all-targets"],
+        &[],
+    )
+}
+
+/// Type-check each library with one optional feature at a time.
+///
+/// `cargo xtask ci` runs only this part of `check`: `lint` already type-checks
+/// the default, unified, and `xtask` builds, and Clippy cannot reuse the
+/// workspace artifacts that `cargo check` produces.
+pub(crate) fn run_isolated_check(repo_root: &Path) -> Result<(), String> {
+    run_isolated_check_with(repo_root, &mut run_status)
+}
+
+fn run_isolated_check_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), String> {
     for (package, feature) in discover_isolated_lib_feature_checks(repo_root)? {
         runner(
             repo_root,
@@ -129,12 +148,7 @@ fn run_check_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), Stri
             &[],
         )?;
     }
-    runner(
-        repo_root,
-        "cargo",
-        &["check", "--manifest-path", "xtask/Cargo.toml", "--all-targets"],
-        &[],
-    )
+    Ok(())
 }
 
 pub(crate) fn discover_package_dirs(repo_root: &Path) -> Result<Vec<PathBuf>, String> {

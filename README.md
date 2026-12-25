@@ -84,8 +84,9 @@ organized into tiered verification commands:
         Tier 0 isolation, Verus zero-escape hygiene, port parity, Gherkin tag
         parity, plan/archive provenance, and documentation path checks.
 - **PR and milestone gates:**
-    - `cargo xtask ci` — run `fmt-check`, `check`, `lint`, `test`, `docs`,
-        `doc-build`, `verify`, `commit-msg`, and `verus`.
+    - `cargo xtask ci` — run `fmt-check`, `lint`, the isolated feature builds
+        from `check`, `test`, `docs`, `doc-build`, `verify`, `commit-msg`, and
+        `verus`.
     - `cargo xtask verus` — run Verus formal verification across all 14
         verified packages with per-package verified-obligation minimum floors
         and core `ensures` snapshot checks.
