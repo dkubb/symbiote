@@ -476,3 +476,7 @@ pub(super) fn find_gherkin_implementation_leakage_in_step(step_text: &str) -> Op
 
     None
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/gherkin.rs"]
+mod proptests;

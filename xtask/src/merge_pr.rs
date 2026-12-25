@@ -984,3 +984,7 @@ fn sync_local_checkout_if_on_clean_base(
 #[cfg(test)]
 #[path = "../tests/unit/merge_pr.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/merge_pr.rs"]
+mod proptests;

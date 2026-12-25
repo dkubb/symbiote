@@ -243,3 +243,7 @@ fn normalize_relative_link_target(raw: &str) -> Option<String> {
         without_title.split('#').next().unwrap_or("").split('?').next().unwrap_or("").trim();
     if path_only.is_empty() { None } else { Some(path_only.to_owned()) }
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/skills.rs"]
+mod proptests;

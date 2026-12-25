@@ -919,3 +919,7 @@ fn run_verus_command(
 #[cfg(test)]
 #[path = "../tests/unit/verus_runner.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/verus_runner.rs"]
+mod proptests;

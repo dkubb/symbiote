@@ -675,3 +675,7 @@ fn collect_normal_dep_packages(
         out.push(pkg);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/architecture.rs"]
+mod proptests;

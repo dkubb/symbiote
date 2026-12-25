@@ -324,3 +324,7 @@ fn contains_nonempty_planned_paren(text: &str) -> bool {
         caps.get(1).is_some_and(|m| !m.as_str().trim().trim_matches('`').trim().is_empty())
     })
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/xtask_docs.rs"]
+mod proptests;

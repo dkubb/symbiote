@@ -755,3 +755,7 @@ fn inspect_workflow_yaml(workflow_yaml: &str) -> Result<BTreeSet<String>, String
 pub(super) fn find_workflow_pinning_violation(workflow_yaml: &str) -> Option<String> {
     inspect_workflow_yaml(workflow_yaml).err()
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/workflows.rs"]
+mod proptests;

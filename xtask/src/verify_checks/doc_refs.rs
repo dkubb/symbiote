@@ -233,3 +233,7 @@ fn is_line_spec_suffix(suffix: &str) -> bool {
 #[cfg(test)]
 #[path = "../../tests/unit/doc_refs.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/doc_refs.rs"]
+mod proptests;

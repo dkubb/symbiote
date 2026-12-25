@@ -450,3 +450,7 @@ pub(super) fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<CrateEntry
     }
     Ok(roots)
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/workspace.rs"]
+mod proptests;

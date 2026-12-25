@@ -428,3 +428,7 @@ pub(super) fn find_glossary_synonym_in_line(
 pub(super) const fn is_word_or_hyphen_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/glossary.rs"]
+mod proptests;

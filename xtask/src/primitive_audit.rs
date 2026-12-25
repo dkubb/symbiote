@@ -380,3 +380,7 @@ fn evaluate_gate(summary: &AuditSummary, mode: AuditMode) -> Result<(), String> 
 #[cfg(test)]
 #[path = "../tests/unit/primitive_audit.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/primitive_audit.rs"]
+mod proptests;
