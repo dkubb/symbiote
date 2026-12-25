@@ -1848,10 +1848,14 @@ tasks:
 - id: T-EFF-XTASK-PER-SUITE-COVERAGE
   title: Add reliable fixed-only and seed-0 property-only suite modes to cargo xtask coverage
   description: 'Maturity: publishable. Extend cargo xtask coverage with explicit per-suite modes for both workspace and standalone xtask: (1) fixed-only mode (unit + integration, excluding all property tests); (2) property-only mode (excluding all fixed tests) run with PROPTEST_RNG_SEED=0 and each test''s committed iteration count (keeping random seeds in normal cargo xtask test / ci runs); (3) reliable property-test selection that does not rely on the substring ''proptests'' (which falsely matches three fixed tests named tests_before_proptests_* and misses proptest! blocks in symbiote-event-log and symbiote-petri outside mod proptests). Pass cargo xtask ci, cargo xtask coverage, cargo xtask deny, and cargo xtask verify.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-DOC-PER-SUITE-COVERAGE-PREFERENCES
+  git_branch: dkubb/add/xtask-per-suite-coverage
+  git_base_revision: d15085464b9bc3c672afd726d9055ce29401e3cb
+  git_head_revision: 1d6788982a7816b3445b1ac97bae7dacad36e229
+  evidence: 'Moved remaining proptest! blocks in symbiote-event-log and symbiote-petri into mod proptests; added AST-enforced check_proptest_module_isolation to xtask verify; added CoverageSuite closed set and --fixed/--property/--combined/--suite modes to cargo xtask coverage using exact nextest regex filters and PROPTEST_RNG_SEED=0 strictly for property-suite measurement; promoted per-suite modes to active in spec/PREFERENCES.md. Verified: cargo xtask coverage --fixed 100.00% 4-axis (workspace 54473/7326/56907/5776 0 missed, xtask 18224/1523/16735/4482 0 missed), cargo xtask coverage --property --report-only seed-0 baseline (workspace 79.84% R / 79.49% F / 81.26% L / 67.95% B; xtask 0.14% R / 0.32% F / 0.13% L / 0.00% B), xtask Verus 612 verified 0 errors, cargo xtask docs PASS.'
 - id: T-CI-ENFORCE-FIXED-SUITE-COVERAGE
   title: Enforce 100% 4-axis fixed-test coverage suite in CI
   description: 'Maturity: publishable. Wire the fixed-only 100.00% 4-axis coverage mode (0 missed regions, functions, lines, and branches across workspace and standalone xtask with all property tests excluded) into the required CI Coverage Gate now that fixed tests already pass at 100.00%, and update spec/PREFERENCES.md enforcement_owner accordingly. Pass cargo xtask ci, cargo xtask coverage, cargo xtask deny, and cargo xtask verify.'
