@@ -166,3 +166,7 @@ impl<'a> FreshRejection<'a> {
 #[cfg(test)]
 #[path = "../tests/unit/event_ledger.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/event_ledger.rs"]
+mod proptests;

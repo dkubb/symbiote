@@ -9334,3 +9334,55 @@ fn reopens_file_event_log_store_ignoring_torn_trailing_line() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[cfg(feature = "serde")]
+mod proptests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use proptest::prelude::*;
+    use symbiote_event_log::EventId;
+    use symbiote_runtime::{EVENT_LOG_FILE_NAME, EventLogStore as _, FileEventLogStore};
+
+    static TORN_PROP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn readonly_and_reopen_handle_any_torn_trailing_suffix(
+            seq in 1u64..=64,
+            suffix in "[a-z0-9{}\":,]{1,24}",
+        ) {
+            let id_num = TORN_PROP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "symbiote-int-torn-prop-{}-{id_num}",
+                std::process::id()
+            ));
+            let res = (|| -> Option<()> {
+                let mut store = FileEventLogStore::open(&dir).ok()?;
+                let rej_id = EventId::try_new(2, seq).ok()?;
+                store.persist_rejected(rej_id, "complete").ok()?;
+                drop(store);
+
+                let log_path = dir.join(EVENT_LOG_FILE_NAME);
+                let mut bytes = fs::read(&log_path).ok()?;
+                bytes.extend_from_slice(suffix.as_bytes());
+                fs::write(&log_path, bytes).ok()?;
+
+                let (ro_snap, health) =
+                    FileEventLogStore::load_snapshot_readonly_with_health(&dir).ok()?;
+                if !health.is_torn() || ro_snap.rejected != [rej_id] {
+                    return None;
+                }
+                let reopened = FileEventLogStore::open(&dir).ok()?;
+                if reopened.load_snapshot().ok()?.rejected != [rej_id] {
+                    return None;
+                }
+                Some(())
+            })();
+            drop(fs::remove_dir_all(&dir));
+            prop_assert_eq!(res, Some(()));
+        }
+    }
+}

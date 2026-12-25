@@ -11,17 +11,46 @@ mod in_memory_artifact_store {
         fn put_then_get_round_trips_exact_bytes_and_deduplicates(
             payload in prop::collection::vec(any::<u8>(), 0..=256)
         ) {
-            let mut store = InMemoryArtifactStore::new();
+            let mut store = InMemoryArtifactStore::default();
+            prop_assert!(store.is_empty());
             let first = store.put(&payload);
             let second = store.put(&payload);
             prop_assert_eq!(first.as_ref(), second.as_ref());
+            prop_assert!(!store.is_empty());
             prop_assert_eq!(store.len(), 1);
             if let Ok(digest) = first {
-                prop_assert_eq!(store.get(&digest), ArtifactLookup::Available(payload));
+                let avail = store.get(&digest);
+                prop_assert_eq!(avail.status(), ArtifactStatus::Available);
+                prop_assert_eq!(avail, ArtifactLookup::Available(payload.clone()));
                 store.set_status_override(digest.clone(), ArtifactStatus::TransientlyUnavailable);
+                let unavail = store.get(&digest);
+                prop_assert_eq!(unavail.status(), ArtifactStatus::TransientlyUnavailable);
                 prop_assert_eq!(
-                    store.get(&digest),
+                    unavail,
                     ArtifactLookup::Unavailable(ArtifactStatus::TransientlyUnavailable)
+                );
+                // Passing Available clears the override; clear_status_override also clears it.
+                store.set_status_override(digest.clone(), ArtifactStatus::Available);
+                prop_assert_eq!(store.get(&digest), ArtifactLookup::Available(payload.clone()));
+                store.set_status_override(digest.clone(), ArtifactStatus::Redacted);
+                store.clear_status_override(&digest);
+                prop_assert_eq!(store.get(&digest), ArtifactLookup::Available(payload.clone()));
+
+                let empty = InMemoryArtifactStore::new();
+                prop_assert_eq!(
+                    empty.get(&digest),
+                    ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
+                );
+            }
+            // Enforce configured max_bytes cap.
+            let mut tiny = InMemoryArtifactStore::with_max_bytes(payload.len().saturating_sub(1));
+            if !payload.is_empty() {
+                prop_assert_eq!(
+                    tiny.put(&payload),
+                    Err(crate::ArtifactStoreError::PayloadTooLarge {
+                        size: payload.len(),
+                        max_bytes: payload.len() - 1,
+                    })
                 );
             }
         }

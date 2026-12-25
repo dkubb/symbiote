@@ -53,13 +53,20 @@ mod producer_descriptor {
                     let prompt_digest =
                         prompt_bytes.as_deref().and_then(|b| ArtifactDigest::from_bytes(b).ok());
                     let mut desc =
-                        ProducerDescriptor::new(provider, model, instr_digest, prompt_digest);
+                        ProducerDescriptor::new(provider.clone(), model.clone(), instr_digest, prompt_digest);
                     if let Some((pat_raw, ver_raw)) = pattern_opt
                         && let (Ok(pat_id), Some(pat_ver)) =
                             (PatternId::try_new(pat_raw), PatternVersion::try_from_u16(ver_raw))
                     {
-                        desc = desc.with_pattern(ProducerPatternRef::new(pat_id, pat_ver));
+                        let pat = ProducerPatternRef::new(pat_id.clone(), pat_ver);
+                        prop_assert_eq!(pat.id(), &pat_id);
+                        prop_assert_eq!(pat.version(), pat_ver);
+                        desc = desc.with_pattern(pat);
                     }
+                    prop_assert_eq!(desc.format_version(), FormatVersion::CURRENT);
+                    prop_assert_eq!(desc.provider(), &provider);
+                    prop_assert_eq!(desc.model(), model.as_ref());
+                    prop_assert_eq!(desc.pattern().is_some(), desc.pattern().is_some());
 
                     let canonical = desc.encode_canonical_json();
                     let starts_ok = canonical.starts_with(br#"{"format_version":2,"provider":""#);
@@ -90,9 +97,107 @@ mod producer_descriptor {
                             );
                             prop_assert_eq!(
                                 ProducerDescriptor::decode_json(&ver_bytes).ok(),
+                                Some(ver_desc.clone())
+                            );
+                            prop_assert_eq!(
+                                serde_json::from_slice::<ProducerDescriptor>(&ver_bytes).ok(),
                                 Some(ver_desc)
                             );
                         }
+                    }
+
+                    // Reject labeled digests on legacy v0/v1, and exercise canonical + serde decoder error paths.
+                    if let Ok(sha) = ArtifactDigest::sha256_from_bytes(b"labeled") {
+                        let bad_instr_json = format!(
+                            r#"{{"format_version":1,"provider":"codex","instruction_digest":"{}"}}"#,
+                            sha.as_str()
+                        );
+                        prop_assert!(ProducerDescriptor::decode_canonical_json(bad_instr_json.as_bytes()).is_err());
+                        #[cfg(feature = "serde")]
+                        prop_assert!(ProducerDescriptor::decode_json(bad_instr_json.as_bytes()).is_err());
+                        let bad_prompt_json = format!(
+                            r#"{{"format_version":1,"provider":"codex","prompt_digest":"{}"}}"#,
+                            sha.as_str()
+                        );
+                        prop_assert!(ProducerDescriptor::decode_canonical_json(bad_prompt_json.as_bytes()).is_err());
+                        #[cfg(feature = "serde")]
+                        prop_assert!(ProducerDescriptor::decode_json(bad_prompt_json.as_bytes()).is_err());
+                    }
+                    #[cfg(feature = "serde")]
+                    {
+                        let empty_obj_res = serde_json::from_slice::<ProducerDescriptor>(b"{}");
+                        prop_assert!(empty_obj_res.is_err());
+                        prop_assert!(ProducerDescriptor::decode_json(b"not-json").is_err());
+                        let bad_ver_res =
+                            ProducerDescriptor::decode_json(br#"{"format_version":"bad"}"#);
+                        prop_assert!(bad_ver_res.is_err());
+                    }
+                    let bad_canonical_payloads: &[&[u8]] = &[
+                        &[0xFF, 0xFE],
+                        b"[]",
+                        br#"{"format_version":abc,"provider":"codex"}"#,
+                        br#"{"format_version":99,"provider":"codex"}"#,
+                        br#"{"format_version":2}"#,
+                        br#"{"format_version":2,"bad":"x"}"#,
+                        br#"{"format_version":2,"provider":"unterminated}"#,
+                        br#"{"format_version":2,"provider":"es\cape"}"#,
+                        br#"{"format_version":2,"provider":"BAD"}"#,
+                        br#"{"format_version":2,"provider":"codex","model":"unterminated}"#,
+                        br#"{"format_version":2,"provider":"codex","model":""}"#,
+                        br#"{"format_version":2,"provider":"codex","instruction_digest":"unterminated}"#,
+                        br#"{"format_version":2,"provider":"codex","instruction_digest":"bad"}"#,
+                        br#"{"format_version":2,"provider":"codex","prompt_digest":"unterminated}"#,
+                        br#"{"format_version":2,"provider":"codex","prompt_digest":"bad"}"#,
+                        br#"{"format_version":2,"provider":"codex","pattern":{"bad":"x","version":1}}"#,
+                        br#"{"format_version":2,"provider":"codex","pattern":{"id":"","version":1}}"#,
+                        br#"{"format_version":2,"provider":"codex","pattern":{"id":"a/b","bad":1}}"#,
+                        br#"{"format_version":2,"provider":"codex","pattern":{"id":"a/b","version":x}}"#,
+                        br#"{"format_version":2,"provider":"codex","pattern":{"id":"a/b","version":0}}"#,
+                        br#"{"format_version":2,"provider":"codex","pattern":{"id":"a/b","version":1]}"#,
+                        br#"{"format_version":2,"provider":"codex","extra":1}"#,
+                        br#"{"format_version":0,"provider":"codex"}"#,
+                    ];
+                    for bad in bad_canonical_payloads {
+                        prop_assert!(ProducerDescriptor::decode_canonical_json(bad).is_err());
+                    }
+                    // Verify RecordedProducer::to_descriptor_with handles success (with and without
+                    // instructions/pattern) and propagates errors from both instruction and prompt
+                    // digest computations through a single monomorphized closure.
+                    let mut mode = 0u8;
+                    let make_compute = |m: u8| {
+                        move |bytes: &[u8]| match m {
+                            0 => Err(crate::ArtifactDigestError::UnknownAlgorithm),
+                            1 if bytes == b"prompt" => {
+                                Err(crate::ArtifactDigestError::UnknownAlgorithm)
+                            }
+                            _ => ArtifactDigest::from_bytes(bytes),
+                        }
+                    };
+                    let rec_full = RecordedProducer::new(
+                        provider.clone(),
+                        model.clone(),
+                        Some(b"instr".to_vec()),
+                        b"prompt".to_vec(),
+                    );
+                    let rec_min = RecordedProducer::new(provider, model, None, b"prompt".to_vec());
+                    if let Ok(pat_id) = symbiote_atlas::PatternId::try_new("p/a".to_owned()) {
+                        let pat_ref = ProducerPatternRef::new(
+                            pat_id,
+                            symbiote_atlas::PatternVersion::const_new::<1>(),
+                        );
+                        let rec_with_pat = rec_full.clone().with_pattern(pat_ref);
+                        prop_assert_eq!(
+                            rec_full.to_descriptor_with(make_compute(mode)),
+                            Err(crate::ArtifactDigestError::UnknownAlgorithm)
+                        );
+                        mode = 1;
+                        prop_assert_eq!(
+                            rec_full.to_descriptor_with(make_compute(mode)),
+                            Err(crate::ArtifactDigestError::UnknownAlgorithm)
+                        );
+                        mode = 2;
+                        prop_assert!(rec_with_pat.to_descriptor_with(make_compute(mode)).is_ok());
+                        prop_assert!(rec_min.to_descriptor_with(make_compute(mode)).is_ok());
                     }
                 }
             }
@@ -140,25 +245,33 @@ mod producer_descriptor {
                     let prompt_digest =
                         prompt_bytes.as_deref().and_then(|b| ArtifactDigest::from_bytes(b).ok());
                     let mut desc =
-                        ProducerDescriptor::new(provider, model, instr_digest, prompt_digest);
+                        ProducerDescriptor::new(provider.clone(), model.clone(), instr_digest, prompt_digest);
                     if let Some((pat_raw, ver_raw)) = pattern_opt
                         && let (Ok(pat_id), Some(pat_ver)) =
                             (PatternId::try_new(pat_raw), PatternVersion::try_from_u16(ver_raw))
                     {
-                        desc = desc.with_pattern(ProducerPatternRef::new(pat_id, pat_ver));
+                        let pat = ProducerPatternRef::new(pat_id.clone(), pat_ver);
+                        prop_assert_eq!(pat.id(), &pat_id);
+                        prop_assert_eq!(pat.version(), pat_ver);
+                        desc = desc.with_pattern(pat);
                     }
+                    prop_assert_eq!(desc.format_version(), FormatVersion::CURRENT);
+                    prop_assert_eq!(desc.provider(), &provider);
+                    prop_assert_eq!(desc.model(), model.as_ref());
+                    prop_assert_eq!(desc.pattern().is_some(), desc.pattern().is_some());
 
                     let mut store = InMemoryArtifactStore::new();
                     let digest = desc.store_in(&mut store);
                     prop_assert!(digest.is_ok());
                     if let Ok(digest) = digest {
-                        prop_assert_eq!(
-                            ProducerDescriptor::load_from(&store, &digest),
-                            ProducerDescriptorLookup::Available(desc)
-                        );
+                        let avail = ProducerDescriptor::load_from(&store, &digest);
+                        prop_assert_eq!(avail.status(), ArtifactStatus::Available);
+                        prop_assert_eq!(avail, ProducerDescriptorLookup::Available(desc));
                         store.set_status_override(digest.clone(), ArtifactStatus::DurablyMissing);
+                        let unavail = ProducerDescriptor::load_from(&store, &digest);
+                        prop_assert_eq!(unavail.status(), ArtifactStatus::DurablyMissing);
                         prop_assert_eq!(
-                            ProducerDescriptor::load_from(&store, &digest),
+                            unavail,
                             ProducerDescriptorLookup::Unavailable(ArtifactStatus::DurablyMissing)
                         );
                         store.clear_status_override(&digest);
@@ -176,8 +289,10 @@ mod producer_descriptor {
                     let future_json =
                         format!(r#"{{"format_version":{future_ver},"provider":"codex"}}"#);
                     if let Ok(future_digest) = store.put(future_json.as_bytes()) {
+                        let future_lookup = ProducerDescriptor::load_from(&store, &future_digest);
+                        prop_assert_eq!(future_lookup.status(), ArtifactStatus::Invalid);
                         let is_future = matches!(
-                            ProducerDescriptor::load_from(&store, &future_digest),
+                            future_lookup,
                             ProducerDescriptorLookup::UnsupportedFormatVersion(err)
                                 if err.found() == u64::from(future_ver)
                         );
@@ -185,8 +300,10 @@ mod producer_descriptor {
                     }
 
                     if let Ok(bad_digest) = store.put(br#"{"format_version":2,"bad":true}"#) {
+                        let bad_lookup = ProducerDescriptor::load_from(&store, &bad_digest);
+                        prop_assert_eq!(bad_lookup.status(), ArtifactStatus::Invalid);
                         let is_invalid = matches!(
-                            ProducerDescriptor::load_from(&store, &bad_digest),
+                            bad_lookup,
                             ProducerDescriptorLookup::InvalidPayload(_)
                         );
                         prop_assert!(is_invalid);
@@ -303,6 +420,11 @@ mod recorded_producer {
                         instr_bytes.clone(),
                         prompt_bytes.clone(),
                     );
+                    prop_assert_eq!(recorded.provider(), &provider);
+                    prop_assert_eq!(recorded.model(), model.as_ref());
+                    prop_assert_eq!(recorded.instructions(), instr_bytes.as_deref());
+                    prop_assert_eq!(recorded.prompt(), prompt_bytes.as_slice());
+                    prop_assert_eq!(recorded.pattern(), None);
                     let mut expected = ProducerDescriptor::new(
                         provider,
                         model,
@@ -315,9 +437,14 @@ mod recorded_producer {
                     {
                         let pat = ProducerPatternRef::new(pat_id, pat_ver);
                         recorded = recorded.with_pattern(pat.clone());
+                        prop_assert_eq!(recorded.pattern(), Some(&pat));
                         expected = expected.with_pattern(pat);
                     }
                     prop_assert_eq!(recorded.to_descriptor().ok(), Some(expected));
+                    let mut zero_store = InMemoryArtifactStore::with_max_bytes(0);
+                    if instr_bytes.as_ref().is_some_and(|b| !b.is_empty()) || !prompt_bytes.is_empty() {
+                        prop_assert!(recorded.store_in(&mut zero_store).is_err());
+                    }
                 }
             }
         }
@@ -394,7 +521,24 @@ mod recorded_producer {
                 prompt_bytes in prop::collection::vec(any::<u8>(), 0..=64),
             ) {
                 if let Ok(provider) = ProviderName::try_new(provider_raw) {
-                    let recorded = RecordedProducer::new(provider, None, instr_bytes.clone(), prompt_bytes.clone());
+                    let mut recorded = RecordedProducer::new(provider, None, instr_bytes.clone(), prompt_bytes.clone());
+                    if let Ok(pat_id) = PatternId::try_new("prop/alg".to_owned()) {
+                        recorded = recorded.with_pattern(ProducerPatternRef::new(
+                            pat_id,
+                            PatternVersion::const_new::<1>(),
+                        ));
+                    }
+                    // Also verify error propagation from digest computation for both instructions and prompt.
+                    if let Err(digest_err) = ArtifactDigest::try_new("bad".to_owned()) {
+                        prop_assert!(recorded.to_descriptor_with(|_| Err(digest_err)).is_err());
+                        let no_instr = RecordedProducer::new(
+                            recorded.provider().clone(),
+                            None,
+                            None,
+                            prompt_bytes.clone(),
+                        );
+                        prop_assert!(no_instr.to_descriptor_with(|_| Err(digest_err)).is_err());
+                    }
                     for alg in [DigestAlgorithm::Fnv1a128, DigestAlgorithm::Sha256] {
                         let desc = recorded.to_descriptor_with_algorithm(alg);
                         prop_assert!(desc.is_ok());

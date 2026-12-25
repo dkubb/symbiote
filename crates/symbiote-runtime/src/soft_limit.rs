@@ -461,3 +461,7 @@ pub fn observe_execution_soft_limits(
 #[cfg(test)]
 #[path = "../tests/unit/soft_limit.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/soft_limit.rs"]
+mod proptests;
