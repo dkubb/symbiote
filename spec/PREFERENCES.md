@@ -448,6 +448,21 @@ or Verus gates over time. Every ratified entry carries structured provenance
       pre-context planning) (`active`).
     - `Revisit when:` `dag-chart` adds an automated priority ranker or
       `atomic-changes` revises its canonical verb order.
+- **Explicit merge commits for parallel task branches (`dag-chart` topology):**
+    When parallel task branches are integrated, join them with explicit merge
+    commits (as `dag-chart` recommends) instead of rebasing independent streams
+    into a single linear history. Any task that depends on multiple
+    prerequisites starts its branch from an explicit merge commit of those
+    prerequisite branches (first parent `main`, remaining parents the
+    prerequisite branch heads), then builds its commits on top. Single-stream
+    PRs may stay linear; publish verified heads by fast-forwarding via
+    `cargo xtask merge-pr` and never rewrite already-published history.
+    - `origin_task`: `T-SDLC-PARALLEL-MERGE-AND-FAULT-ASSERTION`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/gates.md`) and `cargo xtask merge-pr`
+      (`active`).
+    - `Revisit when:` `dag-chart` integration tooling mechanically enforces
+      multi-parent merge ancestry on PR submission.
 - **Preferred bug-fix shape (tighter type over runtime check):** Prefer fixing
     a bug by tightening the type, closed enum, typestate, or Verus invariant so
     the buggy state fails to compile rather than layering a runtime guard onto

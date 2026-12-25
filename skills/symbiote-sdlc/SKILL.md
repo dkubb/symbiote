@@ -177,6 +177,13 @@ Load these local references when needed:
 
 - Follow `dag-chart` startup: inspect the task, claim ownership, and bind to
   its 1:1 worktree and branch.
+- **Preserve parallel branch topology with explicit merge commits**: when a
+  task depends on multiple prerequisites, start its branch from an explicit
+  merge commit joining those prerequisite branches (first parent `main`,
+  remaining parents the prerequisite heads) per `dag-chart`, and join parallel
+  task branches with explicit merge commits when integrating them instead of
+  rebasing independent streams into one linear history. Single-stream PRs may
+  stay linear; never rewrite already-published history.
 - Read only node-scoped context: this SOP, `spec/GLOSSARY.md`,
   `spec/PREFERENCES.md`, referenced `.feature` specs, relevant Verus/Lean and
   Rust files, and exact project gates.

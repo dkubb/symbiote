@@ -63,6 +63,16 @@ Rules:
   fold the fix into the commit that introduced the defect, rebase downstream
   branches, and `--force-with-lease` push until green before fast-forwarding
   the base branch.
+- **Explicit merge commits for parallel task branches (`dag-chart` topology)**:
+  when integrating parallel task branches, join them with explicit merge
+  commits (matching `dag-chart`'s recommended workflow) instead of rebasing
+  independent streams into one linear history. Start any task with multiple
+  prerequisites from an explicit merge commit whose first parent is the chosen
+  `main` commit and whose remaining parents are the prerequisite branch heads,
+  then build task commits on top. Single-stream PRs may stay linear; publish
+  via `cargo xtask merge-pr` fast-forward (which preserves explicit merge
+  commits on `main` without rewriting SHAs), and never rewrite existing
+  published history.
 - **Canonical branch naming (`dkubb/${verb}/${slug}`)**: name every task,
   worktree, and CI staging branch `dkubb/${verb}/${slug}`, where `${verb}` is
   drawn from the closed nine-verb set (`remove`, `fix`, `move`, `rename`,
