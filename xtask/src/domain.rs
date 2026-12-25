@@ -52,6 +52,45 @@ pub enum CoverageMode {
     ReportOnly,
 }
 
+/// Test-suite selection for `cargo xtask coverage`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CoverageSuite {
+    /// Run all unit, integration, and property tests with default random property seeds.
+    #[verin(wire = "combined")]
+    Combined,
+    /// Run fixed unit and integration tests only, excluding all `mod proptests` tests.
+    #[verin(wire = "fixed")]
+    Fixed,
+    /// Run `mod proptests` property tests only, with deterministic `PROPTEST_RNG_SEED=0`.
+    #[verin(wire = "property")]
+    Property,
+}
+
+impl CoverageSuite {
+    /// Return the exact `cargo nextest -E` filter expression for this suite,
+    /// or `None` when running the combined test set.
+    #[must_use]
+    pub const fn nextest_filter_expr(self) -> Option<&'static str> {
+        match self {
+            Self::Combined => None,
+            Self::Fixed => Some("not test(/(^|::)proptests::/)"),
+            Self::Property => Some("test(/(^|::)proptests::/)"),
+        }
+    }
+
+    /// Return the fixed `PROPTEST_RNG_SEED` override used strictly for
+    /// deterministic property-suite coverage measurement, or `None` for suites
+    /// that keep default random seeds or exclude property tests.
+    #[must_use]
+    pub const fn proptest_rng_seed(self) -> Option<&'static str> {
+        match self {
+            Self::Combined | Self::Fixed => None,
+            Self::Property => Some("0"),
+        }
+    }
+}
+
 /// Validated Rustup toolchain identifier for `cargo xtask coverage` (`1..=128` ASCII bytes).
 #[verin::domain(
     normalize(trim_ascii),

@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 
 use super::{
-    AxisCounts, CoverageAxis, CoverageFloor, CoverageTotals, CrateTier, GitOid,
+    AxisCounts, CoverageAxis, CoverageFloor, CoverageSuite, CoverageTotals, CrateTier, GitOid,
     MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs, ScenarioTag,
     TierDependencyKind,
 };
@@ -170,5 +170,19 @@ proptest! {
         if let Some(timeout) = parsed {
             prop_assert_eq!(timeout.as_u16(), raw);
         }
+    }
+
+    #[test]
+    fn coverage_suite_wire_round_trip_and_seed_policy_matches_variant(idx in 0usize..3) {
+        let suite = CoverageSuite::members()[idx];
+        prop_assert_eq!(CoverageSuite::parse(suite.as_str()), Ok(suite));
+        prop_assert_eq!(
+            suite.proptest_rng_seed().is_some(),
+            suite == CoverageSuite::Property
+        );
+        prop_assert_eq!(
+            suite.nextest_filter_expr().is_some(),
+            suite != CoverageSuite::Combined
+        );
     }
 }

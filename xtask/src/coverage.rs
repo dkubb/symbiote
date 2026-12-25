@@ -9,8 +9,8 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 
 pub use crate::domain::{
-    AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSlackCap, CoverageToolchain,
-    CoverageTotals,
+    AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSlackCap, CoverageSuite,
+    CoverageToolchain, CoverageTotals,
 };
 
 /// Default pinned nightly toolchain supporting `cargo llvm-cov --branch`.
@@ -18,6 +18,9 @@ pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
 
 /// Environment variable overriding the coverage toolchain for `cargo xtask coverage`.
 pub const COVERAGE_TOOLCHAIN_ENV: &str = "LLVM_COV_TOOLCHAIN";
+
+/// Environment variable pinning the RNG seed during `--property` coverage measurement.
+pub const PROPTEST_RNG_SEED_ENV: &str = "PROPTEST_RNG_SEED";
 
 /// Checked-in 4-axis workspace coverage regression floor ratcheted to zero
 /// missed regions, functions, lines, and branches across both Linux and
@@ -45,6 +48,12 @@ pub const WORKSPACE_COVERAGE_SLACK_CAP: CoverageSlackCap =
 pub const XTASK_COVERAGE_SLACK_CAP: CoverageSlackCap =
     CoverageSlackCap::from_limits(30, 12, 30, 20);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoverageConfig {
+    mode: CoverageMode,
+    suite: CoverageSuite,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommandSpec {
     program: OsString,
@@ -53,18 +62,39 @@ struct CommandSpec {
 }
 
 #[cfg(test)]
-fn build_command_specs(toolchain: &str) -> (CommandSpec, CommandSpec, CommandSpec) {
-    build_command_specs_with(OsStr::new("cargo"), toolchain, &[])
+fn build_command_specs(
+    toolchain: &str,
+    suite: CoverageSuite,
+) -> (CommandSpec, CommandSpec, CommandSpec) {
+    build_command_specs_with(OsStr::new("cargo"), toolchain, suite, &[])
 }
 
 #[cfg(test)]
-fn build_xtask_command_specs(toolchain: &str) -> (CommandSpec, CommandSpec, CommandSpec) {
-    build_xtask_command_specs_with(OsStr::new("cargo"), toolchain, &[])
+fn build_xtask_command_specs(
+    toolchain: &str,
+    suite: CoverageSuite,
+) -> (CommandSpec, CommandSpec, CommandSpec) {
+    build_xtask_command_specs_with(OsStr::new("cargo"), toolchain, suite, &[])
+}
+
+fn apply_suite_to_test_spec(
+    args: &mut Vec<OsString>,
+    envs: &mut Vec<(OsString, OsString)>,
+    suite: CoverageSuite,
+) {
+    if let Some(filter) = suite.nextest_filter_expr() {
+        args.push(OsString::from("-E"));
+        args.push(OsString::from(filter));
+    }
+    if let Some(seed) = suite.proptest_rng_seed() {
+        envs.push((OsString::from(PROPTEST_RNG_SEED_ENV), OsString::from(seed)));
+    }
 }
 
 fn build_command_specs_with(
     cargo_program: &OsStr,
     toolchain: &str,
+    suite: CoverageSuite,
     extra_envs: &[(OsString, OsString)],
 ) -> (CommandSpec, CommandSpec, CommandSpec) {
     let mut envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
@@ -78,18 +108,18 @@ fn build_command_specs_with(
         ],
         envs: envs.clone(),
     };
-    let test_run = CommandSpec {
-        program: cargo_program.to_os_string(),
-        args: vec![
-            OsString::from("llvm-cov"),
-            OsString::from("nextest"),
-            OsString::from("--workspace"),
-            OsString::from("--all-targets"),
-            OsString::from("--branch"),
-            OsString::from("--no-report"),
-        ],
-        envs: envs.clone(),
-    };
+    let mut test_args = vec![
+        OsString::from("llvm-cov"),
+        OsString::from("nextest"),
+        OsString::from("--workspace"),
+        OsString::from("--all-targets"),
+        OsString::from("--branch"),
+        OsString::from("--no-report"),
+    ];
+    let mut test_envs = envs.clone();
+    apply_suite_to_test_spec(&mut test_args, &mut test_envs, suite);
+    let test_run =
+        CommandSpec { program: cargo_program.to_os_string(), args: test_args, envs: test_envs };
     let report = CommandSpec {
         program: cargo_program.to_os_string(),
         args: vec![
@@ -106,6 +136,7 @@ fn build_command_specs_with(
 fn build_xtask_command_specs_with(
     cargo_program: &OsStr,
     toolchain: &str,
+    suite: CoverageSuite,
     extra_envs: &[(OsString, OsString)],
 ) -> (CommandSpec, CommandSpec, CommandSpec) {
     let mut envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
@@ -120,21 +151,21 @@ fn build_xtask_command_specs_with(
         ],
         envs: envs.clone(),
     };
-    let test_run = CommandSpec {
-        program: cargo_program.to_os_string(),
-        args: vec![
-            OsString::from("llvm-cov"),
-            OsString::from("nextest"),
-            OsString::from("--manifest-path"),
-            OsString::from("xtask/Cargo.toml"),
-            OsString::from("--config-file"),
-            OsString::from(".config/nextest.toml"),
-            OsString::from("--all-targets"),
-            OsString::from("--branch"),
-            OsString::from("--no-report"),
-        ],
-        envs: envs.clone(),
-    };
+    let mut test_args = vec![
+        OsString::from("llvm-cov"),
+        OsString::from("nextest"),
+        OsString::from("--manifest-path"),
+        OsString::from("xtask/Cargo.toml"),
+        OsString::from("--config-file"),
+        OsString::from(".config/nextest.toml"),
+        OsString::from("--all-targets"),
+        OsString::from("--branch"),
+        OsString::from("--no-report"),
+    ];
+    let mut test_envs = envs.clone();
+    apply_suite_to_test_spec(&mut test_args, &mut test_envs, suite);
+    let test_run =
+        CommandSpec { program: cargo_program.to_os_string(), args: test_args, envs: test_envs };
     let report = CommandSpec {
         program: cargo_program.to_os_string(),
         args: vec![
@@ -195,7 +226,8 @@ fn run_command_stdout(repo_root: &Path, spec: &CommandSpec) -> Result<String, St
 }
 
 /// Run `cargo xtask coverage` with stale `.profraw` cleanup, nightly `--branch`
-/// instrumentation, and strict 4-axis zero-miss gating by default.
+/// instrumentation, optional per-suite isolation (`--suite <combined|fixed|property>`,
+/// `--fixed`, `--property`, `--combined`), and strict 4-axis zero-miss gating by default.
 ///
 /// Set `LLVM_COV_TOOLCHAIN` to override the default pinned nightly toolchain.
 /// Pass `--floor` to enforce the checked-in [`WORKSPACE_COVERAGE_FLOOR`]
@@ -231,11 +263,11 @@ fn run_with_cargo(
     extra_envs: &[(OsString, OsString)],
     out: &mut dyn std::io::Write,
 ) -> Result<(), String> {
-    let mode = parse_mode(extra_args)?;
+    let config = parse_args(extra_args)?;
     let toolchain = resolve_coverage_toolchain(toolchain_override)?;
 
     let (clean_spec, test_spec, report_spec) =
-        build_command_specs_with(cargo_program, toolchain.as_str(), extra_envs);
+        build_command_specs_with(cargo_program, toolchain.as_str(), config.suite, extra_envs);
 
     // Clean stale `.profraw` and workspace coverage artifacts so line-number shifts
     // never skew coverage totals.
@@ -244,14 +276,18 @@ fn run_with_cargo(
 
     let json = run_command_stdout(repo_root, &report_spec)?;
     let (totals, uncovered) = parse_llvm_cov_report(&json)?;
-    let report_text = append_uncovered_files(format_report(totals, mode, &toolchain), &uncovered);
+    let report_text = append_uncovered_files(format_report(totals, config, &toolchain), &uncovered);
     out.write_all(report_text.as_bytes())
         .map_err(|err| format!("failed to write coverage report: {err}"))?;
-    let workspace_gate = evaluate_gate(totals, mode);
+    let workspace_gate = evaluate_gate(totals, config.mode);
 
     let xtask_gate = if repo_root.join("xtask/Cargo.toml").is_file() {
-        let (x_clean, x_test, x_report) =
-            build_xtask_command_specs_with(cargo_program, toolchain.as_str(), extra_envs);
+        let (x_clean, x_test, x_report) = build_xtask_command_specs_with(
+            cargo_program,
+            toolchain.as_str(),
+            config.suite,
+            extra_envs,
+        );
         run_command_spec(repo_root, &x_clean)?;
         run_command_spec(repo_root, &x_test)?;
         let x_json = run_command_stdout(repo_root, &x_report)?;
@@ -261,7 +297,7 @@ fn run_with_cargo(
                 "XTASK COVERAGE SUMMARY",
                 "XTASK_COVERAGE_FLOOR",
                 x_totals,
-                mode,
+                config,
                 &toolchain,
                 XTASK_COVERAGE_FLOOR,
             ),
@@ -273,7 +309,7 @@ fn run_with_cargo(
             "xtask",
             "XTASK_COVERAGE_FLOOR",
             x_totals,
-            mode,
+            config.mode,
             XTASK_COVERAGE_FLOOR,
             XTASK_COVERAGE_SLACK_CAP,
         )
@@ -311,18 +347,63 @@ fn resolve_coverage_toolchain_with(
     }
 }
 
-fn parse_mode(extra_args: &[String]) -> Result<CoverageMode, String> {
-    match extra_args {
-        [] => Ok(CoverageMode::Strict),
-        [flag] if flag == "--floor" => Ok(CoverageMode::Floor),
-        [flag] if flag == "--report-only" || flag == "--allow-below" => {
-            Ok(CoverageMode::ReportOnly)
-        }
-        _ => Err(format!(
-            "unsupported coverage arguments: `{}`; expected none, `--floor`, `--report-only`, or `--allow-below`",
-            extra_args.join(" ")
-        )),
+fn set_once<T>(slot: &mut Option<T>, value: T, label: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate {label} flag"));
     }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_suite_value(raw: &str) -> Result<CoverageSuite, String> {
+    CoverageSuite::parse(raw).map_err(|_| {
+        format!("unsupported coverage suite `{raw}`; expected `combined`, `fixed`, or `property`")
+    })
+}
+
+fn parse_args(extra_args: &[String]) -> Result<CoverageConfig, String> {
+    let mut mode: Option<CoverageMode> = None;
+    let mut suite: Option<CoverageSuite> = None;
+    let mut idx = 0usize;
+
+    while idx < extra_args.len() {
+        let arg = extra_args[idx].as_str();
+        match arg {
+            "--floor" => set_once(&mut mode, CoverageMode::Floor, "coverage mode")?,
+            "--report-only" | "--allow-below" => {
+                set_once(&mut mode, CoverageMode::ReportOnly, "coverage mode")?;
+            }
+            "--combined" => set_once(&mut suite, CoverageSuite::Combined, "coverage suite")?,
+            "--fixed" => set_once(&mut suite, CoverageSuite::Fixed, "coverage suite")?,
+            "--property" => set_once(&mut suite, CoverageSuite::Property, "coverage suite")?,
+            "--suite" => {
+                let raw = extra_args.get(idx + 1).ok_or_else(|| {
+                    "option `--suite` requires a value (`combined`, `fixed`, or `property`)"
+                        .to_owned()
+                })?;
+                let parsed = parse_suite_value(raw)?;
+                set_once(&mut suite, parsed, "coverage suite")?;
+                idx += 1;
+            }
+            _ => {
+                if let Some(raw) = arg.strip_prefix("--suite=") {
+                    let parsed = parse_suite_value(raw)?;
+                    set_once(&mut suite, parsed, "coverage suite")?;
+                } else {
+                    return Err(format!(
+                        "unsupported coverage arguments: `{}`; expected optional mode (`--floor`, `--report-only`, `--allow-below`) and optional suite (`--suite <combined|fixed|property>`, `--fixed`, `--property`, `--combined`)",
+                        extra_args.join(" ")
+                    ));
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(CoverageConfig {
+        mode: mode.unwrap_or(CoverageMode::Strict),
+        suite: suite.unwrap_or(CoverageSuite::Combined),
+    })
 }
 
 fn evaluate_gate(totals: CoverageTotals, mode: CoverageMode) -> Result<(), String> {
@@ -446,15 +527,15 @@ fn evaluate_gate_for(
 
 fn format_report(
     totals: CoverageTotals,
-    mode: CoverageMode,
+    config: CoverageConfig,
     toolchain: &CoverageToolchain,
 ) -> String {
-    format_report_with_floor(totals, mode, toolchain, WORKSPACE_COVERAGE_FLOOR)
+    format_report_with_floor(totals, config, toolchain, WORKSPACE_COVERAGE_FLOOR)
 }
 
 fn format_report_with_floor(
     totals: CoverageTotals,
-    mode: CoverageMode,
+    config: CoverageConfig,
     toolchain: &CoverageToolchain,
     floor: CoverageFloor,
 ) -> String {
@@ -462,7 +543,7 @@ fn format_report_with_floor(
         "WORKSPACE COVERAGE SUMMARY",
         "WORKSPACE_COVERAGE_FLOOR",
         totals,
-        mode,
+        config,
         toolchain,
         floor,
     )
@@ -472,14 +553,19 @@ fn format_report_for(
     title: &str,
     floor_const_name: &str,
     totals: CoverageTotals,
-    mode: CoverageMode,
+    config: CoverageConfig,
     toolchain: &CoverageToolchain,
     floor: CoverageFloor,
 ) -> String {
     let mut out = String::new();
-    let _ =
-        writeln!(out, "=== {title} (mode={}, toolchain={}) ===", mode.as_str(), toolchain.as_str());
-    if mode == CoverageMode::Floor {
+    let _ = writeln!(
+        out,
+        "=== {title} (suite={}, mode={}, toolchain={}) ===",
+        config.suite.as_str(),
+        config.mode.as_str(),
+        toolchain.as_str()
+    );
+    if config.mode == CoverageMode::Floor {
         let _ = writeln!(
             out,
             "{:<12} {:>10} {:>10} {:>10} {:>12} {:>16}",

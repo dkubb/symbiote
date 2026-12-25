@@ -1,13 +1,13 @@
 use std::ffi::{OsStr, OsString};
 
 use super::{
-    AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSlackCap, CoverageToolchain,
-    CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, WORKSPACE_COVERAGE_FLOOR,
-    WORKSPACE_COVERAGE_SLACK_CAP, XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP,
-    build_command_specs, build_xtask_command_specs, decode_report_stdout, evaluate_gate,
-    evaluate_gate_with_floor, evaluate_gate_with_floor_and_slack, format_report,
-    format_report_with_floor, parse_llvm_cov_totals, parse_mode, resolve_coverage_toolchain,
-    resolve_coverage_toolchain_with, run,
+    AxisCounts, CoverageAxis, CoverageConfig, CoverageFloor, CoverageMode, CoverageSlackCap,
+    CoverageSuite, CoverageToolchain, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN,
+    PROPTEST_RNG_SEED_ENV, WORKSPACE_COVERAGE_FLOOR, WORKSPACE_COVERAGE_SLACK_CAP,
+    XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP, build_command_specs, build_xtask_command_specs,
+    decode_report_stdout, evaluate_gate, evaluate_gate_with_floor,
+    evaluate_gate_with_floor_and_slack, format_report, format_report_with_floor, parse_args,
+    parse_llvm_cov_totals, resolve_coverage_toolchain, resolve_coverage_toolchain_with, run,
 };
 
 fn sample_json(
@@ -62,14 +62,54 @@ fn sample_json(
 }
 
 #[test]
-fn parses_strict_floor_and_report_only_modes_and_rejects_unknown_flags() {
-    assert_eq!(parse_mode(&[]), Ok(CoverageMode::Strict));
-    assert_eq!(parse_mode(&["--floor".to_owned()]), Ok(CoverageMode::Floor));
-    assert_eq!(parse_mode(&["--report-only".to_owned()]), Ok(CoverageMode::ReportOnly));
-    assert_eq!(parse_mode(&["--allow-below".to_owned()]), Ok(CoverageMode::ReportOnly));
-    assert!(parse_mode(&["--unknown".to_owned()]).is_err());
-    assert!(parse_mode(&["--floor".to_owned(), "--extra".to_owned()]).is_err());
-    assert!(parse_mode(&["--report-only".to_owned(), "--extra".to_owned()]).is_err());
+fn parses_mode_and_suite_flags_and_rejects_duplicates_or_unknown_flags() {
+    assert_eq!(
+        parse_args(&[]),
+        Ok(CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuite::Combined })
+    );
+    assert_eq!(
+        parse_args(&["--floor".to_owned()]),
+        Ok(CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuite::Combined })
+    );
+    assert_eq!(
+        parse_args(&["--report-only".to_owned()]),
+        Ok(CoverageConfig { mode: CoverageMode::ReportOnly, suite: CoverageSuite::Combined })
+    );
+    assert_eq!(
+        parse_args(&["--allow-below".to_owned()]),
+        Ok(CoverageConfig { mode: CoverageMode::ReportOnly, suite: CoverageSuite::Combined })
+    );
+    assert_eq!(
+        parse_args(&["--fixed".to_owned()]),
+        Ok(CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuite::Fixed })
+    );
+    assert_eq!(
+        parse_args(&["--property".to_owned(), "--report-only".to_owned()]),
+        Ok(CoverageConfig { mode: CoverageMode::ReportOnly, suite: CoverageSuite::Property })
+    );
+    assert_eq!(
+        parse_args(&["--floor".to_owned(), "--combined".to_owned()]),
+        Ok(CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuite::Combined })
+    );
+    assert_eq!(
+        parse_args(&["--suite".to_owned(), "fixed".to_owned()]),
+        Ok(CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuite::Fixed })
+    );
+    assert_eq!(
+        parse_args(&["--suite=property".to_owned(), "--floor".to_owned()]),
+        Ok(CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuite::Property })
+    );
+    assert!(parse_args(&["--unknown".to_owned()]).is_err());
+    assert!(parse_args(&["--floor".to_owned(), "--report-only".to_owned()]).is_err());
+    assert!(parse_args(&["--report-only".to_owned(), "--floor".to_owned()]).is_err());
+    assert!(parse_args(&["--fixed".to_owned(), "--property".to_owned()]).is_err());
+    assert!(parse_args(&["--fixed".to_owned(), "--combined".to_owned()]).is_err());
+    assert!(parse_args(&["--suite".to_owned()]).is_err());
+    assert!(parse_args(&["--suite".to_owned(), "bogus".to_owned()]).is_err());
+    assert!(parse_args(&["--suite=bogus".to_owned()]).is_err());
+    assert!(parse_args(&["--suite=fixed".to_owned(), "--fixed".to_owned()]).is_err());
+    assert!(parse_args(&["--fixed".to_owned(), "--suite".to_owned(), "fixed".to_owned()]).is_err());
+    assert!(parse_args(&["--fixed".to_owned(), "--suite=fixed".to_owned()]).is_err());
 }
 
 #[test]
@@ -87,7 +127,8 @@ fn workspace_and_xtask_coverage_floors_pin_ratcheted_limits() {
 
 #[test]
 fn builds_standalone_xtask_coverage_command_specs_with_manifest_path() {
-    let (clean, test_run, report) = build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN);
+    let (clean, test_run, report) =
+        build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Combined);
     assert_eq!(
         clean.args,
         vec![
@@ -122,6 +163,22 @@ fn builds_standalone_xtask_coverage_command_specs_with_manifest_path() {
             OsString::from("--summary-only"),
         ]
     );
+
+    let (_, fixed_test, _) =
+        build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Fixed);
+    assert_eq!(
+        fixed_test.args.last_chunk::<2>(),
+        Some(&[OsString::from("-E"), OsString::from("not test(/(^|::)proptests::/)")])
+    );
+    assert!(!fixed_test.envs.iter().any(|(k, _)| k == PROPTEST_RNG_SEED_ENV));
+
+    let (_, prop_test, _) =
+        build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Property);
+    assert_eq!(
+        prop_test.args.last_chunk::<2>(),
+        Some(&[OsString::from("-E"), OsString::from("test(/(^|::)proptests::/)")])
+    );
+    assert!(prop_test.envs.iter().any(|(k, v)| k == PROPTEST_RNG_SEED_ENV && v == OsStr::new("0")));
 }
 
 #[test]
@@ -152,7 +209,8 @@ fn resolves_default_pinned_nightly_toolchain_and_validates_overrides() {
 
 #[test]
 fn builds_clean_test_and_stdout_json_report_command_specs_without_temp_files() {
-    let (clean, test_run, report) = build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN);
+    let (clean, test_run, report) =
+        build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Combined);
 
     assert_eq!(clean.program, OsString::from("cargo"));
     assert_eq!(
@@ -177,6 +235,20 @@ fn builds_clean_test_and_stdout_json_report_command_specs_without_temp_files() {
         ]
     );
     assert_eq!(test_run.envs, clean.envs);
+
+    let (_, fixed_run, _) = build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Fixed);
+    assert_eq!(
+        fixed_run.args.last_chunk::<2>(),
+        Some(&[OsString::from("-E"), OsString::from("not test(/(^|::)proptests::/)")])
+    );
+    assert_eq!(fixed_run.envs, clean.envs);
+
+    let (_, prop_run, _) = build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Property);
+    assert_eq!(
+        prop_run.args.last_chunk::<2>(),
+        Some(&[OsString::from("-E"), OsString::from("test(/(^|::)proptests::/)")])
+    );
+    assert!(prop_run.envs.iter().any(|(k, v)| k == PROPTEST_RNG_SEED_ENV && v == OsStr::new("0")));
 
     assert_eq!(report.program, OsString::from("cargo"));
     assert_eq!(
@@ -217,7 +289,12 @@ fn passes_strict_gate_when_all_four_axes_are_non_vacuous_and_have_zero_misses() 
 
     let toolchain = CoverageToolchain::try_new(DEFAULT_COVERAGE_TOOLCHAIN.to_owned())
         .map_err(|e| e.to_string())?;
-    let rendered = format_report(totals, CoverageMode::Strict, &toolchain);
+    let rendered = format_report(
+        totals,
+        CoverageConfig { mode: CoverageMode::Strict, suite: CoverageSuite::Combined },
+        &toolchain,
+    );
+    assert!(rendered.contains("suite=combined"));
     assert!(rendered.contains("mode=strict"));
     assert!(rendered.contains(DEFAULT_COVERAGE_TOOLCHAIN));
     assert!(rendered.contains("100.00%"));
@@ -249,7 +326,11 @@ fn rejects_vacuous_zero_count_axes_loudly_in_both_strict_and_report_only_modes()
                 "expected vacuous failure for {axis_name} in mode={mode:?}, got: {err:?}"
             );
         }
-        let rendered = format_report(totals, CoverageMode::ReportOnly, &toolchain);
+        let rendered = format_report(
+            totals,
+            CoverageConfig { mode: CoverageMode::ReportOnly, suite: CoverageSuite::Combined },
+            &toolchain,
+        );
         assert!(rendered.contains("0.00% (vacuous)"));
     }
     Ok(())
@@ -265,8 +346,13 @@ fn floor_gate_passes_at_and_below_floor_and_fails_when_any_axis_exceeds_by_one()
     let exact_payload = sample_json((100, 90, 10), (20, 18), (80, 72), (40, 36, 4));
     let exact_totals = parse_llvm_cov_totals(&exact_payload)?;
     assert_eq!(evaluate_gate_with_floor(exact_totals, CoverageMode::Floor, floor), Ok(()));
-    let exact_report =
-        format_report_with_floor(exact_totals, CoverageMode::Floor, &toolchain, floor);
+    let exact_report = format_report_with_floor(
+        exact_totals,
+        CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuite::Combined },
+        &toolchain,
+        floor,
+    );
+    assert!(exact_report.contains("suite=combined"));
     assert!(exact_report.contains("mode=floor"));
     assert!(exact_report.contains("Floor"));
     assert!(exact_report.contains("<= 10"));
@@ -278,8 +364,13 @@ fn floor_gate_passes_at_and_below_floor_and_fails_when_any_axis_exceeds_by_one()
     let below_payload = sample_json((100, 91, 9), (20, 19), (80, 72), (40, 37, 3));
     let below_totals = parse_llvm_cov_totals(&below_payload)?;
     assert_eq!(evaluate_gate_with_floor(below_totals, CoverageMode::Floor, floor), Ok(()));
-    let below_report =
-        format_report_with_floor(below_totals, CoverageMode::Floor, &toolchain, floor);
+    let below_report = format_report_with_floor(
+        below_totals,
+        CoverageConfig { mode: CoverageMode::Floor, suite: CoverageSuite::Fixed },
+        &toolchain,
+        floor,
+    );
+    assert!(below_report.contains("suite=fixed"));
     assert!(below_report.contains("ratchet `WORKSPACE_COVERAGE_FLOOR`"));
     assert!(below_report.contains("regions=9, functions=1, lines=8, branches=3"));
 
@@ -494,8 +585,8 @@ mod subprocess_tests {
     use std::thread;
 
     use super::super::{
-        WORKSPACE_COVERAGE_FLOOR, XTASK_COVERAGE_FLOOR, build_command_specs_with, run_command_spec,
-        run_command_stdout, run_with_cargo,
+        CoverageSuite, WORKSPACE_COVERAGE_FLOOR, XTASK_COVERAGE_FLOOR, build_command_specs_with,
+        run_command_spec, run_command_stdout, run_with_cargo,
     };
     use super::{CoverageAxis, sample_json};
 
@@ -614,7 +705,7 @@ mod subprocess_tests {
         let json_path = dir.write_file("report.json", json_payload)?;
         let script = "\
 #!/bin/sh
-printf '%s|%s\\n' \"$RUSTUP_TOOLCHAIN\" \"$*\" >> \"$FAKE_CARGO_LOG\"
+printf '%s|%s|%s\\n' \"$RUSTUP_TOOLCHAIN\" \"$PROPTEST_RNG_SEED\" \"$*\" >> \"$FAKE_CARGO_LOG\"
 case \"$2\" in
   clean)
     if [ \"$FAKE_CARGO_MODE\" = \"fail-clean\" ]; then
@@ -719,9 +810,54 @@ esac
         assert_eq!(
             lines,
             vec![
-                "nightly-2026-12-10|llvm-cov clean --workspace",
-                "nightly-2026-12-10|llvm-cov nextest --workspace --all-targets --branch --no-report",
-                "nightly-2026-12-10|llvm-cov report --json --summary-only",
+                "nightly-2026-12-10||llvm-cov clean --workspace",
+                "nightly-2026-12-10||llvm-cov nextest --workspace --all-targets --branch --no-report",
+                "nightly-2026-12-10||llvm-cov report --json --summary-only",
+            ]
+        );
+
+        let fixed_dir = TestTempDir::new("suite-fixed-and-property")?;
+        let (fixed_repo, fixed_cargo, fixed_log, fixed_json) =
+            install_fake_cargo(&fixed_dir, &full_json)?;
+        let fixed_envs = base_envs(&fixed_log, &fixed_json, "ok");
+        let mut fixed_out = Vec::new();
+        assert_eq!(
+            run_with_cargo(
+                &fixed_repo,
+                &["--fixed".to_owned()],
+                Some(OsStr::new("nightly-2026-12-10")),
+                fixed_cargo.as_os_str(),
+                &fixed_envs,
+                &mut fixed_out,
+            ),
+            Ok(())
+        );
+        assert!(String::from_utf8_lossy(&fixed_out).contains("suite=fixed"));
+        let mut prop_out = Vec::new();
+        assert_eq!(
+            run_with_cargo(
+                &fixed_repo,
+                &["--property".to_owned(), "--report-only".to_owned()],
+                Some(OsStr::new("nightly-2026-12-10")),
+                fixed_cargo.as_os_str(),
+                &fixed_envs,
+                &mut prop_out,
+            ),
+            Ok(())
+        );
+        assert!(String::from_utf8_lossy(&prop_out).contains("suite=property"));
+        let suite_log = fs::read_to_string(&fixed_log)
+            .map_err(|err| format!("failed to read `{}`: {err}", fixed_log.display()))?;
+        let suite_lines: Vec<&str> = suite_log.lines().collect();
+        assert_eq!(
+            suite_lines,
+            vec![
+                "nightly-2026-12-10||llvm-cov clean --workspace",
+                "nightly-2026-12-10||llvm-cov nextest --workspace --all-targets --branch --no-report -E not test(/(^|::)proptests::/)",
+                "nightly-2026-12-10||llvm-cov report --json --summary-only",
+                "nightly-2026-12-10||llvm-cov clean --workspace",
+                "nightly-2026-12-10|0|llvm-cov nextest --workspace --all-targets --branch --no-report -E test(/(^|::)proptests::/)",
+                "nightly-2026-12-10||llvm-cov report --json --summary-only",
             ]
         );
         Ok(())
@@ -1002,6 +1138,7 @@ esac
         let (bad_clean, _, bad_report) = build_command_specs_with(
             OsStr::new("/nonexistent/symbiote-missing-cargo"),
             "nightly",
+            CoverageSuite::Combined,
             &[],
         );
         let spec_spawn_err = run_command_spec(&xtask_repo, &bad_clean);
