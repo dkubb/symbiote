@@ -100,19 +100,93 @@ mod run_durable_artifact_and_hostile_fs_track {
 
 #[cfg(unix)]
 mod run_power_loss_chaos_track {
-    use proptest::prelude::*;
+    use core::ops::ControlFlow;
+    use std::fs;
 
-    use super::super::run_power_loss_chaos_track;
+    use proptest::prelude::*;
+    use symbiote_runtime::{CorruptLogReason, PersistedArtifactKind, SessionPersistence};
+
+    use super::super::{
+        DiskStepState, MAX_TEMP_DIR_ATTEMPTS, TEMP_DIR_SEQ, TempSessionDir, disk_step_to_flow,
+        is_corrupt_log, recover_and_finish_power_crash, run_disk_backed_demo,
+        run_power_loss_chaos_track,
+    };
+    use crate::SimError;
+    use crate::fault::FaultProfile;
+    use crate::power_loss::{DirOrder, PowerRecorder};
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2))]
 
         #[test]
         fn reproduces_identical_power_loss_report_for_any_seed(seed in any::<u64>()) {
+            // Exercise both even (Posix) and odd (Journaled) directory ordering modes.
             let a = run_power_loss_chaos_track(seed);
             let b = run_power_loss_chaos_track(seed);
             prop_assert_eq!(&a, &b);
             prop_assert!(a.is_ok(), "seed {seed} failed: {a:?}");
+            let flipped = run_power_loss_chaos_track(seed ^ 1);
+            prop_assert!(flipped.is_ok(), "seed {} failed: {flipped:?}", seed ^ 1);
+
+            // Error propagation, zero-tick budget exhaustion, and non-corrupt store-error helpers.
+            let err_flow = disk_step_to_flow(Err::<DiskStepState, _>(SimError::TickBudgetExceeded {
+                limit: 0,
+            }));
+            let is_budget_break = matches!(
+                err_flow,
+                ControlFlow::Break(Err(SimError::TickBudgetExceeded { limit: 0 }))
+            );
+            prop_assert!(is_budget_break);
+            prop_assert!(!is_corrupt_log(
+                None,
+                PersistedArtifactKind::EventLog,
+                CorruptLogReason::MalformedJson,
+            ));
+
+            let sandbox = TempSessionDir::create_in(
+                &std::env::temp_dir(),
+                "prop-fs-edge",
+                seed,
+                &TEMP_DIR_SEQ,
+                MAX_TEMP_DIR_ATTEMPTS,
+            );
+            prop_assert!(sandbox.is_ok());
+            if let Ok(sandbox) = sandbox {
+                let budget_dir = sandbox.path().join("budget");
+                prop_assert!(fs::create_dir(&budget_dir).is_ok());
+                if let Ok(persistence) = SessionPersistence::open(&budget_dir) {
+                    let exhausted = run_disk_backed_demo(
+                        &persistence,
+                        seed,
+                        FaultProfile::clean(),
+                        0,
+                    );
+                    prop_assert_eq!(exhausted.err(), Some(SimError::TickBudgetExceeded { limit: 0 }));
+                }
+
+                // Recovering an empty pre-first-ack crash image returns 0 confluence trials with no error.
+                let empty_live = sandbox.path().join("empty-live");
+                prop_assert!(fs::create_dir(&empty_live).is_ok());
+                if let Ok(recorder) = PowerRecorder::with_order(&empty_live, DirOrder::Posix, seed, 1) {
+                    let crashes = recorder.crashes();
+                    prop_assert!(crashes.is_ok());
+                    if let Ok(crashes) = crashes
+                        && let Some(empty_crash) = crashes.first()
+                    {
+                        let crash_dir = sandbox.path().join("empty-crash");
+                        let mut failure = None;
+                        let trials = recover_and_finish_power_crash(
+                            empty_crash,
+                            &crash_dir,
+                            seed,
+                            &[],
+                            &mut failure,
+                        );
+                        prop_assert_eq!(trials, 0);
+                        prop_assert_eq!(failure, None);
+                    }
+                }
+            }
         }
     }
 }

@@ -135,6 +135,52 @@ mod run_multi_session_chaos_scenario {
             let b = run_multi_session_chaos_scenario(SimSeed(seed), FaultProfile::clean());
             prop_assert!(a.is_ok());
             prop_assert_eq!(a, b);
+
+            // Unexpected Idle / Completed / Stuck tick outcomes inside the multi-session loop
+            // must fail closed with `SessionDidNotComplete(TickKind::Stuck)`.
+            let mut coord = Coordinator::new(
+                FaultyEventLogStore::new(SimSeed(seed), crate::fault::Percent::ZERO),
+                InMemoryPatternCatalog::new(),
+                SimWorker::new(SimSeed(seed), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), SessionPriorityRanker),
+                ContextStore::new(),
+            );
+            let mut rng = SimRng::from_u64(seed);
+            let mut counters = MultiSessionCounters::default();
+            let dropped = TickOutcome::ReportDropped {
+                job: symbiote_kernel::JobId::const_new::<1>(),
+                cause: symbiote_runtime::ReportDropCause::NumberUsed {
+                    seq: symbiote_runtime::JobReportSeq::const_new::<1>(),
+                    other_recorded: true,
+                },
+            };
+            prop_assert_eq!(
+                step_multi_session_outcome(
+                    &mut coord,
+                    Capacity::const_new::<1>(),
+                    FaultProfile::clean(),
+                    &mut rng,
+                    &mut counters,
+                    &dropped,
+                ),
+                Ok(()),
+            );
+            for unexpected in [
+                TickOutcome::Idle,
+                TickOutcome::Completed(Vec::new()),
+                TickOutcome::Stuck(Vec::new()),
+            ] {
+                let res = step_multi_session_outcome(
+                    &mut coord,
+                    Capacity::const_new::<1>(),
+                    FaultProfile::clean(),
+                    &mut rng,
+                    &mut counters,
+                    &unexpected,
+                );
+                prop_assert_eq!(res, Err(SimError::SessionDidNotComplete(TickKind::Stuck)));
+            }
         }
     }
 }

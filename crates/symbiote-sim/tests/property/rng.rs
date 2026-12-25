@@ -36,6 +36,124 @@ mod simulation_seed_triple {
             for cand in triple.shrink_candidates() {
                 prop_assert!(cand.strictly_dominates_smaller(triple));
             }
+            // Zero-dimension triple yields no shrink candidates; Display formats all 3 streams;
+            // workflow_rng/schedule_rng/fault_rng and advance match component seeds.
+            prop_assert!(SimulationSeedTriple::new(0, 0, 0).shrink_candidates().is_empty());
+            prop_assert_eq!(
+                SimulationSeedTriple::new(1, 0, 0).shrink_candidates(),
+                vec![SimulationSeedTriple::new(0, 0, 0)],
+            );
+            prop_assert_eq!(triple.to_string(), format!("(workflow={w}, schedule={s}, fault={f})"));
+            prop_assert_eq!(triple.workflow_rng().state(), SimRng::from_u64(w).state());
+            prop_assert_eq!(triple.schedule_rng().state(), SimRng::from_u64(s).state());
+            prop_assert_eq!(triple.fault_rng().state(), SimRng::from_u64(f).state());
+            let adv = triple.advance(1);
+            prop_assert_eq!(*adv.workflow_seed(), w.wrapping_add(1));
+            prop_assert_eq!(*adv.schedule_seed(), s.wrapping_add(1));
+            prop_assert_eq!(*adv.fault_seed(), f.wrapping_add(1));
+
+            // JSON + compact Serialize coverage for #[verin::model] SimulationSeedTriple.
+            let json = serde_json::to_string(&triple);
+            prop_assert!(json.is_ok());
+            if let Ok(json_str) = json {
+                prop_assert_eq!(serde_json::from_str::<SimulationSeedTriple>(&json_str).ok(), Some(triple));
+            }
+            {
+                struct CompactTripleSer {
+                    fail_at: Option<usize>,
+                    step: usize,
+                }
+                impl serde::ser::SerializeTupleStruct for &mut CompactTripleSer {
+                    type Ok = ();
+                    type Error = serde::de::value::Error;
+                    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, _v: &T) -> Result<(), Self::Error> {
+                        if self.fail_at == Some(self.step) {
+                            return Err(serde::ser::Error::custom("fail"));
+                        }
+                        self.step += 1;
+                        Ok(())
+                    }
+                    fn end(self) -> Result<(), Self::Error> {
+                        if self.fail_at == Some(usize::MAX) {
+                            return Err(serde::ser::Error::custom("end"));
+                        }
+                        Ok(())
+                    }
+                }
+                impl serde::ser::SerializeStruct for &mut CompactTripleSer {
+                    type Ok = ();
+                    type Error = serde::de::value::Error;
+                    fn serialize_field<T: ?Sized + serde::Serialize>(&mut self, _k: &'static str, _v: &T) -> Result<(), Self::Error> {
+                        if self.fail_at == Some(self.step) {
+                            return Err(serde::ser::Error::custom("fail"));
+                        }
+                        self.step += 1;
+                        Ok(())
+                    }
+                    fn end(self) -> Result<(), Self::Error> {
+                        if self.fail_at == Some(usize::MAX) {
+                            return Err(serde::ser::Error::custom("end"));
+                        }
+                        Ok(())
+                    }
+                }
+                impl serde::Serializer for &mut CompactTripleSer {
+                    type Ok = ();
+                    type Error = serde::de::value::Error;
+                    type SerializeSeq = serde::ser::Impossible<(), Self::Error>;
+                    type SerializeTuple = serde::ser::Impossible<(), Self::Error>;
+                    type SerializeTupleStruct = Self;
+                    type SerializeTupleVariant = serde::ser::Impossible<(), Self::Error>;
+                    type SerializeMap = serde::ser::Impossible<(), Self::Error>;
+                    type SerializeStruct = Self;
+                    type SerializeStructVariant = serde::ser::Impossible<(), Self::Error>;
+                    fn is_human_readable(&self) -> bool { false }
+                    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_i64(self, _: i64) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_u64(self, _: u64) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_f32(self, _: f32) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_f64(self, _: f64) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_char(self, _: char) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_str(self, _: &str) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_none(self) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_some<T: ?Sized + serde::Serialize>(self, _: &T) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_unit(self) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(self, _: &'static str, _: &T) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), Self::Error> { Ok(()) }
+                    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> { Err(serde::ser::Error::custom("n/a")) }
+                    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> { Err(serde::ser::Error::custom("n/a")) }
+                    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
+                        if self.fail_at == Some(999) {
+                            return Err(serde::ser::Error::custom("begin"));
+                        }
+                        Ok(self)
+                    }
+                    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, Self::Error> { Err(serde::ser::Error::custom("n/a")) }
+                    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> { Err(serde::ser::Error::custom("n/a")) }
+                    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, Self::Error> {
+                        if self.fail_at == Some(999) {
+                            return Err(serde::ser::Error::custom("begin"));
+                        }
+                        Ok(self)
+                    }
+                    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, Self::Error> { Err(serde::ser::Error::custom("n/a")) }
+                }
+                let mut ok_ser = CompactTripleSer { fail_at: None, step: 0 };
+                prop_assert!(serde::Serialize::serialize(&triple, &mut ok_ser).is_ok());
+                for fail_at in [0usize, 1, 2, 999, usize::MAX] {
+                    let mut err_ser = CompactTripleSer { fail_at: Some(fail_at), step: 0 };
+                    prop_assert!(serde::Serialize::serialize(&triple, &mut err_ser).is_err());
+                }
+            }
         }
 
         #[test]
@@ -52,6 +170,12 @@ mod simulation_seed_triple {
                 *t.workflow_seed() >= tw && *t.schedule_seed() >= ts && *t.fault_seed() >= tf
             });
             prop_assert_eq!(shrunk, SimulationSeedTriple::new(tw, ts, tf));
+            // Already-zero triple shrinks immediately to itself, and shrink_same_failure on passing input returns None.
+            prop_assert_eq!(
+                SimulationSeedTriple::new(0, 0, 0).shrink_failing(|_| true),
+                SimulationSeedTriple::new(0, 0, 0),
+            );
+            prop_assert_eq!(start.shrink_same_failure(|_| None), None);
         }
 
         #[test]

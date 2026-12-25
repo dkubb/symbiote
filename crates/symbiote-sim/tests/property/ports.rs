@@ -54,6 +54,8 @@ mod sim_drain_wait_port {
             ) {
                 let clock = Arc::new(ManualClock::at(MonotonicInstant::from_millis(initial_ms)));
                 let port = SimDrainWaitPort::with_clock(Arc::clone(&clock));
+                let standalone = SimDrainWaitPort::new();
+                prop_assert_eq!(standalone.clock().now(), MonotonicInstant::ZERO);
                 port.wait(DrainWaitKind::BlockedPoll, Duration::from_millis(blocked_ms));
                 port.wait(DrainWaitKind::WorkerDrain, Duration::from_millis(drain_ms));
                 port.wait(DrainWaitKind::OrphanCleanup, Duration::from_millis(orphan_ms));
@@ -1229,9 +1231,13 @@ mod sim_process_control_port {
 #[cfg(feature = "adapters")]
 mod sim_cgroup_v2_fs {
     use core::num::NonZeroU32;
+    use std::path::Path;
 
     use proptest::prelude::*;
-    use symbiote_adapter_cli::{CgroupLeafName, CgroupProcsState, CgroupV2Leaf, CgroupV2Root};
+    use symbiote_adapter_cli::{
+        CgroupControlFile, CgroupLeafName, CgroupProcsState, CgroupV2Fs as _, CgroupV2Leaf,
+        CgroupV2Root,
+    };
 
     use super::super::SimCgroupV2Fs;
 
@@ -1249,6 +1255,7 @@ mod sim_cgroup_v2_fs {
             };
             let name = CgroupLeafName::for_spawn(leader, 0);
             let fs = SimCgroupV2Fs::new();
+            prop_assert_eq!(SimCgroupV2Fs::default().leaf_count(), 0);
             if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) {
                 prop_assert_eq!(leaf.attach_pid(leader), Ok(()));
                 for raw in &descendants {
@@ -1256,12 +1263,122 @@ mod sim_cgroup_v2_fs {
                         prop_assert!(fs.add_descendant_pid(leaf.leaf_dir(), pid));
                     }
                 }
+                // Duplicate create_leaf_dir and remove_leaf_dir while populated fail closed;
+                // missing leaf paths, invalid UTF-8/PID, and reading write-only `Kill` fail closed.
+                let missing = Path::new("/sys/fs/cgroup/symbiote/does-not-exist");
+                prop_assert!(!fs.add_descendant_pid(missing, leader));
+                prop_assert!(fs.create_leaf_dir(leaf.leaf_dir()).is_err());
+                prop_assert!(fs.remove_leaf_dir(missing).is_err());
+                prop_assert!(fs.remove_leaf_dir(leaf.leaf_dir()).is_err());
+                prop_assert!(fs.write_control_file(missing, CgroupControlFile::Procs, b"1").is_err());
+                prop_assert!(
+                    fs.write_control_file(leaf.leaf_dir(), CgroupControlFile::Procs, &[0xFF]).is_err()
+                );
+                prop_assert!(
+                    fs.write_control_file(leaf.leaf_dir(), CgroupControlFile::Procs, b"0").is_err()
+                );
+                prop_assert!(fs.read_control_file(missing, CgroupControlFile::Procs).is_err());
+                prop_assert!(fs.read_control_file(leaf.leaf_dir(), CgroupControlFile::Kill).is_err());
+
                 prop_assert_eq!(fs.total_live_pids(), 1 + descendants.len());
+                prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
                 prop_assert_eq!(leaf.kill_cgroup(), Ok(()));
+                prop_assert_eq!(fs.kill_writes(), 1);
                 prop_assert_eq!(fs.total_live_pids(), 0);
                 prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Empty));
                 prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
                 prop_assert_eq!(fs.leaf_count(), 0);
+            }
+
+            // Host kernel without `cgroup.kill` rejects Kill writes.
+            {
+                use std::path::Path;
+                use symbiote_adapter_cli::{CgroupControlFile, CgroupV2Fs as _};
+                let no_kill = SimCgroupV2Fs::without_kill_control();
+                let leaf_dir = Path::new("/sys/fs/cgroup/symbiote/no-kill");
+                prop_assert!(!no_kill.control_file_exists(leaf_dir, CgroupControlFile::Kill));
+                prop_assert!(no_kill.create_leaf_dir(leaf_dir).is_ok());
+                prop_assert!(no_kill.write_control_file(leaf_dir, CgroupControlFile::Kill, b"1").is_err());
+            }
+
+            // SimProcessControlPort accessors, spawn errors, empty stdin, WriteError, InitError, and FullContainment escapee status.
+            {
+                use symbiote_adapter_cli::{
+                    ChildEnvPolicy, CommandArgs, CommandSpec, CommandStdin, ContainmentTier,
+                    ManagedChildPort as _, ProcessControlPort as _, ProgramName,
+                    SessionEscapeStatus,
+                };
+                use super::super::{SimChildScript, SimOutputPlan, SimProcessControlPort, SimStdinPlan};
+
+                let mut ctrl = SimProcessControlPort::new()
+                    .with_containment_tier(ContainmentTier::FullContainment);
+                prop_assert_eq!(ctrl.containment_tier(), ContainmentTier::FullContainment);
+                ctrl.push_spawn_error("boom");
+                let mut s1 = SimChildScript::running()
+                    .with_containment_tier(ContainmentTier::FullContainment)
+                    .with_setsid_escapee();
+                s1.stdin_plan = SimStdinPlan::FromSpec;
+                s1.stdout_plan = SimOutputPlan::InitError("out-init".to_owned());
+                s1.stderr_plan = SimOutputPlan::StreamError("err-stream".to_owned());
+                ctrl.push_child(s1);
+                let mut s2 = SimChildScript::running();
+                s2.stdin_plan = SimStdinPlan::WriteError("werr".to_owned());
+                ctrl.push_child(s2);
+                let mut s3 = SimChildScript::running();
+                s3.stdin_plan = SimStdinPlan::InitError("ierr".to_owned());
+                ctrl.push_child(s3);
+                let spec = CommandSpec {
+                    program: ProgramName::CODEX,
+                    args: CommandArgs::empty(),
+                    stdin: CommandStdin::empty(),
+                    working_dir: None,
+                };
+                let env_pol = ChildEnvPolicy::default();
+                prop_assert!(ctrl.spawn_child(&spec, &env_pol).is_err());
+                if let Ok(mut child) = ctrl.spawn_child(&spec, &env_pol) {
+                    prop_assert_eq!(child.session_escape_status(), SessionEscapeStatus::EscapeDetected);
+                    prop_assert!(ctrl.start_stdin(&mut child, &CommandStdin::empty()).is_ok_and(|s| s.is_none()));
+                    prop_assert!(ctrl.start_stdout(&mut child).is_err());
+                    prop_assert!(ctrl.start_stderr(&mut child).is_ok());
+                }
+                if let Ok(mut c2) = ctrl.spawn_child(&spec, &env_pol) {
+                    prop_assert!(ctrl.start_stdin(&mut c2, &CommandStdin::empty()).is_ok());
+                }
+                if let Ok(mut c3) = ctrl.spawn_child(&spec, &env_pol) {
+                    prop_assert!(ctrl.start_stdin(&mut c3, &CommandStdin::empty()).is_err());
+                }
+                // Exhausted queue fails closed with io::Error::other.
+                prop_assert!(ctrl.spawn_child(&spec, &env_pol).is_err());
+                prop_assert_eq!(ctrl.recorded_env_policies().len(), 5);
+                prop_assert_eq!(ctrl.direct_kill_calls(), 0);
+                prop_assert_eq!(ctrl.zombie_probe_calls(), 0);
+                prop_assert_eq!(ctrl.group_probe_calls(), 0);
+                prop_assert_eq!(ctrl.reaped_absent_probe_calls(), 0);
+                prop_assert_eq!(ctrl.finalize_calls(), 0);
+                prop_assert_eq!(ctrl.full_containment_kills(), 0);
+            }
+
+            // SimSoftLimitObserver accessors and observe_soft_limit.
+            {
+                use symbiote_runtime::{BoundedResourceKind, SoftLimitObserver as _};
+                let mut obs = super::super::SimSoftLimitObserver::new();
+                prop_assert!(obs.is_empty());
+                prop_assert_eq!(obs.len(), 0);
+                let kind = BoundedResourceKind::members()[0];
+                prop_assert_eq!(obs.get(kind), None);
+                symbiote_runtime::observe_resource_soft_limit(
+                    &mut obs,
+                    kind,
+                    usize::try_from(kind.expected_worst_case()).unwrap_or(0) + 1,
+                );
+                prop_assert!(!obs.is_empty());
+                prop_assert_eq!(obs.len(), 1);
+                prop_assert!(obs.get(kind).is_some());
+                prop_assert_eq!(obs.crossings().len(), 1);
+                // Direct trait call coverage:
+                if let Some(c) = obs.get(kind) {
+                    obs.observe_soft_limit(c);
+                }
             }
         }
     }

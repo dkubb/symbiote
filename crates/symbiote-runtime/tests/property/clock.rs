@@ -23,6 +23,24 @@ mod monotonic_instant {
                 prop_assert!(end.has_reached(start));
                 prop_assert_eq!(end.as_millis(), base.saturating_add(delta));
                 prop_assert_eq!(end.saturating_duration_since(start), end.as_millis() - base);
+                prop_assert_eq!(start.saturating_duration_since(end), 0);
+                prop_assert_eq!(start.saturating_add(Duration::ZERO), start);
+                prop_assert_eq!(
+                    start.saturating_add(Duration::from_nanos(1)),
+                    start.saturating_add_millis(1)
+                );
+                prop_assert_eq!(
+                    start.saturating_add(Duration::from_millis(delta % 1000)),
+                    start.saturating_add_millis(delta % 1000)
+                );
+                #[cfg(feature = "serde")]
+                {
+                    let json = serde_json::to_string(&start);
+                    prop_assert!(json.is_ok());
+                    if let Ok(s) = json {
+                        prop_assert_eq!(serde_json::from_str::<MonotonicInstant>(&s).ok(), Some(start));
+                    }
+                }
             }
         }
     }
@@ -63,8 +81,20 @@ mod clock_port {
                     Arc::new(ManualClock::at_epoch(MonotonicInstant::from_millis(mono_ms), origin));
                 let clock_ref: &ManualClock = &anchored;
                 let expected = origin.saturating_add_millis(mono_ms);
+                prop_assert_eq!(ClockPort::now(&anchored), MonotonicInstant::from_millis(mono_ms));
+                prop_assert_eq!(ClockPort::now(&clock_ref), MonotonicInstant::from_millis(mono_ms));
                 prop_assert_eq!(ClockPort::now_epoch_millis(&anchored), expected);
                 prop_assert_eq!(ClockPort::now_epoch_millis(&clock_ref), expected);
+                ClockPort::sleep(&anchored, Duration::from_millis(1));
+                ClockPort::sleep(&clock_ref, Duration::from_millis(2));
+                prop_assert_eq!(anchored.sleep_count(), 2);
+
+                let default_clock = ManualClock::default();
+                prop_assert_eq!(default_clock.now(), MonotonicInstant::ZERO);
+                let frozen = ManualClock::frozen(MonotonicInstant::from_millis(mono_ms));
+                frozen.sleep(Duration::from_millis(50));
+                prop_assert_eq!(frozen.now(), MonotonicInstant::from_millis(mono_ms));
+                prop_assert_eq!(frozen.sleep_count(), 1);
             }
         }
     }

@@ -1314,3 +1314,1633 @@ mod check_session_context_invariants {
         }
     }
 }
+
+mod comprehensive_oracle_invariants {
+    use std::collections::BTreeMap;
+
+    use symbiote_atlas::{InMemoryPatternCatalog, PatternId, PatternVersion, sequence};
+    use symbiote_context::{Context, ContextId, ContextStore};
+    use symbiote_event_log::{Accepted, CausalDepth, EventId, EventLog, Proposal};
+    use symbiote_kernel::{
+        ArtifactDigest, CapabilityId, Command, CoordinatorSteeringState, CreatedJobSummary,
+        ExecutionState, Fact, FailureKind, INITIAL_REVISION_ID, JobId, JobLifecycle, JobPhase,
+        JobRecord, KernelError, KernelToken, ROOT_SCOPE_ID, ReadyTransition, RetrySafetyEvidence,
+        RetryWitnessId, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState,
+        ScopeRollup, SessionId, SessionLateNotificationCount, SessionRecord, SessionRunSalt,
+        SessionStatus, SpliceAdmissibility, SteeringGuidance, UnmatchedDataToken,
+    };
+    use symbiote_petri::{GuardTag, Marking, PlaceId, PortKind, TransitionId};
+    use symbiote_runtime::{
+        AcceptedReportMetadata, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError,
+        Coordinator, DeterministicEnv, DispatchedJob, EventLogSnapshot, EventLogStore,
+        ExpansionProposalIdentity, InMemoryEventLogStore, JobReportCursor, JobReportSeq,
+        ProducerDescriptor, ProducerProvenance, ProviderName, StoreError, StoreIoErrorKind,
+        StoreIoOp, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+        WorkerReportDigest, WorkerRetentionState,
+    };
+    use symbiote_scheduler::{
+        CapabilityPriorityRanker, Capacity, CausalFifoRanker, SchedulerPolicy,
+    };
+
+    use super::super::{
+        EnospcProbeOutcome, FactDerivedProjection, FaultFiredCounts, FaultFiredFloor,
+        InvariantOracle, OracleError, SessionContextAudit, SimulatedCrash, StateFingerprint,
+        check_cancel_lineage_facts, check_exact_redacted_format, check_fingerprint_match,
+        check_last_submission_ranked_prefix, check_min_faults_fired, check_no_partial_secret_echo,
+        check_no_stranded_jobs, check_scoped_paths_not_created, check_splice_isolation,
+        check_splice_isolation_facts, check_step_invariants, check_store_parity,
+        check_view_projection_parity, check_worker_clean_on_completion,
+        check_worker_ownership_on_completion, classify_process_group_probe_exit,
+        collect_absent_relative_paths, is_enospc_store_error, panic_payload_text,
+        run_until_simulated_crash, simulate_crash, verify_context_entries_bijection,
+        verify_enospc_probe_outcome, verify_producer_artifact, verify_producer_provenance,
+        verify_replay_confluence, verify_session_context_audit, verify_submitted_record,
+        verify_view_projection_against_facts,
+    };
+    use super::*;
+    use crate::fault::{FaultProfile, Percent};
+    use crate::ports::SimArtifactStore;
+    use crate::rng::SimSeed;
+    use crate::worker::{CapabilityBehavior, SimWorker};
+
+    struct OwnershipStub {
+        owned_job: Option<JobId>,
+        retaining: bool,
+    }
+
+    impl WorkerPort<String> for OwnershipStub {
+        fn producer_provenance(&self, _job: &DispatchedJob<String>) -> ProducerProvenance {
+            ProducerProvenance::Synthetic
+        }
+        fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn send_cancel(&mut self, _job: JobId, _signal: symbiote_runtime::CancelSignal) {}
+        fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+            None
+        }
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+            None
+        }
+        fn poll_sequenced_report(
+            &mut self,
+        ) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+            None
+        }
+        fn acknowledge_report(&mut self, _job: JobId) {}
+        fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+            None
+        }
+        fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+            None
+        }
+        fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+            if self.owned_job == Some(job) {
+                WorkerJobOwnership::Owned
+            } else {
+                WorkerJobOwnership::Unknown
+            }
+        }
+        fn next_job_deadline(
+            &self,
+            _target: symbiote_runtime::JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+            None
+        }
+        fn retention_state(&self) -> WorkerRetentionState {
+            if self.retaining {
+                WorkerRetentionState::RetainingWork
+            } else {
+                WorkerRetentionState::Clean
+            }
+        }
+        fn verify_session_binding(
+            &self,
+            expected: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            symbiote_runtime::verify_worker_session_binding(
+                self.session_binding(),
+                self.retention_state(),
+                expected,
+            )
+        }
+        fn bind_session(
+            &mut self,
+            _binding: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+        fn session_initial_context(&self) -> Option<&Context<String>> {
+            None
+        }
+        fn verify_session_binding_with_context(
+            &self,
+            expected: symbiote_runtime::SessionBinding,
+            _expected_initial_context: &Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            self.verify_session_binding(expected)
+        }
+        fn bind_session_with_context(
+            &mut self,
+            binding: symbiote_runtime::SessionBinding,
+            _initial_context: &Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            self.bind_session(binding)
+        }
+        fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+        fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
+    }
+
+    struct ConfigurableStore {
+        snapshot: Result<EventLogSnapshot, StoreError>,
+        metadata: BTreeMap<EventId, AcceptedReportMetadata>,
+        cursors: BTreeMap<JobId, JobReportCursor>,
+    }
+
+    impl EventLogStore for ConfigurableStore {
+        fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+            self.snapshot.clone()
+        }
+        fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn accepted_report_metadata(&self, event_id: EventId) -> Option<AcceptedReportMetadata> {
+            self.metadata.get(&event_id).cloned()
+        }
+        fn persist_rejected(&mut self, _id: EventId, _reason: &str) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
+            self.cursors.clone()
+        }
+    }
+
+    struct MapArtifacts(BTreeMap<ArtifactDigest, Vec<u8>>);
+
+    impl ArtifactStore for MapArtifacts {
+        fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+            let d = ArtifactDigest::from_bytes(bytes)
+                .map_err(|_| ArtifactStoreError::Backend("oversized".to_owned()))?;
+            drop(self.0.insert(d.clone(), bytes.to_vec()));
+            Ok(d)
+        }
+        fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {
+            self.0.get(digest).cloned().map_or(
+                ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing),
+                ArtifactLookup::Available,
+            )
+        }
+    }
+
+    fn apply_cmds(cmds: Vec<(u16, u64, Command)>) -> Option<ExecutionState> {
+        cmds.into_iter().try_fold(ExecutionState::new(), |mut st, (p, s, cmd)| {
+            EventId::try_new(p, s)
+                .ok()
+                .and_then(|eid| st.apply(Proposal::new(eid, cmd)).ok())
+                .map(|_| st)
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn oracle_error_display_and_fingerprint_all_fields_fail_closed(seed in any::<u64>()) {
+            // 1. All OracleError variants format non-emptily.
+            if let Ok(eid) = EventId::try_new(1, 2) {
+                let errs = [
+                    OracleError::CapacityExceeded { admitted: 3, capacity: Capacity::const_new::<2>() },
+                    OracleError::AcceptedRejectedOverlap(eid),
+                    OracleError::ReplayFailed(KernelError::SessionNotStarted),
+                    OracleError::StateMismatch { field: "admission_count" },
+                    OracleError::StoreLoadFailed(StoreError::Io {
+                        op: StoreIoOp::ReadFile,
+                        kind: StoreIoErrorKind::Other,
+                    }),
+                    OracleError::StoreSnapshotMismatch { detail: "accepted" },
+                    OracleError::RankedPrefixViolation { submitted: vec![JobId::const_new::<2>()] },
+                    OracleError::ProducerProvenanceMismatch {
+                        job: JobId::const_new::<3>(),
+                        detail: "missing".to_owned(),
+                    },
+                    OracleError::SecretEchoDetected { output_index: 1 },
+                    OracleError::WorkingDirMismatch {
+                        expected: Some("/a".to_owned()),
+                        observed: Some("/b".to_owned()),
+                    },
+                    OracleError::WorkerOwnershipViolation {
+                        job: JobId::const_new::<3>(),
+                        detail: "terminal_job_still_owned",
+                    },
+                    OracleError::StrandedJobDetected {
+                        job: JobId::const_new::<4>(),
+                        phase: JobPhase::InDoubt,
+                    },
+                    OracleError::InsufficientFaultsFired {
+                        fault_class: "crashes",
+                        observed: 0,
+                        minimum: 1,
+                    },
+                ];
+                for err in errs {
+                    prop_assert_ne!(err.to_string(), "");
+                }
+            }
+
+            // 2. Every field of StateFingerprint triggers its exact field name on mismatch.
+            if let (Ok(eid), Ok(wf), Ok(g)) = (
+                EventId::try_new(1, 1),
+                sequence(vec![CapabilityId::const_new::<1>()]),
+                SteeringGuidance::try_new("g".to_owned()),
+            ) {
+                let tok = KernelToken::new(eid, ContextId::const_new::<1>(), GuardTag::const_new::<1>());
+                let base = StateFingerprint {
+                    session_id: Some(SessionId::const_new::<1>()),
+                    sessions: BTreeMap::new(),
+                    context_owners: BTreeMap::new(),
+                    run_salt: None,
+                    highest_revision: INITIAL_REVISION_ID,
+                    session_late_notification_count: SessionLateNotificationCount::ZERO,
+                    admission_count: 0,
+                    is_root_exited: false,
+                    root_exit_tokens: Vec::new(),
+                    scope_rollup: vec![ScopeRollup {
+                        scope_id: ROOT_SCOPE_ID,
+                        parent: None,
+                        session_id: Some(SessionId::const_new::<1>()),
+                        revision: INITIAL_REVISION_ID,
+                        open_jobs: 0,
+                        completed_jobs: 0,
+                        output_state: ScopeOutputState::Pending,
+                        drain_state: ScopeDrainState::Active,
+                    }],
+                    created_jobs: Vec::new(),
+                    ready_atomic_transitions: Vec::new(),
+                    ready_composite_entries: Vec::new(),
+                    ready_composite_exits: Vec::new(),
+                    pending_expansions: Vec::new(),
+                    unmatched_guarded_tokens: Vec::new(),
+                    scope_markings: BTreeMap::new(),
+                    scope_workflows: BTreeMap::new(),
+                    scope_continuations: BTreeMap::new(),
+                    scope_continuation_markings: BTreeMap::new(),
+                    jobs: BTreeMap::new(),
+                    late_notifications: BTreeMap::new(),
+                    retry_evidence_events: BTreeMap::new(),
+                    current_retry_evidence: BTreeMap::new(),
+                    steering_state: CoordinatorSteeringState::Running,
+                    pending_guidance: Vec::new(),
+                    session_pending_guidance: BTreeMap::new(),
+                    job_consumed_guidance: BTreeMap::new(),
+                };
+                let ready = ReadyTransition {
+                    session_id: SessionId::const_new::<1>(),
+                    scope: ROOT_SCOPE_ID,
+                    revision: INITIAL_REVISION_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                };
+                let job_rec = JobRecord {
+                    job_id: JobId::const_new::<1>(),
+                    session_id: SessionId::const_new::<1>(),
+                    scope: ROOT_SCOPE_ID,
+                    revision: INITIAL_REVISION_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1>(),
+                    lifecycle: JobLifecycle::Created,
+                    input_tokens: Vec::new(),
+                    causal_depth: CausalDepth::ZERO,
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                };
+                let rec1 = SessionRecord {
+                    session_id: SessionId::const_new::<1>(),
+                    status: SessionStatus::Active,
+                    initial_context_id: ContextId::const_new::<1>(),
+                    head: ContextId::const_new::<1>(),
+                    start_event: eid,
+                    run_salt: None,
+                    steering_state: CoordinatorSteeringState::Running,
+                    late_notification_count: SessionLateNotificationCount::ZERO,
+                };
+                let check = |field: &'static str, mut_fn: &dyn Fn(&mut StateFingerprint)| {
+                    let mut m = base.clone();
+                    mut_fn(&mut m);
+                    check_fingerprint_match(&base, &m) == Err(OracleError::StateMismatch { field })
+                };
+                prop_assert!(check("session_id", &|fp| fp.session_id = None), "session_id");
+                prop_assert!(
+                    check("sessions", &|fp| {
+                        let _ = fp.sessions.insert(SessionId::const_new::<1>(), rec1.clone());
+                    }),
+                    "sessions"
+                );
+                prop_assert!(
+                    check("context_owners", &|fp| {
+                        let _ = fp.context_owners.insert(ContextId::const_new::<1>(), SessionId::const_new::<1>());
+                    }),
+                    "context_owners"
+                );
+                prop_assert!(check("root_exit_tokens", &|fp| fp.root_exit_tokens.push(tok)), "root_exit_tokens");
+                prop_assert!(check("scope_rollup", &|fp| fp.scope_rollup.clear()), "scope_rollup");
+                prop_assert!(
+                    check("created_jobs", &|fp| fp.created_jobs.push(CreatedJobSummary {
+                        job_id: JobId::const_new::<1>(),
+                        session_id: SessionId::const_new::<1>(),
+                        scope: ROOT_SCOPE_ID,
+                        revision: INITIAL_REVISION_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        capability: CapabilityId::const_new::<1>(),
+                        causal_depth: CausalDepth::ZERO,
+                    })),
+                    "created_jobs"
+                );
+                prop_assert!(check("ready_atomic_transitions", &|fp| fp.ready_atomic_transitions.push(ready.clone())), "ready_atomic");
+                prop_assert!(check("ready_composite_entries", &|fp| fp.ready_composite_entries.push(ready.clone())), "ready_comp_entry");
+                prop_assert!(check("ready_composite_exits", &|fp| fp.ready_composite_exits.push((ScopeInstanceId::const_new::<2>(), 0))), "ready_comp_exit");
+                prop_assert!(check("pending_expansions", &|fp| fp.pending_expansions.push((ROOT_SCOPE_ID, eid, Some(SpliceAdmissibility::Admissible)))), "pending_exp");
+                prop_assert!(
+                    check("unmatched_guarded_tokens", &|fp| fp.unmatched_guarded_tokens.push(UnmatchedDataToken {
+                        session_id: SessionId::const_new::<1>(),
+                        scope: ROOT_SCOPE_ID,
+                        place: PlaceId::const_new::<1>(),
+                        token_index: 0,
+                        token: tok,
+                    })),
+                    "unmatched_guarded"
+                );
+                prop_assert!(
+                    check("scope_markings", &|fp| {
+                        drop(fp.scope_markings.insert(ROOT_SCOPE_ID, Marking::with_token(PlaceId::const_new::<1>(), tok)));
+                    }),
+                    "scope_markings"
+                );
+                prop_assert!(
+                    check("scope_workflows", &|fp| {
+                        drop(fp.scope_workflows.insert(ROOT_SCOPE_ID, wf.clone()));
+                    }),
+                    "scope_workflows"
+                );
+                prop_assert!(
+                    check("jobs", &|fp| {
+                        drop(fp.jobs.insert(JobId::const_new::<1>(), job_rec.clone()));
+                    }),
+                    "jobs"
+                );
+                prop_assert!(
+                    check("retry_evidence_events", &|fp| {
+                        let mut inner = BTreeMap::new();
+                        let _ = inner.insert(eid, RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()));
+                        drop(fp.retry_evidence_events.insert(JobId::const_new::<1>(), inner));
+                    }),
+                    "retry_evidence_events"
+                );
+                prop_assert!(
+                    check("current_retry_evidence", &|fp| {
+                        let mut inner = BTreeMap::new();
+                        let _ = inner.insert(eid, RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()));
+                        drop(fp.current_retry_evidence.insert(JobId::const_new::<1>(), inner));
+                    }),
+                    "current_retry_evidence"
+                );
+                prop_assert!(check("steering_state", &|fp| fp.steering_state = CoordinatorSteeringState::Paused), "steering_state");
+                prop_assert!(check("pending_guidance", &|fp| fp.pending_guidance.push(g.clone())), "pending_guidance");
+                prop_assert!(
+                    check("session_pending_guidance", &|fp| {
+                        drop(fp.session_pending_guidance.insert(SessionId::const_new::<1>(), vec![g.clone()]));
+                    }),
+                    "session_pending_guidance"
+                );
+                prop_assert!(
+                    check("job_consumed_guidance", &|fp| {
+                        drop(fp.job_consumed_guidance.insert(JobId::const_new::<1>(), vec![g.clone()]));
+                    }),
+                    "job_consumed_guidance"
+                );
+            }
+
+            // 3. Crash sentinel, panic payload rendering, redaction, partial secret echo, ENOSPC, PGID probe, scoped paths, and FaultFiredFloor.
+            prop_assert_eq!(run_until_simulated_crash(|| seed), Ok(seed));
+            let crashed = run_until_simulated_crash(|| -> u64 { simulate_crash() });
+            prop_assert!(crashed.is_err());
+            if let Err(tok) = crashed {
+                let copy: SimulatedCrash = tok;
+                prop_assert_eq!(tok, copy);
+                prop_assert_ne!(format!("{tok:?}"), "");
+            }
+            let p_str = std::panic::catch_unwind(|| {
+                run_until_simulated_crash(|| -> u8 { std::panic::resume_unwind(Box::new("str-bug")) })
+            });
+            prop_assert_eq!(p_str.map_err(|p| panic_payload_text(&*p)), Err("str-bug".to_owned()));
+            let p_string = std::panic::catch_unwind(|| {
+                run_until_simulated_crash(|| -> u8 { std::panic::resume_unwind(Box::new(format!("s-{seed}"))) })
+            });
+            prop_assert_eq!(p_string.map_err(|p| panic_payload_text(&*p)), Err(format!("s-{seed}")));
+            let p_other = std::panic::catch_unwind(|| {
+                run_until_simulated_crash(|| -> u8 { std::panic::resume_unwind(Box::new(7u32)) })
+            });
+            prop_assert_eq!(
+                p_other.map_err(|p| panic_payload_text(&*p)),
+                Err("non-string panic payload".to_owned())
+            );
+
+            prop_assert_eq!(check_no_partial_secret_echo(&["clean"], &["sk-live-secret", "ab"], 6), Ok(()));
+            prop_assert_eq!(check_no_partial_secret_echo(&["sk-liv"], &["sk-live-secret"], 0), Ok(()));
+            prop_assert_eq!(
+                check_no_partial_secret_echo(&["full: sk-live-secret"], &["sk-live-secret"], 6),
+                Err(OracleError::SecretEchoDetected { output_index: 0 })
+            );
+            prop_assert_eq!(
+                check_exact_redacted_format("<r>", "D(<r>)", "<r>", "D(<r>)"),
+                Ok(())
+            );
+            prop_assert_eq!(
+                check_exact_redacted_format("bad", "D(<r>)", "<r>", "D(<r>)"),
+                Err(OracleError::SecretEchoDetected { output_index: 0 })
+            );
+            prop_assert_eq!(
+                check_exact_redacted_format("<r>", "bad", "<r>", "D(<r>)"),
+                Err(OracleError::SecretEchoDetected { output_index: 1 })
+            );
+
+            let storage_full =
+                StoreError::Io { op: StoreIoOp::WriteFile, kind: StoreIoErrorKind::StorageFull };
+            let perm_err =
+                StoreError::Io { op: StoreIoOp::WriteFile, kind: StoreIoErrorKind::PermissionDenied };
+            prop_assert!(is_enospc_store_error(&storage_full));
+            prop_assert!(!is_enospc_store_error(&perm_err));
+            prop_assert!(!is_enospc_store_error(&StoreError::LockHeld));
+            let ok_enospc = EnospcProbeOutcome {
+                full_disk_write: Err(storage_full),
+                no_leftover_files: true,
+                retry_after_free_ok: true,
+                reopen_parity_ok: true,
+            };
+            prop_assert_eq!(verify_enospc_probe_outcome(ok_enospc), Ok(()));
+            let e_ok = verify_enospc_probe_outcome(EnospcProbeOutcome { full_disk_write: Ok(()), ..ok_enospc });
+            prop_assert!(e_ok.is_err());
+            let e_perm = verify_enospc_probe_outcome(EnospcProbeOutcome { full_disk_write: Err(perm_err), ..ok_enospc });
+            prop_assert!(e_perm.is_err());
+            let e_left = verify_enospc_probe_outcome(EnospcProbeOutcome { no_leftover_files: false, ..ok_enospc });
+            prop_assert!(e_left.is_err());
+            let e_retry = verify_enospc_probe_outcome(EnospcProbeOutcome { retry_after_free_ok: false, ..ok_enospc });
+            prop_assert!(e_retry.is_err());
+            let e_reopen = verify_enospc_probe_outcome(EnospcProbeOutcome { reopen_parity_ok: false, ..ok_enospc });
+            prop_assert!(e_reopen.is_err());
+
+            prop_assert_eq!(
+                classify_process_group_probe_exit(None),
+                Err(OracleError::StateMismatch { field: "process_group_probe_error" })
+            );
+            #[cfg(all(feature = "adapters", unix))]
+            {
+                use core::time::Duration;
+                use super::super::{
+                    ProcessGroupProbeStatus, probe_process_group_alive,
+                    probe_process_group_alive_with_timeout,
+                };
+                prop_assert_eq!(
+                    probe_process_group_alive("/nonexistent-symbiote-probe-shell", 0),
+                    Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
+                );
+                prop_assert_eq!(probe_process_group_alive("/bin/sh", 0), Ok(ProcessGroupProbeStatus::Alive));
+                let false_bin = if std::path::Path::new("/usr/bin/false").exists() {
+                    "/usr/bin/false"
+                } else {
+                    "/bin/false"
+                };
+                prop_assert_eq!(probe_process_group_alive(false_bin, 0), Ok(ProcessGroupProbeStatus::Dead));
+                prop_assert_eq!(
+                    probe_process_group_alive_with_timeout("/bin/sh", 0, Duration::ZERO),
+                    Err(OracleError::StateMismatch { field: "process_group_probe_timeout" })
+                );
+            }
+
+            let pid = std::process::id();
+            let rel = format!("symbiote-prop-absent-{pid}-{seed}.tmp");
+            let absent = collect_absent_relative_paths(&[
+                "   ".to_owned(),
+                format!("--flag={rel}"),
+                "/abs/ignored".to_owned(),
+            ]);
+            prop_assert!(absent.contains(&std::path::PathBuf::from(&rel)));
+            prop_assert_eq!(check_scoped_paths_not_created(&absent), Ok(()));
+            let leak = std::env::temp_dir().join(format!("symbiote-prop-leak-{pid}-{seed}.tmp"));
+            drop(std::fs::remove_file(&leak));
+            prop_assert_eq!(check_scoped_paths_not_created(std::slice::from_ref(&leak)), Ok(()));
+            if std::fs::write(&leak, b"x").is_ok() {
+                prop_assert_eq!(
+                    check_scoped_paths_not_created(std::slice::from_ref(&leak)),
+                    Err(OracleError::StateMismatch { field: "scoped_path_leaked_outside_scratch" })
+                );
+                drop(std::fs::remove_file(&leak));
+            }
+
+            prop_assert_eq!(FaultFiredFloor::for_chaos_sweep(FaultProfile::chaos(), 5), FaultFiredFloor::default());
+            prop_assert_eq!(FaultFiredFloor::for_chaos_sweep(FaultProfile::clean(), 12), FaultFiredFloor::default());
+            let chaos_floor = FaultFiredFloor::for_chaos_sweep(FaultProfile::chaos(), 10);
+            let partial_floor = FaultFiredFloor::for_chaos_sweep(
+                FaultProfile { reorder_pct: Percent::HUNDRED, ..FaultProfile::clean() },
+                10,
+            );
+            prop_assert_eq!(partial_floor.min_crashes, 0);
+            prop_assert_eq!(partial_floor.min_reports_refused, 1);
+            let full_ok = FaultFiredCounts {
+                crashes: 1,
+                store_faults: 1,
+                retries: 1,
+                cancel_races: 1,
+                splices_rejected: 1,
+                reports_refused: 1,
+            };
+            prop_assert_eq!(check_min_faults_fired(full_ok, chaos_floor), Ok(()));
+        }
+
+        #[test]
+        fn invariants_delegators_projections_store_parity_and_provenance_fail_closed(
+            seed in any::<u64>(),
+        ) {
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let s1 = SessionId::const_new::<1>();
+            let s2 = SessionId::const_new::<2>();
+            let c1 = ContextId::const_new::<1>();
+            let c2 = ContextId::const_new::<2>();
+            let c9 = ContextId::const_new::<9>();
+            let tag = GuardTag::const_new::<1>();
+
+            // 1. Cancel lineage, splice isolation, context bijection, and submitted record negative controls.
+            if let (Ok(e1), Ok(e2), Ok(e3)) =
+                (EventId::try_new(1, 1), EventId::try_new(1, 2), EventId::try_new(1, 3))
+            {
+                let retry_after_cancel = vec![
+                    Fact::JobRetried {
+                        superseded: JobId::const_new::<9>(),
+                        replacement: JobId::const_new::<10>(),
+                        evidence_event: e3,
+                        causes: vec![e1, e3],
+                    },
+                    Fact::CancelRequested { job: j1, causes: vec![e1] },
+                    Fact::JobRetried {
+                        superseded: j1,
+                        replacement: j2,
+                        evidence_event: e3,
+                        causes: vec![e1, e3],
+                    },
+                ];
+                prop_assert_eq!(
+                    check_cancel_lineage_facts(&retry_after_cancel),
+                    Err(OracleError::StateMismatch { field: "cancel_lineage_retry" })
+                );
+                let ack_then_success = [
+                    Fact::CancelAcknowledged { job: j1, causes: vec![e1] },
+                    Fact::JobSucceeded {
+                        job: j1,
+                        outcome: tag,
+                        output_context_id: c1,
+                        proposed_expansion: None,
+                        causes: vec![e1],
+                    },
+                ];
+                prop_assert_eq!(
+                    check_cancel_lineage_facts(&ack_then_success),
+                    Err(OracleError::StateMismatch { field: "cancel_lineage_observed_success" })
+                );
+                let dup_rev = [
+                    Fact::SpliceAdmitted {
+                        scope: ROOT_SCOPE_ID,
+                        source_result_event: e2,
+                        new_revision: RevisionId::const_new::<2>(),
+                        causes: vec![e2],
+                    },
+                    Fact::SpliceAdmitted {
+                        scope: ROOT_SCOPE_ID,
+                        source_result_event: e3,
+                        new_revision: RevisionId::const_new::<2>(),
+                        causes: vec![e3],
+                    },
+                ];
+                prop_assert_eq!(
+                    check_splice_isolation_facts(&dup_rev),
+                    Err(OracleError::StateMismatch { field: "splice_revision_collision" })
+                );
+            }
+            prop_assert_eq!(
+                verify_context_entries_bijection(vec![
+                    (c1, Context::<String>::empty()),
+                    (c2, Context::<String>::empty()),
+                ]),
+                Err(OracleError::StateMismatch { field: "context_store_bijection" })
+            );
+
+            // 2. Stranded jobs, worker ownership/cleanliness, capacity exceeded, and InvariantOracle delegators.
+            if let Ok(wf) = fan_out_join(
+                CapabilityId::const_new::<1>(),
+                vec![CapabilityId::const_new::<20>(), CapabilityId::const_new::<10>()],
+                CapabilityId::const_new::<30>(),
+            ) && let Some(mut st) = apply_cmds(vec![
+                (
+                    1,
+                    1,
+                    Command::StartSession {
+                        session: s1,
+                        workflow: wf,
+                        initial_context_id: c1,
+                        entry_outcome: tag,
+                        run_salt: Some(SessionRunSalt::const_new::<42>()),
+                    },
+                ),
+                (
+                    1,
+                    2,
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: j1,
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                ),
+            ]) {
+                prop_assert_eq!(check_splice_isolation(st.view()), Ok(()));
+                prop_assert_eq!(
+                    check_no_stranded_jobs(st.view()),
+                    Err(OracleError::StrandedJobDetected { job: j1, phase: JobPhase::Created })
+                );
+                let fifo = SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker);
+                let cap_prio =
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CapabilityPriorityRanker);
+                let sim_rank = SchedulerPolicy::new(
+                    Capacity::const_new::<2>(),
+                    crate::ports::SimRanker::new(SimSeed(seed)),
+                );
+                let sim_rank_one = SchedulerPolicy::new(
+                    Capacity::const_new::<1>(),
+                    crate::ports::SimRanker::new(SimSeed(seed)),
+                );
+                prop_assert_eq!(
+                    InvariantOracle::check_last_submission_ranked_prefix(
+                        &ExecutionState::new().view(),
+                        &fifo,
+                    ),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    InvariantOracle::check_last_submission_ranked_prefix(&st.view(), &fifo),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    InvariantOracle::check_last_submission_ranked_prefix(
+                        &ExecutionState::new().view(),
+                        &cap_prio,
+                    ),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    InvariantOracle::check_last_submission_ranked_prefix(&st.view(), &cap_prio),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    InvariantOracle::check_last_submission_ranked_prefix(
+                        &ExecutionState::new().view(),
+                        &sim_rank,
+                    ),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    InvariantOracle::check_last_submission_ranked_prefix(&st.view(), &sim_rank),
+                    Ok(())
+                );
+
+                for (p, s, cmd) in [
+                    (
+                        1,
+                        3,
+                        Command::SubmitJob {
+                            job: j1,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
+                    (2, 1, Command::MarkRunning { job: j1 }),
+                    (
+                        2,
+                        2,
+                        Command::ReportSuccess {
+                            job: j1,
+                            outcome: tag,
+                            output_context_id: c1,
+                            proposed_expansion: None,
+                        },
+                    ),
+                    (
+                        1,
+                        4,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j2,
+                            transition: TransitionId::const_new::<2>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                    (
+                        1,
+                        5,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j3,
+                            transition: TransitionId::const_new::<3>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                ] {
+                    if let Ok(eid) = EventId::try_new(p, s) {
+                        drop(st.apply(Proposal::new(eid, cmd)));
+                    }
+                }
+                prop_assert_eq!(
+                    InvariantOracle::check_ranked_prefix(&st.view(), &fifo, &[j2]),
+                    Ok(())
+                );
+                prop_assert!(
+                    InvariantOracle::check_ranked_prefix(&st.view(), &cap_prio, &[j2]).is_err()
+                );
+                prop_assert_eq!(
+                    InvariantOracle::check_ranked_prefix(&st.view(), &cap_prio, &[j3]),
+                    Ok(())
+                );
+                prop_assert!(
+                    InvariantOracle::check_ranked_prefix(&st.view(), &sim_rank_one, &[j2, j3]).is_err()
+                );
+                prop_assert!(
+                    InvariantOracle::check_ranked_prefix(&st.view(), &sim_rank, &[j2, j2]).is_err()
+                );
+                if let (Ok(e6), Ok(e7)) = (EventId::try_new(1, 6), EventId::try_new(1, 7)) {
+                    drop(st.apply(Proposal::new(
+                        e6,
+                        Command::SubmitJob {
+                            job: j2,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    )));
+                    prop_assert_eq!(check_last_submission_ranked_prefix(&st.view(), &fifo), Ok(()));
+                    prop_assert!(
+                        check_last_submission_ranked_prefix(&st.view(), &cap_prio).is_err()
+                    );
+                    drop(check_last_submission_ranked_prefix(&st.view(), &sim_rank));
+                    drop(st.apply(Proposal::new(
+                        e7,
+                        Command::SubmitJob {
+                            job: j3,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    )));
+                }
+                prop_assert_eq!(
+                    InvariantOracle::check_step_invariants(&st.view(), Capacity::const_new::<2>()),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    check_step_invariants(&st.view(), Capacity::const_new::<1>()),
+                    Err(OracleError::CapacityExceeded {
+                        admitted: 2,
+                        capacity: Capacity::const_new::<1>(),
+                    })
+                );
+                let mut valid_ctx = ContextStore::<String>::new();
+                let _ = valid_ctx.intern(Context::empty());
+                prop_assert_eq!(
+                    InvariantOracle::check_step_invariants_with_contexts(
+                        &st.view(),
+                        &valid_ctx,
+                        Capacity::const_new::<2>(),
+                    ),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    InvariantOracle::check_step_invariants_with_contexts(
+                        &st.view(),
+                        &valid_ctx,
+                        Capacity::const_new::<1>(),
+                    ),
+                    Err(OracleError::CapacityExceeded {
+                        admitted: 2,
+                        capacity: Capacity::const_new::<1>(),
+                    })
+                );
+                prop_assert!(matches!(
+                    InvariantOracle::check_step_invariants_with_contexts(
+                        &st.view(),
+                        &ContextStore::<String>::new(),
+                        Capacity::const_new::<2>(),
+                    ),
+                    Err(OracleError::ReplayFailed(KernelError::MissingContext(_)))
+                ));
+                let snap = EventLogSnapshot {
+                    accepted: st.view().event_log().accepted().to_vec(),
+                    rejected: Vec::new(),
+                };
+                prop_assert!(InvariantOracle::verify_replay_confluence(&snap, seed, 4).is_ok());
+                let overlap = EventLogSnapshot {
+                    accepted: snap.accepted.clone(),
+                    rejected: vec![snap.accepted[0].id()],
+                };
+                prop_assert_eq!(
+                    verify_replay_confluence(&overlap, seed, 2),
+                    Err(OracleError::AcceptedRejectedOverlap(snap.accepted[0].id()))
+                );
+                let broken = EventLogSnapshot {
+                    accepted: snap.accepted[1..].to_vec(),
+                    rejected: Vec::new(),
+                };
+                prop_assert!(matches!(
+                    verify_replay_confluence(&broken, seed, 2),
+                    Err(OracleError::ReplayFailed(_))
+                ));
+
+                // Worker ownership and cleanliness checks on a completed job.
+                let clean_w = OwnershipStub { owned_job: None, retaining: false };
+                let leak_w = OwnershipStub { owned_job: Some(j1), retaining: false };
+                let retain_w = OwnershipStub { owned_job: None, retaining: true };
+                prop_assert_eq!(check_worker_ownership_on_completion(&clean_w, st.view()), Ok(()));
+                prop_assert_eq!(check_worker_clean_on_completion(&clean_w, st.view()), Ok(()));
+                prop_assert_eq!(
+                    check_worker_ownership_on_completion(&leak_w, st.view()),
+                    Err(OracleError::WorkerOwnershipViolation {
+                        job: j1,
+                        detail: "terminal_job_still_owned",
+                    })
+                );
+                prop_assert_eq!(
+                    check_worker_clean_on_completion(&retain_w, st.view()),
+                    Err(OracleError::WorkerOwnershipViolation {
+                        job: j1,
+                        detail: "worker_still_retaining_work",
+                    })
+                );
+            }
+
+            // 3. Projection parity, SessionContextAudit, and orphan FactDerivedProjection.
+            if let (Ok(wf), Ok(exp), Ok(ev_evid), Ok(ev_succ), Ok(g1)) = (
+                sequence(vec![CapabilityId::const_new::<1>()]),
+                sequence(vec![CapabilityId::const_new::<2>()]),
+                EventId::try_new(2, 2),
+                EventId::try_new(2, 5),
+                SteeringGuidance::try_new("g1".to_owned()),
+            ) && let Some(st) = apply_cmds(vec![
+                (
+                    1,
+                    1,
+                    Command::StartSession {
+                        session: s1,
+                        workflow: wf,
+                        initial_context_id: c1,
+                        entry_outcome: tag,
+                        run_salt: Some(SessionRunSalt::const_new::<42>()),
+                    },
+                ),
+                (
+                    1,
+                    2,
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: j1,
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                ),
+                (
+                    1,
+                    3,
+                    Command::SubmitJob {
+                        job: j1,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
+                ),
+                (2, 1, Command::MarkInDoubt { job: j1 }),
+                (
+                    2,
+                    2,
+                    Command::RecordRetryEvidence {
+                        job: j1,
+                        evidence: RetrySafetyEvidence::typed_semantics(
+                            RetryWitnessId::const_new::<7>(),
+                        ),
+                    },
+                ),
+                (1, 4, Command::RetryJob { superseded: j1, replacement: j2, evidence_event: ev_evid }),
+                (2, 3, Command::RecordLateNotification { job: j1, detail: "late".to_owned() }),
+                (1, 5, Command::PauseAdmissions),
+                (1, 6, Command::QueueSteeringGuidance { guidance: g1.clone() }),
+                (1, 7, Command::ResumeAdmissions),
+                (
+                    1,
+                    8,
+                    Command::SubmitJob {
+                        job: j2,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
+                ),
+                (2, 4, Command::MarkRunning { job: j2 }),
+                (
+                    2,
+                    5,
+                    Command::ReportSuccess {
+                        job: j2,
+                        outcome: tag,
+                        output_context_id: c1,
+                        proposed_expansion: Some(exp),
+                    },
+                ),
+                (
+                    1,
+                    9,
+                    Command::AdmitSplice {
+                        scope: ROOT_SCOPE_ID,
+                        source_result_event: ev_succ,
+                        new_revision: RevisionId::const_new::<2>(),
+                    },
+                ),
+                (1, 10, Command::PauseAdmissions),
+                (1, 11, Command::QueueSteeringGuidance { guidance: g1.clone() }),
+            ]) {
+                let view = st.view();
+                let fp = StateFingerprint::from_view(&view);
+                let accepted = view.event_log().accepted();
+                let late_counts: BTreeMap<JobId, usize> = fp
+                    .jobs
+                    .keys()
+                    .filter_map(|&j| view.late_notification_count(j).map(|c| (j, usize::from(*c.as_inner()))))
+                    .collect();
+                let retry_counts: BTreeMap<JobId, usize> = fp
+                    .jobs
+                    .keys()
+                    .filter_map(|&j| view.retry_evidence_count(j).map(|c| (j, usize::from(*c.as_inner()))))
+                    .collect();
+                prop_assert_eq!(check_view_projection_parity(view, &fp), Ok(()));
+                let defect = |field: &'static str, f: &dyn Fn(&mut StateFingerprint)| {
+                    let mut m = fp.clone();
+                    f(&mut m);
+                    verify_view_projection_against_facts(accepted, &m, &late_counts, &retry_counts)
+                        == Err(OracleError::StateMismatch { field })
+                };
+                prop_assert!(defect("run_salt", &|m| m.run_salt = None), "run_salt");
+                prop_assert!(defect("highest_revision", &|m| m.highest_revision = INITIAL_REVISION_ID), "highest_revision");
+                prop_assert!(
+                    defect("session_late_notification_count", &|m| {
+                        m.session_late_notification_count = SessionLateNotificationCount::ZERO;
+                    }),
+                    "session_late_notification_count"
+                );
+                prop_assert!(
+                    defect("late_notifications", &|m| {
+                        drop(m.late_notifications.remove(&j1));
+                    }),
+                    "late_notifications"
+                );
+                prop_assert!(
+                    defect("retry_evidence_events", &|m| {
+                        drop(m.retry_evidence_events.remove(&j1));
+                    }),
+                    "retry_evidence_events"
+                );
+                prop_assert!(
+                    defect("current_retry_evidence", &|m| {
+                        let mut inner = BTreeMap::new();
+                        let _ = inner.insert(
+                            ev_evid,
+                            RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<7>()),
+                        );
+                        drop(m.current_retry_evidence.insert(j1, inner));
+                    }),
+                    "current_retry_evidence"
+                );
+                prop_assert!(defect("steering_state", &|m| m.steering_state = CoordinatorSteeringState::Running), "steering_state");
+                prop_assert!(defect("pending_guidance", &|m| m.pending_guidance.clear()), "pending_guidance");
+                prop_assert!(
+                    defect("session_pending_guidance", &|m| {
+                        drop(m.session_pending_guidance.insert(s2, vec![g1.clone()]));
+                    }),
+                    "session_pending_guidance"
+                );
+                prop_assert!(defect("job_consumed_guidance", &|m| m.job_consumed_guidance.clear()), "job_consumed_guidance");
+                prop_assert!(
+                    defect("context_owners", &|m| {
+                        let _ = m.context_owners.insert(c9, s1);
+                    }),
+                    "context_owners"
+                );
+                prop_assert!(defect("sessions", &|m| m.sessions.clear()), "sessions");
+
+                let mut bad_retry = retry_counts.clone();
+                let _ = bad_retry.insert(j1, 9);
+                prop_assert_eq!(
+                    verify_view_projection_against_facts(accepted, &fp, &late_counts, &bad_retry),
+                    Err(OracleError::StateMismatch { field: "retry_evidence_count" })
+                );
+                let mut bad_late = late_counts.clone();
+                let _ = bad_late.insert(j1, 0);
+                prop_assert_eq!(
+                    verify_view_projection_against_facts(accepted, &fp, &bad_late, &retry_counts),
+                    Err(OracleError::StateMismatch { field: "late_notification_count" })
+                );
+            }
+
+            if let Ok(e1) = EventId::try_new(1, 1) {
+                let rec1 = SessionRecord {
+                    session_id: s1,
+                    status: SessionStatus::Active,
+                    initial_context_id: c1,
+                    head: c2,
+                    start_event: e1,
+                    run_salt: None,
+                    steering_state: CoordinatorSteeringState::Running,
+                    late_notification_count: SessionLateNotificationCount::ZERO,
+                };
+                let mut owners = BTreeMap::new();
+                let _ = owners.insert(c1, s1);
+                let _ = owners.insert(c2, s1);
+                let base_audit = SessionContextAudit {
+                    sessions: vec![rec1],
+                    context_owners: owners,
+                    head_lookups: vec![(s1, c2, Some((s1, c2)))],
+                    marking_tokens: vec![(Some(s1), c2)],
+                    job_tokens: vec![(s1, c1)],
+                };
+                prop_assert_eq!(verify_session_context_audit(&base_audit), Ok(()));
+                let mut b1 = base_audit.clone();
+                let _ = b1.context_owners.insert(c1, s2);
+                prop_assert_eq!(
+                    verify_session_context_audit(&b1),
+                    Err(OracleError::StateMismatch { field: "session_initial_context_owner" })
+                );
+                let mut b2 = base_audit.clone();
+                let _ = b2.context_owners.insert(c2, s2);
+                prop_assert_eq!(
+                    verify_session_context_audit(&b2),
+                    Err(OracleError::StateMismatch { field: "session_head_context_owner" })
+                );
+                let mut b3 = base_audit.clone();
+                b3.head_lookups = vec![(s1, c2, None)];
+                prop_assert_eq!(
+                    verify_session_context_audit(&b3),
+                    Err(OracleError::StateMismatch { field: "session_head_reverse_lookup" })
+                );
+                let mut b4 = base_audit.clone();
+                let _ = b4.context_owners.insert(c9, s2);
+                prop_assert_eq!(
+                    verify_session_context_audit(&b4),
+                    Err(OracleError::StateMismatch { field: "dangling_context_owner" })
+                );
+                let mut b5 = base_audit.clone();
+                b5.marking_tokens = vec![(Some(s1), c9)];
+                prop_assert_eq!(
+                    verify_session_context_audit(&b5),
+                    Err(OracleError::StateMismatch { field: "unowned_marking_token" })
+                );
+                let mut b6 = base_audit.clone();
+                b6.marking_tokens = vec![(Some(s2), c2)];
+                prop_assert_eq!(
+                    verify_session_context_audit(&b6),
+                    Err(OracleError::StateMismatch { field: "scope_session_mismatch" })
+                );
+                let mut b7 = base_audit;
+                b7.job_tokens = vec![(s2, c1)];
+                prop_assert_eq!(
+                    verify_session_context_audit(&b7),
+                    Err(OracleError::StateMismatch { field: "job_token_session_mismatch" })
+                );
+
+                // FactDerivedProjection orphan facts tolerance.
+                let mut log = EventLog::new();
+                let orphan_tok = KernelToken::new(e1, c9, tag);
+                let orphans = [
+                    Fact::SessionCompleted { session: s1, head_context_id: c1, causes: Vec::new() },
+                    Fact::ContextUpdated {
+                        session: s1,
+                        previous_head: c1,
+                        context_id: c2,
+                        causes: Vec::new(),
+                    },
+                    Fact::JobCreated {
+                        scope: ROOT_SCOPE_ID,
+                        revision: INITIAL_REVISION_ID,
+                        job: j1,
+                        transition: TransitionId::const_new::<1>(),
+                        input_tokens: Vec::new(),
+                        causes: Vec::new(),
+                    },
+                    Fact::JobCreated {
+                        scope: ROOT_SCOPE_ID,
+                        revision: INITIAL_REVISION_ID,
+                        job: j3,
+                        transition: TransitionId::const_new::<1>(),
+                        input_tokens: vec![(PortKind::Dependency, orphan_tok)],
+                        causes: Vec::new(),
+                    },
+                    Fact::CompositeEntered {
+                        parent_scope: ROOT_SCOPE_ID,
+                        parent_revision: INITIAL_REVISION_ID,
+                        child_scope: ScopeInstanceId::const_new::<2>(),
+                        transition: TransitionId::const_new::<1>(),
+                        consumed_tokens: Vec::new(),
+                        entry_context_id: c1,
+                        entry_outcome: tag,
+                        causes: Vec::new(),
+                    },
+                    Fact::CompositeEntered {
+                        parent_scope: ROOT_SCOPE_ID,
+                        parent_revision: INITIAL_REVISION_ID,
+                        child_scope: ScopeInstanceId::const_new::<3>(),
+                        transition: TransitionId::const_new::<1>(),
+                        consumed_tokens: vec![orphan_tok],
+                        entry_context_id: c1,
+                        entry_outcome: tag,
+                        causes: Vec::new(),
+                    },
+                    Fact::LateNotificationRecorded {
+                        job: j1,
+                        detail: "late".to_owned(),
+                        causes: Vec::new(),
+                    },
+                    Fact::RetryEvidenceRecorded {
+                        job: j1,
+                        evidence: RetrySafetyEvidence::typed_semantics(
+                            RetryWitnessId::const_new::<1>(),
+                        ),
+                        causes: Vec::new(),
+                    },
+                    Fact::JobSucceeded {
+                        job: j1,
+                        outcome: tag,
+                        output_context_id: c2,
+                        proposed_expansion: None,
+                        causes: Vec::new(),
+                    },
+                    Fact::JobRetried {
+                        superseded: j1,
+                        replacement: j2,
+                        evidence_event: e1,
+                        causes: Vec::new(),
+                    },
+                    Fact::JobFailed {
+                        job: j2,
+                        reason: FailureKind::ValidationRejected,
+                        causes: Vec::new(),
+                    },
+                ];
+                for (i, f) in orphans.into_iter().enumerate() {
+                    if let Ok(eid) = EventId::try_new(1, (i + 1) as u64) {
+                        drop(log.restore_accepted(eid, f));
+                    }
+                }
+                prop_assert!(FactDerivedProjection::from_accepted(log.accepted()).sessions.is_empty());
+            }
+
+            // 4. Store parity metadata / resolved_pattern / load error / unexpected metadata / cursor bounds.
+            if let (Ok(wf), Ok(exp), Ok(pat_a), Ok(pat_b)) = (
+                sequence(vec![CapabilityId::const_new::<1>()]),
+                sequence(vec![CapabilityId::const_new::<2>()]),
+                PatternId::try_new("pat/a".to_owned()),
+                PatternId::try_new("pat/b".to_owned()),
+            ) && let Some(st) = apply_cmds(vec![
+                (
+                    1,
+                    1,
+                    Command::StartSession {
+                        session: s1,
+                        workflow: wf,
+                        initial_context_id: c1,
+                        entry_outcome: tag,
+                        run_salt: None,
+                    },
+                ),
+                (
+                    1,
+                    2,
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: j1,
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                ),
+                (
+                    1,
+                    3,
+                    Command::SubmitJob {
+                        job: j1,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
+                ),
+                (2, 1, Command::MarkRunning { job: j1 }),
+                (
+                    2,
+                    2,
+                    Command::ReportSuccess {
+                        job: j1,
+                        outcome: tag,
+                        output_context_id: c1,
+                        proposed_expansion: Some(exp),
+                    },
+                ),
+            ]) {
+                let err_store = ConfigurableStore {
+                    snapshot: Err(StoreError::LockHeld),
+                    metadata: BTreeMap::new(),
+                    cursors: BTreeMap::new(),
+                };
+                prop_assert!(matches!(
+                    InvariantOracle::check_store_parity(&st.view(), &err_store),
+                    Err(OracleError::StoreLoadFailed(StoreError::LockHeld))
+                ));
+                let bad_acc = ConfigurableStore {
+                    snapshot: Ok(EventLogSnapshot { accepted: Vec::new(), rejected: Vec::new() }),
+                    metadata: BTreeMap::new(),
+                    cursors: BTreeMap::new(),
+                };
+                prop_assert_eq!(
+                    check_store_parity(&st.view(), &bad_acc),
+                    Err(OracleError::StoreSnapshotMismatch { detail: "accepted" })
+                );
+
+                if let (Ok(e_coord), Ok(e_run), Ok(e_succ)) =
+                    (EventId::try_new(1, 1), EventId::try_new(2, 1), EventId::try_new(2, 2))
+                {
+                    let accepted = st.view().event_log().accepted().to_vec();
+                    let run_ok = AcceptedReportMetadata {
+                        report_digest: Some(WorkerReportDigest::from_u128(1)),
+                        expansion_identity: None,
+                        resolved_pattern: None,
+                        succeeded_outcome: None,
+                        job_report_cursor: Some((
+                            j1,
+                            JobReportCursor::Next(JobReportSeq::const_new::<2>()),
+                        )),
+                    };
+                    let succ_pat_ok = AcceptedReportMetadata {
+                        report_digest: Some(WorkerReportDigest::from_u128(2)),
+                        expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                            id: pat_a.clone(),
+                            version: Some(PatternVersion::const_new::<1>()),
+                        }),
+                        resolved_pattern: Some((pat_a.clone(), PatternVersion::const_new::<1>())),
+                        succeeded_outcome: Some(tag),
+                        job_report_cursor: Some((
+                            j1,
+                            JobReportCursor::Next(JobReportSeq::const_new::<3>()),
+                        )),
+                    };
+                    let mut cursors = BTreeMap::new();
+                    let _ = cursors.insert(j1, JobReportCursor::Next(JobReportSeq::const_new::<3>()));
+
+                    // Valid pattern match passes.
+                    let mut meta_ok = BTreeMap::new();
+                    drop(meta_ok.insert(e_run, run_ok.clone()));
+                    drop(meta_ok.insert(e_succ, succ_pat_ok.clone()));
+                    let store_ok = ConfigurableStore {
+                        snapshot: Ok(EventLogSnapshot { accepted: accepted.clone(), rejected: Vec::new() }),
+                        metadata: meta_ok.clone(),
+                        cursors: cursors.clone(),
+                    };
+                    prop_assert_eq!(check_store_parity(&st.view(), &store_ok), Ok(()));
+
+                    // Metadata attached to coordinator event fails.
+                    let mut meta_extra = meta_ok.clone();
+                    drop(meta_extra.insert(e_coord, run_ok.clone()));
+                    prop_assert_eq!(
+                        check_store_parity(
+                            &st.view(),
+                            &ConfigurableStore {
+                                snapshot: Ok(EventLogSnapshot { accepted: accepted.clone(), rejected: Vec::new() }),
+                                metadata: meta_extra,
+                                cursors: cursors.clone(),
+                            }
+                        ),
+                        Err(OracleError::StoreSnapshotMismatch { detail: "accepted_report_metadata" })
+                    );
+
+                    // Bad metadata cases: missing digest, wrong cursor job, wrong outcome, mismatched pattern version/id,
+                    // non-pattern expansion with resolved_pattern, OtherWorkerReport with extra fields,
+                    // cursor below accepted report count (both with and without meta.job_report_cursor).
+                    let bad_succ_variants = [
+                        AcceptedReportMetadata { report_digest: None, ..succ_pat_ok.clone() },
+                        AcceptedReportMetadata { succeeded_outcome: None, ..succ_pat_ok.clone() },
+                        AcceptedReportMetadata {
+                            job_report_cursor: Some((
+                                j2,
+                                JobReportCursor::Next(JobReportSeq::const_new::<3>()),
+                            )),
+                            ..succ_pat_ok.clone()
+                        },
+                        AcceptedReportMetadata {
+                            resolved_pattern: Some((pat_a.clone(), PatternVersion::const_new::<2>())),
+                            ..succ_pat_ok.clone()
+                        },
+                        AcceptedReportMetadata {
+                            resolved_pattern: Some((pat_b, PatternVersion::const_new::<1>())),
+                            ..succ_pat_ok.clone()
+                        },
+                        AcceptedReportMetadata {
+                            expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                            resolved_pattern: Some((pat_a.clone(), PatternVersion::const_new::<1>())),
+                            ..succ_pat_ok.clone()
+                        },
+                        AcceptedReportMetadata {
+                            expansion_identity: Some(ExpansionProposalIdentity::None),
+                            resolved_pattern: None,
+                            ..succ_pat_ok.clone()
+                        },
+                    ];
+                    for bad_m in bad_succ_variants {
+                        let mut m = BTreeMap::new();
+                        drop(m.insert(e_run, run_ok.clone()));
+                        drop(m.insert(e_succ, bad_m));
+                        prop_assert_eq!(
+                            check_store_parity(
+                                &st.view(),
+                                &ConfigurableStore {
+                                    snapshot: Ok(EventLogSnapshot { accepted: accepted.clone(), rejected: Vec::new() }),
+                                    metadata: m,
+                                    cursors: cursors.clone(),
+                                }
+                            ),
+                            Err(OracleError::StoreSnapshotMismatch { detail: "accepted_report_metadata" })
+                        );
+                    }
+                    for bad_run_meta in [
+                        AcceptedReportMetadata {
+                            succeeded_outcome: Some(tag),
+                            ..run_ok.clone()
+                        },
+                        AcceptedReportMetadata {
+                            expansion_identity: Some(ExpansionProposalIdentity::None),
+                            ..run_ok.clone()
+                        },
+                        AcceptedReportMetadata {
+                            resolved_pattern: Some((pat_a.clone(), PatternVersion::const_new::<1>())),
+                            ..run_ok.clone()
+                        },
+                    ] {
+                        let mut bad_run_m = BTreeMap::new();
+                        drop(bad_run_m.insert(e_run, bad_run_meta));
+                        drop(bad_run_m.insert(e_succ, meta_ok[&e_succ].clone()));
+                        prop_assert_eq!(
+                            check_store_parity(
+                                &st.view(),
+                                &ConfigurableStore {
+                                    snapshot: Ok(EventLogSnapshot { accepted: accepted.clone(), rejected: Vec::new() }),
+                                    metadata: bad_run_m,
+                                    cursors: cursors.clone(),
+                                }
+                            ),
+                            Err(OracleError::StoreSnapshotMismatch { detail: "accepted_report_metadata" })
+                        );
+                    }
+                    let mut low_cursors = BTreeMap::new();
+                    let _ = low_cursors.insert(j1, JobReportCursor::Next(JobReportSeq::const_new::<1>()));
+                    prop_assert_eq!(
+                        check_store_parity(
+                            &st.view(),
+                            &ConfigurableStore {
+                                snapshot: Ok(EventLogSnapshot { accepted: accepted.clone(), rejected: Vec::new() }),
+                                metadata: meta_ok,
+                                cursors: low_cursors.clone(),
+                            }
+                        ),
+                        Err(OracleError::StoreSnapshotMismatch { detail: "job_report_cursors" })
+                    );
+                    // Also trigger the post-loop cursor floor check when per-event job_report_cursor is None.
+                    let mut meta_no_cursor = BTreeMap::new();
+                    drop(meta_no_cursor.insert(
+                        e_run,
+                        AcceptedReportMetadata { job_report_cursor: None, ..run_ok },
+                    ));
+                    drop(meta_no_cursor.insert(
+                        e_succ,
+                        AcceptedReportMetadata { job_report_cursor: None, ..succ_pat_ok },
+                    ));
+                    prop_assert_eq!(
+                        check_store_parity(
+                            &st.view(),
+                            &ConfigurableStore {
+                                snapshot: Ok(EventLogSnapshot { accepted, rejected: Vec::new() }),
+                                metadata: meta_no_cursor,
+                                cursors: low_cursors,
+                            }
+                        ),
+                        Err(OracleError::StoreSnapshotMismatch { detail: "job_report_cursors" })
+                    );
+                }
+            }
+
+            // ValidationRejected metadata consistency branches (matching Some/Some vs mismatched Some/None).
+            if let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()])
+                && let Some(st_val) = apply_cmds(vec![
+                    (
+                        1,
+                        1,
+                        Command::StartSession {
+                            session: s1,
+                            workflow: wf,
+                            initial_context_id: c1,
+                            entry_outcome: tag,
+                            run_salt: None,
+                        },
+                    ),
+                    (
+                        1,
+                        2,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                    (
+                        1,
+                        3,
+                        Command::SubmitJob {
+                            job: j1,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
+                    (
+                        2,
+                        1,
+                        Command::ReportFailure { job: j1, reason: FailureKind::ValidationRejected },
+                    ),
+                ])
+                && let Ok(e_val) = EventId::try_new(2, 1)
+            {
+                let mut cursors = BTreeMap::new();
+                let _ = cursors.insert(j1, JobReportCursor::Next(JobReportSeq::const_new::<2>()));
+                let mut m_ok = BTreeMap::new();
+                drop(m_ok.insert(
+                    e_val,
+                    AcceptedReportMetadata {
+                        report_digest: Some(WorkerReportDigest::from_u128(1)),
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        resolved_pattern: None,
+                        succeeded_outcome: Some(tag),
+                        job_report_cursor: Some((
+                            j1,
+                            JobReportCursor::Next(JobReportSeq::const_new::<2>()),
+                        )),
+                    },
+                ));
+                let accepted = st_val.view().event_log().accepted().to_vec();
+                prop_assert_eq!(
+                    check_store_parity(
+                        &st_val.view(),
+                        &ConfigurableStore {
+                            snapshot: Ok(EventLogSnapshot { accepted: accepted.clone(), rejected: Vec::new() }),
+                            metadata: m_ok,
+                            cursors: cursors.clone(),
+                        }
+                    ),
+                    Ok(())
+                );
+                let mut m_bad = BTreeMap::new();
+                drop(m_bad.insert(
+                    e_val,
+                    AcceptedReportMetadata {
+                        report_digest: Some(WorkerReportDigest::from_u128(1)),
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        resolved_pattern: None,
+                        succeeded_outcome: None,
+                        job_report_cursor: None,
+                    },
+                ));
+                prop_assert_eq!(
+                    check_store_parity(
+                        &st_val.view(),
+                        &ConfigurableStore {
+                            snapshot: Ok(EventLogSnapshot { accepted, rejected: Vec::new() }),
+                            metadata: m_bad,
+                            cursors,
+                        }
+                    ),
+                    Err(OracleError::StoreSnapshotMismatch { detail: "accepted_report_metadata" })
+                );
+            }
+
+            // 5. Producer provenance positive & negative controls (missing record, diverged record,
+            //    invalid JSON, unsupported version, non-canonical digest, bare descriptor, full descriptor,
+            //    tampered referenced artifact, unavailable instruction/prompt, and live coordinator run).
+            if let Ok(d_a) = ArtifactDigest::from_bytes(b"payload-a") {
+                prop_assert!(verify_submitted_record(j1, Some(&d_a), None).is_err());
+                let mismatched = JobRecord {
+                    job_id: j1,
+                    session_id: s1,
+                    scope: ROOT_SCOPE_ID,
+                    revision: INITIAL_REVISION_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1>(),
+                    lifecycle: JobLifecycle::Submitted { cancel_request: None },
+                    input_tokens: Vec::new(),
+                    causal_depth: CausalDepth::ZERO,
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                };
+                prop_assert!(verify_submitted_record(j1, Some(&d_a), Some(&mismatched)).is_err());
+            }
+            if let Ok(bad_json_d) = ArtifactDigest::from_bytes(b"{not-json") {
+                let mut s = MapArtifacts(BTreeMap::new());
+                drop(s.0.insert(bad_json_d.clone(), b"{not-json".to_vec()));
+                prop_assert!(verify_producer_artifact(j1, &bad_json_d, &s).is_err());
+            }
+            if let Ok(bad_ver_d) = ArtifactDigest::from_bytes(br#"{"format_version":999}"#) {
+                let mut s = MapArtifacts(BTreeMap::new());
+                drop(s.0.insert(bad_ver_d.clone(), br#"{"format_version":999}"#.to_vec()));
+                prop_assert!(verify_producer_artifact(j1, &bad_ver_d, &s).is_err());
+            }
+            if let (Ok(prov), Ok(instr_d), Ok(prompt_d)) = (
+                ProviderName::try_new("sim".to_owned()),
+                ArtifactDigest::from_bytes(b"instr"),
+                ArtifactDigest::from_bytes(b"prompt"),
+            ) {
+                let bare = ProducerDescriptor::new(prov.clone(), None, None, None);
+                let bare_bytes = bare.encode_canonical_json();
+                let mut non_canon = b" ".to_vec();
+                non_canon.extend_from_slice(&bare_bytes);
+                if let Ok(nc_d) = ArtifactDigest::from_bytes(&non_canon) {
+                    let mut s = MapArtifacts(BTreeMap::new());
+                    drop(s.0.insert(nc_d.clone(), non_canon));
+                    prop_assert!(verify_producer_artifact(j1, &nc_d, &s).is_err());
+                }
+                if let Ok(bare_d) = bare.content_digest() {
+                    let mut s = MapArtifacts(BTreeMap::new());
+                    drop(s.0.insert(bare_d.clone(), bare_bytes));
+                    prop_assert_eq!(verify_producer_artifact(j1, &bare_d, &s), Ok(()));
+                }
+                let full = ProducerDescriptor::new(
+                    prov,
+                    None,
+                    Some(instr_d.clone()),
+                    Some(prompt_d.clone()),
+                );
+                let full_bytes = full.encode_canonical_json();
+                if let Ok(full_d) = full.content_digest() {
+                    let mut s = MapArtifacts(BTreeMap::new());
+                    drop(s.0.insert(full_d.clone(), full_bytes.clone()));
+                    drop(s.0.insert(instr_d.clone(), b"instr".to_vec()));
+                    drop(s.0.insert(prompt_d.clone(), b"prompt".to_vec()));
+                    prop_assert_eq!(verify_producer_artifact(j1, &full_d, &s), Ok(()));
+                    // Tampered instruction bytes fail digest verification.
+                    let mut tampered = MapArtifacts(BTreeMap::new());
+                    drop(tampered.0.insert(full_d.clone(), full_bytes.clone()));
+                    drop(tampered.0.insert(instr_d.clone(), b"tampered".to_vec()));
+                    drop(tampered.0.insert(prompt_d, b"prompt".to_vec()));
+                    prop_assert!(verify_producer_artifact(j1, &full_d, &tampered).is_err());
+                    // Missing prompt fails unavailable.
+                    let mut no_prompt = MapArtifacts(BTreeMap::new());
+                    drop(no_prompt.0.insert(full_d.clone(), full_bytes));
+                    drop(no_prompt.0.insert(instr_d, b"instr".to_vec()));
+                    prop_assert!(verify_producer_artifact(j1, &full_d, &no_prompt).is_err());
+                }
+            }
+            if let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) {
+                let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+                let _ = worker
+                    .register_capability(CapabilityId::const_new::<1>(), CapabilityBehavior::ok("ok"));
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::new(),
+                )
+                .with_artifact_store(SimArtifactStore::new(SimSeed(seed), Percent::ZERO));
+                drop(coord.start_session(s1, wf, sim_context!("goal"), tag));
+                drop(coord.tick());
+                if let Ok(TickOutcome::Progressed(acc)) = coord.tick()
+                    && let Fact::JobSubmitted { producer_descriptor_id: Some(digest), .. } =
+                        acc.payload()
+                {
+                    prop_assert_eq!(
+                        InvariantOracle::verify_producer_provenance(&coord.view(), coord.artifacts()),
+                        Ok(1)
+                    );
+                    let mut missing_store = coord.artifacts().clone();
+                    missing_store.set_status_override(digest.clone(), ArtifactStatus::DurablyMissing);
+                    prop_assert!(verify_producer_provenance(&coord.view(), &missing_store).is_err());
+                }
+            }
+        }
+    }
+}

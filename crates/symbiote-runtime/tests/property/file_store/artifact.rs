@@ -249,4 +249,467 @@ mod file_artifact_store {
             }
         }
     }
+
+    mod artifact_internal_contracts {
+        use std::ffi::OsString;
+        use std::fs::{self, OpenOptions};
+        use std::io::{self, Read};
+        use std::path::{Path, PathBuf};
+
+        use super::*;
+        use crate::artifact_store::ArtifactStoreError;
+        use crate::domain::{StoreIoOp, StorePathError};
+        use crate::event_store::StoreError;
+        use crate::file_store::artifact::{
+            ArtifactAdmissionError, PidLiveness, check_artifact_directory_health_path,
+            check_artifact_store_admission, liveness_from_signal_zero, open_artifact_read_dir,
+            parse_artifact_temp_file_name, probe_pid_liveness_with, read_bounded_artifact_file,
+            scan_directory_entries_with, scan_directory_usage, sweep_stale_temp_entries_with,
+            sweep_stale_temp_files,
+        };
+        use crate::temp_id::ManualTempIdPort;
+
+        struct BrokenReader;
+
+        impl Read for BrokenReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken"))
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn admission_health_publish_sweep_scan_and_liveness_invariants(
+                payload in prop::collection::vec(any::<u8>(), 1..=32),
+                owner_raw in 1u32..=1000,
+            ) {
+                let dir = PropTempDir::new();
+                let Some(owner_nz) = core::num::NonZeroU32::new(owner_raw) else {
+                    return Err(TestCaseError::fail("non-zero owner"));
+                };
+
+                // check_artifact_store_admission covers all 4 rejection branches and Ok.
+                prop_assert_eq!(
+                    check_artifact_store_admission(0, 0, 10, 5, 10, 100),
+                    Err(ArtifactAdmissionError::PayloadTooLarge)
+                );
+                prop_assert_eq!(
+                    check_artifact_store_admission(10, 0, 1, 5, 10, 100),
+                    Err(ArtifactAdmissionError::FileCountLimitExceeded)
+                );
+                prop_assert_eq!(
+                    check_artifact_store_admission(0, 200, 1, 5, 10, 100),
+                    Err(ArtifactAdmissionError::TotalBytesLimitExceeded)
+                );
+                prop_assert_eq!(
+                    check_artifact_store_admission(0, 99, 2, 5, 10, 100),
+                    Err(ArtifactAdmissionError::TotalBytesLimitExceeded)
+                );
+                prop_assert!(check_artifact_store_admission(0, 50, 5, 5, 10, 100).is_ok());
+
+                // Constructors, accessors, read-only put refusal, and map_admission_error.
+                let opened_mb = FileArtifactStore::open_with_max_bytes(&dir.path, 1024);
+                prop_assert!(opened_mb.is_ok());
+                if let Ok(s) = opened_mb {
+                    prop_assert_eq!(s.dir(), dir.path.as_path());
+                    prop_assert_eq!(s.max_bytes(), 1024);
+                    prop_assert_eq!(s.max_artifacts(), FileArtifactStore::DEFAULT_MAX_ARTIFACTS);
+                    prop_assert_eq!(s.max_total_bytes(), FileArtifactStore::DEFAULT_MAX_TOTAL_BYTES);
+                    prop_assert!(!s.is_read_only());
+                    prop_assert_eq!(s.check_directory_health(), Ok(()));
+                    let _ = s.temp_id();
+                    prop_assert!(
+                        matches!(
+                            s.map_admission_error(ArtifactAdmissionError::PayloadTooLarge, 2048),
+                            ArtifactStoreError::PayloadTooLarge { size: 2048, max_bytes: 1024 }
+                        ),
+                        "expected PayloadTooLarge"
+                    );
+                    prop_assert!(matches!(
+                        s.map_admission_error(ArtifactAdmissionError::FileCountLimitExceeded, 1),
+                        ArtifactStoreError::Backend(_)
+                    ));
+                    prop_assert!(matches!(
+                        s.map_admission_error(ArtifactAdmissionError::TotalBytesLimitExceeded, 1),
+                        ArtifactStoreError::Backend(_)
+                    ));
+                }
+
+                let mut ro = FileArtifactStore::open_readonly_with_max_bytes(&dir.path, 16);
+                prop_assert!(ro.is_read_only());
+                prop_assert!(matches!(ro.put(&payload), Err(ArtifactStoreError::Backend(_))));
+                if let Ok(missing_dig) = ArtifactDigest::from_bytes(b"definitely-absent-artifact") {
+                    prop_assert_eq!(
+                        ro.get(&missing_dig),
+                        ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
+                    );
+                }
+                // open_with_limits_and_temp_id fails closed on empty path (artifact.rs:502) using &PathBuf
+                // to match the concrete instantiation exercised by open_with_temp_id(&dir.path, port).
+                let empty_path = PathBuf::new();
+                prop_assert!(
+                    FileArtifactStore::open_with_limits_and_temp_id(
+                        &empty_path,
+                        64,
+                        4,
+                        256,
+                        ManualTempIdPort::new(&dir.path, owner_nz),
+                    )
+                    .is_err()
+                );
+
+                // open_with_temp_id + temp collision + corrupted existing artifact + non-regular existing path + compute_digest Err.
+                let port = ManualTempIdPort::new(&dir.path, owner_nz);
+                let opened_tid = FileArtifactStore::open_with_temp_id(&dir.path, port);
+                prop_assert!(opened_tid.is_ok());
+                if let Ok(mut s) = opened_tid {
+                    let bad_dig = s.put_with_digest_and_sync_dir(
+                        &payload,
+                        |_| Err(symbiote_kernel::ArtifactDigestError::UnknownAlgorithm),
+                        &mut |_| Ok(()),
+                    );
+                    prop_assert!(matches!(bad_dig, Err(ArtifactStoreError::InvalidDigest(_))));
+
+                    if let Ok(digest) = ArtifactDigest::from_bytes(&payload) {
+                        // Pre-create expected temp file name (.tmp-<digest>-<owner>-1) to trigger create_new Err!
+                        let collision = dir.path.join(format!(".tmp-{}-{owner_raw}-1", digest.storage_file_name()));
+                        prop_assert!(fs::write(&collision, b"held").is_ok());
+                        prop_assert!(matches!(s.put(&payload), Err(ArtifactStoreError::Backend(_))));
+                        drop(fs::remove_file(&collision));
+
+                        // Existing target file with mismatched bytes -> Backend err.
+                        let target = s.artifact_path(&digest);
+                        let mut wrong = payload.clone();
+                        wrong[0] ^= 0xFF;
+                        prop_assert!(fs::write(&target, &wrong).is_ok());
+                        prop_assert!(matches!(s.put(&payload), Err(ArtifactStoreError::Backend(_))));
+                        drop(fs::remove_file(&target));
+
+                        // Existing target path is a directory -> Backend err (Invalid status).
+                        prop_assert!(fs::create_dir_all(&target).is_ok());
+                        prop_assert!(matches!(s.put(&payload), Err(ArtifactStoreError::Backend(_))));
+                        drop(fs::remove_dir_all(&target));
+                    }
+
+                    // Replace store's dir with a regular file after open so ensure_session_dir fails in put (artifact.rs:382)!
+                    let ephemeral = PropTempDir::new();
+                    if let Ok(mut s_ep) = FileArtifactStore::open(&ephemeral.path) {
+                        drop(fs::remove_dir_all(&ephemeral.path));
+                        prop_assert!(fs::write(&ephemeral.path, b"blocker").is_ok());
+                        prop_assert!(matches!(s_ep.put(&payload), Err(ArtifactStoreError::Backend(_))));
+                    }
+                }
+
+                // FileArtifactStore::read_bounded_bytes & publish_temp_artifact_with error arms.
+                let mut broken = BrokenReader;
+                prop_assert_eq!(
+                    FileArtifactStore::read_bounded_bytes(&mut broken, 64),
+                    Err(ArtifactStatus::TransientlyUnavailable)
+                );
+                let mut too_big: &[u8] = b"0123456789";
+                prop_assert_eq!(
+                    FileArtifactStore::read_bounded_bytes(&mut too_big, 4),
+                    Err(ArtifactStatus::Invalid)
+                );
+
+                let target_pub = dir.path.join("pub_target");
+                let tmp_w = dir.path.join("pub_w.tmp");
+                if let Ok(f_w) = OpenOptions::new().create_new(true).write(true).open(&tmp_w) {
+                    let res_w = FileArtifactStore::publish_temp_artifact_with(
+                        f_w,
+                        &tmp_w,
+                        &target_pub,
+                        &dir.path,
+                        &payload,
+                        &mut |_, _| Err(io::Error::new(io::ErrorKind::BrokenPipe, "w")),
+                        &mut |_, _| Ok(()),
+                        &mut |_| Ok(()),
+                    );
+                    prop_assert!(matches!(res_w, Err(ArtifactStoreError::Backend(_))));
+                }
+                let tmp_r = dir.path.join("pub_r.tmp");
+                if let Ok(f_r) = OpenOptions::new().create_new(true).write(true).open(&tmp_r) {
+                    let res_r = FileArtifactStore::publish_temp_artifact_with(
+                        f_r,
+                        &tmp_r,
+                        &target_pub,
+                        &dir.path,
+                        &payload,
+                        &mut |_, _| Ok(()),
+                        &mut |_, _| Err(io::Error::new(io::ErrorKind::BrokenPipe, "r")),
+                        &mut |_| Ok(()),
+                    );
+                    prop_assert!(matches!(res_r, Err(ArtifactStoreError::Backend(_))));
+                }
+                let tmp_s = dir.path.join("pub_s.tmp");
+                if let Ok(f_s) = OpenOptions::new().create_new(true).write(true).open(&tmp_s) {
+                    let res_s = FileArtifactStore::publish_temp_artifact_with(
+                        f_s,
+                        &tmp_s,
+                        &target_pub,
+                        &dir.path,
+                        &payload,
+                        &mut |_, _| Ok(()),
+                        &mut |_, _| Ok(()),
+                        &mut |_| Err(StoreError::LockHeld),
+                    );
+                    prop_assert!(matches!(res_s, Err(ArtifactStoreError::Backend(_))));
+                    drop(fs::remove_file(&tmp_s));
+                }
+
+                // check_artifact_directory_health_path & read_bounded_artifact_file error arms.
+                prop_assert_eq!(
+                    check_artifact_directory_health_path(Path::new("")),
+                    Err(StoreError::InvalidPath(StorePathError::EmptyPath))
+                );
+                prop_assert_eq!(check_artifact_directory_health_path(&dir.path.join("absent")), Ok(()));
+                let reg_file = dir.path.join("reg_file");
+                prop_assert!(fs::write(&reg_file, b"abc").is_ok());
+                prop_assert_eq!(
+                    check_artifact_directory_health_path(&reg_file),
+                    Err(StoreError::InvalidPath(StorePathError::NotADirectory))
+                );
+                let enotdir = reg_file.join("child");
+                prop_assert!(
+                    matches!(
+                        check_artifact_directory_health_path(&enotdir),
+                        Err(StoreError::Io { op: StoreIoOp::InspectDirectory, .. })
+                    ),
+                    "expected InspectDirectory on enotdir"
+                );
+                prop_assert_eq!(
+                    read_bounded_artifact_file(&dir.path.join("missing_art"), 64),
+                    Err(ArtifactStatus::DurablyMissing)
+                );
+                prop_assert_eq!(read_bounded_artifact_file(&dir.path, 64), Err(ArtifactStatus::Invalid));
+                prop_assert_eq!(
+                    read_bounded_artifact_file(&enotdir, 64),
+                    Err(ArtifactStatus::TransientlyUnavailable)
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+
+                    let dang = dir.path.join("dang_art");
+                    prop_assert!(std::os::unix::fs::symlink(dir.path.join("nowhere"), &dang).is_ok());
+                    prop_assert!(
+                        matches!(
+                            check_artifact_directory_health_path(&dang),
+                            Err(StoreError::Io { op: StoreIoOp::InspectDirectory, .. })
+                        ),
+                        "expected InspectDirectory on dangling symlink"
+                    );
+                    prop_assert_eq!(read_bounded_artifact_file(&dang, 64), Err(ArtifactStatus::DurablyMissing));
+
+                    // Unreadable dir hits read_dir error, unreadable-but-no-exec hits dot inspect error.
+                    let no_read = dir.path.join("no_read");
+                    prop_assert!(fs::create_dir_all(&no_read).is_ok());
+                    if fs::set_permissions(&no_read, fs::Permissions::from_mode(0o000)).is_ok() {
+                        let res_nr = check_artifact_directory_health_path(&no_read);
+                        drop(fs::set_permissions(&no_read, fs::Permissions::from_mode(0o700)));
+                        prop_assert!(
+                            matches!(res_nr, Err(StoreError::Io { op: StoreIoOp::ReadDirectory, .. })),
+                            "expected ReadDirectory on no_read"
+                        );
+                    }
+                    let no_exec = dir.path.join("no_exec");
+                    prop_assert!(fs::create_dir_all(&no_exec).is_ok());
+                    if fs::set_permissions(&no_exec, fs::Permissions::from_mode(0o400)).is_ok() {
+                        let res_nx = check_artifact_directory_health_path(&no_exec);
+                        drop(fs::set_permissions(&no_exec, fs::Permissions::from_mode(0o700)));
+                        prop_assert!(
+                            matches!(res_nx, Err(StoreError::Io { op: StoreIoOp::InspectDirectory, .. })),
+                            "expected InspectDirectory on no_exec"
+                        );
+                    }
+                }
+
+                // parse_artifact_temp_file_name covers every rejection branch.
+                let valid_dig = ArtifactDigest::from_bytes(&payload)
+                    .map_or_else(|_| String::new(), |d| d.storage_file_name());
+                for bad in [
+                    "not-tmp".to_owned(),
+                    ".tmp-nodash".to_owned(),
+                    ".tmp-notadigest-1-2".to_owned(),
+                    format!(".tmp-{valid_dig}-noseq"),
+                    format!(".tmp-{valid_dig}--2"),
+                    format!(".tmp-{valid_dig}-1a-2"),
+                    format!(".tmp-{valid_dig}-1-"),
+                    format!(".tmp-{valid_dig}-1-2a"),
+                    format!(".tmp-{valid_dig}-99999999999999999999-2"),
+                    format!(".tmp-{valid_dig}-1-999999999999999999999999"),
+                    format!(".tmp-{valid_dig}-0-2"),
+                ] {
+                    prop_assert_eq!(parse_artifact_temp_file_name(&bad), None);
+                }
+
+                // liveness_from_signal_zero & probe_pid_liveness_with (both fake /proc and kill(pid, 0) paths!).
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+
+                    prop_assert_eq!(liveness_from_signal_zero(Ok(())), PidLiveness::Alive);
+                    prop_assert_eq!(liveness_from_signal_zero(Err(nix::errno::Errno::EPERM)), PidLiveness::Alive);
+                    prop_assert_eq!(liveness_from_signal_zero(Err(nix::errno::Errno::ESRCH)), PidLiveness::Dead);
+                    prop_assert_eq!(liveness_from_signal_zero(Err(nix::errno::Errno::EINVAL)), PidLiveness::Unknown);
+
+                    let fake_proc = dir.path.join("fake_proc");
+                    let absent_proc = dir.path.join("absent_proc");
+                    prop_assert!(fs::create_dir_all(&fake_proc).is_ok());
+                    prop_assert!(fs::create_dir_all(fake_proc.join("42")).is_ok());
+                    prop_assert_eq!(probe_pid_liveness_with(10, 10, &fake_proc), PidLiveness::Alive);
+                    prop_assert_eq!(probe_pid_liveness_with(42, 10, &fake_proc), PidLiveness::Alive);
+                    prop_assert_eq!(probe_pid_liveness_with(43, 10, &fake_proc), PidLiveness::Dead);
+                    if fs::set_permissions(&fake_proc, fs::Permissions::from_mode(0o000)).is_ok() {
+                        let res_unk = probe_pid_liveness_with(42, 10, &fake_proc);
+                        drop(fs::set_permissions(&fake_proc, fs::Permissions::from_mode(0o700)));
+                        prop_assert_eq!(res_unk, PidLiveness::Unknown);
+                    }
+                    prop_assert_eq!(probe_pid_liveness_with(0, 10, &absent_proc), PidLiveness::Unknown);
+                    prop_assert_eq!(probe_pid_liveness_with(u32::MAX, 10, &absent_proc), PidLiveness::Unknown);
+                    // Probe our own pid with a different self_pid so kill(pid, 0) actually executes and succeeds!
+                    let real_pid = std::process::id();
+                    prop_assert_eq!(
+                        probe_pid_liveness_with(real_pid, real_pid.wrapping_add(1), &absent_proc),
+                        PidLiveness::Alive
+                    );
+                }
+
+                // open_artifact_read_dir error, sweep_stale_temp_entries_with, and scan_directory_entries_with!
+                prop_assert!(
+                    matches!(
+                        open_artifact_read_dir(&dir.path.join("absent_dir")),
+                        Err(StoreError::Io { op: StoreIoOp::ReadDirectory, .. })
+                    ),
+                    "expected ReadDirectory on absent dir"
+                );
+
+                let sub_dir = dir.path.join("sub_entry");
+                prop_assert!(fs::create_dir_all(&sub_dir).is_ok());
+                let valid_tmp_name = OsString::from(format!(".tmp-{valid_dig}-555-1"));
+                let valid_tmp_name_alive = OsString::from(format!(".tmp-{valid_dig}-556-1"));
+
+                // Sweep entry iterator error -> ReadDirectory.
+                let mut err_iter = core::iter::once(Err(io::Error::new(io::ErrorKind::BrokenPipe, "rd")));
+                prop_assert!(
+                    matches!(
+                        sweep_stale_temp_entries_with(&dir.path, &mut err_iter, &mut |p| fs::symlink_metadata(p), &mut |_| PidLiveness::Dead, &mut |_| Ok(())),
+                        Err(StoreError::Io { op: StoreIoOp::ReadDirectory, .. })
+                    ),
+                    "expected ReadDirectory on sweep iter err"
+                );
+
+                // Sweep metadata non-NotFound error -> InspectFile.
+                let mut meta_err_iter = core::iter::once(Ok((valid_tmp_name.clone(), reg_file.clone())));
+                prop_assert!(
+                    matches!(
+                        sweep_stale_temp_entries_with(
+                            &dir.path,
+                            &mut meta_err_iter,
+                            &mut |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta")),
+                            &mut |_| PidLiveness::Dead,
+                            &mut |_| Ok(()),
+                        ),
+                        Err(StoreError::Io { op: StoreIoOp::InspectFile, .. })
+                    ),
+                    "expected InspectFile on sweep meta err"
+                );
+
+                // Sweep mixed entries: non-UTF8, non-temp, NotFound, non-file (dir), Alive, Dead+Ok, Dead+NotFound!
+                let mut mixed_entries: Vec<io::Result<(OsString, PathBuf)>> = vec![
+                    Ok((OsString::from("regular_name"), reg_file.clone())),
+                    Ok((valid_tmp_name.clone(), dir.path.join("vanished"))),
+                    Ok((valid_tmp_name.clone(), sub_dir.clone())),
+                    Ok((valid_tmp_name_alive, reg_file.clone())),
+                    Ok((valid_tmp_name.clone(), reg_file.clone())),
+                    Ok((valid_tmp_name.clone(), reg_file.clone())),
+                ];
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStringExt as _;
+                    mixed_entries.insert(0, Ok((OsString::from_vec(vec![0xFF, 0xFE]), reg_file.clone())));
+                }
+                let mut rm_calls = 0usize;
+                let mut mixed_iter = mixed_entries.into_iter();
+                let swept = sweep_stale_temp_entries_with(
+                    &dir.path,
+                    &mut mixed_iter,
+                    &mut |p| fs::symlink_metadata(p),
+                    &mut |pid| if pid == 555 { PidLiveness::Dead } else { PidLiveness::Alive },
+                    &mut |_| {
+                        rm_calls += 1;
+                        if rm_calls == 1 {
+                            Ok(())
+                        } else {
+                            Err(io::Error::new(io::ErrorKind::NotFound, "already gone"))
+                        }
+                    },
+                );
+                prop_assert_eq!(swept, Ok(1));
+
+                // Sweep remove non-NotFound error -> RemoveFile.
+                let mut rm_err_iter = core::iter::once(Ok((valid_tmp_name, reg_file.clone())));
+                prop_assert!(
+                    matches!(
+                        sweep_stale_temp_entries_with(
+                            &dir.path,
+                            &mut rm_err_iter,
+                            &mut |p| fs::symlink_metadata(p),
+                            &mut |_| PidLiveness::Dead,
+                            &mut |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "rm")),
+                        ),
+                        Err(StoreError::Io { op: StoreIoOp::RemoveFile, .. })
+                    ),
+                    "expected RemoveFile on sweep rm err"
+                );
+
+                // scan_directory_entries_with: entry err, NotFound, InspectFile err, file + subdir!
+                let mut scan_err_iter = core::iter::once(Err(io::Error::new(io::ErrorKind::BrokenPipe, "rd")));
+                prop_assert!(
+                    matches!(
+                        scan_directory_entries_with(&dir.path, &mut scan_err_iter, &mut |p| fs::symlink_metadata(p)),
+                        Err(StoreError::Io { op: StoreIoOp::ReadDirectory, .. })
+                    ),
+                    "expected ReadDirectory on scan iter err"
+                );
+                let mut scan_meta_err = core::iter::once(Ok((OsString::from("a"), reg_file.clone())));
+                prop_assert!(
+                    matches!(
+                        scan_directory_entries_with(
+                            &dir.path,
+                            &mut scan_meta_err,
+                            &mut |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "meta")),
+                        ),
+                        Err(StoreError::Io { op: StoreIoOp::InspectFile, .. })
+                    ),
+                    "expected InspectFile on scan meta err"
+                );
+                let mut scan_mixed = vec![
+                    Ok((OsString::from("gone"), dir.path.join("vanished"))),
+                    Ok((OsString::from("file"), reg_file)),
+                    Ok((OsString::from("dir"), sub_dir)),
+                ]
+                .into_iter();
+                prop_assert_eq!(
+                    scan_directory_entries_with(&dir.path, &mut scan_mixed, &mut |p| fs::symlink_metadata(p)),
+                    Ok((2, 3))
+                );
+
+                // Real sweep_stale_temp_files & scan_directory_usage (covering probe_pid_liveness, map_read_dir_entry,
+                // symlink_metadata_path, and absent-dir open_artifact_read_dir errors at artifact.rs:759,772,813,822,833,860).
+                let sweep_dir = PropTempDir::new();
+                prop_assert!(fs::create_dir_all(&sweep_dir.path).is_ok());
+                let self_pid = std::process::id();
+                let own_tmp = sweep_dir.path.join(format!(".tmp-{valid_dig}-{self_pid}-1"));
+                prop_assert!(fs::write(&own_tmp, b"live-tmp").is_ok());
+                // Opening triggers sweep_stale_temp_files (keeps own live tmp) and scan_directory_usage!
+                prop_assert!(FileArtifactStore::open(&sweep_dir.path).is_ok());
+                prop_assert!(own_tmp.exists());
+                prop_assert!(sweep_stale_temp_files(&dir.path.join("no_sweep_dir"), self_pid).is_err());
+                prop_assert!(scan_directory_usage(&dir.path.join("no_scan_dir")).is_err());
+            }
+        }
+    }
 }

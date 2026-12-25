@@ -25,13 +25,20 @@ mod manual_drain_wait {
             waits in prop::collection::vec((arb_wait_kind(), 0u64..5_000), 1..=16),
         ) {
             let clock = Arc::new(ManualClock::at(MonotonicInstant::from_millis(initial_ms)));
-            let wait = ManualDrainWait::new(Arc::clone(&clock));
+            let wait = Arc::new(ManualDrainWait::new(Arc::clone(&clock)));
+            let wait_ref: &ManualDrainWait = &wait;
+            prop_assert_eq!(ManualDrainWait::default().clock().now(), MonotonicInstant::ZERO);
+            prop_assert_eq!(wait.clock().now().as_millis(), initial_ms);
             let mut expected_blocked = 0u64;
             let mut expected_worker = 0u64;
             let mut expected_orphan = 0u64;
             let mut expected_ms = 0u64;
-            for (kind, ms) in waits {
-                wait.wait(kind, Duration::from_millis(ms));
+            for (idx, (kind, ms)) in waits.into_iter().enumerate() {
+                if idx % 2 == 0 {
+                    DrainWaitPort::wait(&wait, kind, Duration::from_millis(ms));
+                } else {
+                    DrainWaitPort::wait(&wait_ref, kind, Duration::from_millis(ms));
+                }
                 match kind {
                     DrainWaitKind::BlockedPoll => expected_blocked += 1,
                     DrainWaitKind::WorkerDrain => expected_worker += 1,
@@ -63,6 +70,7 @@ mod clock_drain_wait {
         ) {
             let clock = Arc::new(ManualClock::new());
             let wait = ClockDrainWait::new(Arc::clone(&clock));
+            prop_assert_eq!(wait.clock().now(), MonotonicInstant::ZERO);
             let mut expected_total = 0u64;
             for ms in &durations_ms {
                 wait.wait(kind, Duration::from_millis(*ms));
@@ -86,22 +94,45 @@ mod drain_until_props {
             ready_at_offset in 0usize..16,
         ) {
             let ready_at = (ready_at_offset % max_polls) + 1;
-            let wait = ManualDrainWait::standalone();
-            let mut polls = 0usize;
-            let res: Result<Option<usize>, ()> = drain_until(
-                &wait,
-                kind,
-                Duration::from_millis(poll_ms),
-                max_polls,
-                || {
-                    polls += 1;
-                    Ok((polls == ready_at).then_some(polls))
-                },
-            );
-            prop_assert_eq!(res, Ok(Some(ready_at)));
-            let expected_waits = u64::try_from(ready_at - 1).unwrap_or(0);
-            prop_assert_eq!(wait.wait_count(kind), expected_waits);
-            prop_assert_eq!(wait.total_waited_millis(), expected_waits * poll_ms);
+            // Exercise ready, budget-exhausted, and error paths through one concrete closure type
+            // so llvm-cov observes every branch of drain_until on the same instantiation.
+            for mode in 0u8..=2u8 {
+                let wait = ManualDrainWait::standalone();
+                let mut polls = 0usize;
+                let res: Result<Option<usize>, u8> = drain_until(
+                    &wait,
+                    kind,
+                    Duration::from_millis(poll_ms),
+                    max_polls,
+                    || {
+                        polls += 1;
+                        match mode {
+                            0 => Ok((polls == ready_at).then_some(polls)),
+                            1 => Ok(None),
+                            _ => Err(7),
+                        }
+                    },
+                );
+                match mode {
+                    0 => {
+                        prop_assert_eq!(res, Ok(Some(ready_at)));
+                        let expected_waits = u64::try_from(ready_at - 1).unwrap_or(0);
+                        prop_assert_eq!(wait.wait_count(kind), expected_waits);
+                        prop_assert_eq!(wait.total_waited_millis(), expected_waits * poll_ms);
+                    }
+                    1 => {
+                        prop_assert_eq!(res, Ok(None));
+                        prop_assert_eq!(
+                            wait.wait_count(kind),
+                            u64::try_from(max_polls.saturating_sub(1)).unwrap_or(0)
+                        );
+                    }
+                    _ => {
+                        prop_assert_eq!(res, Err(7));
+                        prop_assert_eq!(wait.total_wait_count(), 0);
+                    }
+                }
+            }
         }
     }
 }

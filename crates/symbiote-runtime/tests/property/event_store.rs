@@ -529,3 +529,485 @@ mod in_memory_event_log_store {
         }
     }
 }
+
+mod store_error_and_metadata_validation {
+    use super::super::{
+        ContextStoreSink as _, MAX_REJECTED_REASON_BYTES, NoopContextSink, StoreCausalViolation,
+        StoreContextIntegrityError, bound_rejected_reason, validate_accepted_report_metadata,
+        validate_rejected_cursor,
+    };
+    use super::*;
+    use crate::domain::{
+        CorruptLogReason, InvalidRecordReason, PersistedArtifactKind, StoreCapacityResource,
+        StoreCausalRefusalKind, StoreErrorKind, StoreFailureClass, StoreIdentityTarget,
+        StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError, StoreRollbackPhase,
+        StoreUnsupportedOperation,
+    };
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn bound_rejected_reason_and_error_classification_enforce_contracts(seed in any::<u8>()) {
+            // EventLogSnapshot::new & is_empty, InMemoryEventLogStore::default & is_empty,
+            // MinimalStore default job_report_cursor, NoopContextSink.
+            let snap = EventLogSnapshot::new();
+            {
+                struct MinStore;
+                impl EventLogStore for MinStore {
+                    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                        Ok(EventLogSnapshot::new())
+                    }
+                    fn persist_accepted(&mut self, _: &Accepted<Fact>) -> Result<(), StoreError> {
+                        Ok(())
+                    }
+                    fn persist_rejected(&mut self, _: EventId, _: &str) -> Result<(), StoreError> {
+                        Ok(())
+                    }
+                }
+                prop_assert_eq!(MinStore.job_report_cursor(JobId::const_new::<1>()), None);
+            }
+
+            prop_assert!(snap.is_empty());
+            let mut mem = InMemoryEventLogStore::default();
+            prop_assert!(mem.is_empty());
+            let mut noop = NoopContextSink;
+            let ctx = symbiote_context::Context::<String>::empty();
+            prop_assert_eq!(noop.persist_context(ContextId::const_new::<1>(), &ctx), Ok(()));
+            prop_assert_eq!(noop.ensure_persisted(ContextId::const_new::<1>(), &ctx), Ok(()));
+
+            // bound_rejected_reason: short, > 1 MiB raw cap, > 699 KiB ASCII within JSON budget,
+            // and 700 KiB control chars hitting the 4 MiB JSON-escaped truncation cap.
+            prop_assert_eq!(bound_rejected_reason("ok"), "ok");
+            let ascii_700k = format!("\"{}\"", "a".repeat(700_000));
+            prop_assert_eq!(bound_rejected_reason(&ascii_700k).len(), ascii_700k.len());
+            let raw_over = "a".repeat(MAX_REJECTED_REASON_BYTES + 16);
+            prop_assert_eq!(bound_rejected_reason(&raw_over).len(), MAX_REJECTED_REASON_BYTES);
+            let ctrl_700k = "\u{01}".repeat(700_000);
+            let bounded_ctrl = bound_rejected_reason(&ctrl_700k);
+            prop_assert!(bounded_ctrl.len() < ctrl_700k.len());
+
+            // StoreError Display, kind, failure_class, is_transient, is_permanent, is_permanent_record_error, is_refusals_full.
+            if let Ok(eid) = EventId::try_new(1, u64::from(seed) + 1) {
+                let mut errors = vec![
+                    StoreError::DuplicateEvent(eid),
+                    StoreError::RecordTooLarge { actual: 10, limit: 5 },
+                    StoreError::InvalidRecord(InvalidRecordReason::OutcomeMismatch),
+                    StoreError::CapacityExceeded {
+                        resource: StoreCapacityResource::RejectedEvents,
+                        limit: 10,
+                    },
+                    StoreError::CapacityExceeded {
+                        resource: StoreCapacityResource::RejectedReasonBytes,
+                        limit: 10,
+                    },
+                    StoreError::CapacityExceeded {
+                        resource: StoreCapacityResource::ReportCursorRecords,
+                        limit: 10,
+                    },
+                    StoreError::UnsupportedOperation(StoreUnsupportedOperation::JobReportCursor),
+                    StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
+                        id: eid,
+                        kind: StoreCausalRefusalKind::MissingCause,
+                    }),
+                    StoreError::ContextIntegrity(StoreContextIntegrityError::DuplicateContextId(
+                        ContextId::const_new::<1>(),
+                    )),
+                    StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::EventLog,
+                        reason: CorruptLogReason::MalformedJson,
+                        line: Some(3),
+                    },
+                    StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::EventLog,
+                        reason: CorruptLogReason::MalformedJson,
+                        line: None,
+                    },
+                    StoreError::InvalidPath(StorePathError::EmptyPath),
+                    StoreError::Poisoned(StoreKind::EventLog),
+                    StoreError::IdentityLost(StoreIdentityTarget::LogFile),
+                    StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::LogRollback,
+                    },
+                    StoreError::RollbackFailed {
+                        primary: None,
+                        phase: StoreRollbackPhase::DirectorySync,
+                    },
+                    StoreError::LockHeld,
+                    StoreError::Io { op: StoreIoOp::WriteFile, kind: StoreIoErrorKind::StorageFull },
+                ];
+                if let Err(unsup) = crate::FormatVersion::decode_optional(
+                    PersistedArtifactKind::EventLog,
+                    Some(99),
+                ) {
+                    errors.push(StoreError::UnsupportedFormatVersion(unsup));
+                }
+                for err in errors {
+                    prop_assert!(!err.to_string().is_empty());
+                    prop_assert_eq!(err.is_transient(), err.failure_class() == StoreFailureClass::Transient);
+                    prop_assert_eq!(err.is_permanent(), err.failure_class() == StoreFailureClass::Permanent);
+                    let _ = err.is_permanent_record_error();
+                    let _ = err.is_refusals_full();
+                }
+
+                // persist_rejected_with_cursor on AlreadyAccepted -> DuplicateEvent, and AlreadyRejected with None & Some cursor.
+                if let Some(acc) = sample_accepted(u64::from(seed) + 1) {
+                    prop_assert_eq!(mem.persist_accepted(&acc), Ok(()));
+                    prop_assert!(!mem.is_empty());
+                    prop_assert_eq!(
+                        mem.persist_rejected_with_cursor(acc.id(), "dup", None),
+                        Err(StoreError::DuplicateEvent(acc.id()))
+                    );
+                }
+                if let Ok(w_id) = EventId::try_new(2, u64::from(seed) + 50) {
+                    prop_assert_eq!(mem.persist_rejected_with_cursor(w_id, "r1", None), Ok(()));
+                    prop_assert_eq!(mem.persist_rejected_with_cursor(w_id, "r2", None), Ok(()));
+                    let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
+                    prop_assert_eq!(
+                        mem.persist_rejected_with_cursor(w_id, "r3", Some((JobId::const_new::<1>(), c2))),
+                        Ok(())
+                    );
+                    prop_assert_eq!(mem.job_report_cursor(JobId::const_new::<1>()), Some(c2));
+                }
+            }
+
+            // validate_rejected_cursor rejects non-worker producer with cursor.
+            if let Ok(coord_id) = EventId::try_new(1, 1) {
+                prop_assert_eq!(
+                    validate_rejected_cursor(
+                        coord_id,
+                        Some((JobId::const_new::<1>(), JobReportCursor::INITIAL)),
+                    ),
+                    Err(InvalidRecordReason::RejectedCursorRequiresWorkerProducer)
+                );
+            }
+
+            // Exhaustive validate_accepted_report_metadata negative & positive controls.
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let g1 = GuardTag::const_new::<1>();
+            let g2 = GuardTag::const_new::<2>();
+            if let (Ok(pat_a), Ok(pat_b), Some(coord_ev), Some(succ_no_exp), Some(succ_exp)) = (
+                PatternId::try_new("pat/a".to_owned()),
+                PatternId::try_new("pat/b".to_owned()),
+                sample_accepted(1),
+                sample_worker_succeeded(1, j1, g1, false),
+                sample_worker_succeeded(2, j1, g1, true),
+            ) {
+                let v1 = PatternVersion::const_new::<1>();
+                let v2 = PatternVersion::const_new::<2>();
+                let digest_only = AcceptedReportMetadata {
+                    report_digest: Some(WorkerReportDigest::from_u128(1)),
+                    ..AcceptedReportMetadata::default()
+                };
+                // Non-worker producer with non-empty metadata.
+                prop_assert_eq!(
+                    validate_accepted_report_metadata(&coord_ev, &digest_only),
+                    Err(InvalidRecordReason::MetadataRequiresWorkerProducer)
+                );
+                // Non-worker fact emitted by worker producer.
+                let mut log = symbiote_event_log::EventLog::<Fact>::new();
+                if let (Ok(wid), Ok(wf)) =
+                    (EventId::try_new(2, 10), sequence(vec![CapabilityId::const_new::<1>()]))
+                    && let Ok(non_worker_fact) = log.admit(
+                        Proposal::<Fact, ()>::new(
+                            wid,
+                            Fact::SessionStarted {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: g1,
+                                run_salt: None,
+                                causes: Vec::new(),
+                            },
+                        ),
+                        |_, _| Ok::<(), ()>(()),
+                    )
+                {
+                    prop_assert_eq!(
+                        validate_accepted_report_metadata(&non_worker_fact, &digest_only),
+                        Err(InvalidRecordReason::MetadataOnNonWorkerFact)
+                    );
+                }
+                // Cursor job mismatch.
+                prop_assert_eq!(
+                    validate_accepted_report_metadata(
+                        &succ_no_exp,
+                        &AcceptedReportMetadata {
+                            job_report_cursor: Some((j2, JobReportCursor::INITIAL)),
+                            ..AcceptedReportMetadata::default()
+                        },
+                    ),
+                    Err(InvalidRecordReason::CursorJobMismatch)
+                );
+                // JobSucceeded checks: outcome mismatch, expansion presence mismatch,
+                // resolved_pattern without expansion, resolved_pattern contradicting identity, and valid PatternRef.
+                prop_assert_eq!(
+                    validate_accepted_report_metadata(
+                        &succ_no_exp,
+                        &AcceptedReportMetadata {
+                            succeeded_outcome: Some(g2),
+                            ..AcceptedReportMetadata::default()
+                        },
+                    ),
+                    Err(InvalidRecordReason::OutcomeMismatch)
+                );
+                prop_assert_eq!(
+                    validate_accepted_report_metadata(
+                        &succ_no_exp,
+                        &AcceptedReportMetadata {
+                            expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                            ..AcceptedReportMetadata::default()
+                        },
+                    ),
+                    Err(InvalidRecordReason::ExpansionPresenceMismatch)
+                );
+                prop_assert_eq!(
+                    validate_accepted_report_metadata(
+                        &succ_no_exp,
+                        &AcceptedReportMetadata {
+                            resolved_pattern: Some((pat_a.clone(), v1)),
+                            ..AcceptedReportMetadata::default()
+                        },
+                    ),
+                    Err(InvalidRecordReason::ResolvedPatternWithoutExpansion)
+                );
+                prop_assert_eq!(
+                    validate_accepted_report_metadata(
+                        &succ_exp,
+                        &AcceptedReportMetadata {
+                            expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                            resolved_pattern: Some((pat_a.clone(), v1)),
+                            ..AcceptedReportMetadata::default()
+                        },
+                    ),
+                    Err(InvalidRecordReason::ResolvedPatternContradictsIdentity)
+                );
+                prop_assert_eq!(
+                    validate_accepted_report_metadata(
+                        &succ_exp,
+                        &AcceptedReportMetadata {
+                            expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                                id: pat_a.clone(),
+                                version: Some(v1),
+                            }),
+                            resolved_pattern: Some((pat_a.clone(), v2)),
+                            ..AcceptedReportMetadata::default()
+                        },
+                    ),
+                    Err(InvalidRecordReason::ResolvedPatternContradictsIdentity)
+                );
+                prop_assert_eq!(
+                    validate_accepted_report_metadata(
+                        &succ_exp,
+                        &AcceptedReportMetadata {
+                            expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                                id: pat_b,
+                                version: None,
+                            }),
+                            resolved_pattern: Some((pat_a.clone(), v1)),
+                            ..AcceptedReportMetadata::default()
+                        },
+                    ),
+                    Err(InvalidRecordReason::ResolvedPatternContradictsIdentity)
+                );
+                prop_assert_eq!(
+                    validate_accepted_report_metadata(
+                        &succ_exp,
+                        &AcceptedReportMetadata {
+                            expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                                id: pat_a.clone(),
+                                version: None,
+                            }),
+                            resolved_pattern: Some((pat_a.clone(), v1)),
+                            succeeded_outcome: Some(g1),
+                            ..AcceptedReportMetadata::default()
+                        },
+                    ),
+                    Ok(())
+                );
+                prop_assert_eq!(
+                    validate_accepted_report_metadata(
+                        &succ_exp,
+                        &AcceptedReportMetadata {
+                            resolved_pattern: Some((pat_a.clone(), v1)),
+                            ..AcceptedReportMetadata::default()
+                        },
+                    ),
+                    Ok(())
+                );
+
+                // JobFailed(ValidationRejected) metadata rules.
+                let mut log2 = symbiote_event_log::EventLog::<Fact>::new();
+                if let Ok(vid) = EventId::try_new(2, 20)
+                    && let Ok(val_ev) = log2.admit(
+                        Proposal::<Fact, ()>::new(
+                            vid,
+                            Fact::JobFailed {
+                                job: j1,
+                                reason: symbiote_kernel::FailureKind::ValidationRejected,
+                                causes: Vec::new(),
+                            },
+                        ),
+                        |_, _| Ok::<(), ()>(()),
+                    )
+                {
+                    prop_assert_eq!(
+                        validate_accepted_report_metadata(
+                            &val_ev,
+                            &AcceptedReportMetadata {
+                                expansion_identity: Some(ExpansionProposalIdentity::None),
+                                ..AcceptedReportMetadata::default()
+                            },
+                        ),
+                        Err(InvalidRecordReason::UnpairedValidationRejectedMetadata)
+                    );
+                    prop_assert_eq!(
+                        validate_accepted_report_metadata(
+                            &val_ev,
+                            &AcceptedReportMetadata {
+                                resolved_pattern: Some((pat_a.clone(), v1)),
+                                ..AcceptedReportMetadata::default()
+                            },
+                        ),
+                        Err(InvalidRecordReason::ResolvedPatternWithoutExpansion)
+                    );
+                    prop_assert_eq!(
+                        validate_accepted_report_metadata(
+                            &val_ev,
+                            &AcceptedReportMetadata {
+                                expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                                succeeded_outcome: Some(g1),
+                                resolved_pattern: Some((pat_a.clone(), v1)),
+                                ..AcceptedReportMetadata::default()
+                            },
+                        ),
+                        Err(InvalidRecordReason::ResolvedPatternContradictsIdentity)
+                    );
+                    prop_assert_eq!(
+                        validate_accepted_report_metadata(
+                            &val_ev,
+                            &AcceptedReportMetadata {
+                                expansion_identity: Some(ExpansionProposalIdentity::None),
+                                succeeded_outcome: Some(g1),
+                                ..AcceptedReportMetadata::default()
+                            },
+                        ),
+                        Ok(())
+                    );
+                }
+
+                // Other worker fact (JobRunning) forbids expansion/resolved/outcome metadata.
+                let mut log3 = symbiote_event_log::EventLog::<Fact>::new();
+                if let Ok(rid) = EventId::try_new(2, 30)
+                    && let Ok(run_ev) = log3.admit(
+                        Proposal::<Fact, ()>::new(rid, Fact::JobRunning { job: j1, causes: Vec::new() }),
+                        |_, _| Ok::<(), ()>(()),
+                    )
+                {
+                    for bad in [
+                        AcceptedReportMetadata {
+                            expansion_identity: Some(ExpansionProposalIdentity::None),
+                            ..AcceptedReportMetadata::default()
+                        },
+                        AcceptedReportMetadata {
+                            resolved_pattern: Some((pat_a, v1)),
+                            ..AcceptedReportMetadata::default()
+                        },
+                        AcceptedReportMetadata {
+                            succeeded_outcome: Some(g1),
+                            ..AcceptedReportMetadata::default()
+                        },
+                    ] {
+                        prop_assert_eq!(
+                            validate_accepted_report_metadata(&run_ev, &bad),
+                            Err(InvalidRecordReason::SuccessMetadataOnOtherFact)
+                        );
+                    }
+                    prop_assert_eq!(validate_accepted_report_metadata(&run_ev, &digest_only), Ok(()));
+                    // InMemoryEventLogStore validates metadata, causal admission, and rejected cursors.
+                    let mut mem = InMemoryEventLogStore::new();
+                    let bad_meta_on_run = AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    prop_assert_eq!(
+                        mem.persist_accepted_with_metadata(&run_ev, &bad_meta_on_run),
+                        Err(StoreError::InvalidRecord(InvalidRecordReason::SuccessMetadataOnOtherFact))
+                    );
+                    if let Ok(bad_rej_id) = EventId::try_new(1, 99) {
+                        prop_assert_eq!(
+                            mem.persist_rejected_with_cursor(
+                                bad_rej_id,
+                                "bad",
+                                Some((j1, JobReportCursor::INITIAL)),
+                            ),
+                            Err(StoreError::InvalidRecord(
+                                InvalidRecordReason::RejectedCursorRequiresWorkerProducer
+                            ))
+                        );
+                    }
+                    // Missing cause on InMemoryEventLogStore exercises admit()? error propagation.
+                    let mut src_log = symbiote_event_log::EventLog::<Fact>::new();
+                    if let Ok(c0_id) = EventId::try_new(1, 1)
+                        && let Ok(c1_id) = EventId::try_new(1, 2)
+                        && src_log
+                            .admit(
+                                Proposal::<Fact, ()>::new(
+                                    c0_id,
+                                    Fact::JobRunning { job: j1, causes: Vec::new() },
+                                ),
+                                |_, _| Ok::<(), ()>(()),
+                            )
+                            .is_ok()
+                        && let Ok(c1_ev) = src_log.admit(
+                            Proposal::<Fact, ()>::new(
+                                c1_id,
+                                Fact::JobRunning { job: j1, causes: vec![c0_id] },
+                            ),
+                            |_, _| Ok::<(), ()>(()),
+                        )
+                    {
+                        prop_assert!(matches!(
+                            mem.persist_accepted(&c1_ev),
+                            Err(StoreError::CausalViolation(_))
+                        ));
+                    }
+                    // Verify total mapping of EventLog Refusal variants into StoreCausalRefusalKind.
+                    let dummy_id = EventId::try_new(1, 1);
+                    if let Ok(did) = dummy_id {
+                        let mappings = [
+                            (
+                                symbiote_event_log::Refusal::<core::convert::Infallible>::RepeatedAcceptedId(did),
+                                StoreCausalRefusalKind::RepeatedAcceptedId,
+                            ),
+                            (
+                                symbiote_event_log::Refusal::<core::convert::Infallible>::RepeatedRejectedId(did),
+                                StoreCausalRefusalKind::RepeatedRejectedId,
+                            ),
+                            (
+                                symbiote_event_log::Refusal::<core::convert::Infallible>::MissingCause(did),
+                                StoreCausalRefusalKind::MissingCause,
+                            ),
+                            (
+                                symbiote_event_log::Refusal::<core::convert::Infallible>::NonMonotonicProducerCause {
+                                    proposed: did,
+                                    cause: did,
+                                },
+                                StoreCausalRefusalKind::NonMonotonicProducerCause,
+                            ),
+                            (
+                                symbiote_event_log::Refusal::<core::convert::Infallible>::CapacityExceeded,
+                                StoreCausalRefusalKind::CapacityExceeded,
+                            ),
+                        ];
+                        for (refusal, expected) in mappings {
+                            prop_assert_eq!(crate::event_store::causal_refusal_kind(&refusal), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -52,6 +52,20 @@ mod probe_json_format_version {
                 probe_json_format_version(malformed.as_bytes(), artifact),
                 Err(FormatVersionProbeError::MalformedJson(_))
             ));
+            // Non-object JSON, float version, and duplicate format_version all fail closed.
+            let non_obj = probe_json_format_version(b"[1,2,3]", artifact);
+            prop_assert!(matches!(non_obj, Err(FormatVersionProbeError::MalformedJson(_))));
+            let float_ver = probe_json_format_version(br#"{"format_version":1.5}"#, artifact);
+            prop_assert!(matches!(float_ver, Err(FormatVersionProbeError::InvalidField(_))));
+            let dup_ver = probe_json_format_version(
+                br#"{"format_version":1,"format_version":2}"#,
+                artifact,
+            );
+            prop_assert!(matches!(dup_ver, Err(FormatVersionProbeError::InvalidField(_))));
+            let trunc_ver = probe_json_format_version(br#"{"format_version":"#, artifact);
+            prop_assert!(matches!(trunc_ver, Err(FormatVersionProbeError::MalformedJson(_))));
+            let trunc_other = probe_json_format_version(br#"{"other":"#, artifact);
+            prop_assert!(matches!(trunc_other, Err(FormatVersionProbeError::MalformedJson(_))));
         }
     }
 }

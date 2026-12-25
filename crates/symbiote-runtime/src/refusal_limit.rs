@@ -83,3 +83,7 @@ impl RefusalRoom {
 #[cfg(test)]
 #[path = "../tests/unit/refusal_limit.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/refusal_limit.rs"]
+mod proptests;

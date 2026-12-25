@@ -867,16 +867,73 @@ mod persisted_artifact_kind {
 
 mod format_version {
     use super::*;
+    use crate::StoreIoErrorKind;
 
     proptest! {
         #[test]
         fn try_new_accepts_only_zero_one_and_two(raw in any::<u8>()) {
             let parsed = FormatVersion::try_new(raw);
+            let from_str = raw.to_string().parse::<FormatVersion>();
             prop_assert_eq!(parsed.is_ok(), raw <= 2);
+            prop_assert_eq!(from_str.is_ok(), raw <= 2);
             if let Ok(ver) = parsed {
                 prop_assert_eq!(ver.as_u8(), raw);
                 prop_assert_eq!(ver.is_legacy(), raw == 0);
                 prop_assert_eq!(ver.is_current(), raw == 2);
+                prop_assert_eq!(from_str.ok(), Some(ver));
+            }
+            prop_assert!("bad".parse::<FormatVersion>().is_err());
+            let seq_str = (u64::from(raw) + 1).to_string();
+            prop_assert!(seq_str.parse::<crate::JobReportSeq>().is_ok());
+            prop_assert!("0".parse::<crate::JobReportSeq>().is_err());
+            if let Err(unsupported) =
+                FormatVersion::decode_optional(PersistedArtifactKind::EventLog, Some(u64::from(raw) + 3))
+            {
+                prop_assert!(!unsupported.to_string().is_empty());
+            }
+            let binding = SessionBinding::new(
+                SessionId::const_new::<1>(),
+                SessionOriginDigest::from_u128(u128::from(raw)),
+            );
+            prop_assert!(!binding.to_string().is_empty());
+            for err in [WorkerSessionError::AlreadyBound(binding), WorkerSessionError::DirtyUnbound] {
+                prop_assert!(!err.to_string().is_empty());
+            }
+            // Verify total mapping of std::io::ErrorKind into StoreIoErrorKind.
+            let kinds = [
+                (std::io::ErrorKind::NotFound, StoreIoErrorKind::NotFound),
+                (std::io::ErrorKind::PermissionDenied, StoreIoErrorKind::PermissionDenied),
+                (std::io::ErrorKind::AlreadyExists, StoreIoErrorKind::AlreadyExists),
+                (std::io::ErrorKind::WouldBlock, StoreIoErrorKind::WouldBlock),
+                (std::io::ErrorKind::Interrupted, StoreIoErrorKind::Interrupted),
+                (std::io::ErrorKind::TimedOut, StoreIoErrorKind::TimedOut),
+                (std::io::ErrorKind::WriteZero, StoreIoErrorKind::WriteZero),
+                (std::io::ErrorKind::UnexpectedEof, StoreIoErrorKind::UnexpectedEof),
+                (std::io::ErrorKind::StorageFull, StoreIoErrorKind::StorageFull),
+                (std::io::ErrorKind::NotADirectory, StoreIoErrorKind::NotADirectory),
+                (std::io::ErrorKind::IsADirectory, StoreIoErrorKind::IsADirectory),
+                (std::io::ErrorKind::InvalidInput, StoreIoErrorKind::InvalidInput),
+                (std::io::ErrorKind::BrokenPipe, StoreIoErrorKind::Other),
+            ];
+            for (io_kind, expected) in kinds {
+                prop_assert_eq!(StoreIoErrorKind::from_io_error_kind(io_kind), expected);
+            }
+            #[cfg(feature = "serde")]
+            {
+                prop_assert!(serde_json::from_str::<SessionOriginDigest>("123").is_err());
+                prop_assert!(serde_json::from_str::<SessionBinding>("123").is_err());
+                prop_assert!(serde_json::from_str::<WorkerSessionSlot>("123").is_err());
+                prop_assert!(serde_json::from_str::<crate::JobReportCursor>("\"bad\"").is_err());
+                let next_cur = crate::JobReportCursor::Next(crate::JobReportSeq::const_new::<1>());
+                if let Ok(json_next) = serde_json::to_string(&next_cur) {
+                    prop_assert_eq!(serde_json::from_str::<crate::JobReportCursor>(&json_next).ok(), Some(next_cur));
+                }
+                if let Ok(json_ex) = serde_json::to_string(&crate::JobReportCursor::Exhausted) {
+                    prop_assert_eq!(
+                        serde_json::from_str::<crate::JobReportCursor>(&json_ex).ok(),
+                        Some(crate::JobReportCursor::Exhausted)
+                    );
+                }
             }
         }
     }

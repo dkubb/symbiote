@@ -444,6 +444,11 @@ mod sim_worker {
     }
 
     mod is_superseded {
+        use symbiote_kernel::SessionId;
+        use symbiote_runtime::{
+            ExpansionProposal, SessionBinding, SessionOriginDigest, WorkerRetentionState,
+        };
+
         use super::*;
 
         proptest! {
@@ -457,11 +462,138 @@ mod sim_worker {
                     (JobId::try_from_u64(raw_a), JobId::try_from_u64(raw_b))
                 {
                     let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+                    prop_assert_eq!(worker.profile(), FaultProfile::clean());
+                    prop_assert_eq!(worker.dispatched_count(), 0);
+                    prop_assert_eq!(worker.reorder_events(), 0);
+                    prop_assert_eq!(worker.malformed_splices_injected(), 0);
+                    prop_assert_eq!(worker.oversized_splices_injected(), 0);
+                    prop_assert_eq!(worker.observed_cancel_races(), 0);
+                    prop_assert_eq!(worker.success_won_cancel_races(), 0);
+                    prop_assert_eq!(worker.hostile_reports_injected(), 0);
+                    prop_assert_eq!(worker.explicit_policy_retries(), 0);
+                    prop_assert_eq!(worker.poll_sequenced_report(), None);
+                    prop_assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
+
+                    // Binding and verification before any work is retained.
+                    let binding = SessionBinding::new(
+                        SessionId::const_new::<1>(),
+                        SessionOriginDigest::from_u128(1),
+                    );
+                    prop_assert!(worker.bind_session(binding).is_ok());
+                    prop_assert!(worker.verify_session_binding(binding).is_ok());
+
+                    // Buffered pending work with dispatched_count == 0 still reports RetainingWork.
+                    let mut pending_only = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+                    pending_only.ready_reports.push_back(WorkerReport::Started { job: a });
+                    prop_assert_eq!(
+                        pending_only.retention_state(),
+                        WorkerRetentionState::RetainingWork
+                    );
+
+                    // Cancel request without prior dispatch marks retention_state as RetainingWork.
+                    worker.send_cancel(a, CancelSignal::FenceRetired);
+                    prop_assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+
                     prop_assert!(!worker.is_superseded(a));
                     prop_assert!(!worker.is_superseded(b));
                     worker.notify_job_retried(a);
                     prop_assert!(worker.is_superseded(a));
                     prop_assert!(!worker.is_superseded(b));
+
+                    // Cancel request on an InDoubt { will_retry: true } job converts it to will_retry: false
+                    // so reconciliation runs instead of retrying a cancelled job.
+                    let in_doubt_profile = FaultProfile {
+                        in_doubt_pct: crate::fault::Percent::HUNDRED,
+                        ..FaultProfile::clean()
+                    };
+                    let mut w_doubt = SimWorker::new(SimSeed(seed), in_doubt_profile);
+                    let doubt_job = DispatchedJob {
+                        job_id: JobId::const_new::<401>(),
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(
+                            CapabilityId::const_new::<1>(),
+                            Context::empty(),
+                        ),
+                        deadline_epoch_ms: None,
+                    };
+                    prop_assert_eq!(w_doubt.dispatch(doubt_job), Ok(()));
+                    let _ = w_doubt.step_delivery();
+                    drop(w_doubt.poll_report());
+                    w_doubt.send_cancel(JobId::const_new::<401>(), CancelSignal::FenceRetired);
+                    let _ = w_doubt.step_delivery();
+                    prop_assert_eq!(
+                        w_doubt.poll_report(),
+                        Some(WorkerReport::Reconciled { job: JobId::const_new::<401>() })
+                    );
+
+                    // Durable report polling, mismatched acknowledge_report, and poll_report draining unacked_report;
+                    // plus expand_once=false vs expand_once=true second-call skipping, and CancelSignal::Unconfirmed
+                    // (no cancel_token) in both AlwaysAckFirst and AlwaysSuccessFirst modes.
+                    let pat = symbiote_atlas::PatternId::try_new("prop/repeat".to_owned()).ok();
+                    if let Some(pat) = pat {
+                        let exp = ExpansionProposal::PatternRef { id: pat, version: None };
+                        let cap_repeat = CapabilityId::const_new::<2>();
+                        let cap_once = CapabilityId::const_new::<3>();
+                        for mode in [CancelRaceMode::AlwaysAckFirst, CancelRaceMode::AlwaysSuccessFirst] {
+                            let mut w = SimWorker::new(SimSeed(seed), FaultProfile::clean())
+                                .with_cancel_race_mode(mode);
+                            let _ = w
+                                .register_capability(
+                                    cap_repeat,
+                                    CapabilityBehavior::ok("r").with_expansion(exp.clone(), false),
+                                )
+                                .register_capability(
+                                    cap_once,
+                                    CapabilityBehavior::ok("o").with_expansion(exp.clone(), true),
+                                );
+                            let mk = |job_id: JobId, cap: CapabilityId| DispatchedJob {
+                                job_id,
+                                scope: ROOT_SCOPE_ID,
+                                transition: TransitionId::const_new::<1>(),
+                                input: EffectiveInput::new(cap, Context::empty()),
+                                deadline_epoch_ms: None,
+                            };
+                            prop_assert_eq!(w.dispatch(mk(a, cap_repeat)), Ok(()));
+                            let _ = w.step_delivery();
+                            // Poll durable report -> acknowledge wrong job leaves it unacked -> poll_report drains it.
+                            let durable = w.poll_durable_report();
+                            prop_assert!(durable.is_some());
+                            w.acknowledge_report(b);
+                            prop_assert!(w.unacknowledged_report().is_some());
+                            prop_assert_eq!(w.poll_report(), durable);
+                            prop_assert_eq!(w.unacknowledged_report(), None);
+
+                            // Trigger CancelRace without a cancel_token (`CancelSignal::FenceRetired`).
+                            w.send_cancel(a, CancelSignal::FenceRetired);
+                            let _ = w.step_delivery();
+                            while w.poll_report().is_some() {}
+
+                            // Second dispatch of expand_once=true skips expansion after first succeeds.
+                            let once_first = JobId::const_new::<301>();
+                            let once_second = JobId::const_new::<302>();
+                            prop_assert_eq!(w.dispatch(mk(once_first, cap_once)), Ok(()));
+                            let _ = w.step_delivery();
+                            drop(w.poll_report());
+                            let _ = w.step_delivery();
+                            let first_once = w.poll_report();
+                            let first_ok = matches!(
+                                first_once,
+                                Some(WorkerReport::Succeeded { expansion: Some(_), .. })
+                            );
+                            prop_assert!(first_ok);
+                            prop_assert_eq!(w.dispatch(mk(once_second, cap_once)), Ok(()));
+                            let _ = w.step_delivery();
+                            drop(w.poll_report());
+                            let _ = w.step_delivery();
+                            let second_once = w.poll_report();
+                            let second_none = matches!(
+                                second_once,
+                                Some(WorkerReport::Succeeded { expansion: None, .. })
+                            );
+                            prop_assert!(second_none);
+                        }
+                    }
                 }
             }
         }
