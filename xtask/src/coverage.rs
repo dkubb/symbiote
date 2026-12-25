@@ -38,21 +38,18 @@ pub const XTASK_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(0, 0,
 /// Ratchet these missed-count limits downward crate by crate toward zero.
 #[cfg(target_os = "linux")]
 pub const WORKSPACE_PROPERTY_COVERAGE_FLOOR: CoverageFloor =
-    CoverageFloor::from_limits(7_160, 935, 6_950, 1_075);
+    CoverageFloor::from_limits(3_505, 380, 3_515, 460);
 
 /// Checked-in 4-axis workspace `--property` (`PROPTEST_RNG_SEED=0`) coverage
-/// regression floor on non-Linux hosts (post-Wave-3 measurement with
-/// `symbiote-scheduler`, `symbiote-event-log`, `symbiote-context`,
-/// `symbiote-provider-contract`, `symbiote-atlas`, `symbiote-petri`,
-/// `symbiote-kernel`, `symbiote-plan`, `symbiote-sim`, and `symbiote-runtime`
-/// at 100.00% 4-axis seed-0 property coverage: 6,781 regions, 879 functions,
-/// 6,556 lines, 964 branches missed; tracked in
-/// `T-TEST-PROPERTY-COVERAGE-100-BURNDOWN`).
+/// regression floor on non-Linux hosts (post-Wave-4 measurement with 12 of 13
+/// workspace crates at 100.00% 4-axis seed-0 property coverage — only
+/// `apps/symbiote` remaining: 3,465 regions, 369 functions, 3,473 lines,
+/// 440 branches missed; tracked in `T-TEST-PROPERTY-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward crate by crate toward zero.
 #[cfg(not(target_os = "linux"))]
 pub const WORKSPACE_PROPERTY_COVERAGE_FLOOR: CoverageFloor =
-    CoverageFloor::from_limits(6_800, 885, 6_575, 975);
+    CoverageFloor::from_limits(3_485, 375, 3_495, 450);
 
 /// Checked-in 4-axis standalone `xtask` `--property` (`PROPTEST_RNG_SEED=0`)
 /// coverage regression floor (measured baseline: 19,809 regions, 1,627
