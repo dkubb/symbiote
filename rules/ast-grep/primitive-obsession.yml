@@ -2,6 +2,11 @@ id: pub-struct-bare-string-field
 language: rust
 severity: warning
 message: Public struct field uses bare `String` or `Option<String>`; prefer a bounded `#[verin::domain]` wrapper or `#[verin::closed_set]`.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-AUDIT-VERIN
+  distinction: Prevents unvalidated stringly-typed public struct fields outside wire gateways.
+  revisit_when: Inner crates reach zero primitive-audit findings or a typed compiler lint replaces ast-grep.
 ignores:
   - "**/tests/**"
   - "target/**"
@@ -65,6 +70,11 @@ id: pub-struct-bare-string-field-gateway
 language: rust
 severity: warning
 message: Public non-DTO struct field in a gateway module uses bare `String` or `Option<String>`; prefer a bounded `#[verin::domain]` wrapper or `#[verin::closed_set]`.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-SDLC-RATCHET-W2
+  distinction: Confines bare String wire fields in gateway/envelope modules strictly to explicit *Dto structs.
+  revisit_when: Gateway modules isolate wire DTOs into dedicated boundary crates or a typed compiler lint replaces ast-grep.
 files:
   - "**/gateway.rs"
   - "**/envelope.rs"
@@ -135,6 +145,11 @@ id: pub-struct-bare-bool-field
 language: rust
 severity: warning
 message: Public struct field uses bare `bool`; replace boolean blindness with a `#[verin::closed_set]` or domain state enum.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-AUDIT-VERIN
+  distinction: Prevents boolean blindness in public struct fields outside explicit wire DTOs.
+  revisit_when: Inner crates reach zero primitive-audit findings or a typed compiler lint replaces ast-grep.
 ignores:
   - "**/tests/**"
   - "target/**"
@@ -198,6 +213,11 @@ id: pub-struct-bare-bool-field-gateway
 language: rust
 severity: warning
 message: Public non-DTO struct field in a gateway module uses bare `bool`; replace boolean blindness with a `#[verin::closed_set]` or domain state enum.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-SDLC-RATCHET-W2
+  distinction: Confines bare bool wire fields in gateway/envelope modules strictly to explicit *Dto structs.
+  revisit_when: Gateway modules isolate wire DTOs into dedicated boundary crates or a typed compiler lint replaces ast-grep.
 files:
   - "**/gateway.rs"
   - "**/envelope.rs"
@@ -268,6 +288,11 @@ id: pub-struct-bare-int-field
 language: rust
 severity: warning
 message: Public struct field uses a bare integer primitive; prefer a bounded `#[verin::domain]` newtype with explicit domain bounds.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-AUDIT-VERIN
+  distinction: Prevents unbounded bare integer fields in non-Error public domain structs.
+  revisit_when: Inner crates reach zero primitive-audit findings or a typed compiler lint replaces ast-grep.
 ignores:
   - "**/tests/**"
   - "target/**"
@@ -337,6 +362,11 @@ id: pub-struct-bare-int-field-gateway
 language: rust
 severity: warning
 message: Public non-DTO struct field in a gateway module uses a bare integer primitive; prefer a bounded `#[verin::domain]` newtype with explicit domain bounds.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-SDLC-RATCHET-W2
+  distinction: Confines bare integer wire fields in gateway/envelope modules strictly to explicit *Dto and *Error structs.
+  revisit_when: Gateway modules isolate wire DTOs into dedicated boundary crates or a typed compiler lint replaces ast-grep.
 files:
   - "**/gateway.rs"
   - "**/envelope.rs"
@@ -407,6 +437,11 @@ id: pub-struct-unbounded-collection-field
 language: rust
 severity: warning
 message: Public struct field exposes an unbounded collection (`Vec`/`HashMap`/`BTreeMap`/`HashSet`/`BTreeSet`/`VecDeque`); prefer a bounded `verin` wrapper.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-AUDIT-VERIN
+  distinction: Prevents unbounded collection exposure in public structs outside wire DTOs so resource caps stay invariant-backed.
+  revisit_when: Inner crates reach zero primitive-audit findings or a typed compiler lint replaces ast-grep.
 ignores:
   - "**/tests/**"
   - "target/**"
@@ -461,6 +496,11 @@ id: pub-struct-unbounded-collection-field-gateway
 language: rust
 severity: warning
 message: Public non-DTO struct field in a gateway module exposes an unbounded collection (`Vec`/`HashMap`/`BTreeMap`/`HashSet`/`BTreeSet`/`VecDeque`); prefer a bounded `verin` wrapper.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-SDLC-RATCHET-W2
+  distinction: Confines unbounded collection wire fields in gateway/envelope modules strictly to explicit *Dto structs.
+  revisit_when: Gateway modules isolate wire DTOs into dedicated boundary crates or a typed compiler lint replaces ast-grep.
 files:
   - "**/gateway.rs"
   - "**/envelope.rs"
@@ -522,6 +562,11 @@ id: pub-tuple-struct-bare-primitive
 language: rust
 severity: warning
 message: Public tuple struct exposes a public primitive inner field; seal the field behind a `#[verin::domain]` or private constructor.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-AUDIT-VERIN
+  distinction: Prevents bypassing smart-constructor invariants through public tuple-struct fields.
+  revisit_when: Inner crates reach zero primitive-audit findings or a typed compiler lint replaces ast-grep.
 ignores:
   - "**/tests/**"
   - "target/**"
@@ -570,6 +615,11 @@ id: pub-enum-domain-primitive-field
 language: rust
 severity: warning
 message: Public domain enum variant field uses a bare primitive (`String`, `bool`, or integer); prefer a bounded `#[verin::domain]` or `#[verin::closed_set]`.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-AUDIT-VERIN
+  distinction: Prevents unvalidated primitives inside non-Error public domain enum variants.
+  revisit_when: Inner crates reach zero primitive-audit findings or a typed compiler lint replaces ast-grep.
 ignores:
   - "**/tests/**"
   - "target/**"
@@ -636,6 +686,11 @@ id: pub-enum-domain-primitive-field-gateway
 language: rust
 severity: warning
 message: Public non-DTO domain enum variant field in a gateway module uses a bare primitive (`String`, `bool`, or integer); prefer a bounded `#[verin::domain]` or `#[verin::closed_set]`.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-SDLC-RATCHET-W2
+  distinction: Confines bare primitive enum fields in gateway/envelope modules strictly to explicit *Dto and *Error enums.
+  revisit_when: Gateway modules isolate wire DTOs into dedicated boundary crates or a typed compiler lint replaces ast-grep.
 files:
   - "**/gateway.rs"
   - "**/envelope.rs"
@@ -703,6 +758,11 @@ id: pub-fn-bool-param
 language: rust
 severity: warning
 message: Public function or trait method takes bare `bool` parameter (boolean blindness); prefer a `#[verin::closed_set]` mode enum.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-AUDIT-VERIN
+  distinction: Prevents ambiguous boolean flags at call sites by requiring explicit mode enums.
+  revisit_when: Inner crates reach zero primitive-audit findings or a typed compiler lint replaces ast-grep.
 ignores:
   - "**/tests/**"
   - "target/**"
@@ -760,6 +820,11 @@ id: pub-fn-bare-string-param
 language: rust
 severity: warning
 message: Public function or trait method takes bare `String` or `&str` parameter; parse into a `#[verin::domain]` type at the earliest boundary.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-AUDIT-VERIN
+  distinction: Prevents unvalidated string parameters from propagating past ingress conversion traits into inner domain APIs.
+  revisit_when: Inner crates reach zero primitive-audit findings or a typed compiler lint replaces ast-grep.
 ignores:
   - "**/tests/**"
   - "target/**"
@@ -839,6 +904,11 @@ id: pub-fn-duplicate-int-params
 language: rust
 severity: warning
 message: Public function takes multiple parameters of the same bare integer primitive type (argument-swap hazard); wrap each parameter in a distinct `#[verin::domain]` newtype.
+note: |
+  stratum: L2 Contracts and Data Models
+  origin_task: T-AUDIT-VERIN
+  distinction: Eliminates silent argument-transposition bugs between adjacent same-typed integer parameters.
+  revisit_when: Inner crates reach zero primitive-audit findings or a typed compiler lint replaces ast-grep.
 ignores:
   - "**/tests/**"
   - "target/**"
@@ -893,6 +963,11 @@ id: secret-field-unredacted
 language: rust
 severity: error
 message: Secret or credential field uses a bare `String` or resides in a struct deriving `Debug`; wrap in a dedicated redacted `SecretString` / `BearerToken` type.
+note: |
+  stratum: L3 Architecture and Boundaries
+  origin_task: T-AUDIT-VERIN
+  distinction: Prevents accidental secret leakage through raw String fields or derived Debug formatting.
+  revisit_when: A compiler-enforced taint or redaction lint guarantees secrets cannot reach Debug or Display formatting.
 ignores:
   - "**/tests/**"
   - "target/**"

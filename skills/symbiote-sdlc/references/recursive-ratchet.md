@@ -169,10 +169,27 @@ in chat history:
     1. **Enforcement owner & status** — `prose/rubric`, `clippy`, `ast-grep`,
        `xtask verify`, `type`, or `test/proof`, tagged explicitly as active or
        `planned (<TASK-ID>)`.
-- Carry the same **constraint provenance** (`origin_task`, `enforcement_owner`,
-  and `Revisit when:`) on every ratified entry in `spec/PREFERENCES.md`, every
-  mechanical check in `xtask`, and every shrinking allowlist entry so rules
-  never fossilize after their founding assumption changes.
+- Carry the same **constraint provenance** (`stratum`, `origin_task`,
+  `enforcement_owner`, and `Revisit when:`) on every residual entry in
+  `spec/PREFERENCES.md`, every mechanical check in `xtask`, every workspace
+  lint and `.cargo/deny.toml` descriptor, every `ast-grep` rule, and every
+  shrinking allowlist entry so rules never fossilize after their founding
+  assumption changes.
+- **Per-iteration preference capture and shift-left graduation**: capture newly
+  exposed engineering preferences on every iteration in task handoffs, evaluate
+  each preference for shift-left enforcement (compiler type -> Clippy ->
+  `xtask verify` -> `ast-grep` -> residual prose), and once a preference is
+  100% mechanically enforced with readable prose metadata inside its enforcing
+  tool, graduate it out of `spec/PREFERENCES.md` to shrink worker pre-context
+  while keeping the full union readable via `cargo xtask preferences`.
+- **Periodic full-union alignment and contradiction audits**: run
+  `cargo xtask preferences` (optionally scoped with
+  `--stratum <L4|L3|L2|L1>`) during `T-RATCHET-*` milestones to inspect the
+  complete prose union (`Deterministic Tools U Residual Prose`) without reading
+  Rust implementation code. Surface tensions or contradictions between rules,
+  escalate policy trade-offs to Dan, and record resolved trade-offs as concrete
+  value case studies (stating the competing rules, the chosen resolution, and
+  the `Revisit when:` trigger).
 - Dan explicitly ratifies candidate preferences before they enter
   `spec/PREFERENCES.md` as active policy. Usually observe a judgment recur
   before generalizing a single incident into a standing rule.

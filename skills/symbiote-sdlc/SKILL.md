@@ -345,12 +345,15 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - Schedule an explicit **SDLC Ratchet** task in `plan.yaml` after every
   milestone or vertical-slice wave so recorded friction and preferences
   actually graduate into `spec/GLOSSARY.md`, `spec/PREFERENCES.md`,
-  `cargo xtask verify`, Clippy, or `ast-grep` rules. After bug fixes, test
-  candidate earlier-detection techniques (DST, unit/property tests, or gates)
-  in a temporary worktree at `<fix-commit>~1` and add proven techniques to
-  `plan.yaml` immediately. Obtain Dan's explicit adoption for policy changes,
-  land each promotion in its own atomic commit, and bump this skill's
-  `metadata.version` whenever governing meaning changes.
+  `cargo xtask verify`, Clippy, or `ast-grep` rules. Run a periodic full-union
+  audit via `cargo xtask preferences` to graduate 100%-mechanized rules out of
+  `spec/PREFERENCES.md` into tool prose descriptors, surface tensions between
+  rules, and record resolved trade-offs as concrete value case studies. After
+  bug fixes, test candidate earlier-detection techniques (DST, unit/property
+  tests, or gates) in a temporary worktree at `<fix-commit>~1` and add proven
+  techniques to `plan.yaml` immediately. Obtain Dan's explicit adoption for
+  policy changes, land each promotion in its own atomic commit, and bump this
+  skill's `metadata.version` whenever governing meaning changes.
 
 ## Validation Checklist `[L4/L2/L1]`
 

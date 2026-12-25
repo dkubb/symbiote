@@ -10,6 +10,7 @@ mod dst_cov;
 mod dst_mutants;
 mod hygiene;
 mod merge_pr;
+mod preferences;
 mod primitive_audit;
 mod runner;
 mod try_reparent;
@@ -105,6 +106,9 @@ enum TaskCommand {
     /// Speculatively test reparenting a child branch onto a grandparent branch.
     #[verin(wire = "try-reparent")]
     TryReparent,
+    /// Print the complete prose union of deterministic tool rules and residual preferences.
+    #[verin(wire = "preferences")]
+    Preferences,
     /// Run the full PR verification gate.
     #[verin(wire = "ci")]
     Ci,
@@ -176,6 +180,8 @@ fn print_usage() {
             eprintln!(
                 "  try-reparent <BRANCH> --onto <GRANDPARENT> [--parent <PARENT>] [--remote <REMOTE>] [--task <TASK_ID> --dep <DEP_ID>] [--push-what-if] [--collapse] [--bisect-parent-prefix]"
             );
+        } else if variant == TaskCommand::Preferences {
+            eprintln!("  preferences [--stratum <L4|L3|L2|L1>]");
         } else {
             eprintln!("  {}", variant.as_str());
         }
@@ -213,6 +219,7 @@ struct CommandHandlers {
     primitive_audit: fn(&Path, &[String]) -> Result<(), String>,
     merge_pr: fn(&Path, &[String]) -> Result<(), String>,
     try_reparent: fn(&Path, &[String]) -> Result<(), String>,
+    preferences: fn(&Path, &[String]) -> Result<(), String>,
 }
 
 const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
@@ -235,6 +242,7 @@ const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
     primitive_audit: primitive_audit::run,
     merge_pr: merge_pr::run,
     try_reparent: try_reparent::run,
+    preferences: preferences::run,
 };
 
 fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
@@ -267,6 +275,7 @@ fn dispatch_with(
         TaskCommand::PrimitiveAudit => (handlers.primitive_audit)(repo_root, extra_args),
         TaskCommand::MergePr => (handlers.merge_pr)(repo_root, extra_args),
         TaskCommand::TryReparent => (handlers.try_reparent)(repo_root, extra_args),
+        TaskCommand::Preferences => (handlers.preferences)(repo_root, extra_args),
         TaskCommand::Ci => {
             (handlers.fmt_check)(repo_root)?;
             (handlers.lint)(repo_root)?;
@@ -286,24 +295,36 @@ fn dispatch_with(
 pub(crate) const TOP_LEVEL_VERIFY_CHECK_DESCRIPTORS: &[verify_checks::VerifyCheckDescriptor] = &[
     verify_checks::VerifyCheckDescriptor {
         name: "check_no_python",
+        stratum: domain::WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Keep the repository free of Python files, shebangs, and Python command invocations; write repo automation in Rust (xtask) or strict POSIX/bash.",
+        distinction: "Prevents dual-toolchain drift and unverified scripting languages from entering repository automation.",
         origin_task: "T-PETRI (bootstrap commit f132ec9d; hardened in T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV, T-VERIFY-GATE-HARDENING-R3, T-VERIFY-GATE-HARDENING-CODEX)",
         enforcement_owner: "xtask verify (xtask/src/hygiene.rs::check_no_python) (active)",
         revisit_when: "an indispensable verification tool exists only in Python with no viable Rust or POSIX/bash equivalent",
     },
     verify_checks::VerifyCheckDescriptor {
         name: "check_tcb_manifest",
+        stratum: domain::WorkStratum::L2ContractsAndDataModels,
+        rule: "Maintain an honest docs/verification.md Trusted Computing Base manifest with zero unrecorded soundness escapes and exact Verus crate linkage parity.",
+        distinction: "Prevents silent trust-base expansion or abstract model proofs from masquerading as direct executable verification.",
         origin_task: "T-PETRI (bootstrap commit f132ec9d; content and linkage audit added in T-VERIFY-GATE-AND-DOC-HONESTY)",
         enforcement_owner: "xtask verify (xtask/src/hygiene.rs::check_tcb_manifest) (active)",
         revisit_when: "docs/verification.md is generated mechanically from Cargo manifests and Verus verification output",
     },
     verify_checks::VerifyCheckDescriptor {
         name: "check_rust_hygiene",
+        stratum: domain::WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Enforce #![forbid(unsafe_code)] in every crate and xtask, forbid #[coverage(off)], and reject Verus/Lean proof escape macros (admit, assume, sorry, axiom).",
+        distinction: "Guarantees memory safety, honest coverage metrics, and escape-free formal proofs across the entire workspace.",
         origin_task: "T-PETRI (bootstrap commit f132ec9d; migrated to syn AST in T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV)",
         enforcement_owner: "xtask verify (xtask/src/hygiene.rs::check_rust_hygiene) (active)",
         revisit_when: "rustc and Verus natively forbid proof-escape macros, #[coverage(off)], and missing #![forbid(unsafe_code)] workspace-wide",
     },
     verify_checks::VerifyCheckDescriptor {
         name: "check_tier0_isolation",
+        stratum: domain::WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Keep Tier 0 libraries (symbiote-petri, symbiote-event-log, symbiote-context) mutually independent and free of harness vocabulary (session, job, worker, agent, prompt, etc.).",
+        distinction: "Preserves general-purpose, independently reusable mathematical and persistence foundations free of orchestrator coupling.",
         origin_task: "T-PETRI (bootstrap commit f132ec9d; hardened in T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV, T-VERIFY-GATE-HARDENING-R3)",
         enforcement_owner: "xtask verify (xtask/src/hygiene.rs::check_tier0_isolation) (active)",
         revisit_when: "Tier 0 crates merge or architectural layer boundaries are formally revised in docs/architecture.md",

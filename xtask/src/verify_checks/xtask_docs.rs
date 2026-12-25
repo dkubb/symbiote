@@ -132,7 +132,7 @@ fn check_xtask_commands_in_markdown(file: &Path, content: &str) -> Result<(), St
     Ok(())
 }
 
-pub(super) fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
+pub(crate) fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
     let trimmed = line.trim_start();
     let first = *trimmed.as_bytes().first()?;
     if first != b'`' && first != b'~' {
@@ -142,7 +142,7 @@ pub(super) fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
     (count >= 3).then_some((first, count))
 }
 
-pub(super) fn is_closing_fence(line: &str, fence_byte: u8, min_len: usize) -> bool {
+pub(crate) fn is_closing_fence(line: &str, fence_byte: u8, min_len: usize) -> bool {
     let trimmed = line.trim();
     let count = trimmed.bytes().take_while(|&b| b == fence_byte).count();
     count >= min_len && count == trimmed.len()

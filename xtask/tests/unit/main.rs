@@ -80,6 +80,8 @@ fn command_wire_round_trip() {
     assert!(super::is_valid_xtask_command("merge-pr"));
     assert_eq!(TaskCommand::parse("try-reparent"), Ok(TaskCommand::TryReparent));
     assert!(super::is_valid_xtask_command("try-reparent"));
+    assert_eq!(TaskCommand::parse("preferences"), Ok(TaskCommand::Preferences));
+    assert!(super::is_valid_xtask_command("preferences"));
     super::print_usage();
 }
 
@@ -2133,6 +2135,7 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
         primitive_audit: ok_args,
         merge_pr: ok_args,
         try_reparent: ok_args,
+        preferences: ok_args,
     };
 
     for &cmd in TaskCommand::members() {
