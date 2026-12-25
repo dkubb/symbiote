@@ -816,3 +816,7 @@ fn parse_llvm_cov_report(json: &str) -> Result<(CoverageTotals, Vec<String>), St
 #[cfg(test)]
 #[path = "../tests/unit/coverage.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/coverage.rs"]
+mod proptests;

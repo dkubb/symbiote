@@ -267,3 +267,7 @@ fn run_command_spec(repo_root: &Path, spec: &CommandSpec) -> Result<(), String> 
 #[cfg(test)]
 #[path = "../tests/unit/dst.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/dst.rs"]
+mod proptests;

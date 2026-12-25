@@ -1770,3 +1770,7 @@ pub(crate) fn contains_identifier_word(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 #[path = "../tests/unit/hygiene.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/hygiene.rs"]
+mod proptests;

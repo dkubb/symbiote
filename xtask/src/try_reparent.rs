@@ -940,3 +940,7 @@ pub(crate) fn format_outcome(outcome: &TryReparentOutcome) -> String {
 #[cfg(test)]
 #[path = "../tests/unit/try_reparent.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/try_reparent.rs"]
+mod proptests;

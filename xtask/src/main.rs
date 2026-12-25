@@ -353,3 +353,7 @@ fn run_verify_tail(
 #[cfg(test)]
 #[path = "../tests/unit/main.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/main.rs"]
+mod proptests;

@@ -1,9 +1,15 @@
+use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
+use std::str::FromStr as _;
+
 use proptest::prelude::*;
+use verin::Predicate as _;
 
 use super::{
-    AxisCounts, CoverageAxis, CoverageFloor, CoverageSuite, CoverageTotals, CrateTier, GitOid,
-    MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs, ScenarioTag,
-    TierDependencyKind,
+    AxisCounts, CoverageAxis, CoverageFloor, CoverageSuite, CoverageTotals, CrateEdge, CrateTier,
+    DstConfluenceTrials, DstSeedCount, GitOid, InvalidGitBranchNameError, LeadingDashError,
+    MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs, NoLeadingDash,
+    PullRequestNumber, ScenarioTag, SourceColumnNumber, SourceLineNumber, StaticCrateEdge,
+    TierDependencyKind, ValidGitBranchName, WorkStratum,
 };
 
 proptest! {
@@ -184,5 +190,140 @@ proptest! {
             suite.nextest_filter_expr().is_some(),
             suite != CoverageSuite::Combined
         );
+    }
+
+    #[test]
+    fn axis_formatting_defaults_edges_and_domain_predicates_enforce_all_bounds(
+        cov in 0u64..1_000,
+        miss in 0u64..1_000,
+        pkg_a in "[a-z][a-z0-9_-]{0,12}",
+        pkg_b in "[a-z][a-z0-9_-]{0,12}",
+        stratum_idx in 0usize..4,
+    ) {
+        // CoverageAxis display names & Defaults
+        let expected_names = ["Regions", "Functions", "Lines", "Branches"];
+        for (&axis, &name) in CoverageAxis::members().iter().zip(expected_names.iter()) {
+            prop_assert_eq!(axis.display_name(), name);
+        }
+        prop_assert_eq!(AxisCounts::default(), AxisCounts::zero());
+        prop_assert_eq!(CoverageTotals::default(), CoverageTotals::zero());
+        prop_assert_eq!(AxisCounts::zero().format_pct(), "0.00% (vacuous)");
+        prop_assert_eq!(AxisCounts::zero().format_dst_pct(), "100.00%");
+
+        if let Ok(non_empty) = AxisCounts::try_new(cov + miss + 1, cov, miss + 1) {
+            let pct = non_empty.format_pct();
+            let dst_pct = non_empty.format_dst_pct();
+            prop_assert!(pct.ends_with('%'));
+            prop_assert_eq!(pct, dst_pct);
+        }
+
+        // Bounded integer domain out-of-range + FromStr checks (verin::domain error arms)
+        prop_assert!(CrateTier::try_new(6).is_err());
+        prop_assert!(CrateTier::from_str("abc").is_err());
+        prop_assert!(CrateTier::from_str("6").is_err());
+        prop_assert_eq!(CrateTier::from_str("3").map(CrateTier::into_inner), Ok(3));
+        if let Some(bad_line) = NonZeroU32::new(10_000_001) {
+            prop_assert!(SourceLineNumber::try_new(bad_line).is_err());
+        }
+        prop_assert!(SourceLineNumber::from_str("0").is_err());
+        prop_assert!(SourceLineNumber::from_str("abc").is_err());
+        prop_assert!(SourceLineNumber::from_str("10000001").is_err());
+        if let Some(ok_line) = NonZeroU32::new(1) {
+            prop_assert!(SourceLineNumber::try_new(ok_line).is_ok());
+            prop_assert_eq!(SourceLineNumber::from_str("1").map(SourceLineNumber::into_inner), Ok(ok_line));
+        }
+        if let Some(bad_col) = NonZeroU32::new(1_000_001) {
+            prop_assert!(SourceColumnNumber::try_new(bad_col).is_err());
+        }
+        prop_assert!(SourceColumnNumber::from_str("0").is_err());
+        prop_assert!(SourceColumnNumber::from_str("abc").is_err());
+        prop_assert!(SourceColumnNumber::from_str("1000001").is_err());
+        if let Some(ok_col) = NonZeroU32::new(1) {
+            prop_assert!(SourceColumnNumber::try_new(ok_col).is_ok());
+            prop_assert_eq!(SourceColumnNumber::from_str("1").map(SourceColumnNumber::into_inner), Ok(ok_col));
+        }
+        if let Some(bad_to) = NonZeroU16::new(4) {
+            prop_assert!(MutantTimeoutSecs::try_new(bad_to).is_err());
+        }
+        prop_assert!(MutantTimeoutSecs::from_str("0").is_err());
+        prop_assert!(MutantTimeoutSecs::from_str("4").is_err());
+        prop_assert!(MutantTimeoutSecs::from_str("abc").is_err());
+        prop_assert_eq!(MutantTimeoutSecs::from_str("5").map(MutantTimeoutSecs::as_u16), Ok(5));
+        if let Some(bad_seed) = NonZeroU32::new(100_001) {
+            prop_assert!(DstSeedCount::try_new(bad_seed).is_err());
+        }
+        prop_assert!(DstSeedCount::from_str("0").is_err());
+        prop_assert!(DstSeedCount::from_str("100001").is_err());
+        prop_assert!(DstSeedCount::from_str("abc").is_err());
+        if let Some(ok_seed) = NonZeroU32::new(1) {
+            prop_assert!(DstSeedCount::try_new(ok_seed).is_ok());
+            prop_assert_eq!(DstSeedCount::from_str("1").map(DstSeedCount::into_inner), Ok(ok_seed));
+        }
+        if let Some(bad_trials) = NonZeroU8::new(65) {
+            prop_assert!(DstConfluenceTrials::try_new(bad_trials).is_err());
+        }
+        prop_assert!(DstConfluenceTrials::from_str("0").is_err());
+        prop_assert!(DstConfluenceTrials::from_str("65").is_err());
+        prop_assert!(DstConfluenceTrials::from_str("abc").is_err());
+        if let Some(ok_trials) = NonZeroU8::new(1) {
+            prop_assert!(DstConfluenceTrials::try_new(ok_trials).is_ok());
+            prop_assert_eq!(DstConfluenceTrials::from_str("1").map(DstConfluenceTrials::into_inner), Ok(ok_trials));
+        }
+        prop_assert!(PullRequestNumber::from_str("0").is_err());
+        prop_assert!(PullRequestNumber::from_str("abc").is_err());
+        if let Some(ok_pr) = NonZeroU32::new(1) {
+            prop_assert!(PullRequestNumber::try_new(ok_pr).is_ok());
+            prop_assert_eq!(PullRequestNumber::from_str("1").map(PullRequestNumber::into_inner), Ok(ok_pr));
+        }
+
+        // StaticCrateEdge & CrateEdge::try_from_static + Display
+        let static_ok = StaticCrateEdge::new("symbiote-kernel", "symbiote-petri");
+        let parsed_ok = CrateEdge::try_from_static(static_ok);
+        prop_assert!(parsed_ok.is_ok());
+        if let Ok(edge) = parsed_ok {
+            prop_assert_eq!(edge.to_string(), "symbiote-kernel -> symbiote-petri");
+        }
+        prop_assert!(CrateEdge::try_from_static(StaticCrateEdge::new("", "symbiote-petri")).is_err());
+        prop_assert!(CrateEdge::try_from_static(StaticCrateEdge::new("symbiote-kernel", "")).is_err());
+
+        // ScenarioTag error arms
+        prop_assert!(ScenarioTag::parse_tag("NOAT-1").is_err());
+        prop_assert!(ScenarioTag::parse_tag("@NODASH").is_err());
+        prop_assert!(ScenarioTag::parse_tag("@bad-1").is_err());
+        prop_assert!(ScenarioTag::parse_tag("@GOOD-abc").is_err());
+
+        // NoLeadingDash & LeadingDashError
+        prop_assert_eq!(LeadingDashError.to_string(), "value must not start with `-`");
+        prop_assert_eq!(NoLeadingDash::check(&format!("-{pkg_a}")), Err(LeadingDashError));
+        prop_assert_eq!(NoLeadingDash::check(&pkg_a), Ok(()));
+
+        // ValidGitBranchName & InvalidGitBranchNameError (every rejection clause + valid branch)
+        prop_assert_eq!(InvalidGitBranchNameError.to_string(), "invalid Git branch name");
+        let valid_branch = format!("{pkg_a}/{pkg_b}");
+        prop_assert_eq!(ValidGitBranchName::check(&valid_branch), Ok(()));
+        let invalid_branches = [
+            format!("-{pkg_a}"),
+            format!("/{pkg_a}"),
+            format!("{pkg_a}/"),
+            format!(".{pkg_a}"),
+            format!("{pkg_a}."),
+            format!("{pkg_a}..{pkg_b}"),
+            format!("{pkg_a}//{pkg_b}"),
+            format!("{pkg_a}/.{pkg_b}"),
+            format!("{pkg_a}/{pkg_b}.lock"),
+        ];
+        for bad in &invalid_branches {
+            prop_assert_eq!(ValidGitBranchName::check(bad), Err(InvalidGitBranchNameError));
+        }
+
+        // WorkStratum::parse_flexible (exact full label, L4..L1 codes with backticks/dots, invalid)
+        let stratum = WorkStratum::members()[stratum_idx];
+        prop_assert_eq!(WorkStratum::parse_flexible(stratum.as_str()), Ok(stratum));
+        prop_assert_eq!(WorkStratum::parse_flexible("`L4`."), Ok(WorkStratum::L4Governance));
+        prop_assert_eq!(WorkStratum::parse_flexible("l3"), Ok(WorkStratum::L3ArchitectureAndBoundaries));
+        prop_assert_eq!(WorkStratum::parse_flexible("L2"), Ok(WorkStratum::L2ContractsAndDataModels));
+        prop_assert_eq!(WorkStratum::parse_flexible("L1"), Ok(WorkStratum::L1ConcreteExecutionAndTriage));
+        let bad_stratum = format!("L9-{pkg_a}");
+        prop_assert!(WorkStratum::parse_flexible(&bad_stratum).is_err());
     }
 }

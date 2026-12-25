@@ -442,3 +442,7 @@ fn run_mutants_command_spec(
 #[cfg(test)]
 #[path = "../tests/unit/dst_mutants.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/dst_mutants.rs"]
+mod proptests;
