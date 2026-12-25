@@ -10090,6 +10090,54 @@ mod execute_plan_with_ports_tests {
     }
 
     #[test]
+    fn completes_solo_plan_during_budget_drain_instead_of_returning_budget_exceeded() {
+        let checked = (|| -> Option<()> {
+            let root = TempPlanDir::new("plan-complete-during-budget-drain").ok()?;
+            let plan_file = root.path.join("solo.yaml");
+            fs::write(&plan_file, "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n").ok()?;
+            let state_dir = root.path.join("state");
+            let clock = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                EpochMillis::from_millis(1_700_000_000_000),
+            ));
+            let temp_id = Arc::new(
+                ManualTempIdPort::new(&root.path, NonZeroU32::MIN.saturating_add(89))
+                    .with_initial_seq(1),
+            );
+            let drain_wait = Arc::new(ManualDrainWait::new(Arc::clone(&clock)));
+            let interrupt = AtomicBool::new(false);
+            let agy_ok = json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 1, "context_delta": ["solo-done"] }
+            })
+            .to_string();
+
+            let mut opts = base_options(PlanPath::try_new(plan_file.to_str()?.to_owned()).ok()?);
+            opts.capacity = crate::PlanCapacity::Explicit(Capacity::const_new::<2>());
+            opts.state_dir = Some(StateDirPath::try_new(state_dir.to_str()?.to_owned()).ok()?);
+            opts.max_ticks = crate::MaxTicks::const_new::<2>();
+            opts.poll_ms = crate::PollIntervalMs::const_new::<1>();
+            opts.max_blocked_polls = crate::MaxBlockedPolls::const_new::<32>();
+
+            let outcome = execute_plan_with_ports(
+                &opts,
+                DelayedCompleteSpawner { polls_before_done: 1, stdout: agy_ok },
+                clock.as_ref(),
+                temp_id.as_ref(),
+                drain_wait.as_ref(),
+                &interrupt,
+                |_| {},
+            );
+            assert!(
+                matches!(outcome, Ok(PlanExecutionOutput::Executed(_))),
+                "solo task completing during budget drain must return Executed, got: {outcome:?}"
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn started_session_and_workflow_returns_none_for_non_session_started_head_and_err_mappers() {
         let non_started =
             symbiote_kernel::Fact::AdmissionsPaused { session: None, causes: Vec::new() };
