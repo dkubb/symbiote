@@ -38,26 +38,28 @@ pub const XTASK_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(0, 0,
 /// Ratchet these missed-count limits downward crate by crate toward zero.
 #[cfg(target_os = "linux")]
 pub const WORKSPACE_PROPERTY_COVERAGE_FLOOR: CoverageFloor =
-    CoverageFloor::from_limits(11_350, 1_550, 11_050, 1_960);
+    CoverageFloor::from_limits(10_930, 1_460, 10_680, 1_890);
 
 /// Checked-in 4-axis workspace `--property` (`PROPTEST_RNG_SEED=0`) coverage
-/// regression floor on non-Linux hosts (measured baseline at `8f7b17e0f`:
-/// 10,979 regions, 1,501 functions, 10,660 lines, 1,853 branches missed;
-/// tracked in `T-TEST-PROPERTY-COVERAGE-100-BURNDOWN`).
+/// regression floor on non-Linux hosts (post-Wave-1 measurement with
+/// `symbiote-scheduler`, `symbiote-event-log`, `symbiote-context`,
+/// `symbiote-provider-contract`, and `symbiote-atlas` at 100.00% 4-axis
+/// seed-0 property coverage: 10,551 regions, 1,407 functions, 10,286 lines,
+/// 1,780 branches missed; tracked in `T-TEST-PROPERTY-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward crate by crate toward zero.
 #[cfg(not(target_os = "linux"))]
 pub const WORKSPACE_PROPERTY_COVERAGE_FLOOR: CoverageFloor =
-    CoverageFloor::from_limits(10_990, 1_510, 10_670, 1_860);
+    CoverageFloor::from_limits(10_565, 1_415, 10_300, 1_790);
 
 /// Checked-in 4-axis standalone `xtask` `--property` (`PROPTEST_RNG_SEED=0`)
-/// coverage regression floor (measured baseline at `15860787c`: 19,786 regions,
-/// 1,625 functions, 18,071 lines, 4,690 branches missed; tracked in
+/// coverage regression floor (measured baseline: 19,809 regions, 1,627
+/// functions, 18,098 lines, 4,690 branches missed; tracked in
 /// `T-TEST-PROPERTY-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward toward zero.
 pub const XTASK_PROPERTY_COVERAGE_FLOOR: CoverageFloor =
-    CoverageFloor::from_limits(19_830, 1_640, 18_120, 4_710);
+    CoverageFloor::from_limits(19_825, 1_635, 18_115, 4_705);
 
 /// Maximum allowed slack below [`WORKSPACE_COVERAGE_FLOOR`] before
 /// `cargo xtask coverage --floor` fails and requires ratcheting the floor down.
