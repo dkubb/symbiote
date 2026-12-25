@@ -12,6 +12,7 @@ mod hygiene;
 mod merge_pr;
 mod primitive_audit;
 mod runner;
+mod try_reparent;
 mod verify_checks;
 mod verus_runner;
 
@@ -101,6 +102,9 @@ enum TaskCommand {
     /// Strictly verify and fast-forward merge a GitHub pull request onto its base branch.
     #[verin(wire = "merge-pr")]
     MergePr,
+    /// Speculatively test reparenting a child branch onto a grandparent branch.
+    #[verin(wire = "try-reparent")]
+    TryReparent,
     /// Run the full PR verification gate.
     #[verin(wire = "ci")]
     Ci,
@@ -168,6 +172,10 @@ fn print_usage() {
             );
         } else if variant == TaskCommand::MergePr {
             eprintln!("  merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]");
+        } else if variant == TaskCommand::TryReparent {
+            eprintln!(
+                "  try-reparent <BRANCH> --onto <GRANDPARENT> [--parent <PARENT>] [--remote <REMOTE>] [--task <TASK_ID> --dep <DEP_ID>] [--push-what-if] [--collapse] [--bisect-parent-prefix]"
+            );
         } else {
             eprintln!("  {}", variant.as_str());
         }
@@ -204,6 +212,7 @@ struct CommandHandlers {
     rti: fn(&Path, bool, &[String]) -> Result<(), String>,
     primitive_audit: fn(&Path, &[String]) -> Result<(), String>,
     merge_pr: fn(&Path, &[String]) -> Result<(), String>,
+    try_reparent: fn(&Path, &[String]) -> Result<(), String>,
 }
 
 const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
@@ -225,6 +234,7 @@ const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
     rti: runner::run_rti,
     primitive_audit: primitive_audit::run,
     merge_pr: merge_pr::run,
+    try_reparent: try_reparent::run,
 };
 
 fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
@@ -256,6 +266,7 @@ fn dispatch_with(
         TaskCommand::RtiAll => (handlers.rti)(repo_root, true, extra_args),
         TaskCommand::PrimitiveAudit => (handlers.primitive_audit)(repo_root, extra_args),
         TaskCommand::MergePr => (handlers.merge_pr)(repo_root, extra_args),
+        TaskCommand::TryReparent => (handlers.try_reparent)(repo_root, extra_args),
         TaskCommand::Ci => {
             (handlers.fmt_check)(repo_root)?;
             (handlers.lint)(repo_root)?;

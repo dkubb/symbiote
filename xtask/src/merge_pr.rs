@@ -52,7 +52,7 @@ pub(crate) trait CommandRunner {
     fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String>;
 }
 
-struct SystemCommandRunner;
+pub(crate) struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String> {
@@ -697,7 +697,7 @@ pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
     }
 }
 
-fn run_checked(
+pub(crate) fn run_checked(
     runner: &mut impl CommandRunner,
     program: &str,
     args: &[&str],
@@ -715,7 +715,7 @@ fn run_checked(
     Ok(output.stdout)
 }
 
-fn parse_repo_nwo(raw: &str) -> Result<String, String> {
+pub(crate) fn parse_repo_nwo(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let Some((owner, repo)) = trimmed.split_once('/') else {
         return Err(format!(
@@ -734,7 +734,7 @@ fn parse_repo_nwo(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-fn parse_fetched_sha(raw: &str, label: &str) -> Result<FullGitSha, String> {
+pub(crate) fn parse_fetched_sha(raw: &str, label: &str) -> Result<FullGitSha, String> {
     FullGitSha::try_new(raw.trim().to_ascii_lowercase()).map_err(|err| {
         format!("invalid commit SHA resolved for `{label}` (`{}`): {err}", raw.trim())
     })

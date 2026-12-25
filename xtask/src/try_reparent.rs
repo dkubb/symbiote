@@ -1,0 +1,942 @@
+//! Speculative branch reparenting verifier for `cargo xtask try-reparent`.
+//!
+//! Tests whether a child/grandchild branch actually depends on its parent
+//! branch or can collapse directly onto a grandparent branch (such as `main`)
+//! inside an isolated detached worktree using a 3-stage cheap-to-expensive
+//! verification funnel:
+//! 1. Stage 1: pure Git clean-apply replay of `<parent>..<branch>` onto the
+//!    target (`<remote>/<grandparent>` HEAD first, falling back to
+//!    `git merge-base <parent> <grandparent>` on textual conflict, with optional
+//!    `--bisect-parent-prefix` binary search over unmerged parent commits).
+//! 2. Stage 2: fast local `cargo xtask check && cargo xtask test`, plus
+//!    optional hosted Linux what-if CI on `dkubb/try/reparent-<slug>`.
+//! 3. Stage 3 (`--collapse` only): per-commit diff-scoped `cargo xtask rti`
+//!    across `<target>..<reparented_head>`, followed by compare-and-swap branch
+//!    promotion, optional `dag-chart dependency remove`, and temp-ref cleanup.
+
+use std::collections::BTreeSet;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Deserialize;
+
+use crate::domain::{
+    FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
+};
+use crate::merge_pr::{
+    CommandRunner, SystemCommandRunner, encode_branch_path_segment, parse_commit_sha_lines,
+    parse_fetched_sha, parse_repo_nwo, parse_required_checks_from_branch_rules, run_checked,
+};
+
+const DEFAULT_REMOTE: &str = "origin";
+const DEFAULT_DAG_CHART_BIN: &str = "dag-chart";
+const TEMP_REF_PREFIX: &str = "dkubb/try/reparent-";
+
+const USAGE_HINT: &str = "usage: cargo xtask try-reparent <BRANCH> --onto <GRANDPARENT> [--parent <PARENT>] [--remote <REMOTE>] [--task <TASK_ID> --dep <DEP_ID>] [--push-what-if] [--collapse] [--bisect-parent-prefix]";
+
+static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Parsed CLI arguments for `cargo xtask try-reparent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TryReparentArgs {
+    pub(crate) branch: GitBranchName,
+    pub(crate) grandparent: GitBranchName,
+    pub(crate) parent: Option<GitBranchName>,
+    pub(crate) remote: GitRemoteName,
+    pub(crate) task_edge: Option<(TaskId, TaskId)>,
+    pub(crate) push_what_if: bool,
+    pub(crate) collapse: bool,
+    pub(crate) bisect_parent_prefix: bool,
+}
+
+/// Verified outcome of a `cargo xtask try-reparent` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TryReparentOutcome {
+    pub(crate) branch: GitBranchName,
+    pub(crate) parent: GitBranchName,
+    pub(crate) grandparent: GitBranchName,
+    pub(crate) remote: GitRemoteName,
+    pub(crate) target_kind: ReparentTargetKind,
+    pub(crate) target_sha: FullGitSha,
+    pub(crate) reparented_head: FullGitSha,
+    pub(crate) commit_count: usize,
+    pub(crate) what_if_ref: Option<GitBranchName>,
+    pub(crate) what_if_ci: WhatIfCiState,
+    pub(crate) rti_commits_verified: usize,
+    pub(crate) collapsed: bool,
+    pub(crate) dependency_removed: Option<(TaskId, TaskId)>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCommitCheckRuns {
+    #[serde(default)]
+    check_runs: Vec<RawCommitCheckRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCommitCheckRun {
+    name: String,
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WhatIfCheckVerdict {
+    Empty,
+    Pending(Vec<String>),
+    Passed,
+    Failed(String),
+}
+
+struct ReplayContext<'a> {
+    repo_root: &'a Path,
+    worktree_dir: &'a Path,
+    parent_head: &'a FullGitSha,
+    branch_head: &'a FullGitSha,
+}
+
+/// Entrypoint for `cargo xtask try-reparent`.
+pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    let mut runner = SystemCommandRunner;
+    let worktree_dir = next_temp_worktree_path();
+    let env_bin = env::var("DAG_CHART_BIN").ok();
+    let dag_chart_bin = resolve_dag_chart_bin(env_bin.as_deref());
+    run_and_print(repo_root, extra_args, &worktree_dir, dag_chart_bin, &mut runner)
+}
+
+fn resolve_dag_chart_bin(override_val: Option<&str>) -> &str {
+    override_val.unwrap_or(DEFAULT_DAG_CHART_BIN)
+}
+
+pub(crate) fn run_and_print(
+    repo_root: &Path,
+    extra_args: &[String],
+    worktree_dir: &Path,
+    dag_chart_bin: &str,
+    runner: &mut impl CommandRunner,
+) -> Result<(), String> {
+    let outcome = run_with_runner(repo_root, extra_args, worktree_dir, dag_chart_bin, runner)?;
+    print!("{}", format_outcome(&outcome));
+    Ok(())
+}
+
+fn next_temp_worktree_path() -> PathBuf {
+    let seq = WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!("symbiote-try-reparent-{}-{seq}", std::process::id()))
+}
+
+/// Parse CLI arguments for `cargo xtask try-reparent`.
+pub(crate) fn parse_args(extra_args: &[String]) -> Result<TryReparentArgs, String> {
+    let mut raw_branch: Option<&str> = None;
+    let mut raw_onto: Option<&str> = None;
+    let mut raw_parent: Option<&str> = None;
+    let mut raw_remote: Option<&str> = None;
+    let mut raw_task: Option<&str> = None;
+    let mut raw_dep: Option<&str> = None;
+    let mut push_what_if = false;
+    let mut collapse = false;
+    let mut bisect_parent_prefix = false;
+
+    let mut idx = 0usize;
+    while idx < extra_args.len() {
+        let arg = extra_args[idx].as_str();
+        if arg == "--push-what-if" {
+            push_what_if = true;
+            idx += 1;
+        } else if arg == "--collapse" {
+            collapse = true;
+            push_what_if = true;
+            idx += 1;
+        } else if arg == "--bisect-parent-prefix" {
+            bisect_parent_prefix = true;
+            idx += 1;
+        } else if let Some((slot, label, consumed)) = parse_opt_value(
+            arg,
+            extra_args.get(idx + 1).map(String::as_str),
+            &mut raw_onto,
+            &mut raw_parent,
+            &mut raw_remote,
+            &mut raw_task,
+            &mut raw_dep,
+        )? {
+            set_unique_flag(slot, label, consumed.0)?;
+            idx += consumed.1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unsupported try-reparent argument: `{arg}` ({USAGE_HINT})"));
+        } else {
+            set_unique_flag(&mut raw_branch, "<BRANCH>", arg)?;
+            idx += 1;
+        }
+    }
+
+    build_validated_args(
+        raw_branch,
+        raw_onto,
+        raw_parent,
+        raw_remote,
+        raw_task,
+        raw_dep,
+        push_what_if,
+        collapse,
+        bisect_parent_prefix,
+    )
+}
+
+#[expect(
+    clippy::type_complexity,
+    reason = "borrowing the five optional CLI flag slots avoids duplicating option parsing"
+)]
+fn parse_opt_value<'a, 'b>(
+    arg: &'a str,
+    next: Option<&'a str>,
+    raw_onto: &'b mut Option<&'a str>,
+    raw_parent: &'b mut Option<&'a str>,
+    raw_remote: &'b mut Option<&'a str>,
+    raw_task: &'b mut Option<&'a str>,
+    raw_dep: &'b mut Option<&'a str>,
+) -> Result<Option<(&'b mut Option<&'a str>, &'static str, (&'a str, usize))>, String> {
+    let (slot, label, inline) = if arg == "--onto" {
+        (raw_onto, "--onto", None)
+    } else if let Some(val) = arg.strip_prefix("--onto=") {
+        (raw_onto, "--onto", Some(val))
+    } else if arg == "--parent" {
+        (raw_parent, "--parent", None)
+    } else if let Some(val) = arg.strip_prefix("--parent=") {
+        (raw_parent, "--parent", Some(val))
+    } else if arg == "--remote" {
+        (raw_remote, "--remote", None)
+    } else if let Some(val) = arg.strip_prefix("--remote=") {
+        (raw_remote, "--remote", Some(val))
+    } else if arg == "--task" {
+        (raw_task, "--task", None)
+    } else if let Some(val) = arg.strip_prefix("--task=") {
+        (raw_task, "--task", Some(val))
+    } else if arg == "--dep" {
+        (raw_dep, "--dep", None)
+    } else if let Some(val) = arg.strip_prefix("--dep=") {
+        (raw_dep, "--dep", Some(val))
+    } else {
+        return Ok(None);
+    };
+
+    if let Some(val) = inline {
+        Ok(Some((slot, label, (val, 1))))
+    } else {
+        let val = next.ok_or_else(|| format!("`{label}` requires a value ({USAGE_HINT})"))?;
+        Ok(Some((slot, label, (val, 2))))
+    }
+}
+
+fn set_unique_flag<'a>(
+    slot: &mut Option<&'a str>,
+    label: &str,
+    value: &'a str,
+) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate `{label}` argument ({USAGE_HINT})"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "final validation builder consumes all parsed raw CLI flags in one place"
+)]
+fn build_validated_args(
+    raw_branch: Option<&str>,
+    raw_onto: Option<&str>,
+    raw_parent: Option<&str>,
+    raw_remote: Option<&str>,
+    raw_task: Option<&str>,
+    raw_dep: Option<&str>,
+    push_what_if: bool,
+    collapse: bool,
+    bisect_parent_prefix: bool,
+) -> Result<TryReparentArgs, String> {
+    let branch_str = raw_branch.ok_or_else(|| format!("missing `<BRANCH>` ({USAGE_HINT})"))?;
+    let branch = GitBranchName::try_new(branch_str.to_owned())
+        .map_err(|err| format!("invalid `<BRANCH>` `{branch_str}`: {err}"))?;
+
+    let onto_str =
+        raw_onto.ok_or_else(|| format!("missing `--onto <GRANDPARENT>` ({USAGE_HINT})"))?;
+    let grandparent = GitBranchName::try_new(onto_str.to_owned())
+        .map_err(|err| format!("invalid `--onto` branch `{onto_str}`: {err}"))?;
+
+    if branch == grandparent {
+        return Err(format!("`<BRANCH>` and `--onto` must differ (both are `{branch}`)"));
+    }
+
+    let parent = match raw_parent {
+        Some(value) => {
+            let parsed = GitBranchName::try_new(value.to_owned())
+                .map_err(|err| format!("invalid `--parent` branch `{value}`: {err}"))?;
+            validate_distinct_parent(&branch, &grandparent, &parsed)?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let remote_str = raw_remote.unwrap_or(DEFAULT_REMOTE);
+    let remote = GitRemoteName::try_new(remote_str.to_owned())
+        .map_err(|err| format!("invalid `--remote` name `{remote_str}`: {err}"))?;
+
+    let task_edge = match (raw_task, raw_dep) {
+        (None, None) => None,
+        (Some(t), Some(d)) => {
+            if !collapse {
+                return Err(format!("`--task` and `--dep` require `--collapse` ({USAGE_HINT})"));
+            }
+            let task = TaskId::try_new(t.to_owned())
+                .map_err(|err| format!("invalid `--task` ID `{t}`: {err}"))?;
+            let dep = TaskId::try_new(d.to_owned())
+                .map_err(|err| format!("invalid `--dep` ID `{d}`: {err}"))?;
+            if task == dep {
+                return Err(format!("`--task` and `--dep` must differ (both are `{task}`)"));
+            }
+            Some((task, dep))
+        }
+        _ => {
+            return Err(format!("`--task` and `--dep` must be provided together ({USAGE_HINT})"));
+        }
+    };
+
+    Ok(TryReparentArgs {
+        branch,
+        grandparent,
+        parent,
+        remote,
+        task_edge,
+        push_what_if,
+        collapse,
+        bisect_parent_prefix,
+    })
+}
+
+fn validate_distinct_parent(
+    branch: &GitBranchName,
+    grandparent: &GitBranchName,
+    parent: &GitBranchName,
+) -> Result<(), String> {
+    if parent == branch || parent == grandparent {
+        return Err(format!(
+            "parent branch `{parent}` must differ from both `<BRANCH>` (`{branch}`) and `--onto` (`{grandparent}`)"
+        ));
+    }
+    Ok(())
+}
+
+/// Derive the temporary what-if ref `dkubb/try/reparent-<slug>` for a branch.
+pub(crate) fn derive_what_if_ref(branch: &GitBranchName) -> Result<GitBranchName, String> {
+    let tail = branch.as_str().rsplit('/').next().unwrap_or(branch.as_str());
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for byte in tail.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            slug.push(char::from(byte.to_ascii_lowercase()));
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug.push_str("branch");
+    }
+    let full = format!("{TEMP_REF_PREFIX}{slug}");
+    GitBranchName::try_new(full)
+        .map_err(|err| format!("failed to derive what-if ref for `{branch}`: {err}"))
+}
+
+/// Evaluate GitHub check runs on a reparented HEAD against required grandparent checks.
+pub(crate) fn evaluate_what_if_check_runs(
+    check_runs_json: &str,
+    required_checks: &BTreeSet<String>,
+) -> Result<WhatIfCheckVerdict, String> {
+    let parsed: RawCommitCheckRuns = serde_json::from_str(check_runs_json)
+        .map_err(|err| format!("failed to parse GitHub check-runs JSON: {err}"))?;
+    if parsed.check_runs.is_empty() {
+        return Ok(WhatIfCheckVerdict::Empty);
+    }
+
+    let mut passed_names = BTreeSet::new();
+    let mut pending_names = Vec::new();
+    for run in &parsed.check_runs {
+        let name = run.name.trim();
+        let status = run.status.trim();
+        let conclusion = run.conclusion.as_deref().map_or("", str::trim);
+        if status.eq_ignore_ascii_case("completed") {
+            if conclusion.eq_ignore_ascii_case("success") {
+                passed_names.insert(name.to_owned());
+            } else {
+                return Ok(WhatIfCheckVerdict::Failed(format!(
+                    "what-if CI check `{name}` finished with `{conclusion}`"
+                )));
+            }
+        } else {
+            pending_names.push(format!("{name} ({status})"));
+        }
+    }
+
+    if !pending_names.is_empty() {
+        return Ok(WhatIfCheckVerdict::Pending(pending_names));
+    }
+
+    let missing: Vec<String> =
+        required_checks.iter().filter(|req| !passed_names.contains(*req)).cloned().collect();
+    if !missing.is_empty() {
+        return Ok(WhatIfCheckVerdict::Pending(missing));
+    }
+
+    Ok(WhatIfCheckVerdict::Passed)
+}
+
+/// Execute `try-reparent` with an injected [`CommandRunner`].
+pub(crate) fn run_with_runner(
+    repo_root: &Path,
+    extra_args: &[String],
+    worktree_dir: &Path,
+    dag_chart_bin: &str,
+    runner: &mut impl CommandRunner,
+) -> Result<TryReparentOutcome, String> {
+    let args = parse_args(extra_args)?;
+    let parent = resolve_parent_branch(runner, repo_root, &args)?;
+
+    let grandparent_ref = format!("{}/{}", args.remote, args.grandparent);
+    let grandparent_head = resolve_ref_sha(runner, repo_root, &grandparent_ref)?;
+    let parent_head = resolve_parent_sha(runner, repo_root, &args.remote, &parent)?;
+    let branch_head = resolve_ref_sha(runner, repo_root, args.branch.as_str())?;
+    let fork_point = parse_fetched_sha(
+        &run_checked(
+            runner,
+            "git",
+            &["merge-base", parent_head.as_str(), grandparent_head.as_str()],
+            repo_root,
+        )?,
+        "git merge-base",
+    )?;
+
+    let branch_range = format!("{parent_head}..{branch_head}");
+    let branch_commits = parse_commit_sha_lines(&run_checked(
+        runner,
+        "git",
+        &["rev-list", "--reverse", &branch_range],
+        repo_root,
+    )?)?;
+    if branch_commits.is_empty() {
+        return Err(format!(
+            "branch `{}` has no commits beyond parent `{parent}` (`{parent_head}`)",
+            args.branch
+        ));
+    }
+
+    let replay_ctx = ReplayContext {
+        repo_root,
+        worktree_dir,
+        parent_head: &parent_head,
+        branch_head: &branch_head,
+    };
+
+    let (target_kind, target_sha, reparented_head) = select_and_stage2_local(
+        runner,
+        &replay_ctx,
+        &grandparent_head,
+        &fork_point,
+        args.bisect_parent_prefix,
+    )?;
+
+    let result = finish_after_local_stage2(
+        runner,
+        &args,
+        &parent,
+        &branch_head,
+        worktree_dir,
+        dag_chart_bin,
+        target_kind,
+        target_sha,
+        reparented_head,
+        branch_commits.len(),
+        repo_root,
+    );
+    remove_temp_worktree(runner, repo_root, worktree_dir);
+    result
+}
+
+fn resolve_parent_branch(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    args: &TryReparentArgs,
+) -> Result<GitBranchName, String> {
+    if let Some(parent) = &args.parent {
+        return Ok(parent.clone());
+    }
+    let out = run_checked(
+        runner,
+        "gh",
+        &["pr", "view", args.branch.as_str(), "--json", "baseRefName", "--jq", ".baseRefName"],
+        repo_root,
+    )
+    .map_err(|err| {
+        format!(
+            "could not infer parent branch for `{}` from GitHub PR (pass `--parent <PARENT>` explicitly): {err}",
+            args.branch
+        )
+    })?;
+    let parsed = GitBranchName::try_new(out.trim().to_owned())
+        .map_err(|err| format!("invalid inferred parent branch `{}`: {err}", out.trim()))?;
+    validate_distinct_parent(&args.branch, &args.grandparent, &parsed)?;
+    Ok(parsed)
+}
+
+fn resolve_ref_sha(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    ref_name: &str,
+) -> Result<FullGitSha, String> {
+    let out = run_checked(runner, "git", &["rev-parse", "--verify", ref_name], repo_root)?;
+    parse_fetched_sha(&out, ref_name)
+}
+
+fn resolve_parent_sha(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    remote: &GitRemoteName,
+    parent: &GitBranchName,
+) -> Result<FullGitSha, String> {
+    if let Ok(sha) = resolve_ref_sha(runner, repo_root, parent.as_str()) {
+        return Ok(sha);
+    }
+    let remote_ref = format!("{remote}/{parent}");
+    resolve_ref_sha(runner, repo_root, &remote_ref)
+}
+
+fn try_stage1_replay(
+    runner: &mut impl CommandRunner,
+    ctx: &ReplayContext<'_>,
+    target_sha: &FullGitSha,
+) -> Result<Option<FullGitSha>, String> {
+    let wt_str = ctx.worktree_dir.to_string_lossy();
+    drop(run_checked(
+        runner,
+        "git",
+        &["worktree", "add", "--detach", &wt_str, target_sha.as_str()],
+        ctx.repo_root,
+    )?);
+
+    let range = format!("{}..{}", ctx.parent_head, ctx.branch_head);
+    let pick = runner.run("git", &["cherry-pick", &range], ctx.worktree_dir)?;
+    if !pick.success() {
+        drop(runner.run("git", &["cherry-pick", "--abort"], ctx.worktree_dir));
+        remove_temp_worktree(runner, ctx.repo_root, ctx.worktree_dir);
+        return Ok(None);
+    }
+
+    let head = parse_fetched_sha(
+        &run_checked(runner, "git", &["rev-parse", "HEAD"], ctx.worktree_dir)?,
+        "reparented HEAD",
+    )?;
+    Ok(Some(head))
+}
+
+fn run_local_check(runner: &mut impl CommandRunner, wt: &Path) -> Result<(), String> {
+    drop(run_checked(runner, "cargo", &["xtask", "check"], wt)?);
+    Ok(())
+}
+
+fn run_local_test(runner: &mut impl CommandRunner, wt: &Path) -> Result<(), String> {
+    drop(run_checked(runner, "cargo", &["xtask", "test"], wt)?);
+    Ok(())
+}
+
+fn select_and_stage2_local(
+    runner: &mut impl CommandRunner,
+    ctx: &ReplayContext<'_>,
+    grandparent_head: &FullGitSha,
+    fork_point: &FullGitSha,
+    bisect_parent_prefix: bool,
+) -> Result<(ReparentTargetKind, FullGitSha, FullGitSha), String> {
+    let mut candidates = vec![(ReparentTargetKind::GrandparentHead, grandparent_head.clone())];
+    if fork_point != grandparent_head {
+        candidates.push((ReparentTargetKind::ForkPoint, fork_point.clone()));
+    }
+
+    let mut last_failure = String::new();
+    for (kind, target) in candidates {
+        match try_stage1_replay(runner, ctx, &target)? {
+            None => {
+                last_failure = format!(
+                    "Stage 1 clean-apply conflict replaying onto `{}` (`{target}`)",
+                    kind.as_str()
+                );
+            }
+            Some(reparented_head) => {
+                if let Err(err) = run_local_check(runner, ctx.worktree_dir) {
+                    remove_temp_worktree(runner, ctx.repo_root, ctx.worktree_dir);
+                    if !bisect_parent_prefix {
+                        return Err(format!("Stage 2 local `cargo xtask check` failed: {err}"));
+                    }
+                    last_failure = err;
+                    break;
+                }
+                if let Err(err) = run_local_test(runner, ctx.worktree_dir) {
+                    remove_temp_worktree(runner, ctx.repo_root, ctx.worktree_dir);
+                    return Err(format!("Stage 2 local `cargo xtask test` failed: {err}"));
+                }
+                return Ok((kind, target, reparented_head));
+            }
+        }
+    }
+
+    if bisect_parent_prefix {
+        return bisect_unmerged_parent_prefix(runner, ctx, fork_point, &last_failure);
+    }
+
+    Err(last_failure)
+}
+
+fn bisect_unmerged_parent_prefix(
+    runner: &mut impl CommandRunner,
+    ctx: &ReplayContext<'_>,
+    fork_point: &FullGitSha,
+    prior_failure: &str,
+) -> Result<(ReparentTargetKind, FullGitSha, FullGitSha), String> {
+    let range = format!("{fork_point}..{}", ctx.parent_head);
+    let parent_commits = parse_commit_sha_lines(&run_checked(
+        runner,
+        "git",
+        &["rev-list", "--reverse", &range],
+        ctx.repo_root,
+    )?)?;
+    if parent_commits.is_empty() {
+        return Err(format!(
+            "{prior_failure}; no unmerged parent commits available in `{range}` to bisect"
+        ));
+    }
+
+    let mut lo = 0usize;
+    let mut hi = parent_commits.len();
+    let mut best: Option<(FullGitSha, FullGitSha)> = None;
+
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = &parent_commits[mid];
+        if let Some(head) = try_stage1_replay(runner, ctx, candidate)? {
+            let ok = run_local_check(runner, ctx.worktree_dir).is_ok();
+            remove_temp_worktree(runner, ctx.repo_root, ctx.worktree_dir);
+            if ok {
+                best = Some((candidate.clone(), head));
+                hi = mid;
+                continue;
+            }
+        }
+        lo = mid + 1;
+    }
+
+    let Some((best_target, _)) = best else {
+        return Err(format!(
+            "{prior_failure}; `--bisect-parent-prefix` found no passing prefix in `{range}`"
+        ));
+    };
+
+    let reparented_head = try_stage1_replay(runner, ctx, &best_target)?.ok_or_else(|| {
+        format!("selected parent prefix `{best_target}` failed to replay cleanly")
+    })?;
+    if let Err(err) = run_local_test(runner, ctx.worktree_dir) {
+        remove_temp_worktree(runner, ctx.repo_root, ctx.worktree_dir);
+        return Err(format!(
+            "Stage 2 local `cargo xtask test` failed on bisected parent prefix `{best_target}`: {err}"
+        ));
+    }
+
+    Ok((ReparentTargetKind::ParentPrefix, best_target, reparented_head))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-stage2 coordinator carries verified state into hosted CI, stage3 RTI, and collapse"
+)]
+fn finish_after_local_stage2(
+    runner: &mut impl CommandRunner,
+    args: &TryReparentArgs,
+    parent: &GitBranchName,
+    original_branch_head: &FullGitSha,
+    worktree_dir: &Path,
+    dag_chart_bin: &str,
+    target_kind: ReparentTargetKind,
+    target_sha: FullGitSha,
+    reparented_head: FullGitSha,
+    commit_count: usize,
+    repo_root: &Path,
+) -> Result<TryReparentOutcome, String> {
+    if !args.push_what_if {
+        return Ok(TryReparentOutcome {
+            branch: args.branch.clone(),
+            parent: parent.clone(),
+            grandparent: args.grandparent.clone(),
+            remote: args.remote.clone(),
+            target_kind,
+            target_sha,
+            reparented_head,
+            commit_count,
+            what_if_ref: None,
+            what_if_ci: WhatIfCiState::NotRequested,
+            rti_commits_verified: 0,
+            collapsed: false,
+            dependency_removed: None,
+        });
+    }
+
+    let temp_ref = derive_what_if_ref(&args.branch)?;
+    let what_if_ci = run_stage2_what_if_ci(
+        runner,
+        repo_root,
+        &args.remote,
+        &args.grandparent,
+        &temp_ref,
+        &reparented_head,
+        args.collapse,
+    )?;
+
+    if !args.collapse {
+        return Ok(TryReparentOutcome {
+            branch: args.branch.clone(),
+            parent: parent.clone(),
+            grandparent: args.grandparent.clone(),
+            remote: args.remote.clone(),
+            target_kind,
+            target_sha,
+            reparented_head,
+            commit_count,
+            what_if_ref: Some(temp_ref),
+            what_if_ci,
+            rti_commits_verified: 0,
+            collapsed: false,
+            dependency_removed: None,
+        });
+    }
+
+    let rti_commits_verified =
+        match run_stage3_per_commit_rti(runner, worktree_dir, &target_sha, &reparented_head) {
+            Ok(count) => count,
+            Err(err) => {
+                delete_remote_temp_ref(runner, repo_root, &args.remote, &temp_ref);
+                return Err(err);
+            }
+        };
+
+    if let Err(err) =
+        promote_branch_cas(runner, repo_root, &args.branch, &reparented_head, original_branch_head)
+    {
+        delete_remote_temp_ref(runner, repo_root, &args.remote, &temp_ref);
+        return Err(err);
+    }
+
+    let dependency_removed = if let Some((task_id, dep_id)) = &args.task_edge {
+        if let Err(err) = remove_plan_dependency(runner, repo_root, dag_chart_bin, task_id, dep_id)
+        {
+            delete_remote_temp_ref(runner, repo_root, &args.remote, &temp_ref);
+            return Err(err);
+        }
+        Some((task_id.clone(), dep_id.clone()))
+    } else {
+        None
+    };
+
+    delete_remote_temp_ref(runner, repo_root, &args.remote, &temp_ref);
+
+    Ok(TryReparentOutcome {
+        branch: args.branch.clone(),
+        parent: parent.clone(),
+        grandparent: args.grandparent.clone(),
+        remote: args.remote.clone(),
+        target_kind,
+        target_sha,
+        reparented_head,
+        commit_count,
+        what_if_ref: Some(temp_ref),
+        what_if_ci,
+        rti_commits_verified,
+        collapsed: true,
+        dependency_removed,
+    })
+}
+
+fn run_stage2_what_if_ci(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    remote: &GitRemoteName,
+    grandparent: &GitBranchName,
+    temp_ref: &GitBranchName,
+    reparented_head: &FullGitSha,
+    collapse: bool,
+) -> Result<WhatIfCiState, String> {
+    let repo_nwo = parse_repo_nwo(&run_checked(
+        runner,
+        "gh",
+        &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+        repo_root,
+    )?)?;
+    let rules_endpoint =
+        format!("repos/{repo_nwo}/rules/branches/{}", encode_branch_path_segment(grandparent));
+    let required_checks = parse_required_checks_from_branch_rules(&run_checked(
+        runner,
+        "gh",
+        &["api", &rules_endpoint],
+        repo_root,
+    )?)?;
+
+    let checks_endpoint = format!("repos/{repo_nwo}/commits/{reparented_head}/check-runs");
+    let check_runs_json = run_checked(runner, "gh", &["api", &checks_endpoint], repo_root)?;
+    match evaluate_what_if_check_runs(&check_runs_json, &required_checks)? {
+        WhatIfCheckVerdict::Passed => Ok(WhatIfCiState::Passed),
+        WhatIfCheckVerdict::Failed(reason) => {
+            delete_remote_temp_ref(runner, repo_root, remote, temp_ref);
+            Err(format!(
+                "Stage 2 hosted what-if CI failed on `{reparented_head}`: {reason} (skipped Stage 3 RTI and cleaned up `{temp_ref}`)"
+            ))
+        }
+        WhatIfCheckVerdict::Empty => {
+            if collapse {
+                delete_remote_temp_ref(runner, repo_root, remote, temp_ref);
+                return Err(format!(
+                    "Stage 2 hosted what-if CI has not passed yet on `{reparented_head}`; run with `--push-what-if` first and wait for green checks before `--collapse`"
+                ));
+            }
+            let push_refspec = format!("{reparented_head}:refs/heads/{temp_ref}");
+            drop(run_checked(
+                runner,
+                "git",
+                &["push", "--force", remote.as_str(), &push_refspec],
+                repo_root,
+            )?);
+            drop(run_checked(
+                runner,
+                "gh",
+                &["workflow", "run", "ci.yml", "--ref", temp_ref.as_str()],
+                repo_root,
+            )?);
+            Ok(WhatIfCiState::Dispatched)
+        }
+        WhatIfCheckVerdict::Pending(items) => {
+            if collapse {
+                delete_remote_temp_ref(runner, repo_root, remote, temp_ref);
+                return Err(format!(
+                    "Stage 2 hosted what-if CI is still pending on `{reparented_head}` ({}); refusing `--collapse` until green",
+                    items.join(", ")
+                ));
+            }
+            Ok(WhatIfCiState::Dispatched)
+        }
+    }
+}
+
+fn run_stage3_per_commit_rti(
+    runner: &mut impl CommandRunner,
+    worktree_dir: &Path,
+    target_sha: &FullGitSha,
+    reparented_head: &FullGitSha,
+) -> Result<usize, String> {
+    let range = format!("{target_sha}..{reparented_head}");
+    let commits = parse_commit_sha_lines(&run_checked(
+        runner,
+        "git",
+        &["rev-list", "--reverse", &range],
+        worktree_dir,
+    )?)?;
+    for commit in &commits {
+        drop(run_checked(runner, "git", &["checkout", "--detach", commit.as_str()], worktree_dir)?);
+        if let Err(err) = run_checked(runner, "cargo", &["xtask", "rti"], worktree_dir) {
+            return Err(format!(
+                "Stage 3 per-commit `cargo xtask rti` failed on reparented commit `{commit}`: {err}"
+            ));
+        }
+    }
+    Ok(commits.len())
+}
+
+fn promote_branch_cas(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    branch: &GitBranchName,
+    reparented_head: &FullGitSha,
+    original_branch_head: &FullGitSha,
+) -> Result<(), String> {
+    let full_ref = format!("refs/heads/{branch}");
+    drop(run_checked(
+        runner,
+        "git",
+        &["update-ref", &full_ref, reparented_head.as_str(), original_branch_head.as_str()],
+        repo_root,
+    )?);
+    Ok(())
+}
+
+fn remove_plan_dependency(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    dag_chart_bin: &str,
+    task_id: &TaskId,
+    dep_id: &TaskId,
+) -> Result<(), String> {
+    drop(run_checked(
+        runner,
+        dag_chart_bin,
+        &["--file", "plan.yaml", "dependency", "remove", task_id.as_str(), dep_id.as_str()],
+        repo_root,
+    )?);
+    Ok(())
+}
+
+fn delete_remote_temp_ref(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    remote: &GitRemoteName,
+    temp_ref: &GitBranchName,
+) {
+    let delete_refspec = format!(":refs/heads/{temp_ref}");
+    drop(runner.run("git", &["push", remote.as_str(), &delete_refspec], repo_root));
+}
+
+fn remove_temp_worktree(runner: &mut impl CommandRunner, repo_root: &Path, worktree_dir: &Path) {
+    let wt_str = worktree_dir.to_string_lossy();
+    drop(runner.run("git", &["worktree", "remove", "--force", &wt_str], repo_root));
+}
+
+/// Render a human-readable summary of a completed `try-reparent` run.
+#[must_use]
+pub(crate) fn format_outcome(outcome: &TryReparentOutcome) -> String {
+    let action = if outcome.collapsed {
+        format!(
+            "collapsed `{}` onto `{}` ({}) at `{}` ({} commit(s) RTI-verified)",
+            outcome.branch,
+            outcome.grandparent,
+            outcome.target_kind.as_str(),
+            outcome.reparented_head,
+            outcome.rti_commits_verified,
+        )
+    } else {
+        format!(
+            "verified `{}` onto `{}` ({}) at `{}` ({} commit(s), what-if CI: {})",
+            outcome.branch,
+            outcome.grandparent,
+            outcome.target_kind.as_str(),
+            outcome.reparented_head,
+            outcome.commit_count,
+            outcome.what_if_ci.as_str(),
+        )
+    };
+    let dep_note = match &outcome.dependency_removed {
+        Some((task, dep)) => format!("; removed plan.yaml edge `{task} -> {dep}`"),
+        None => String::new(),
+    };
+    format!("try-reparent: {action}{dep_note}\n")
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/try_reparent.rs"]
+mod tests;

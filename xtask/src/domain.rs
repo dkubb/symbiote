@@ -800,6 +800,36 @@ pub enum PrReviewDecision {
     ReviewRequired,
 }
 
+/// Closed set of target base selections evaluated by `cargo xtask try-reparent`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReparentTargetKind {
+    /// Current tip of `<remote>/<grandparent>` (enables direct fast-forward).
+    #[verin(wire = "grandparent-head")]
+    GrandparentHead,
+    /// Child fork point `git merge-base <parent> <grandparent>` fallback.
+    #[verin(wire = "fork-point")]
+    ForkPoint,
+    /// Minimal unmerged prefix commit on `<parent>` selected by binary search.
+    #[verin(wire = "parent-prefix")]
+    ParentPrefix,
+}
+
+/// Closed set of hosted Linux what-if CI outcomes for `cargo xtask try-reparent`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WhatIfCiState {
+    /// Hosted what-if CI was not requested (`--push-what-if` and `--collapse` absent).
+    #[verin(wire = "not-requested")]
+    NotRequested,
+    /// Reparented HEAD was pushed to `dkubb/try/reparent-<slug>` and CI was dispatched.
+    #[verin(wire = "dispatched")]
+    Dispatched,
+    /// All required grandparent checks passed on the reparented HEAD SHA.
+    #[verin(wire = "passed")]
+    Passed,
+}
+
 verin::verus! {
     impl AxisCounts {
         /// Specification predicate enforcing exact axis accounting (`covered + notcovered == count`).
