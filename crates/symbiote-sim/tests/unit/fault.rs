@@ -214,7 +214,7 @@ mod fault_profile {
         let profile_strat = super::super::arb_fault_profile_bimodal();
         let mut saw_clean = false;
         let mut saw_non_clean = false;
-        for _ in 0..64 {
+        for _ in 0..512 {
             let tree = profile_strat.new_tree(&mut runner);
             assert!(tree.is_ok());
             if let Ok(t) = tree {
@@ -224,8 +224,11 @@ mod fault_profile {
                 } else {
                     saw_non_clean = true;
                 }
+                if saw_clean && saw_non_clean {
+                    break;
+                }
             }
         }
-        assert!(saw_clean || saw_non_clean);
+        assert!(saw_clean && saw_non_clean);
     }
 }
