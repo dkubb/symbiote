@@ -558,6 +558,17 @@ fn tier0_isolation_and_identifier_word_helpers_cover_all_error_and_stem_branches
     dir.write("crates/symbiote-petri/src/lib.rs", "pub struct Net;\n")?;
     assert_eq!(check_tier0_isolation(&dir.path), Ok(()));
 
+    for banned in ["agent", "prompt", "event_log"] {
+        dir.write("crates/symbiote-petri/src/lib.rs", &format!("pub struct {banned};\n"))?;
+        assert!(
+            check_tier0_isolation(&dir.path)
+                .as_ref()
+                .is_err_and(|m| m.contains(&format!("Tier 0 vocabulary leak: `{banned}`"))),
+            "expected Tier 0 isolation to reject `{banned}`"
+        );
+    }
+    dir.write("crates/symbiote-petri/src/lib.rs", "pub struct Net;\n")?;
+
     dir.write("crates/symbiote-petri/Cargo.toml", "[bad")?;
     assert!(
         check_tier0_isolation(&dir.path)
