@@ -3,7 +3,7 @@
 Use `/Users/dkubb/workspace/dkubb/vs-next/` (`verin`) as the canonical
 structural, tooling, and verification reference for `symbiote-2026-dec`.
 
-## 1. Command router and no-Python rule
+## 1. Command router and no-Python rule `[L3]`
 
 - Route all repository commands through a self-hosted `xtask` crate
   (`cargo xtask <cmd>`), with thin `just <cmd>` wrappers for local use.
@@ -12,7 +12,7 @@ structural, tooling, and verification reference for `symbiote-2026-dec`.
   `xtask` (Rust) or minimal strict POSIX/bash wrappers (`set -euo pipefail`,
   `errtrace`, checked by `shellcheck` and `shfmt`).
 
-## 2. Workspace and lint baseline
+## 2. Workspace and lint baseline `[L3]`
 
 Match `vs-next` from the first workspace commit and ratchet upward:
 
@@ -38,14 +38,14 @@ Match `vs-next` from the first workspace commit and ratchet upward:
   matching `name: symbiote-<name>` frontmatter, and index each one in
   `skills/README.md`.
 
-## 3. Tiered verification cadence
+## 3. Tiered verification cadence `[L3]`
 
 Follow the exact trigger-to-gate matrix in [`gates.md`](gates.md) so edits stay
 fast while `publishable` commits, PR handoffs, and periodic deep audits never
 skip required verification. Never wire heavy fuzzing or full-workspace mutation
 sweeps into `cargo xtask ci`.
 
-## 4. TCB, supply-chain, and CI pinning
+## 4. TCB, supply-chain, and CI pinning `[L3]`
 
 - Maintain an explicit `docs/verification.md` manifest for any Trusted
   Computing Base (TCB) bridges or formal escapes, audited mechanically by
