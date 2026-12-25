@@ -59,6 +59,7 @@ principles:
     - atomic-changes
     - surface-hardening
   preferences_file: spec/PREFERENCES.md
+  preferences_union_command: cargo xtask preferences
   required_preference_fields:
     - stratum
     - origin_task
