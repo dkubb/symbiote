@@ -535,6 +535,15 @@ tasks:
   depends_on:
   - T-SDLC-STRATIFY-AND-DISCOVERY-LANE
   - T-MODEL-BABLF-SIGNAL-EVENT-SCHEMA
+- id: T-ADD-BABLF-PROMOTION-AND-COMPACTION-ENGINE
+  title: Add deterministic babl-f clustering, prevention-ladder promotion, compaction, and human ruling CLI
+  description: 'Maturity: publishable. Turns logged signal into ranked, shift-left guardrails while keeping deterministic Rust as memory and bounded LLMs as proposers: (1) implement sym babl-f report, propose, and decide in crates/symbiote-babl and apps/symbiote; (2) cluster recurring Observed weaknesses by root failure class and twin locations, routing each cluster downward along the Prevention and Maintenance-Cost Ladder (TypeShape -> BoundaryProof/visibility -> Clippy/ast-grep/minimal xtask verify -> PBT/DST generator and oracle -> residual PREFERENCES.md/rubric); (3) rank proposals using inspectable event-linked alignment evidence alongside a dedicated Orthogonal Challenges lane (foreign babl-f findings, Contested trade-offs, disconfirming DST counterexamples) so alignment never becomes an echo chamber; (4) run cross-preference alignment checks over the full prose union and emit paired Compaction/Retirement proposals (gated by mutation exit checks) whenever a stronger layer supersedes an older runtime guard, scanner, prose rule, or DST oracle; (5) record human rulings (accept, modify, reject, contest, defer + rationale + trade-off case study) into the causal log, transitioning superseded past preferences so evolving values update future nudges cleanly. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-SDLC-PREFERENCES-UNION-AND-GRADUATION
+  - T-ADD-SYM-WATCH-CONTINUOUS-EXPLORATION
+  - T-ADD-FOREIGN-BABLF-CROSS-REVIEW-RUNNER
 - id: T-SDLC-CLEANROOM-DRILL-WAVE2
   title: Execute clean-room rebuild drill on stateful mid-tier crate and close spec gaps
   description: 'Maturity: publishable. Extends the epistemic clean-room rebuild drill from stateless symbiote-provider-contract to a stateful mid-tier boundary (symbiote-plan first, and optionally symbiote-adapter-llm; never churning Verus-verified Tier 0/1 slow foundations): (1) delete src/ in a throwaway scratch clone and rebuild strictly from spec/features/*.feature, spec/GLOSSARY.md, docs/architecture.md, docs/verification.md, and black-box boundary tests; (2) record every trapped invariant, undocumented error contract, or white-box private-helper test coupling in docs/verification.md (and as babl-f SignalEvents once available); (3) close discovered spec and black-box boundary test gaps while retaining direct public-function RTI unit/property/mutation defense in depth; (4) document a repeatable periodic clean-room rebuild drill recipe for mid/outer-tier crates. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
