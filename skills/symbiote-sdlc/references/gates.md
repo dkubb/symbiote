@@ -4,7 +4,7 @@ Match verification to the exact lifecycle trigger. Do not over-verify during
 rapid edits, and never skip required deeper verification before a `publishable`
 commit, PR handoff, or periodic drift audit.
 
-## 1. Trigger-to-Gate Matrix
+## 1. Trigger-to-Gate Matrix `[L3]`
 
 | Trigger | Run These Gates | Do Not Run Here |
 | --- | --- | --- |
@@ -114,7 +114,7 @@ Rules:
 - If a required tool is unavailable in the environment, stop and report the
   exact missing tool and skipped scope rather than claiming the gate passed.
 
-## 2. Development and Commit Strategies
+## 2. Development and Commit Strategies `[L1]`
 
 Published history on `main` (the true branch) must always meet the
 `publishable` bar (zero `[WIP]` or `fixup!` commits, per-commit diff-scoped
@@ -162,7 +162,7 @@ unshared task branches may use any of three strategies:
        commits), then reconciles `plan.yaml` so the trailblazer rebases onto
        freshly proven history.
 
-## 3. Environment Configuration (OSS-Safe)
+## 3. Environment Configuration (OSS-Safe) `[L3]`
 
 Resolve local binaries via `PATH` or environment variables. Never hardcode
 machine-specific paths in repository files or scripts:
@@ -179,7 +179,7 @@ export RTI_MUTANTS="${RTI_MUTANTS:-cargo-verus-mutants}"
   Mutation testing edits source files in place and restores them between
   mutants. Run all `--mutate` checks sequentially inside a checkout.
 
-## 4. Required Rust Test Structure (Zero Incidental Coverage)
+## 4. Required Rust Test Structure (Zero Incidental Coverage) `[L1]`
 
 RTI grades every public production function **independently** against its own
 unit tests and its own property tests. Both suites must reach 100.00% coverage
@@ -210,7 +210,7 @@ unit tests and its own property tests. Both suites must reach 100.00% coverage
   method-scoped unit and property tests in that layout**, and migrate **across
   the entire workspace (never halfway)** so every crate follows one convention.
 
-## 5. RTI Commands
+## 5. RTI Commands `[L1]`
 
 Diff-scoped pre-commit gate (every function changed relative to `HEAD`):
 
@@ -242,7 +242,7 @@ Coverage-only audit across every function in the workspace:
 "$RTI_BIN" --coverage --all-functions
 ```
 
-## 6. Prevent-at-Strongest-Layer Feedback Loop
+## 6. Prevent-at-Strongest-Layer Feedback Loop `[L1]`
 
 For every `publishable` change and bug fix:
 
@@ -261,7 +261,7 @@ For every `publishable` change and bug fix:
 1. **Commit atomically** per `atomic-changes` only after every required gate is
    green.
 
-## 7. Diagnosing RTI Failures
+## 7. Diagnosing RTI Failures `[L1]`
 
 Every RTI run prints its artifact directory at the end
 (`Events: target/rti/run-<ID>/events.jsonl`).
@@ -311,7 +311,7 @@ For each surviving mutant:
   `property`, or both).
 - Re-run `"$RTI_BIN" --coverage --mutate` until `RTI passed` with 0 survivors.
 
-## 8. DST-Lag Prevention Gates and Evidence
+## 8. DST-Lag Prevention Gates and Evidence `[L2]`
 
 Catch simulator compile lag, seam bypasses, generator lag, and oracle lag with
 fast commit-time gates instead of running full DST sweeps on every commit:
@@ -351,7 +351,7 @@ fast commit-time gates instead of running full DST sweeps on every commit:
    `cargo xtask dst-cov`, and `cargo xtask dst-mutants` periodically or when
    auditing oracle strength on critical modules.
 
-## 9. Gates Inside a Plan Task (`active`)
+## 9. Gates Inside a Plan Task (`active`) `[L3]`
 
 When external verification gates are configured on `sym run-plan` via
 `--gate-cmd <CMD>` or an external `--gate-spec <FILE>` manifest (with bounded

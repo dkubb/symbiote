@@ -4,7 +4,7 @@ This reference defines how **Glossary + Gherkin (STE)**, **`verin` + Verus
 (with sparing Lean at cross-cutting edges)**, and **Rust** work together
 without bogging down design exploration.
 
-## 1. Why three surfaces
+## 1. Why three surfaces `[L2]`
 
 Each surface exposes failure classes the other two miss:
 
@@ -20,7 +20,7 @@ Each surface exposes failure classes the other two miss:
   ownership, operational errors, and I/O boundaries. Catches unrealizable
   abstractions and omitted real-world error cases.
 
-## 2. Tiering by maturity and boundary (avoiding the triple-maintenance tax)
+## 2. Tiering by maturity and boundary (avoiding the triple-maintenance tax) `[L2]`
 
 Apply rigor proportionate to criticality and maturity (`daas`):
 
@@ -132,7 +132,7 @@ Rules:
   strengthen one canonical generator family rather than drifting across static
   topologies.
 
-## 3. Project Glossary (`spec/GLOSSARY.md`)
+## 3. Project Glossary (`spec/GLOSSARY.md`) `[L2]`
 
 - Maintain one canonical glossary in `spec/GLOSSARY.md`.
 - Each entry needs: **term**, **role**, **architectural `Scope`** (`core`,
@@ -154,7 +154,7 @@ Rules:
 - Introducing a new concept or renaming an existing one is an explicit glossary
   change, never casual prose variation.
 
-## 4. Simplified Technical English (`asd-ste100`)
+## 4. Simplified Technical English (`asd-ste100`) `[L2]`
 
 Use the standard `asd-ste100` skill
 (<https://github.com/danyuchn/asd-ste100-skill>) rather than the older local
@@ -180,7 +180,7 @@ Use the standard `asd-ste100` skill
   `spec/GLOSSARY.md` checking earns its cost, implement it in Rust inside
   `xtask` with `--baseline` ratchet support.
 
-## 5. Gherkin-first lockstep order and commit semantics
+## 5. Gherkin-first lockstep order and commit semantics `[L2]`
 
 Write Gherkin `.feature` scenarios **first**, before writing implementation
 code — never as a trailing wrap-up commit at the end of a branch:
@@ -204,7 +204,7 @@ Every atomic commit is a semantic delta across its owned surfaces:
   proofs (plus sparing Lean if at a cross-cutting edge seam), and Rust
   implementation + tests together or in a valid prerequisite sequence.
 
-## 6. Cross-checking and disagreement protocol
+## 6. Cross-checking and disagreement protocol `[L2]`
 
 Having three surfaces only pays off if disagreements stay visible:
 

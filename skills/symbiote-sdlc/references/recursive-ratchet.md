@@ -3,7 +3,7 @@
 This reference governs how task execution feeds back into better tools, specs,
 and SDLC rules without self-grading, gate erosion, or process bloat.
 
-## 1. Product vs. SDLC separation (anti-self-grading)
+## 1. Product vs. SDLC separation (anti-self-grading) `[L4]`
 
 - A task subagent executing a product task has authority over its assigned code,
   tests, and component specs — **not** over repository policy, SOP rules, or
@@ -14,7 +14,7 @@ and SDLC rules without self-grading, gate erosion, or process bloat.
 - If a gate or SOP rule is genuinely broken or blocks valid work, stop, record
   the exact reproduction and evidence, and escalate to the planner/Dan.
 
-## 2. Parent Q&A as a durable-context sensor
+## 2. Parent Q&A as a durable-context sensor `[L4]`
 
 Fresh subagents start with only the task contract and durable repository
 artifacts. They may ask the planner clarifying questions when blocked, with two
@@ -27,7 +27,7 @@ mandatory consequences:
    (task contract, `spec/GLOSSARY.md`, `.feature` spec, Rust docstring, or
    architecture doc) so the next fresh worker does not hit the same gap.
 
-## 3. Reasoning provenance ("git blame for reasoning")
+## 3. Reasoning provenance ("git blame for reasoning") `[L4]`
 
 Keep three things independently inspectable and never conflate them:
 
@@ -61,7 +61,7 @@ Rules for provenance and mechanical commit validation:
 - Prefer current-state specs for daily work. Use Git history and provenance
   links for directed archaeology.
 
-## 4. Cross-branch visibility and plan-funneled coordination
+## 4. Cross-branch visibility and plan-funneled coordination `[L4]`
 
 Before the harness automates a message board, the `dag-chart` plan and task
 handoffs serve as the shared visibility surface across all parallel efforts.
@@ -108,7 +108,7 @@ code workers, and trailing code reviewers):
   `Add T-... to plan.yaml`). Never piggyback an unrelated `plan.yaml` addition
   into a commit created for another purpose.
 
-## 5. Trailing background code reviews (`codex` CLI)
+## 5. Trailing background code reviews (`codex` CLI) `[L4]`
 
 Pair fast foreground progress with independent cross-model review in the
 background (`daas`: seek perspectives that challenge shared assumptions):
@@ -153,7 +153,7 @@ background (`daas`: seek perspectives that challenge shared assumptions):
        a candidate preference, `xtask verify` check, `ast-grep` rule, or Clippy
        lint for the next `T-RATCHET-*` task.
 
-## 6. Recording engineering preferences (`spec/PREFERENCES.md`)
+## 6. Recording engineering preferences (`spec/PREFERENCES.md`) `[L4]`
 
 Make engineering judgments explicit and teachable instead of leaving them buried
 in chat history:
@@ -179,7 +179,7 @@ in chat history:
 - Treat personal preference as the final tiebreaker only after stating
   alternatives, criteria, and evidence.
 
-## 7. Automating lints: Clippy to the max, `xtask verify`, and `ast-grep`
+## 7. Automating lints: Clippy to the max, `xtask verify`, and `ast-grep` `[L4]`
 
 Move mechanical preferences and recurring review corrections out of prompt text
 into deterministic lints as soon as they earn their cost:
@@ -224,7 +224,7 @@ into deterministic lints as soon as they earn their cost:
   (never `latest`), keep the everyday dev check loop fast, and wire heavier
   checks cleanly into bounded verification gates.
 
-## 8. Verify every artifact class
+## 8. Verify every artifact class `[L4]`
 
 Apply the same verification mindset to non-code artifacts as to Rust code.
 Whenever you add or change an artifact class (skills, specs, glossary,
@@ -278,7 +278,7 @@ deterministically?"**
   the fast dev loop (`cargo xtask verify`) so drift fails immediately in
   milliseconds.
 
-## 9. The recursive SDLC improvement ratchet
+## 9. The recursive SDLC improvement ratchet `[L4]`
 
 Treat every friction point, repeated correction, or escaped defect as empirical
 input to the SDLC itself:
