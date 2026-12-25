@@ -544,6 +544,13 @@ tasks:
   - T-SDLC-PREFERENCES-UNION-AND-GRADUATION
   - T-ADD-SYM-WATCH-CONTINUOUS-EXPLORATION
   - T-ADD-FOREIGN-BABLF-CROSS-REVIEW-RUNNER
+- id: T-ADD-HISTORICAL-BACKTEST-AND-TOOL-SYNTHESIS
+  title: Add automated <fix-commit>~1 backtest harness and opt-in sandboxed autofix burn-down
+  description: 'Maturity: publishable. Proves candidate detectors, autofixes, and sharper PBT/DST generators empirically before adoption: (1) implement sym babl-f backtest --fix <OID> --candidate <SPEC> spinning up a temporary detached worktree at <fix-commit>~1, applying the candidate detector (Clippy config, ast-grep rule, xtask verify check, or constructive PBT/DST generator improvement), measuring pre-fix catch witness, post-fix false positives, and maintenance footprint, cleaning up the worktree, and logging a ToolCandidateBacktested event; (2) for already-ratified auto-fixable rules (cargo clippy --fix or ast-grep --rewrite), support an opt-in sandboxed burn-down mode that queues tracked plan.yaml tasks via dag-chart or creates an isolated draft branch for review without ever mutating main directly; (3) add lockstep @BABL/@APP tests and pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-ADD-BABLF-PROMOTION-AND-COMPACTION-ENGINE
 - id: T-SDLC-CLEANROOM-DRILL-WAVE2
   title: Execute clean-room rebuild drill on stateful mid-tier crate and close spec gaps
   description: 'Maturity: publishable. Extends the epistemic clean-room rebuild drill from stateless symbiote-provider-contract to a stateful mid-tier boundary (symbiote-plan first, and optionally symbiote-adapter-llm; never churning Verus-verified Tier 0/1 slow foundations): (1) delete src/ in a throwaway scratch clone and rebuild strictly from spec/features/*.feature, spec/GLOSSARY.md, docs/architecture.md, docs/verification.md, and black-box boundary tests; (2) record every trapped invariant, undocumented error contract, or white-box private-helper test coupling in docs/verification.md (and as babl-f SignalEvents once available); (3) close discovered spec and black-box boundary test gaps while retaining direct public-function RTI unit/property/mutation defense in depth; (4) document a repeatable periodic clean-room rebuild drill recipe for mid/outer-tier crates. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
