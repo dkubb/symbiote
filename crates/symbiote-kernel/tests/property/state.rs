@@ -1684,3 +1684,5652 @@ mod replay_depth {
         }
     }
 }
+
+mod full_state_machine_invariants {
+    use std::collections::BTreeMap;
+
+    use symbiote_context::{Context, ContextStore, MAX_CONTEXT_ITEMS};
+    use symbiote_event_log::{CausalDepth, EventCapacity, EventId, Proposal, Refusal};
+    use symbiote_petri::{
+        FireError, GuardTag, InputPort, Marking, PetriNet, PlaceId, PortKind, Transition,
+        TransitionId, WorkflowNet,
+    };
+
+    use super::*;
+    use crate::domain::{
+        ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, CoordinatorSteeringState,
+        EpochMillis, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken,
+        MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_PENDING_STEERING_GUIDANCE, MAX_RETRY_EVIDENCE_PER_JOB,
+        ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, RevisionId, ScopeInstanceId,
+        ScopeOutputState, SessionId, SessionRunSalt, SessionStatus, SpliceAdmissibility,
+        SteeringGuidance,
+    };
+    use crate::protocol::{Command, Fact, KernelError, ReadyTransition};
+    use crate::state::context_join::{join_contributions, try_provenance_join_slices};
+    use crate::state::matching::{consume_enabled_inputs, find_matching_indices};
+    use crate::state::model::{SessionState, SortedEventIds, TokenLineage};
+
+    fn atomic_wf(cap_raw: u16) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let t1 = TransitionId::const_new::<1>();
+        let cap = CapabilityId::try_from_u16(cap_raw)?;
+        let tr = Transition::try_atomic(t1, vec![InputPort::dependency(p1, None)], vec![p2], cap)
+            .ok()?;
+        let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+        WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+    }
+
+    fn apply_with_persist_mode<
+        Item: Clone + Eq + core::hash::Hash + symbiote_context::ContextItemBytes,
+    >(
+        state: &mut ExecutionState,
+        proposal: Proposal<Command>,
+        contexts: Option<&ContextStore<Item>>,
+        fail_persist: bool,
+    ) -> Result<Result<symbiote_event_log::Accepted<Fact>, Refusal<KernelError>>, ()> {
+        let persist = |_: Result<
+            &symbiote_event_log::Accepted<Fact>,
+            (EventId, &Refusal<KernelError>),
+        >| { if fail_persist { Err(()) } else { Ok(()) } };
+        if let Some(store) = contexts {
+            state.apply_with_contexts_and_persist(proposal, store, persist)
+        } else {
+            state.apply_with_persist(proposal, persist)
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn job_lifecycle_retry_cancel_and_late_notifications_preserve_atomicity_and_replay(
+            session_raw in 1u64..=1000,
+            job_raw in 1u64..=1000,
+            witness_raw in 1u64..=1000,
+            deadline_ms in 100u64..=100_000,
+            failure_idx in 0usize..4,
+            use_policy_witness in any::<bool>(),
+            use_salt in any::<bool>(),
+        ) {
+            let checked = (|| -> Option<()> {
+                let wf = atomic_wf(1)?;
+                let session = SessionId::try_from_u64(session_raw)?;
+                let j1 = JobId::try_from_u64(job_raw)?;
+                let j2 = JobId::try_from_u64(job_raw + 1)?;
+                let unknown_job = JobId::try_from_u64(job_raw + 999)?;
+                let ctx1 = ContextId::const_new::<1>();
+                let g1 = GuardTag::const_new::<1>();
+                let witness = RetryWitnessId::try_from_u64(witness_raw)?;
+                let run_salt = if use_salt {
+                    core::num::NonZeroU64::new(session_raw)
+                        .and_then(|nz| SessionRunSalt::try_new(nz).ok())
+                } else {
+                    None
+                };
+
+                let mut seq = 0u64;
+                let mut next_ev = || -> Option<EventId> {
+                    seq += 1;
+                    EventId::try_new(1, seq).ok()
+                };
+
+                let mut state = ExecutionState::default();
+                assert_eq!(state, ExecutionState::new());
+                assert_eq!(state.view().session_id(), None);
+                assert_eq!(state.view().run_salt(), None);
+                assert_eq!(state.view().session_late_notification_count().as_u16(), 0);
+                assert_eq!(state.view().root_exit_tokens(), Vec::new());
+                assert_eq!(state.view().scope_output_state(ROOT_SCOPE_ID), None);
+
+                // StartSession.
+                let start_ev = next_ev()?;
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            start_ev,
+                            Command::StartSession {
+                                session,
+                                workflow: wf,
+                                initial_context_id: ctx1,
+                                entry_outcome: g1,
+                                run_salt,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().run_salt(), run_salt);
+                assert_eq!(state.view().scope_output_state(ROOT_SCOPE_ID), Some(ScopeOutputState::Pending));
+
+                // CreateJob j1 -> SubmitJob (with deadline + digest) -> MarkRunning.
+                let t1 = TransitionId::const_new::<1>();
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j1,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().created_jobs().len(), 1);
+                assert_eq!(state.view().submittable_created_jobs().len(), 1);
+                assert_eq!(state.view().session_created_jobs(session).len(), 1);
+                assert_eq!(state.view().session_open_jobs(session), vec![j1]);
+                assert_eq!(state.view().session_admission_count(session), 0);
+
+                // Premature MarkRunning/MarkInDoubt/ReconcileRunning/RecordRetryEvidence/RetryJob/
+                // RequestCancel/AcknowledgeCancel/RecordLateNotification rejections on Created job.
+                let bogus_ev = EventId::try_new(9, 9).ok()?;
+                let evidence = if use_policy_witness {
+                    RetrySafetyEvidence::explicit_policy(witness)
+                } else {
+                    RetrySafetyEvidence::typed_semantics(witness)
+                };
+                for bad_cmd in [
+                    Command::MarkRunning { job: unknown_job },
+                    Command::MarkRunning { job: j1 },
+                    Command::MarkInDoubt { job: j1 },
+                    Command::ReconcileRunning { job: j1 },
+                    Command::RecordRetryEvidence { job: unknown_job, evidence },
+                    Command::RecordRetryEvidence { job: j1, evidence },
+                    Command::RetryJob { superseded: unknown_job, replacement: j2, evidence_event: bogus_ev },
+                    Command::RetryJob { superseded: j1, replacement: j2, evidence_event: bogus_ev },
+                    Command::RequestCancel { job: unknown_job },
+                    Command::RequestCancel { job: j1 },
+                    Command::AcknowledgeCancel { job: unknown_job, cancel_event: bogus_ev },
+                    Command::AcknowledgeCancel { job: j1, cancel_event: bogus_ev },
+                    Command::RecordLateNotification { job: unknown_job, detail: "late".to_owned() },
+                    Command::RecordLateNotification { job: j1, detail: "late".to_owned() },
+                    Command::ReportFailure { job: unknown_job, reason: FailureKind::TimedOut },
+                ] {
+                    let before_jobs = state.view().job(j1).cloned();
+                    assert!(matches!(
+                        state.apply(Proposal::new(next_ev()?, bad_cmd)),
+                        Err(Refusal::DomainRejected(_))
+                    ));
+                    assert_eq!(state.view().job(j1).cloned(), before_jobs);
+                }
+
+                let digest = ArtifactDigest::sha256_from_bytes(b"worker-desc").ok()?;
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::SubmitJob {
+                                job: j1,
+                                deadline_epoch_ms: Some(EpochMillis::from_millis(deadline_ms)),
+                                producer_descriptor_id: Some(digest),
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().session_admission_count(session), 1);
+
+                // MarkRunning -> MarkInDoubt -> ReconcileRunning -> MarkInDoubt.
+                assert!(state.apply(Proposal::new(next_ev()?, Command::MarkRunning { job: j1 })).is_ok());
+                assert!(state.apply(Proposal::new(next_ev()?, Command::MarkInDoubt { job: j1 })).is_ok());
+
+                // Record retry evidence in first doubt, then reconcile back to Running (stale evidence).
+                let stale_ev_id = next_ev()?;
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            stale_ev_id,
+                            Command::RecordRetryEvidence { job: j1, evidence },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(
+                    state.view().retry_evidence_count(j1).map(crate::domain::RetryEvidenceCount::as_u8),
+                    Some(1)
+                );
+                assert_eq!(state.view().retry_evidence(j1, stale_ev_id), Some(&evidence));
+                assert_eq!(state.view().retry_evidence(j2, stale_ev_id), None);
+                assert_eq!(state.view().retry_evidence(j1, start_ev), None);
+                assert_eq!(state.view().current_retry_evidence(j1), &[stale_ev_id]);
+
+                assert!(state.apply(Proposal::new(next_ev()?, Command::ReconcileRunning { job: j1 })).is_ok());
+                assert_eq!(state.view().current_retry_evidence(j1), &[]);
+
+                // Second doubt: stale evidence rejected; fresh evidence accepted; RetryJob succeeds.
+                assert!(state.apply(Proposal::new(next_ev()?, Command::MarkInDoubt { job: j1 })).is_ok());
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::RetryJob { superseded: j1, replacement: j2, evidence_event: stale_ev_id },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+
+                let fresh_ev_id = next_ev()?;
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            fresh_ev_id,
+                            Command::RecordRetryEvidence { job: j1, evidence },
+                        ))
+                        .is_ok()
+                );
+                // Duplicate replacement JobId (j1) rejected.
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::RetryJob { superseded: j1, replacement: j1, evidence_event: fresh_ev_id },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::DuplicateJob(_)))
+                ));
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::RetryJob { superseded: j1, replacement: j2, evidence_event: fresh_ev_id },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().job(j1).map(crate::protocol::JobRecord::phase), Some(JobPhase::Retried));
+                assert_eq!(state.view().job(j2).map(crate::protocol::JobRecord::phase), Some(JobPhase::Created));
+
+                // Late notification on Retried j1 succeeds and updates bounded counts.
+                let late_ev = next_ev()?;
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            late_ev,
+                            Command::RecordLateNotification {
+                                job: j1,
+                                detail: "late-worker-reply".to_owned(),
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().late_notifications(j1), &[late_ev]);
+                assert_eq!(
+                    state.view().late_notification_count(j1).map(crate::domain::LateNotificationCount::as_u8),
+                    Some(1)
+                );
+                assert_eq!(state.view().session_late_notification_count().as_u16(), 1);
+                assert_eq!(
+                    state
+                        .view()
+                        .session_late_notification_count_for(session)
+                        .map(crate::domain::SessionLateNotificationCount::as_u16),
+                    Some(1)
+                );
+
+                // Drive replacement j2 through Submit -> RequestCancel -> MarkRunning -> AcknowledgeCancel -> ReportFailure.
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::SubmitJob {
+                                job: j2,
+                                deadline_epoch_ms: Some(EpochMillis::from_millis(deadline_ms)),
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                // AcknowledgeCancel before RequestCancel fails.
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::AcknowledgeCancel { job: j2, cancel_event: bogus_ev },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+
+                let cancel_ev = next_ev()?;
+                assert!(state.apply(Proposal::new(cancel_ev, Command::RequestCancel { job: j2 })).is_ok());
+                assert_eq!(state.view().cancel_requested_event(j2), Some(cancel_ev));
+                // Duplicate RequestCancel rejected.
+                assert!(matches!(
+                    state.apply(Proposal::new(next_ev()?, Command::RequestCancel { job: j2 })),
+                    Err(Refusal::DomainRejected(KernelError::CancelAlreadyRequested(_)))
+                ));
+                assert!(state.apply(Proposal::new(next_ev()?, Command::MarkRunning { job: j2 })).is_ok());
+                // Mismatched cancel_event rejected.
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::AcknowledgeCancel { job: j2, cancel_event: bogus_ev },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::CancelRequestMismatch { .. }))
+                ));
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::AcknowledgeCancel { job: j2, cancel_event: cancel_ev },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().job(j2).map(crate::protocol::JobRecord::phase), Some(JobPhase::CancelObserved));
+
+                let failure_kinds = [
+                    FailureKind::CapabilityError,
+                    FailureKind::ValidationRejected,
+                    FailureKind::TimedOut,
+                    FailureKind::Cancelled,
+                ];
+                let reason = failure_kinds[failure_idx];
+                let fail_res = state.apply(Proposal::new(
+                    next_ev()?,
+                    Command::ReportFailure { job: j2, reason },
+                ));
+                if matches!(reason, FailureKind::Cancelled | FailureKind::TimedOut) {
+                    assert!(fail_res.is_ok());
+                    let expected_phase = if reason == FailureKind::Cancelled {
+                        JobPhase::Cancelled
+                    } else {
+                        JobPhase::Failed
+                    };
+                    assert_eq!(state.view().job(j2).map(crate::protocol::JobRecord::phase), Some(expected_phase));
+                } else {
+                    assert!(matches!(
+                        fail_res,
+                        Err(Refusal::DomainRejected(KernelError::InvalidObservedCancelFailure { .. }))
+                    ));
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                next_ev()?,
+                                Command::ReportFailure { job: j2, reason: FailureKind::TimedOut },
+                            ))
+                            .is_ok()
+                    );
+                    assert_eq!(state.view().job(j2).map(crate::protocol::JobRecord::phase), Some(JobPhase::Failed));
+                }
+                // Failure on already-terminal job fails closed.
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::ReportFailure { job: j2, reason: FailureKind::TimedOut },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                // Late notification on Failed/Cancelled job succeeds.
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::RecordLateNotification { job: j2, detail: "after-term".to_owned() },
+                        ))
+                        .is_ok()
+                );
+
+                // Full replay of accepted events reproduces exact jobs, sessions, and idempotence.
+                let replayed_res = ExecutionState::replay(state.event_log().accepted());
+                assert!(replayed_res.is_ok(), "replayed failed: {replayed_res:?}");
+                let replayed = replayed_res.ok()?;
+                assert_eq!(replayed.event_log().accepted(), state.event_log().accepted());
+                assert_eq!(replayed.view().job(j1), state.view().job(j1));
+                assert_eq!(replayed.view().job(j2), state.view().job(j2));
+                assert_eq!(
+                    replayed.view().late_notifications(j2),
+                    state.view().late_notifications(j2)
+                );
+                assert_eq!(ExecutionState::replay(replayed.event_log().accepted()).ok()?, replayed);
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn composite_scopes_continuations_and_splices_preserve_view_and_replay_invariants(
+            use_reject_entry in any::<bool>(),
+            use_reject_splice in any::<bool>(),
+            reason_idx in 0usize..2,
+        ) {
+            let checked = (|| -> Option<()> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let t1 = TransitionId::const_new::<1>();
+                let t2 = TransitionId::const_new::<2>();
+                let t3 = TransitionId::const_new::<3>();
+                let g1 = GuardTag::const_new::<1>();
+                let g2 = GuardTag::const_new::<2>();
+                let cap1 = CapabilityId::const_new::<1>();
+
+                // Child workflow for composite: p1 ->(t1)-> p2.
+                let child_wf = atomic_wf(2)?;
+
+                // Parent workflow:
+                // p1 ->(t1, atomic, g1)-> p2 ->(t2, composite, None)-> p3
+                // p1 ->(t3, atomic, g2)-> p3  (guarded branch so unmatched guard can be tested on p1)
+                let tr_atom = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, Some(g1))],
+                    vec![p2],
+                    cap1,
+                )
+                .ok()?;
+                let tr_comp = Transition::try_composite(
+                    t2,
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p3],
+                    child_wf.clone(),
+                )
+                .ok()?;
+                let tr_alt = Transition::try_atomic(
+                    t3,
+                    vec![InputPort::dependency(p1, Some(g2))],
+                    vec![p3],
+                    cap1,
+                )
+                .ok()?;
+                let parent_net =
+                    PetriNet::try_new(vec![p1, p2, p3], vec![tr_atom, tr_comp, tr_alt]).ok()?;
+                let parent_wf = WorkflowNet::try_new(parent_net, p1, p3, Vec::new()).ok()?;
+
+                let mut seq = 0u64;
+                let mut next_ev = || -> Option<EventId> {
+                    seq += 1;
+                    EventId::try_new(1, seq).ok()
+                };
+
+                let mut store = ContextStore::<u32>::new();
+                let ctx1 = store.intern(Context::try_new(vec![1u32]).ok()?).ok()?;
+                let ctx2 = store.intern(Context::try_new(vec![1u32, 2u32]).ok()?).ok()?;
+                let ctx3 = store.intern(Context::try_new(vec![1u32, 2u32, 3u32]).ok()?).ok()?;
+                let s1 = SessionId::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                let j3 = JobId::const_new::<3>();
+                let child_scope = ScopeInstanceId::const_new::<2>();
+                let missing_scope = ScopeInstanceId::const_new::<99>();
+
+                let mut state = ExecutionState::new();
+                assert!(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(
+                                next_ev()?,
+                                Command::StartSession {
+                                    session: s1,
+                                    workflow: parent_wf,
+                                    initial_context_id: ctx1,
+                                    entry_outcome: g1,
+                                    run_salt: None,
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+
+                // CreateJob t1 -> Submit -> Running -> ReportSuccess proposing child_wf expansion.
+                assert!(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(
+                                next_ev()?,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: j1,
+                                    transition: t1,
+                                    selected_indices: vec![0],
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None },
+                        ))
+                        .is_ok()
+                );
+                assert!(state.apply(Proposal::new(next_ev()?, Command::MarkRunning { job: j1 })).is_ok());
+
+                let succ_ev = next_ev()?;
+                assert!(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(
+                                succ_ev,
+                                Command::ReportSuccess {
+                                    job: j1,
+                                    outcome: g1,
+                                    output_context_id: ctx2,
+                                    proposed_expansion: Some(child_wf.clone()),
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+
+                assert_eq!(state.view().pending_expansions(), vec![(ROOT_SCOPE_ID, succ_ev)]);
+                assert_eq!(
+                    state.view().pending_splice_admissibility(ROOT_SCOPE_ID, succ_ev),
+                    Some(SpliceAdmissibility::Admissible)
+                );
+                assert_eq!(state.view().pending_splice_admissibility(missing_scope, succ_ev), None);
+                assert_eq!(
+                    state.view().pending_splice_admissibility(ROOT_SCOPE_ID, EventId::try_new(9, 9).ok()?),
+                    None
+                );
+                assert!(state.view().session_has_ready_work(s1));
+                assert!(!state.view().is_all_scopes_drained());
+
+                if use_reject_splice {
+                    // RejectSplice rejection edges: unknown scope, unknown event.
+                    assert!(matches!(
+                        state.apply(Proposal::new(
+                            next_ev()?,
+                            Command::RejectSplice { scope: missing_scope, source_result_event: succ_ev },
+                        )),
+                        Err(Refusal::DomainRejected(KernelError::UnknownScope(_)))
+                    ));
+                    assert!(matches!(
+                        state.apply(Proposal::new(
+                            next_ev()?,
+                            Command::RejectSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: EventId::try_new(9, 9).ok()?,
+                            },
+                        )),
+                        Err(Refusal::DomainRejected(_))
+                    ));
+                    // RejectSplice refuses an admissible splice with SpliceStillAdmissible.
+                    assert!(matches!(
+                        state.apply(Proposal::new(
+                            next_ev()?,
+                            Command::RejectSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: succ_ev,
+                            },
+                        )),
+                        Err(Refusal::DomainRejected(KernelError::SpliceStillAdmissible { .. }))
+                    ));
+                    assert_eq!(state.view().pending_expansions().len(), 1);
+                } else {
+                    let rev2 = RevisionId::const_new::<2>();
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                next_ev()?,
+                                Command::AdmitSplice {
+                                    scope: ROOT_SCOPE_ID,
+                                    source_result_event: succ_ev,
+                                    new_revision: rev2,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert_eq!(state.view().scope_revision(ROOT_SCOPE_ID), Some(rev2));
+                    assert_eq!(state.view().highest_revision(), rev2);
+                    // Fire the spliced child transition to move token to p2.
+                    let ready_atom = state.view().ready_atomic_transitions();
+                    assert_eq!(ready_atom.len(), 1);
+                    let splice_t = ready_atom[0].transition;
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                next_ev()?,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: j2,
+                                    transition: splice_t,
+                                    selected_indices: vec![0],
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                next_ev()?,
+                                Command::SubmitJob { job: j2, deadline_epoch_ms: None, producer_descriptor_id: None },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(state.apply(Proposal::new(next_ev()?, Command::MarkRunning { job: j2 })).is_ok());
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                next_ev()?,
+                                Command::ReportSuccess {
+                                    job: j2,
+                                    outcome: g1,
+                                    output_context_id: ctx3,
+                                    proposed_expansion: None,
+                                },
+                            ))
+                            .is_ok()
+                    );
+
+                    // Now p2 holds a token ready for composite transition t2!
+                    let ready_comps = state.view().ready_composite_entries();
+                    assert_eq!(ready_comps.len(), 1);
+                    let derived = state.view().derive_composite_entry_input(&ready_comps[0], &store).ok()?;
+                    assert_eq!(derived.context.items(), &[1u32, 2u32, 3u32]);
+                    // Error edges on derive_composite_entry_input: unknown scope & atomic transition.
+                    let bad_scope_ready = ReadyTransition {
+                        session_id: s1,
+                        scope: missing_scope,
+                        revision: INITIAL_REVISION_ID,
+                        transition: t2,
+                        selected_indices: vec![0],
+                    };
+                    assert!(matches!(
+                        state.view().derive_composite_entry_input(&bad_scope_ready, &store),
+                        Err(KernelError::UnknownScope(_))
+                    ));
+
+                    // RejectCompositeEntry rejection on atomic transition & unknown scope.
+                    let reject_reason = if reason_idx == 0 {
+                        CompositeEntryRejectionReason::ContextLimitExceeded
+                    } else {
+                        CompositeEntryRejectionReason::RecordTooLarge
+                    };
+                    assert!(matches!(
+                        state.apply(Proposal::new(
+                            next_ev()?,
+                            Command::RejectCompositeEntry {
+                                parent_scope: missing_scope,
+                                transition: t2,
+                                selected_indices: vec![0],
+                                reason: reject_reason,
+                            },
+                        )),
+                        Err(Refusal::DomainRejected(KernelError::UnknownScope(_)))
+                    ));
+                    assert!(matches!(
+                        state.apply(Proposal::new(
+                            next_ev()?,
+                            Command::RejectCompositeEntry {
+                                parent_scope: ROOT_SCOPE_ID,
+                                transition: t1,
+                                selected_indices: vec![0],
+                                reason: reject_reason,
+                            },
+                        )),
+                        Err(Refusal::DomainRejected(_))
+                    ));
+
+                    if use_reject_entry {
+                        if reject_reason == CompositeEntryRejectionReason::ContextLimitExceeded {
+                            // Single-dependency composite cannot exceed join item limit -> still admissible.
+                            assert!(matches!(
+                                state.apply(Proposal::new(
+                                    next_ev()?,
+                                    Command::RejectCompositeEntry {
+                                        parent_scope: ROOT_SCOPE_ID,
+                                        transition: t2,
+                                        selected_indices: vec![0],
+                                        reason: reject_reason,
+                                    },
+                                )),
+                                Err(Refusal::DomainRejected(
+                                    KernelError::CompositeEntryStillAdmissible { .. }
+                                ))
+                            ));
+                        } else {
+                            assert!(
+                                state
+                                    .apply(Proposal::new(
+                                        next_ev()?,
+                                        Command::RejectCompositeEntry {
+                                            parent_scope: ROOT_SCOPE_ID,
+                                            transition: t2,
+                                            selected_indices: vec![0],
+                                            reason: reject_reason,
+                                        },
+                                    ))
+                                    .is_ok()
+                            );
+                        }
+                    } else {
+                        // EnterComposite -> run child job -> ExitComposite.
+                        assert!(
+                            state
+                                .apply_with_contexts(
+                                    Proposal::new(
+                                        next_ev()?,
+                                        Command::EnterComposite {
+                                            parent_scope: ROOT_SCOPE_ID,
+                                            child_scope,
+                                            transition: t2,
+                                            selected_indices: vec![0],
+                                            entry_context_id: ctx3,
+                                        },
+                                    ),
+                                    &store,
+                                )
+                                .is_ok()
+                        );
+                        assert_eq!(
+                            state.view().scope_output_state(child_scope),
+                            Some(ScopeOutputState::Pending)
+                        );
+                        assert!(state.view().scope_workflow(child_scope).is_some());
+                        assert!(state.view().scope_marking(child_scope).is_some());
+                        // ExitComposite rejection edges: root scope, unknown scope, empty exit place.
+                        assert!(matches!(
+                            state.apply(Proposal::new(
+                                next_ev()?,
+                                Command::ExitComposite { child_scope: ROOT_SCOPE_ID, exit_token_index: 0 },
+                            )),
+                            Err(Refusal::DomainRejected(KernelError::CannotExitRootScope))
+                        ));
+                        assert!(matches!(
+                            state.apply(Proposal::new(
+                                next_ev()?,
+                                Command::ExitComposite { child_scope: missing_scope, exit_token_index: 0 },
+                            )),
+                            Err(Refusal::DomainRejected(KernelError::UnknownScope(_)))
+                        ));
+                        assert!(matches!(
+                            state.apply(Proposal::new(
+                                next_ev()?,
+                                Command::ExitComposite { child_scope, exit_token_index: 0 },
+                            )),
+                            Err(Refusal::DomainRejected(_))
+                        ));
+
+                        // Run child job j3 to exit place.
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    next_ev()?,
+                                    Command::CreateJob {
+                                        scope: child_scope,
+                                        job: j3,
+                                        transition: t1,
+                                        selected_indices: vec![0],
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    next_ev()?,
+                                    Command::SubmitJob { job: j3, deadline_epoch_ms: None, producer_descriptor_id: None },
+                                ))
+                                .is_ok()
+                        );
+                        assert!(state.apply(Proposal::new(next_ev()?, Command::MarkRunning { job: j3 })).is_ok());
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    next_ev()?,
+                                    Command::ReportSuccess {
+                                        job: j3,
+                                        outcome: g1,
+                                        output_context_id: ctx3,
+                                        proposed_expansion: None,
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert_eq!(state.view().ready_composite_exits(), vec![(child_scope, 0)]);
+                        assert!(state.view().session_has_ready_work(s1));
+
+                        // ExitComposite succeeds; second attempt fails with OutputAlreadyReturned.
+                        assert!(
+                            state
+                                .apply(Proposal::new(
+                                    next_ev()?,
+                                    Command::ExitComposite { child_scope, exit_token_index: 0 },
+                                ))
+                                .is_ok()
+                        );
+                        assert_eq!(
+                            state.view().scope_output_state(child_scope),
+                            Some(ScopeOutputState::Returned)
+                        );
+                        assert_eq!(
+                            state.view().scope_output_state(ROOT_SCOPE_ID),
+                            Some(ScopeOutputState::Returned)
+                        );
+                        assert!(state.view().is_all_scopes_drained());
+                        assert_ne!(state.view().scope_rollup().len(), 0);
+                        assert!(matches!(
+                            state.apply(Proposal::new(
+                                next_ev()?,
+                                Command::ExitComposite { child_scope, exit_token_index: 0 },
+                            )),
+                            Err(Refusal::DomainRejected(_))
+                        ));
+                    }
+                }
+
+                // Verify exact replay equivalence and replay_with_contexts_and_max_events.
+                let accepted = state.event_log().accepted();
+                let replayed = ExecutionState::replay(accepted).ok()?;
+                assert_eq!(replayed.event_log().accepted(), accepted);
+                assert_eq!(replayed.view().scope_rollup(), state.view().scope_rollup());
+                let replayed_ctx = ExecutionState::replay_with_contexts_and_max_events(
+                    accepted,
+                    &store,
+                    EventCapacity::try_from_usize(1024)?,
+                )
+                .ok()?;
+                assert_eq!(replayed_ctx.event_log().accepted(), accepted);
+                assert_eq!(replayed_ctx.view().scope_rollup(), replayed.view().scope_rollup());
+                // Replay capacity overflow fails closed.
+                assert!(
+                    ExecutionState::replay_with_max_events(
+                        accepted,
+                        EventCapacity::try_from_usize(1)?,
+                    )
+                    .is_err()
+                );
+                let _ = p4;
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn multi_session_steering_guidance_context_updates_and_completion_preserve_invariants(
+            guidance_str in "[a-z0-9][a-z0-9 _-]{0,23}",
+            pause_global in any::<bool>(),
+            cancel_second in any::<bool>(),
+        ) {
+            let checked = (|| -> Option<()> {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let g1 = GuardTag::const_new::<1>();
+                let g_unmatched = GuardTag::const_new::<9>();
+                let cap = CapabilityId::const_new::<1>();
+                let tr = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, Some(g1))],
+                    vec![p2],
+                    cap,
+                )
+                .ok()?;
+                let wf = WorkflowNet::try_new(
+                    PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()?;
+
+                let s1 = SessionId::const_new::<1>();
+                let s2 = SessionId::const_new::<2>();
+                let unknown_s = SessionId::const_new::<99>();
+                let c1 = ContextId::const_new::<1>();
+                let c2 = ContextId::const_new::<2>();
+                let c3 = ContextId::const_new::<3>();
+                let j1 = JobId::const_new::<1>();
+                let guidance = SteeringGuidance::try_new(guidance_str).ok()?;
+
+                let mut seq = 0u64;
+                let mut next_ev = || -> Option<EventId> {
+                    seq += 1;
+                    EventId::try_new(1, seq).ok()
+                };
+
+                let mut state = ExecutionState::new();
+                // Start s1 (matched guard g1) and s2 (unmatched guard g_unmatched).
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf.clone(),
+                                initial_context_id: c1,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::StartSession {
+                                session: s2,
+                                workflow: wf,
+                                initial_context_id: c2,
+                                entry_outcome: g_unmatched,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().active_sessions(), vec![s1, s2]);
+                assert_eq!(state.view().session(s1).map(|r| r.status), Some(SessionStatus::Active));
+                assert_eq!(state.view().unmatched_guarded_tokens().len(), 1);
+                assert!(!state.view().is_session_drained(s2));
+
+                // Global pause/resume + rejection on invalid repeat transitions.
+                assert!(matches!(
+                    state.apply(Proposal::new(next_ev()?, Command::ResumeAdmissions)),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                if pause_global {
+                    assert!(state.apply(Proposal::new(next_ev()?, Command::PauseAdmissions)).is_ok());
+                    assert_eq!(state.view().steering_state(), CoordinatorSteeringState::Paused);
+                    assert!(matches!(
+                        state.apply(Proposal::new(next_ev()?, Command::PauseAdmissions)),
+                        Err(Refusal::DomainRejected(_))
+                    ));
+                    assert!(state.apply(Proposal::new(next_ev()?, Command::ResumeAdmissions)).is_ok());
+                }
+                assert_eq!(state.view().steering_state(), CoordinatorSteeringState::Running);
+
+                // Per-session pause/resume + unknown/repeat rejections.
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::PauseSessionAdmissions { session: unknown_s },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::UnknownSession(_)))
+                ));
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::ResumeSessionAdmissions { session: s1 },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::PauseSessionAdmissions { session: s1 },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(
+                    state.view().session_steering_state(s1),
+                    Some(CoordinatorSteeringState::Paused)
+                );
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::PauseSessionAdmissions { session: s1 },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+
+                // Queue global & per-session guidance.
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::QueueSteeringGuidance { guidance: guidance.clone() },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().pending_guidance(), core::slice::from_ref(&guidance));
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::QueueSessionSteeringGuidance {
+                                session: s1,
+                                guidance: guidance.clone(),
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().session_pending_guidance(s1), core::slice::from_ref(&guidance));
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::QueueSessionSteeringGuidance {
+                            session: unknown_s,
+                            guidance: guidance.clone(),
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::UnknownSession(_)))
+                ));
+
+                // UpdateSessionContext valid + rejections (unknown session, context owned by s2).
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::UpdateSessionContext { session: unknown_s, context_id: c3 },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::UnknownSession(_)))
+                ));
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::UpdateSessionContext { session: s1, context_id: c2 },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::UpdateSessionContext { session: s1, context_id: c3 },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().session_head(s1), Some(c3));
+
+                // CreateJob for s1, verify SubmitJob blocked while s1 paused, then resume and submit.
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j1,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().submittable_created_jobs().len(), 0);
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::AdmissionsPaused))
+                ));
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::ResumeSessionAdmissions { session: s1 },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None },
+                        ))
+                        .is_ok()
+                );
+                // Session guidance takes precedence over global guidance on SubmitJob.
+                assert_eq!(state.view().job_consumed_guidance(j1), core::slice::from_ref(&guidance));
+                assert_eq!(state.view().session_pending_guidance(s1).len(), 0);
+                assert_eq!(state.view().pending_guidance(), core::slice::from_ref(&guidance));
+
+                // CompleteSession rejected before root exit.
+                assert!(!state.view().is_session_ready_to_complete(s1));
+                assert!(matches!(
+                    state.apply(Proposal::new(next_ev()?, Command::CompleteSession { session: s1 })),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                assert!(state.apply(Proposal::new(next_ev()?, Command::MarkRunning { job: j1 })).is_ok());
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::ReportSuccess {
+                                job: j1,
+                                outcome: g1,
+                                output_context_id: c3,
+                                proposed_expansion: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(state.view().is_session_exited(s1));
+                assert!(state.view().is_session_drained(s1));
+                assert!(state.view().is_session_ready_to_complete(s1));
+                assert!(
+                    state
+                        .apply(Proposal::new(next_ev()?, Command::CompleteSession { session: s1 }))
+                        .is_ok()
+                );
+                assert_eq!(state.view().session(s1).map(|r| r.status), Some(SessionStatus::Completed));
+                assert!(matches!(
+                    state.apply(Proposal::new(next_ev()?, Command::CompleteSession { session: s1 })),
+                    Err(Refusal::DomainRejected(_))
+                ));
+
+                if cancel_second {
+                    assert!(
+                        state
+                            .apply(Proposal::new(next_ev()?, Command::CancelSession { session: s2 }))
+                            .is_ok()
+                    );
+                    assert_eq!(state.view().session(s2).map(|r| r.status), Some(SessionStatus::Cancelled));
+                    assert_eq!(state.view().unmatched_guarded_tokens().len(), 0);
+                    assert!(matches!(
+                        state.apply(Proposal::new(next_ev()?, Command::CancelSession { session: s2 })),
+                        Err(Refusal::DomainRejected(_))
+                    ));
+                    assert!(matches!(
+                        state.apply(Proposal::new(
+                            next_ev()?,
+                            Command::UpdateSessionContext { session: s2, context_id: ContextId::const_new::<9>() },
+                        )),
+                        Err(Refusal::DomainRejected(_))
+                    ));
+                }
+
+                // Verify replay equivalence across all steering, guidance, context update, and session lifecycle facts.
+                let replayed_res = ExecutionState::replay(state.event_log().accepted());
+                assert!(replayed_res.is_ok(), "replayed failed: {replayed_res:?}");
+                let replayed = replayed_res.ok()?;
+                assert_eq!(replayed.event_log().accepted(), state.event_log().accepted());
+                assert_eq!(replayed.view().session(s1), state.view().session(s1));
+                assert_eq!(replayed.view().session(s2), state.view().session(s2));
+                assert_eq!(replayed.view().pending_guidance(), state.view().pending_guidance());
+                assert_eq!(ExecutionState::replay(replayed.event_log().accepted()).ok()?, replayed);
+                assert_eq!(replayed.view().event_log().accepted().len(), state.event_log().accepted().len());
+                let _ = MAX_PENDING_STEERING_GUIDANCE;
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn persistence_refusal_matching_model_and_replay_error_edges_fail_closed(
+            fail_persist in any::<bool>(),
+            val in 0u8..=50,
+        ) {
+            let checked = (|| -> Option<()> {
+                let wf = atomic_wf(1)?;
+                let mut store = ContextStore::<u8>::new();
+                let c1 = store.intern(Context::try_new(vec![val]).ok()?).ok()?;
+                let s1 = SessionId::const_new::<1>();
+                let g1 = GuardTag::const_new::<1>();
+                let e1 = EventId::try_new(1, 1).ok()?;
+                let e2 = EventId::try_new(1, 2).ok()?;
+                let e3 = EventId::try_new(1, 3).ok()?;
+
+                let mut state = ExecutionState::new();
+                let before = state.clone();
+                let res = apply_with_persist_mode(
+                    &mut state,
+                    Proposal::new(
+                        e1,
+                        Command::StartSession {
+                            session: s1,
+                            workflow: wf.clone(),
+                            initial_context_id: c1,
+                            entry_outcome: g1,
+                            run_salt: None,
+                        },
+                    ),
+                    Some(&store),
+                    fail_persist,
+                );
+                if fail_persist {
+                    assert_eq!(res, Err(()));
+                    assert_eq!(state, before);
+                } else {
+                    assert!(matches!(res, Ok(Ok(_))));
+                    // Repeated accepted ID triggers refusal_with_contexts.
+                    let dup = state.apply_with_contexts(
+                        Proposal::new(
+                            e1,
+                            Command::MarkRunning { job: JobId::const_new::<1>() },
+                        ),
+                        &store,
+                    );
+                    assert_eq!(dup, Err(Refusal::RepeatedAcceptedId(e1)));
+                }
+
+                // Also test apply_with_persist rollback and success in unified closure.
+                let mut plain = ExecutionState::new();
+                let p_res = apply_with_persist_mode::<u8>(
+                    &mut plain,
+                    Proposal::new(
+                        e1,
+                        Command::StartSession {
+                            session: s1,
+                            workflow: wf.clone(),
+                            initial_context_id: c1,
+                            entry_outcome: g1,
+                            run_salt: None,
+                        },
+                    ),
+                    None,
+                    fail_persist,
+                );
+                assert_eq!(p_res.is_ok(), !fail_persist);
+
+                // derive_effective_input error and success in ONE <u8> monomorphization.
+                if !fail_persist {
+                    assert!(
+                        plain
+                            .apply(Proposal::new(
+                                e2,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: JobId::const_new::<1>(),
+                                    transition: TransitionId::const_new::<1>(),
+                                    selected_indices: vec![0],
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(plain.derive_effective_input(JobId::const_new::<1>(), &store).is_ok());
+                    assert!(matches!(
+                        plain.derive_effective_input(JobId::const_new::<99>(), &store),
+                        Err(KernelError::UnknownJob(_))
+                    ));
+                    assert!(matches!(
+                        plain.derive_effective_input(JobId::const_new::<1>(), &ContextStore::<u8>::new()),
+                        Err(KernelError::MissingContext(_))
+                    ));
+                }
+
+                // consume_enabled_inputs all 5 FireError variants + find_matching_indices.
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                let g2 = GuardTag::const_new::<2>();
+                let tr = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, Some(g1)), InputPort::control(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+                let tok_ok = KernelToken::new(e1, c1, g1);
+                let tok_bad = KernelToken::new(e2, c1, g2);
+                let mut marking = Marking::empty();
+                marking.push(p1, tok_ok);
+                marking.push(p1, tok_bad);
+                assert!(matches!(
+                    consume_enabled_inputs(&net, &marking, TransitionId::const_new::<9>(), &[0, 1]),
+                    Err(KernelError::Petri(FireError::UnknownTransition(_)))
+                ));
+                assert!(matches!(
+                    consume_enabled_inputs(&net, &marking, t1, &[0]),
+                    Err(KernelError::Petri(FireError::InputArityMismatch { .. }))
+                ));
+                assert!(matches!(
+                    consume_enabled_inputs(&net, &marking, t1, &[0, 9]),
+                    Err(KernelError::Petri(FireError::TokenIndexOutOfBounds { .. }))
+                ));
+                assert!(matches!(
+                    consume_enabled_inputs(&net, &marking, t1, &[0, 0]),
+                    Err(KernelError::Petri(FireError::DuplicateTokenSelection { .. }))
+                ));
+                let bad_idx = marking.tokens_at(p1).iter().position(|t| t == &tok_bad)?;
+                let ok_idx = marking.tokens_at(p1).iter().position(|t| t == &tok_ok)?;
+                assert!(matches!(
+                    consume_enabled_inputs(&net, &marking, t1, &[bad_idx, ok_idx]),
+                    Err(KernelError::Petri(FireError::GuardMismatch { .. }))
+                ));
+                assert!(consume_enabled_inputs(&net, &marking, t1, &[ok_idx, bad_idx]).is_ok());
+                assert!(find_matching_indices(net.transition(t1)?.inputs(), &marking).is_some());
+
+                // SortedEventIds dedup + TokenLineage PartialEq + SessionState::advance_head_if_newer.
+                let mut sorted = SortedEventIds::default();
+                sorted.insert(e2);
+                sorted.insert(e1);
+                sorted.insert(e2);
+                assert_eq!(sorted.as_slice(), &[e1, e2]);
+
+                let l1 = TokenLineage {
+                    context_id: c1,
+                    dep_origins: vec![e1],
+                    is_passthrough: false,
+                    verified_contributions: None,
+                };
+                let l_diff_ctx = TokenLineage { context_id: ContextId::const_new::<2>(), ..l1.clone() };
+                let l_diff_dep = TokenLineage { dep_origins: vec![e2], ..l1.clone() };
+                let l_diff_pass = TokenLineage { is_passthrough: true, ..l1.clone() };
+                assert_eq!(l1, l1.clone());
+                assert_ne!(l1, l_diff_ctx);
+                assert_ne!(l1, l_diff_dep);
+                assert_ne!(l1, l_diff_pass);
+
+                let d0 = CausalDepth::try_new(0).ok()?;
+                let d1 = CausalDepth::try_new(1).ok()?;
+                let mut sess = SessionState::new(s1, c1, None, e2, d1);
+                sess.advance_head_if_newer(e1, d0, ContextId::const_new::<9>());
+                assert_eq!(sess.record.head, c1);
+                sess.advance_head_if_newer(e3, d1, ContextId::const_new::<9>());
+                assert_eq!(sess.record.head, ContextId::const_new::<9>());
+
+                let _ = (MAX_CONTEXT_ITEMS, PortKind::Dependency);
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn nested_continuations_splices_and_inadmissible_rejections_preserve_outer_routing_and_replay(
+            cap_raw in 1u16..=32,
+            g_raw in 1u16..=32,
+        ) {
+            let checked = (|| -> Option<()> {
+                let cap = CapabilityId::try_from_u16(cap_raw)?;
+                let g1 = GuardTag::try_from_u16(g_raw)?;
+                let g2 = GuardTag::try_from_u16(if g_raw == 1 { 2 } else { 1 })?;
+
+                // Root net: p1 --t1--> [p2 (interior), p3 (exit), p4 (terminal)],
+                //           p2 --t2(guarded g2)--> p3.
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let t1 = TransitionId::const_new::<1>();
+                let t2 = TransitionId::const_new::<2>();
+                let tr1 = Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3, p4],
+                    cap,
+                )
+                .ok()?;
+                let tr2 = Transition::try_atomic(
+                    t2,
+                    vec![InputPort::dependency(p2, Some(g2))],
+                    vec![p3],
+                    cap,
+                )
+                .ok()?;
+                let root_net = PetriNet::try_new(vec![p1, p2, p3, p4], vec![tr1, tr2]).ok()?;
+                let root_wf = WorkflowNet::try_new(root_net, p1, p3, vec![p4]).ok()?;
+
+                // Child workflow with a fork into two branches converging onto a shared transition
+                // so that firing that transition twice inside a Continuation triggers BOTH a
+                // Continuation-owned Structural splice AND a nested Isolated Continuation(1)!
+                let cp1 = PlaceId::const_new::<10>();
+                let cp2 = PlaceId::const_new::<11>();
+                let cp3 = PlaceId::const_new::<12>();
+                let cp4 = PlaceId::const_new::<13>();
+                let cp5 = PlaceId::const_new::<14>();
+                let cp_guard = PlaceId::const_new::<15>();
+                let cp_term = PlaceId::const_new::<16>();
+                let ct_fork = TransitionId::const_new::<10>();
+                let ct_a = TransitionId::const_new::<11>();
+                let ct_b = TransitionId::const_new::<12>();
+                let ct_target = TransitionId::const_new::<13>();
+                let ct_guard_only = TransitionId::const_new::<14>();
+                let c_net = PetriNet::try_new(
+                    vec![cp1, cp2, cp3, cp4, cp5, cp_guard, cp_term],
+                    vec![
+                        Transition::try_atomic(
+                            ct_fork,
+                            vec![InputPort::dependency(cp1, None)],
+                            vec![cp2, cp3, cp_guard],
+                            cap,
+                        )
+                        .ok()?,
+                        Transition::try_atomic(
+                            ct_a,
+                            vec![InputPort::dependency(cp2, None)],
+                            vec![cp4],
+                            cap,
+                        )
+                        .ok()?,
+                        Transition::try_atomic(
+                            ct_b,
+                            vec![InputPort::dependency(cp3, None)],
+                            vec![cp4],
+                            cap,
+                        )
+                        .ok()?,
+                        Transition::try_atomic(
+                            ct_target,
+                            vec![InputPort::dependency(cp4, None)],
+                            vec![cp5],
+                            cap,
+                        )
+                        .ok()?,
+                        Transition::try_atomic(
+                            ct_guard_only,
+                            vec![InputPort::dependency(cp_guard, Some(g2))],
+                            vec![cp_term],
+                            cap,
+                        )
+                        .ok()?,
+                    ],
+                )
+                .ok()?;
+                let cont_wf_res = WorkflowNet::try_new(c_net, cp1, cp5, vec![cp_term]);
+                assert!(cont_wf_res.is_ok(), "cont_wf failed: {cont_wf_res:?}");
+                let cont_wf = cont_wf_res.ok()?;
+
+                // Two-step leaf expansion (entry -> mid -> exit) so interior place != exit is hit.
+                let lp1 = PlaceId::const_new::<20>();
+                let lp2 = PlaceId::const_new::<21>();
+                let lp3 = PlaceId::const_new::<22>();
+                let lt1 = TransitionId::const_new::<20>();
+                let lt2 = TransitionId::const_new::<21>();
+                let leaf_net = PetriNet::try_new(
+                    vec![lp1, lp2, lp3],
+                    vec![
+                        Transition::try_atomic(
+                            lt1,
+                            vec![InputPort::dependency(lp1, None)],
+                            vec![lp2],
+                            cap,
+                        )
+                        .ok()?,
+                        Transition::try_atomic(
+                            lt2,
+                            vec![InputPort::dependency(lp2, None)],
+                            vec![lp3],
+                            cap,
+                        )
+                        .ok()?,
+                    ],
+                )
+                .ok()?;
+                let leaf_wf = WorkflowNet::try_new(leaf_net, lp1, lp3, Vec::new()).ok()?;
+
+                let mut seq = 1u64;
+                let mut next_ev = || -> Option<EventId> {
+                    let id = EventId::try_new(1, seq).ok()?;
+                    seq += 1;
+                    Some(id)
+                };
+                let mut job_seq = 1u64;
+                let mut next_job = || -> Option<JobId> {
+                    let id = JobId::try_from_u64(job_seq)?;
+                    job_seq += 1;
+                    Some(id)
+                };
+                let mut ctx_seq = 1u64;
+                let mut next_ctx = || -> Option<ContextId> {
+                    let id = ContextId::try_from_u64(ctx_seq)?;
+                    ctx_seq += 1;
+                    Some(id)
+                };
+
+                let mut state = ExecutionState::new();
+                let s1 = SessionId::const_new::<1>();
+                let s2 = SessionId::const_new::<2>();
+                let c1 = next_ctx()?;
+                let c2 = next_ctx()?;
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: root_wf.clone(),
+                                initial_context_id: c1,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::StartSession {
+                                session: s2,
+                                workflow: root_wf,
+                                initial_context_id: c2,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+
+                // Helper to fire a ready transition and report success (with optional expansion).
+                let run_ready = |st: &mut ExecutionState,
+                                 next_ev: &mut dyn FnMut() -> Option<EventId>,
+                                 next_job: &mut dyn FnMut() -> Option<JobId>,
+                                 next_ctx: &mut dyn FnMut() -> Option<ContextId>,
+                                 ready: ReadyTransition,
+                                 expansion: Option<WorkflowNet<CapabilityId, GuardTag>>|
+                 -> Option<EventId> {
+                    let j = next_job()?;
+                    let out_ctx = next_ctx()?;
+                    assert!(
+                        st.apply(Proposal::new(
+                            next_ev()?,
+                            Command::CreateJob {
+                                scope: ready.scope,
+                                job: j,
+                                transition: ready.transition,
+                                selected_indices: ready.selected_indices,
+                            },
+                        ))
+                        .is_ok()
+                    );
+                    assert!(
+                        st.apply(Proposal::new(
+                            next_ev()?,
+                            Command::SubmitJob {
+                                job: j,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                    );
+                    assert!(st.apply(Proposal::new(next_ev()?, Command::MarkRunning { job: j })).is_ok());
+                    let succ_ev = next_ev()?;
+                    assert!(
+                        st.apply(Proposal::new(
+                            succ_ev,
+                            Command::ReportSuccess {
+                                job: j,
+                                outcome: g1,
+                                output_context_id: out_ctx,
+                                proposed_expansion: expansion,
+                            },
+                        ))
+                        .is_ok()
+                    );
+                    Some(succ_ev)
+                };
+
+                // 1) Fire t1 for s1 -> Structural splice on Active (rev 2).
+                let ready_s1 = state
+                    .view()
+                    .ready_atomic_transitions()
+                    .into_iter()
+                    .find(|r| r.session_id == s1 && r.transition == t1)?;
+                let ev_sp1 = run_ready(
+                    &mut state,
+                    &mut next_ev,
+                    &mut next_job,
+                    &mut next_ctx,
+                    ready_s1,
+                    Some(leaf_wf.clone()),
+                )?;
+                // Error edges on AdmitSplice & splice_admissibility: unknown event, wrong scope, non-increasing rev.
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::AdmitSplice {
+                            scope: ROOT_SCOPE_ID,
+                            source_result_event: EventId::try_new(9, 9).ok()?,
+                            new_revision: RevisionId::const_new::<2>(),
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::PendingExpansionNotFound { .. }))
+                ));
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::AdmitSplice {
+                            scope: ROOT_SCOPE_ID,
+                            source_result_event: ev_sp1,
+                            new_revision: INITIAL_REVISION_ID,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::RevisionNotStrictlyIncreasing { .. }))
+                ));
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::AdmitSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: ev_sp1,
+                                new_revision: RevisionId::const_new::<2>(),
+                            },
+                        ))
+                        .is_ok()
+                );
+
+                // 2) Fire t1 for s2 -> Isolated splice creating Continuation(0) (rev 3).
+                let ready_s2_opt = state
+                    .view()
+                    .ready_atomic_transitions()
+                    .into_iter()
+                    .find(|r| r.session_id == s2 && r.transition == t1);
+                assert!(ready_s2_opt.is_some(), "ready_s2 none");
+                let ready_s2 = ready_s2_opt?;
+                let ev_sp2 = run_ready(
+                    &mut state,
+                    &mut next_ev,
+                    &mut next_job,
+                    &mut next_ctx,
+                    ready_s2,
+                    Some(cont_wf),
+                )?;
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::AdmitSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: ev_sp2,
+                                new_revision: RevisionId::const_new::<3>(),
+                            },
+                        ))
+                        .is_ok()
+                );
+
+                // Inside Continuation(0): run ct_fork (puts tokens on cp2, cp3, cp_guard).
+                let r_fork_opt = state
+                    .view()
+                    .ready_atomic_transitions()
+                    .into_iter()
+                    .find(|r| r.session_id == s2);
+                assert!(r_fork_opt.is_some(), "r_fork none");
+                let r_fork = r_fork_opt?;
+                let _ = run_ready(&mut state, &mut next_ev, &mut next_job, &mut next_ctx, r_fork, None)?;
+                // cp_guard now holds an unmatched guarded token (tag g1 != guard g2) inside Continuation(0)!
+                assert_ne!(state.view().unmatched_guarded_tokens().len(), 0);
+
+                // Run BOTH branches (ct_a and ct_b) inside Continuation(0) so two tokens arrive on cp4 for ct_target.
+                let branch_transitions: Vec<TransitionId> = state
+                    .view()
+                    .ready_atomic_transitions()
+                    .into_iter()
+                    .filter(|r| r.session_id == s2)
+                    .map(|r| r.transition)
+                    .collect();
+                assert_eq!(branch_transitions.len(), 2);
+                for tr_id in branch_transitions {
+                    let r_branch = state
+                        .view()
+                        .ready_atomic_transitions()
+                        .into_iter()
+                        .find(|r| r.session_id == s2 && r.transition == tr_id)?;
+                    let _ =
+                        run_ready(&mut state, &mut next_ev, &mut next_job, &mut next_ctx, r_branch, None)?;
+                }
+
+                // 3) First firing of ct_target in Continuation(0) -> Structural splice on Continuation(0) (rev 4)!
+                let r_target1_opt = state
+                    .view()
+                    .ready_atomic_transitions()
+                    .into_iter()
+                    .find(|r| r.session_id == s2);
+                assert!(r_target1_opt.is_some(), "r_target1 none");
+                let r_target1 = r_target1_opt?;
+                let ev_sp3 = run_ready(
+                    &mut state,
+                    &mut next_ev,
+                    &mut next_job,
+                    &mut next_ctx,
+                    r_target1.clone(),
+                    Some(leaf_wf.clone()),
+                )?;
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::AdmitSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: ev_sp3,
+                                new_revision: RevisionId::const_new::<4>(),
+                            },
+                        ))
+                        .is_ok()
+                );
+
+                // 4) Second firing of ct_target in Continuation(0) -> Isolated splice creating nested Continuation(1) (rev 5)!
+                let r_target2_opt = state
+                    .view()
+                    .ready_atomic_transitions()
+                    .into_iter()
+                    .find(|r| r.session_id == s2 && r.transition == r_target1.transition);
+                assert!(r_target2_opt.is_some(), "r_target2 none: ready={:?}", state.view().ready_atomic_transitions());
+                let r_target2 = r_target2_opt?;
+                let ev_sp4 = run_ready(
+                    &mut state,
+                    &mut next_ev,
+                    &mut next_job,
+                    &mut next_ctx,
+                    r_target2,
+                    Some(leaf_wf),
+                )?;
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::AdmitSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: ev_sp4,
+                                new_revision: RevisionId::const_new::<5>(),
+                            },
+                        ))
+                        .is_ok()
+                );
+
+                // Drain ALL ready transitions across Continuation(1), Continuation(0), and Active!
+                // This executes interior continuation emission + nested Continuation(1) exit ->
+                // Continuation(0) exit -> Active [p2 (Interior), p3 (Exit), p4 (Terminal)]!
+                while let Some(ready) = state
+                    .view()
+                    .ready_atomic_transitions()
+                    .into_iter()
+                    .find(|r| r.session_id == s2)
+                {
+                    let _ = run_ready(&mut state, &mut next_ev, &mut next_job, &mut next_ctx, ready, None)?;
+                }
+                assert!(state.view().is_session_exited(s2));
+
+                // Full replay of all nested continuation splices and exits must match!
+                let replayed_res = ExecutionState::replay(state.event_log().accepted());
+                assert!(replayed_res.is_ok(), "replayed failed: {replayed_res:?}");
+                let replayed = replayed_res.ok()?;
+                assert_eq!(replayed.view().highest_revision(), state.view().highest_revision());
+                assert!(replayed.view().is_session_exited(s2));
+
+                // Part B: Inadmissible splice (Terminal target with child exit in-degree 2) -> RejectSplice + Replay!
+                let p_term_b = PlaceId::const_new::<4>();
+                let net_inad = PetriNet::try_new(
+                    vec![p1, p3, p_term_b],
+                    vec![
+                        Transition::try_atomic(
+                            t1,
+                            vec![InputPort::dependency(p1, None)],
+                            vec![p3, p_term_b],
+                            cap,
+                        )
+                        .ok()?,
+                    ],
+                )
+                .ok()?;
+                let wf_max_res = WorkflowNet::try_new(net_inad, p1, p3, vec![p_term_b]);
+                assert!(wf_max_res.is_ok(), "wf_max failed: {wf_max_res:?}");
+                let wf_max = wf_max_res.ok()?;
+                let child_simple = atomic_wf(cap_raw)?;
+                let child_indeg2_net = PetriNet::try_new(
+                    vec![p1, p3],
+                    vec![
+                        Transition::try_atomic(
+                            t1,
+                            vec![InputPort::dependency(p1, Some(g1))],
+                            vec![p3],
+                            cap,
+                        )
+                        .ok()?,
+                        Transition::try_atomic(
+                            t2,
+                            vec![InputPort::dependency(p1, Some(g2))],
+                            vec![p3],
+                            cap,
+                        )
+                        .ok()?,
+                    ],
+                );
+                assert!(child_indeg2_net.is_ok(), "child_indeg2_net failed: {child_indeg2_net:?}");
+                let child_indeg2_res = WorkflowNet::try_new(
+                    child_indeg2_net.ok()?,
+                    p1,
+                    p3,
+                    Vec::new(),
+                );
+                assert!(child_indeg2_res.is_ok(), "child_indeg2 failed: {child_indeg2_res:?}");
+                let child_indeg2 = child_indeg2_res.ok()?;
+                let mut st_inad = ExecutionState::new();
+                let mut seq2 = 1u64;
+                let mut ev2 = || EventId::try_new(2, { let s = seq2; seq2 += 1; s }).ok();
+                assert!(
+                    st_inad
+                        .apply(Proposal::new(
+                            ev2()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf_max,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                let j_inad = JobId::const_new::<1>();
+                assert!(
+                    st_inad
+                        .apply(Proposal::new(
+                            ev2()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j_inad,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_inad
+                        .apply(Proposal::new(
+                            ev2()?,
+                            Command::SubmitJob {
+                                job: j_inad,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(st_inad.apply(Proposal::new(ev2()?, Command::MarkRunning { job: j_inad })).is_ok());
+                let inad_ev = ev2()?;
+                assert!(
+                    st_inad
+                        .apply(Proposal::new(
+                            inad_ev,
+                            Command::ReportSuccess {
+                                job: j_inad,
+                                outcome: g1,
+                                output_context_id: ContextId::const_new::<2>(),
+                                proposed_expansion: Some(child_indeg2),
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(
+                    st_inad.view().pending_splice_admissibility(ROOT_SCOPE_ID, inad_ev),
+                    Some(SpliceAdmissibility::Inadmissible)
+                );
+                assert!(matches!(
+                    st_inad.apply(Proposal::new(
+                        ev2()?,
+                        Command::AdmitSplice {
+                            scope: ROOT_SCOPE_ID,
+                            source_result_event: inad_ev,
+                            new_revision: RevisionId::const_new::<2>(),
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                assert!(
+                    st_inad
+                        .apply(Proposal::new(
+                            ev2()?,
+                            Command::RejectSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: inad_ev,
+                            },
+                        ))
+                        .is_ok()
+                );
+                let rep_inad_res = ExecutionState::replay(st_inad.event_log().accepted());
+                assert!(rep_inad_res.is_ok(), "rep_inad failed: {rep_inad_res:?}");
+                let rep_inad = rep_inad_res.ok()?;
+                assert_eq!(rep_inad.view().pending_expansions().len(), 0);
+
+                // Part C: RevisionSpaceExhausted via RevisionId::MAX + wrong-scope expansion checks.
+                let wf_two = {
+                    let tr_a = Transition::try_atomic(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        cap,
+                    )
+                    .ok()?;
+                    let tr_comp = Transition::try_composite(
+                        t2,
+                        vec![InputPort::dependency(p2, None)],
+                        vec![p3],
+                        child_simple.clone(),
+                    )
+                    .ok()?;
+                    let n = PetriNet::try_new(vec![p1, p2, p3], vec![tr_a, tr_comp]);
+                    assert!(n.is_ok(), "wf_two net failed: {n:?}");
+                    let wf2 = WorkflowNet::try_new(n.ok()?, p1, p3, Vec::new());
+                    assert!(wf2.is_ok(), "wf_two failed: {wf2:?}");
+                    wf2.ok()?
+                };
+                let mut st_rev = ExecutionState::new();
+                let mut seq3 = 1u64;
+                let mut ev3 = || EventId::try_new(3, { let s = seq3; seq3 += 1; s }).ok();
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf_two.clone(),
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::StartSession {
+                                session: s2,
+                                workflow: wf_two,
+                                initial_context_id: ContextId::const_new::<2>(),
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                // Fire s1's t1 with expansion, admit at RevisionId::MAX!
+                let j_a = JobId::const_new::<1>();
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j_a,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::SubmitJob {
+                                job: j_a,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(st_rev.apply(Proposal::new(ev3()?, Command::MarkRunning { job: j_a })).is_ok());
+                let sp_a = ev3()?;
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            sp_a,
+                            Command::ReportSuccess {
+                                job: j_a,
+                                outcome: g1,
+                                output_context_id: ContextId::const_new::<3>(),
+                                proposed_expansion: Some(child_simple.clone()),
+                            },
+                        ))
+                        .is_ok()
+                );
+                // Also fire s2's t1 -> EnterComposite on child_scope 2 so a second scope exists!
+                let j_b = JobId::const_new::<2>();
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j_b,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::SubmitJob {
+                                job: j_b,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(st_rev.apply(Proposal::new(ev3()?, Command::MarkRunning { job: j_b })).is_ok());
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::ReportSuccess {
+                                job: j_b,
+                                outcome: g1,
+                                output_context_id: ContextId::const_new::<4>(),
+                                proposed_expansion: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                let child_sc = ScopeInstanceId::const_new::<2>();
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: child_sc,
+                                transition: t2,
+                                selected_indices: vec![0],
+                                entry_context_id: ContextId::const_new::<4>(),
+                            },
+                        ))
+                        .is_ok()
+                );
+                // Pending expansion belongs to ROOT_SCOPE_ID, NOT child_sc:
+                assert_eq!(st_rev.view().pending_splice_admissibility(child_sc, sp_a), None);
+                assert!(matches!(
+                    st_rev.apply(Proposal::new(
+                        ev3()?,
+                        Command::AdmitSplice {
+                            scope: child_sc,
+                            source_result_event: sp_a,
+                            new_revision: RevisionId::const_new::<2>(),
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::PendingExpansionNotFound { .. }))
+                ));
+                assert!(matches!(
+                    st_rev.apply(Proposal::new(
+                        ev3()?,
+                        Command::RejectSplice { scope: child_sc, source_result_event: sp_a },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::PendingExpansionNotFound { .. }))
+                ));
+                // Now admit sp_a at RevisionId::MAX!
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::AdmitSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: sp_a,
+                                new_revision: RevisionId::MAX,
+                            },
+                        ))
+                        .is_ok()
+                );
+                // Propose a splice inside child_sc; revision space is now exhausted!
+                let j_c = JobId::const_new::<3>();
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::CreateJob {
+                                scope: child_sc,
+                                job: j_c,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::SubmitJob {
+                                job: j_c,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(st_rev.apply(Proposal::new(ev3()?, Command::MarkRunning { job: j_c })).is_ok());
+                let sp_exhaust = ev3()?;
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            sp_exhaust,
+                            Command::ReportSuccess {
+                                job: j_c,
+                                outcome: g1,
+                                output_context_id: ContextId::const_new::<5>(),
+                                proposed_expansion: Some(child_simple),
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_rev
+                        .apply(Proposal::new(
+                            ev3()?,
+                            Command::RejectSplice {
+                                scope: child_sc,
+                                source_result_event: sp_exhaust,
+                            },
+                        ))
+                        .is_ok()
+                );
+                let rep_rev_res = ExecutionState::replay(st_rev.event_log().accepted());
+                assert!(rep_rev_res.is_ok(), "rep_rev failed: {rep_rev_res:?}");
+                let rep_rev = rep_rev_res.ok()?;
+                assert_eq!(rep_rev.view().highest_revision(), RevisionId::MAX);
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn context_verification_fan_in_provenance_fallback_and_cross_session_mix_fail_closed(
+            seed_val in 1u8..=50,
+            use_record_too_large in any::<bool>(),
+        ) {
+            let checked = (|| -> Option<()> {
+                let cap = CapabilityId::const_new::<1>();
+                let g1 = GuardTag::const_new::<1>();
+                let s1 = SessionId::const_new::<1>();
+                let s2 = SessionId::const_new::<2>();
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let p5 = PlaceId::const_new::<5>();
+                let t_fork = TransitionId::const_new::<1>();
+                let t_left = TransitionId::const_new::<2>();
+                let t_right = TransitionId::const_new::<3>();
+                let t_comp = TransitionId::const_new::<4>();
+
+                let child_wf = atomic_wf(1)?;
+                let p6 = PlaceId::const_new::<6>();
+                let wf_net = PetriNet::try_new(
+                    vec![p1, p2, p3, p4, p5, p6],
+                    vec![
+                        Transition::try_atomic(
+                            t_fork,
+                            vec![InputPort::dependency(p1, None)],
+                            vec![p2, p3],
+                            cap,
+                        )
+                        .ok()?,
+                        Transition::try_atomic(
+                            t_left,
+                            vec![InputPort::dependency(p2, None)],
+                            vec![p4],
+                            cap,
+                        )
+                        .ok()?,
+                        Transition::try_atomic(
+                            t_right,
+                            vec![InputPort::dependency(p3, None)],
+                            vec![p5],
+                            cap,
+                        )
+                        .ok()?,
+                        Transition::try_composite(
+                            t_comp,
+                            vec![
+                                InputPort::dependency(p4, None),
+                                InputPort::dependency(p5, None),
+                            ],
+                            vec![p6],
+                            child_wf,
+                        )
+                        .ok()?,
+                    ],
+                )
+                .ok()?;
+                let wf = WorkflowNet::try_new(wf_net, p1, p6, Vec::new()).ok()?;
+
+                let mut store = ContextStore::<u8>::new();
+                let c_root = store.intern(Context::try_new(vec![seed_val]).ok()?).ok()?;
+                let c_upd = store.intern(Context::try_new(vec![seed_val, seed_val.wrapping_add(1)]).ok()?).ok()?;
+                let c_non_mono = store.intern(Context::try_new(vec![seed_val.wrapping_add(99)]).ok()?).ok()?;
+                let c_fork = store.intern(Context::try_new(vec![seed_val, 10]).ok()?).ok()?;
+                let c_left = store.intern(Context::try_new(vec![seed_val, 10, 20]).ok()?).ok()?;
+                let c_right = store.intern(Context::try_new(vec![seed_val, 10, 30]).ok()?).ok()?;
+                let c_joined = store.intern(Context::try_new(vec![seed_val, 10, 20, 30]).ok()?).ok()?;
+                let c_missing = ContextId::const_new::<999>();
+
+                let mut seq = 1u64;
+                let mut next_ev = || EventId::try_new(1, { let s = seq; seq += 1; s }).ok();
+
+                let mut state = ExecutionState::new();
+                // refusal_with_contexts returns None for valid StartSession and Some(MissingContext) for missing ctx.
+                assert_eq!(
+                    state.refusal_with_contexts(
+                        EventId::try_new(9, 1).ok()?,
+                        Command::StartSession {
+                            session: s1,
+                            workflow: wf.clone(),
+                            initial_context_id: c_root,
+                            entry_outcome: g1,
+                            run_salt: None,
+                        },
+                        &store,
+                    ),
+                    None
+                );
+                assert!(matches!(
+                    state.refusal_with_contexts(
+                        EventId::try_new(9, 2).ok()?,
+                        Command::StartSession {
+                            session: s1,
+                            workflow: wf.clone(),
+                            initial_context_id: c_missing,
+                            entry_outcome: g1,
+                            run_salt: None,
+                        },
+                        &store,
+                    ),
+                    Some(KernelError::MissingContext(_))
+                ));
+
+                assert!(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(
+                                next_ev()?,
+                                Command::StartSession {
+                                    session: s1,
+                                    workflow: wf.clone(),
+                                    initial_context_id: c_root,
+                                    entry_outcome: g1,
+                                    run_salt: None,
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+
+                // UpdateSessionContext with contexts: missing prev, missing next, non-monotonic, valid!
+                let empty_store = ContextStore::<u8>::new();
+                assert!(matches!(
+                    state.apply_with_contexts(
+                        Proposal::new(
+                            next_ev()?,
+                            Command::UpdateSessionContext { session: s1, context_id: c_upd },
+                        ),
+                        &empty_store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
+                ));
+                assert!(matches!(
+                    state.apply_with_contexts(
+                        Proposal::new(
+                            next_ev()?,
+                            Command::UpdateSessionContext { session: s1, context_id: c_missing },
+                        ),
+                        &store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
+                ));
+                assert!(matches!(
+                    state.apply_with_contexts(
+                        Proposal::new(
+                            next_ev()?,
+                            Command::UpdateSessionContext { session: s1, context_id: c_non_mono },
+                        ),
+                        &store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::SessionContextNotMonotonic { .. }))
+                ));
+                assert!(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(
+                                next_ev()?,
+                                Command::UpdateSessionContext { session: s1, context_id: c_upd },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+
+                // Run t_fork -> t_left + t_right (also test ReportSuccess with missing output_context_id).
+                let j_fork = JobId::const_new::<1>();
+                assert!(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(
+                                next_ev()?,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: j_fork,
+                                    transition: t_fork,
+                                    selected_indices: vec![0],
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(
+                                next_ev()?,
+                                Command::SubmitJob {
+                                    job: j_fork,
+                                    deadline_epoch_ms: None,
+                                    producer_descriptor_id: None,
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(next_ev()?, Command::MarkRunning { job: j_fork }),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(matches!(
+                    state.apply_with_contexts(
+                        Proposal::new(
+                            next_ev()?,
+                            Command::ReportSuccess {
+                                job: j_fork,
+                                outcome: g1,
+                                output_context_id: c_missing,
+                                proposed_expansion: None,
+                            },
+                        ),
+                        &store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
+                ));
+                assert!(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(
+                                next_ev()?,
+                                Command::ReportSuccess {
+                                    job: j_fork,
+                                    outcome: g1,
+                                    output_context_id: c_fork,
+                                    proposed_expansion: None,
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+
+                for (j_id, tr_id, out_c) in [
+                    (JobId::const_new::<2>(), t_left, c_left),
+                    (JobId::const_new::<3>(), t_right, c_right),
+                ] {
+                    assert!(
+                        state
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    next_ev()?,
+                                    Command::CreateJob {
+                                        scope: ROOT_SCOPE_ID,
+                                        job: j_id,
+                                        transition: tr_id,
+                                        selected_indices: vec![0],
+                                    },
+                                ),
+                                &store,
+                            )
+                            .is_ok()
+                    );
+                    assert!(
+                        state
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    next_ev()?,
+                                    Command::SubmitJob {
+                                        job: j_id,
+                                        deadline_epoch_ms: None,
+                                        producer_descriptor_id: None,
+                                    },
+                                ),
+                                &store,
+                            )
+                            .is_ok()
+                    );
+                    assert!(
+                        state
+                            .apply_with_contexts(
+                                Proposal::new(next_ev()?, Command::MarkRunning { job: j_id }),
+                                &store,
+                            )
+                            .is_ok()
+                    );
+                    assert!(
+                        state
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    next_ev()?,
+                                    Command::ReportSuccess {
+                                        job: j_id,
+                                        outcome: g1,
+                                        output_context_id: out_c,
+                                        proposed_expansion: None,
+                                    },
+                                ),
+                                &store,
+                            )
+                            .is_ok()
+                    );
+                }
+
+                // Now p4 and p5 hold tokens for 2-port composite t_comp!
+                // Test EnterComposite error edges: missing entry ctx, duplicate child scope, atomic tr.
+                assert!(matches!(
+                    state.apply_with_contexts(
+                        Proposal::new(
+                            next_ev()?,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: ScopeInstanceId::const_new::<2>(),
+                                transition: t_comp,
+                                selected_indices: vec![0, 0],
+                                entry_context_id: c_missing,
+                            },
+                        ),
+                        &store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
+                ));
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::EnterComposite {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope: ROOT_SCOPE_ID,
+                            transition: t_comp,
+                            selected_indices: vec![0, 0],
+                            entry_context_id: c_joined,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::ScopeAlreadyExists(_)))
+                ));
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::EnterComposite {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            transition: t_fork,
+                            selected_indices: vec![0],
+                            entry_context_id: c_joined,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                // Test RejectCompositeEntry with contexts:
+                // ContextLimitExceeded when join fits -> CompositeEntryStillAdmissible;
+                // missing context -> MissingContext; RecordTooLarge with missing -> MissingContext.
+                assert!(matches!(
+                    state.apply_with_contexts(
+                        Proposal::new(
+                            next_ev()?,
+                            Command::RejectCompositeEntry {
+                                parent_scope: ROOT_SCOPE_ID,
+                                transition: t_comp,
+                                selected_indices: vec![0, 0],
+                                reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                            },
+                        ),
+                        &store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::CompositeEntryStillAdmissible { .. }))
+                ));
+                assert!(matches!(
+                    state.apply_with_contexts(
+                        Proposal::new(
+                            next_ev()?,
+                            Command::RejectCompositeEntry {
+                                parent_scope: ROOT_SCOPE_ID,
+                                transition: t_comp,
+                                selected_indices: vec![0, 0],
+                                reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                            },
+                        ),
+                        &empty_store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
+                ));
+                assert!(matches!(
+                    state.apply_with_contexts(
+                        Proposal::new(
+                            next_ev()?,
+                            Command::RejectCompositeEntry {
+                                parent_scope: ROOT_SCOPE_ID,
+                                transition: t_comp,
+                                selected_indices: vec![0, 0],
+                                reason: CompositeEntryRejectionReason::RecordTooLarge,
+                            },
+                        ),
+                        &empty_store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
+                ));
+                if use_record_too_large {
+                    assert!(
+                        state
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    next_ev()?,
+                                    Command::RejectCompositeEntry {
+                                        parent_scope: ROOT_SCOPE_ID,
+                                        transition: t_comp,
+                                        selected_indices: vec![0, 0],
+                                        reason: CompositeEntryRejectionReason::RecordTooLarge,
+                                    },
+                                ),
+                                &store,
+                            )
+                            .is_ok()
+                    );
+                } else {
+                    // EnterComposite on 2-port diamond fan-in via unchecked replay + derive_composite_entry_input!
+                    let unchecked = ExecutionState::replay(state.event_log().accepted()).ok()?;
+                    let ready_c = unchecked.view().ready_composite_entries();
+                    assert_eq!(ready_c.len(), 1);
+                    let derived = unchecked.view().derive_composite_entry_input(&ready_c[0], &store).ok()?;
+                    assert_eq!(derived.context.items(), &[seed_val, 10, 20, 30]);
+
+                    // Provenance fallback: tampered store where c_left does NOT start with c_fork!
+                    let mut bad_store = ContextStore::<u8>::new();
+                    let _ = bad_store.intern(Context::try_new(vec![seed_val]).ok()?);
+                    let _ = bad_store.intern(Context::try_new(vec![seed_val, 10]).ok()?);
+                    let _ = bad_store.intern(Context::try_new(vec![seed_val, 99, 20]).ok()?);
+                    let _ = bad_store.intern(Context::try_new(vec![seed_val, 10, 30]).ok()?);
+                    // Build a state with tampered c_left via unchecked apply so lineage points to non-monotonic c_left.
+                    let mut lin = BTreeMap::new();
+                    let e_r = EventId::try_new(7, 1).ok()?;
+                    let e_a = EventId::try_new(7, 2).ok()?;
+                    let e_b = EventId::try_new(7, 3).ok()?;
+                    let e_pass = EventId::try_new(7, 4).ok()?;
+                    let e_unk = EventId::try_new(7, 99).ok()?;
+                    drop(lin.insert(
+                        e_r,
+                        TokenLineage {
+                            context_id: c_fork,
+                            dep_origins: Vec::new(),
+                            is_passthrough: false,
+                            verified_contributions: None,
+                        },
+                    ));
+                    drop(lin.insert(
+                        e_a,
+                        TokenLineage {
+                            context_id: c_non_mono,
+                            dep_origins: vec![e_r],
+                            is_passthrough: false,
+                            verified_contributions: None,
+                        },
+                    ));
+                    drop(lin.insert(
+                        e_b,
+                        TokenLineage {
+                            context_id: c_right,
+                            dep_origins: vec![e_r],
+                            is_passthrough: false,
+                            verified_contributions: None,
+                        },
+                    ));
+                    drop(lin.insert(
+                        e_pass,
+                        TokenLineage {
+                            context_id: c_left,
+                            dep_origins: vec![e_r],
+                            is_passthrough: true,
+                            verified_contributions: None,
+                        },
+                    ));
+                    // Unknown root -> Ok(None).
+                    assert_eq!(try_provenance_join_slices(&[e_unk], &lin, &store).ok()?, None);
+                    // Non-monotonic child -> Ok(None) (triggers common_prefix_len fallback!).
+                    assert_eq!(try_provenance_join_slices(&[e_a, e_b], &lin, &store).ok()?, None);
+                    // Passthrough node with extra items -> Ok(None).
+                    assert_eq!(try_provenance_join_slices(&[e_pass, e_b], &lin, &store).ok()?, None);
+
+                    // Also trigger common_prefix_len fallback directly through ExecutionState::join_dependency_contexts!
+                    let mut st_fb = ExecutionState::new();
+                    let mut fseq = 1u64;
+                    let mut fev = || EventId::try_new(8, { let s = fseq; fseq += 1; s }).ok();
+                    assert!(
+                        st_fb
+                            .apply(Proposal::new(
+                                fev()?,
+                                Command::StartSession {
+                                    session: s1,
+                                    workflow: wf.clone(),
+                                    initial_context_id: c_root,
+                                    entry_outcome: g1,
+                                    run_salt: None,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    for (j_id, tr_id, out_c) in [
+                        (JobId::const_new::<1>(), t_fork, c_fork),
+                        (JobId::const_new::<2>(), t_left, c_non_mono),
+                        (JobId::const_new::<3>(), t_right, c_right),
+                    ] {
+                        assert!(
+                            st_fb
+                                .apply(Proposal::new(
+                                    fev()?,
+                                    Command::CreateJob {
+                                        scope: ROOT_SCOPE_ID,
+                                        job: j_id,
+                                        transition: tr_id,
+                                        selected_indices: vec![0],
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert!(
+                            st_fb
+                                .apply(Proposal::new(
+                                    fev()?,
+                                    Command::SubmitJob {
+                                        job: j_id,
+                                        deadline_epoch_ms: None,
+                                        producer_descriptor_id: None,
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                        assert!(st_fb.apply(Proposal::new(fev()?, Command::MarkRunning { job: j_id })).is_ok());
+                        assert!(
+                            st_fb
+                                .apply(Proposal::new(
+                                    fev()?,
+                                    Command::ReportSuccess {
+                                        job: j_id,
+                                        outcome: g1,
+                                        output_context_id: out_c,
+                                        proposed_expansion: None,
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                    }
+                    let rc_fb = st_fb.view().ready_composite_entries();
+                    let derived_fb = st_fb.view().derive_composite_entry_input(&rc_fb[0], &store).ok()?;
+                    assert_ne!(derived_fb.context.items().len(), 0);
+                }
+
+                // 2-port fan-in ContextLimitExceeded + provenance join overflow (> MAX_CONTEXT_ITEMS)!
+                let half_plus = (MAX_CONTEXT_ITEMS / 2) + 1;
+                let mut big_store = ContextStore::<u8>::new();
+                let cb_root = big_store.intern(Context::try_new(vec![0u8]).ok()?).ok()?;
+                let mut left_items = vec![0u8];
+                left_items.extend(std::iter::repeat_n(1u8, half_plus));
+                let mut right_items = vec![0u8];
+                right_items.extend(std::iter::repeat_n(2u8, half_plus));
+                let cb_left = big_store.intern(Context::try_new(left_items).ok()?).ok()?;
+                let cb_right = big_store.intern(Context::try_new(right_items).ok()?).ok()?;
+                let mut st_big = ExecutionState::new();
+                let mut bseq = 1u64;
+                let mut bev = || EventId::try_new(6, { let s = bseq; bseq += 1; s }).ok();
+                assert!(
+                    st_big
+                        .apply(Proposal::new(
+                            bev()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf.clone(),
+                                initial_context_id: cb_root,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                for (j_id, tr_id, out_c) in [
+                    (JobId::const_new::<1>(), t_fork, cb_root),
+                    (JobId::const_new::<2>(), t_left, cb_left),
+                    (JobId::const_new::<3>(), t_right, cb_right),
+                ] {
+                    assert!(
+                        st_big
+                            .apply(Proposal::new(
+                                bev()?,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: j_id,
+                                    transition: tr_id,
+                                    selected_indices: vec![0],
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(
+                        st_big
+                            .apply(Proposal::new(
+                                bev()?,
+                                Command::SubmitJob {
+                                    job: j_id,
+                                    deadline_epoch_ms: None,
+                                    producer_descriptor_id: None,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(st_big.apply(Proposal::new(bev()?, Command::MarkRunning { job: j_id })).is_ok());
+                    assert!(
+                        st_big
+                            .apply(Proposal::new(
+                                bev()?,
+                                Command::ReportSuccess {
+                                    job: j_id,
+                                    outcome: g1,
+                                    output_context_id: out_c,
+                                    proposed_expansion: None,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                }
+                assert!(
+                    st_big
+                        .apply_with_contexts(
+                            Proposal::new(
+                                bev()?,
+                                Command::RejectCompositeEntry {
+                                    parent_scope: ROOT_SCOPE_ID,
+                                    transition: t_comp,
+                                    selected_indices: vec![0, 0],
+                                    reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                                },
+                            ),
+                            &big_store,
+                        )
+                        .is_ok()
+                );
+
+                // Cross-session token mix on 2-port transition: s1 token + s2 token rejected!
+                let mix_net = PetriNet::try_new(
+                    vec![p1, p2],
+                    vec![
+                        Transition::try_atomic(
+                            t_fork,
+                            vec![InputPort::dependency(p1, None), InputPort::dependency(p1, None)],
+                            vec![p2],
+                            cap,
+                        )
+                        .ok()?,
+                    ],
+                )
+                .ok()?;
+                let mix_wf = WorkflowNet::try_new(mix_net, p1, p2, Vec::new()).ok()?;
+                let mut st_mix = ExecutionState::new();
+                assert!(
+                    st_mix
+                        .apply(Proposal::new(
+                            EventId::try_new(5, 1).ok()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: mix_wf.clone(),
+                                initial_context_id: c_root,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_mix
+                        .apply(Proposal::new(
+                            EventId::try_new(5, 2).ok()?,
+                            Command::StartSession {
+                                session: s2,
+                                workflow: mix_wf,
+                                initial_context_id: c_upd,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(matches!(
+                    st_mix.apply(Proposal::new(
+                        EventId::try_new(5, 3).ok()?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<1>(),
+                            transition: t_fork,
+                            selected_indices: vec![0, 1],
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::CrossSessionTokenMix { .. }))
+                ));
+
+                // EnterComposite context mismatch on 1-port composite (validate.rs:399-402).
+                let c_one_net = PetriNet::try_new(
+                    vec![p1, p2],
+                    vec![
+                        Transition::try_composite(
+                            t_comp,
+                            vec![InputPort::dependency(p1, None)],
+                            vec![p2],
+                            atomic_wf(1)?,
+                        )
+                        .ok()?,
+                    ],
+                )
+                .ok()?;
+                let c_one_wf = WorkflowNet::try_new(c_one_net, p1, p2, Vec::new()).ok()?;
+                let mut st_cm = ExecutionState::new();
+                assert!(
+                    st_cm
+                        .apply(Proposal::new(
+                            EventId::try_new(4, 1).ok()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: c_one_wf,
+                                initial_context_id: c_root,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(matches!(
+                    st_cm.apply(Proposal::new(
+                        EventId::try_new(4, 2).ok()?,
+                        Command::EnterComposite {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            transition: t_comp,
+                            selected_indices: vec![0],
+                            entry_context_id: c_upd,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::CompositeEntryContextMismatch { .. }))
+                ));
+
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn validation_bounds_limits_steering_rollup_and_forged_replay_fail_closed(
+            cap_raw in 1u16..=16,
+            g_raw in 1u16..=16,
+        ) {
+            let checked = (|| -> Option<()> {
+                let cap = CapabilityId::try_from_u16(cap_raw)?;
+                let g1 = GuardTag::try_from_u16(g_raw)?;
+                let g2 = GuardTag::try_from_u16(if g_raw == 1 { 2 } else { 1 })?;
+                let s1 = SessionId::const_new::<1>();
+                let s2 = SessionId::const_new::<2>();
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let t1 = TransitionId::const_new::<1>();
+                let t2 = TransitionId::const_new::<2>();
+                let t3 = TransitionId::const_new::<3>();
+
+                // Child workflow with atomic + unmatched guarded branch for scope_rollup & view tests.
+                let cp1 = PlaceId::const_new::<10>();
+                let cp2 = PlaceId::const_new::<11>();
+                let cp_g = PlaceId::const_new::<12>();
+                let ct1 = TransitionId::const_new::<10>();
+                let ct_g = TransitionId::const_new::<11>();
+                let child_wf = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![cp1, cp2, cp_g],
+                        vec![
+                            Transition::try_atomic(
+                                ct1,
+                                vec![InputPort::dependency(cp1, None)],
+                                vec![cp2, cp_g],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                ct_g,
+                                vec![InputPort::dependency(cp_g, Some(g2))],
+                                vec![cp2],
+                                cap,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    cp1,
+                    cp2,
+                    Vec::new(),
+                )
+                .ok()?;
+
+                let root_wf = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3],
+                        vec![
+                            Transition::try_atomic(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_composite(
+                                t2,
+                                vec![InputPort::dependency(p2, None)],
+                                vec![p3],
+                                child_wf,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p3,
+                    Vec::new(),
+                )
+                .ok()?;
+
+                let alt_wf = atomic_wf(cap_raw)?;
+                let mut seq = 1u64;
+                let mut next_ev = || EventId::try_new(1, { let s = seq; seq += 1; s }).ok();
+
+                let mut state = ExecutionState::new();
+                let c1 = ContextId::const_new::<1>();
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: root_wf.clone(),
+                                initial_context_id: c1,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                // StartSession rejections: duplicate session + workflow mismatch.
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::StartSession {
+                            session: s1,
+                            workflow: root_wf.clone(),
+                            initial_context_id: ContextId::const_new::<2>(),
+                            entry_outcome: g1,
+                            run_salt: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::SessionAlreadyStarted))
+                ));
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::StartSession {
+                            session: s2,
+                            workflow: alt_wf.clone(),
+                            initial_context_id: ContextId::const_new::<2>(),
+                            entry_outcome: g1,
+                            run_salt: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::SessionWorkflowMismatch { .. }))
+                ));
+
+                // CreateJob/RejectCompositeEntry/derive_composite_entry_input wrong transition kind.
+                let store = {
+                    let mut st = ContextStore::<u8>::new();
+                    let _ = st.intern(Context::try_new(vec![1u8]).ok()?);
+                    st
+                };
+                let ready_atom = state.view().ready_atomic_transitions();
+                assert!(matches!(
+                    state.view().derive_composite_entry_input(&ready_atom[0], &store),
+                    Err(KernelError::ExpectedCompositeTransition(_))
+                ));
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<99>(),
+                            transition: t2,
+                            selected_indices: vec![0],
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::RejectCompositeEntry {
+                            parent_scope: ROOT_SCOPE_ID,
+                            transition: t1,
+                            selected_indices: vec![0],
+                            reason: CompositeEntryRejectionReason::RecordTooLarge,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::ExpectedCompositeTransition(_)))
+                ));
+                // Also hit CreateJob ExpectedAtomicTransition when p2 has a token (below) and DuplicateJob.
+                let j1 = JobId::const_new::<1>();
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j1,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: t1,
+                            selected_indices: vec![0],
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::DuplicateJob(_)))
+                ));
+
+                // SubmitJob rejections: global pause, unknown job, invalid phase, and global guidance consumption.
+                assert!(state.apply(Proposal::new(next_ev()?, Command::PauseAdmissions)).is_ok());
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::SubmitJob {
+                            job: j1,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::AdmissionsPaused))
+                ));
+                assert!(state.apply(Proposal::new(next_ev()?, Command::ResumeAdmissions)).is_ok());
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::SubmitJob {
+                            job: JobId::const_new::<999>(),
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::UnknownJob(_)))
+                ));
+                // ReportSuccess on Created job -> InvalidPhaseTransition; UnknownJob -> UnknownJob.
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::ReportSuccess {
+                            job: JobId::const_new::<999>(),
+                            outcome: g1,
+                            output_context_id: c1,
+                            proposed_expansion: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::UnknownJob(_)))
+                ));
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::ReportSuccess {
+                            job: j1,
+                            outcome: g1,
+                            output_context_id: c1,
+                            proposed_expansion: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::InvalidPhaseTransition { .. }))
+                ));
+
+                // Fill global pending guidance queue to MAX_PENDING_STEERING_GUIDANCE + 1 -> SteeringGuidanceQueueFull!
+                let g_msg = SteeringGuidance::try_new("g".to_owned()).ok()?;
+                for _ in 0..MAX_PENDING_STEERING_GUIDANCE {
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                next_ev()?,
+                                Command::QueueSteeringGuidance { guidance: g_msg.clone() },
+                            ))
+                            .is_ok()
+                    );
+                }
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::QueueSteeringGuidance { guidance: g_msg },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::SteeringGuidanceQueueFull { .. }))
+                ));
+
+                // Submit j1 -> consumes GLOBAL pending guidance (GuidanceConsumptionSource::Global)!
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::SubmitJob {
+                                job: j1,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(state.view().pending_guidance().len(), 0);
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::SubmitJob {
+                            job: j1,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::InvalidPhaseTransition { .. }))
+                ));
+                assert!(state.apply(Proposal::new(next_ev()?, Command::MarkRunning { job: j1 })).is_ok());
+                // AcknowledgeCancel when not requested -> CancelNotRequested.
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::AcknowledgeCancel {
+                            job: j1,
+                            cancel_event: EventId::try_new(1, 1).ok()?,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::CancelNotRequested(_)))
+                ));
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::ReportSuccess {
+                                job: j1,
+                                outcome: g1,
+                                output_context_id: ContextId::const_new::<2>(),
+                                proposed_expansion: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+
+                // Now p2 holds a token ready for composite t2!
+                assert!(state.view().session_has_ready_work(s1));
+                assert!(!state.view().is_session_drained(s1));
+                assert_ne!(state.view().scope_rollup().len(), 0);
+                // CreateJob targeting composite t2 with enabled token -> ExpectedAtomicTransition!
+                assert!(matches!(
+                    state.apply(Proposal::new(
+                        next_ev()?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<98>(),
+                            transition: t2,
+                            selected_indices: vec![0],
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::ExpectedAtomicTransition(_)))
+                ));
+                // EnterComposite -> child_scope 2.
+                let child_sc = ScopeInstanceId::const_new::<2>();
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: child_sc,
+                                transition: t2,
+                                selected_indices: vec![0],
+                                entry_context_id: ContextId::const_new::<2>(),
+                            },
+                        ))
+                        .is_ok()
+                );
+                // Child scope has ready atomic transition -> scope_rollup walks parent!
+                assert_ne!(state.view().scope_rollup().len(), 0);
+                let j2 = JobId::const_new::<2>();
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::CreateJob {
+                                scope: child_sc,
+                                job: j2,
+                                transition: ct1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                // Child scope has open job -> scope_rollup counts open_jobs += 1!
+                assert!(state.view().scope_rollup().iter().any(|r| r.scope_id == child_sc && r.open_jobs == 1));
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::SubmitJob {
+                                job: j2,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(state.apply(Proposal::new(next_ev()?, Command::MarkRunning { job: j2 })).is_ok());
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::ReportSuccess {
+                                job: j2,
+                                outcome: g1,
+                                output_context_id: ContextId::const_new::<3>(),
+                                proposed_expansion: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                // Child scope now has BOTH a ready composite exit AND an unmatched guarded token (cp_g)!
+                assert!(state.view().session_has_ready_work(s1));
+                assert_ne!(state.view().scope_rollup().len(), 0);
+                assert!(
+                    state
+                        .apply(Proposal::new(
+                            next_ev()?,
+                            Command::ExitComposite { child_scope: child_sc, exit_token_index: 0 },
+                        ))
+                        .is_ok()
+                );
+                // Child scope still has unmatched guarded token on cp_g, so is_session_drained is false!
+                assert!(!state.view().is_session_drained(s1));
+                assert_ne!(state.view().scope_rollup().len(), 0);
+
+                // Cancel / Retry / Evidence / Late-notification limits + ReportFailure(Cancelled) paths!
+                let mut st_lim = ExecutionState::new();
+                let mut lseq = 1u64;
+                let mut lev = || EventId::try_new(2, { let s = lseq; lseq += 1; s }).ok();
+                let fork9_wf = {
+                    // Single transition p1 -> [p1, p2]? Use 9 sessions on alt_wf so we get 9 jobs!
+                    alt_wf
+                };
+                assert!(
+                    st_lim
+                        .apply(Proposal::new(
+                            lev()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: fork9_wf,
+                                initial_context_id: c1,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                // Wait: 9 jobs in ONE session via RetryJob chain (j1 -> j2 -> ... -> j9)!
+                let mut cur_j = JobId::const_new::<1>();
+                assert!(
+                    st_lim
+                        .apply(Proposal::new(
+                            lev()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: cur_j,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                let ev_witness =
+                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+                // First job: hit RetryEvidenceLimitExceeded (16 + 1) then retry through 8 retries (9 total jobs)!
+                assert!(
+                    st_lim
+                        .apply(Proposal::new(
+                            lev()?,
+                            Command::SubmitJob {
+                                job: cur_j,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(st_lim.apply(Proposal::new(lev()?, Command::MarkInDoubt { job: cur_j })).is_ok());
+                let mut last_ev_id = EventId::try_new(2, 1).ok()?;
+                for _ in 0..MAX_RETRY_EVIDENCE_PER_JOB {
+                    last_ev_id = lev()?;
+                    assert!(
+                        st_lim
+                            .apply(Proposal::new(
+                                last_ev_id,
+                                Command::RecordRetryEvidence {
+                                    job: cur_j,
+                                    evidence: ev_witness,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                }
+                assert!(matches!(
+                    st_lim.apply(Proposal::new(
+                        lev()?,
+                        Command::RecordRetryEvidence { job: cur_j, evidence: ev_witness },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::RetryEvidenceLimitExceeded { .. }))
+                ));
+
+                // Create 9 jobs in s1 via RetryJob, filling 64 late notifications on each of the first 8!
+                for (idx, job_num) in (2u64..10).enumerate() {
+                    let next_j = JobId::try_from_u64(job_num)?;
+                    assert!(
+                        st_lim
+                            .apply(Proposal::new(
+                                lev()?,
+                                Command::RetryJob {
+                                    superseded: cur_j,
+                                    replacement: next_j,
+                                    evidence_event: last_ev_id,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    for _ in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                        assert!(
+                            st_lim
+                                .apply(Proposal::new(
+                                    lev()?,
+                                    Command::RecordLateNotification {
+                                        job: cur_j,
+                                        detail: "late".to_owned(),
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                    }
+                    if idx == 0 {
+                        // 65th on same job -> LateNotificationLimitExceeded!
+                        assert!(matches!(
+                            st_lim.apply(Proposal::new(
+                                lev()?,
+                                Command::RecordLateNotification {
+                                    job: cur_j,
+                                    detail: "overflow".to_owned(),
+                                },
+                            )),
+                            Err(Refusal::DomainRejected(
+                                KernelError::LateNotificationLimitExceeded { .. }
+                            ))
+                        ));
+                    }
+                    cur_j = next_j;
+                    assert!(
+                        st_lim
+                            .apply(Proposal::new(
+                                lev()?,
+                                Command::SubmitJob {
+                                    job: cur_j,
+                                    deadline_epoch_ms: None,
+                                    producer_descriptor_id: None,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    if idx < 7 {
+                        assert!(st_lim.apply(Proposal::new(lev()?, Command::MarkInDoubt { job: cur_j })).is_ok());
+                        last_ev_id = lev()?;
+                        assert!(
+                            st_lim
+                                .apply(Proposal::new(
+                                    last_ev_id,
+                                    Command::RecordRetryEvidence {
+                                        job: cur_j,
+                                        evidence: ev_witness,
+                                    },
+                                ))
+                                .is_ok()
+                        );
+                    }
+                }
+                // Job 9: submit -> RequestCancel -> MarkInDoubt -> CancelRequestedForbidsRetry (both Evidence & Retry) ->
+                // ReportFailure(Cancelled) directly from CancelRequested (hits validate.rs:892-893)!
+                // Then 513th late notification across session -> SessionLateNotificationLimitExceeded!
+                assert!(st_lim.apply(Proposal::new(lev()?, Command::RequestCancel { job: cur_j })).is_ok());
+                assert!(st_lim.apply(Proposal::new(lev()?, Command::MarkInDoubt { job: cur_j })).is_ok());
+                assert!(matches!(
+                    st_lim.apply(Proposal::new(
+                        lev()?,
+                        Command::RecordRetryEvidence { job: cur_j, evidence: ev_witness },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::CancelRequestedForbidsRetry(_)))
+                ));
+                assert!(matches!(
+                    st_lim.apply(Proposal::new(
+                        lev()?,
+                        Command::RetryJob {
+                            superseded: cur_j,
+                            replacement: JobId::const_new::<99>(),
+                            evidence_event: last_ev_id,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::CancelRequestedForbidsRetry(_)))
+                ));
+                assert!(
+                    st_lim
+                        .apply(Proposal::new(
+                            lev()?,
+                            Command::ReportFailure { job: cur_j, reason: FailureKind::Cancelled },
+                        ))
+                        .is_ok()
+                );
+                assert!(matches!(
+                    st_lim.apply(Proposal::new(
+                        lev()?,
+                        Command::RecordLateNotification {
+                            job: cur_j,
+                            detail: "session-limit".to_owned(),
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(
+                        KernelError::SessionLateNotificationLimitExceeded { .. }
+                    ))
+                ));
+
+                // ObservedCancellationForbidsSuccess + ReportFailure(Cancelled) directly from Running (validate.rs:895)!
+                let mut st_can = ExecutionState::new();
+                let wf_can = atomic_wf(cap_raw)?;
+                assert!(
+                    st_can
+                        .apply(Proposal::new(
+                            EventId::try_new(3, 1).ok()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf_can.clone(),
+                                initial_context_id: c1,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_can
+                        .apply(Proposal::new(
+                            EventId::try_new(3, 2).ok()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j1,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_can
+                        .apply(Proposal::new(
+                            EventId::try_new(3, 3).ok()?,
+                            Command::SubmitJob {
+                                job: j1,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_can
+                        .apply(Proposal::new(EventId::try_new(3, 4).ok()?, Command::MarkRunning { job: j1 }))
+                        .is_ok()
+                );
+                // Clone to test BOTH direct ReportFailure(Cancelled) from Running AND ObservedCancellationForbidsSuccess!
+                let mut st_can_direct = st_can.clone();
+                assert!(
+                    st_can_direct
+                        .apply(Proposal::new(
+                            EventId::try_new(3, 5).ok()?,
+                            Command::ReportFailure { job: j1, reason: FailureKind::Cancelled },
+                        ))
+                        .is_ok()
+                );
+                let req_ev = EventId::try_new(3, 5).ok()?;
+                assert!(st_can.apply(Proposal::new(req_ev, Command::RequestCancel { job: j1 })).is_ok());
+                assert!(
+                    st_can
+                        .apply(Proposal::new(
+                            EventId::try_new(3, 6).ok()?,
+                            Command::AcknowledgeCancel { job: j1, cancel_event: req_ev },
+                        ))
+                        .is_ok()
+                );
+                assert!(matches!(
+                    st_can.apply(Proposal::new(
+                        EventId::try_new(3, 7).ok()?,
+                        Command::ReportSuccess {
+                            job: j1,
+                            outcome: g1,
+                            output_context_id: ContextId::const_new::<2>(),
+                            proposed_expansion: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::ObservedCancellationForbidsSuccess(_)))
+                ));
+
+                // EventCapacity::try_from_usize(1) -> state.rs:325 (rejected capacity) & state.rs:340 (admit capacity)!
+                let mut st_cap = ExecutionState::with_max_events(EventCapacity::try_from_usize(1)?);
+                assert!(
+                    st_cap
+                        .apply(Proposal::new(
+                            EventId::try_new(4, 1).ok()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf_can.clone(),
+                                initial_context_id: c1,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                // First rejected fills the 1-slot rejected log; second hits CapacityExceeded (state.rs:325)!
+                assert!(matches!(
+                    st_cap.apply(Proposal::new(
+                        EventId::try_new(4, 2).ok()?,
+                        Command::MarkRunning { job: j1 },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::UnknownJob(_)))
+                ));
+                assert_eq!(
+                    st_cap.apply(Proposal::new(
+                        EventId::try_new(4, 4).ok()?,
+                        Command::MarkRunning { job: j1 },
+                    )),
+                    Err(Refusal::CapacityExceeded)
+                );
+                assert_eq!(
+                    st_cap.apply(Proposal::new(
+                        EventId::try_new(4, 3).ok()?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: t1,
+                            selected_indices: vec![0],
+                        },
+                    )),
+                    Err(Refusal::CapacityExceeded)
+                );
+
+                // Forged replay facts: UnknownJob, UnknownTransition, token arity mismatch, missing token,
+                // UnknownScope (CompositeExited), and ReplayLogMismatch (*witnessed.fact() != *fact)!
+                let start_fact = state.event_log().accepted()[0].clone();
+                let make_forged = |id: EventId, fact: Fact| -> Option<symbiote_event_log::Accepted<Fact>> {
+                    let mut log = symbiote_event_log::EventLog::new();
+                    drop(log.restore_accepted(start_fact.id(), start_fact.payload().clone()).ok()?);
+                    log.restore_accepted(id, fact).ok()
+                };
+                let e_f = EventId::try_new(1, 2).ok()?;
+                let f_unk_job = make_forged(
+                    e_f,
+                    Fact::JobSubmitted {
+                        job: JobId::const_new::<99>(),
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                        consumed_guidance_count: None,
+                        causes: vec![start_fact.id()],
+                    },
+                )?;
+                assert!(matches!(
+                    ExecutionState::replay(&[start_fact.clone(), f_unk_job]),
+                    Err(KernelError::UnknownJob(_))
+                ));
+                let f_unk_tr = make_forged(
+                    e_f,
+                    Fact::JobCreated {
+                        scope: ROOT_SCOPE_ID,
+                        revision: INITIAL_REVISION_ID,
+                        job: j1,
+                        transition: t3,
+                        input_tokens: vec![(PortKind::Dependency, KernelToken::new(start_fact.id(), c1, g1))],
+                        causes: vec![start_fact.id()],
+                    },
+                )?;
+                assert!(matches!(
+                    ExecutionState::replay(&[start_fact.clone(), f_unk_tr]),
+                    Err(KernelError::Petri(FireError::UnknownTransition(_)))
+                ));
+                let f_arity = make_forged(
+                    e_f,
+                    Fact::JobCreated {
+                        scope: ROOT_SCOPE_ID,
+                        revision: INITIAL_REVISION_ID,
+                        job: j1,
+                        transition: t1,
+                        input_tokens: Vec::new(),
+                        causes: vec![start_fact.id()],
+                    },
+                )?;
+                assert!(matches!(
+                    ExecutionState::replay(&[start_fact.clone(), f_arity]),
+                    Err(KernelError::ReplayLogMismatch(_))
+                ));
+                let f_wrong_tok = make_forged(
+                    e_f,
+                    Fact::JobCreated {
+                        scope: ROOT_SCOPE_ID,
+                        revision: INITIAL_REVISION_ID,
+                        job: j1,
+                        transition: t1,
+                        input_tokens: vec![(
+                            PortKind::Dependency,
+                            KernelToken::new(start_fact.id(), ContextId::const_new::<77>(), g1),
+                        )],
+                        causes: vec![start_fact.id()],
+                    },
+                )?;
+                assert!(matches!(
+                    ExecutionState::replay(&[start_fact.clone(), f_wrong_tok]),
+                    Err(KernelError::ReplayLogMismatch(_))
+                ));
+                let f_unk_scope = make_forged(
+                    e_f,
+                    Fact::CompositeExited {
+                        parent_scope: ROOT_SCOPE_ID,
+                        child_scope: ScopeInstanceId::const_new::<88>(),
+                        exit_token: KernelToken::new(start_fact.id(), c1, g1),
+                        causes: vec![start_fact.id()],
+                    },
+                )?;
+                assert!(matches!(
+                    ExecutionState::replay(&[start_fact.clone(), f_unk_scope]),
+                    Err(KernelError::UnknownScope(_))
+                ));
+                // Mismatched causes on Fact::JobCreated -> *witnessed.fact() != *fact -> state.rs:427!
+                let f_mismatch = make_forged(
+                    e_f,
+                    Fact::JobCreated {
+                        scope: ROOT_SCOPE_ID,
+                        revision: INITIAL_REVISION_ID,
+                        job: j1,
+                        transition: t1,
+                        input_tokens: vec![(PortKind::Dependency, KernelToken::new(start_fact.id(), c1, g1))],
+                        causes: Vec::new(),
+                    },
+                )?;
+                assert!(matches!(
+                    ExecutionState::replay(&[start_fact, f_mismatch]),
+                    Err(KernelError::ReplayLogMismatch(_))
+                ));
+
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn closing_edges_for_state_validation_replay_continuations_and_view_invariants(
+            cap_raw in 1u16..=8,
+            g_raw in 1u16..=8,
+        ) {
+            let checked = (|| -> Option<()> {
+                let cap = CapabilityId::try_from_u16(cap_raw)?;
+                let g1 = GuardTag::try_from_u16(g_raw)?;
+                let g2 = GuardTag::try_from_u16(if g_raw == 1 { 2 } else { 1 })?;
+                let s1 = SessionId::const_new::<1>();
+                let s2 = SessionId::const_new::<2>();
+                let s_unk = SessionId::const_new::<99>();
+                let sc_unk = ScopeInstanceId::const_new::<99>();
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let t1 = TransitionId::const_new::<1>();
+                let t2 = TransitionId::const_new::<2>();
+                let t3 = TransitionId::const_new::<3>();
+                let c1 = ContextId::const_new::<1>();
+                let c2 = ContextId::const_new::<2>();
+                let c3 = ContextId::const_new::<3>();
+                let c4 = ContextId::const_new::<4>();
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+
+                // 1) Created -> Failed/Cancelled directly (apply.rs:248 was_created && next != Submitted),
+                //    plus Terminal place in unmatched_guarded_tokens (view.rs:732),
+                //    plus multi-session view filters (view.rs:180, 198, 378, 386, 408, 409, 565).
+                let wf_term = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3],
+                        vec![
+                            Transition::try_atomic(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2, p3],
+                                cap,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p2,
+                    vec![p3],
+                )
+                .ok()?;
+                let mut st1 = ExecutionState::new();
+                let mut seq1 = 1u64;
+                let mut ev1 = || EventId::try_new(1, { let s = seq1; seq1 += 1; s }).ok();
+                assert!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::StartSession {
+                            session: s1,
+                            workflow: wf_term.clone(),
+                            initial_context_id: c1,
+                            entry_outcome: g1,
+                            run_salt: None,
+                        },
+                    ))
+                    .is_ok()
+                );
+                // session_has_ready_work when ready_atomic_transitions is non-empty (view.rs:386)!
+                assert!(st1.view().session_has_ready_work(s1));
+                // retry_evidence on unknown event -> None (view.rs:565).
+                assert_eq!(st1.view().retry_evidence(j1, EventId::try_new(9, 9).ok()?), None);
+                // StartSession with context owned by s1 -> ContextOwnershipViolation (validate.rs:213)!
+                assert!(matches!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::StartSession {
+                            session: s2,
+                            workflow: wf_term.clone(),
+                            initial_context_id: c1,
+                            entry_outcome: g1,
+                            run_salt: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                assert!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::StartSession {
+                            session: s2,
+                            workflow: wf_term,
+                            initial_context_id: c2,
+                            entry_outcome: g1,
+                            run_salt: None,
+                        },
+                    ))
+                    .is_ok()
+                );
+                // Unknown session on CompleteSession & CancelSession (validate.rs:243, 273).
+                assert!(matches!(
+                    st1.apply(Proposal::new(ev1()?, Command::CompleteSession { session: s_unk })),
+                    Err(Refusal::DomainRejected(KernelError::UnknownSession(_)))
+                ));
+                assert!(matches!(
+                    st1.apply(Proposal::new(ev1()?, Command::CancelSession { session: s_unk })),
+                    Err(Refusal::DomainRejected(KernelError::UnknownSession(_)))
+                ));
+                // Unknown scope on CreateJob, EnterComposite, AdmitSplice (validate.rs:324, 378, 958).
+                assert!(matches!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::CreateJob {
+                            scope: sc_unk,
+                            job: j1,
+                            transition: t1,
+                            selected_indices: vec![0],
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::UnknownScope(_)))
+                ));
+                assert!(matches!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::EnterComposite {
+                            parent_scope: sc_unk,
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            transition: t1,
+                            selected_indices: vec![0],
+                            entry_context_id: c1,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::UnknownScope(_)))
+                ));
+                assert!(matches!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::AdmitSplice {
+                            scope: sc_unk,
+                            source_result_event: EventId::try_new(9, 9).ok()?,
+                            new_revision: RevisionId::const_new::<2>(),
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::UnknownScope(_)))
+                ));
+                // EnterComposite on enabled atomic transition -> ExpectedCompositeTransition (validate.rs:390)!
+                assert!(matches!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::EnterComposite {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            transition: t1,
+                            selected_indices: vec![0],
+                            entry_context_id: c1,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::ExpectedCompositeTransition(_)))
+                ));
+
+                // Create j1 for s1 (index 0) and j2 for s2 (index 0 after j1 consumes s1's token):
+                assert!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: t1,
+                            selected_indices: vec![0],
+                        },
+                    ))
+                    .is_ok()
+                );
+                // is_session_drained(s1) with has_open_job == true (view.rs:409)!
+                assert!(!st1.view().is_session_drained(s1));
+                assert!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j2,
+                            transition: t1,
+                            selected_indices: vec![0],
+                        },
+                    ))
+                    .is_ok()
+                );
+                // ReportFailure directly from Created on j1 (hits apply.rs:248 was_created && next != Submitted)!
+                assert!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::ReportFailure { job: j1, reason: FailureKind::Cancelled },
+                    ))
+                    .is_ok()
+                );
+                // Multi-session queries with j1 (s1, closed) and j2 (s2, open) hit BOTH True/False branches in view.rs:180, 198, 378, 408!
+                assert_eq!(st1.view().session_open_jobs(s1).len(), 0);
+                assert_eq!(st1.view().session_open_jobs(s2).len(), 1);
+                assert_eq!(st1.view().submittable_created_jobs().len(), 1);
+                assert_eq!(st1.view().session_admission_count(s1), 0);
+                assert_eq!(st1.view().session_admission_count(s2), 0);
+                assert!(st1.view().is_session_drained(s1));
+                assert!(!st1.view().is_session_drained(s2));
+
+                // Finish j2 so a token sits on Terminal place p3 -> unmatched_guarded_tokens hits view.rs:732!
+                assert!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::SubmitJob {
+                            job: j2,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ))
+                    .is_ok()
+                );
+                assert!(st1.apply(Proposal::new(ev1()?, Command::MarkRunning { job: j2 })).is_ok());
+                // ReportSuccess with context owned by s1 -> ContextOwnershipViolation (validate.rs:823)!
+                assert!(matches!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::ReportSuccess {
+                            job: j2,
+                            outcome: g1,
+                            output_context_id: c1,
+                            proposed_expansion: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                assert!(
+                    st1.apply(Proposal::new(
+                        ev1()?,
+                        Command::ReportSuccess {
+                            job: j2,
+                            outcome: g1,
+                            output_context_id: c3,
+                            proposed_expansion: None,
+                        },
+                    ))
+                    .is_ok()
+                );
+                assert_eq!(st1.view().unmatched_guarded_tokens().len(), 0);
+
+                // 2) Cancelled session rejections (CreateJob, SubmitJob, RetryJob, EnterComposite, RejectCompositeEntry)
+                //    + cross-session token mix on EnterComposite & RejectCompositeEntry
+                //    + child-scope RejectCompositeEntry (ScopeRole::Child, validate.rs:449)
+                //    + InvalidRecord via apply_with_contexts (apply.rs:632)
+                //    + apply_with_contexts domain error (state.rs:298), missing context on EnterComposite & ReportSuccess (apply.rs:597, 692),
+                //    + derive_composite_entry_input bad index & missing ctx (view.rs:615, 619).
+                let leaf = atomic_wf(cap_raw)?;
+                let nested_comp_child = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2],
+                        vec![
+                            Transition::try_composite(
+                                t2,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                leaf.clone(),
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()?;
+                let wf_comp2 = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3],
+                        vec![
+                            Transition::try_composite(
+                                t1,
+                                vec![InputPort::dependency(p1, None), InputPort::dependency(p1, None)],
+                                vec![p2],
+                                nested_comp_child,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                t3,
+                                vec![InputPort::dependency(p2, None)],
+                                vec![p3],
+                                cap,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p3,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut store = ContextStore::<u8>::new();
+                let sc1 = store.intern(Context::try_new(vec![1u8]).ok()?).ok()?;
+                let sc2 = store.intern(Context::try_new(vec![2u8]).ok()?).ok()?;
+                let sc3 = store.intern(Context::try_new(vec![1u8, 2u8]).ok()?).ok()?;
+                let mut st2 = ExecutionState::new();
+                let mut seq2 = 1u64;
+                let mut ev2 = || EventId::try_new(2, { let s = seq2; seq2 += 1; s }).ok();
+                assert!(
+                    st2.apply_with_contexts(
+                        Proposal::new(
+                            ev2()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf_comp2.clone(),
+                                initial_context_id: sc1,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ),
+                        &store,
+                    )
+                    .is_ok()
+                );
+                assert!(
+                    st2.apply_with_contexts(
+                        Proposal::new(
+                            ev2()?,
+                            Command::StartSession {
+                                session: s2,
+                                workflow: wf_comp2,
+                                initial_context_id: sc2,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ),
+                        &store,
+                    )
+                    .is_ok()
+                );
+                // apply_with_contexts domain rejection (state.rs:298)!
+                assert!(matches!(
+                    st2.apply_with_contexts(
+                        Proposal::new(ev2()?, Command::MarkRunning { job: j1 }),
+                        &store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::UnknownJob(_)))
+                ));
+                // Cross-session token mix on EnterComposite & RejectCompositeEntry (validate.rs:392, 462)!
+                assert!(matches!(
+                    st2.apply(Proposal::new(
+                        ev2()?,
+                        Command::EnterComposite {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            transition: t1,
+                            selected_indices: vec![0, 1],
+                            entry_context_id: sc3,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::CrossSessionTokenMix { .. }))
+                ));
+                assert!(matches!(
+                    st2.apply(Proposal::new(
+                        ev2()?,
+                        Command::RejectCompositeEntry {
+                            parent_scope: ROOT_SCOPE_ID,
+                            transition: t1,
+                            selected_indices: vec![0, 1],
+                            reason: CompositeEntryRejectionReason::RecordTooLarge,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::CrossSessionTokenMix { .. }))
+                ));
+
+                // Single-port composite for cancelled-session checks + child-scope RejectCompositeEntry(InvalidRecord)!
+                let wf_one_comp = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2],
+                        vec![
+                            Transition::try_composite(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                WorkflowNet::try_new(
+                                    PetriNet::try_new(
+                                        vec![p1, p2],
+                                        vec![
+                                            Transition::try_composite(
+                                                t2,
+                                                vec![InputPort::dependency(p1, None)],
+                                                vec![p2],
+                                                leaf.clone(),
+                                            )
+                                            .ok()?,
+                                        ],
+                                    )
+                                    .ok()?,
+                                    p1,
+                                    p2,
+                                    Vec::new(),
+                                )
+                                .ok()?,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut st_c = ExecutionState::new();
+                let mut seqc = 1u64;
+                let mut evc = || EventId::try_new(3, { let s = seqc; seqc += 1; s }).ok();
+                assert!(
+                    st_c.apply_with_contexts(
+                        Proposal::new(
+                            evc()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf_one_comp.clone(),
+                                initial_context_id: sc1,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ),
+                        &store,
+                    )
+                    .is_ok()
+                );
+                assert!(
+                    st_c.apply_with_contexts(
+                        Proposal::new(
+                            evc()?,
+                            Command::StartSession {
+                                session: s2,
+                                workflow: wf_one_comp,
+                                initial_context_id: sc2,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ),
+                        &store,
+                    )
+                    .is_ok()
+                );
+                // EnterComposite with entry_context_id owned by s2 -> validate.rs:394!
+                assert!(matches!(
+                    st_c.apply(Proposal::new(
+                        evc()?,
+                        Command::EnterComposite {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            transition: t1,
+                            selected_indices: vec![0],
+                            entry_context_id: sc2,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                // EnterComposite via apply_with_contexts when consumed token context missing (apply.rs:597)!
+                let mut partial_store = ContextStore::<u8>::new();
+                let _ = partial_store.intern(Context::try_new(vec![1u8]).ok()?); // sc1 present
+                let empty_store = ContextStore::<u8>::new();
+                assert!(matches!(
+                    st_c.apply_with_contexts(
+                        Proposal::new(
+                            evc()?,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: ScopeInstanceId::const_new::<2>(),
+                                transition: t1,
+                                selected_indices: vec![0],
+                                entry_context_id: sc1,
+                            },
+                        ),
+                        &empty_store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
+                ));
+                // Also derive_composite_entry_input with bad selected_indices (view.rs:615) & missing ctx (view.rs:619)!
+                let ready_c = st_c.view().ready_composite_entries();
+                let mut bad_idx_ready = ready_c[0].clone();
+                bad_idx_ready.selected_indices = vec![99];
+                assert!(st_c.view().derive_composite_entry_input(&bad_idx_ready, &store).is_err());
+                assert!(matches!(
+                    st_c.view().derive_composite_entry_input(&ready_c[0], &empty_store),
+                    Err(KernelError::MissingContext(_))
+                ));
+
+                // Enter child scope 2 for s1, then RejectCompositeEntry(InvalidRecord) inside child scope (validate.rs:449, apply.rs:632)!
+                let child_sc = ScopeInstanceId::const_new::<2>();
+                assert!(
+                    st_c.apply_with_contexts(
+                        Proposal::new(
+                            evc()?,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: child_sc,
+                                transition: t1,
+                                selected_indices: vec![0],
+                                entry_context_id: sc1,
+                            },
+                        ),
+                        &store,
+                    )
+                    .is_ok()
+                );
+                assert!(
+                    st_c.apply_with_contexts(
+                        Proposal::new(
+                            evc()?,
+                            Command::RejectCompositeEntry {
+                                parent_scope: child_sc,
+                                transition: t2,
+                                selected_indices: vec![0],
+                                reason: CompositeEntryRejectionReason::InvalidRecord,
+                            },
+                        ),
+                        &store,
+                    )
+                    .is_ok()
+                );
+                // Cancel s2 -> EnterComposite & RejectCompositeEntry on cancelled session (validate.rs:393, 463)!
+                assert!(st_c.apply(Proposal::new(evc()?, Command::CancelSession { session: s2 })).is_ok());
+                assert!(matches!(
+                    st_c.apply(Proposal::new(
+                        evc()?,
+                        Command::EnterComposite {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope: ScopeInstanceId::const_new::<3>(),
+                            transition: t1,
+                            selected_indices: vec![0],
+                            entry_context_id: sc2,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                assert!(matches!(
+                    st_c.apply(Proposal::new(
+                        evc()?,
+                        Command::RejectCompositeEntry {
+                            parent_scope: ROOT_SCOPE_ID,
+                            transition: t1,
+                            selected_indices: vec![0],
+                            reason: CompositeEntryRejectionReason::RecordTooLarge,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+
+                // Cancelled-session CreateJob, SubmitJob, RetryJob (validate.rs:339, 580, 707) + ReportSuccess missing input ctx (apply.rs:692)!
+                let mut st_cs = ExecutionState::new();
+                let mut seqcs = 1u64;
+                let mut evcs = || EventId::try_new(4, { let s = seqcs; seqcs += 1; s }).ok();
+                let wf_two_tok = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3],
+                        vec![
+                            Transition::try_atomic(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2, p2],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                t2,
+                                vec![InputPort::dependency(p2, None), InputPort::dependency(p2, None)],
+                                vec![p3],
+                                cap,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p3,
+                    Vec::new(),
+                )
+                .ok()?;
+                assert!(
+                    st_cs
+                        .apply(Proposal::new(
+                            evcs()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf_two_tok,
+                                initial_context_id: sc1,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_cs
+                        .apply(Proposal::new(
+                            evcs()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j1,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_cs
+                        .apply(Proposal::new(
+                            evcs()?,
+                            Command::SubmitJob {
+                                job: j1,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(st_cs.apply(Proposal::new(evcs()?, Command::MarkRunning { job: j1 })).is_ok());
+                // ReportSuccess with apply_with_contexts where output_context_id IS present in a store that lacks input sc1 (apply.rs:692)!
+                let mut out_only_store = ContextStore::<u8>::new();
+                let _ = out_only_store.intern(Context::try_new(vec![9u8]).ok()?);
+                // Use store with sc1 missing? Since intern starts at 1, put [9u8] at id 1, [1,2] at id 2, and start a fresh state with initial_context_id = c4 (missing)!
+                assert!(
+                    st_cs
+                        .apply(Proposal::new(
+                            evcs()?,
+                            Command::ReportSuccess {
+                                job: j1,
+                                outcome: g1,
+                                output_context_id: sc3,
+                                proposed_expansion: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                // Now p2 has TWO IDENTICAL tokens -> firing 2-port t2 and replaying hits replay.rs:277:37 (`used.contains`)!
+                assert!(
+                    st_cs
+                        .apply(Proposal::new(
+                            evcs()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j2,
+                                transition: t2,
+                                selected_indices: vec![0, 1],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(ExecutionState::replay(st_cs.event_log().accepted()).is_ok());
+
+                // Separate small state for cancelled-session CreateJob/SubmitJob/RetryJob + ReportSuccess missing input ctx!
+                let mut st_can_s = ExecutionState::new();
+                let mut seqx = 1u64;
+                let mut evx = || EventId::try_new(5, { let s = seqx; seqx += 1; s }).ok();
+                assert!(
+                    st_can_s
+                        .apply(Proposal::new(
+                            evx()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: leaf.clone(),
+                                initial_context_id: c4, // missing from `store`!
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                let mut st_can_create = st_can_s.clone();
+                assert!(st_can_create.apply(Proposal::new(evx()?, Command::CancelSession { session: s1 })).is_ok());
+                assert!(matches!(
+                    st_can_create.apply(Proposal::new(
+                        evx()?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: t1,
+                            selected_indices: vec![0],
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                assert!(
+                    st_can_s
+                        .apply(Proposal::new(
+                            evx()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j1,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                let mut st_can_sub = st_can_s.clone();
+                assert!(st_can_sub.apply(Proposal::new(evx()?, Command::CancelSession { session: s1 })).is_ok());
+                assert!(matches!(
+                    st_can_sub.apply(Proposal::new(
+                        evx()?,
+                        Command::SubmitJob {
+                            job: j1,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                assert!(
+                    st_can_s
+                        .apply(Proposal::new(
+                            evx()?,
+                            Command::SubmitJob {
+                                job: j1,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                let mut st_can_retry = st_can_s.clone();
+                assert!(st_can_retry.apply(Proposal::new(evx()?, Command::MarkInDoubt { job: j1 })).is_ok());
+                let rev_ev = evx()?;
+                assert!(
+                    st_can_retry
+                        .apply(Proposal::new(
+                            rev_ev,
+                            Command::RecordRetryEvidence {
+                                job: j1,
+                                evidence: RetrySafetyEvidence::typed_semantics(
+                                    RetryWitnessId::const_new::<1>(),
+                                ),
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(st_can_retry.apply(Proposal::new(evx()?, Command::CancelSession { session: s1 })).is_ok());
+                assert!(matches!(
+                    st_can_retry.apply(Proposal::new(
+                        evx()?,
+                        Command::RetryJob {
+                            superseded: j1,
+                            replacement: j2,
+                            evidence_event: rev_ev,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(_))
+                ));
+                // ReportSuccess with `store` containing output sc1 but missing input c4 (apply.rs:692)!
+                assert!(st_can_s.apply(Proposal::new(evx()?, Command::MarkRunning { job: j1 })).is_ok());
+                assert!(matches!(
+                    st_can_s.apply_with_contexts(
+                        Proposal::new(
+                            evx()?,
+                            Command::ReportSuccess {
+                                job: j1,
+                                outcome: g1,
+                                output_context_id: sc1,
+                                proposed_expansion: None,
+                            },
+                        ),
+                        &store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
+                ));
+
+                // 3) context_join.rs remaining edges (99:24, 101, 105, 141, 183:12, 236:24, 251:35):
+                //    - Diamond DAG e_r -> {e_a, e_b} -> e_join (hits 183:12 visited.insert false & 236:24 seen_stamp dedup)
+                //    - Valid passthrough node (hits 251:35 is_passthrough && items.len() == prefix_len)
+                //    - join_contributions with unknown root (hits 141)
+                //    - Single-dep token with missing ancestor context (hits 101) & synthetic token not in lineage (hits 99:24)
+                //    - VerifiedContributions join overflow (hits 105)!
+                let mut cj_store = ContextStore::<u8>::new();
+                let cjr = cj_store.intern(Context::try_new(vec![1u8]).ok()?).ok()?;
+                let cja = cj_store.intern(Context::try_new(vec![1u8, 2u8]).ok()?).ok()?;
+                let cjb = cj_store.intern(Context::try_new(vec![1u8, 3u8]).ok()?).ok()?;
+                let cjj = cj_store.intern(Context::try_new(vec![1u8, 2u8, 3u8]).ok()?).ok()?;
+                let mut lin = BTreeMap::new();
+                let er = EventId::try_new(7, 1).ok()?;
+                let ea = EventId::try_new(7, 2).ok()?;
+                let eb = EventId::try_new(7, 3).ok()?;
+                let ej = EventId::try_new(7, 4).ok()?;
+                let ep = EventId::try_new(7, 5).ok()?;
+                drop(lin.insert(
+                    er,
+                    TokenLineage {
+                        context_id: cjr,
+                        dep_origins: Vec::new(),
+                        is_passthrough: false,
+                        verified_contributions: None,
+                    },
+                ));
+                drop(lin.insert(
+                    ea,
+                    TokenLineage {
+                        context_id: cja,
+                        dep_origins: vec![er],
+                        is_passthrough: false,
+                        verified_contributions: None,
+                    },
+                ));
+                drop(lin.insert(
+                    eb,
+                    TokenLineage {
+                        context_id: cjb,
+                        dep_origins: vec![er],
+                        is_passthrough: false,
+                        verified_contributions: None,
+                    },
+                ));
+                drop(lin.insert(
+                    ej,
+                    TokenLineage {
+                        context_id: cjj,
+                        dep_origins: vec![ea, eb],
+                        is_passthrough: false,
+                        verified_contributions: None,
+                    },
+                ));
+                drop(lin.insert(
+                    ep,
+                    TokenLineage {
+                        context_id: cjr,
+                        dep_origins: vec![er],
+                        is_passthrough: true,
+                        verified_contributions: None,
+                    },
+                ));
+                assert!(try_provenance_join_slices(&[ej], &lin, &cj_store).ok()?.is_some());
+                assert!(try_provenance_join_slices(&[ep], &lin, &cj_store).ok()?.is_some());
+                assert!(
+                    join_contributions(&[EventId::try_new(7, 99).ok()?], &lin, &cj_store)
+                        .ok()?
+                        .is_none()
+                );
+
+                // Single-dep token: missing ancestor context (101) + missing lineage entry (99:24):
+                let mut st_anc = ExecutionState::new();
+                let e_a1 = EventId::try_new(8, 1).ok()?;
+                let e_a2 = EventId::try_new(8, 2).ok()?;
+                let e_a3 = EventId::try_new(8, 3).ok()?;
+                let e_a4 = EventId::try_new(8, 4).ok()?;
+                let e_a5 = EventId::try_new(8, 5).ok()?;
+                let wf_chain = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3],
+                        vec![
+                            Transition::try_atomic(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                t2,
+                                vec![InputPort::dependency(p2, None)],
+                                vec![p3],
+                                cap,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p3,
+                    Vec::new(),
+                )
+                .ok()?;
+                assert!(
+                    st_anc
+                        .apply(Proposal::new(
+                            e_a1,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf_chain,
+                                initial_context_id: ContextId::const_new::<999>(), // ancestor missing from cj_store!
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_anc
+                        .apply(Proposal::new(
+                            e_a2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j1,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_anc
+                        .apply(Proposal::new(
+                            e_a3,
+                            Command::SubmitJob {
+                                job: j1,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(st_anc.apply(Proposal::new(e_a4, Command::MarkRunning { job: j1 })).is_ok());
+                assert!(
+                    st_anc
+                        .apply(Proposal::new(
+                            e_a5,
+                            Command::ReportSuccess {
+                                job: j1,
+                                outcome: g1,
+                                output_context_id: cjr, // direct ctx IS in cj_store, ancestor c4 is NOT!
+                                proposed_expansion: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_anc
+                        .apply(Proposal::new(
+                            EventId::try_new(8, 6).ok()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j2,
+                                transition: t2,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(matches!(
+                    st_anc.derive_effective_input(j2, &cj_store),
+                    Err(KernelError::MissingContext(_))
+                ));
+                // Synthetic token not in token_lineage -> collect_indexed_lineage returns None (context_join.rs:99:24)!
+                let synth_tok = KernelToken::new(EventId::try_new(99, 99).ok()?, cjr, g1);
+                assert!(
+                    st_anc
+                        .join_dependency_contexts(&[(PortKind::Dependency, synth_tok)], &cj_store)
+                        .is_ok()
+                );
+
+                // VerifiedContributions join overflow (context_join.rs:105)!
+                let half_plus = (MAX_CONTEXT_ITEMS / 2) + 1;
+                let mut ov_store = ContextStore::<u8>::new();
+                let ov_r = ov_store.intern(Context::try_new(vec![0u8]).ok()?).ok()?;
+                let mut lv = vec![0u8];
+                lv.extend(std::iter::repeat_n(1u8, half_plus));
+                let mut rv = vec![0u8];
+                rv.extend(std::iter::repeat_n(2u8, half_plus));
+                let ov_l = ov_store.intern(Context::try_new(lv).ok()?).ok()?;
+                let ov_ri = ov_store.intern(Context::try_new(rv).ok()?).ok()?;
+                let p5 = PlaceId::const_new::<5>();
+                let p6 = PlaceId::const_new::<6>();
+                let t4 = TransitionId::const_new::<4>();
+                let wf_ov = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3, p4, p5, p6],
+                        vec![
+                            Transition::try_atomic(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2, p3],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                t2,
+                                vec![InputPort::dependency(p2, None)],
+                                vec![p4],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                t3,
+                                vec![InputPort::dependency(p3, None)],
+                                vec![p5],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_composite(
+                                t4,
+                                vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                                vec![p6],
+                                leaf.clone(),
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p6,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut st_ov = ExecutionState::new();
+                let mut ov_seq = 1u64;
+                let mut ov_ev = || EventId::try_new(11, { let s = ov_seq; ov_seq += 1; s }).ok();
+                assert!(
+                    st_ov
+                        .apply_with_contexts(
+                            Proposal::new(
+                                ov_ev()?,
+                                Command::StartSession {
+                                    session: s1,
+                                    workflow: wf_ov,
+                                    initial_context_id: ov_r,
+                                    entry_outcome: g1,
+                                    run_salt: None,
+                                },
+                            ),
+                            &ov_store,
+                        )
+                        .is_ok()
+                );
+                for (jid, tid, outc) in [
+                    (JobId::const_new::<1>(), t1, ov_r),
+                    (JobId::const_new::<2>(), t2, ov_l),
+                    (JobId::const_new::<3>(), t3, ov_ri),
+                ] {
+                    assert!(
+                        st_ov
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    ov_ev()?,
+                                    Command::CreateJob {
+                                        scope: ROOT_SCOPE_ID,
+                                        job: jid,
+                                        transition: tid,
+                                        selected_indices: vec![0],
+                                    },
+                                ),
+                                &ov_store,
+                            )
+                            .is_ok()
+                    );
+                    assert!(
+                        st_ov
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    ov_ev()?,
+                                    Command::SubmitJob {
+                                        job: jid,
+                                        deadline_epoch_ms: None,
+                                        producer_descriptor_id: None,
+                                    },
+                                ),
+                                &ov_store,
+                            )
+                            .is_ok()
+                    );
+                    assert!(
+                        st_ov
+                            .apply_with_contexts(
+                                Proposal::new(ov_ev()?, Command::MarkRunning { job: jid }),
+                                &ov_store,
+                            )
+                            .is_ok()
+                    );
+                    assert!(
+                        st_ov
+                            .apply_with_contexts(
+                                Proposal::new(
+                                    ov_ev()?,
+                                    Command::ReportSuccess {
+                                        job: jid,
+                                        outcome: g1,
+                                        output_context_id: outc,
+                                        proposed_expansion: None,
+                                    },
+                                ),
+                                &ov_store,
+                            )
+                            .is_ok()
+                    );
+                }
+                let rc_ov = st_ov.view().ready_composite_entries();
+                assert!(matches!(
+                    st_ov.view().derive_composite_entry_input(&rc_ov[0], &ov_store),
+                    Err(KernelError::Context(_))
+                ));
+
+                // 4) Nested continuation emitting into outer Continuation(0) interior place (model.rs:192)
+                //    + splice_isolated_with_reservation error (model.rs:258)!
+                let wf_inad_iso = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3],
+                        vec![
+                            Transition::try_atomic(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2, p3],
+                                cap,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p2,
+                    vec![p3],
+                )
+                .ok()?;
+                let child_indeg2 = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2],
+                        vec![
+                            Transition::try_atomic(
+                                t1,
+                                vec![InputPort::dependency(p1, Some(g1))],
+                                vec![p2],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                t2,
+                                vec![InputPort::dependency(p1, Some(g2))],
+                                vec![p2],
+                                cap,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut st_iso = ExecutionState::new();
+                let mut iseq = 1u64;
+                let mut iev = || EventId::try_new(12, { let s = iseq; iseq += 1; s }).ok();
+                for (sid, cid) in [(s1, c1), (s2, c2)] {
+                    assert!(
+                        st_iso
+                            .apply(Proposal::new(
+                                iev()?,
+                                Command::StartSession {
+                                    session: sid,
+                                    workflow: wf_inad_iso.clone(),
+                                    initial_context_id: cid,
+                                    entry_outcome: g1,
+                                    run_salt: None,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                }
+                // s1 splices t1 validly -> marks t1 in spliced_targets!
+                assert!(
+                    st_iso
+                        .apply(Proposal::new(
+                            iev()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j1,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_iso
+                        .apply(Proposal::new(
+                            iev()?,
+                            Command::SubmitJob {
+                                job: j1,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(st_iso.apply(Proposal::new(iev()?, Command::MarkRunning { job: j1 })).is_ok());
+                let sp_iso1 = iev()?;
+                assert!(
+                    st_iso
+                        .apply(Proposal::new(
+                            sp_iso1,
+                            Command::ReportSuccess {
+                                job: j1,
+                                outcome: g1,
+                                output_context_id: c3,
+                                proposed_expansion: Some(leaf.clone()),
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_iso
+                        .apply(Proposal::new(
+                            iev()?,
+                            Command::AdmitSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: sp_iso1,
+                                new_revision: RevisionId::const_new::<2>(),
+                            },
+                        ))
+                        .is_ok()
+                );
+                // s2 fires already-spliced t1 with inadmissible child_indeg2 -> splice_isolated_with_reservation Err (model.rs:258)!
+                assert!(
+                    st_iso
+                        .apply(Proposal::new(
+                            iev()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j2,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(
+                    st_iso
+                        .apply(Proposal::new(
+                            iev()?,
+                            Command::SubmitJob {
+                                job: j2,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(st_iso.apply(Proposal::new(iev()?, Command::MarkRunning { job: j2 })).is_ok());
+                let sp_iso2 = iev()?;
+                assert!(
+                    st_iso
+                        .apply(Proposal::new(
+                            sp_iso2,
+                            Command::ReportSuccess {
+                                job: j2,
+                                outcome: g1,
+                                output_context_id: c4,
+                                proposed_expansion: Some(child_indeg2),
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert_eq!(
+                    st_iso.view().pending_splice_admissibility(ROOT_SCOPE_ID, sp_iso2),
+                    Some(SpliceAdmissibility::Inadmissible)
+                );
+
+                // Nested Continuation(1) emitting into Continuation(0) interior place (model.rs:192)!
+                // cont_mid: cp1 --ct_fork--> [cp2, cp2]; cp2 --ct_int--> cp3; cp3 --ct_end--> cp4.
+                let cont_mid = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3, p4],
+                        vec![
+                            Transition::try_atomic(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2, p2],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                t2,
+                                vec![InputPort::dependency(p2, None)],
+                                vec![p3],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                t3,
+                                vec![InputPort::dependency(p3, None)],
+                                vec![p4],
+                                cap,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p4,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut st_nest = ExecutionState::new();
+                let mut nseq = 1u64;
+                let mut nev = || EventId::try_new(13, { let s = nseq; nseq += 1; s }).ok();
+                let mut nj = 1u64;
+                let mut njob = || JobId::try_from_u64({ let v = nj; nj += 1; v });
+                let mut nc = 1u64;
+                let mut nctx = || ContextId::try_from_u64({ let v = nc; nc += 1; v });
+                let run_one = |st: &mut ExecutionState,
+                               nev: &mut dyn FnMut() -> Option<EventId>,
+                               njob: &mut dyn FnMut() -> Option<JobId>,
+                               nctx: &mut dyn FnMut() -> Option<ContextId>,
+                               ready: ReadyTransition,
+                               exp: Option<WorkflowNet<CapabilityId, GuardTag>>|
+                 -> Option<EventId> {
+                    let j = njob()?;
+                    let oc = nctx()?;
+                    assert!(
+                        st.apply(Proposal::new(
+                            nev()?,
+                            Command::CreateJob {
+                                scope: ready.scope,
+                                job: j,
+                                transition: ready.transition,
+                                selected_indices: ready.selected_indices,
+                            },
+                        ))
+                        .is_ok()
+                    );
+                    assert!(
+                        st.apply(Proposal::new(
+                            nev()?,
+                            Command::SubmitJob {
+                                job: j,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok()
+                    );
+                    assert!(st.apply(Proposal::new(nev()?, Command::MarkRunning { job: j })).is_ok());
+                    let se = nev()?;
+                    assert!(
+                        st.apply(Proposal::new(
+                            se,
+                            Command::ReportSuccess {
+                                job: j,
+                                outcome: g1,
+                                output_context_id: oc,
+                                proposed_expansion: exp,
+                            },
+                        ))
+                        .is_ok()
+                    );
+                    Some(se)
+                };
+                for sid in [s1, s2] {
+                    let ic = nctx()?;
+                    assert!(
+                        st_nest
+                            .apply(Proposal::new(
+                                nev()?,
+                                Command::StartSession {
+                                    session: sid,
+                                    workflow: leaf.clone(),
+                                    initial_context_id: ic,
+                                    entry_outcome: g1,
+                                    run_salt: None,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                }
+                // s1 splices t1 -> Active structural splice (rev 2).
+                let r1 = st_nest.view().ready_atomic_transitions().into_iter().find(|r| r.session_id == s1)?;
+                let e_n1 = run_one(&mut st_nest, &mut nev, &mut njob, &mut nctx, r1, Some(leaf.clone()))?;
+                assert!(
+                    st_nest
+                        .apply(Proposal::new(
+                            nev()?,
+                            Command::AdmitSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: e_n1,
+                                new_revision: RevisionId::const_new::<2>(),
+                            },
+                        ))
+                        .is_ok()
+                );
+                // s2 splices t1 -> Continuation(0) with cont_mid (rev 3).
+                let r2 = st_nest.view().ready_atomic_transitions().into_iter().find(|r| r.session_id == s2)?;
+                let e_n2 = run_one(&mut st_nest, &mut nev, &mut njob, &mut nctx, r2, Some(cont_mid))?;
+                assert!(
+                    st_nest
+                        .apply(Proposal::new(
+                            nev()?,
+                            Command::AdmitSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: e_n2,
+                                new_revision: RevisionId::const_new::<3>(),
+                            },
+                        ))
+                        .is_ok()
+                );
+                // Inside Continuation(0): fire ct_fork -> puts 2 tokens on cp2.
+                let rf = st_nest.view().ready_atomic_transitions().into_iter().find(|r| r.session_id == s2)?;
+                let _ = run_one(&mut st_nest, &mut nev, &mut njob, &mut nctx, rf, None)?;
+                // Fire ct_int (outputs to INTERIOR place cp3!) twice: 1st structural splice (rev 4), 2nd isolated Continuation(1) (rev 5)!
+                let ri1 = st_nest.view().ready_atomic_transitions().into_iter().find(|r| r.session_id == s2)?;
+                let e_n3 = run_one(&mut st_nest, &mut nev, &mut njob, &mut nctx, ri1.clone(), Some(leaf.clone()))?;
+                assert!(
+                    st_nest
+                        .apply(Proposal::new(
+                            nev()?,
+                            Command::AdmitSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: e_n3,
+                                new_revision: RevisionId::const_new::<4>(),
+                            },
+                        ))
+                        .is_ok()
+                );
+                let ri2 = st_nest
+                    .view()
+                    .ready_atomic_transitions()
+                    .into_iter()
+                    .find(|r| r.session_id == s2 && r.transition == ri1.transition)?;
+                let e_n4 = run_one(&mut st_nest, &mut nev, &mut njob, &mut nctx, ri2, Some(leaf))?;
+                assert!(
+                    st_nest
+                        .apply(Proposal::new(
+                            nev()?,
+                            Command::AdmitSplice {
+                                scope: ROOT_SCOPE_ID,
+                                source_result_event: e_n4,
+                                new_revision: RevisionId::const_new::<5>(),
+                            },
+                        ))
+                        .is_ok()
+                );
+                // Drain s2 -> Continuation(1) exits directly into Continuation(0)'s interior place cp3 (model.rs:192)!
+                while let Some(r) = st_nest.view().ready_atomic_transitions().into_iter().find(|r| r.session_id == s2) {
+                    let _ = run_one(&mut st_nest, &mut nev, &mut njob, &mut nctx, r, None)?;
+                }
+                assert!(st_nest.view().is_session_exited(s2));
+
+                // 5) Remaining replay & replay_with_contexts error edges (state.rs:409, 411; replay.rs:18-19, 38, 57, 90, 259)!
+                let base_start = st_c.event_log().accepted()[0].clone();
+                let mk = |id: EventId, fact: Fact| -> Option<symbiote_event_log::Accepted<Fact>> {
+                    let mut log = symbiote_event_log::EventLog::new();
+                    drop(log.restore_accepted(base_start.id(), base_start.payload().clone()).ok()?);
+                    log.restore_accepted(id, fact).ok()
+                };
+                let ef = EventId::try_new(3, 99).ok()?;
+                // replay.rs:18-19 + state.rs:409: forged Fact::JobRunning with unknown JobId -> UnknownJob!
+                let f_run_unk = mk(
+                    ef,
+                    Fact::JobRunning { job: JobId::const_new::<88>(), causes: vec![base_start.id()] },
+                )?;
+                assert!(matches!(
+                    ExecutionState::replay_with_contexts(&[base_start.clone(), f_run_unk], &store),
+                    Err(KernelError::UnknownJob(_))
+                ));
+                // state.rs:411: forged duplicate StartSession -> validate_command_with_mode Err in replay_with_contexts!
+                let f_dup_start = mk(ef, base_start.payload().clone())?;
+                assert!(matches!(
+                    ExecutionState::replay_with_contexts(&[base_start.clone(), f_dup_start], &store),
+                    Err(KernelError::SessionAlreadyStarted)
+                ));
+                // replay.rs:38 + replay.rs:259: Fact::CompositeEntered with unknown parent_scope!
+                let f_ce_unk = mk(
+                    ef,
+                    Fact::CompositeEntered {
+                        parent_scope: sc_unk,
+                        parent_revision: INITIAL_REVISION_ID,
+                        child_scope: ScopeInstanceId::const_new::<2>(),
+                        transition: t1,
+                        consumed_tokens: vec![KernelToken::new(base_start.id(), sc1, g1)],
+                        entry_context_id: sc1,
+                        entry_outcome: g1,
+                        causes: vec![base_start.id()],
+                    },
+                )?;
+                assert!(matches!(
+                    ExecutionState::replay(&[base_start.clone(), f_ce_unk]),
+                    Err(KernelError::UnknownScope(_))
+                ));
+                // replay.rs:57: Fact::CompositeEntryRejected with bad consumed_tokens!
+                let f_cr_bad = mk(
+                    ef,
+                    Fact::CompositeEntryRejected {
+                        parent_scope: ROOT_SCOPE_ID,
+                        parent_revision: INITIAL_REVISION_ID,
+                        transition: t1,
+                        consumed_tokens: Vec::new(),
+                        reason: CompositeEntryRejectionReason::RecordTooLarge,
+                        causes: vec![base_start.id()],
+                    },
+                )?;
+                assert!(matches!(
+                    ExecutionState::replay(&[base_start.clone(), f_cr_bad]),
+                    Err(KernelError::ReplayLogMismatch(_))
+                ));
+                // replay.rs:90: Fact::CancelAcknowledged with empty causes!
+                let f_ack_empty = mk(
+                    ef,
+                    Fact::CancelAcknowledged {
+                        job: j1,
+                        causes: Vec::new(),
+                    },
+                )?;
+                assert!(matches!(
+                    ExecutionState::replay(&[base_start.clone(), f_ack_empty]),
+                    Err(KernelError::ReplayLogMismatch(_))
+                ));
+
+                // 6) Final monomorphization parity on <u8>, <String>, and view/context_join branches:
+                // (a) submittable_created_jobs on a Cancelled session (view.rs:180:21 False branch)
+                assert_eq!(st_can_sub.view().submittable_created_jobs().len(), 0);
+
+                // (b) derive_composite_entry_input::<u8> unknown scope (view.rs:608)
+                let mut bad_scope_ready = ready_c[0].clone();
+                bad_scope_ready.scope = sc_unk;
+                assert!(matches!(
+                    st_c.view().derive_composite_entry_input(&bad_scope_ready, &store),
+                    Err(KernelError::UnknownScope(_))
+                ));
+
+                // (c) apply_with_persist_mode hitting CapacityExceeded on BOTH rejected (state.rs:325)
+                //     and accepted (state.rs:340) in ONE unified closure instantiation!
+                let mut st_cap_p = ExecutionState::with_max_events(EventCapacity::try_from_usize(1)?);
+                assert!(matches!(
+                    apply_with_persist_mode::<u8>(
+                        &mut st_cap_p,
+                        Proposal::new(
+                            EventId::try_new(14, 1).ok()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: leaf_for_p(cap)?,
+                                initial_context_id: sc1,
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ),
+                        Some(&store),
+                        false,
+                    ),
+                    Ok(Ok(_))
+                ));
+                assert_eq!(
+                    apply_with_persist_mode::<u8>(
+                        &mut st_cap_p,
+                        Proposal::new(EventId::try_new(14, 2).ok()?, Command::MarkRunning { job: j1 }),
+                        Some(&store),
+                        true,
+                    ),
+                    Err(())
+                );
+                assert!(matches!(
+                    apply_with_persist_mode::<u8>(
+                        &mut st_cap_p,
+                        Proposal::new(EventId::try_new(14, 2).ok()?, Command::MarkRunning { job: j1 }),
+                        Some(&store),
+                        false,
+                    ),
+                    Ok(Err(Refusal::DomainRejected(_)))
+                ));
+                assert_eq!(
+                    apply_with_persist_mode::<u8>(
+                        &mut st_cap_p,
+                        Proposal::new(EventId::try_new(14, 3).ok()?, Command::MarkRunning { job: j1 }),
+                        Some(&store),
+                        false,
+                    ),
+                    Ok(Err(Refusal::CapacityExceeded))
+                );
+                assert_eq!(
+                    apply_with_persist_mode::<u8>(
+                        &mut st_cap_p,
+                        Proposal::new(
+                            EventId::try_new(14, 4).ok()?,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j1,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ),
+                        Some(&store),
+                        false,
+                    ),
+                    Ok(Err(Refusal::CapacityExceeded))
+                );
+
+                // (d) replay_with_contexts_and_max_events::<u8> hitting Ok, verify_witnessed_contexts Err, and replay_step Err (state.rs:401)!
+                assert!(
+                    ExecutionState::replay_with_contexts_and_max_events(
+                        st_c.event_log().accepted(),
+                        &store,
+                        EventCapacity::try_from_usize(1024)?,
+                    )
+                    .is_ok()
+                );
+                assert!(
+                    ExecutionState::replay_with_contexts_and_max_events(
+                        st_c.event_log().accepted(),
+                        &empty_store,
+                        EventCapacity::try_from_usize(1024)?,
+                    )
+                    .is_err()
+                );
+                assert!(
+                    ExecutionState::replay_with_contexts_and_max_events(
+                        st_c.event_log().accepted(),
+                        &store,
+                        EventCapacity::try_from_usize(1)?,
+                    )
+                    .is_err()
+                );
+
+                // (e) verify_witnessed_contexts::<u8> (apply.rs:597, 599, 635) + verify_succeed_job_contexts::<u8> (apply.rs:694):
+                //     - EnterComposite with entry_context_id present in store, but consumed token context MISSING (apply.rs:597)
+                //     - EnterComposite with mismatched entry_context_id on 2-port fan-in (apply.rs:599)
+                //     - ExitComposite via apply_with_contexts::<u8> (apply.rs:635)
+                //     - ReportSuccess with non-monotonic output_context_id via apply_with_contexts::<u8> (apply.rs:694)
+                //     - 0-dependency (control-only) transition via apply_with_contexts::<u8> (context_join.rs:90)
+                let wf_ctrl_comp = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2],
+                        vec![
+                            Transition::try_composite(
+                                t1,
+                                vec![InputPort::control(p1, None)],
+                                vec![p2],
+                                leaf_for_p(cap)?,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut st_u8 = ExecutionState::new();
+                let mut su = 1u64;
+                let mut evu = || EventId::try_new(15, { let s = su; su += 1; s }).ok();
+                assert!(
+                    st_u8
+                        .apply_with_contexts(
+                            Proposal::new(
+                                evu()?,
+                                Command::StartSession {
+                                    session: s1,
+                                    workflow: wf_ctrl_comp,
+                                    initial_context_id: sc1,
+                                    entry_outcome: g1,
+                                    run_salt: None,
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                let c_empty_u8 = store.intern(Context::try_new(Vec::new()).ok()?).ok()?;
+                // Control-only EnterComposite hits collect_dependency_slices::<u8> empty branch (context_join.rs:90)!
+                assert!(matches!(
+                    st_u8.apply_with_contexts(
+                        Proposal::new(
+                            evu()?,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: ScopeInstanceId::const_new::<2>(),
+                                transition: t1,
+                                selected_indices: vec![0],
+                                entry_context_id: sc1, // mismatch vs empty join -> apply.rs:599!
+                            },
+                        ),
+                        &store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::CompositeEntryContextMismatch { .. }))
+                ));
+                assert!(
+                    st_u8
+                        .apply_with_contexts(
+                            Proposal::new(
+                                evu()?,
+                                Command::EnterComposite {
+                                    parent_scope: ROOT_SCOPE_ID,
+                                    child_scope: ScopeInstanceId::const_new::<2>(),
+                                    transition: t1,
+                                    selected_indices: vec![0],
+                                    entry_context_id: c_empty_u8,
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                // Run child job in scope 2: test non-monotonic output (apply.rs:694) then valid output + ExitComposite::<u8> (apply.rs:635)!
+                assert!(
+                    st_u8
+                        .apply_with_contexts(
+                            Proposal::new(
+                                evu()?,
+                                Command::CreateJob {
+                                    scope: ScopeInstanceId::const_new::<2>(),
+                                    job: j1,
+                                    transition: t1,
+                                    selected_indices: vec![0],
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    st_u8
+                        .apply_with_contexts(
+                            Proposal::new(
+                                evu()?,
+                                Command::SubmitJob {
+                                    job: j1,
+                                    deadline_epoch_ms: None,
+                                    producer_descriptor_id: None,
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    st_u8
+                        .apply_with_contexts(
+                            Proposal::new(evu()?, Command::MarkRunning { job: j1 }),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    st_u8
+                        .apply_with_contexts(
+                            Proposal::new(
+                                evu()?,
+                                Command::ReportSuccess {
+                                    job: j1,
+                                    outcome: g1,
+                                    output_context_id: sc3,
+                                    proposed_expansion: None,
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    st_u8
+                        .apply_with_contexts(
+                            Proposal::new(
+                                evu()?,
+                                Command::ExitComposite {
+                                    child_scope: ScopeInstanceId::const_new::<2>(),
+                                    exit_token_index: 0,
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+
+                // Non-monotonic ReportSuccess via apply_with_contexts::<u8> (apply.rs:694):
+                // Start session with sc3 ([1, 2]), attempt ReportSuccess with sc2 ([2])!
+                let mut st_nm = ExecutionState::new();
+                let mut sn = 1u64;
+                let mut evn = || EventId::try_new(16, { let s = sn; sn += 1; s }).ok();
+                assert!(
+                    st_nm
+                        .apply_with_contexts(
+                            Proposal::new(
+                                evn()?,
+                                Command::StartSession {
+                                    session: s1,
+                                    workflow: leaf_for_p(cap)?,
+                                    initial_context_id: sc3,
+                                    entry_outcome: g1,
+                                    run_salt: None,
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    st_nm
+                        .apply_with_contexts(
+                            Proposal::new(
+                                evn()?,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: j1,
+                                    transition: t1,
+                                    selected_indices: vec![0],
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    st_nm
+                        .apply_with_contexts(
+                            Proposal::new(
+                                evn()?,
+                                Command::SubmitJob {
+                                    job: j1,
+                                    deadline_epoch_ms: None,
+                                    producer_descriptor_id: None,
+                                },
+                            ),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(
+                    st_nm
+                        .apply_with_contexts(
+                            Proposal::new(evn()?, Command::MarkRunning { job: j1 }),
+                            &store,
+                        )
+                        .is_ok()
+                );
+                assert!(matches!(
+                    st_nm.apply_with_contexts(
+                        Proposal::new(
+                            evn()?,
+                            Command::ReportSuccess {
+                                job: j1,
+                                outcome: g1,
+                                output_context_id: sc2,
+                                proposed_expansion: None,
+                            },
+                        ),
+                        &store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::JobOutputNotMonotonic { .. }))
+                ));
+
+                // EnterComposite::<u8> where entry_context_id IS in `store` (sc1) while consumed token context (c4) is MISSING (apply.rs:597)!
+                let wf_c_miss = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2],
+                        vec![
+                            Transition::try_composite(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                leaf_for_p(cap)?,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut st_cm2 = ExecutionState::new();
+                assert!(
+                    st_cm2
+                        .apply(Proposal::new(
+                            EventId::try_new(17, 1).ok()?,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf_c_miss,
+                                initial_context_id: ContextId::const_new::<888>(),
+                                entry_outcome: g1,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok()
+                );
+                assert!(matches!(
+                    st_cm2.apply_with_contexts(
+                        Proposal::new(
+                            EventId::try_new(17, 2).ok()?,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: ScopeInstanceId::const_new::<2>(),
+                                transition: t1,
+                                selected_indices: vec![0],
+                                entry_context_id: ContextId::const_new::<888>(),
+                            },
+                        ),
+                        &store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
+                ));
+                // EnterComposite::<u8> where entry_context_id (sc1) IS in `partial_store` while 2-port consumed tokens (ov_l/ov_ri) are MISSING -> apply.rs:597!
+                let mut st_ov_miss = st_ov.clone();
+                assert!(matches!(
+                    st_ov_miss.apply_with_contexts(
+                        Proposal::new(
+                            ov_ev()?,
+                            Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                child_scope: ScopeInstanceId::const_new::<2>(),
+                                transition: t4,
+                                selected_indices: vec![0, 0],
+                                entry_context_id: ov_r, // IS in partial_store (id 1), while ov_l/ov_ri (ids 2,3) are MISSING!
+                            },
+                        ),
+                        &partial_store,
+                    ),
+                    Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
+                ));
+
+                // (f) collect_indexed_lineage duplicate stack entry (!visited.insert(er) at context_join.rs:184):
+                //     e_dup has dep_origins = [ea, er] and ea has dep_origins = [er], so er is pushed from e_dup
+                //     BEFORE ea is popped, then ea pushes er again; the second er pops & visits er, and the
+                //     earlier-pushed er hits `!visited.insert(er)` == true!
+                let e_dup = EventId::try_new(7, 6).ok()?;
+                drop(lin.insert(
+                    e_dup,
+                    TokenLineage {
+                        context_id: cja,
+                        dep_origins: vec![ea, er],
+                        is_passthrough: false,
+                        verified_contributions: None,
+                    },
+                ));
+                assert!(try_provenance_join_slices(&[e_dup], &lin, &cj_store).ok()?.is_some());
+
+                // (g) join_dependency_slices::<String> hitting BOTH collect_dependency_slices Err (L70) AND ByteLimitExceeded (L71) in ONE monomorphization!
+                let mut str_store = ContextStore::<String>::new();
+                let big_a = "a".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES / 2 + 64);
+                let big_b = "b".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES / 2 + 64);
+                let cs_a = str_store.intern(Context::try_new(vec![big_a]).ok()?).ok()?;
+                let cs_b = str_store.intern(Context::try_new(vec![big_b]).ok()?).ok()?;
+                let tok_sa = KernelToken::new(EventId::try_new(19, 1).ok()?, cs_a, g1);
+                let tok_sb = KernelToken::new(EventId::try_new(19, 2).ok()?, cs_b, g1);
+                let tok_smiss = KernelToken::new(EventId::try_new(19, 3).ok()?, ContextId::const_new::<999>(), g1);
+                let empty_st = ExecutionState::new();
+                assert!(
+                    empty_st
+                        .join_dependency_contexts(&[(PortKind::Dependency, tok_sa)], &str_store)
+                        .is_ok()
+                );
+                assert!(matches!(
+                    empty_st.join_dependency_contexts(&[(PortKind::Dependency, tok_smiss)], &str_store),
+                    Err(KernelError::MissingContext(_))
+                ));
+                assert!(matches!(
+                    empty_st.join_dependency_contexts(
+                        &[(PortKind::Dependency, tok_sa), (PortKind::Dependency, tok_sb)],
+                        &str_store,
+                    ),
+                    Err(KernelError::Context(symbiote_context::ContextError::ByteLimitExceeded))
+                ));
+
+                drop(base_start);
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+fn leaf_for_p(
+    cap: crate::domain::CapabilityId,
+) -> Option<symbiote_petri::WorkflowNet<crate::domain::CapabilityId, symbiote_petri::GuardTag>> {
+    let p1 = symbiote_petri::PlaceId::const_new::<1>();
+    let p2 = symbiote_petri::PlaceId::const_new::<2>();
+    let t1 = symbiote_petri::TransitionId::const_new::<1>();
+    let tr = symbiote_petri::Transition::try_atomic(
+        t1,
+        vec![symbiote_petri::InputPort::dependency(p1, None)],
+        vec![p2],
+        cap,
+    )
+    .ok()?;
+    let net = symbiote_petri::PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+    symbiote_petri::WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+}

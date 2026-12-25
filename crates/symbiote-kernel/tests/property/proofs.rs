@@ -619,3 +619,36 @@ mod should_advance_session_head {
         }
     }
 }
+
+mod continuation_arena_props {
+    use proptest::prelude::*;
+
+    use super::super::{ContinuationArena, ScopeWorkflowOwner};
+    use crate::domain::RevisionId;
+
+    proptest! {
+        #[test]
+        fn insert_get_mut_and_values_preserve_insertion_order(
+            values in prop::collection::vec(0u32..=1000, 1..=8),
+            delta in 1u32..=50,
+        ) {
+            let mut arena = ContinuationArena::new();
+            let mut slots = Vec::new();
+            for (idx, &val) in values.iter().enumerate() {
+                if let Some(rev) = RevisionId::try_from_u64((idx as u64) + 1) {
+                    let slot = arena.push(rev, ScopeWorkflowOwner::Active, val);
+                    slots.push((rev, slot, val));
+                }
+            }
+            for &(_, slot, orig) in &slots {
+                *arena.get_mut(slot) = orig + delta;
+            }
+            let collected: Vec<u32> = arena.values().copied().collect();
+            let expected: Vec<u32> = slots.iter().map(|&(_, _, v)| v + delta).collect();
+            prop_assert_eq!(collected, expected);
+            for &(rev, _, orig) in &slots {
+                prop_assert_eq!(arena.get_by_revision(rev), Some(&(orig + delta)));
+            }
+        }
+    }
+}
