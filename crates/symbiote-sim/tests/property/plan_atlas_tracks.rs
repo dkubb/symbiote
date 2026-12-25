@@ -49,6 +49,8 @@ mod run_atlas_combinator_and_routing_track {
             let b = run_atlas_combinator_and_routing_track(seed);
             prop_assert_eq!(&a, &b);
             prop_assert!(a.is_ok());
+            // Empty-branch context join is always the identity empty vector.
+            prop_assert!(super::super::ref_context_join_strings(&[]).is_empty());
         }
     }
 }

@@ -58,7 +58,210 @@ mod faulty_event_log_store {
                     prop_assert_eq!(store.injected_cursor_faults(), faults);
                     prop_assert_eq!(store.injected_rejected_faults(), 0);
                     prop_assert_eq!(store.injected_accepted_faults(), 0);
+                    prop_assert!(store.inner().load_snapshot().is_ok());
                 }
+            }
+        }
+    }
+
+    mod sim_tick_helpers {
+        use symbiote_kernel::{JobId, KernelError};
+        use symbiote_runtime::{RuntimeError, StoreError, StoreKind, TickKind, TickOutcome};
+        use symbiote_scheduler::Capacity;
+
+        use super::super::super::{
+            SimTickCoordOps, SimTickStep, classify_sim_tick_outcome, drain_while_some_dyn,
+            drive_ticks_until_done_dyn, ensure_completed, ensure_oracle, ensure_snapshot_parity,
+            finish_oracle, record_check, retry_store_write_dyn, step_sim_worker_or_halt,
+            step_tick_with_store_parity_dyn, store_err_to_sim,
+        };
+        use super::*;
+        use crate::SimError;
+        use crate::fault::FaultProfile;
+        use crate::oracle::OracleError;
+        use crate::worker::SimWorker;
+
+        struct StubCoord {
+            tick_res: Option<Result<TickOutcome, RuntimeError>>,
+            verify_err: bool,
+            rank_err: bool,
+        }
+
+        impl SimTickCoordOps for StubCoord {
+            fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
+                self.tick_res.take().unwrap_or(Ok(TickOutcome::Idle))
+            }
+            fn verify_step_and_store(&self, _cap: Capacity) -> Result<(), OracleError> {
+                if self.verify_err {
+                    Err(OracleError::StateMismatch { field: "step" })
+                } else {
+                    Ok(())
+                }
+            }
+            fn verify_ranked_prefix(&self) -> Result<(), OracleError> {
+                if self.rank_err {
+                    Err(OracleError::StateMismatch { field: "rank" })
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn helper_predicates_retry_loops_and_tick_classifiers_fail_closed(seed in any::<u64>()) {
+                let perm_store = StoreError::Poisoned(StoreKind::EventLog);
+                prop_assert_eq!(
+                    store_err_to_sim(perm_store),
+                    SimError::Runtime(RuntimeError::Store(perm_store)),
+                );
+                prop_assert_eq!(
+                    ensure_oracle(false, "o"),
+                    Err(SimError::Oracle(OracleError::StateMismatch { field: "o" })),
+                );
+                prop_assert_eq!(
+                    ensure_snapshot_parity(false, "s"),
+                    Err(SimError::Oracle(OracleError::StoreSnapshotMismatch { detail: "s" })),
+                );
+                prop_assert_eq!(
+                    ensure_completed(false),
+                    Err(SimError::SessionDidNotComplete(TickKind::Idle)),
+                );
+                let mut latched = None;
+                record_check(&mut latched, false, "first");
+                record_check(&mut latched, false, "second");
+                prop_assert_eq!(
+                    finish_oracle(latched),
+                    Err(SimError::Oracle(OracleError::StateMismatch { field: "first" })),
+                );
+
+                // drive_ticks_until_done_dyn propagates step error and budget exhaustion.
+                let mut ticks = 0usize;
+                prop_assert_eq!(
+                    drive_ticks_until_done_dyn(&mut ticks, 2, &mut |_| {
+                        Err(SimError::TickBudgetExceeded { limit: 9 })
+                    }),
+                    Err(SimError::TickBudgetExceeded { limit: 9 }),
+                );
+                prop_assert_eq!(
+                    drive_ticks_until_done_dyn(&mut ticks, 0, &mut |_| Ok(false)),
+                    Err(SimError::TickBudgetExceeded { limit: 0 }),
+                );
+
+                // drain_while_some_dyn propagates inner Err.
+                prop_assert_eq!(
+                    drain_while_some_dyn(&mut || Some(Err(SimError::SessionDidNotComplete(
+                        TickKind::Stuck,
+                    )))),
+                    Err(SimError::SessionDidNotComplete(TickKind::Stuck)),
+                );
+
+                // step_sim_worker_or_halt fails closed when worker has no pending work.
+                let mut empty_worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+                prop_assert_eq!(
+                    step_sim_worker_or_halt(&mut empty_worker, TickKind::Blocked),
+                    Err(SimError::SessionDidNotComplete(TickKind::Blocked)),
+                );
+
+                // retry_store_write_dyn propagates oracle error on transient fault, permanent store error, and non-store error.
+                let mut recovered = 0usize;
+                prop_assert_eq!(
+                    retry_store_write_dyn(
+                        &mut || Err(RuntimeError::Store(StoreError::LockHeld)),
+                        &mut || Err(OracleError::StateMismatch { field: "v" }),
+                        &mut recovered,
+                    ),
+                    Err(SimError::Oracle(OracleError::StateMismatch { field: "v" })),
+                );
+                prop_assert_eq!(
+                    retry_store_write_dyn(
+                        &mut || Err(RuntimeError::Store(perm_store)),
+                        &mut || Ok(()),
+                        &mut recovered,
+                    ),
+                    Err(SimError::Runtime(RuntimeError::Store(perm_store))),
+                );
+                prop_assert_eq!(
+                    retry_store_write_dyn(
+                        &mut || Err(RuntimeError::Kernel(KernelError::SessionAlreadyStarted)),
+                        &mut || Ok(()),
+                        &mut recovered,
+                    ),
+                    Err(SimError::Runtime(RuntimeError::Kernel(
+                        KernelError::SessionAlreadyStarted,
+                    ))),
+                );
+
+                // step_tick_with_store_parity_dyn covers verify error, ranked-prefix error, transient verify error,
+                // permanent store error, and non-store runtime error.
+                let cap = Capacity::const_new::<1>();
+                let mut t = 0usize;
+                let mut sf = 0usize;
+                let mut c1 = StubCoord { tick_res: Some(Ok(TickOutcome::Idle)), verify_err: true, rank_err: false };
+                prop_assert!(step_tick_with_store_parity_dyn(&mut c1, cap, &mut t, &mut sf).is_err());
+
+                if let Some(ev) = sample_worker_succeeded(
+                    1,
+                    JobId::const_new::<1>(),
+                    symbiote_petri::GuardTag::const_new::<1>(),
+                    false,
+                ) {
+                    // Build a JobSubmitted Accepted fact to exercise ranked-prefix check failure.
+                    let mut log = symbiote_event_log::EventLog::<symbiote_kernel::Fact>::new();
+                    if let Ok(id) = EventId::try_new(1, 1)
+                        && let Ok(sub_ev) = log.admit(
+                            symbiote_event_log::Proposal::<symbiote_kernel::Fact, ()>::new(
+                                id,
+                                symbiote_kernel::Fact::JobSubmitted {
+                                    job: JobId::const_new::<1>(),
+                                    producer_descriptor_id: None,
+                                    deadline_epoch_ms: None,
+                                    consumed_guidance_count: None,
+                                    causes: Vec::new(),
+                                },
+                            ),
+                            |_, _| Ok::<(), ()>(()),
+                        )
+                    {
+                        let mut c_rank = StubCoord {
+                            tick_res: Some(Ok(TickOutcome::Progressed(sub_ev))),
+                            verify_err: false,
+                            rank_err: true,
+                        };
+                        prop_assert!(
+                            step_tick_with_store_parity_dyn(&mut c_rank, cap, &mut t, &mut sf)
+                                .is_err()
+                        );
+                    }
+                    drop(ev);
+                }
+                let mut c2 = StubCoord {
+                    tick_res: Some(Err(RuntimeError::Store(StoreError::LockHeld))),
+                    verify_err: true,
+                    rank_err: false,
+                };
+                prop_assert!(step_tick_with_store_parity_dyn(&mut c2, cap, &mut t, &mut sf).is_err());
+                let mut c3 = StubCoord {
+                    tick_res: Some(Err(RuntimeError::Store(perm_store))),
+                    verify_err: false,
+                    rank_err: false,
+                };
+                prop_assert!(step_tick_with_store_parity_dyn(&mut c3, cap, &mut t, &mut sf).is_err());
+                let mut c4 = StubCoord {
+                    tick_res: Some(Err(RuntimeError::Kernel(KernelError::SessionAlreadyStarted))),
+                    verify_err: false,
+                    rank_err: false,
+                };
+                prop_assert!(step_tick_with_store_parity_dyn(&mut c4, cap, &mut t, &mut sf).is_err());
+
+                // classify_sim_tick_outcome Idle (allowed vs disallowed) and Stuck.
+                let allowed_idle = classify_sim_tick_outcome(TickOutcome::Idle, true, None);
+                let is_idle_blocked = matches!(allowed_idle, Ok(SimTickStep::Blocked(TickKind::Idle, None)));
+                prop_assert!(is_idle_blocked);
+                let disallowed_idle = classify_sim_tick_outcome(TickOutcome::Idle, false, None);
+                prop_assert_eq!(disallowed_idle.err(), Some(SimError::SessionDidNotComplete(TickKind::Idle)));
+                let stuck = classify_sim_tick_outcome(TickOutcome::Stuck(Vec::new()), true, None);
+                prop_assert_eq!(stuck.err(), Some(SimError::SessionDidNotComplete(TickKind::Stuck)));
             }
         }
     }

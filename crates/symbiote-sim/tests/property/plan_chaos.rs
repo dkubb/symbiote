@@ -111,6 +111,77 @@ mod render_task_graph_yaml {
             let yaml = render_task_graph_yaml(&original, seed);
             let parsed: Result<TaskGraph, _> = yaml.parse();
             prop_assert_eq!(parsed.as_ref().ok(), Some(&original));
+
+            // Exercise all double-quoted escapes (`\\`, `"`, `\n`, `\r`, `\t`, control), unsafe plain scalars
+            // (`null` dep id, leading-space block description, `\r` description, control title),
+            // multi-output task labels, and non-empty-subgraph compile error propagation.
+            let escaped = super::super::escape_double_quoted("a\\b\"c\nd\re\tf\x07");
+            prop_assert_eq!(escaped, "a\\\\b\\\"c\\nd\\re\\tf\\u0007");
+            prop_assert_eq!(super::super::format_yaml_scalar("null"), "\"null\"");
+
+            let mut rendered_buf = String::new();
+            let mut render_rng = crate::rng::SimRng::from_u64(seed);
+            for idx in 0..8 {
+                super::super::render_task_title(
+                    &mut rendered_buf,
+                    &format!("ctrl{ch}title"),
+                    idx,
+                    &mut render_rng,
+                );
+            }
+            super::super::render_task_description(
+                &mut rendered_buf,
+                "  leading space\nsecond",
+                0,
+                &mut render_rng,
+            );
+            prop_assert!(rendered_buf.contains("|2"));
+
+            let Ok(null_id) = TaskId::from_str("null") else {
+                return Err(TestCaseError::fail("failed to build null TaskId"));
+            };
+            let Ok(dep_id) = TaskId::from_str("T-USER") else {
+                return Err(TestCaseError::fail("failed to build T-USER TaskId"));
+            };
+            let Ok(unsafe_title) = TaskTitle::from_str("foo: bar") else {
+                return Err(TestCaseError::fail("failed to build unsafe TaskTitle"));
+            };
+            let Ok(cr_desc) = TaskDescription::from_str("line1\r\nline2") else {
+                return Err(TestCaseError::fail("failed to build cr TaskDescription"));
+            };
+            let t1 = PlanTask::new(null_id.clone(), unsafe_title.clone(), TaskStatus::Pending)
+                .with_description(cr_desc);
+            let t2 = PlanTask::new(dep_id.clone(), unsafe_title, TaskStatus::Pending)
+                .with_depends_on(vec![null_id]);
+            if let Ok(rich_graph) = TaskGraph::try_new(vec![t1, t2]) {
+                for offset in 0u64..8 {
+                    let rendered = render_task_graph_yaml(&rich_graph, seed.wrapping_add(offset));
+                    let reparsed: Result<TaskGraph, _> = rendered.parse();
+                    prop_assert_eq!(reparsed.as_ref().ok(), Some(&rich_graph));
+                }
+                prop_assert_eq!(
+                    super::super::ensure_plan_state(false, "plan_bad"),
+                    Err(crate::oracle::OracleError::StateMismatch { field: "plan_bad" }),
+                );
+                prop_assert_eq!(
+                    super::super::task_output_labels(&dep_id, 2),
+                    vec!["task:T-USER:0".to_owned(), "task:T-USER:1".to_owned()],
+                );
+                let non_empty_err = super::super::resolve_plan_compile_result(
+                    &rich_graph,
+                    PlanFilter::All,
+                    Err(symbiote_plan::CompileError::PlaceLimitExceeded {
+                        required: 9999,
+                        max: 4096,
+                    }),
+                );
+                prop_assert_eq!(
+                    non_empty_err,
+                    Err(crate::SimError::Oracle(
+                        crate::oracle::OracleError::StateMismatch { field: "plan_compile" }
+                    )),
+                );
+            }
         }
     }
 }

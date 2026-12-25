@@ -15,9 +15,59 @@ mod build_process_control_workflow {
         #![proptest_config(ProptestConfig::with_cases(4))]
 
         #[test]
-        fn workflow_structure_is_deterministic(_seed in any::<u8>()) {
+        fn workflow_structure_is_deterministic(seed in any::<u8>()) {
+            use std::sync::Arc;
+
+            use symbiote_adapter_cli::{
+                CliProviderConfig, CliTimeoutSecs, ConcurrentCliWorkerPort, ProcessError,
+                ProcessFailure, StdProcessRunner,
+            };
+            use symbiote_kernel::SessionId;
+            use symbiote_runtime::{SessionBinding, SessionOriginDigest, WorkerPort as _};
+
+            use crate::guidance::job;
+            use crate::ports::{SimClock, SimProcessControlPort};
+            use crate::rng::SimRng;
+
             let wf = build_process_control_workflow();
             prop_assert!(wf.is_some());
+
+            // Verify staging port forwarding methods & failure-matcher helpers.
+            let clock = Arc::new(SimClock::new());
+            let runner = StdProcessRunner::with_clock_control_and_timeout(
+                Arc::clone(&clock),
+                SimProcessControlPort::new(),
+                CliTimeoutSecs::const_new::<1>(),
+            );
+            let worker = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::codex(),
+                runner,
+                clock,
+                Vec::new(),
+            );
+            let mut port = super::super::ProcessControlStagingPort::new(
+                worker,
+                SimRng::from_u64(u64::from(seed)),
+                super::super::StagingMode::StandardFaults,
+            );
+            prop_assert_eq!(port.poll_report(), None);
+            prop_assert_eq!(port.poll_durable_report(), None);
+            prop_assert_eq!(port.poll_sequenced_report(), None);
+            prop_assert_eq!(port.unacknowledged_report(), None);
+            prop_assert_eq!(port.unacknowledged_report_seq(), None);
+            prop_assert_eq!(port.session_initial_context(), None);
+            let binding =
+                SessionBinding::new(SessionId::const_new::<1>(), SessionOriginDigest::from_u128(1));
+            prop_assert!(port.bind_session(binding).is_ok());
+            prop_assert!(port.verify_session_binding(binding).is_ok());
+            let sample = job();
+            drop(port.producer_provenance(&sample));
+            port.deliver_steering_guidance(sample.job_id, &[]);
+            prop_assert!(port.dispatch(sample).is_ok());
+            prop_assert!(super::super::extract_unconfirmed_stop_handle(Ok(None)).is_none());
+            prop_assert!(!super::super::is_stdin_writer_failure(&Err(
+                ProcessFailure::Terminal(ProcessError::IoFailed("other".to_owned()))
+            )));
         }
     }
 }

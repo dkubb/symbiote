@@ -10,12 +10,16 @@ mod percent {
         #[test]
         fn try_new_matches_zero_through_hundred_inclusive(raw in any::<u8>()) {
             let parsed = Percent::try_new(raw);
+            let from_str = raw.to_string().parse::<Percent>();
             prop_assert_eq!(parsed.is_ok(), raw <= 100);
+            prop_assert_eq!(from_str.is_ok(), raw <= 100);
             if let Ok(pct) = parsed {
                 prop_assert_eq!(pct.as_u8(), raw);
                 prop_assert_eq!(pct.is_zero(), raw == 0);
                 prop_assert_eq!(pct.is_nonzero(), raw > 0);
+                prop_assert_eq!(from_str.ok(), Some(pct));
             }
+            prop_assert!("not-a-number".parse::<Percent>().is_err());
         }
         #[test]
         fn arb_percent_bimodal_always_produces_valid_percent(pct in arb_percent_bimodal()) {
@@ -45,8 +49,28 @@ mod fault_profile {
         #[test]
         fn arb_fault_profile_bimodal_preserves_clean_predicate(
             profile in arb_fault_profile_bimodal(),
+            store_pct in arb_percent_bimodal(),
+            oversized_pct in arb_percent_bimodal(),
         ) {
+            prop_assert_eq!(FaultProfile::default(), FaultProfile::clean());
             prop_assert_eq!(profile.has_any_fault(), !profile.is_clean());
+            let with_store = FaultProfile::clean().with_store_fault_pct(store_pct);
+            prop_assert_eq!(with_store.is_clean(), store_pct.is_zero());
+            prop_assert_eq!(with_store.has_any_fault(), store_pct.is_nonzero());
+            let with_oversized = FaultProfile::clean().with_oversized_splice_pct(oversized_pct);
+            prop_assert_eq!(with_oversized.is_clean(), oversized_pct.is_zero());
+            prop_assert_eq!(with_oversized.has_any_fault(), oversized_pct.is_nonzero());
+            // Setting any single fault axis alone determines is_clean() == axis.is_zero().
+            for single in [
+                FaultProfile { reorder_pct: store_pct, ..FaultProfile::clean() },
+                FaultProfile { in_doubt_pct: store_pct, ..FaultProfile::clean() },
+                FaultProfile { cancel_race_pct: store_pct, ..FaultProfile::clean() },
+                FaultProfile { malformed_splice_pct: store_pct, ..FaultProfile::clean() },
+                FaultProfile { crash_recover_pct: store_pct, ..FaultProfile::clean() },
+            ] {
+                prop_assert_eq!(single.is_clean(), store_pct.is_zero());
+                prop_assert_eq!(single.has_any_fault(), store_pct.is_nonzero());
+            }
         }
 
         #[test]
