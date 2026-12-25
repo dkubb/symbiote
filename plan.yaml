@@ -72,6 +72,11 @@ tasks:
   git_base_revision: 81dc2c79f81075ebd67164724db606acffffc07b
   git_head_revision: f6b1e6eed9fe3dfd807116a81b481567c87881e1
   evidence: 'HEAD f6b1e6e: cargo xtask ci PASS, Verus 67 verified/0 errors/0 triggers, llvm-cov 100.00% (488/488 regions, 58/58 fns, 286/286 lines, 0 missed branches), 17 Gherkin scenarios.'
+- id: T-DOC-CRYPTO-PROVENANCE-AND-GLOSSARY-SCOPE
+  title: Record sha256.rs ownership provenance and move crate-local OS structs out of global GLOSSARY.md
+  description: 'Maturity: publishable. Closes two conceptual-mass and provenance gaps: (1) record explicit build-vs-depend ownership rationale (why self-hosted pure-Rust FIPS 180-4 crates/symbiote-kernel/src/sha256.rs vs. an audited #![forbid(unsafe_code)] crate such as sha2) plus a concrete Revisit when: trigger in docs/verification.md sections 3 and 6; (2) audit spec/GLOSSARY.md (85+ rows) to keep cross-boundary domain vocabulary (core, runtime, plan, atlas) in global spec/GLOSSARY.md while relocating crate-local OS implementation structs (such as CgroupAttachmentTiming, OperationalEnvVarName, StdinDeliveryState, DrainWaitKind) to owning-crate documentation without losing local naming precision or breaking check_glossary_forbidden_synonyms. Pass cargo xtask ci, cargo xtask docs, and cargo xtask verify.'
+  status: pending
+  assignee: https://github.com/dkubb
 - id: T-EVENT-LOG
   title: Implement symbiote-event-log causal EventLog with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-event-log + spec/features/event-log.feature. Model ProducerId, LocalSeq, EventId, CausalRecord trait, Proposal, sealed Accepted<E>, Refusal, and EventLog enforcing fresh IDs, causal closure, same-producer causal monotonicity, permanent rejected-ID consumption, and view-independent causal_depth using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
