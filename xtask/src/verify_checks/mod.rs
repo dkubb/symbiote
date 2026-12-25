@@ -479,3 +479,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
 #[cfg(test)]
 #[path = "../../tests/unit/verify_checks/mod.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/mod.rs"]
+mod proptests;

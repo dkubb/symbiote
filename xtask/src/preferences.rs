@@ -799,3 +799,7 @@ pub(crate) fn format_preferences_union(
 #[cfg(test)]
 #[path = "../tests/unit/preferences.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/preferences.rs"]
+mod proptests;
