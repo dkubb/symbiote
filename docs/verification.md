@@ -185,6 +185,91 @@ suite (`crates/symbiote-provider-contract/tests/`).
         `"invalid pattern identifier"` were only discoverable from unit tests
         rather than external specs.
 
+### Wave 2: Stateful Mid-Tier Clean-Room Drill (`crates/symbiote-plan`)
+
+To extend specification-completeness auditing from a stateless contract crate
+to a stateful mid-tier boundary (without churning Verus-verified Tier 0/1
+foundations), a two-phase blind clean-room rebuild drill was executed on
+`crates/symbiote-plan` inside an isolated throwaway `/tmp` archive exported
+without `.git` history (deleted immediately after verification). With
+`crates/symbiote-plan/src/`, `tests/unit/`, and `tests/property/` deleted, a
+fresh clean-room worker rebuilt `crates/symbiote-plan/src/` from
+`spec/features/plan.feature`, `spec/GLOSSARY.md`, `docs/architecture.md`,
+`docs/verification.md`, `crates/symbiote-plan/Cargo.toml`, and the black-box
+integration suite (`crates/symbiote-plan/tests/integration/plan_scenarios.rs`).
+
+- **Phase A (specs + black-box `plan_scenarios.rs`):** A 5-module, 3,720-line
+    `#![no_std]` / `#![forbid(unsafe_code)]` rebuild passed 11 of 12 scenarios
+    initially (failing only on topological emission-order port-limit
+    precedence on a 1-to-65 fan-out star) and 12 of 12 scenarios across both
+    default (`serde`) and `--no-default-features` once port checks followed
+    `PlanFork` -> tasks -> `PlanJoin` order.
+- **Phase B (downstream parity against `symbiote-sim` and `apps/symbiote`):**
+    Compiling downstream consumers against the Phase A build produced 59
+    compile errors in `symbiote-sim` and 38 in `apps/symbiote`, exposing
+    public API surfaces invisible to `plan.feature` and `plan_scenarios.rs`:
+    role-discriminated `TaskBindingBody` (`PlanFork`, `Task(BoundTask)`,
+    `Gate(BoundGate)`, `GatePass(BoundGatePass)`, `PlanJoin(JoinedLeaves)`),
+    data-carrying `CompileMode::GateLoop(MaxTaskTries)` (contradicting the
+    earlier unit-enum wording in `spec/GLOSSARY.md`), `TaskGraph::from_str`
+    and `TaskGraph::from_yaml`, `TaskGraph::compile_with_mode`,
+    `CompiledPlan::filter` and `binding_for_transition`,
+    `TaskAttempt::is_first_try`, unwrapped `PlanTask::with_*` builders, the
+    five compile-time-asserted tick/capacity constants (`MAX_PLAN_TASKS`,
+    `PETRI_MAX_TRANSITIONS`, `PLAN_TRANSITION_LIFECYCLE_TICKS`,
+    `PLAN_COMPLETION_TICKS`, `MAX_COMPILED_PLAN_TICKS`), and the closed
+    8-variant `CompileError` enum.
+- **Downstream runtime behavioral gaps:** After shimming those APIs (4,040
+    lines total), `apps/symbiote` passed 477 of 478 tests (the 1 failure
+    exposed map-only JSON deserialization on `TaskAttempt` rejecting
+    `"[1, 2]"`) and `symbiote-sim` plan tests passed 18 of 27 lib tests plus
+    `rt_39` gate-loop chaos while exposing three undocumented YAML and domain
+    rules: 64-hex SHA-256 `git_*_revision` acceptance alongside 40-hex SHA-1,
+    permissive UTF-8 / escaped C0/DEL/C1/`\u2028`/`\u2029` round-tripping in
+    `TaskDescription` plus spaces in `TaskBranch`, and next-line indented
+    scalars, next-line flow sequences, folded block paragraphs, and explicit
+    block-scalar indentation indicators (`|2`).
+- **White-box unit-test coupling and glossary scope drift:** Auditing
+    `crates/symbiote-plan/tests/unit/` confirmed private-module coupling into
+    non-exported `crate::net_size` (`NetSize`, `NetSizeError`,
+    `GateLoopNetSize`) and internal `proofs` helpers (`PlanTopology`,
+    `CompactSerializer`), retained for RTI defense in depth alongside the
+    strengthened black-box integration boundary. `spec/GLOSSARY.md` also
+    listed `GateCommandSpec` under `plan` without noting its Tier 5
+    `apps/symbiote` (`plan_runner`) ownership.
+- **Gaps closed in Wave 2:** `spec/GLOSSARY.md`, `spec/features/plan.feature`,
+    and `crates/symbiote-plan/tests/integration/plan_scenarios.rs` were
+    updated in lockstep to document and black-box-assert every Phase A and
+    Phase B contract discovered above.
+
+### Repeatable Periodic Clean-Room Rebuild Drill Recipe
+
+Run this bounded drill periodically on mid-tier (`Tier 2`–`Tier 4`) and
+outer-tier (`Tier 5`) crates when specs or downstream boundaries evolve. Never
+apply rebuild drills to churn Verus-verified Tier 0/1 slow foundations.
+
+1. **Export an isolated history-free archive:** Use `git archive <REV>` into a
+    throwaway `/tmp` directory (no `.git` metadata), then delete the target
+    crate's `src/`, `tests/unit/`, and `tests/property/` directories while
+    keeping `Cargo.toml`, `spec/`, `docs/`, and `tests/integration/`.
+1. **Run Phase A with a fresh clean-room worker:** Restrict the worker strictly
+    to the `/tmp` directory and an isolated `CARGO_TARGET_DIR`. Allow reading
+    only `spec/features/*.feature`, `spec/GLOSSARY.md`, `docs/`, target
+    `Cargo.toml`, `tests/integration/`, and upstream dependency public APIs.
+    Rebuild `src/` until all black-box integration tests pass across default
+    and `--no-default-features`, logging every undocumented constant, type,
+    error variant, ordering rule, or wire contract.
+1. **Run Phase B downstream consumer parity:** Compile and run downstream
+    workspace crates against the Phase A build to expose public APIs, feature
+    gates, and behavioral invariants missing from both the feature specs and
+    the black-box integration suite.
+1. **Audit white-box coupling and close gaps in lockstep:** Compare against
+    private imports in `tests/unit/`, delete the throwaway `/tmp` directory
+    immediately, record every finding in Section 5 of `docs/verification.md`
+    (and emit typed signal events once the telemetry log lands), and close the
+    spec, glossary, and black-box integration test gaps while preserving
+    direct public-function RTI unit/property/mutation tests.
+
 ## 6. Content-Addressed Artifact Integrity Threat Model
 
 `ArtifactDigest` separates non-adversarial legacy integrity checks from
