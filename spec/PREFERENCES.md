@@ -153,6 +153,23 @@ or Verus gates over time. Every ratified entry carries structured provenance
     - `enforcement_owner`: `prose/rubric` and `test/proof` (`active`).
     - `Revisit when:` a workspace-wide generator registry or custom lint
       mechanically rejects duplicated domain generators outside owning crates.
+- **Deterministic coverage independence (no random-only branches):** Every
+    production line, region, function, and branch required by the strict
+    100.00% 4-axis coverage gate must be covered by deterministic, non-random
+    unit or integration tests rather than depending on randomized `proptest!`
+    sampling (especially small-case `with_cases(N)` blocks that draw discrete
+    branch selectors) or cross-instantiation generic splits. Randomized
+    `proptest!` suites test invariants and shrinking on top of deterministic
+    coverage; they must never be the sole witness keeping `cargo xtask coverage`
+    at zero misses. Verify independence by running `llvm-cov` with
+    `PROPTEST_CASES=1` and excluding `::proptests::` and property test
+    selectors.
+    - `origin_task`: `T-TEST-DETERMINISTIC-COVERAGE-HARDENING`.
+    - `enforcement_owner`: `test/proof` (`cargo xtask coverage` strict 4-axis
+      gate paired with non-proptest coverage audit) and `prose/rubric`
+      (`active`).
+    - `Revisit when:` `cargo xtask coverage` enforces non-proptest deterministic
+      4-axis coverage directly as a built-in CI sub-stage.
 - **Common DDD terms:** Prefer standard, well-known names from Petri net theory
     and event-sourced systems over bespoke terminology. Enforce one canonical
     term per concept in `spec/GLOSSARY.md` (scoped by architectural layer so
