@@ -573,6 +573,15 @@ mod action_execution_plan {
                             ))
                         );
                         prop_assert_eq!(
+                            encode_tokens(&plan, true, None),
+                            Ok(vec![
+                                BinToken::Str("kind".to_owned()),
+                                BinToken::Str("native".to_owned()),
+                                BinToken::Str("operation".to_owned()),
+                                BinToken::Str(op.as_str().to_owned()),
+                            ])
+                        );
+                        prop_assert_eq!(
                             encode_tokens(&plan, false, None),
                             Ok(vec![BinToken::U32(0), BinToken::Str(op.as_str().to_owned())])
                         );
@@ -601,6 +610,22 @@ mod action_execution_plan {
                                     cap.as_str(),
                                     prov.as_str(),
                                 ))
+                            );
+                            prop_assert_eq!(
+                                encode_tokens(&plan, true, None),
+                                Ok(vec![
+                                    BinToken::Str("kind".to_owned()),
+                                    BinToken::Str("llm".to_owned()),
+                                    BinToken::Str("capability".to_owned()),
+                                    BinToken::Str(cap.as_str().to_owned()),
+                                    BinToken::Str("route".to_owned()),
+                                    BinToken::Str("provider".to_owned()),
+                                    BinToken::Str(prov.as_str().to_owned()),
+                                    BinToken::Str("model".to_owned()),
+                                    BinToken::Str(model_str.clone()),
+                                    BinToken::Str("token_budget".to_owned()),
+                                    BinToken::U32(raw_budget),
+                                ])
                             );
                             prop_assert_eq!(
                                 encode_tokens(&plan, false, None),
@@ -1303,6 +1328,105 @@ mod workflow_cost_summary {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+mod compact_model_serde {
+    use super::*;
+    use crate::compact_codec::{decode_tokens, encode_tokens};
+
+    proptest! {
+        #[test]
+        fn model_route_routing_policy_and_cost_summary_round_trip_compact_and_propagate_errors(
+            budgets in prop::array::uniform5(1u32..=MAX_TOKEN_BUDGET),
+            native in 0u16..=500,
+            llm in 0u16..=500,
+        ) {
+            let built_policy = test_policy(budgets);
+            prop_assert!(built_policy.is_some());
+            if let Some(policy) = built_policy {
+                let route = policy.route_for(CapabilityClass::Plan).clone();
+                let route_compact = encode_tokens(&route, false, None);
+                prop_assert!(route_compact.is_ok());
+                if let Ok(tokens) = route_compact {
+                    prop_assert_eq!(decode_tokens::<ModelRoute>(tokens), Ok(route.clone()));
+                }
+                prop_assert!(encode_tokens(&route, true, None).is_ok());
+                for step in 0..=3 {
+                    prop_assert!(encode_tokens(&route, true, Some(step)).is_err());
+                    prop_assert!(encode_tokens(&route, false, Some(step)).is_err());
+                }
+
+                let policy_compact = encode_tokens(&policy, false, None);
+                prop_assert!(policy_compact.is_ok());
+                if let Ok(tokens) = policy_compact {
+                    prop_assert_eq!(decode_tokens::<RoutingPolicy>(tokens), Ok(policy.clone()));
+                }
+                prop_assert!(encode_tokens(&policy, true, None).is_ok());
+                for step in 0..=45 {
+                    prop_assert!(encode_tokens(&policy, true, Some(step)).is_err());
+                }
+                for step in 0..=25 {
+                    prop_assert!(encode_tokens(&policy, false, Some(step)).is_err());
+                }
+
+                let total = native + llm;
+                let max_budget = u64::from(llm) * u64::from(budgets[0]);
+                let summary = WorkflowCostSummary::try_new(native, llm, total, max_budget);
+                prop_assert!(summary.is_ok());
+                if let Ok(summary) = summary {
+                    let summary_compact = encode_tokens(&summary, false, None);
+                    prop_assert!(summary_compact.is_ok());
+                    if let Ok(tokens) = summary_compact {
+                        prop_assert_eq!(decode_tokens::<WorkflowCostSummary>(tokens), Ok(summary));
+                    }
+                    prop_assert!(encode_tokens(&summary, true, None).is_ok());
+                    for step in 0..=4 {
+                        prop_assert!(encode_tokens(&summary, true, Some(step)).is_err());
+                        prop_assert!(encode_tokens(&summary, false, Some(step)).is_err());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "schemars")]
+mod routing_schemas {
+    use schemars::JsonSchema;
+
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn workflow_cost_summary_and_execution_plan_export_closed_schemas(_dummy in 0u8..1) {
+            prop_assert_eq!(
+                <WorkflowCostSummary as JsonSchema>::schema_name(),
+                "WorkflowCostSummary"
+            );
+            let cost_schema = schemars::schema_for!(WorkflowCostSummary).to_value();
+            prop_assert_eq!(
+                cost_schema.get("title"),
+                Some(&serde_json::json!("WorkflowCostSummary"))
+            );
+            prop_assert_eq!(
+                cost_schema.get("additionalProperties"),
+                Some(&serde_json::json!(false))
+            );
+            prop_assert!(cost_schema.get("oneOf").is_some());
+
+            prop_assert_eq!(
+                <ActionExecutionPlan as JsonSchema>::schema_name(),
+                "ActionExecutionPlan"
+            );
+            let plan_schema = schemars::schema_for!(ActionExecutionPlan).to_value();
+            prop_assert_eq!(
+                plan_schema.get("title"),
+                Some(&serde_json::json!("ActionExecutionPlan"))
+            );
+            prop_assert!(plan_schema.get("oneOf").is_some());
         }
     }
 }

@@ -96,6 +96,10 @@ mod token_budget {
             if let Some(nz) = nz {
                 let result = TokenBudget::try_new(nz);
                 prop_assert_eq!(result.is_ok(), raw <= MAX_TOKEN_BUDGET);
+                let raw_str = alloc::format!("{raw}");
+                prop_assert_eq!(raw_str.parse::<TokenBudget>().ok(), result.ok());
+                let non_numeric = alloc::format!("x{raw}");
+                prop_assert!(non_numeric.parse::<TokenBudget>().is_err());
                 if let Ok(budget) = result {
                     prop_assert_eq!(budget.as_u32(), raw);
                 }
@@ -513,6 +517,17 @@ mod workflow_action {
                                 ))
                             );
                             prop_assert_eq!(
+                                encode_tokens(&action, true, None),
+                                Ok(alloc::vec![
+                                    BinToken::Str("kind".to_owned()),
+                                    BinToken::Str("native".to_owned()),
+                                    BinToken::Str("label".to_owned()),
+                                    BinToken::Str(label_str.clone()),
+                                    BinToken::Str("operation".to_owned()),
+                                    BinToken::Str(op.as_str().to_owned()),
+                                ])
+                            );
+                            prop_assert_eq!(
                                 encode_tokens(&action, false, None),
                                 Ok(alloc::vec![
                                     BinToken::U32(0),
@@ -532,6 +547,17 @@ mod workflow_action {
                                     r#"{{"kind":"llm","label":"{label_str}","capability":"{}"}}"#,
                                     cap.as_str()
                                 ))
+                            );
+                            prop_assert_eq!(
+                                encode_tokens(&action, true, None),
+                                Ok(alloc::vec![
+                                    BinToken::Str("kind".to_owned()),
+                                    BinToken::Str("llm".to_owned()),
+                                    BinToken::Str("label".to_owned()),
+                                    BinToken::Str(label_str.clone()),
+                                    BinToken::Str("capability".to_owned()),
+                                    BinToken::Str(cap.as_str().to_owned()),
+                                ])
                             );
                             prop_assert_eq!(
                                 encode_tokens(&action, false, None),
@@ -886,6 +912,23 @@ mod workflow_action {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "schemars")]
+    mod json_schema {
+        use schemars::JsonSchema;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn exports_tagged_workflow_action_schema(_dummy in 0u8..1) {
+                prop_assert_eq!(<WorkflowAction as JsonSchema>::schema_name(), "WorkflowAction");
+                let schema = schemars::schema_for!(WorkflowAction).to_value();
+                prop_assert_eq!(schema.get("title"), Some(&serde_json::json!("WorkflowAction")));
+                prop_assert!(schema.get("oneOf").is_some());
             }
         }
     }

@@ -21,22 +21,67 @@ mod pattern_json {
     }
 }
 
-#[cfg(any(feature = "serde", feature = "schemars"))]
 mod pattern {
     #[cfg(feature = "serde")]
     use alloc::string::String;
-    #[cfg(feature = "serde")]
     use alloc::vec;
 
+    use symbiote_petri::{
+        GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    };
+
+    use super::*;
+    use crate::id::{PatternId, PatternVersion};
+    use crate::pattern::Pattern;
     #[cfg(feature = "serde")]
-    use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
+    use crate::pattern::{MAX_PATTERN_JSON_BYTES, PatternSerializeError};
+
+    proptest! {
+        #[test]
+        fn into_workflow_and_into_parts_preserve_constructed_components(
+            raw_id in "[a-z0-9_/-]{1,32}",
+            raw_ver in 1u16..=u16::MAX,
+            action in "[a-z0-9_-]{1,24}",
+        ) {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let tr = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::<GuardTag>::dependency(p1, None)],
+                vec![p2],
+                action,
+            );
+            let id = PatternId::try_new(raw_id);
+            let ver = PatternVersion::try_from_u16(raw_ver);
+            if let (Ok(tr), Ok(id), Some(ver)) = (tr, id, ver)
+                && let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![tr])
+                && let Ok(wf) = WorkflowNet::try_new(net, p1, p2, vec![])
+            {
+                let pattern = Pattern::new(id.clone(), ver, wf.clone());
+                prop_assert_eq!(pattern.clone().into_workflow(), wf.clone());
+                prop_assert_eq!(pattern.into_parts(), (id, ver, wf));
+            }
+        }
+    }
 
     #[cfg(feature = "serde")]
-    use super::*;
+    enum MaybeFailAction {
+        Ok(String),
+        Fail,
+    }
+
     #[cfg(feature = "serde")]
-    use crate::id::{PatternId, PatternVersion};
-    #[cfg(feature = "serde")]
-    use crate::pattern::Pattern;
+    impl serde::Serialize for MaybeFailAction {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            match self {
+                Self::Ok(s) => serializer.serialize_str(s),
+                Self::Fail => Err(serde::ser::Error::custom("injected action serialize error")),
+            }
+        }
+    }
 
     #[cfg(feature = "serde")]
     proptest! {
@@ -50,7 +95,7 @@ mod pattern {
             let p2 = PlaceId::const_new::<2>();
             let tr = Transition::try_atomic(
                 TransitionId::const_new::<1>(),
-                vec![InputPort::dependency(p1, None)],
+                vec![InputPort::<GuardTag>::dependency(p1, None)],
                 vec![p2],
                 action,
             );
@@ -69,10 +114,139 @@ mod pattern {
                 }
             }
         }
+
+        #[test]
+        fn to_json_enforces_serialize_errors_and_max_byte_limit(
+            raw_id in "[a-z0-9_/-]{1,16}",
+            raw_ver in 1u16..=100,
+            mode in 0u8..3,
+        ) {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let action = match mode {
+                0 => MaybeFailAction::Ok("ok".to_owned()),
+                1 => MaybeFailAction::Fail,
+                _ => MaybeFailAction::Ok("a".repeat(MAX_PATTERN_JSON_BYTES + 1)),
+            };
+            let built = PatternId::try_new(raw_id)
+                .ok()
+                .zip(PatternVersion::try_from_u16(raw_ver))
+                .zip(
+                    Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::<GuardTag>::dependency(p1, None)],
+                        vec![p2],
+                        action,
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, vec![]).ok()),
+                );
+            prop_assert!(built.is_some());
+            if let Some(((id, ver), wf)) = built {
+                let pat = Pattern::new(id, ver, wf);
+                let res = pat.to_json();
+                match mode {
+                    0 => prop_assert!(res.is_ok()),
+                    1 => prop_assert!(matches!(res, Err(PatternSerializeError::Serialize(_)))),
+                    _ => {
+                        let is_oversized = matches!(
+                            res,
+                            Err(PatternSerializeError::ExceedsMaxBytes { actual, limit })
+                                if actual > MAX_PATTERN_JSON_BYTES
+                                    && limit == MAX_PATTERN_JSON_BYTES
+                        );
+                        prop_assert!(is_oversized);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn deserialize_rejects_positional_unknown_duplicate_missing_and_malformed_fields(
+            raw_id in "[a-z0-9_/-]{1,16}",
+            raw_ver in 1u16..=100,
+            short_unknown in "[a-z]{4,12}",
+            oversized_extra in 1usize..=16,
+        ) {
+            let wf_json = r#"{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":"step"}}]},"entry":1,"exit":2,"terminals":[]}"#;
+
+            // Positional array hits PatternVisitor::expecting.
+            let positional = alloc::format!(r#"["{raw_id}",{raw_ver},{wf_json}]"#);
+            prop_assert!(serde_json::from_str::<Pattern<String>>(&positional).is_err());
+
+            // Non-string field identifier hits PatternFieldVisitor::expecting.
+            let bad_field_key: serde::de::value::U32Deserializer<serde::de::value::Error> =
+                serde::de::value::U32Deserializer::new(u32::from(raw_ver));
+            let field_err_msg =
+                <super::super::PatternField as serde::Deserialize>::deserialize(bad_field_key)
+                    .err()
+                    .map(|e| alloc::format!("{e}"));
+            prop_assert!(field_err_msg.is_some_and(|msg| msg.contains("Pattern field")));
+
+            // Short unknown field is echoed; >64-byte unknown field is bounded as `<oversized>`.
+            if !matches!(short_unknown.as_str(), "id" | "version" | "workflow") {
+                let short_wire = alloc::format!(
+                    r#"{{"id":"{raw_id}","version":{raw_ver},"workflow":{wf_json},"{short_unknown}":1}}"#
+                );
+                let short_err_msg = serde_json::from_str::<Pattern<String>>(&short_wire)
+                    .err()
+                    .map(|e| alloc::format!("{e}"));
+                prop_assert!(short_err_msg.is_some_and(|msg| msg.contains(&short_unknown)));
+            }
+            let long_key = "k".repeat(64 + oversized_extra);
+            let long_wire = alloc::format!(
+                r#"{{"id":"{raw_id}","version":{raw_ver},"workflow":{wf_json},"{long_key}":1}}"#
+            );
+            let long_err_msg = serde_json::from_str::<Pattern<String>>(&long_wire)
+                .err()
+                .map(|e| alloc::format!("{e}"));
+            prop_assert!(long_err_msg.is_some_and(|msg| msg.contains("<oversized>")));
+
+            let invalid_cases = [
+                alloc::format!(r#"{{"id":"{raw_id}","id":"{raw_id}","version":{raw_ver},"workflow":{wf_json}}}"#),
+                alloc::format!(r#"{{"id":"{raw_id}","version":{raw_ver},"version":{raw_ver},"workflow":{wf_json}}}"#),
+                alloc::format!(r#"{{"id":"{raw_id}","version":{raw_ver},"workflow":{wf_json},"workflow":{wf_json}}}"#),
+                alloc::format!(r#"{{"version":{raw_ver},"workflow":{wf_json}}}"#),
+                alloc::format!(r#"{{"id":"{raw_id}","workflow":{wf_json}}}"#),
+                alloc::format!(r#"{{"id":"{raw_id}","version":{raw_ver}}}"#),
+                alloc::format!(r#"{{"id":123,"version":{raw_ver},"workflow":{wf_json}}}"#),
+                alloc::format!(r#"{{"id":"{raw_id}","version":"bad","workflow":{wf_json}}}"#),
+                alloc::format!(r#"{{"id":"{raw_id}","version":{raw_ver},"workflow":123}}"#),
+            ];
+            for bad in invalid_cases {
+                prop_assert!(serde_json::from_str::<Pattern<String>>(&bad).is_err());
+            }
+        }
     }
 
     #[cfg(feature = "schemars")]
     mod json_schema {
+        use alloc::string::String;
+
+        use proptest::prelude::*;
+        use schemars::JsonSchema;
+        use symbiote_petri::GuardTag;
+
+        use crate::pattern::{Pattern, pattern_json_schema};
+
+        proptest! {
+            #[test]
+            fn pattern_json_schema_exports_closed_object_schema(_dummy in 0u8..1) {
+                let schema_val = pattern_json_schema::<String, GuardTag>().to_value();
+                let direct_val = schemars::schema_for!(Pattern<String, GuardTag>).to_value();
+                prop_assert_eq!(&schema_val, &direct_val);
+                prop_assert_eq!(
+                    <Pattern<String, GuardTag> as JsonSchema>::schema_name(),
+                    "Pattern"
+                );
+                prop_assert_eq!(
+                    schema_val.get("additionalProperties"),
+                    Some(&serde_json::json!(false))
+                );
+            }
+        }
+
         mod schema_id {
             use alloc::borrow::Cow;
             use alloc::string::String;

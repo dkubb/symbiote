@@ -67,7 +67,9 @@ mod in_memory_pattern_catalog {
                     1..=24
                 )
             ) {
-                let mut catalog: InMemoryPatternCatalog<String> = InMemoryPatternCatalog::new();
+                let mut catalog: InMemoryPatternCatalog<String> = InMemoryPatternCatalog::default();
+                prop_assert_eq!(&catalog, &InMemoryPatternCatalog::<String>::new());
+                prop_assert!(catalog.is_empty());
                 let mut expected: BTreeMap<PatternId, BTreeMap<PatternVersion, Pattern<String>>> =
                     BTreeMap::new();
 
@@ -119,66 +121,68 @@ mod in_memory_pattern_catalog {
                     use super::*;
 
                     proptest! {
-                        #[test]
-                        fn is_all_or_nothing_against_reference_model(
-                            seed in prop::collection::vec(
-                                (prop::sample::select(vec!["alpha", "beta", "gamma"]), 1u16..=4u16),
-                                0..=6
-                            ),
-                            batch_specs in prop::collection::vec(
-                                (prop::sample::select(vec!["alpha", "beta", "gamma", "delta"]), 1u16..=4u16),
-                                0..=8
-                            ),
-                        ) {
-                            let mut catalog: InMemoryPatternCatalog<String> = InMemoryPatternCatalog::new();
-                            for (idx, (raw_id, raw_ver)) in seed.into_iter().enumerate() {
-                                let built = PatternId::try_new(raw_id.to_owned())
-                                    .ok()
-                                    .zip(PatternVersion::try_from_u16(raw_ver))
-                                    .zip(sequence(vec![alloc::format!("seed_{idx}")]).ok());
-                                prop_assert!(built.is_some());
-                                if let Some(((id, version), wf)) = built {
-                                    drop(catalog.register(Pattern::new(id, version, wf)));
-                                }
-                            }
-                            let snapshot = catalog.clone();
-
-                            let batch: Option<Vec<Pattern<String>>> = batch_specs
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, (raw_id, raw_ver))| {
-                                    PatternId::try_new(raw_id.to_owned())
+                            #[test]
+                            fn is_all_or_nothing_against_reference_model(
+                                seed in prop::collection::vec(
+                                    (prop::sample::select(vec!["alpha", "beta", "gamma"]), 1u16..=4u16),
+                                    0..=6
+                                ),
+                                batch_specs in prop::collection::vec(
+                                    (prop::sample::select(vec!["alpha", "beta", "gamma", "delta"]), 1u16..=4u16),
+                                    0..=8
+                                ),
+                            ) {
+                                let mut catalog: InMemoryPatternCatalog<String> = InMemoryPatternCatalog::default();
+                    prop_assert_eq!(&catalog, &InMemoryPatternCatalog::<String>::new());
+                    prop_assert!(catalog.is_empty());
+                                for (idx, (raw_id, raw_ver)) in seed.into_iter().enumerate() {
+                                    let built = PatternId::try_new(raw_id.to_owned())
                                         .ok()
                                         .zip(PatternVersion::try_from_u16(raw_ver))
-                                        .zip(sequence(vec![alloc::format!("batch_{idx}")]).ok())
-                                        .map(|((id, version), wf)| Pattern::new(id, version, wf))
-                                })
-                                .collect();
-                            prop_assert!(batch.is_some());
-                            if let Some(batch) = batch {
-                                let mut seen = alloc::collections::BTreeSet::new();
-                                let expected_conflict = batch.iter().find_map(|pat| {
-                                    let key = (pat.id().clone(), pat.version());
-                                    if snapshot.get(&key.0, key.1).is_some() || !seen.insert(key.clone()) {
-                                        Some(CatalogError::DuplicateVersion { id: key.0, version: key.1 })
-                                    } else {
-                                        None
+                                        .zip(sequence(vec![alloc::format!("seed_{idx}")]).ok());
+                                    prop_assert!(built.is_some());
+                                    if let Some(((id, version), wf)) = built {
+                                        drop(catalog.register(Pattern::new(id, version, wf)));
                                     }
-                                });
-                                let result = catalog.register_batch(batch.clone());
-                                if let Some(err) = expected_conflict {
-                                    prop_assert_eq!(result, Err(err));
-                                    prop_assert_eq!(catalog, snapshot);
-                                } else {
-                                    prop_assert_eq!(result, Ok(()));
-                                    prop_assert_eq!(catalog.len(), snapshot.len() + batch.len());
-                                    for pat in &batch {
-                                        prop_assert_eq!(catalog.get(pat.id(), pat.version()), Some(pat));
+                                }
+                                let snapshot = catalog.clone();
+
+                                let batch: Option<Vec<Pattern<String>>> = batch_specs
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, (raw_id, raw_ver))| {
+                                        PatternId::try_new(raw_id.to_owned())
+                                            .ok()
+                                            .zip(PatternVersion::try_from_u16(raw_ver))
+                                            .zip(sequence(vec![alloc::format!("batch_{idx}")]).ok())
+                                            .map(|((id, version), wf)| Pattern::new(id, version, wf))
+                                    })
+                                    .collect();
+                                prop_assert!(batch.is_some());
+                                if let Some(batch) = batch {
+                                    let mut seen = alloc::collections::BTreeSet::new();
+                                    let expected_conflict = batch.iter().find_map(|pat| {
+                                        let key = (pat.id().clone(), pat.version());
+                                        if snapshot.get(&key.0, key.1).is_some() || !seen.insert(key.clone()) {
+                                            Some(CatalogError::DuplicateVersion { id: key.0, version: key.1 })
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    let result = catalog.register_batch(batch.clone());
+                                    if let Some(err) = expected_conflict {
+                                        prop_assert_eq!(result, Err(err));
+                                        prop_assert_eq!(catalog, snapshot);
+                                    } else {
+                                        prop_assert_eq!(result, Ok(()));
+                                        prop_assert_eq!(catalog.len(), snapshot.len() + batch.len());
+                                        for pat in &batch {
+                                            prop_assert_eq!(catalog.get(pat.id(), pat.version()), Some(pat));
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
                 }
             }
         }
