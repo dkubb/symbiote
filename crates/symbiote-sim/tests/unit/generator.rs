@@ -245,4 +245,53 @@ mod run_generated_workflow_chaos {
         assert!(total_crashes > 0, "expected mid-flight crashes to be recovered");
         assert!(total_store_faults > 0, "expected transient store faults to be recovered");
     }
+
+    #[test]
+    fn proptest_strategies_sample_capacities_rankers_workflows_and_worlds_deterministically() {
+        use proptest::strategy::{Strategy as _, ValueTree as _};
+        use proptest::test_runner::TestRunner;
+
+        let mut runner = TestRunner::deterministic();
+        let cap_strat = super::super::arb_capacity();
+        for _ in 0..16 {
+            let tree = cap_strat.new_tree(&mut runner);
+            assert!(tree.is_ok());
+            if let Ok(t) = tree {
+                assert!(GEN_CAPACITIES.contains(&t.current()));
+            }
+        }
+
+        let ranker_strat = super::super::arb_ranker_kind();
+        let mut saw_fifo = false;
+        let mut saw_prio = false;
+        for _ in 0..32 {
+            let tree = ranker_strat.new_tree(&mut runner);
+            assert!(tree.is_ok());
+            if let Ok(t) = tree {
+                match t.current() {
+                    RankerKind::CausalFifo => saw_fifo = true,
+                    RankerKind::CapabilityPriority => saw_prio = true,
+                }
+            }
+        }
+        assert!(saw_fifo && saw_prio);
+
+        let wf_strat = super::super::arb_workflow_net(2);
+        for _ in 0..4 {
+            let tree = wf_strat.new_tree(&mut runner);
+            assert!(tree.is_ok());
+            if let Ok(t) = tree {
+                assert_ne!(t.current().net().transitions(), []);
+            }
+        }
+
+        let world_strat = super::super::arb_generated_world();
+        for _ in 0..4 {
+            let tree = world_strat.new_tree(&mut runner);
+            assert!(tree.is_ok());
+            if let Ok(t) = tree {
+                assert_ne!(t.current().workflow.net().transitions(), []);
+            }
+        }
+    }
 }

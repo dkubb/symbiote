@@ -323,6 +323,39 @@ mod arb_task_graph {
         .ok_or("two-task generator with empty edge_mask must succeed")?;
         assert_eq!(short_mask_graph.tasks().len(), 2);
 
+        let edge_off_graph = super::super::build_proptest_task_graph(
+            &[TaskStatus::Pending, TaskStatus::Pending],
+            &[false],
+            &[0, 0],
+            false,
+        )
+        .ok_or("two-task generator with false edge_mask must succeed")?;
+        assert_eq!(edge_off_graph.tasks()[1].depends_on().len(), 0);
+
+        let edge_on_graph = super::super::build_proptest_task_graph(
+            &[TaskStatus::Pending, TaskStatus::Pending],
+            &[true],
+            &[0, 0],
+            false,
+        )
+        .ok_or("two-task generator with true edge_mask must succeed")?;
+        assert_eq!(edge_on_graph.tasks()[1].depends_on().len(), 1);
+
+        let filter_strategy = super::super::arb_plan_filter();
+        let mut filter_runner = TestRunner::deterministic();
+        let mut seen_filters = BTreeSet::new();
+        for _ in 0..64 {
+            let filter = filter_strategy
+                .new_tree(&mut filter_runner)
+                .map_err(|reason| format!("failed to sample arb_plan_filter: {reason}"))?
+                .current();
+            seen_filters.insert(filter.as_str());
+            if seen_filters.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(seen_filters.len(), 3);
+
         let strategy = super::super::arb_task_graph(1);
         let mut runner = TestRunner::deterministic();
         let mut sampled = BTreeSet::new();

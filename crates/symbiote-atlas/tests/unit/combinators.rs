@@ -144,6 +144,7 @@ mod sequence {
     #[test]
     fn accepts_maximum_capacity_and_rejects_empty_or_oversized() {
         assert_eq!(sequence::<&str>(Vec::new()), Err(CombinatorError::EmptySteps));
+        assert_eq!(sequence::<usize>(Vec::new()), Err(CombinatorError::EmptySteps));
 
         let max_steps: Vec<usize> = (0..(MAX_PLACES - 1)).collect();
         let max_wf = sequence(max_steps);
@@ -234,6 +235,10 @@ mod fan_out_join {
     fn accepts_maximum_branches_and_rejects_empty_or_oversized() {
         assert_eq!(
             fan_out_join("start", Vec::<&str>::new(), "join"),
+            Err(CombinatorError::EmptyBranches)
+        );
+        assert_eq!(
+            fan_out_join(0usize, Vec::<usize>::new(), 999usize),
             Err(CombinatorError::EmptyBranches)
         );
 
@@ -341,6 +346,10 @@ mod guarded_branch {
         let g1 = GuardTag::const_new::<1>();
         assert_eq!(
             guarded_branch("router", Vec::<(GuardTag, &str)>::new(), None),
+            Err(CombinatorError::EmptyBranches)
+        );
+        assert_eq!(
+            guarded_branch(0usize, Vec::<(GuardTag, usize)>::new(), None),
             Err(CombinatorError::EmptyBranches)
         );
         assert_eq!(

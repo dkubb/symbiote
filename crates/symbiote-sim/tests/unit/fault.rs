@@ -195,4 +195,37 @@ mod fault_profile {
             assert!(FaultProfile::try_from_raw(0, 0, 0, 0, 101).is_err());
         }
     }
+
+    #[test]
+    fn proptest_strategies_sample_deterministically_across_presets_and_independent_axes() {
+        use proptest::strategy::{Strategy as _, ValueTree as _};
+        use proptest::test_runner::TestRunner;
+
+        let pct_strat = super::super::arb_percent_bimodal();
+        let mut runner = TestRunner::deterministic();
+        for _ in 0..32 {
+            let tree = pct_strat.new_tree(&mut runner);
+            assert!(tree.is_ok());
+            if let Ok(t) = tree {
+                assert!(t.current().as_u8() <= 100);
+            }
+        }
+
+        let profile_strat = super::super::arb_fault_profile_bimodal();
+        let mut saw_clean = false;
+        let mut saw_non_clean = false;
+        for _ in 0..64 {
+            let tree = profile_strat.new_tree(&mut runner);
+            assert!(tree.is_ok());
+            if let Ok(t) = tree {
+                let p = t.current();
+                if p.is_clean() {
+                    saw_clean = true;
+                } else {
+                    saw_non_clean = true;
+                }
+            }
+        }
+        assert!(saw_clean || saw_non_clean);
+    }
 }

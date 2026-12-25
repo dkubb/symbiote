@@ -1155,6 +1155,73 @@ mod sim_worker {
                 ));
                 assert_eq!(success_first.poll_report(), None);
             }
+
+            #[test]
+            fn covers_single_actionable_variable_latency_pre_dispatched_cancel_and_hostile_timeout()
+            {
+                let j1 = JobId::const_new::<1>();
+                // Variable latency with 2 staged jobs where only 1 is actionable hits the
+                // `actionable.len() <= 1` fast path in `select_advancing_jobs`.
+                let mut var_worker =
+                    SimWorker::new(SimSeed(35), FaultProfile::clean()).with_variable_latency(true);
+                assert_eq!(var_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+                assert_eq!(var_worker.dispatch(dispatched(2, 2, 1)), Ok(()));
+                var_worker.in_flight[0].phase = crate::worker::InFlightPhase::AwaitingRetry;
+                assert_eq!(var_worker.step_delivery(), 1);
+                assert_eq!(
+                    var_worker.poll_report(),
+                    Some(WorkerReport::Started { job: JobId::const_new::<2>() })
+                );
+
+                // Cancel sent while Dispatched under AlwaysSuccessFirst enters
+                // `resolve_cancel_ack_first` on transition from Dispatched.
+                let checked_ev = EventId::try_new(1, 1).ok();
+                assert!(checked_ev.is_some());
+                if let Some(cancel_event) = checked_ev {
+                    let mut pre_cancel = SimWorker::new(SimSeed(36), FaultProfile::clean())
+                        .with_cancel_race_mode(CancelRaceMode::AlwaysSuccessFirst);
+                    assert_eq!(pre_cancel.dispatch(dispatched(1, 1, 1)), Ok(()));
+                    pre_cancel.send_cancel(j1, CancelSignal::Requested(cancel_event));
+                    assert_eq!(pre_cancel.step_delivery(), 1);
+                    assert_eq!(pre_cancel.poll_report(), Some(WorkerReport::Started { job: j1 }));
+                    assert_eq!(pre_cancel.step_delivery(), 2);
+                    assert_eq!(pre_cancel.success_won_cancel_races(), 1);
+                    assert!(matches!(
+                        pre_cancel.poll_report(),
+                        Some(WorkerReport::Succeeded { job, .. }) if job == j1
+                    ));
+                    assert_eq!(
+                        pre_cancel.poll_report(),
+                        Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event })
+                    );
+
+                    // Hostile cancel-ack-first path deterministically emits TimedOut for a fixed seed.
+                    let mut saw_timed_out = false;
+                    for seed in 1u64..=32 {
+                        let mut hostile = SimWorker::new(SimSeed(seed), FaultProfile::clean())
+                            .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst)
+                            .with_hostile_report_pct(Percent::HUNDRED);
+                        assert_eq!(hostile.dispatch(dispatched(1, 1, 1)), Ok(()));
+                        let _ = hostile.step_delivery();
+                        while hostile.poll_report().is_some() {}
+                        hostile.send_cancel(j1, CancelSignal::Requested(cancel_event));
+                        let _ = hostile.step_delivery();
+                        while let Some(rep) = hostile.poll_report() {
+                            if matches!(
+                                rep,
+                                WorkerReport::Failed { job, reason: FailureKind::TimedOut }
+                                    if job == j1
+                            ) {
+                                saw_timed_out = true;
+                            }
+                        }
+                        if saw_timed_out {
+                            break;
+                        }
+                    }
+                    assert!(saw_timed_out, "expected hostile cancel-ack-first to emit TimedOut");
+                }
+            }
         }
     }
 

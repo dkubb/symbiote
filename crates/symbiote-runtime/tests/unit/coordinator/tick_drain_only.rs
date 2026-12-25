@@ -77,6 +77,11 @@ fn drains_in_flight_job_without_submitting_queued_created_jobs() {
                 .start_session(SessionId::const_new::<2>(), one_wf, Context::empty(), tag)
                 .ok()?,
         );
+        // Exercise Progressed, Blocked, and Store-error outcomes on the same Coordinator type.
+        assert_eq!(failing.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(failing.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Blocked));
+        assert_eq!(failing.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        failing.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
         failing.store_mut().fail_accept = true;
         assert!(matches!(failing.tick_drain_only(), Err(RuntimeError::Store(_))));
         Some(())

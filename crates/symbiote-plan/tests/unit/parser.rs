@@ -1491,6 +1491,16 @@ mod invalid_documents {
             );
         }
 
+        // Bare CR (`\r` not followed by `\n`) and valid non-control 0xC2/0xE2-prefixed UTF-8
+        // (e.g. U+00A9 `©` and U+2192 `→` in a comment) pass line splitting cleanly.
+        let bare_cr_and_latin =
+            "tasks:\r- id: A\r  title: Build # \u{00A9} \u{2192} 2026\r  status: pending\r";
+        let parsed = TaskGraph::from_str(bare_cr_and_latin);
+        assert!(
+            parsed.is_ok(),
+            "bare CR and U+00A9/U+2192 comment should parse cleanly: {parsed:?}"
+        );
+
         // Null tokens on required fields and dependencies must fail closed.
         for null_tok in ["~", "null", "Null", "NULL"] {
             assert!(matches!(

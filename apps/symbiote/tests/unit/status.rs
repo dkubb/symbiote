@@ -1793,6 +1793,23 @@ mod inspect_session_status {
                     ..
                 }) if diag.as_str().contains("is invalid:")
             ));
+            let desc_only = symbiote_runtime::RecordedProducer::new(
+                symbiote_runtime::ProviderName::try_new("codex".to_owned()).ok()?,
+                None,
+                None,
+                b"missing-file-store-prompt-leaf".to_vec(),
+            )
+            .to_descriptor()
+            .ok()?
+            .encode_canonical_json();
+            let desc_only_digest = file_store.put(&desc_only).ok()?;
+            assert!(matches!(
+                super::super::resolve_job_producer(Some(&file_store), Some(&desc_only_digest)),
+                Ok(super::super::JobProducerProvenance::Unavailable {
+                    status: ArtifactStatus::DurablyMissing,
+                    ..
+                })
+            ));
 
             // 2. collect_job_summaries ignores job IDs absent from the replayed ExecutionView.
             let empty_state = ExecutionState::new();

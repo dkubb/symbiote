@@ -842,6 +842,8 @@ mod gate_loop_compilation {
         assert!(wide_compiled.has_plan_join());
         assert_eq!(wide_compiled.workflow().net().transitions().len(), 8);
         assert_eq!(wide_compiled.workflow().net().places().len(), 10);
+        let t2_work = wide_compiled.work_binding_for_task(&id("T-2")?, t1).ok_or("t2 work")?;
+        assert_eq!(t2_work.kind(), PlanStepKind::Task);
 
         // Rejects empty subgraph and output-port overflow in gate-loop mode.
         let done_only = TaskGraph::try_new(vec![make_task("T-DONE", TaskStatus::Completed, &[])?])?;
