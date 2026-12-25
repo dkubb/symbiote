@@ -4,7 +4,7 @@ This reference defines how **Glossary + Gherkin (STE)**, **`verin` + Verus
 (with sparing Lean at cross-cutting edges)**, and **Rust** work together
 without bogging down design exploration.
 
-## 1. Why three surfaces
+## 1. Why three surfaces `[L2]`
 
 Each surface exposes failure classes the other two miss:
 
@@ -20,7 +20,7 @@ Each surface exposes failure classes the other two miss:
   ownership, operational errors, and I/O boundaries. Catches unrealizable
   abstractions and omitted real-world error cases.
 
-## 2. Tiering by maturity and boundary (avoiding the triple-maintenance tax)
+## 2. Tiering by maturity and boundary (avoiding the triple-maintenance tax) `[L2]`
 
 Apply rigor proportionate to criticality and maturity (`daas`):
 
@@ -30,6 +30,36 @@ Apply rigor proportionate to criticality and maturity (`daas`):
 | Gherkin `.feature` | Optional for throwaway spikes. Write first once a public boundary forms. | Written first at every component/public behavioral boundary, iterated with code, and bound 100% by `@TAG` to executable tests. |
 | `verin` + Verus (+ sparing Lean) | Use `verin` domain types early. Note candidate formal laws. | Inline `verin` + Verus proofs for core state machines, admission laws, and bounds. Add sparing Lean only for cross-cutting edge laws that outgrow Verus. |
 | Rust + STE docstrings | Strong types encouraged early. Run fast local checks. | Full `data-modelling` types, STE docstrings on public items, tests, 100% 4-axis coverage, and diff-scoped RTI bar. |
+
+### Discovery Mode lane (`provisional` -> Extract -> Clean-Room Regenerate)
+
+When requirements, API ergonomics, or subsystem boundaries are still unclear,
+use **Discovery Mode** instead of paying the full `publishable` lockstep cost
+on speculative code or letting spike shortcuts harden into `main`:
+
+1. **Explore (`provisional` spike):** Work in a dedicated disposable worktree
+   and branch (`maturity: provisional`). Skip full Gherkin coverage, exhaustive
+   Verus proofs, 100% coverage, and RTI while prototyping interfaces, measuring
+   behavior, and exposing hidden edge cases. Never merge a `provisional` spike
+   branch directly into `main` as `publishable` code.
+1. **Extract (contracts, invariants, and tests):** Once the design settles,
+   distill only the proven behavioral discoveries into durable artifacts:
+    - Approved domain terms and scope entries for `spec/GLOSSARY.md`.
+    - Observable boundary `Given / When / Then` scenarios in
+      `spec/features/*.feature` (zero Rust symbol leakage).
+    - Core domain bounds, state-space invariants, and candidate `verin`/Verus
+      laws.
+    - Independent contract and edge-case test vectors discovered during the
+      spike.
+1. **Clean-Room Regenerate (`publishable`):** Start a fresh `publishable` task
+   branch from the target base branch and implement cleanly from the extracted
+   glossary, Gherkin specs, formal laws, and tests. Discard or archive the
+   exploratory spike branch without carrying forward ad-hoc scaffolding,
+   weakened types, or skipped-gate debt.
+
+Exit criteria before closing Discovery Mode: every extracted contract term,
+scenario, invariant, and open decision is captured in `plan.yaml` or durable
+specs, and no `provisional` spike commits enter `publishable` history.
 
 Rules:
 
@@ -102,7 +132,7 @@ Rules:
   strengthen one canonical generator family rather than drifting across static
   topologies.
 
-## 3. Project Glossary (`spec/GLOSSARY.md`)
+## 3. Project Glossary (`spec/GLOSSARY.md`) `[L2]`
 
 - Maintain one canonical glossary in `spec/GLOSSARY.md`.
 - Each entry needs: **term**, **role**, **architectural `Scope`** (`core`,
@@ -124,7 +154,7 @@ Rules:
 - Introducing a new concept or renaming an existing one is an explicit glossary
   change, never casual prose variation.
 
-## 4. Simplified Technical English (`asd-ste100`)
+## 4. Simplified Technical English (`asd-ste100`) `[L2]`
 
 Use the standard `asd-ste100` skill
 (<https://github.com/danyuchn/asd-ste100-skill>) rather than the older local
@@ -150,7 +180,7 @@ Use the standard `asd-ste100` skill
   `spec/GLOSSARY.md` checking earns its cost, implement it in Rust inside
   `xtask` with `--baseline` ratchet support.
 
-## 5. Gherkin-first lockstep order and commit semantics
+## 5. Gherkin-first lockstep order and commit semantics `[L2]`
 
 Write Gherkin `.feature` scenarios **first**, before writing implementation
 code — never as a trailing wrap-up commit at the end of a branch:
@@ -174,7 +204,7 @@ Every atomic commit is a semantic delta across its owned surfaces:
   proofs (plus sparing Lean if at a cross-cutting edge seam), and Rust
   implementation + tests together or in a valid prerequisite sequence.
 
-## 6. Cross-checking and disagreement protocol
+## 6. Cross-checking and disagreement protocol `[L2]`
 
 Having three surfaces only pays off if disagreements stay visible:
 

@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v3"
+  version: "2026-12-v4"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -26,7 +26,7 @@ Standard operating procedure for building the Symbiote harness while evolving
 its SDLC recursively from real execution evidence. Composes existing focused
 skills rather than duplicating them.
 
-## Authority Order
+## Authority Order `[L4]`
 
 Resolve conflicts using this rank order, and escalate contradictions to Dan
 instead of choosing silently:
@@ -64,7 +64,7 @@ instead of choosing silently:
   `.feature` specs, applicable Verus or Lean proof modules, target Rust
   modules, and project gate commands.
 
-## Outputs
+## Outputs `[L4]`
 
 Report task handoffs in this exact order:
 
@@ -134,10 +134,28 @@ Load these local references when needed:
   plan-funneled multi-angle coordination, concurrent `plan.yaml` locking,
   recorded preferences, Clippy/`xtask verify`/`ast-grep` ratcheting, and the
   SDLC loop.
+- [`references/babl-f-pack-schema.md`](references/babl-f-pack-schema.md) —
+  portable `babl-f` SDLC Pack manifest schema, L4–L1 Work Strata definitions,
+  and the seeded reference pack mapping for `skills/symbiote-sdlc/`.
+
+## Stratum Loading Index `[L4]`
+
+Fresh workers load their active Work Stratum rubric (plus one adjacent stratum
+when explicitly referenced by a cross-boundary task contract) and compact hard
+constraints (`#![forbid(unsafe_code)]`, zero Python, zero Verus escapes,
+product-vs-SDLC commit separation, `Task:` trailers) instead of reading all
+references wholesale:
+
+| Work Stratum | Load These Rubrics |
+| --- | --- |
+| `L4 Governance` | Process §§ 1, 5; `recursive-ratchet.md`; `babl-f-pack-schema.md`; `L4` rules in `spec/PREFERENCES.md` |
+| `L3 Architecture and Boundaries` | `repo-baseline.md`; `gates.md` §§ 1, 3, 9; `L3` rules in `spec/PREFERENCES.md` |
+| `L2 Contracts and Data Models` | Process § 3; `triad-and-glossary.md`; `gates.md` § 8; `L2` rules in `spec/PREFERENCES.md` |
+| `L1 Concrete Execution and Triage` | Process §§ 2, 4; `gates.md` §§ 2, 4, 5, 6, 7; `L1` rules in `spec/PREFERENCES.md` |
 
 ## Process
 
-### 1. Plan and decompose (Planner session)
+### 1. Plan and decompose (Planner session) `[L4]`
 
 - Model the problem first with `data-modelling` and `state-space-minimization`
   (escalating to `state-space-minimization-formal` when invariants resist prose
@@ -173,7 +191,7 @@ Load these local references when needed:
 - Dispatch one bounded task per fresh subagent with no hidden parent chat
   history.
 
-### 2. Claim and orient (Fresh subagent)
+### 2. Claim and orient (Fresh subagent) `[L1]`
 
 - Follow `dag-chart` startup: inspect the task, claim ownership, and bind to
   its 1:1 worktree and branch.
@@ -206,7 +224,7 @@ Load these local references when needed:
 - Preflight dependencies: if a prerequisite is missing or a hard dependency is
   unnecessary, stop and surface it before coding.
 
-### 3. Develop in lockstep (Glossary + Gherkin + Verus/Lean + Rust)
+### 3. Develop in lockstep (Glossary + Gherkin + Verus/Lean + Rust) `[L2]`
 
 Load [`references/triad-and-glossary.md`](references/triad-and-glossary.md)
 and apply the triad according to task maturity and boundary criticality:
@@ -294,7 +312,7 @@ and apply the triad according to task maturity and boundary criticality:
   do not silently bend one to match another. Capture the exact ambiguity and
   escalate it as a question task or planner query.
 
-### 4. Verify and shape history
+### 4. Verify and shape history `[L1]`
 
 - Load [`references/gates.md`](references/gates.md) and run the exact gate tier
   for your current trigger: stay fast during inner-loop edits and `[WIP]`
@@ -312,7 +330,7 @@ and apply the triad according to task maturity and boundary criticality:
   force a pass.
 - Keep product commits and SDLC/SOP commits strictly separate.
 
-### 5. Hand off, integrate, and ratchet
+### 5. Hand off, integrate, and ratchet `[L4]`
 
 Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 
@@ -334,7 +352,7 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
   land each promotion in its own atomic commit, and bump this skill's
   `metadata.version` whenever governing meaning changes.
 
-## Validation Checklist
+## Validation Checklist `[L4/L2/L1]`
 
 - Task ran in its dedicated `dag-chart` 1:1 worktree with verified claim and
   explicit maturity level (`provisional` or `publishable`).
