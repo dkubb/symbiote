@@ -299,3 +299,80 @@ fn discovery_helpers_cover_skip_parse_missing_name_and_io_error_paths() -> Resul
 
     Ok(())
 }
+
+/// Return the body of every `not(...)`, `cfg!(...)`, or ignoring `cfg_attr(...)` that
+/// mentions one of `features`, because each can drop or change a test when it is on.
+fn feature_off_dependencies(source: &str, features: &[&str]) -> Vec<String> {
+    let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let mut found = Vec::new();
+    for opener in ["not(", "cfg!(", "cfg_attr("] {
+        for (start, open) in compact.match_indices(opener) {
+            let body = &compact[start + open.len()..];
+            let mut depth = 1usize;
+            let end = body.find(|ch: char| {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            let inner = &body[..end.unwrap_or(body.len())];
+            let names_feature =
+                features.iter().any(|name| inner.contains(&format!("feature=\"{name}\"")));
+            if names_feature && (opener != "cfg_attr(" || inner.contains(",ignore")) {
+                found.push(inner.to_owned());
+            }
+        }
+    }
+    found
+}
+
+fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.is_dir() {
+            collect_rust_sources(&path, out)?;
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn no_code_or_test_depends_on_a_unified_feature_being_off() -> Result<(), String> {
+    // `plan_test_invocations` runs the workspace tests once, with the unified features on.
+    // That is only complete while no code or test is compiled solely when one of them is off.
+    for dependent in [
+        "#[cfg(all(test, not(\n feature = \"serde\")))]",
+        "#[cfg(not(any(unix, feature = \"serde\")))]",
+        "if cfg!(feature = \"serde\") { 1 } else { 2 }",
+        "#[cfg_attr(feature = \"serde\", ignore)]",
+    ] {
+        assert_ne!(feature_off_dependencies(dependent, &["serde"]), Vec::<String>::new());
+    }
+    for independent in [
+        "#[cfg(all(not(unix), feature = \"serde\"))]",
+        "#[cfg_attr(feature = \"serde\", derive(Clone))]",
+        "#[cfg(not(feature = \"sim\"))]",
+    ] {
+        assert_eq!(feature_off_dependencies(independent, &["serde"]), Vec::<String>::new());
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or("xtask has no parent")?;
+    let mut sources = Vec::new();
+    collect_rust_sources(&root.join("crates"), &mut sources)?;
+    collect_rust_sources(&root.join("apps"), &mut sources)?;
+    assert_ne!(sources, Vec::<PathBuf>::new());
+    for path in sources {
+        let source = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        assert_eq!(
+            feature_off_dependencies(&source, UNIFIED_CHECK_FEATURES),
+            Vec::<String>::new(),
+            "{} has code or a test that the unified test build would skip",
+            path.display()
+        );
+    }
+    Ok(())
+}

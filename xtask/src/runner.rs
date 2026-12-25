@@ -314,28 +314,30 @@ fn has_library_crates(repo_root: &Path) -> bool {
     })
 }
 
+/// Plan the test commands with one workspace test pass and one doctest pass.
+///
+/// The unified features are added to the default ones, and no code or test
+/// depends on one being off, so the unified pass contains every default-feature
+/// test. `lint` still type-checks the default-feature build, and `coverage` still
+/// runs its tests except doctests. Schema tests also run with only `schemars`.
 pub(crate) fn plan_test_invocations(
     unified_features: &[String],
     isolated_schemars_packages: &[String],
     has_libs: bool,
 ) -> Vec<Vec<String>> {
-    let mut commands = vec![vec![
+    let feature_args = if unified_features.is_empty() {
+        Vec::new()
+    } else {
+        vec!["--features".to_owned(), unified_features.join(",")]
+    };
+    let mut workspace_tests = vec![
         "nextest".to_owned(),
         "run".to_owned(),
         "--workspace".to_owned(),
         "--all-targets".to_owned(),
-    ]];
-    if !unified_features.is_empty() {
-        let joined = unified_features.join(",");
-        commands.push(vec![
-            "nextest".to_owned(),
-            "run".to_owned(),
-            "--workspace".to_owned(),
-            "--all-targets".to_owned(),
-            "--features".to_owned(),
-            joined,
-        ]);
-    }
+    ];
+    workspace_tests.extend(feature_args.iter().cloned());
+    let mut commands = vec![workspace_tests];
     for package in isolated_schemars_packages {
         commands.push(vec![
             "nextest".to_owned(),
@@ -350,17 +352,9 @@ pub(crate) fn plan_test_invocations(
         ]);
     }
     if has_libs {
-        commands.push(vec!["test".to_owned(), "--workspace".to_owned(), "--doc".to_owned()]);
-        if !unified_features.is_empty() {
-            let joined = unified_features.join(",");
-            commands.push(vec![
-                "test".to_owned(),
-                "--workspace".to_owned(),
-                "--doc".to_owned(),
-                "--features".to_owned(),
-                joined,
-            ]);
-        }
+        let mut doctests = vec!["test".to_owned(), "--workspace".to_owned(), "--doc".to_owned()];
+        doctests.extend(feature_args);
+        commands.push(doctests);
     }
     commands.push(vec![
         "nextest".to_owned(),

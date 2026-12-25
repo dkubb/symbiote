@@ -59,8 +59,14 @@ or specialized mirror, bridged to runtime code via tests and DST).
     non-doc test binaries through `cargo nextest run` using
     `.config/nextest.toml` (`retries = 0`).
 - **Doctests:** `cargo-nextest` does not execute doctests, so
-    `cargo xtask test` continues running `cargo test --workspace --doc` for
-    default and unified optional features.
+    `cargo xtask test` continues running `cargo test --workspace --doc`.
+- **One workspace test pass:** `cargo xtask test` runs the workspace tests and
+    doctests once, with the default and unified optional features together, plus
+    the schema tests with only `schemars`. An `xtask` test rejects the usual ways
+    of making code or a test depend on a unified feature being off (`not(...)`,
+    `cfg!(...)`, and conditional `ignore`). `cargo xtask lint` type-checks the
+    default-feature build, and `cargo xtask coverage` runs its tests except
+    doctests.
 - **Coverage suites:** `cargo xtask coverage` runs
     `cargo llvm-cov nextest --workspace --all-targets --branch --no-report`
     under the pinned nightly toolchain (`nightly-2026-12-09`) with default
