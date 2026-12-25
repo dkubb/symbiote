@@ -31,6 +31,36 @@ Apply rigor proportionate to criticality and maturity (`daas`):
 | `verin` + Verus (+ sparing Lean) | Use `verin` domain types early. Note candidate formal laws. | Inline `verin` + Verus proofs for core state machines, admission laws, and bounds. Add sparing Lean only for cross-cutting edge laws that outgrow Verus. |
 | Rust + STE docstrings | Strong types encouraged early. Run fast local checks. | Full `data-modelling` types, STE docstrings on public items, tests, 100% 4-axis coverage, and diff-scoped RTI bar. |
 
+### Discovery Mode lane (`provisional` -> Extract -> Clean-Room Regenerate)
+
+When requirements, API ergonomics, or subsystem boundaries are still unclear,
+use **Discovery Mode** instead of paying the full `publishable` lockstep cost
+on speculative code or letting spike shortcuts harden into `main`:
+
+1. **Explore (`provisional` spike):** Work in a dedicated disposable worktree
+   and branch (`maturity: provisional`). Skip full Gherkin coverage, exhaustive
+   Verus proofs, 100% coverage, and RTI while prototyping interfaces, measuring
+   behavior, and exposing hidden edge cases. Never merge a `provisional` spike
+   branch directly into `main` as `publishable` code.
+1. **Extract (contracts, invariants, and tests):** Once the design settles,
+   distill only the proven behavioral discoveries into durable artifacts:
+    - Approved domain terms and scope entries for `spec/GLOSSARY.md`.
+    - Observable boundary `Given / When / Then` scenarios in
+      `spec/features/*.feature` (zero Rust symbol leakage).
+    - Core domain bounds, state-space invariants, and candidate `verin`/Verus
+      laws.
+    - Independent contract and edge-case test vectors discovered during the
+      spike.
+1. **Clean-Room Regenerate (`publishable`):** Start a fresh `publishable` task
+   branch from the target base branch and implement cleanly from the extracted
+   glossary, Gherkin specs, formal laws, and tests. Discard or archive the
+   exploratory spike branch without carrying forward ad-hoc scaffolding,
+   weakened types, or skipped-gate debt.
+
+Exit criteria before closing Discovery Mode: every extracted contract term,
+scenario, invariant, and open decision is captured in `plan.yaml` or durable
+specs, and no `provisional` spike commits enter `publishable` history.
+
 Rules:
 
 - Never write per-private-helper Gherkin files. Keep Gherkin at component and
