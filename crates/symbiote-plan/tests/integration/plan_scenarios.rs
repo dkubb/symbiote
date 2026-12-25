@@ -14,11 +14,14 @@ use symbiote_petri::{
     TransitionBody, TransitionId,
 };
 use symbiote_plan::{
-    BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, CompileError, CompiledBudget, CompiledBudgetError,
-    CompiledPlan, FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID, PLAN_FIRST_TASK_CAP,
-    PLAN_LAST_TASK_CAP, PlanFilter, PlanParseError, PlanStepKind, PlanTask, PlanYaml, TaskAssignee,
-    TaskBinding, TaskBindingError, TaskBranch, TaskDescription, TaskGraph, TaskGraphError, TaskId,
-    TaskStatus, TaskTitle, TaskWorktreePath, parse_plan_yaml, task_capability_raw,
+    BoundGate, BoundGatePass, BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, CompileError, CompileMode,
+    CompiledBudget, CompiledBudgetError, CompiledPlan, FIRST_TASK_CAPABILITY_ID, JoinedLeaves,
+    LAST_TASK_CAPABILITY_ID, MAX_COMPILED_PLAN_TICKS, MAX_PLAN_TASKS, MaxTaskTries,
+    PETRI_MAX_TRANSITIONS, PLAN_COMPLETION_TICKS, PLAN_FIRST_TASK_CAP, PLAN_LAST_TASK_CAP,
+    PLAN_TRANSITION_LIFECYCLE_TICKS, PlanFilter, PlanParseError, PlanStepKind, PlanTask, PlanYaml,
+    TaskAssignee, TaskAttempt, TaskBinding, TaskBindingBody, TaskBindingError, TaskBranch,
+    TaskDescription, TaskGraph, TaskGraphError, TaskId, TaskStatus, TaskTitle, TaskTryNumber,
+    TaskWorktreePath, parse_plan_yaml, task_capability_raw,
 };
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -56,12 +59,41 @@ fn plan_01_domain_wrappers_and_closed_sets_enforce_bounds() -> TestResult {
         "Line 1\nLine 2"
     );
     assert_eq!(TaskBranch::try_new("  dkubb/add/plan  ".to_owned())?.as_str(), "dkubb/add/plan");
+    assert_eq!(TaskBranch::try_new("feat: a # b".to_owned())?.as_str(), "feat: a # b");
+    assert_eq!(
+        TaskDescription::try_new("x\0\u{0085}\u{2028}\u{2029}y".to_owned())?.as_str(),
+        "x\0\u{0085}\u{2028}\u{2029}y"
+    );
     assert_eq!(
         TaskWorktreePath::try_new("  worktrees/plan  ".to_owned())?.as_str(),
         "worktrees/plan"
     );
     assert_eq!(TaskAssignee::try_new("  worker-plan  ".to_owned())?.as_str(), "worker-plan");
+    assert_eq!(MaxTaskTries::DEFAULT.as_u8(), 3);
+    let first_attempt = TaskAttempt::try_new(TaskTryNumber::FIRST, MaxTaskTries::DEFAULT)?;
+    let second_attempt =
+        TaskAttempt::try_new(TaskTryNumber::try_from_u8(2).ok_or("try 2")?, MaxTaskTries::DEFAULT)?;
+    assert!(first_attempt.is_first_try());
+    assert!(!second_attempt.is_first_try());
+    #[cfg(feature = "serde")]
+    {
+        assert!(serde_json::from_str::<TaskAttempt>("[1, 2]").is_err());
+        let encoded = serde_json::to_string(&first_attempt)?;
+        assert_eq!(serde_json::from_str::<TaskAttempt>(&encoded)?, first_attempt);
+    }
 
+    assert_eq!(
+        TaskStatus::members().iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        vec!["pending", "active", "completed", "error"]
+    );
+    assert_eq!(
+        PlanFilter::members().iter().map(|f| f.as_str()).collect::<Vec<_>>(),
+        vec!["all", "runnable", "pending_only"]
+    );
+    assert_eq!(
+        PlanStepKind::members().iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+        vec!["plan_fork", "task", "gate", "gate_pass", "plan_join"]
+    );
     for (idx, &status) in TaskStatus::members().iter().enumerate() {
         assert_eq!(TaskStatus::verus_from_index(idx), Some(status));
         assert_eq!(TaskStatus::parse(status.as_str()), Ok(status));
@@ -307,6 +339,61 @@ tasks:
     assert_decision_blocks()?;
     assert_bom_handling()?;
     assert_unicode_separators_and_null_tokens()?;
+    assert_wave2_yaml_boundary_cases()?;
+    Ok(())
+}
+
+fn assert_wave2_yaml_boundary_cases() -> TestResult {
+    let raw = "\
+tasks:
+- id: T-BASE
+  title:
+    \"Next-line quoted title\"
+  description: |2
+      leading line
+      second indented
+    flush line
+  status: completed
+  git_branch: \"feat: a # b\"
+  git_base_revision: 1111111111111111111111111111111111111111
+  git_head_revision: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+- id: T-NEXT
+  title: Folded and escaped controls
+  description: >-
+    first para
+
+    second para
+  status: pending
+  depends_on:
+    [T-BASE]
+- id: T-ESC
+  title: Escaped control description
+  description: \"x\\u0000\\u0085\\u2028\\u2029y\"
+  status: pending
+";
+    let from_str_graph = TaskGraph::from_str(raw)?;
+    let from_yaml_graph = TaskGraph::from_yaml(&PlanYaml::try_new(raw.to_owned())?)?;
+    let parsed_graph = parse_plan_yaml(&PlanYaml::try_new(raw.to_owned())?)?;
+    assert_eq!(from_str_graph, from_yaml_graph);
+    assert_eq!(from_str_graph, parsed_graph);
+
+    let base = from_str_graph.get(&TaskId::from_str("T-BASE")?).ok_or("missing T-BASE")?;
+    assert_eq!(base.title().as_str(), "Next-line quoted title");
+    assert_eq!(
+        base.description().map(TaskDescription::as_str),
+        Some("leading line\n  second indented\nflush line")
+    );
+    assert_eq!(base.git_branch().map(TaskBranch::as_str), Some("feat: a # b"));
+
+    let next = from_str_graph.get(&TaskId::from_str("T-NEXT")?).ok_or("missing T-NEXT")?;
+    assert_eq!(next.description().map(TaskDescription::as_str), Some("first para\nsecond para"));
+    assert_eq!(next.depends_on(), &[TaskId::from_str("T-BASE")?]);
+
+    let esc = from_str_graph.get(&TaskId::from_str("T-ESC")?).ok_or("missing T-ESC")?;
+    assert_eq!(
+        esc.description().map(TaskDescription::as_str),
+        Some("x\0\u{0085}\u{2028}\u{2029}y")
+    );
     Ok(())
 }
 
@@ -463,16 +550,26 @@ tasks:
         .to_owned(),
     )?;
     let compiled = parse_plan_yaml(&yaml)?.compile(PlanFilter::All)?;
+    assert_eq!(CAP_PLAN_FORK.as_u16(), 1);
+    assert_eq!(CAP_PLAN_JOIN.as_u16(), 2);
+    assert_eq!(compiled.filter(), PlanFilter::All);
     assert!(compiled.has_plan_fork());
     assert!(compiled.has_plan_join());
 
     let fork = compiled.binding(CAP_PLAN_FORK).ok_or("missing CAP_PLAN_FORK")?;
     assert_eq!(fork.kind(), PlanStepKind::PlanFork);
     assert!(fork.kind().is_synthetic());
+    assert!(matches!(fork.body(), TaskBindingBody::PlanFork));
 
     let join = compiled.binding(CAP_PLAN_JOIN).ok_or("missing CAP_PLAN_JOIN")?;
     assert_eq!(join.kind(), PlanStepKind::PlanJoin);
     assert!(join.kind().is_synthetic());
+    let expected_leaves =
+        JoinedLeaves::try_new(vec![TaskId::from_str("T-LEAF-1")?, TaskId::from_str("T-LEAF-2")?])?;
+    assert!(matches!(
+        join.body(),
+        TaskBindingBody::PlanJoin(leaves) if leaves.as_slice() == expected_leaves.as_slice()
+    ));
 
     let mut wf_caps = BTreeSet::new();
     for tr in compiled.workflow().net().transitions() {
@@ -480,8 +577,27 @@ tasks:
             assert!(wf_caps.insert(*cap));
             let binding = compiled.binding(*cap).ok_or("missing binding")?;
             assert_eq!(binding.transition_id(), tr.id());
+            assert_eq!(compiled.binding_for_transition(tr.id()), Some(binding));
+            if let TaskBindingBody::Task(bound) = binding.body() {
+                assert_eq!(binding.task(), Some(bound));
+                assert_eq!(bound.capability_id(), *cap);
+                assert_eq!(bound.attempt(), None);
+            }
         }
     }
+    let meta_task = PlanTask::new(
+        TaskId::from_str("T-META")?,
+        TaskTitle::from_str("Meta")?,
+        TaskStatus::Pending,
+    )
+    .with_description(TaskDescription::from_str("Desc")?)
+    .with_git_branch(TaskBranch::from_str("main")?)
+    .with_git_worktree_path(TaskWorktreePath::from_str("wt/meta")?)
+    .with_assignee(TaskAssignee::from_str("worker")?);
+    assert_eq!(meta_task.description().map(TaskDescription::as_str), Some("Desc"));
+    assert_eq!(meta_task.git_branch().map(TaskBranch::as_str), Some("main"));
+    assert_eq!(meta_task.git_worktree_path().map(TaskWorktreePath::as_str), Some("wt/meta"));
+    assert_eq!(meta_task.assignee().map(TaskAssignee::as_str), Some("worker"));
     let catalog_caps: BTreeSet<_> = compiled.bindings().keys().copied().collect();
     assert_eq!(wf_caps, catalog_caps);
     assert_eq!(
@@ -494,16 +610,36 @@ tasks:
     Ok(())
 }
 
+const fn compile_error_variant_code(err: &CompileError) -> u8 {
+    match err {
+        CompileError::EmptySubgraph { .. } => 1,
+        CompileError::PlaceLimitExceeded { .. } => 2,
+        CompileError::TransitionLimitExceeded { .. } => 3,
+        CompileError::InputPortLimitExceeded { .. } => 4,
+        CompileError::OutputPortLimitExceeded { .. } => 5,
+        CompileError::Transition(_) => 6,
+        CompileError::PetriNet(_) => 7,
+        CompileError::WorkflowNet(_) => 8,
+    }
+}
+
 /// Scenario `@PLAN-07`: Compilation rejects empty subgraphs and Petri capacity overflows fail-closed.
 #[test]
 fn plan_07_compilation_rejects_empty_and_oversized_subgraphs() -> TestResult {
+    assert_eq!(MAX_PLAN_TASKS, 1_024);
+    assert_eq!(PETRI_MAX_TRANSITIONS, 1_024);
+    assert_eq!(PLAN_TRANSITION_LIFECYCLE_TICKS, 4);
+    assert_eq!(PLAN_COMPLETION_TICKS, 1);
+    assert_eq!(MAX_COMPILED_PLAN_TICKS, 4_097);
+
     let completed = parse_plan_yaml(&PlanYaml::try_new(
         "tasks:\n- id: T-DONE\n  title: Done\n  status: completed\n".to_owned(),
     )?)?;
-    assert_eq!(
-        completed.compile(PlanFilter::Runnable),
-        Err(CompileError::EmptySubgraph { filter: PlanFilter::Runnable })
-    );
+    let Err(empty_err) = completed.compile(PlanFilter::Runnable) else {
+        return Err("completed graph must yield EmptySubgraph".into());
+    };
+    assert_eq!(empty_err, CompileError::EmptySubgraph { filter: PlanFilter::Runnable });
+    assert_eq!(compile_error_variant_code(&empty_err), 1);
 
     // (MAX_TRANSITIONS - 1) tasks across two roots and two leaves add synthetic
     // PlanFork + PlanJoin -> MAX_TRANSITIONS + 1 transitions.
@@ -842,7 +978,12 @@ fn plan_12_gate_loop_compiles_acyclic_bounded_work_gates_feedback_net() -> TestR
     ])?;
 
     let max_tries = MaxTaskTries::DEFAULT;
-    let compiled = graph.compile_with_gate_loop(PlanFilter::All, max_tries)?;
+    let compiled = graph.compile_with_mode(PlanFilter::All, CompileMode::GateLoop(max_tries))?;
+    assert_eq!(compiled, graph.compile_with_gate_loop(PlanFilter::All, max_tries)?);
+    assert_eq!(
+        graph.compile_with_mode(PlanFilter::All, CompileMode::Direct)?,
+        graph.compile(PlanFilter::All)?
+    );
     assert_eq!(compiled.gate_loop_max_tries(), Some(max_tries));
     assert_eq!(compiled.workflow().net().transitions().len(), 18);
     assert_eq!(compiled.workflow().net().places().len(), 15);
@@ -882,6 +1023,8 @@ fn plan_12_gate_loop_compiles_acyclic_bounded_work_gates_feedback_net() -> TestR
 
     let w1 = compiled.work_binding_for_task(&a_id, t1).ok_or("a w1")?;
     let g1 = compiled.gate_binding_for_task(&a_id, t1).ok_or("a g1")?;
+    let p1 = compiled.gate_pass_binding_for_task(&a_id, t1).ok_or("a p1")?;
+    assert_gate_loop_binding_bodies(w1, g1, p1, &a_id, t1, max_tries)?;
     let w2 = compiled.work_binding_for_task(&a_id, t2).ok_or("a w2")?;
     let g2 = compiled.gate_binding_for_task(&a_id, t2).ok_or("a g2")?;
     let p2 = compiled.gate_pass_binding_for_task(&a_id, t2).ok_or("a p2")?;
@@ -907,5 +1050,63 @@ fn plan_12_gate_loop_compiles_acyclic_bounded_work_gates_feedback_net() -> TestR
     fire_one(&mut marking, deploy_gate.transition_id(), GATE_PASS_GUARD)?;
     fire_one(&mut marking, deploy_pass.transition_id(), GATE_PASS_GUARD)?;
     assert_eq!(marking.count_at(wf.exit()), 1);
+    Ok(())
+}
+
+fn assert_gate_loop_binding_bodies(
+    work: &TaskBinding,
+    gate: &TaskBinding,
+    gate_pass: &TaskBinding,
+    task_id: &TaskId,
+    try_number: TaskTryNumber,
+    max_tries: MaxTaskTries,
+) -> TestResult {
+    let expected_attempt = TaskAttempt::try_new(try_number, max_tries)?;
+    assert!(expected_attempt.is_first_try());
+    match work.body() {
+        TaskBindingBody::Task(bound) => {
+            assert_eq!(bound.task_id(), task_id);
+            assert_eq!(bound.attempt(), Some(expected_attempt));
+        }
+        other => return Err(format!("expected TaskBindingBody::Task, got {other:?}").into()),
+    }
+    match gate.body() {
+        TaskBindingBody::Gate(bound_gate) => {
+            let rebuilt = BoundGate::try_new(
+                bound_gate.capability_id(),
+                bound_gate.task_id().clone(),
+                bound_gate.attempt(),
+            )?;
+            assert_eq!(&rebuilt, bound_gate);
+            assert_eq!(bound_gate.task_id(), task_id);
+            assert_eq!(bound_gate.attempt(), expected_attempt);
+        }
+        other => return Err(format!("expected TaskBindingBody::Gate, got {other:?}").into()),
+    }
+    match gate_pass.body() {
+        TaskBindingBody::GatePass(bound_pass) => {
+            let rebuilt = BoundGatePass::try_new(
+                bound_pass.capability_id(),
+                bound_pass.task_id().clone(),
+                bound_pass.attempt(),
+            )?;
+            assert_eq!(&rebuilt, bound_pass);
+            assert_eq!(bound_pass.task_id(), task_id);
+            assert_eq!(bound_pass.attempt(), expected_attempt);
+        }
+        other => return Err(format!("expected TaskBindingBody::GatePass, got {other:?}").into()),
+    }
+    #[cfg(feature = "serde")]
+    {
+        let fork = TaskBinding::plan_fork(TransitionId::const_new::<1>());
+        let join = TaskBinding::plan_join(
+            TransitionId::const_new::<2>(),
+            JoinedLeaves::try_new(vec![TaskId::from_str("T-A")?, TaskId::from_str("T-B")?])?,
+        );
+        for binding in [&fork, work, gate, gate_pass, &join] {
+            let json = serde_json::to_string(binding)?;
+            assert_eq!(&serde_json::from_str::<TaskBinding>(&json)?, binding);
+        }
+    }
     Ok(())
 }
