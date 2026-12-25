@@ -3,9 +3,21 @@
 This file records Dan's ratified engineering preferences for `symbiote`.
 Preferences migrate upward into automated Clippy, `xtask verify`, `ast-grep`,
 or Verus gates over time. Every ratified entry carries structured provenance
-(`origin_task`, `enforcement_owner` with explicit `active` or
+(`stratum`, `origin_task`, `enforcement_owner` with explicit `active` or
 `planned (<TASK-ID>)` status, and `Revisit when:`), enforced mechanically by
 `cargo xtask verify`.
+
+Work Strata classify each preference so fresh workers load only their active
+stratum rubric plus compact hard constraints:
+
+- `L4 Governance` — planning, prioritization, merge topology, and SDLC
+  evolution.
+- `L3 Architecture and Boundaries` — crate layering, ports, tooling baseline,
+  and supply-chain boundaries.
+- `L2 Contracts and Data Models` — domain types, Gherkin specs, formal proofs,
+  glossary terms, and oracle contracts.
+- `L1 Concrete Execution and Triage` — local code hygiene, test suites, lint
+  hygiene, and implementation mechanics.
 
 ## 1. Domain Modeling and Verification
 
@@ -13,6 +25,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     `#[verin::closed_set]`, `#[verin::model]`, `verin::verus!`) across the
     board so domain bounds and cross-field invariants are verified by Verus and
     cannot drift during design evolution.
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-PETRI` (initial preferences ratification `20f0b849`).
     - `enforcement_owner`: `xtask verify` (`check_verin_crates_enable_verus`,
       `check_verus_feature_forwarding`) and `cargo xtask verus` (`active`).
@@ -26,6 +39,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     `NonZeroU32`, `NonZeroU64`, etc.), which `verin` supports natively across
     Verus, `const_new`, and `proptest`, minimizing representable state space and
     eliminating `Option<T>` size overhead.
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-MODEL-NONZERO-DOMAINS` (ratified in `04711006`,
       `6ba08e88`).
     - `enforcement_owner`: `xtask verify`
@@ -42,6 +56,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     `#[verifier::type_invariant]`) and carry that typed witness inward without
     unwrapping until egress. Audit via `cargo xtask primitive-audit` (report
     mode by default, with opt-in `--strict` burn-down mode).
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-AUDIT-VERIN` (ratified in `caf60384`, refined in
       `T-SDLC-RATCHET-W2`).
     - `enforcement_owner`: `cargo xtask primitive-audit` report mode and opt-in
@@ -60,6 +75,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     invariant. Always declare a `#[verifier::type_invariant]` whenever a smart
     constructor constrains inner values more tightly than the raw inner types
     permit.
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-MODEL-STATE-SPACE-MINIMIZE` (ratified in `55324492`,
       `79dda6d2`).
     - `enforcement_owner`: `prose/rubric` and `cargo xtask verus` (`active`).
@@ -79,6 +95,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     and declare `ensures` clauses matching the full set of constraints known
     from the type's provenance (exact view/value relation and every carried
     invariant, never a weakened subset).
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-MODEL-STATE-SPACE-MINIMIZE` (ratified in `0f53a1b8`,
       `c9b301e1`).
     - `enforcement_owner`: `prose/rubric` and `cargo xtask verus` (`active`).
@@ -89,6 +106,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     behind `verus_keep_ghost`, keep its public traits and feature-gated impls
     (`serde`, `schemars`, etc.) identical on both branches, verified by the
     compiler across declared feature combinations in `cargo xtask verus`.
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-BUG-CONTEXT-VERUS-SERDE` (ratified in `6fce561c`).
     - `enforcement_owner`: `cargo xtask verus` and `cargo xtask check`
       (`active`).
@@ -96,6 +114,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
       workspace or Verus no longer requires duplicate trait impls.
 - **Sparing Lean at the edges:** Reserve Lean for subtle cross-cutting edge
     laws that outgrow local Verus proofs.
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-PETRI` (initial preferences ratification `20f0b849`).
     - `enforcement_owner`: `prose/rubric` (`active`).
     - `Revisit when:` cross-cutting protocol laws routinely outgrow Verus and
@@ -104,6 +123,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     implementation code, cross-check and iterate until code and spec agree at
     each medium's level of specificity, and bind 100% of `@TAG` scenarios to
     executable tests.
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-BACKFILL-GHERKIN-PARITY` (ratified in `421a89bb`,
       hardened in `T-VERIFY-GATE-AND-DOC-HONESTY` and
       `T-REFACTOR-GHERKIN-CONTRACT-DECOUPLING`).
@@ -115,6 +135,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     raw `ExecutionView` outputs directly without local `.sort()` or ad-hoc
     normalization that masks arrival-order divergence, and must cover every
     arrival-order-invariant `ExecutionView` accessor.
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-SDLC-RATCHET-W2` (ratified in `53e41ae9`).
     - `enforcement_owner`: `xtask verify` (`check_no_oracle_fingerprint_sort`)
       and `crates/symbiote-sim` independent oracles (`active`).
@@ -128,6 +149,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     updated. Permit explicit Rust 2024
     `#[expect(clippy::wildcard_enum_match_arm, reason = "...")]` strictly for
     genuinely non-exhaustive external enums (such as `std::io::ErrorKind`).
+    - `stratum`: `L1 Concrete Execution and Triage`.
     - `origin_task`: `T-VERIFY-SIM-EXHAUSTIVE-MATCH` (ratified in `0e6ece44`).
     - `enforcement_owner`: `clippy` (`clippy::wildcard_enum_match_arm` in
       `crates/symbiote-sim`) (`active`).
@@ -140,6 +162,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     Any change to a `@DST`-tagged scenario requires updating and verifying the
     bound `crates/symbiote-sim` oracle in the same task, enforced mechanically
     by `cargo xtask verify`.
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-VERIFY-DST-FEATURE-TAGS` (ratified in `0e6ece44`).
     - `enforcement_owner`: `xtask verify` (`check_gherkin_scenario_tag_parity`
       `@DST` linkage) (`active`).
@@ -149,6 +172,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     bimodal `proptest` generators behind each owning crate's `proptest` feature
     surface so crate proptests, RTI, and DST share and continuously strengthen
     the same generators instead of duplicating static test topologies.
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-DST-GEN-VARIANCE` (ratified in `74305db9`).
     - `enforcement_owner`: `prose/rubric` and `test/proof` (`active`).
     - `Revisit when:` a workspace-wide generator registry or custom lint
@@ -173,6 +197,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     1. **Seed 0 is strictly for coverage measurement:** Keep random seeds in
        normal test runs (`cargo xtask test`, `cargo xtask ci`) so property
        tests continue discovering new bugs.
+    - `stratum`: `L1 Concrete Execution and Triage`.
     - `origin_task`: `T-TEST-DETERMINISTIC-COVERAGE-HARDENING` (corrected in
       `T-DOC-PER-SUITE-COVERAGE-PREFERENCES`).
     - `enforcement_owner`: `cargo xtask coverage` combined-suite 100.00% 4-axis
@@ -189,6 +214,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     and event-sourced systems over bespoke terminology. Enforce one canonical
     term per concept in `spec/GLOSSARY.md` (scoped by architectural layer so
     mechanical checks avoid false positives on external adapter boundaries).
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-VERIFY-RATCHET` (ratified in `20f0b849`, layer-scoped
       in `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`).
     - `enforcement_owner`: `xtask verify` (`check_glossary_forbidden_synonyms`)
@@ -204,6 +230,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     orchestration policy, and concrete composition-root wiring while keeping
     reusable domain, scheduling, runtime, and adapter mechanics in library
     crates.
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-APP` (initial preferences ratification `20f0b849`;
       `apps/symbiote` policy scope clarified in
       `T-REFACTOR-XTASK-PARSERS-AND-GATES`).
@@ -214,6 +241,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
 - **Strict layer isolation:** Keep Tier 0 libraries (`symbiote-petri`,
     `symbiote-event-log`, `symbiote-context`) mutually independent and free of
     harness vocabulary.
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-PETRI` (ratified in `20f0b849`, enforced in `f132ec9d`
       and `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`).
     - `enforcement_owner`: `xtask verify` (`check_tier0_isolation`,
@@ -223,6 +251,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
 - **Injectable I/O and DST seams:** Keep Tiers 0 and 1 pure and Sans-I/O so
     Deterministic Simulation Testing runs the exact production kernel and
     scheduler under seeded faults.
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-RUNTIME` (ratified in `20f0b849`, enforced in
       `T-VERIFY-PORT-PARITY`).
     - `enforcement_owner`: `xtask verify` (`check_port_parity`,
@@ -252,6 +281,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     visibility and Cargo unifies feature flags across workspace members, so
     `syn`-based scanning in `xtask/src/verify_checks/composition_root/`
     remains required.
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-VERIFY-PORT-PARITY` (ratified in `0e6ece44`; visibility
       and sealed-token trial settled in
       `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION`; `TempIdPort` and
@@ -269,6 +299,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     or `std::thread::sleep` directly; inject `ClockPort` instead so adapters
     and simulation harnesses remain deterministic without `#[cfg(test)]`
     clock workarounds.
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT`.
     - `enforcement_owner`: `xtask verify` (`check_no_direct_os_clock_or_sleep`)
       (`active`).
@@ -278,6 +309,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
 ## 3. Code Quality and Tooling
 
 - **Zero `unsafe`:** Enforce `#![forbid(unsafe_code)]` everywhere.
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-PETRI` (ratified in `20f0b849`, enforced in `f132ec9d`).
     - `enforcement_owner`: `type` (`#![forbid(unsafe_code)]`) and `xtask verify`
       (`check_rust_hygiene`, `check_tcb_manifest`) (`active`).
@@ -285,6 +317,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
       and receives explicit ratification plus TCB manifest coverage.
 - **Zero Python:** Implement all repo checks and helpers in Rust (`xtask`) or
     strict POSIX/bash wrappers.
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-PETRI` (ratified in `20f0b849`, enforced in `f132ec9d`).
     - `enforcement_owner`: `xtask verify` (`check_no_python`) (`active`).
     - `Revisit when:` an indispensable verification tool exists only in Python
@@ -292,6 +325,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
 - **Mirror `vs-next` repo baseline:** Use `cargo xtask` router, `mado`
     Markdown linting, strict Clippy (`all`, `pedantic`, no `unwrap`/`expect`/
     `panic`/`todo`/`unimplemented`/`unreachable`), and tiered verification.
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-PETRI` (ratified in `20f0b849`, enforced in `f132ec9d`).
     - `enforcement_owner`: `clippy`, `cargo xtask docs`, and `cargo xtask ci`
       (`active`).
@@ -306,6 +340,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     custom `rustc_private` dynamic-library lints add nightly ABI pinning and
     cross-platform build overhead that `xtask verify`, Clippy, and `ast-grep`
     already enforce deterministically on the pinned stable MSRV.
+    - `stratum`: `L4 Governance`.
     - `origin_task`: `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`
       (ratified in `20f0b849`; `dylint` formally retired in
       `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION`).
@@ -317,6 +352,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
 - **Prefer `#[expect(..., reason = "...")]` over bare `#[allow(...)]`:** Use
     Rust 2024 `#[expect]` with an explicit reason so stale lint suppressions
     fail automatically once the underlying issue is removed.
+    - `stratum`: `L1 Concrete Execution and Triage`.
     - `origin_task`: `T-SDLC-RATCHET-W2` (ratified in `421a89bb`).
     - `enforcement_owner`: `clippy` (`clippy::allow_attributes_without_reason`)
       and `prose/rubric` (`active`).
@@ -331,6 +367,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     domain state (such as optional configuration fields, optional CLI flags, or
     expected map/cache misses) is permitted provided the `Option` did not arise
     from discarding a `Result` error via `.ok()`.
+    - `stratum`: `L1 Concrete Execution and Triage`.
     - `origin_task`: `T-SDLC-RATCHET-W2` (ratified in `421a89bb`, generalized in
       `c3b3eec4`, `Result` vs `Option` scope clarified in
       `T-REFACTOR-XTASK-PARSERS-AND-GATES`).
@@ -344,6 +381,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     (keeping types declared inside `verin::verus!` or `#[verin::closed_set]` on
     external `core::error::Error` impls so Verus proofs stay escape-free); never
     introduce `anyhow`, enforced mechanically via `.cargo/deny.toml`.
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-REFACTOR-THISERROR` (ratified in `07a941f3`).
     - `enforcement_owner`: `.cargo/deny.toml` (`cargo xtask deny` ban on
       `anyhow`) and `prose/rubric` (`active`).
@@ -356,6 +394,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     argument loops. Internal `xtask` automation keeps its lightweight
     `#[verin::closed_set]` `TaskCommand` dispatcher (avoiding `clap` build
     overhead in `xtask`).
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-APP` (ratified in `07a941f3`; `apps/symbiote` vs `xtask`
       scope clarified in `T-REFACTOR-XTASK-PARSERS-AND-GATES`).
     - `enforcement_owner`: `type` (`apps/symbiote` `clap` parser) and
@@ -388,6 +427,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
        Verus proofs. Use hand-rolled byte or char loops only for trivial single
        predicates (`starts_with`, `strip_prefix`, `bytes().all`) or
        Verus-verified runtime parsers.
+    - `stratum`: `L1 Concrete Execution and Triage`.
     - `origin_task`: `T-REFACTOR-XTASK-REGEX-LITE` (ratified by Dan for `xtask`
       scanner maintainability; `serde_json` in `xtask`, `#![no_std]` YAML
       exception, and quantifier-bound scope clarified in
@@ -403,6 +443,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     `#[command(name = "sym")]`, and all docs/READMEs) while also installing
     `symbiote` (`[[bin]] name = "symbiote"`) as an alias from the same
     `apps/symbiote` package.
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-APP` (ratified in `39161d02`, alias added in
       `6ba08e88`).
     - `enforcement_owner`: `test/proof` (`apps/symbiote` manifest and `@APP`
@@ -416,6 +457,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     (generated with `gh actions-lock` so direct and transitive actions, owner
     IDs, and repo IDs resolve to immutable `sha1-<40-char-hex>` commit SHAs),
     and forbid `-latest`/`:latest` runner or container image tags.
+    - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-CHANGE-GH-ACTIONS-LOCKFILE` (superseded inline SHA +
       comment pinning from `T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV`).
     - `enforcement_owner`: `xtask verify` (`check_github_workflows_pinned`) and
@@ -446,6 +488,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     1. **Refactoring and cleanup** (behavior-preserving structural
        improvements).
     1. **New features and system extensions.**
+    - `stratum`: `L4 Governance`.
     - `origin_task`: `T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY` (ratified in
       `52d90ba9`, `ba457165`, `b5c86507`).
     - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
@@ -457,6 +500,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     equal, break ties using the canonical `atomic-changes`
     transformation-priority verb order: `Remove`, `Fix`, `Move`, `Rename`,
     `Refactor`, `Change`, `Add`, `Upgrade`, `Downgrade`.
+    - `stratum`: `L4 Governance`.
     - `origin_task`: `T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY` (ratified in
       `52d90ba9`).
     - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
@@ -499,6 +543,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
        when a later commit containing it (`HEAD`) passed all required checks
        (including that check). Any real failure or still-running ancestor build
        always blocks merging.
+    - `stratum`: `L4 Governance`.
     - `origin_task`: `T-SDLC-PARALLEL-MERGE-AND-FAULT-ASSERTION` (expanded in
       `T-SDLC-DAG-MERGE-TOPOLOGY-AND-ANCESTOR-CI`).
     - `enforcement_owner`: `cargo xtask merge-pr` (fail-closed topology,
@@ -513,6 +558,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     a loose representation. When a tighter representation causes an existing
     bug to fail compilation, land the representation change and the fix
     together in one atomic commit.
+    - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-BUG-BUDGET-STATUS-AND-FLOOD` (ratified in `ba457165`,
       `b5c86507`).
     - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
@@ -526,6 +572,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     construction-time witness in the DST as the graduation exit check, and
     delete the runtime oracle assertion only once mutation testing proves the
     type or proof makes it redundant.
+    - `stratum`: `L4 Governance`.
     - `origin_task`: `T-DST-GEN-AND-ORACLE-HARDENING` (ratified in `b5c86507`).
     - `enforcement_owner`: `prose/rubric`, `test/proof` (`crates/symbiote-sim`
       DST and Verus), and `cargo xtask dst-mutants` (`active`).
