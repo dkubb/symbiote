@@ -39,13 +39,10 @@ pub const XTASK_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(0, 0,
 pub const WORKSPACE_PROPERTY_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(0, 0, 0, 0);
 
 /// Checked-in 4-axis standalone `xtask` `--property` (`PROPTEST_RNG_SEED=0`)
-/// coverage regression floor (measured baseline: 19,809 regions, 1,627
-/// functions, 18,098 lines, 4,690 branches missed; tracked in
-/// `T-TEST-PROPERTY-COVERAGE-100-BURNDOWN`).
-///
-/// Ratchet these missed-count limits downward toward zero.
-pub const XTASK_PROPERTY_COVERAGE_FLOOR: CoverageFloor =
-    CoverageFloor::from_limits(19_825, 1_635, 18_115, 4_705);
+/// coverage regression floor ratcheted to zero missed regions, functions,
+/// lines, and branches across all 39 standalone `xtask` source files
+/// (`T-TEST-PROPERTY-COVERAGE-100-BURNDOWN`).
+pub const XTASK_PROPERTY_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(0, 0, 0, 0);
 
 /// Maximum allowed slack below [`WORKSPACE_COVERAGE_FLOOR`] before
 /// `cargo xtask coverage --floor` fails and requires ratcheting the floor down.

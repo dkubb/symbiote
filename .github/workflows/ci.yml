@@ -142,6 +142,11 @@ jobs:
       # workspace and standalone `xtask`.
       - name: Run cargo xtask coverage --fixed
         run: cargo xtask coverage --fixed
+      # Enforces strict 100.00% 4-axis (regions, functions, lines, branches)
+      # seed-0 property-suite coverage (excluding fixed tests) across both the
+      # workspace and standalone `xtask`.
+      - name: Run cargo xtask coverage --property
+        run: cargo xtask coverage --property
       - name: Print uncovered lines on coverage failure
         if: failure()
         run: |
