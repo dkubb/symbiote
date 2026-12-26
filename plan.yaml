@@ -110,12 +110,16 @@ tasks:
 - id: T-ADD-DST-APP-SEED-WINDOWS
   title: Add app crash, resume, and power-loss tracks to DST seed windows
   description: 'Maturity: publishable. cargo xtask dst runs only symbiote-sim, while the app tracks in apps/symbiote/tests/integration/app_dst.rs use hard-coded seeds 1..=4 and an ignored 1..=24 sweep, so no command explores new seeds of run-plan, status, reconcile, and resume. (1) Drive run_app_crash_and_resume_seed and run_app_power_loss_seed from the shared seed window; (2) include the app tracks in cargo xtask dst with the same window receipt and replay command; (3) report throughput per track so slow tracks do not starve fast ones. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-DST-SEED-WINDOW-IGNORED
   - T-BUG-APP-POWER-TRACK-SKIPS-RECONCILE
   - T-BUG-STATUS-OF-UNSTARTED-SESSION
+  git_branch: dkubb/add/dst-app-seed-windows
+  git_base_revision: 6a2c26aa4a478cdf19aa94fa7cfc0b6f8c023f0d
+  git_head_revision: 0dd152db41e1e4ddb8d47a7992f3a05862232a24
+  evidence: 'Extracted shared symbiote-sim::seed_window runner with injectable ClockPort elapsed_ms receipts, added seed_window::app_crash_and_resume and seed_window::app_power_loss tracks (@APP-44) in apps/symbiote/tests/integration/app_dst.rs, and wired all 34 tracks (32 sim + 2 app) with slowest-first throughput reporting into cargo xtask dst. Verified fmt-check, verify (including check_blackbox_unit_prop_imports with public symbiote_sim:: imports), clippy, nextest across symbiote-sim/symbiote/xtask, live bounded cargo xtask dst --start-seed 1 --seeds 2 --trials 1 across all 34 tracks, 100.00% independent fixed & seed-0 property coverage, and 0 missed mutants (26/26 caught in seed_window.rs, 21/21 caught in dst.rs).'
 - id: T-BUG-WATCH-CURSOR-SKIPS-UNRUN-SEEDS
   title: Fix sym watch marking seeds as covered when the sweep never ran
   description: 'Maturity: publishable. WatchPassOutcome::advances_seed_cursor is true for Failed, and a build error, a failed start, or a missing seed-window receipt is also Failed, so sym watch records seeds that never ran as covered. Repro: a_sweep_that_does_not_build_keeps_its_seed_window in apps/symbiote/tests/integration/watch_scenarios.rs. Suggested fix: (1) split Failed into an oracle failure (every track finished its window and a seed failed) and a harness failure (anything else), and advance the cursor only for Passed and the oracle failure; (2) let each track also record a finished window when a seed fails, and make cargo xtask dst check and report these records when nextest fails, because a DST-FAILURE line from one track does not prove that the other tracks ran; (3) bound the retries of a window whose harness keeps failing, so that a broken build does not loop; (4) update the Verus postcondition and the @WATCH scenarios. Remove the should_panic marker in the fix commit. Coordinate with T-ARCH-WAVE-BC-SEAMS-AND-SIGNAL-STORE, which plans to move watch.rs. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
