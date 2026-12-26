@@ -1,0 +1,1090 @@
+use core::num::NonZeroU32;
+use core::str::FromStr as _;
+use core::sync::atomic::AtomicBool;
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use symbiote_adapter_cli::{
+    ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
+    ProcessFailure, ProcessOutput, ProcessRunner,
+};
+use symbiote_babl::{
+    AffectedCrates, AutofixToolKind, BacktestVerdict, BurndownGateStatus, BurndownMode,
+    CandidateDetectorKind, CandidateSpec, CausalParents, ClaimStatus, FormatVersion, GitOid,
+    HumanRulingPayload, HumanVerdict, LinkedTags, MAX_FOOTPRINT_BYTES, MAX_FOOTPRINT_LINES,
+    MAX_FOOTPRINT_RUNTIME_MS, PreventionLayer, ProposalPayload, RationaleText, RuleId, SignalBody,
+    SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
+    build_backtest_signal_event,
+};
+use symbiote_event_log::{EventCapacity, EventId};
+use symbiote_runtime::{
+    ClockPort, ManualClock, ManualTempIdPort, MonotonicInstant, encode_babl_signal_record,
+};
+
+use super::{
+    BACKTEST_TARGET_PREFIX, BablFBacktestOptions, BacktestPrograms, BacktestRuntimeBins,
+    BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
+    admit_and_encode_backtest_event, autofix_command_spec, build_backtest_event_from_summary,
+    build_maintenance_footprint, clamp_finding_count, count_detector_findings,
+    default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_prefix,
+    detector_command_spec, evaluate_commit_in_detached_worktree,
+    execute_babl_f_backtest_with_ports, execute_babl_f_backtest_with_programs,
+    execute_draft_branch_burndown, extract_catch_witness, measure_candidate_spec_footprint,
+    parse_autofix_tool_kind_arg, parse_backtest_repo_path, parse_backtest_rule_id,
+    parse_backtest_summary, parse_backtest_working_dir, parse_burndown_mode_arg,
+    parse_candidate_detector_kind_arg, parse_porcelain_changed_files, prepare_isolated_target_dir,
+};
+use crate::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
+use crate::cli::{OutputFormat, PlanPath};
+use crate::review::SignalLogPath;
+use crate::watch::{WatchRepoPath, WatchScratchDir};
+
+const FIX_OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PARENT_OID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_dir(label: &str) -> PathBuf {
+    let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("sym-bt-unit-{label}-{}-{seq}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    drop(fs::create_dir_all(&dir));
+    dir
+}
+
+enum ScriptStep {
+    Run(Result<ProcessOutput, ProcessError>),
+    Env(Result<Option<ProcessOutput>, ProcessFailure>),
+}
+
+struct ScriptedRunner {
+    steps: VecDeque<ScriptStep>,
+    recorded: Vec<CommandSpec>,
+    clock_step_ms: u64,
+    clock: ManualClock,
+}
+
+impl ScriptedRunner {
+    fn new(steps: Vec<ScriptStep>) -> Self {
+        Self {
+            steps: steps.into(),
+            recorded: Vec::new(),
+            clock_step_ms: 25,
+            clock: ManualClock::new(),
+        }
+    }
+
+    fn ok_out(stdout: &str) -> ScriptStep {
+        ScriptStep::Run(Ok(ProcessOutput::new(ProcessExit::SUCCESS, stdout, "")))
+    }
+
+    fn err_out(code: u8, stdout: &str, stderr: &str) -> ScriptStep {
+        let exit = ProcessExit::Exited(ExitCode::new(code));
+        ScriptStep::Run(Ok(ProcessOutput::new(exit, stdout, stderr)))
+    }
+
+    fn env_out(code: u8, stdout: &str, stderr: &str) -> ScriptStep {
+        let exit = ProcessExit::Exited(ExitCode::new(code));
+        ScriptStep::Env(Ok(Some(ProcessOutput::new(exit, stdout, stderr))))
+    }
+}
+
+impl ProcessRunner for ScriptedRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        self.recorded.push(spec.clone());
+        match self.steps.pop_front() {
+            Some(ScriptStep::Run(res)) => res,
+            _ => Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", "")),
+        }
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        _timeout: CliTimeoutSecs,
+    ) -> Result<ProcessOutput, ProcessError> {
+        self.run(spec)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        _env_policy: &ChildEnvPolicy,
+        _timeout: Option<CliTimeoutSecs>,
+        _budget_ms: Option<u64>,
+        _cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        self.recorded.push(spec.clone());
+        let _ = self.clock.advance_millis(self.clock_step_ms);
+        match self.steps.pop_front() {
+            Some(ScriptStep::Env(res)) => res,
+            _ => Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))),
+        }
+    }
+}
+
+struct StepClock {
+    step_ms: u64,
+    ticks: AtomicU64,
+}
+
+impl StepClock {
+    const fn new(step_ms: u64) -> Self {
+        Self { step_ms, ticks: AtomicU64::new(0) }
+    }
+}
+
+impl ClockPort for StepClock {
+    fn now(&self) -> MonotonicInstant {
+        let idx = self.ticks.fetch_add(1, Ordering::Relaxed);
+        MonotonicInstant::from_millis(idx.saturating_mul(self.step_ms))
+    }
+
+    fn sleep(&self, _duration: std::time::Duration) {}
+}
+
+fn write_overflow_log(path: &std::path::Path) -> Result<(), String> {
+    let oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+    let rule_id = RuleId::try_new("rule:max".to_owned()).map_err(|e| e.to_string())?;
+    let max_id = EventId::try_new(BABLF_BACKTEST_PRODUCER_ID, i64::MAX as u64)
+        .map_err(|e| format!("{e:?}"))?;
+    let ev = build_backtest_signal_event(symbiote_babl::BacktestEventParams {
+        fix_commit: oid,
+        detector_kind: CandidateDetectorKind::ClippyConfig,
+        rule_id,
+        stratum: WorkStratum::L2,
+        pre_fix_caught: true,
+        post_fix_false_positives: 0,
+        summary: SignalSummary::try_new("ToolCandidateBacktested".to_owned())
+            .map_err(|e| e.to_string())?,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::empty(),
+    });
+    let mut log = SignalLog::with_defaults();
+    let acc = log.admit(max_id, ev).map_err(|e| format!("{e:?}"))?;
+    fs::write(path, format!("{}\n", encode_babl_signal_record(&acc))).map_err(|e| e.to_string())
+}
+
+fn write_ratified_log(path: &std::path::Path, rule_name: &str) -> Result<(), String> {
+    let oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+    let rule_id = RuleId::try_new(rule_name.to_owned()).map_err(|e| e.to_string())?;
+    let prop_id = EventId::try_new(13, 1).map_err(|e| format!("{e:?}"))?;
+    let ruling_id = EventId::try_new(14, 1).map_err(|e| format!("{e:?}"))?;
+
+    let prop_payload = ProposalPayload::try_new(
+        rule_id,
+        PreventionLayer::DeterministicTool,
+        None,
+        SignalSummary::try_new("ban unwrap".to_owned()).map_err(|e| e.to_string())?,
+        RationaleText::try_new("prevent panics".to_owned()).map_err(|e| e.to_string())?,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let prop_ev = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::StaticVerify,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Proposed,
+        commit_oid: oid.clone(),
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Proposal(prop_payload),
+    })
+    .map_err(|e| e.to_string())?;
+    let ruling_ev = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::HumanRuling,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Accepted,
+        commit_oid: oid,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::try_new(vec![prop_id]).map_err(|e| e.to_string())?,
+        body: SignalBody::HumanRuling(HumanRulingPayload {
+            target_event: prop_id,
+            verdict: HumanVerdict::Accepted,
+            rationale: RationaleText::try_new("ratified".to_owned()).map_err(|e| e.to_string())?,
+            trade_off: None,
+        }),
+    })
+    .map_err(|e| e.to_string())?;
+
+    let mut log = SignalLog::with_defaults();
+    let acc_p = log.admit(prop_id, prop_ev).map_err(|e| format!("{e:?}"))?;
+    let acc_r = log.admit(ruling_id, ruling_ev).map_err(|e| format!("{e:?}"))?;
+    let content =
+        format!("{}\n{}\n", encode_babl_signal_record(&acc_p), encode_babl_signal_record(&acc_r));
+    fs::write(path, content).map_err(|e| e.to_string())
+}
+
+fn base_opts(dir: &std::path::Path) -> Result<BablFBacktestOptions, String> {
+    Ok(BablFBacktestOptions {
+        fix_commit: GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?,
+        candidate: CandidateSpec::try_new("clippy::unwrap_used".to_owned())
+            .map_err(|e| e.to_string())?,
+        detector_kind: CandidateDetectorKind::ClippyConfig,
+        rule_id: None,
+        repo_path: WatchRepoPath::try_new(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?,
+        scratch_dir: Some(
+            WatchScratchDir::try_new(dir.join("scratch").to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        ),
+        signal_log: SignalLogPath::try_new(
+            dir.join("signals.jsonl").to_string_lossy().into_owned(),
+        )
+        .map_err(|e| e.to_string())?,
+        timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+        stratum: WorkStratum::L2,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        burndown_mode: BurndownMode::Disabled,
+        plan_file: None,
+        draft_branch: None,
+        autofix_tool: None,
+        format: OutputFormat::Json,
+    })
+}
+
+#[test]
+fn parsers_builders_and_footprint_helpers_cover_valid_and_error_paths() -> Result<(), String> {
+    assert_eq!(
+        parse_candidate_detector_kind_arg("clippy-config"),
+        Ok(CandidateDetectorKind::ClippyConfig)
+    );
+    assert_eq!(
+        parse_candidate_detector_kind_arg("clippy_config"),
+        Ok(CandidateDetectorKind::ClippyConfig)
+    );
+    assert_eq!(
+        parse_candidate_detector_kind_arg("ast-grep-rule"),
+        Ok(CandidateDetectorKind::AstGrepRule)
+    );
+    assert_eq!(
+        parse_candidate_detector_kind_arg("ast_grep_rule"),
+        Ok(CandidateDetectorKind::AstGrepRule)
+    );
+    assert_eq!(
+        parse_candidate_detector_kind_arg("xtask-verify-check"),
+        Ok(CandidateDetectorKind::XtaskVerifyCheck)
+    );
+    assert_eq!(
+        parse_candidate_detector_kind_arg("xtask_verify_check"),
+        Ok(CandidateDetectorKind::XtaskVerifyCheck)
+    );
+    assert_eq!(
+        parse_candidate_detector_kind_arg("generator-improvement"),
+        Ok(CandidateDetectorKind::GeneratorImprovement)
+    );
+    assert_eq!(
+        parse_candidate_detector_kind_arg("generator_improvement"),
+        Ok(CandidateDetectorKind::GeneratorImprovement)
+    );
+    assert!(parse_candidate_detector_kind_arg("bad").is_err());
+
+    assert_eq!(parse_autofix_tool_kind_arg("clippy-fix"), Ok(AutofixToolKind::ClippyFix));
+    assert_eq!(parse_autofix_tool_kind_arg("clippy_fix"), Ok(AutofixToolKind::ClippyFix));
+    assert_eq!(
+        parse_autofix_tool_kind_arg("ast-grep-rewrite"),
+        Ok(AutofixToolKind::AstGrepRewrite)
+    );
+    assert_eq!(
+        parse_autofix_tool_kind_arg("ast_grep_rewrite"),
+        Ok(AutofixToolKind::AstGrepRewrite)
+    );
+    assert!(parse_autofix_tool_kind_arg("bad").is_err());
+
+    assert_eq!(parse_burndown_mode_arg("disabled"), Ok(BurndownMode::Disabled));
+    assert_eq!(parse_burndown_mode_arg("queue-plan-task"), Ok(BurndownMode::QueuePlanTask));
+    assert_eq!(parse_burndown_mode_arg("queue_plan_task"), Ok(BurndownMode::QueuePlanTask));
+    assert_eq!(parse_burndown_mode_arg("draft-branch"), Ok(BurndownMode::DraftBranch));
+    assert_eq!(parse_burndown_mode_arg("draft_branch"), Ok(BurndownMode::DraftBranch));
+    assert!(parse_burndown_mode_arg("bad").is_err());
+
+    let db = DraftBranchName::try_new("  draft/fix  ".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(db.as_str(), "draft/fix");
+    assert_eq!(DraftBranchName::from_str("draft/fix").ok(), Some(db));
+    assert!(DraftBranchName::try_new("   ".to_owned()).is_err());
+    assert!(DraftBranchName::try_new("a".repeat(257)).is_err());
+    assert!(DraftBranchName::try_new("a\nb".to_owned()).is_err());
+    assert!(DraftBranchName::from_str("").is_err());
+    Ok(())
+}
+
+#[test]
+fn programs_parsers_and_rule_derivation_cover_valid_and_error_paths() -> Result<(), String> {
+    assert!(BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).is_ok());
+    assert!(
+        BacktestPrograms::try_new(BacktestRuntimeBins {
+            cargo: "",
+            ..BacktestRuntimeBins::DEFAULT
+        })
+        .is_err()
+    );
+    assert!(
+        BacktestPrograms::try_new(BacktestRuntimeBins {
+            ast_grep: "",
+            ..BacktestRuntimeBins::DEFAULT
+        })
+        .is_err()
+    );
+    assert!(
+        BacktestPrograms::try_new(BacktestRuntimeBins {
+            dag_chart: "",
+            ..BacktestRuntimeBins::DEFAULT
+        })
+        .is_err()
+    );
+    assert!(parse_backtest_working_dir(String::new()).is_err());
+    assert!(parse_backtest_repo_path(String::new()).is_err());
+    assert!(parse_backtest_rule_id(String::new()).is_err());
+    assert!(parse_backtest_summary(String::new()).is_err());
+    assert_eq!(clamp_finding_count(3), 3);
+    assert_eq!(clamp_finding_count(usize::MAX), u32::MAX);
+
+    assert_eq!(
+        default_autofix_tool_for(CandidateDetectorKind::AstGrepRule),
+        AutofixToolKind::AstGrepRewrite
+    );
+    assert_eq!(
+        default_autofix_tool_for(CandidateDetectorKind::ClippyConfig),
+        AutofixToolKind::ClippyFix
+    );
+    assert_eq!(
+        default_autofix_tool_for(CandidateDetectorKind::XtaskVerifyCheck),
+        AutofixToolKind::ClippyFix
+    );
+    assert_eq!(
+        default_autofix_tool_for(CandidateDetectorKind::GeneratorImprovement),
+        AutofixToolKind::ClippyFix
+    );
+
+    let sym_only = CandidateSpec::try_new("---".to_owned()).map_err(|e| e.to_string())?;
+    let derived_fallback = derive_default_rule_id_with_prefix(
+        "backtest",
+        CandidateDetectorKind::ClippyConfig,
+        &sym_only,
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(derived_fallback.as_str(), "backtest:clippy_config:candidate");
+    let trailing = CandidateSpec::try_new("foo---".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(
+        derive_default_rule_id_with_prefix(
+            "backtest",
+            CandidateDetectorKind::ClippyConfig,
+            &trailing
+        )
+        .map_err(|e| e.to_string())?
+        .as_str(),
+        "backtest:clippy_config:foo"
+    );
+    let long_spec = CandidateSpec::try_new("a".repeat(120)).map_err(|e| e.to_string())?;
+    let derived_long = derive_default_rule_id_with_prefix(
+        "backtest",
+        CandidateDetectorKind::ClippyConfig,
+        &long_spec,
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(derived_long.as_str().starts_with("backtest:clippy_config:"));
+    assert_eq!(
+        derive_burndown_task_id(&derived_fallback),
+        "T-BURNDOWN-BACKTEST-CLIPPY-CONFIG-CANDIDATE"
+    );
+    Ok(())
+}
+
+#[test]
+fn footprint_findings_witness_and_porcelain_helpers_cover_all_branches() -> Result<(), String> {
+    let dir = fresh_dir("helpers");
+    let rule_file = dir.join("rule.yml");
+    fs::write(&rule_file, "id: test\nlanguage: rust\n").map_err(|e| e.to_string())?;
+    let bin_file = dir.join("binary.rule");
+    fs::write(&bin_file, [0xffu8, 0xfeu8]).map_err(|e| e.to_string())?;
+    let repo =
+        WatchRepoPath::try_new(dir.to_string_lossy().into_owned()).map_err(|e| e.to_string())?;
+    let direct_spec = CandidateSpec::try_new(rule_file.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())?;
+    assert_eq!(measure_candidate_spec_footprint(&repo, &direct_spec), (2, 24));
+    let bin_spec = CandidateSpec::try_new("binary.rule".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(measure_candidate_spec_footprint(&repo, &bin_spec), (1, 11));
+    let rel_spec = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(measure_candidate_spec_footprint(&repo, &rel_spec), (2, 24));
+    let inline_spec =
+        CandidateSpec::try_new("clippy::unwrap_used".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(measure_candidate_spec_footprint(&repo, &inline_spec), (1, 19));
+
+    assert!(build_maintenance_footprint(1, 10, 5, 6, CandidateDetectorKind::ClippyConfig).is_ok());
+    assert!(
+        build_maintenance_footprint(usize::MAX, 1, 0, 0, CandidateDetectorKind::ClippyConfig)
+            .is_err()
+    );
+    assert!(
+        build_maintenance_footprint(1, usize::MAX, 0, 0, CandidateDetectorKind::ClippyConfig)
+            .is_err()
+    );
+    assert!(
+        build_maintenance_footprint(1, 1, u64::MAX, 0, CandidateDetectorKind::ClippyConfig)
+            .is_err()
+    );
+    assert!(
+        build_maintenance_footprint(1, 1, 0, u64::MAX, CandidateDetectorKind::ClippyConfig)
+            .is_err()
+    );
+    assert!(
+        build_maintenance_footprint(
+            (MAX_FOOTPRINT_LINES + 1) as usize,
+            1,
+            0,
+            0,
+            CandidateDetectorKind::ClippyConfig
+        )
+        .is_err()
+    );
+    assert!(
+        build_maintenance_footprint(
+            1,
+            (MAX_FOOTPRINT_BYTES + 1) as usize,
+            0,
+            0,
+            CandidateDetectorKind::ClippyConfig
+        )
+        .is_err()
+    );
+    assert!(
+        build_maintenance_footprint(
+            1,
+            1,
+            u64::from(MAX_FOOTPRINT_RUNTIME_MS) + 1,
+            0,
+            CandidateDetectorKind::ClippyConfig
+        )
+        .is_err()
+    );
+    assert!(
+        build_maintenance_footprint(
+            1,
+            1,
+            0,
+            u64::from(MAX_FOOTPRINT_RUNTIME_MS) + 1,
+            CandidateDetectorKind::ClippyConfig
+        )
+        .is_err()
+    );
+
+    assert_eq!(count_detector_findings("line1\nline2", "", true), 0);
+    assert_eq!(count_detector_findings("line1\n\nline2\n", "", false), 2);
+    assert_eq!(count_detector_findings("  ", "err1\n", false), 1);
+    assert_eq!(count_detector_findings("", "", false), 1);
+
+    assert_eq!(extract_catch_witness("ok", "", true), None);
+    assert_eq!(extract_catch_witness("", "err\x07line\nsecond", false), Some("errline".to_owned()));
+    assert_eq!(extract_catch_witness("out line", "  ", false), Some("out line".to_owned()));
+    assert_eq!(
+        extract_catch_witness("", "", false),
+        Some("detector exited with non-zero status".to_owned())
+    );
+
+    assert_eq!(
+        parse_porcelain_changed_files(" M src/lib.rs\r\n?? a.rs\nab\nM   \n"),
+        vec!["src/lib.rs".to_owned(), "a.rs".to_owned()]
+    );
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn command_specs_admit_and_burndown_report_cover_all_branches() -> Result<(), String> {
+    let dir = fresh_dir("specs");
+    let inline_spec =
+        CandidateSpec::try_new("clippy::unwrap_used".to_owned()).map_err(|e| e.to_string())?;
+
+    let programs =
+        BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+    let wd = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())?;
+    let short_rule = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+    let long_rule = CandidateSpec::try_new("rule.yaml".to_owned()).map_err(|e| e.to_string())?;
+    let pat = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+    let ver = CandidateSpec::try_new("verify".to_owned()).map_err(|e| e.to_string())?;
+    let chk = CandidateSpec::try_new("glossary".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(
+        detector_command_spec(
+            CandidateDetectorKind::ClippyConfig,
+            &inline_spec,
+            wd.clone(),
+            &programs
+        )
+        .program
+        .as_str(),
+        "cargo"
+    );
+    assert_eq!(
+        detector_command_spec(
+            CandidateDetectorKind::AstGrepRule,
+            &short_rule,
+            wd.clone(),
+            &programs
+        )
+        .args
+        .as_slice()[0],
+        "scan"
+    );
+    assert_eq!(
+        detector_command_spec(
+            CandidateDetectorKind::AstGrepRule,
+            &long_rule,
+            wd.clone(),
+            &programs
+        )
+        .args
+        .as_slice()[0],
+        "scan"
+    );
+    assert_eq!(
+        detector_command_spec(CandidateDetectorKind::AstGrepRule, &pat, wd.clone(), &programs)
+            .args
+            .as_slice()[0],
+        "run"
+    );
+    assert_eq!(
+        detector_command_spec(CandidateDetectorKind::XtaskVerifyCheck, &ver, wd.clone(), &programs)
+            .args
+            .as_slice()
+            .len(),
+        2
+    );
+    assert_eq!(
+        detector_command_spec(CandidateDetectorKind::XtaskVerifyCheck, &chk, wd.clone(), &programs)
+            .args
+            .as_slice()
+            .len(),
+        4
+    );
+    assert_eq!(
+        detector_command_spec(
+            CandidateDetectorKind::GeneratorImprovement,
+            &chk,
+            wd.clone(),
+            &programs
+        )
+        .args
+        .as_slice()[0],
+        "test"
+    );
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn autofix_command_spec_covers_all_tools_and_rule_formats() -> Result<(), String> {
+    let dir = fresh_dir("autofix-specs");
+    let programs =
+        BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+    let wd = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())?;
+    let inline_spec =
+        CandidateSpec::try_new("clippy::unwrap_used".to_owned()).map_err(|e| e.to_string())?;
+    let short_rule = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+    let long_rule = CandidateSpec::try_new("rule.yaml".to_owned()).map_err(|e| e.to_string())?;
+    let pat = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(
+        autofix_command_spec(AutofixToolKind::ClippyFix, &inline_spec, wd.clone(), &programs)
+            .program
+            .as_str(),
+        "cargo"
+    );
+    assert_eq!(
+        autofix_command_spec(AutofixToolKind::AstGrepRewrite, &short_rule, wd.clone(), &programs)
+            .args
+            .as_slice()[0],
+        "scan"
+    );
+    assert_eq!(
+        autofix_command_spec(AutofixToolKind::AstGrepRewrite, &long_rule, wd.clone(), &programs)
+            .args
+            .as_slice()[0],
+        "scan"
+    );
+    assert_eq!(
+        autofix_command_spec(AutofixToolKind::AstGrepRewrite, &pat, wd, &programs).args.as_slice()
+            [0],
+        "run"
+    );
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn admit_overflow_and_burndown_report_serde_round_trip() -> Result<(), String> {
+    let derived_fallback = RuleId::try_new("backtest:clippy_config:candidate".to_owned())
+        .map_err(|e| e.to_string())?;
+    let oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+    let ev = build_backtest_signal_event(symbiote_babl::BacktestEventParams {
+        fix_commit: oid,
+        detector_kind: CandidateDetectorKind::ClippyConfig,
+        rule_id: derived_fallback,
+        stratum: WorkStratum::L2,
+        pre_fix_caught: true,
+        post_fix_false_positives: 0,
+        summary: SignalSummary::try_new("ToolCandidateBacktested".to_owned())
+            .map_err(|e| e.to_string())?,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::empty(),
+    });
+    let mut tiny_log =
+        SignalLog::new(EventCapacity::const_new::<1>(), EventCapacity::const_new::<1>());
+    let mut heads = ProducerHeads::new();
+    assert!(admit_and_encode_backtest_event(&mut tiny_log, &mut heads, ev.clone()).is_ok());
+    assert!(admit_and_encode_backtest_event(&mut tiny_log, &mut heads, ev.clone()).is_err());
+    let _ = heads.insert(
+        BABLF_BACKTEST_PRODUCER_ID,
+        (u64::MAX, EventId::try_new(BABLF_BACKTEST_PRODUCER_ID, 1).map_err(|e| format!("{e:?}"))?),
+    );
+    assert!(admit_and_encode_backtest_event(&mut tiny_log, &mut heads, ev).is_err());
+
+    let rep = BurndownReport {
+        mode: BurndownMode::Disabled,
+        gate_status: BurndownGateStatus::Disabled,
+        autofix_tool: None,
+        plan_file: None,
+        queued_task_id: None,
+        draft_branch: None,
+        changed_files: Vec::new(),
+    };
+    let rep_json = serde_json::to_string(&rep).map_err(|e| e.to_string())?;
+    assert_eq!(serde_json::from_str::<BurndownReport>(&rep_json).map_err(|e| e.to_string())?, rep);
+    Ok(())
+}
+
+#[test]
+fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<(), String> {
+    let dir = fresh_dir("exec");
+    let clock = ManualClock::new();
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(7).ok_or("nz")?);
+
+    // 1. Happy path Disabled with default scratch_dir (None) and derived rule_id
+    let mut opts = base_opts(&dir)?;
+    opts.scratch_dir = None;
+    let mut runner = ScriptedRunner::new(vec![
+        ScriptedRunner::ok_out(PARENT_OID),
+        ScriptedRunner::ok_out(""), // pre worktree add
+        ScriptedRunner::env_out(1, "", "error: unwrap_used found"),
+        ScriptedRunner::ok_out(""), // pre worktree remove
+        ScriptedRunner::ok_out(""), // pre worktree prune
+        ScriptedRunner::ok_out(""), // post worktree add
+        ScriptedRunner::env_out(0, "ok", ""),
+        ScriptedRunner::ok_out(""), // post worktree remove
+        ScriptedRunner::ok_out(""), // post worktree prune
+    ]);
+    let out = execute_babl_f_backtest_with_ports(&opts, &mut runner, &clock, &temp_id)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(out.verdict, BacktestVerdict::CleanCatch);
+    assert_eq!(out.cleaned_worktrees, 2);
+    assert_eq!(out.burndown.gate_status, BurndownGateStatus::Disabled);
+
+    // 2. Ratified QueuePlanTask (default plan_file and explicit plan_file)
+    let log_path = dir.join("ratified.jsonl");
+    write_ratified_log(&log_path, "rule:unwrap")?;
+    let mut q_opts = base_opts(&dir)?;
+    q_opts.signal_log = SignalLogPath::try_new(log_path.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())?;
+    q_opts.rule_id = Some(RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?);
+    q_opts.burndown_mode = BurndownMode::QueuePlanTask;
+    q_opts.plan_file =
+        Some(PlanPath::try_new(DEFAULT_BACKTEST_PLAN_FILE.to_owned()).map_err(|e| e.to_string())?);
+    let mut q_runner = ScriptedRunner::new(vec![
+        ScriptedRunner::ok_out(PARENT_OID),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(1, "hit", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(0, "", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out("queued"), // dag-chart
+    ]);
+    let q_out = execute_babl_f_backtest_with_ports(&q_opts, &mut q_runner, &clock, &temp_id)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(q_out.burndown.gate_status, BurndownGateStatus::Permitted);
+    assert_eq!(q_out.burndown.queued_task_id.as_deref(), Some("T-BURNDOWN-RULE-UNWRAP"));
+
+    // 3. Ratified DraftBranch with changed files AND without changed files
+    for porcelain in [" M src/lib.rs\n", ""] {
+        let mut d_opts = q_opts.clone();
+        d_opts.burndown_mode = BurndownMode::DraftBranch;
+        d_opts.plan_file = None;
+        d_opts.draft_branch =
+            Some(DraftBranchName::try_new("draft/unwrap".to_owned()).map_err(|e| e.to_string())?);
+        let mut steps = vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""), // draft worktree add -b
+            ScriptedRunner::env_out(0, "fixed", ""), // autofix
+            ScriptedRunner::ok_out(porcelain), // git status --porcelain
+        ];
+        if !porcelain.is_empty() {
+            steps.push(ScriptedRunner::ok_out("")); // git add
+            steps.push(ScriptedRunner::ok_out("")); // git commit
+        }
+        steps.push(ScriptedRunner::ok_out("")); // remove
+        steps.push(ScriptedRunner::ok_out("")); // prune
+        let mut d_runner = ScriptedRunner::new(steps);
+        let d_out = execute_babl_f_backtest_with_ports(&d_opts, &mut d_runner, &clock, &temp_id)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(d_out.cleaned_worktrees, 3);
+        assert_eq!(d_out.burndown.changed_files.is_empty(), porcelain.is_empty());
+    }
+
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn execute_backtest_fails_closed_on_all_error_paths() -> Result<(), String> {
+    let dir = fresh_dir("errors");
+    let clock = ManualClock::new();
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(8).ok_or("nz")?);
+
+    // Unreadable signal log (directory) & corrupt signal log
+    let mut bad_log_opts = base_opts(&dir)?;
+    bad_log_opts.signal_log =
+        SignalLogPath::try_new(dir.to_string_lossy().into_owned()).map_err(|e| e.to_string())?;
+    let mut r0 = ScriptedRunner::new(Vec::new());
+    assert!(execute_babl_f_backtest_with_ports(&bad_log_opts, &mut r0, &clock, &temp_id).is_err());
+
+    let corrupt_file = dir.join("corrupt.jsonl");
+    fs::write(&corrupt_file, "{bad json}\n").map_err(|e| e.to_string())?;
+    bad_log_opts.signal_log = SignalLogPath::try_new(corrupt_file.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())?;
+    assert!(execute_babl_f_backtest_with_ports(&bad_log_opts, &mut r0, &clock, &temp_id).is_err());
+
+    // Unratified burn-down refused fail-closed before running git
+    let mut unrat = base_opts(&dir)?;
+    unrat.burndown_mode = BurndownMode::QueuePlanTask;
+    assert!(execute_babl_f_backtest_with_ports(&unrat, &mut r0, &clock, &temp_id).is_err());
+    assert_eq!(r0.recorded.len(), 0);
+
+    // Ratified rule targeting protected branch `main` refused fail-closed
+    let log_path = dir.join("ratified.jsonl");
+    write_ratified_log(&log_path, "rule:unwrap")?;
+    let mut prot = base_opts(&dir)?;
+    prot.signal_log = SignalLogPath::try_new(log_path.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())?;
+    prot.rule_id = Some(RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?);
+    prot.burndown_mode = BurndownMode::DraftBranch;
+    prot.draft_branch =
+        Some(DraftBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?);
+    assert!(execute_babl_f_backtest_with_ports(&prot, &mut r0, &clock, &temp_id).is_err());
+
+    // Invalid programs & invalid default rule prefix
+    let opts = base_opts(&dir)?;
+    assert!(
+        execute_babl_f_backtest_with_programs(
+            &opts,
+            &mut r0,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins { cargo: "", ..BacktestRuntimeBins::DEFAULT }
+        )
+        .is_err()
+    );
+    assert!(
+        execute_babl_f_backtest_with_programs(
+            &opts,
+            &mut r0,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins { rule_prefix: "bad\nprefix", ..BacktestRuntimeBins::DEFAULT }
+        )
+        .is_err()
+    );
+    let rid = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+    assert!(build_backtest_event_from_summary(&opts, &rid, true, 0, String::new()).is_err());
+
+    // Bad parent OID & git rev-parse non-zero exit
+    let mut r_oid = ScriptedRunner::new(vec![ScriptedRunner::ok_out("not-an-oid")]);
+    assert!(execute_babl_f_backtest_with_ports(&opts, &mut r_oid, &clock, &temp_id).is_err());
+    let mut r_rev_fail = ScriptedRunner::new(vec![ScriptedRunner::err_out(128, "", "unknown rev")]);
+    assert!(execute_babl_f_backtest_with_ports(&opts, &mut r_rev_fail, &clock, &temp_id).is_err());
+
+    // Uncreatable scratch_dir (blocked by regular file)
+    let blocker = dir.join("file-blocker");
+    fs::write(&blocker, "x").map_err(|e| e.to_string())?;
+    let mut bad_scratch = base_opts(&dir)?;
+    bad_scratch.scratch_dir = Some(
+        WatchScratchDir::try_new(blocker.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?,
+    );
+    let mut r_sc = ScriptedRunner::new(vec![ScriptedRunner::ok_out(PARENT_OID)]);
+    assert!(execute_babl_f_backtest_with_ports(&bad_scratch, &mut r_sc, &clock, &temp_id).is_err());
+
+    // Pre-fix worktree add failure, runner ProcessFailure, runner Ok(None), post-fix failure
+    let failure_scripts = vec![
+        vec![ScriptedRunner::ok_out(PARENT_OID), ScriptedRunner::err_out(128, "", "wt add fail")],
+        vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed(
+                "boom".to_owned(),
+            )))),
+        ],
+        vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptStep::Env(Ok(None)),
+        ],
+        vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::err_out(128, "", "post wt add fail"),
+        ],
+    ];
+    for script in failure_scripts {
+        let mut r = ScriptedRunner::new(script);
+        assert!(execute_babl_f_backtest_with_ports(&opts, &mut r, &clock, &temp_id).is_err());
+    }
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn execute_backtest_fails_closed_on_path_runtime_overflow_and_append_errors() -> Result<(), String>
+{
+    let dir = fresh_dir("path-and-append-errors");
+    let clock = ManualClock::new();
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(8).ok_or("nz")?);
+    let opts = base_opts(&dir)?;
+    let rid = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+    let mut r0 = ScriptedRunner::new(Vec::new());
+
+    // Oversized scratch path for target_dir, detached worktree, and draft branch worktree
+    let huge_scratch = PathBuf::from("a".repeat(4080));
+    let programs =
+        BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+    let valid_td = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())?;
+    let mut cleaned = 0u32;
+    assert!(prepare_isolated_target_dir(&huge_scratch, &opts.fix_commit, &temp_id).is_err());
+    assert!(
+        evaluate_commit_in_detached_worktree(
+            &mut r0,
+            &clock,
+            &temp_id,
+            &programs,
+            &opts.repo_path,
+            &huge_scratch,
+            &valid_td,
+            "pre",
+            &opts.fix_commit,
+            opts.detector_kind,
+            &opts.candidate,
+            opts.timeout_secs,
+            &mut cleaned,
+        )
+        .is_err()
+    );
+    assert!(
+        execute_draft_branch_burndown(
+            &mut r0,
+            &clock,
+            &temp_id,
+            &programs,
+            &opts,
+            &rid,
+            &huge_scratch,
+            &valid_td,
+            "draft/long",
+            &mut cleaned,
+        )
+        .is_err()
+    );
+
+    // Regular file blocker at exact isolated target_path
+    let blocker_scratch = dir.join("target-block-scratch");
+    fs::create_dir_all(&blocker_scratch).map_err(|e| e.to_string())?;
+    let target_tid = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(10).ok_or("nz")?);
+    let exact_target =
+        blocker_scratch.join(format!("{BACKTEST_TARGET_PREFIX}{}-10-1", &FIX_OID[..12]));
+    fs::write(&exact_target, "blocker").map_err(|e| e.to_string())?;
+    let mut blk_opts = base_opts(&dir)?;
+    blk_opts.scratch_dir = Some(
+        WatchScratchDir::try_new(blocker_scratch.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?,
+    );
+    let mut r_blk = ScriptedRunner::new(vec![ScriptedRunner::ok_out(PARENT_OID)]);
+    assert!(
+        execute_babl_f_backtest_with_ports(&blk_opts, &mut r_blk, &clock, &target_tid).is_err()
+    );
+
+    // Footprint runtime overflow inside run_pre_and_post_backtest
+    let slow_clock = StepClock::new(u64::from(MAX_FOOTPRINT_RUNTIME_MS) + 1);
+    let mut r_slow = ScriptedRunner::new(vec![
+        ScriptedRunner::ok_out(PARENT_OID),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(1, "hit", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(0, "", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+    ]);
+    assert!(execute_babl_f_backtest_with_ports(&opts, &mut r_slow, &slow_clock, &temp_id).is_err());
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn execute_backtest_fails_closed_on_admit_overflow_and_unwritable_log() -> Result<(), String> {
+    let dir = fresh_dir("admit-and-append-errors");
+    let clock = ManualClock::new();
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(11).ok_or("nz")?);
+
+    // Producer sequence overflow during admit_and_encode_backtest_event
+    let overflow_log = dir.join("overflow.jsonl");
+    write_overflow_log(&overflow_log)?;
+    let mut ov_opts = base_opts(&dir)?;
+    ov_opts.signal_log = SignalLogPath::try_new(overflow_log.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())?;
+    let mut r_ov = ScriptedRunner::new(vec![
+        ScriptedRunner::ok_out(PARENT_OID),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(1, "hit", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(0, "", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+    ]);
+    assert!(execute_babl_f_backtest_with_ports(&ov_opts, &mut r_ov, &clock, &temp_id).is_err());
+
+    // Unwritable signal_log parent directory fails append_line_durably
+    let mut unwritable_opts = base_opts(&dir)?;
+    unwritable_opts.signal_log = SignalLogPath::try_new(
+        dir.join("missing-parent/signals.jsonl").to_string_lossy().into_owned(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut r_unw = ScriptedRunner::new(vec![
+        ScriptedRunner::ok_out(PARENT_OID),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(1, "hit", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(0, "", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+    ]);
+    assert!(
+        execute_babl_f_backtest_with_ports(&unwritable_opts, &mut r_unw, &clock, &temp_id).is_err()
+    );
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn execute_backtest_burndown_error_paths_clean_up_and_fail_closed() -> Result<(), String> {
+    let dir = fresh_dir("burndown-errors");
+    let clock = ManualClock::new();
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(9).ok_or("nz")?);
+    let log_path = dir.join("ratified.jsonl");
+    write_ratified_log(&log_path, "rule:unwrap")?;
+    let mut prot = base_opts(&dir)?;
+    prot.signal_log = SignalLogPath::try_new(log_path.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())?;
+    prot.rule_id = Some(RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?);
+    prot.burndown_mode = BurndownMode::DraftBranch;
+
+    // QueuePlanTask dag-chart I/O error & non-zero exit
+    let mut q_opts = prot.clone();
+    q_opts.burndown_mode = BurndownMode::QueuePlanTask;
+    q_opts.draft_branch = None;
+    for final_step in [
+        ScriptStep::Run(Err(ProcessError::IoFailed("missing dag-chart".to_owned()))),
+        ScriptedRunner::err_out(1, "", "dag-chart failed"),
+    ] {
+        let mut r = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            final_step,
+        ]);
+        assert!(execute_babl_f_backtest_with_ports(&q_opts, &mut r, &clock, &temp_id).is_err());
+    }
+
+    // DraftBranch errors: worktree add fail, autofix non-zero, status fail, add fail, commit fail
+    let mut d_opts = prot;
+    d_opts.draft_branch =
+        Some(DraftBranchName::try_new("draft/err".to_owned()).map_err(|e| e.to_string())?);
+    let draft_tails: Vec<Vec<ScriptStep>> = vec![
+        vec![ScriptedRunner::err_out(128, "", "branch exists")],
+        vec![
+            ScriptedRunner::ok_out(""),
+            ScriptStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed(
+                "autofix io".to_owned(),
+            )))),
+        ],
+        vec![ScriptedRunner::ok_out(""), ScriptedRunner::env_out(1, "", "clippy fix failed")],
+        vec![
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::err_out(1, "", "status fail"),
+        ],
+        vec![
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(" M a.rs\n"),
+            ScriptedRunner::err_out(1, "", "add fail"),
+        ],
+        vec![
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(" M a.rs\n"),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::err_out(1, "", "commit fail"),
+        ],
+    ];
+    for tail in draft_tails {
+        let mut steps = vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ];
+        steps.extend(tail);
+        let mut r = ScriptedRunner::new(steps);
+        assert!(execute_babl_f_backtest_with_ports(&d_opts, &mut r, &clock, &temp_id).is_err());
+    }
+
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}

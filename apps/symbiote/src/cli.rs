@@ -12,12 +12,15 @@ use std::ffi::{OsStr, OsString};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, ChildEnvPolicyError, CliExecutionMode, CliProviderKind, LivenessTimeoutSecs,
-    OperationalEnvProfile, OperationalEnvVarName, SecretEnvVarName, SharedBuildCacheMode,
+    ChildEnvPolicy, ChildEnvPolicyError, CliExecutionMode, CliProviderKind, CliTimeoutSecs,
+    LivenessTimeoutSecs, OperationalEnvProfile, OperationalEnvVarName, SecretEnvVarName,
+    SharedBuildCacheMode,
 };
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
 use symbiote_babl::{
-    GitOid, HumanVerdict, MutationExitCheck, PreventionLayer, RationaleText, RuleId, WorkStratum,
+    AffectedCrates, AutofixToolKind, BurndownMode, CandidateDetectorKind, CandidateSpec, CrateName,
+    GitOid, HumanVerdict, LinkedTags, MutationExitCheck, PreventionLayer, RationaleText,
+    RequirementTag, RuleId, WorkStratum,
 };
 use symbiote_event_log::EventId;
 use symbiote_kernel::JobId;
@@ -31,6 +34,10 @@ use vstd::prelude::int;
 use crate::babl_f::{
     BablFCommand, BablFDecideOptions, BablFProposeOptions, BablFRecordMode, BablFReportOptions,
     BablFTradeOffInput, parse_event_id_arg, parse_human_verdict_arg,
+};
+use crate::backtest::{
+    BablFBacktestOptions, DEFAULT_BACKTEST_REPO, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
+    parse_autofix_tool_kind_arg, parse_burndown_mode_arg, parse_candidate_detector_kind_arg,
 };
 use crate::plan_runner::{
     GateCliConfig, GateCommandLine, GateSpecPath, GateSpecSource, MAX_GATE_COMMANDS,
@@ -960,7 +967,7 @@ pub const fn usage_text() -> &'static str {
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
             "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=4>] [--continuous] [--cov-probe-every <1..=10000>] [--mutants-probe-every <1..=10000>] [--max-window-budget-ms <1..=86400000>] [--once | --max-cycles <1..=100000>] [--json]\n",
             "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]\n",
-            "  babl-f    <report|propose|decide> --signal-log <FILE> [--preferences <FILE>] [--json]",
+            "  babl-f    <report|propose|decide|backtest> --signal-log <FILE> [options] [--json]",
         )
     }
     #[cfg(not(feature = "sim"))]
@@ -975,7 +982,7 @@ pub const fn usage_text() -> &'static str {
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
             "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=4>] [--continuous] [--cov-probe-every <1..=10000>] [--mutants-probe-every <1..=10000>] [--max-window-budget-ms <1..=86400000>] [--once | --max-cycles <1..=100000>] [--json]\n",
             "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]\n",
-            "  babl-f    <report|propose|decide> --signal-log <FILE> [--preferences <FILE>] [--json]",
+            "  babl-f    <report|propose|decide|backtest> --signal-log <FILE> [options] [--json]",
         )
     }
 }
@@ -1289,6 +1296,8 @@ enum ClapBablFSubcommand {
     Propose(ClapBablFProposeArgs),
     /// Record an explicit human ruling and preference transition into the causal signal log.
     Decide(ClapBablFDecideArgs),
+    /// Backtest a candidate detector against `<fix-commit>~1` and `<fix-commit>` in detached worktrees.
+    Backtest(ClapBablFBacktestArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1370,6 +1379,58 @@ struct ClapBablFDecideArgs {
     /// Number of mutants killed by the retirement mutation exit check.
     #[arg(long = "mutants-killed", value_parser = parse_u32_value)]
     mutants_killed: Option<u32>,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ClapBablFBacktestArgs {
+    /// Exact Git fix commit OID whose `<fix-commit>~1` parent and `<fix-commit>` tip are evaluated.
+    #[arg(long, required = true, value_parser = parse_git_oid_value)]
+    fix: GitOid,
+    /// Candidate detector specification (Clippy lint, ast-grep rule/pattern, verify check, or test filter).
+    #[arg(long, required = true, value_parser = parse_candidate_spec_value)]
+    candidate: CandidateSpec,
+    /// Closed detector mechanism evaluated by this backtest.
+    #[arg(long, value_parser = parse_candidate_detector_kind_arg)]
+    kind: Option<CandidateDetectorKind>,
+    /// Optional explicit candidate rule identifier (derived deterministically when omitted).
+    #[arg(long = "rule-id", value_parser = parse_rule_id_value)]
+    rule_id: Option<RuleId>,
+    /// Local Git repository path (default ".").
+    #[arg(long, default_value = DEFAULT_BACKTEST_REPO, value_parser = parse_watch_repo_path_value)]
+    repo: WatchRepoPath,
+    /// Optional scratch root for detached worktrees and isolated target directories.
+    #[arg(long = "scratch-dir", value_parser = parse_watch_scratch_dir_value)]
+    scratch_dir: Option<WatchScratchDir>,
+    /// Path to the append-only babl-f JSONL causal signal log.
+    #[arg(long = "signal-log", required = true, value_parser = parse_review_signal_log_path_value)]
+    signal_log: ReviewSignalLogPath,
+    /// Per-command wall-clock timeout in seconds (1..=3600, default 300).
+    #[arg(long = "timeout-secs", value_parser = parse_backtest_timeout_secs_value)]
+    timeout_secs: Option<CliTimeoutSecs>,
+    /// Governing Work Stratum for the backtest observation (default L2).
+    #[arg(long, value_parser = parse_work_stratum_value)]
+    stratum: Option<WorkStratum>,
+    /// Repeatable affected workspace crate names bound to this observation.
+    #[arg(long = "crate", action = ArgAction::Append, value_parser = parse_crate_name_value)]
+    crates: Vec<CrateName>,
+    /// Repeatable linked Gherkin requirement tags bound to this observation.
+    #[arg(long = "tag", action = ArgAction::Append, value_parser = parse_requirement_tag_value)]
+    tags: Vec<RequirementTag>,
+    /// Opt-in sandboxed burn-down mode (disabled, queue-plan-task, draft-branch).
+    #[arg(long, value_parser = parse_burndown_mode_arg)]
+    burndown: Option<BurndownMode>,
+    /// Optional plan.yaml path used when --burndown queue-plan-task is enabled.
+    #[arg(long = "plan-file", value_parser = parse_plan_path_value)]
+    plan_file: Option<PlanPath>,
+    /// Isolated draft branch name required when --burndown draft-branch is enabled.
+    #[arg(long = "draft-branch", value_parser = parse_draft_branch_name_value)]
+    draft_branch: Option<DraftBranchName>,
+    /// Autofix rewrite tool used when --burndown draft-branch is enabled.
+    #[arg(long = "autofix-tool", value_parser = parse_autofix_tool_kind_arg)]
+    autofix_tool: Option<AutofixToolKind>,
     /// Emit pretty-printed JSON output.
     #[arg(long, action = ArgAction::SetTrue)]
     json: bool,
@@ -1568,6 +1629,26 @@ fn parse_u32_value(raw: &str) -> Result<u32, String> {
     raw.parse::<u32>().map_err(|err| err.to_string())
 }
 
+fn parse_candidate_spec_value(raw: &str) -> Result<CandidateSpec, String> {
+    CandidateSpec::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_backtest_timeout_secs_value(raw: &str) -> Result<CliTimeoutSecs, String> {
+    CliTimeoutSecs::from_str(raw).map_err(|err| err.to_string())
+}
+
+fn parse_crate_name_value(raw: &str) -> Result<CrateName, String> {
+    CrateName::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_requirement_tag_value(raw: &str) -> Result<RequirementTag, String> {
+    RequirementTag::parse(raw).map_err(|err| err.to_string())
+}
+
+fn parse_draft_branch_name_value(raw: &str) -> Result<DraftBranchName, String> {
+    DraftBranchName::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
 fn matched_secret_flag_bytes(arg: &[u8]) -> Option<&'static str> {
     const SECRET_FLAGS: [(&[u8], &str); 4] = [
         (b"--api-key", "--api-key"),
@@ -1653,6 +1734,17 @@ fn canonical_flag_name(raw: &str) -> &'static str {
         "--retired-layer" => "--retired-layer",
         "--mutants-tested" => "--mutants-tested",
         "--mutants-killed" => "--mutants-killed",
+        "--fix" => "--fix",
+        "--candidate" => "--candidate",
+        "--kind" => "--kind",
+        "--rule-id" => "--rule-id",
+        "--timeout-secs" => "--timeout-secs",
+        "--crate" => "--crate",
+        "--tag" => "--tag",
+        "--burndown" => "--burndown",
+        "--plan-file" => "--plan-file",
+        "--draft-branch" => "--draft-branch",
+        "--autofix-tool" => "--autofix-tool",
         "<plan.yaml>" => "<plan.yaml>",
         "<state-dir>" => "<state-dir>",
         _ => "<argument>",
@@ -1733,6 +1825,17 @@ fn value_taking_flag_name(token: &str) -> Option<&'static str> {
         "--retired-layer" => Some("--retired-layer"),
         "--mutants-tested" => Some("--mutants-tested"),
         "--mutants-killed" => Some("--mutants-killed"),
+        "--fix" => Some("--fix"),
+        "--candidate" => Some("--candidate"),
+        "--kind" => Some("--kind"),
+        "--rule-id" => Some("--rule-id"),
+        "--timeout-secs" => Some("--timeout-secs"),
+        "--crate" => Some("--crate"),
+        "--tag" => Some("--tag"),
+        "--burndown" => Some("--burndown"),
+        "--plan-file" => Some("--plan-file"),
+        "--draft-branch" => Some("--draft-branch"),
+        "--autofix-tool" => Some("--autofix-tool"),
         _ => None,
     }
 }
@@ -2092,7 +2195,66 @@ fn build_babl_f_command(args: ClapBablFArgs) -> Result<BablFCommand, CliParseErr
                 format: if sub.json { OutputFormat::Json } else { OutputFormat::Text },
             })))
         }
+        ClapBablFSubcommand::Backtest(sub) => build_babl_f_backtest_options(sub),
     }
+}
+
+fn build_babl_f_backtest_options(
+    sub: ClapBablFBacktestArgs,
+) -> Result<BablFCommand, CliParseError> {
+    let burndown_mode = sub.burndown.unwrap_or(BurndownMode::Disabled);
+    if burndown_mode != BurndownMode::QueuePlanTask && sub.plan_file.is_some() {
+        return Err(CliParseError::ConflictingFlags { first: "--plan-file", second: "--burndown" });
+    }
+    if burndown_mode != BurndownMode::DraftBranch && sub.draft_branch.is_some() {
+        return Err(CliParseError::ConflictingFlags {
+            first: "--draft-branch",
+            second: "--burndown",
+        });
+    }
+    if burndown_mode != BurndownMode::DraftBranch && sub.autofix_tool.is_some() {
+        return Err(CliParseError::ConflictingFlags {
+            first: "--autofix-tool",
+            second: "--burndown",
+        });
+    }
+    if burndown_mode == BurndownMode::DraftBranch && sub.draft_branch.is_none() {
+        return Err(CliParseError::MissingRequiredFlag("--draft-branch"));
+    }
+
+    let affected_crates =
+        AffectedCrates::try_new(sub.crates).map_err(|err| CliParseError::InvalidFlagValue {
+            flag: "--crate",
+            value: String::new(),
+            detail: err.to_string(),
+        })?;
+    let linked_tags =
+        LinkedTags::try_new(sub.tags).map_err(|err| CliParseError::InvalidFlagValue {
+            flag: "--tag",
+            value: String::new(),
+            detail: err.to_string(),
+        })?;
+
+    Ok(BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+        fix_commit: sub.fix,
+        candidate: sub.candidate,
+        detector_kind: sub.kind.unwrap_or(CandidateDetectorKind::ClippyConfig),
+        rule_id: sub.rule_id,
+        repo_path: sub.repo,
+        scratch_dir: sub.scratch_dir,
+        signal_log: sub.signal_log,
+        timeout_secs: sub
+            .timeout_secs
+            .unwrap_or_else(CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>),
+        stratum: sub.stratum.unwrap_or(WorkStratum::L2),
+        affected_crates,
+        linked_tags,
+        burndown_mode,
+        plan_file: sub.plan_file,
+        draft_branch: sub.draft_branch,
+        autofix_tool: sub.autofix_tool,
+        format: if sub.json { OutputFormat::Json } else { OutputFormat::Text },
+    })))
 }
 
 fn build_run_plan_options(args: ClapRunPlanArgs) -> Result<RunPlanOptions, CliParseError> {

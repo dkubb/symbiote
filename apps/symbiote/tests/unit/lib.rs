@@ -1366,6 +1366,9 @@ mod execute_command_with_ports_tests {
         )
         .map_err(|err| format!("execute babl cmd: {err}"))?;
         assert!(babl_out.contains("\"subcommand\": \"report\""));
+        if let crate::CliCommand::BablF(ref inner) = babl_cmd {
+            assert!(crate::execute_babl_f(inner).is_ok());
+        }
 
         let missing_babl = dir.path().join("missing-babl.jsonl");
         let missing_str = missing_babl.to_str().ok_or("utf8 missing babl")?;

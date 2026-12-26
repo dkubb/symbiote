@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 
+use symbiote_adapter_cli::ProcessRunner;
 use symbiote_babl::{
     AffectedCrates, ClaimStatus, CompactionProposal, FormatVersion, GitOid, HumanVerdict,
     LinkedTags, MutationExitCheck, OrthogonalChallenge, PreferenceAlignmentFinding, PreferenceRule,
@@ -22,10 +23,13 @@ use symbiote_babl::{
 use symbiote_event_log::{EventCapacity, EventId};
 use symbiote_runtime::sync_probe::write_and_sync_file;
 use symbiote_runtime::{
-    FALLBACK_COMMIT_OID_HEX, MAX_BABL_SIGNAL_LINE_BYTES, decode_babl_signal_record,
-    encode_babl_signal_record,
+    ClockPort, FALLBACK_COMMIT_OID_HEX, MAX_BABL_SIGNAL_LINE_BYTES, TempIdPort,
+    decode_babl_signal_record, encode_babl_signal_record,
 };
 
+use crate::backtest::{
+    BablFBacktestOptions, BablFBacktestOutput, execute_babl_f_backtest_with_ports,
+};
 use crate::cli::OutputFormat;
 use crate::review::{PreferencesPath, SignalLogPath};
 use crate::session::AppError;
@@ -43,6 +47,9 @@ verin::verus! {
     /// Dedicated `EventId` producer identifier for `sym babl-f decide` human rulings (`14`).
     pub const BABLF_HUMAN_RULING_PRODUCER_ID: u16 = 14;
 
+    /// Dedicated `EventId` producer identifier for `sym babl-f backtest` observations (`15`).
+    pub const BABLF_BACKTEST_PRODUCER_ID: u16 = 15;
+
     /// Formal proof that `babl-f` CLI producer identifiers are non-zero, pairwise
     /// distinct, and disjoint from watch (`7`), soft-limit (`10`), and run-plan
     /// telemetry (`11`) producer identifiers.
@@ -51,19 +58,26 @@ verin::verus! {
             BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID >= 1,
             BABLF_PROPOSAL_PRODUCER_ID >= 1,
             BABLF_HUMAN_RULING_PRODUCER_ID >= 1,
+            BABLF_BACKTEST_PRODUCER_ID >= 1,
             BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID != BABLF_PROPOSAL_PRODUCER_ID,
             BABLF_PROPOSAL_PRODUCER_ID != BABLF_HUMAN_RULING_PRODUCER_ID,
             BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID != BABLF_HUMAN_RULING_PRODUCER_ID,
+            BABLF_BACKTEST_PRODUCER_ID != BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID,
+            BABLF_BACKTEST_PRODUCER_ID != BABLF_PROPOSAL_PRODUCER_ID,
+            BABLF_BACKTEST_PRODUCER_ID != BABLF_HUMAN_RULING_PRODUCER_ID,
             BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID != WATCH_PRODUCER_ID,
             BABLF_PROPOSAL_PRODUCER_ID != WATCH_PRODUCER_ID,
             BABLF_HUMAN_RULING_PRODUCER_ID != WATCH_PRODUCER_ID,
+            BABLF_BACKTEST_PRODUCER_ID != WATCH_PRODUCER_ID,
             BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID != 10u16,
             BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID != 11u16,
+            BABLF_BACKTEST_PRODUCER_ID != 10u16,
+            BABLF_BACKTEST_PRODUCER_ID != 11u16,
     {
     }
 }
 
-/// Closed three-variant subcommand selector for `sym babl-f`.
+/// Closed four-variant subcommand selector for `sym babl-f`.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BablFSubcommand {
@@ -76,6 +90,9 @@ pub enum BablFSubcommand {
     /// Record an explicit human ruling and preference supersession into the causal log.
     #[verin(wire = "decide")]
     Decide,
+    /// Backtest a candidate detector against `<fix-commit>~1` and `<fix-commit>` in detached worktrees.
+    #[verin(wire = "backtest")]
+    Backtest,
 }
 
 /// Closed two-state persistence mode for `sym babl-f propose`.
@@ -178,6 +195,8 @@ pub enum BablFCommand {
     Propose(BablFProposeOptions),
     /// Execute `sym babl-f decide`.
     Decide(Box<BablFDecideOptions>),
+    /// Execute `sym babl-f backtest`.
+    Backtest(Box<BablFBacktestOptions>),
 }
 
 impl BablFCommand {
@@ -189,6 +208,7 @@ impl BablFCommand {
             Self::Report(opts) => opts.format,
             Self::Propose(opts) => opts.format,
             Self::Decide(opts) => opts.format,
+            Self::Backtest(opts) => opts.format,
         }
     }
 }
@@ -273,7 +293,7 @@ pub struct BablFDecideOutput {
     pub event: SignalEvent,
 }
 
-/// Unified output returned by [`execute_babl_f`].
+/// Unified output returned by [`execute_babl_f_with_ports`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BablFOutput {
     /// Output from `sym babl-f report`.
@@ -282,6 +302,8 @@ pub enum BablFOutput {
     Propose(BablFProposeOutput),
     /// Output from `sym babl-f decide`.
     Decide(BablFDecideOutput),
+    /// Output from `sym babl-f backtest`.
+    Backtest(Box<BablFBacktestOutput>),
 }
 
 /// Parse an `EventId` CLI argument in canonical `<producer>:<seq>` form (e.g. `7:2`).
@@ -810,16 +832,27 @@ pub fn execute_babl_f_decide(opts: &BablFDecideOptions) -> Result<BablFDecideOut
     })
 }
 
-/// Dispatch a validated [`BablFCommand`] into its report, propose, or decide handler.
+/// Dispatch a validated [`BablFCommand`] into its report, propose, decide, or
+/// backtest handler using injectable [`ProcessRunner`], [`ClockPort`], and
+/// [`TempIdPort`] seams.
 ///
 /// # Errors
 ///
 /// Propagates [`AppError`] from the selected `babl-f` subcommand.
-pub fn execute_babl_f(command: &BablFCommand) -> Result<BablFOutput, AppError> {
+pub fn execute_babl_f_with_ports(
+    command: &BablFCommand,
+    runner: &mut dyn ProcessRunner,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
+) -> Result<BablFOutput, AppError> {
     match command {
         BablFCommand::Report(opts) => execute_babl_f_report(opts).map(BablFOutput::Report),
         BablFCommand::Propose(opts) => execute_babl_f_propose(opts).map(BablFOutput::Propose),
         BablFCommand::Decide(opts) => execute_babl_f_decide(opts).map(BablFOutput::Decide),
+        BablFCommand::Backtest(opts) => {
+            execute_babl_f_backtest_with_ports(opts, runner, clock, temp_id)
+                .map(|out| BablFOutput::Backtest(Box::new(out)))
+        }
     }
 }
 

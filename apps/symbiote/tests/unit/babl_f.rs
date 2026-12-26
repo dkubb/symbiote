@@ -1,31 +1,37 @@
+use core::num::NonZeroU32;
 use core::str::FromStr as _;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use symbiote_adapter_cli::{CliTimeoutSecs, FakeProcessRunner, ProcessExit, ProcessOutput};
 use symbiote_babl::{
-    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict,
-    LinkedTags, MutationExitCheck, ObservationPayload, PreferenceStatus, PreferenceTension,
-    PreventionLayer, RationaleText, ReproWitness, RequirementTag, RetirementGateStatus, RuleId,
-    SignalBody, SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary,
-    WorkStratum, plan_promotions,
+    AffectedCrates, BurndownMode, CandidateDetectorKind, CandidateSpec, CausalParents, ClaimStatus,
+    CrateName, FormatVersion, GitOid, HumanVerdict, LinkedTags, MutationExitCheck,
+    ObservationPayload, PreferenceStatus, PreferenceTension, PreventionLayer, RationaleText,
+    ReproWitness, RequirementTag, RetirementGateStatus, RuleId, SignalBody, SignalEvent,
+    SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum, plan_promotions,
 };
 use symbiote_event_log::{EventCapacity, EventId};
-use symbiote_runtime::{BablSignalLogRecord, FALLBACK_COMMIT_OID_HEX, encode_babl_signal_record};
+use symbiote_runtime::{
+    BablSignalLogRecord, FALLBACK_COMMIT_OID_HEX, ManualClock, ManualTempIdPort,
+    encode_babl_signal_record,
+};
 use verin::ClosedSet as _;
 
 use super::{
-    BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, BABLF_HUMAN_RULING_PRODUCER_ID,
-    BABLF_PROPOSAL_PRODUCER_ID, BablFCommand, BablFDecideOptions, BablFOutput,
-    BablFPreferenceCounts, BablFProposeOptions, BablFRecordMode, BablFReportOptions,
+    BABLF_BACKTEST_PRODUCER_ID, BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID,
+    BABLF_HUMAN_RULING_PRODUCER_ID, BABLF_PROPOSAL_PRODUCER_ID, BablFCommand, BablFDecideOptions,
+    BablFOutput, BablFPreferenceCounts, BablFProposeOptions, BablFRecordMode, BablFReportOptions,
     BablFSubcommand, BablFTradeOffInput, ProducerHeads, admit_and_encode_proposal_event,
-    append_line_durably, decode_babl_f_signal_log_str, decode_signal_line, execute_babl_f,
-    execute_babl_f_decide, execute_babl_f_propose, execute_babl_f_propose_with_fallback,
-    execute_babl_f_report, next_producer_event_id, parse_babl_f_preferences_markdown,
+    append_line_durably, decode_babl_f_signal_log_str, decode_signal_line, execute_babl_f_decide,
+    execute_babl_f_propose, execute_babl_f_propose_with_fallback, execute_babl_f_report,
+    execute_babl_f_with_ports, next_producer_event_id, parse_babl_f_preferences_markdown,
     parse_event_id_arg, parse_human_verdict_arg, resolve_propose_commit_oid,
 };
+use crate::backtest::{BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS};
 use crate::cli::OutputFormat;
 use crate::review::{PreferencesPath, SignalLogPath};
-use crate::watch::SignalLogRecord as WatchSignalLogRecord;
+use crate::watch::{SignalLogRecord as WatchSignalLogRecord, WatchRepoPath, WatchScratchDir};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -81,7 +87,12 @@ mod closed_sets {
     fn round_trips_babl_f_subcommand_and_record_mode() {
         assert_eq!(
             BablFSubcommand::members(),
-            &[BablFSubcommand::Report, BablFSubcommand::Propose, BablFSubcommand::Decide]
+            &[
+                BablFSubcommand::Report,
+                BablFSubcommand::Propose,
+                BablFSubcommand::Decide,
+                BablFSubcommand::Backtest,
+            ]
         );
         for (idx, &sub) in BablFSubcommand::members().iter().enumerate() {
             assert_eq!(sub.index(), idx);
@@ -92,9 +103,10 @@ mod closed_sets {
             assert_eq!(BablFSubcommand::from_str(sub.as_str()), Ok(sub));
             assert_eq!(sub.to_string(), sub.as_str());
         }
-        assert_eq!(BablFSubcommand::verus_from_index(3), None);
+        assert_eq!(BablFSubcommand::verus_from_index(4), None);
         assert_eq!(BablFSubcommand::verus_parse_bytes(b"unknown"), None);
         assert!(BablFSubcommand::parse("unknown").is_err());
+        assert_eq!(BABLF_BACKTEST_PRODUCER_ID, 15);
 
         assert_eq!(BablFRecordMode::default(), BablFRecordMode::DryRun);
         assert!(!BablFRecordMode::DryRun.writes_to_log());
@@ -435,7 +447,11 @@ mod command_execution {
                 format: OutputFormat::Json,
             });
             assert_eq!(rep_cmd.format(), OutputFormat::Json);
-            let rep_out = execute_babl_f(&rep_cmd).ok()?;
+            let clock = ManualClock::new();
+            let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(1)?);
+            let mut runner = FakeProcessRunner::new();
+            let rep_out =
+                execute_babl_f_with_ports(&rep_cmd, &mut runner, &clock, &temp_id).ok()?;
             assert!(matches!(
                 rep_out,
                 BablFOutput::Report(ref r)
@@ -453,7 +469,8 @@ mod command_execution {
                 format: OutputFormat::Text,
             });
             assert_eq!(prop_dry.format(), OutputFormat::Text);
-            let dry_out = execute_babl_f(&prop_dry).ok()?;
+            let dry_out =
+                execute_babl_f_with_ports(&prop_dry, &mut runner, &clock, &temp_id).ok()?;
             assert!(matches!(
                 dry_out,
                 BablFOutput::Propose(ref p)
@@ -468,7 +485,8 @@ mod command_execution {
                 record_mode: BablFRecordMode::AppendToLog,
                 format: OutputFormat::Json,
             });
-            let recorded_out = execute_babl_f(&prop_rec).ok()?;
+            let recorded_out =
+                execute_babl_f_with_ports(&prop_rec, &mut runner, &clock, &temp_id).ok()?;
             let recorded_target = match recorded_out {
                 BablFOutput::Propose(ref p) => {
                     assert_ne!(p.recorded_event_ids.len(), 0);
@@ -476,7 +494,8 @@ mod command_execution {
                 }
                 _ => return None,
             };
-            let rec_again = execute_babl_f(&prop_rec).ok()?;
+            let rec_again =
+                execute_babl_f_with_ports(&prop_rec, &mut runner, &clock, &temp_id).ok()?;
             assert!(matches!(
                 rec_again,
                 BablFOutput::Propose(ref p) if p.recorded_event_ids.is_empty()
@@ -507,13 +526,61 @@ mod command_execution {
                 format: OutputFormat::Json,
             }));
             assert_eq!(decide_cmd.format(), OutputFormat::Json);
-            let dec_out = execute_babl_f(&decide_cmd).ok()?;
+            let dec_out =
+                execute_babl_f_with_ports(&decide_cmd, &mut runner, &clock, &temp_id).ok()?;
             assert!(matches!(
                 dec_out,
                 BablFOutput::Decide(ref d)
                     if d.resulting_status == ClaimStatus::Accepted
                         && d.retirement_gate_status == Some(RetirementGateStatus::Satisfied)
             ));
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn executes_backtest_dispatch_with_ports() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("symbiote-unit-babl-f-bt");
+            let clock = ManualClock::new();
+            let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(2)?);
+            let bt_log =
+                SignalLogPath::try_new(dir.join("bt.jsonl").to_string_lossy().into_owned()).ok()?;
+            let bt_cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                fix_commit: sample_oid()?,
+                candidate: CandidateSpec::try_new("clippy::unwrap_used".to_owned()).ok()?,
+                detector_kind: CandidateDetectorKind::ClippyConfig,
+                rule_id: None,
+                repo_path: WatchRepoPath::try_new(dir.to_string_lossy().into_owned()).ok()?,
+                scratch_dir: Some(
+                    WatchScratchDir::try_new(dir.join("sc").to_string_lossy().into_owned()).ok()?,
+                ),
+                signal_log: bt_log,
+                timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                stratum: WorkStratum::L2,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                burndown_mode: BurndownMode::Disabled,
+                plan_file: None,
+                draft_branch: None,
+                autofix_tool: None,
+                format: OutputFormat::Json,
+            }));
+            assert_eq!(bt_cmd.format(), OutputFormat::Json);
+            let mut bt_runner = FakeProcessRunner::new();
+            bt_runner.push_output(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                "1111111111111111111111111111111111111111",
+                "",
+            ));
+            for _ in 0..8 {
+                bt_runner.push_output(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
+            }
+            let bt_out =
+                execute_babl_f_with_ports(&bt_cmd, &mut bt_runner, &clock, &temp_id).ok()?;
+            assert!(matches!(bt_out, BablFOutput::Backtest(_)));
             drop(fs::remove_dir_all(&dir));
             Some(())
         })();

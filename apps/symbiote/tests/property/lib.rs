@@ -1071,6 +1071,9 @@ mod full_dispatch_and_adapters {
             ]) {
                 let ok_babl = execute_command_with(&babl_cmd, UnifiedPropRunner::new(None, 0), |_| None);
                 prop_assert!(ok_babl.is_ok());
+                if let crate::CliCommand::BablF(ref inner) = babl_cmd {
+                    prop_assert!(crate::execute_babl_f(inner).is_ok());
+                }
             }
             if let Ok(babl_missing) = parse_cli_args([
                 "babl-f",

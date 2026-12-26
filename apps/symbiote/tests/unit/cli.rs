@@ -2679,6 +2679,17 @@ mod review_flags {
             "--retired-layer",
             "--mutants-tested",
             "--mutants-killed",
+            "--fix",
+            "--candidate",
+            "--kind",
+            "--rule-id",
+            "--timeout-secs",
+            "--crate",
+            "--tag",
+            "--burndown",
+            "--plan-file",
+            "--draft-branch",
+            "--autofix-tool",
         ] {
             assert_eq!(
                 super::super::requested_output_format_os(["babl-f", "decide", flag, "--json"]),
@@ -2695,9 +2706,225 @@ mod review_flags {
             vec!["babl-f", "report", "--help"],
             vec!["babl-f", "propose", "--help"],
             vec!["babl-f", "decide", "--help"],
+            vec!["babl-f", "backtest", "--help"],
         ] {
             let parsed = parse_cli_args(help_args);
             assert!(matches!(parsed, Ok(CliCommand::Help(ref h)) if !h.as_str().contains("::")));
+        }
+    }
+
+    #[test]
+    fn parses_babl_f_backtest_options_and_rejects_flag_conflicts() {
+        let fix = "0123456789abcdef0123456789abcdef01234567";
+        let minimal = parse_cli_args([
+            "babl-f",
+            "backtest",
+            "--fix",
+            fix,
+            "--candidate",
+            "clippy::unwrap_used",
+            "--signal-log",
+            "s.jsonl",
+        ]);
+        assert!(matches!(minimal, Ok(CliCommand::BablF(_))));
+
+        let full_queue = parse_cli_args([
+            "babl-f",
+            "backtest",
+            "--fix",
+            fix,
+            "--candidate",
+            "clippy::unwrap_used",
+            "--kind",
+            "xtask-verify-check",
+            "--rule-id",
+            "rule:unwrap",
+            "--repo",
+            "/tmp/repo",
+            "--scratch-dir",
+            "/tmp/sc",
+            "--signal-log",
+            "s.jsonl",
+            "--timeout-secs",
+            "120",
+            "--stratum",
+            "L3",
+            "--crate",
+            "symbiote-babl",
+            "--tag",
+            "@BABL-21",
+            "--burndown",
+            "queue-plan-task",
+            "--plan-file",
+            "plan.yaml",
+            "--json",
+        ]);
+        assert!(matches!(full_queue, Ok(CliCommand::BablF(_))));
+
+        let full_draft = parse_cli_args([
+            "babl-f",
+            "backtest",
+            "--fix",
+            fix,
+            "--candidate",
+            "rule.yml",
+            "--kind",
+            "ast-grep-rule",
+            "--signal-log",
+            "s.jsonl",
+            "--burndown",
+            "draft-branch",
+            "--draft-branch",
+            "draft/fix-1",
+            "--autofix-tool",
+            "ast-grep-rewrite",
+        ]);
+        assert!(matches!(full_draft, Ok(CliCommand::BablF(_))));
+    }
+
+    #[test]
+    fn rejects_babl_f_backtest_flag_conflicts() {
+        let fix = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            parse_cli_args([
+                "babl-f",
+                "backtest",
+                "--fix",
+                fix,
+                "--candidate",
+                "c",
+                "--signal-log",
+                "s.jsonl",
+                "--plan-file",
+                "plan.yaml",
+            ]),
+            Err(CliParseError::ConflictingFlags { first: "--plan-file", second: "--burndown" })
+        );
+        assert_eq!(
+            parse_cli_args([
+                "babl-f",
+                "backtest",
+                "--fix",
+                fix,
+                "--candidate",
+                "c",
+                "--signal-log",
+                "s.jsonl",
+                "--draft-branch",
+                "draft/x",
+            ]),
+            Err(CliParseError::ConflictingFlags { first: "--draft-branch", second: "--burndown" })
+        );
+        assert_eq!(
+            parse_cli_args([
+                "babl-f",
+                "backtest",
+                "--fix",
+                fix,
+                "--candidate",
+                "c",
+                "--signal-log",
+                "s.jsonl",
+                "--autofix-tool",
+                "clippy-fix",
+            ]),
+            Err(CliParseError::ConflictingFlags { first: "--autofix-tool", second: "--burndown" })
+        );
+        assert_eq!(
+            parse_cli_args([
+                "babl-f",
+                "backtest",
+                "--fix",
+                fix,
+                "--candidate",
+                "c",
+                "--signal-log",
+                "s.jsonl",
+                "--burndown",
+                "draft-branch",
+            ]),
+            Err(CliParseError::MissingRequiredFlag("--draft-branch"))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_babl_f_backtest_flag_values() {
+        let fix = "0123456789abcdef0123456789abcdef01234567";
+        let cases: &[(&[&str], &str)] = &[
+            (&["--fix", "bad", "--candidate", "c"], "--fix"),
+            (&["--fix", fix, "--candidate", " "], "--candidate"),
+            (&["--fix", fix, "--candidate", "c", "--kind", "bad"], "--kind"),
+            (&["--fix", fix, "--candidate", "c", "--rule-id", " "], "--rule-id"),
+            (&["--fix", fix, "--candidate", "c", "--timeout-secs", "0"], "--timeout-secs"),
+            (&["--fix", fix, "--candidate", "c", "--crate", "BadCrate"], "--crate"),
+            (
+                &[
+                    "--fix",
+                    fix,
+                    "--candidate",
+                    "c",
+                    "--crate",
+                    "symbiote-babl",
+                    "--crate",
+                    "symbiote-babl",
+                ],
+                "--crate",
+            ),
+            (&["--fix", fix, "--candidate", "c", "--tag", "bad"], "--tag"),
+            (
+                &["--fix", fix, "--candidate", "c", "--tag", "@BABL-21", "--tag", "@BABL-21"],
+                "--tag",
+            ),
+            (&["--fix", fix, "--candidate", "c", "--burndown", "bad"], "--burndown"),
+            (
+                &[
+                    "--fix",
+                    fix,
+                    "--candidate",
+                    "c",
+                    "--burndown",
+                    "queue-plan-task",
+                    "--plan-file",
+                    " ",
+                ],
+                "--plan-file",
+            ),
+            (
+                &[
+                    "--fix",
+                    fix,
+                    "--candidate",
+                    "c",
+                    "--burndown",
+                    "draft-branch",
+                    "--draft-branch",
+                    " ",
+                ],
+                "--draft-branch",
+            ),
+            (
+                &[
+                    "--fix",
+                    fix,
+                    "--candidate",
+                    "c",
+                    "--burndown",
+                    "draft-branch",
+                    "--draft-branch",
+                    "draft/x",
+                    "--autofix-tool",
+                    "bad",
+                ],
+                "--autofix-tool",
+            ),
+        ];
+        for (extra, expected_flag) in cases {
+            let mut argv = vec!["babl-f", "backtest", "--signal-log", "s.jsonl"];
+            argv.extend_from_slice(extra);
+            assert!(matches!(
+                parse_cli_args(argv),
+                Err(CliParseError::InvalidFlagValue { flag, .. }) if flag == *expected_flag
+            ));
         }
     }
 }

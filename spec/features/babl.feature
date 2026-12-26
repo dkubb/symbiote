@@ -186,3 +186,23 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Then BacktestVerdict reports CleanCatch iff pre_fix_caught is true and post_fix_false_positives is zero
       And BurndownMode Disabled never permits mutation, unratified rules fail closed with UnratifiedRule, and DraftBranch targeting main, master, HEAD, or invalid Git refs fails closed with ProtectedBranchForbidden
       And ratified rules in ClaimStatus Accepted permit QueuePlanTask and SafeDraft DraftBranch execution while ToolCandidateBacktested observations emit explicit format_version 1 signals
+
+  Rule: The babl-f CLI backtest command evaluates candidate detectors in isolated detached worktrees
+
+    @BABL-21
+    Scenario: Running babl-f backtest pins detached pre-fix and fix worktrees, cleans up, and logs a backtest observation
+      Given a local Git repository with a buggy parent commit and a fix commit alongside a causal signal log
+      When the operator invokes babl-f backtest for ClippyConfig, AstGrepRule, XtaskVerifyCheck, and GeneratorImprovement candidates
+      Then detached scratch worktrees evaluate the pre-fix parent commit and fix commit using isolated target directories without modifying main or the active working tree
+      And every scratch worktree is removed deterministically even when detector execution fails
+      And a format_version 1 ToolCandidateBacktested observation with ReproWitness HistoricalBacktest and MaintenanceFootprint is appended durably matching the checked-in V1 backtest golden fixture
+
+  Rule: Opt-in sandboxed burn-down requires a ratified rule and never mutates main
+
+    @BABL-22
+    Scenario: Running babl-f backtest with sandboxed burn-down fails closed on unratified rules or protected branches and isolates ratified autofixes
+      Given a causal signal log with proposed and human-ratified rules alongside a local Git repository
+      When the operator invokes babl-f backtest with burn-down targeting an unratified rule, a protected base branch, tracked plan queueing, and a safe draft branch
+      Then unratified rules and protected base branches fail closed without modifying the repository, plan file, or signal log
+      And ratified QueuePlanTask runs the plan tracker and ratified DraftBranch runs the configured AutofixToolKind in an isolated draft worktree without mutating main
+      And versioned JSON output carries format_version 1 matching the checked-in V1 burn-down golden fixture

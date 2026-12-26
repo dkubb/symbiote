@@ -1,0 +1,839 @@
+use core::num::NonZeroU32;
+use core::str::FromStr as _;
+use core::sync::atomic::AtomicBool;
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use proptest::prelude::*;
+use symbiote_adapter_cli::{
+    ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
+    ProcessFailure, ProcessOutput, ProcessRunner,
+};
+use symbiote_babl::{
+    AffectedCrates, AutofixToolKind, BacktestVerdict, BurndownGateStatus, BurndownMode,
+    CandidateDetectorKind, CandidateSpec, CausalParents, ClaimStatus, FormatVersion, GitOid,
+    HumanRulingPayload, HumanVerdict, LinkedTags, MAX_FOOTPRINT_BYTES, MAX_FOOTPRINT_LINES,
+    MAX_FOOTPRINT_RUNTIME_MS, PreventionLayer, ProposalPayload, RationaleText, RuleId, SignalBody,
+    SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
+    build_backtest_signal_event,
+};
+use symbiote_event_log::{EventCapacity, EventId};
+use symbiote_runtime::{
+    ClockPort, ManualClock, ManualTempIdPort, MonotonicInstant, encode_babl_signal_record,
+};
+
+use super::{
+    BACKTEST_TARGET_PREFIX, BablFBacktestOptions, BacktestPrograms, BacktestRuntimeBins,
+    BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
+    admit_and_encode_backtest_event, autofix_command_spec, build_backtest_event_from_summary,
+    build_maintenance_footprint, clamp_finding_count, count_detector_findings,
+    default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_prefix,
+    detector_command_spec, evaluate_commit_in_detached_worktree,
+    execute_babl_f_backtest_with_ports, execute_babl_f_backtest_with_programs,
+    execute_draft_branch_burndown, extract_catch_witness, measure_candidate_spec_footprint,
+    parse_autofix_tool_kind_arg, parse_backtest_repo_path, parse_backtest_rule_id,
+    parse_backtest_summary, parse_backtest_working_dir, parse_burndown_mode_arg,
+    parse_candidate_detector_kind_arg, parse_porcelain_changed_files, prepare_isolated_target_dir,
+};
+use crate::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
+use crate::cli::{OutputFormat, PlanPath};
+use crate::review::SignalLogPath;
+use crate::watch::{WatchRepoPath, WatchScratchDir};
+
+const FIX_OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PARENT_OID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+static PROP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_prop_dir(label: &str) -> PathBuf {
+    let seq = PROP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("sym-bt-prop-{label}-{}-{seq}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    drop(fs::create_dir_all(&dir));
+    dir
+}
+
+enum PropStep {
+    Run(Result<ProcessOutput, ProcessError>),
+    Env(Result<Option<ProcessOutput>, ProcessFailure>),
+}
+
+struct PropRunner {
+    steps: VecDeque<PropStep>,
+}
+
+impl PropRunner {
+    fn new(steps: Vec<PropStep>) -> Self {
+        Self { steps: steps.into() }
+    }
+
+    fn ok(stdout: &str) -> PropStep {
+        PropStep::Run(Ok(ProcessOutput::new(ProcessExit::SUCCESS, stdout, "")))
+    }
+
+    fn fail(code: u8, stdout: &str, stderr: &str) -> PropStep {
+        let exit = ProcessExit::Exited(ExitCode::new(code));
+        PropStep::Run(Ok(ProcessOutput::new(exit, stdout, stderr)))
+    }
+
+    fn env(code: u8, stdout: &str, stderr: &str) -> PropStep {
+        let exit = ProcessExit::Exited(ExitCode::new(code));
+        PropStep::Env(Ok(Some(ProcessOutput::new(exit, stdout, stderr))))
+    }
+}
+
+impl ProcessRunner for PropRunner {
+    fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        match self.steps.pop_front() {
+            Some(PropStep::Run(res)) => res,
+            _ => Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", "")),
+        }
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        _timeout: CliTimeoutSecs,
+    ) -> Result<ProcessOutput, ProcessError> {
+        self.run(spec)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        _spec: &CommandSpec,
+        _env_policy: &ChildEnvPolicy,
+        _timeout: Option<CliTimeoutSecs>,
+        _budget_ms: Option<u64>,
+        _cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        match self.steps.pop_front() {
+            Some(PropStep::Env(res)) => res,
+            _ => Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))),
+        }
+    }
+}
+
+struct PropStepClock {
+    step_ms: u64,
+    ticks: AtomicU64,
+}
+
+impl PropStepClock {
+    const fn new(step_ms: u64) -> Self {
+        Self { step_ms, ticks: AtomicU64::new(0) }
+    }
+}
+
+impl ClockPort for PropStepClock {
+    fn now(&self) -> MonotonicInstant {
+        let idx = self.ticks.fetch_add(1, Ordering::Relaxed);
+        MonotonicInstant::from_millis(idx.saturating_mul(self.step_ms))
+    }
+
+    fn sleep(&self, _duration: std::time::Duration) {}
+}
+
+fn seed_overflow_file(path: &std::path::Path) -> Option<()> {
+    let oid = GitOid::try_new(FIX_OID).ok()?;
+    let rid = RuleId::try_new("rule:max".to_owned()).ok()?;
+    let max_id = EventId::try_new(BABLF_BACKTEST_PRODUCER_ID, i64::MAX as u64).ok()?;
+    let ev = build_backtest_signal_event(symbiote_babl::BacktestEventParams {
+        fix_commit: oid,
+        detector_kind: CandidateDetectorKind::ClippyConfig,
+        rule_id: rid,
+        stratum: WorkStratum::L2,
+        pre_fix_caught: true,
+        post_fix_false_positives: 0,
+        summary: SignalSummary::try_new("ToolCandidateBacktested".to_owned()).ok()?,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::empty(),
+    });
+    let mut log = SignalLog::with_defaults();
+    let acc = log.admit(max_id, ev).ok()?;
+    fs::write(path, format!("{}\n", encode_babl_signal_record(&acc))).ok()
+}
+
+fn seed_ratified_file(path: &std::path::Path, rule_name: &str) -> Option<()> {
+    let oid = GitOid::try_new(FIX_OID).ok()?;
+    let rule_id = RuleId::try_new(rule_name.to_owned()).ok()?;
+    let prop_id = EventId::try_new(13, 1).ok()?;
+    let ruling_id = EventId::try_new(14, 1).ok()?;
+    let prop = ProposalPayload::try_new(
+        rule_id,
+        PreventionLayer::DeterministicTool,
+        None,
+        SignalSummary::try_new("ban unwrap".to_owned()).ok()?,
+        RationaleText::try_new("prevent panics".to_owned()).ok()?,
+        None,
+    )
+    .ok()?;
+    let ev_p = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::StaticVerify,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Proposed,
+        commit_oid: oid.clone(),
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Proposal(prop),
+    })
+    .ok()?;
+    let ev_r = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::HumanRuling,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Accepted,
+        commit_oid: oid,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::try_new(vec![prop_id]).ok()?,
+        body: SignalBody::HumanRuling(HumanRulingPayload {
+            target_event: prop_id,
+            verdict: HumanVerdict::Accepted,
+            rationale: RationaleText::try_new("ratified".to_owned()).ok()?,
+            trade_off: None,
+        }),
+    })
+    .ok()?;
+    let mut log = SignalLog::with_defaults();
+    let acc_p = log.admit(prop_id, ev_p).ok()?;
+    let acc_r = log.admit(ruling_id, ev_r).ok()?;
+    fs::write(
+        path,
+        format!("{}\n{}\n", encode_babl_signal_record(&acc_p), encode_babl_signal_record(&acc_r)),
+    )
+    .ok()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    #[test]
+    fn covers_backtest_parsers_helpers_and_execution_pipeline(
+        pre_caught in any::<bool>(),
+        post_fp_flag in any::<bool>(),
+        use_custom_scratch in any::<bool>(),
+        has_changes in any::<bool>(),
+        use_explicit_plan in any::<bool>(),
+    ) {
+        // 1. CLI value parsers & domain wrappers
+        for (raw, expected) in [
+            ("clippy-config", CandidateDetectorKind::ClippyConfig),
+            ("clippy_config", CandidateDetectorKind::ClippyConfig),
+            ("ast-grep-rule", CandidateDetectorKind::AstGrepRule),
+            ("ast_grep_rule", CandidateDetectorKind::AstGrepRule),
+            ("xtask-verify-check", CandidateDetectorKind::XtaskVerifyCheck),
+            ("xtask_verify_check", CandidateDetectorKind::XtaskVerifyCheck),
+            ("generator-improvement", CandidateDetectorKind::GeneratorImprovement),
+            ("generator_improvement", CandidateDetectorKind::GeneratorImprovement),
+        ] {
+            prop_assert_eq!(parse_candidate_detector_kind_arg(raw), Ok(expected));
+        }
+        prop_assert!(parse_candidate_detector_kind_arg("bad").is_err());
+
+        for (raw, expected) in [
+            ("clippy-fix", AutofixToolKind::ClippyFix),
+            ("clippy_fix", AutofixToolKind::ClippyFix),
+            ("ast-grep-rewrite", AutofixToolKind::AstGrepRewrite),
+            ("ast_grep_rewrite", AutofixToolKind::AstGrepRewrite),
+        ] {
+            prop_assert_eq!(parse_autofix_tool_kind_arg(raw), Ok(expected));
+        }
+        prop_assert!(parse_autofix_tool_kind_arg("bad").is_err());
+
+        for (raw, expected) in [
+            ("disabled", BurndownMode::Disabled),
+            ("queue-plan-task", BurndownMode::QueuePlanTask),
+            ("queue_plan_task", BurndownMode::QueuePlanTask),
+            ("draft-branch", BurndownMode::DraftBranch),
+            ("draft_branch", BurndownMode::DraftBranch),
+        ] {
+            prop_assert_eq!(parse_burndown_mode_arg(raw), Ok(expected));
+        }
+        prop_assert!(parse_burndown_mode_arg("bad").is_err());
+
+        prop_assert!(DraftBranchName::try_new("draft/p".to_owned()).is_ok());
+        prop_assert!(DraftBranchName::from_str("draft/p").is_ok());
+        prop_assert!(DraftBranchName::try_new(String::new()).is_err());
+        prop_assert!(DraftBranchName::try_new("a".repeat(257)).is_err());
+        prop_assert!(DraftBranchName::try_new("a\nb".to_owned()).is_err());
+        prop_assert!(DraftBranchName::from_str("").is_err());
+        prop_assert!(BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).is_ok());
+        let bad_cargo = BacktestRuntimeBins { cargo: "", ..BacktestRuntimeBins::DEFAULT };
+        let bad_ast = BacktestRuntimeBins { ast_grep: "", ..BacktestRuntimeBins::DEFAULT };
+        let bad_dag = BacktestRuntimeBins { dag_chart: "", ..BacktestRuntimeBins::DEFAULT };
+        prop_assert!(BacktestPrograms::try_new(bad_cargo).is_err());
+        prop_assert!(BacktestPrograms::try_new(bad_ast).is_err());
+        prop_assert!(BacktestPrograms::try_new(bad_dag).is_err());
+        prop_assert!(parse_backtest_working_dir(String::new()).is_err());
+        prop_assert!(parse_backtest_repo_path(String::new()).is_err());
+        prop_assert!(parse_backtest_rule_id(String::new()).is_err());
+        prop_assert!(parse_backtest_summary(String::new()).is_err());
+        prop_assert_eq!(clamp_finding_count(2), 2);
+        prop_assert_eq!(clamp_finding_count(usize::MAX), u32::MAX);
+
+        for &kind in CandidateDetectorKind::members() {
+            let expected = if kind == CandidateDetectorKind::AstGrepRule {
+                AutofixToolKind::AstGrepRewrite
+            } else {
+                AutofixToolKind::ClippyFix
+            };
+            prop_assert_eq!(default_autofix_tool_for(kind), expected);
+        }
+
+        // 2. Footprint, findings, witness, porcelain, command builders
+        let dir = fresh_prop_dir("all");
+        let rule_file = dir.join("r.yml");
+        drop(fs::write(&rule_file, "id: x\nlang: rust\n"));
+        let bin_file = dir.join("bin.rule");
+        drop(fs::write(&bin_file, [0xffu8, 0xfeu8]));
+        if let (Ok(repo), Ok(direct), Ok(rel), Ok(inline), Ok(wd), Ok(yml), Ok(yaml), Ok(pat), Ok(ver), Ok(chk), Ok(sym_only), Ok(long_s)) = (
+            WatchRepoPath::try_new(dir.to_string_lossy().into_owned()),
+            CandidateSpec::try_new(rule_file.to_string_lossy().into_owned()),
+            CandidateSpec::try_new("r.yml".to_owned()),
+            CandidateSpec::try_new("clippy::unwrap_used".to_owned()),
+            parse_backtest_working_dir(dir.to_string_lossy().into_owned()),
+            CandidateSpec::try_new("a.yml".to_owned()),
+            CandidateSpec::try_new("a.yaml".to_owned()),
+            CandidateSpec::try_new("$X.unwrap()".to_owned()),
+            CandidateSpec::try_new("verify".to_owned()),
+            CandidateSpec::try_new("glossary".to_owned()),
+            CandidateSpec::try_new("---".to_owned()),
+            CandidateSpec::try_new("a".repeat(100)),
+        ) {
+            prop_assert_eq!(measure_candidate_spec_footprint(&repo, &direct), (2, 17));
+            prop_assert_eq!(measure_candidate_spec_footprint(&repo, &rel), (2, 17));
+            prop_assert_eq!(measure_candidate_spec_footprint(&repo, &inline), (1, 19));
+            if let Ok(bin_spec) = CandidateSpec::try_new("bin.rule".to_owned()) {
+                prop_assert_eq!(measure_candidate_spec_footprint(&repo, &bin_spec), (1, 8));
+            }
+            if let Ok(trailing) = CandidateSpec::try_new("foo---".to_owned()) {
+                let derived = derive_default_rule_id_with_prefix(
+                    "backtest",
+                    CandidateDetectorKind::ClippyConfig,
+                    &trailing,
+                );
+                prop_assert!(derived.is_ok());
+            }
+
+            let r_fb = derive_default_rule_id_with_prefix(
+                "backtest",
+                CandidateDetectorKind::ClippyConfig,
+                &sym_only,
+            );
+            prop_assert!(r_fb.is_ok());
+            if let Ok(rf) = r_fb {
+                prop_assert!(derive_burndown_task_id(&rf).starts_with("T-BURNDOWN-"));
+            }
+            prop_assert!(
+                derive_default_rule_id_with_prefix(
+                    "backtest",
+                    CandidateDetectorKind::ClippyConfig,
+                    &long_s
+                )
+                .is_ok()
+            );
+
+            prop_assert!(build_maintenance_footprint(1, 10, 5, 6, CandidateDetectorKind::ClippyConfig).is_ok());
+            prop_assert!(build_maintenance_footprint(usize::MAX, 1, 0, 0, CandidateDetectorKind::ClippyConfig).is_err());
+            prop_assert!(build_maintenance_footprint(1, usize::MAX, 0, 0, CandidateDetectorKind::ClippyConfig).is_err());
+            prop_assert!(build_maintenance_footprint(1, 1, u64::MAX, 0, CandidateDetectorKind::ClippyConfig).is_err());
+            prop_assert!(build_maintenance_footprint(1, 1, 0, u64::MAX, CandidateDetectorKind::ClippyConfig).is_err());
+            prop_assert!(build_maintenance_footprint((MAX_FOOTPRINT_LINES + 1) as usize, 1, 0, 0, CandidateDetectorKind::ClippyConfig).is_err());
+            prop_assert!(build_maintenance_footprint(1, (MAX_FOOTPRINT_BYTES + 1) as usize, 0, 0, CandidateDetectorKind::ClippyConfig).is_err());
+            prop_assert!(build_maintenance_footprint(1, 1, u64::from(MAX_FOOTPRINT_RUNTIME_MS) + 1, 0, CandidateDetectorKind::ClippyConfig).is_err());
+            prop_assert!(build_maintenance_footprint(1, 1, 0, u64::from(MAX_FOOTPRINT_RUNTIME_MS) + 1, CandidateDetectorKind::ClippyConfig).is_err());
+
+            prop_assert_eq!(count_detector_findings("x", "", true), 0);
+            prop_assert_eq!(count_detector_findings("a\nb\n", "", false), 2);
+            prop_assert_eq!(count_detector_findings("", "err", false), 1);
+            prop_assert_eq!(count_detector_findings("", "", false), 1);
+
+            prop_assert_eq!(extract_catch_witness("ok", "", true), None);
+            prop_assert!(extract_catch_witness("", "err\x07x", false).is_some());
+            prop_assert!(extract_catch_witness("out", "", false).is_some());
+            prop_assert!(extract_catch_witness("", "", false).is_some());
+
+            prop_assert_eq!(
+                parse_porcelain_changed_files(" M x.rs\nab\nM   \n"),
+                vec!["x.rs".to_owned()]
+            );
+
+            if let Ok(programs) = BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT) {
+                let s_clippy = detector_command_spec(
+                    CandidateDetectorKind::ClippyConfig,
+                    &inline,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(s_clippy.program.as_str(), "cargo");
+                let s_yml = detector_command_spec(
+                    CandidateDetectorKind::AstGrepRule,
+                    &yml,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(s_yml.args.as_slice()[0].as_str(), "scan");
+                let s_yaml = detector_command_spec(
+                    CandidateDetectorKind::AstGrepRule,
+                    &yaml,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(s_yaml.args.as_slice()[0].as_str(), "scan");
+                let s_pat = detector_command_spec(
+                    CandidateDetectorKind::AstGrepRule,
+                    &pat,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(s_pat.args.as_slice()[0].as_str(), "run");
+                let s_ver = detector_command_spec(
+                    CandidateDetectorKind::XtaskVerifyCheck,
+                    &ver,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(s_ver.args.as_slice().len(), 2);
+                let s_chk = detector_command_spec(
+                    CandidateDetectorKind::XtaskVerifyCheck,
+                    &chk,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(s_chk.args.as_slice().len(), 4);
+                let s_gen = detector_command_spec(
+                    CandidateDetectorKind::GeneratorImprovement,
+                    &chk,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(s_gen.args.as_slice()[0].as_str(), "test");
+                let a_clippy = autofix_command_spec(
+                    AutofixToolKind::ClippyFix,
+                    &inline,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(a_clippy.program.as_str(), "cargo");
+                let a_yml = autofix_command_spec(
+                    AutofixToolKind::AstGrepRewrite,
+                    &yml,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(a_yml.args.as_slice()[0].as_str(), "scan");
+                let a_yaml = autofix_command_spec(
+                    AutofixToolKind::AstGrepRewrite,
+                    &yaml,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(a_yaml.args.as_slice()[0].as_str(), "scan");
+                let a_pat = autofix_command_spec(
+                    AutofixToolKind::AstGrepRewrite,
+                    &pat,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(a_pat.args.as_slice()[0].as_str(), "run");
+            }
+
+            // 3. Admit error & overflow
+            if let (Ok(oid), Ok(rid), Ok(sum), Ok(id1)) = (
+                GitOid::try_new(FIX_OID),
+                RuleId::try_new("rule:p".to_owned()),
+                SignalSummary::try_new("ToolCandidateBacktested".to_owned()),
+                EventId::try_new(BABLF_BACKTEST_PRODUCER_ID, 1),
+            ) {
+                let ev = build_backtest_signal_event(symbiote_babl::BacktestEventParams {
+                    fix_commit: oid,
+                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                    rule_id: rid,
+                    stratum: WorkStratum::L2,
+                    pre_fix_caught: true,
+                    post_fix_false_positives: 0,
+                    summary: sum,
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                });
+                let mut tlog = SignalLog::new(EventCapacity::const_new::<1>(), EventCapacity::const_new::<1>());
+                let mut heads = ProducerHeads::new();
+                prop_assert!(admit_and_encode_backtest_event(&mut tlog, &mut heads, ev.clone()).is_ok());
+                prop_assert!(admit_and_encode_backtest_event(&mut tlog, &mut heads, ev.clone()).is_err());
+                let _ = heads.insert(BABLF_BACKTEST_PRODUCER_ID, (u64::MAX, id1));
+                prop_assert!(admit_and_encode_backtest_event(&mut tlog, &mut heads, ev).is_err());
+            }
+
+            // 4. Full execute_babl_f_backtest_with_ports across Disabled, QueuePlanTask, DraftBranch & errors
+            if let (Ok(fix_commit), Ok(sig_path), Ok(scratch_w), Some(nz)) = (
+                GitOid::try_new(FIX_OID),
+                SignalLogPath::try_new(dir.join("sig.jsonl").to_string_lossy().into_owned()),
+                WatchScratchDir::try_new(dir.join("sc").to_string_lossy().into_owned()),
+                NonZeroU32::new(5),
+            ) {
+                let clock = ManualClock::new();
+                let temp_id = ManualTempIdPort::new(dir.clone(), nz);
+                let opts = BablFBacktestOptions {
+                    fix_commit: fix_commit.clone(),
+                    candidate: inline.clone(),
+                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                    rule_id: None,
+                    repo_path: repo.clone(),
+                    scratch_dir: if use_custom_scratch { Some(scratch_w.clone()) } else { None },
+                    signal_log: sig_path,
+                    timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                    stratum: WorkStratum::L2,
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    burndown_mode: BurndownMode::Disabled,
+                    plan_file: None,
+                    draft_branch: None,
+                    autofix_tool: None,
+                    format: OutputFormat::Json,
+                };
+                let pre_code = u8::from(pre_caught);
+                let post_code = u8::from(post_fp_flag);
+                let mut runner = PropRunner::new(vec![
+                    PropRunner::ok(PARENT_OID),
+                    PropRunner::ok(""),
+                    PropRunner::env(pre_code, "", if pre_caught { "caught" } else { "" }),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                    PropRunner::env(post_code, if post_fp_flag { "fp" } else { "" }, ""),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                ]);
+                let out = execute_babl_f_backtest_with_ports(&opts, &mut runner, &clock, &temp_id);
+                prop_assert!(out.is_ok());
+                if let Ok(res) = out {
+                    let expected_v = if !pre_caught {
+                        BacktestVerdict::MissedPreFix
+                    } else if post_fp_flag {
+                        BacktestVerdict::PostFixFalsePositive
+                    } else {
+                        BacktestVerdict::CleanCatch
+                    };
+                    prop_assert_eq!(res.verdict, expected_v);
+                    prop_assert_eq!(res.cleaned_worktrees, 2);
+                }
+
+                // Ratified QueuePlanTask & DraftBranch
+                let rat_file = dir.join("rat.jsonl");
+                let _ = seed_ratified_file(&rat_file, "rule:unwrap");
+                if let (Ok(rat_sig), Ok(rat_rule), Ok(plan_p), Ok(safe_br), Ok(main_br)) = (
+                    SignalLogPath::try_new(rat_file.to_string_lossy().into_owned()),
+                    RuleId::try_new("rule:unwrap".to_owned()),
+                    PlanPath::try_new(DEFAULT_BACKTEST_PLAN_FILE.to_owned()),
+                    DraftBranchName::try_new("draft/p".to_owned()),
+                    DraftBranchName::try_new("main".to_owned()),
+                ) {
+                    let mut q_opts = opts.clone();
+                    q_opts.signal_log = rat_sig.clone();
+                    q_opts.rule_id = Some(rat_rule.clone());
+                    q_opts.burndown_mode = BurndownMode::QueuePlanTask;
+                    q_opts.plan_file = if use_explicit_plan { Some(plan_p) } else { None };
+                    let mut qr = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "hit", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok("ok"),
+                    ]);
+                    prop_assert!(execute_babl_f_backtest_with_ports(&q_opts, &mut qr, &clock, &temp_id).is_ok());
+
+                    // Queue errors
+                    for err_step in [
+                        PropStep::Run(Err(ProcessError::IoFailed("io".to_owned()))),
+                        PropRunner::fail(1, "", "err"),
+                    ] {
+                        let mut er = PropRunner::new(vec![
+                            PropRunner::ok(PARENT_OID),
+                            PropRunner::ok(""),
+                            PropRunner::env(1, "hit", ""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            err_step,
+                        ]);
+                        prop_assert!(execute_babl_f_backtest_with_ports(&q_opts, &mut er, &clock, &temp_id).is_err());
+                    }
+
+                    // DraftBranch happy path
+                    let mut d_opts = opts.clone();
+                    d_opts.signal_log = rat_sig;
+                    d_opts.rule_id = Some(rat_rule);
+                    d_opts.burndown_mode = BurndownMode::DraftBranch;
+                    d_opts.draft_branch = Some(safe_br);
+                    let porcelain = if has_changes { " M a.rs\n" } else { "" };
+                    let mut d_steps = vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "hit", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(porcelain),
+                    ];
+                    if has_changes {
+                        d_steps.push(PropRunner::ok(""));
+                        d_steps.push(PropRunner::ok(""));
+                    }
+                    d_steps.push(PropRunner::ok(""));
+                    d_steps.push(PropRunner::ok(""));
+                    let mut dr = PropRunner::new(d_steps);
+                    prop_assert!(execute_babl_f_backtest_with_ports(&d_opts, &mut dr, &clock, &temp_id).is_ok());
+
+                    // Protected branch fail-closed
+                    let mut prot_opts = d_opts.clone();
+                    prot_opts.draft_branch = Some(main_br);
+                    let mut pr = PropRunner::new(Vec::new());
+                    prop_assert!(execute_babl_f_backtest_with_ports(&prot_opts, &mut pr, &clock, &temp_id).is_err());
+
+                    // DraftBranch failure paths
+                    let draft_tails: Vec<Vec<PropStep>> = vec![
+                        vec![PropRunner::fail(128, "", "add")],
+                        vec![PropRunner::ok(""), PropStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed("fix io".to_owned()))))],
+                        vec![PropRunner::ok(""), PropRunner::env(1, "", "fix")],
+                        vec![PropRunner::ok(""), PropRunner::env(0, "", ""), PropRunner::fail(1, "", "st")],
+                        vec![PropRunner::ok(""), PropRunner::env(0, "", ""), PropRunner::ok(" M x.rs\n"), PropRunner::fail(1, "", "add")],
+                        vec![PropRunner::ok(""), PropRunner::env(0, "", ""), PropRunner::ok(" M x.rs\n"), PropRunner::ok(""), PropRunner::fail(1, "", "cm")],
+                    ];
+                    for tail in draft_tails {
+                        let mut s = vec![
+                            PropRunner::ok(PARENT_OID),
+                            PropRunner::ok(""),
+                            PropRunner::env(1, "hit", ""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                        ];
+                        s.extend(tail);
+                        let mut er = PropRunner::new(s);
+                        prop_assert!(execute_babl_f_backtest_with_ports(&d_opts, &mut er, &clock, &temp_id).is_err());
+                    }
+                }
+
+                // Error paths: directory signal_log, corrupt log, unratified burn-down, bad parent OID, blocker scratch_dir, wt add fail, env err, env None, post fail
+                let mut dir_log = opts.clone();
+                if let Ok(dp) = SignalLogPath::try_new(dir.to_string_lossy().into_owned()) {
+                    dir_log.signal_log = dp;
+                    let mut r = PropRunner::new(Vec::new());
+                    prop_assert!(execute_babl_f_backtest_with_ports(&dir_log, &mut r, &clock, &temp_id).is_err());
+                }
+                let corrupt_p = dir.join("bad.jsonl");
+                drop(fs::write(&corrupt_p, "bad\n"));
+                if let Ok(cp) = SignalLogPath::try_new(corrupt_p.to_string_lossy().into_owned()) {
+                    let mut co = opts.clone();
+                    co.signal_log = cp;
+                    let mut r = PropRunner::new(Vec::new());
+                    prop_assert!(execute_babl_f_backtest_with_ports(&co, &mut r, &clock, &temp_id).is_err());
+                }
+                let mut unrat = opts.clone();
+                unrat.burndown_mode = BurndownMode::QueuePlanTask;
+                let mut r_un = PropRunner::new(Vec::new());
+                prop_assert!(execute_babl_f_backtest_with_ports(&unrat, &mut r_un, &clock, &temp_id).is_err());
+
+                let mut r_oid = PropRunner::new(vec![PropRunner::ok("bad-oid")]);
+                prop_assert!(execute_babl_f_backtest_with_ports(&opts, &mut r_oid, &clock, &temp_id).is_err());
+                let mut r_rev_fail = PropRunner::new(vec![PropRunner::fail(128, "", "rev")]);
+                prop_assert!(execute_babl_f_backtest_with_ports(&opts, &mut r_rev_fail, &clock, &temp_id).is_err());
+
+                // Invalid bins, invalid rule prefix, empty summary, huge paths, target file blocker, slow clock, overflow log, unwritable log
+                let mut r_idle = PropRunner::new(Vec::new());
+                let bad_bins = BacktestRuntimeBins { cargo: "", ..BacktestRuntimeBins::DEFAULT };
+                let bad_prefix =
+                    BacktestRuntimeBins { rule_prefix: "bad\nprefix", ..BacktestRuntimeBins::DEFAULT };
+                prop_assert!(
+                    execute_babl_f_backtest_with_programs(
+                        &opts,
+                        &mut r_idle,
+                        &clock,
+                        &temp_id,
+                        bad_bins,
+                    )
+                    .is_err()
+                );
+                prop_assert!(
+                    execute_babl_f_backtest_with_programs(
+                        &opts,
+                        &mut r_idle,
+                        &clock,
+                        &temp_id,
+                        bad_prefix,
+                    )
+                    .is_err()
+                );
+                if let (Ok(programs), Ok(rid)) = (
+                    BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT),
+                    RuleId::try_new("rule:p".to_owned()),
+                ) {
+                    prop_assert!(build_backtest_event_from_summary(&opts, &rid, true, 0, String::new()).is_err());
+                    let huge = PathBuf::from("a".repeat(4080));
+                    let mut cleaned = 0u32;
+                    prop_assert!(prepare_isolated_target_dir(&huge, &opts.fix_commit, &temp_id).is_err());
+                    prop_assert!(
+                        evaluate_commit_in_detached_worktree(
+                            &mut r_idle,
+                            &clock,
+                            &temp_id,
+                            &programs,
+                            &opts.repo_path,
+                            &huge,
+                            &wd,
+                            "pre",
+                            &opts.fix_commit,
+                            opts.detector_kind,
+                            &opts.candidate,
+                            opts.timeout_secs,
+                            &mut cleaned,
+                        )
+                        .is_err()
+                    );
+                    prop_assert!(
+                        execute_draft_branch_burndown(
+                            &mut r_idle,
+                            &clock,
+                            &temp_id,
+                            &programs,
+                            &opts,
+                            &rid,
+                            &huge,
+                            &wd,
+                            "draft/long",
+                            &mut cleaned,
+                        )
+                        .is_err()
+                    );
+                }
+
+                let tblk_sc = dir.join("tblk-sc");
+                drop(fs::create_dir_all(&tblk_sc));
+                if let (Some(nz10), Ok(sc_w)) = (
+                    NonZeroU32::new(10),
+                    WatchScratchDir::try_new(tblk_sc.to_string_lossy().into_owned()),
+                ) {
+                    let tid10 = ManualTempIdPort::new(dir.clone(), nz10);
+                    drop(fs::write(
+                        tblk_sc.join(format!("{BACKTEST_TARGET_PREFIX}{}-10-1", &FIX_OID[..12])),
+                        "blk",
+                    ));
+                    let mut topts = opts.clone();
+                    topts.scratch_dir = Some(sc_w);
+                    let mut r_t = PropRunner::new(vec![PropRunner::ok(PARENT_OID)]);
+                    prop_assert!(execute_babl_f_backtest_with_ports(&topts, &mut r_t, &clock, &tid10).is_err());
+                }
+
+                let slow_clock = PropStepClock::new(u64::from(MAX_FOOTPRINT_RUNTIME_MS) + 1);
+                let mut r_slow = PropRunner::new(vec![
+                    PropRunner::ok(PARENT_OID),
+                    PropRunner::ok(""),
+                    PropRunner::env(1, "h", ""),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                    PropRunner::env(0, "", ""),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                ]);
+                prop_assert!(execute_babl_f_backtest_with_ports(&opts, &mut r_slow, &slow_clock, &temp_id).is_err());
+
+                let ov_p = dir.join("ov.jsonl");
+                let _ = seed_overflow_file(&ov_p);
+                if let Ok(ov_sig) = SignalLogPath::try_new(ov_p.to_string_lossy().into_owned()) {
+                    let mut ov_o = opts.clone();
+                    ov_o.signal_log = ov_sig;
+                    let mut r_ov = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "h", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                    ]);
+                    prop_assert!(execute_babl_f_backtest_with_ports(&ov_o, &mut r_ov, &clock, &temp_id).is_err());
+                }
+
+                if let Ok(unw_sig) = SignalLogPath::try_new(
+                    dir.join("missing-parent/sig.jsonl").to_string_lossy().into_owned(),
+                ) {
+                    let mut unw_o = opts.clone();
+                    unw_o.signal_log = unw_sig;
+                    let mut r_unw = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "h", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                    ]);
+                    prop_assert!(execute_babl_f_backtest_with_ports(&unw_o, &mut r_unw, &clock, &temp_id).is_err());
+                }
+
+                let blocker = dir.join("blk");
+                drop(fs::write(&blocker, "x"));
+                if let Ok(bw) = WatchScratchDir::try_new(blocker.to_string_lossy().into_owned()) {
+                    let mut bo = opts.clone();
+                    bo.scratch_dir = Some(bw);
+                    let mut r = PropRunner::new(vec![PropRunner::ok(PARENT_OID)]);
+                    prop_assert!(execute_babl_f_backtest_with_ports(&bo, &mut r, &clock, &temp_id).is_err());
+                }
+
+                for fail_script in [
+                    vec![PropRunner::ok(PARENT_OID), PropRunner::fail(128, "", "wt")],
+                    vec![PropRunner::ok(PARENT_OID), PropRunner::ok(""), PropStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed("e".to_owned()))))],
+                    vec![PropRunner::ok(PARENT_OID), PropRunner::ok(""), PropStep::Env(Ok(None))],
+                    vec![PropRunner::ok(PARENT_OID), PropRunner::ok(""), PropRunner::env(1, "h", ""), PropRunner::ok(""), PropRunner::ok(""), PropRunner::fail(128, "", "post")],
+                ] {
+                    let mut r = PropRunner::new(fail_script);
+                    prop_assert!(execute_babl_f_backtest_with_ports(&opts, &mut r, &clock, &temp_id).is_err());
+                }
+            }
+        }
+
+        // BurndownReport serde roundtrip
+        let rep = BurndownReport {
+            mode: BurndownMode::Disabled,
+            gate_status: BurndownGateStatus::Disabled,
+            autofix_tool: None,
+            plan_file: None,
+            queued_task_id: None,
+            draft_branch: None,
+            changed_files: Vec::new(),
+        };
+        if let Ok(json) = serde_json::to_string(&rep) {
+            prop_assert_eq!(serde_json::from_str::<BurndownReport>(&json).ok(), Some(rep));
+        }
+
+        drop(fs::remove_dir_all(&dir));
+    }
+}

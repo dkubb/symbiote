@@ -13,6 +13,7 @@ use symbiote_sim::{SimReport, SimSeed};
 use crate::babl_f::{
     BablFDecideOutput, BablFOutput, BablFProposeOutput, BablFReportOutput, BablFSubcommand,
 };
+use crate::backtest::BablFBacktestOutput;
 use crate::cli::OutputFormat;
 use crate::plan_runner::{
     CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary,
@@ -1165,6 +1166,84 @@ pub fn format_babl_f_decide(output: &BablFDecideOutput, format: OutputFormat) ->
     out
 }
 
+/// Format a [`BablFBacktestOutput`] (`sym babl-f backtest`) according to [`OutputFormat`].
+#[must_use]
+pub fn format_babl_f_backtest(output: &BablFBacktestOutput, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
+        let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+            "subcommand": BablFSubcommand::Backtest.as_str(),
+            "signal_log": output.signal_log.as_str(),
+            "event_id": output.event_id.to_string(),
+            "fix_commit": output.fix_commit.as_str(),
+            "parent_commit": output.parent_commit.as_str(),
+            "detector_kind": output.detector_kind.as_str(),
+            "candidate": output.candidate.as_str(),
+            "rule_id": output.rule_id.as_str(),
+            "pre_fix_caught": output.pre_fix_caught,
+            "pre_fix_witness": output.pre_fix_witness,
+            "post_fix_false_positives": output.post_fix_false_positives,
+            "verdict": output.verdict.as_str(),
+            "footprint": output.footprint,
+            "cleaned_worktrees": output.cleaned_worktrees,
+            "burndown": output.burndown,
+            "event": output.event,
+        });
+        return format!("{value:#}");
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Symbiote babl-f Historical Backtest");
+    let _ = writeln!(out, "signal_log: {}", output.signal_log.as_str());
+    let _ = writeln!(out, "event_id: {}", output.event_id);
+    let _ = writeln!(out, "fix_commit: {}", output.fix_commit.as_str());
+    let _ = writeln!(out, "parent_commit: {}", output.parent_commit.as_str());
+    let _ = writeln!(
+        out,
+        "candidate: [{}] {} (rule={})",
+        output.detector_kind.as_str(),
+        output.candidate.as_str(),
+        output.rule_id.as_str(),
+    );
+    let _ = writeln!(
+        out,
+        "verdict: {} (pre_fix_caught={}, post_fix_false_positives={})",
+        output.verdict.as_str(),
+        output.pre_fix_caught,
+        output.post_fix_false_positives,
+    );
+    if let Some(witness) = &output.pre_fix_witness {
+        let _ = writeln!(out, "pre_fix_witness: {witness}");
+    }
+    let _ = writeln!(
+        out,
+        "footprint: lines={} bytes={} pre_ms={} post_ms={} deps={}",
+        output.footprint.spec_lines.as_u32(),
+        output.footprint.spec_bytes.as_u32(),
+        output.footprint.pre_fix_runtime_ms.as_u32(),
+        output.footprint.post_fix_runtime_ms.as_u32(),
+        output.footprint.external_dependencies.as_u16(),
+    );
+    let _ = writeln!(out, "cleaned_worktrees: {}", output.cleaned_worktrees);
+    let _ = write!(
+        out,
+        "burndown: mode={} gate={}",
+        output.burndown.mode.as_str(),
+        output.burndown.gate_status.as_str(),
+    );
+    if let Some(task_id) = &output.burndown.queued_task_id {
+        let _ = write!(out, " queued_task={task_id}");
+    }
+    if let Some(branch) = &output.burndown.draft_branch {
+        let _ = write!(
+            out,
+            " draft_branch={branch} changed_files={}",
+            output.burndown.changed_files.len(),
+        );
+    }
+    out
+}
+
 /// Format any [`BablFOutput`] branch according to [`OutputFormat`].
 #[must_use]
 pub fn format_babl_f_output(output: &BablFOutput, format: OutputFormat) -> String {
@@ -1172,6 +1251,7 @@ pub fn format_babl_f_output(output: &BablFOutput, format: OutputFormat) -> Strin
         BablFOutput::Report(report) => format_babl_f_report(report, format),
         BablFOutput::Propose(propose) => format_babl_f_propose(propose, format),
         BablFOutput::Decide(decide) => format_babl_f_decide(decide, format),
+        BablFOutput::Backtest(backtest) => format_babl_f_backtest(backtest, format),
     }
 }
 

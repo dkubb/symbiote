@@ -1,26 +1,38 @@
 //! Integration scenarios binding `@BABL-17`, `@BABL-18`, and `@BABL-19` from
 //! `spec/features/babl.feature` plus V1 golden fixture compatibility checks.
 
+use core::num::NonZeroU32;
+use core::sync::atomic::AtomicBool;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use symbiote::{
-    BablFPreferenceCounts, OutputFormat, decode_babl_f_signal_log_str, format_babl_f_decide,
-    format_babl_f_propose, format_babl_f_report, run_cli,
+    BablFPreferenceCounts, BurndownReport, OutputFormat, decode_babl_f_signal_log_str,
+    execute_command_with_ports, format_babl_f_backtest, format_babl_f_decide,
+    format_babl_f_propose, format_babl_f_report, parse_cli_args, run_cli,
+};
+use symbiote_adapter_cli::{
+    ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, ProcessError,
+    ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner, ProgramName, StdProcessRunner,
 };
 use symbiote_babl::{
-    AffectedCrates, CausalParents, ClaimStatus, CompactionProposal, CrateName, FormatVersion,
-    GitOid, HumanVerdict, LinkedTags, ObservationPayload, OrthogonalChallenge,
-    PreferenceAlignmentFinding, PreferenceRule, PreferenceStatus, PreferenceTension,
-    PreventionLayer, PromotionProposal, RationaleText, RequirementTag, RetirementGateStatus,
-    RuleId, SignalBody, SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary,
-    WeaknessCluster, WorkStratum,
+    AffectedCrates, BacktestVerdict, BurndownGateStatus, BurndownMode, CandidateDetectorKind,
+    CausalParents, ClaimStatus, CompactionProposal, CrateName, FormatVersion, GitOid,
+    HumanRulingPayload, HumanVerdict, LinkedTags, MaintenanceFootprint, ObservationPayload,
+    OrthogonalChallenge, PreferenceAlignmentFinding, PreferenceRule, PreferenceStatus,
+    PreferenceTension, PreventionLayer, PromotionProposal, ProposalPayload, RationaleText,
+    RequirementTag, RetirementGateStatus, RuleId, SignalBody, SignalEvent, SignalEventParams,
+    SignalLog, SignalSource, SignalSummary, WeaknessCluster, WorkStratum,
+    format_backtest_summary_text,
 };
 use symbiote_event_log::EventId;
-use symbiote_runtime::encode_babl_signal_record;
+use symbiote_runtime::{
+    ManualClock, ManualDrainWait, ManualTempIdPort, SystemClock, encode_babl_signal_record,
+};
 
 static SCENARIO_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -517,7 +529,603 @@ fn babl_19_decide_records_validated_rulings_and_fails_closed() -> Result<(), Str
         serde_json::from_str(golden_raw).map_err(|e| format!("decode golden decide: {e}"))?;
     assert_eq!(parsed, golden);
 
-    let _ = (format_babl_f_report, format_babl_f_propose, format_babl_f_decide, OutputFormat::Json);
+    let _ = (
+        format_babl_f_report,
+        format_babl_f_propose,
+        format_babl_f_decide,
+        format_babl_f_backtest,
+        OutputFormat::Json,
+    );
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+const FIXED_PARENT_OID: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoldenBacktestV1 {
+    format_version: u8,
+    subcommand: String,
+    signal_log: String,
+    event_id: String,
+    fix_commit: String,
+    parent_commit: String,
+    detector_kind: CandidateDetectorKind,
+    candidate: String,
+    rule_id: RuleId,
+    pre_fix_caught: bool,
+    pre_fix_witness: Option<String>,
+    post_fix_false_positives: u32,
+    verdict: BacktestVerdict,
+    footprint: MaintenanceFootprint,
+    cleaned_worktrees: u32,
+    burndown: BurndownReport,
+    event: SignalEvent,
+}
+
+fn run_real_git(repo_dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut runner = StdProcessRunner::with_clock(SystemClock::new());
+    let mut full = vec!["-C".to_owned(), repo_dir.to_string_lossy().into_owned()];
+    full.extend(args.iter().map(|s| (*s).to_owned()));
+    let spec = CommandSpec {
+        program: ProgramName::try_new("git".to_owned()).map_err(|e| e.to_string())?,
+        args: CommandArgs::try_new(full).map_err(|e| e.to_string())?,
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    };
+    let out = runner
+        .run_with_timeout(&spec, CliTimeoutSecs::const_new::<30>())
+        .map_err(|e| e.to_string())?;
+    if !out.exit.is_success() {
+        return Err(format!("git {:?} failed: {}", args, out.stderr));
+    }
+    Ok(out.stdout.trim_ascii().to_owned())
+}
+
+fn init_bug_and_fix_git_repo(repo_dir: &Path) -> Result<(GitOid, GitOid), String> {
+    fs::create_dir_all(repo_dir.join("src")).map_err(|e| e.to_string())?;
+    drop(run_real_git(repo_dir, &["init", "-b", "main"])?);
+    drop(run_real_git(repo_dir, &["config", "user.name", "Symbiote Test"])?);
+    drop(run_real_git(repo_dir, &["config", "user.email", "test@example.com"])?);
+
+    // Commit 1 (pre-fix parent): introduces `.unwrap()` bug.
+    fs::write(repo_dir.join("src/lib.rs"), "pub fn bad() -> i32 { Some(1).unwrap() }\n")
+        .map_err(|e| e.to_string())?;
+    drop(run_real_git(repo_dir, &["add", "src/lib.rs"])?);
+    drop(run_real_git(repo_dir, &["commit", "-m", "Add buggy implementation"])?);
+    let parent_oid = GitOid::try_new(run_real_git(repo_dir, &["rev-parse", "HEAD"])?)
+        .map_err(|e| e.to_string())?;
+
+    // Commit 2 (fix commit): eliminates `.unwrap()`.
+    fs::write(repo_dir.join("src/lib.rs"), "pub fn good() -> Option<i32> { Some(1) }\n")
+        .map_err(|e| e.to_string())?;
+    drop(run_real_git(repo_dir, &["add", "src/lib.rs"])?);
+    drop(run_real_git(repo_dir, &["commit", "-m", "Fix unwrap call"])?);
+    let fix_oid = GitOid::try_new(run_real_git(repo_dir, &["rev-parse", "HEAD"])?)
+        .map_err(|e| e.to_string())?;
+
+    Ok((parent_oid, fix_oid))
+}
+
+struct RealGitInspectingRunner {
+    git_runner: StdProcessRunner<SystemClock>,
+    clock: Arc<ManualClock>,
+    detector_calls: usize,
+    dag_chart_calls: Vec<Vec<String>>,
+    fail_detector_io: bool,
+    apply_autofix_edit: bool,
+}
+
+impl RealGitInspectingRunner {
+    fn new(clock: Arc<ManualClock>) -> Self {
+        Self {
+            git_runner: StdProcessRunner::with_clock(SystemClock::new()),
+            clock,
+            detector_calls: 0,
+            dag_chart_calls: Vec::new(),
+            fail_detector_io: false,
+            apply_autofix_edit: false,
+        }
+    }
+}
+
+impl ProcessRunner for RealGitInspectingRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        if spec.program.as_str() == "dag-chart" {
+            self.dag_chart_calls.push(spec.args.as_slice().to_vec());
+            return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "queued\n", ""));
+        }
+        self.git_runner.run(spec)
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<ProcessOutput, ProcessError> {
+        if spec.program.as_str() == "dag-chart" {
+            self.dag_chart_calls.push(spec.args.as_slice().to_vec());
+            return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "queued\n", ""));
+        }
+        self.git_runner.run_with_timeout(spec, timeout)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        _env_policy: &ChildEnvPolicy,
+        _timeout: Option<CliTimeoutSecs>,
+        _budget_ms: Option<u64>,
+        _cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        if self.fail_detector_io {
+            return Err(ProcessFailure::from_error(ProcessError::IoFailed(
+                "injected detector failure".to_owned(),
+            )));
+        }
+        let is_autofix = spec.args.as_slice().iter().any(|a| a == "--fix" || a == "--update-all");
+        if is_autofix {
+            if self.apply_autofix_edit
+                && let Some(wd) = &spec.working_dir
+            {
+                let lib_rs = Path::new(wd.as_str()).join("src/lib.rs");
+                drop(fs::write(lib_rs, "// autofixed\npub fn good() -> Option<i32> { Some(1) }\n"));
+            }
+            return Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "autofix ok\n", "")));
+        }
+
+        self.detector_calls += 1;
+        let step_ms = if self.detector_calls % 2 == 1 { 25 } else { 15 };
+        let _ = self.clock.advance_millis(step_ms);
+
+        let src = spec
+            .working_dir
+            .as_ref()
+            .and_then(|wd| fs::read_to_string(Path::new(wd.as_str()).join("src/lib.rs")).ok())
+            .unwrap_or_default();
+        if src.contains(".unwrap()") {
+            let code = ExitCode::new(1);
+            Ok(Some(ProcessOutput::new(
+                ProcessExit::Exited(code),
+                "",
+                "src/lib.rs:1: error: clippy::unwrap_used\n",
+            )))
+        } else {
+            Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "ok\n", "")))
+        }
+    }
+}
+
+fn normalize_backtest_for_golden(
+    parsed: &mut GoldenBacktestV1,
+    tag_str: &str,
+) -> Result<(), String> {
+    let fixed_oid = GitOid::try_new(FIXED_COMMIT_OID).map_err(|e| e.to_string())?;
+    let fixed_summary = format_backtest_summary_text(
+        parsed.detector_kind,
+        &parsed.rule_id,
+        &fixed_oid,
+        parsed.pre_fix_caught,
+        parsed.post_fix_false_positives,
+        parsed.footprint,
+    );
+    "signals.jsonl".clone_into(&mut parsed.signal_log);
+    FIXED_COMMIT_OID.clone_into(&mut parsed.fix_commit);
+    FIXED_PARENT_OID.clone_into(&mut parsed.parent_commit);
+    "15:1".clone_into(&mut parsed.event_id);
+    let krate = CrateName::try_new("symbiote-babl".to_owned()).map_err(|e| e.to_string())?;
+    let tag = RequirementTag::parse(tag_str).map_err(|e| e.to_string())?;
+    parsed.event = symbiote_babl::build_backtest_signal_event(symbiote_babl::BacktestEventParams {
+        fix_commit: fixed_oid,
+        detector_kind: parsed.detector_kind,
+        rule_id: parsed.rule_id.clone(),
+        stratum: WorkStratum::L2,
+        pre_fix_caught: parsed.pre_fix_caught,
+        post_fix_false_positives: parsed.post_fix_false_positives,
+        summary: SignalSummary::try_new(fixed_summary).map_err(|e| e.to_string())?,
+        affected_crates: AffectedCrates::try_new(vec![krate]).map_err(|e| e.to_string())?,
+        linked_tags: LinkedTags::try_new(vec![tag]).map_err(|e| e.to_string())?,
+        causal_parents: CausalParents::empty(),
+    });
+    Ok(())
+}
+
+struct BacktestFixturePaths<'a> {
+    repo_dir: &'a Path,
+    scratch_dir: &'a Path,
+    log_file: &'a Path,
+}
+
+fn assert_other_detector_kinds_and_cleanup_on_error(
+    paths: &BacktestFixturePaths<'_>,
+    fix_oid: &GitOid,
+    primary_cmd: &symbiote::CliCommand,
+    clock: &Arc<ManualClock>,
+    temp_id: &ManualTempIdPort,
+    drain: &ManualDrainWait,
+) -> Result<(), String> {
+    for (kind, spec) in [
+        ("ast-grep-rule", "$X.unwrap()"),
+        ("xtask-verify-check", "verify"),
+        ("generator-improvement", "babl_20"),
+    ] {
+        let k_cmd = parse_cli_args([
+            "babl-f",
+            "backtest",
+            "--fix",
+            fix_oid.as_str(),
+            "--candidate",
+            spec,
+            "--kind",
+            kind,
+            "--repo",
+            &paths.repo_dir.to_string_lossy(),
+            "--scratch-dir",
+            &paths.scratch_dir.to_string_lossy(),
+            "--signal-log",
+            &paths.log_file.to_string_lossy(),
+        ])
+        .map_err(|e| e.to_string())?;
+        let text_out = execute_command_with_ports(
+            &k_cmd,
+            RealGitInspectingRunner::new(Arc::clone(clock)),
+            |_| None,
+            clock.as_ref(),
+            temp_id,
+            drain,
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(text_out.contains("Symbiote babl-f Historical Backtest"));
+    }
+
+    let mut failing_runner = RealGitInspectingRunner::new(Arc::clone(clock));
+    failing_runner.fail_detector_io = true;
+    assert!(
+        execute_command_with_ports(
+            primary_cmd,
+            failing_runner,
+            |_| None,
+            clock.as_ref(),
+            temp_id,
+            drain,
+        )
+        .is_err()
+    );
+    let after_err: Vec<_> =
+        fs::read_dir(paths.scratch_dir).map_err(|e| e.to_string())?.flatten().collect();
+    assert_eq!(after_err.len(), 0);
+    Ok(())
+}
+
+/// `@BABL-21`: Running `sym babl-f backtest` against a real temporary Git repository
+/// pins detached worktrees at `<fix-commit>~1` and `<fix-commit>`, evaluates all four
+/// detector kinds, removes scratch worktrees even on error, keeps `main` untouched,
+/// durably logs a V1 `ToolCandidateBacktested` event, and matches the V1 golden fixture.
+#[test]
+fn babl_21_backtest_real_git_worktree_lifecycle_and_golden_fixture() -> Result<(), String> {
+    let dir = fresh_scenario_dir("babl-21-backtest");
+    let repo_dir = dir.join("repo");
+    let scratch_dir = dir.join("scratch");
+    let log_file = dir.join("signals.jsonl");
+    let (parent_oid, fix_oid) = init_bug_and_fix_git_repo(&repo_dir)?;
+
+    let active_wip = repo_dir.join("active-wip.txt");
+    fs::write(&active_wip, "untouched-wip").map_err(|e| e.to_string())?;
+
+    let clock = Arc::new(ManualClock::new());
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(21).ok_or("nz")?);
+    let drain = ManualDrainWait::new(Arc::clone(&clock));
+
+    let cmd = parse_cli_args([
+        "babl-f",
+        "backtest",
+        "--fix",
+        fix_oid.as_str(),
+        "--candidate",
+        "clippy::unwrap_used",
+        "--kind",
+        "clippy-config",
+        "--rule-id",
+        "clippy:unwrap-used",
+        "--repo",
+        &repo_dir.to_string_lossy(),
+        "--scratch-dir",
+        &scratch_dir.to_string_lossy(),
+        "--signal-log",
+        &log_file.to_string_lossy(),
+        "--crate",
+        "symbiote-babl",
+        "--tag",
+        "@BABL-21",
+        "--json",
+    ])
+    .map_err(|e| e.to_string())?;
+
+    let json_out = execute_command_with_ports(
+        &cmd,
+        RealGitInspectingRunner::new(Arc::clone(&clock)),
+        |_| None,
+        clock.as_ref(),
+        &temp_id,
+        &drain,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut parsed: GoldenBacktestV1 =
+        serde_json::from_str(&json_out).map_err(|e| format!("decode backtest: {e}"))?;
+    assert_eq!(parsed.format_version, 1);
+    assert_eq!(parsed.subcommand, "backtest");
+    assert_eq!(parsed.fix_commit, fix_oid.as_str());
+    assert_eq!(parsed.parent_commit, parent_oid.as_str());
+    assert!(parsed.pre_fix_caught);
+    assert_eq!(parsed.post_fix_false_positives, 0);
+    assert_eq!(parsed.verdict, BacktestVerdict::CleanCatch);
+    assert_eq!(parsed.cleaned_worktrees, 2);
+    assert_eq!(parsed.burndown.mode, BurndownMode::Disabled);
+    assert_eq!(parsed.burndown.gate_status, BurndownGateStatus::Disabled);
+
+    let remaining: Vec<_> =
+        fs::read_dir(&scratch_dir).map_err(|e| e.to_string())?.flatten().collect();
+    assert_eq!(remaining.len(), 0);
+    assert_eq!(fs::read_to_string(&active_wip).map_err(|e| e.to_string())?, "untouched-wip");
+    assert_eq!(run_real_git(&repo_dir, &["rev-parse", "main"])?, fix_oid.as_str());
+
+    let (replayed, _) =
+        decode_babl_f_signal_log_str(&fs::read_to_string(&log_file).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(replayed.len(), 1);
+
+    normalize_backtest_for_golden(&mut parsed, "@BABL-21")?;
+    let golden: GoldenBacktestV1 =
+        serde_json::from_str(include_str!("../fixtures/babl_f_backtest_v1.json"))
+            .map_err(|e| format!("decode golden backtest: {e}"))?;
+    assert_eq!(parsed, golden);
+    let rt_val: Value =
+        serde_json::from_str(&serde_json::to_string(&golden).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(rt_val["format_version"], 1);
+
+    let paths = BacktestFixturePaths {
+        repo_dir: &repo_dir,
+        scratch_dir: &scratch_dir,
+        log_file: &log_file,
+    };
+    assert_other_detector_kinds_and_cleanup_on_error(
+        &paths, &fix_oid, &cmd, &clock, &temp_id, &drain,
+    )?;
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+fn write_proposed_and_ratified_log(path: &Path, commit: &GitOid) -> Result<(), String> {
+    let mut log = SignalLog::with_defaults();
+    let mut lines = Vec::new();
+    let p_unrat_id = EventId::try_new(13, 1).map_err(|e| format!("{e:?}"))?;
+    let p_rat_id = EventId::try_new(13, 2).map_err(|e| format!("{e:?}"))?;
+    let r_rat_id = EventId::try_new(14, 1).map_err(|e| format!("{e:?}"))?;
+
+    for (id, rule_name) in [(p_unrat_id, "clippy:unratified"), (p_rat_id, "clippy:unwrap-used")] {
+        let payload = ProposalPayload::try_new(
+            RuleId::try_new(rule_name.to_owned()).map_err(|e| e.to_string())?,
+            PreventionLayer::DeterministicTool,
+            None,
+            SignalSummary::try_new(format!("propose {rule_name}")).map_err(|e| e.to_string())?,
+            RationaleText::try_new("ban panics".to_owned()).map_err(|e| e.to_string())?,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Proposed,
+            commit_oid: commit.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Proposal(payload),
+        })
+        .map_err(|e| e.to_string())?;
+        let acc = log.admit(id, ev).map_err(|e| format!("{e:?}"))?;
+        lines.push(encode_babl_signal_record(&acc));
+    }
+
+    let ruling = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::HumanRuling,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Accepted,
+        commit_oid: commit.clone(),
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::try_new(vec![p_rat_id]).map_err(|e| e.to_string())?,
+        body: SignalBody::HumanRuling(HumanRulingPayload {
+            target_event: p_rat_id,
+            verdict: HumanVerdict::Accepted,
+            rationale: RationaleText::try_new("ratified".to_owned()).map_err(|e| e.to_string())?,
+            trade_off: None,
+        }),
+    })
+    .map_err(|e| e.to_string())?;
+    let acc_r = log.admit(r_rat_id, ruling).map_err(|e| format!("{e:?}"))?;
+    lines.push(encode_babl_signal_record(&acc_r));
+    fs::write(path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())
+}
+
+fn assert_burndown_refusals_and_queue(
+    paths: &BacktestFixturePaths<'_>,
+    fix_oid: &GitOid,
+    initial_log: &str,
+    clock: &Arc<ManualClock>,
+    temp_id: &ManualTempIdPort,
+    drain: &ManualDrainWait,
+) -> Result<(), String> {
+    for (rule_id, mode, extra) in [
+        ("clippy:unratified", "queue-plan-task", Vec::<&str>::new()),
+        ("clippy:unwrap-used", "draft-branch", vec!["--draft-branch", "main"]),
+    ] {
+        let mut argv = vec![
+            "babl-f",
+            "backtest",
+            "--fix",
+            fix_oid.as_str(),
+            "--candidate",
+            "clippy::unwrap_used",
+            "--rule-id",
+            rule_id,
+            "--repo",
+            paths.repo_dir.to_str().ok_or("utf8")?,
+            "--scratch-dir",
+            paths.scratch_dir.to_str().ok_or("utf8")?,
+            "--signal-log",
+            paths.log_file.to_str().ok_or("utf8")?,
+            "--burndown",
+            mode,
+        ];
+        argv.extend(extra);
+        let cmd = parse_cli_args(argv).map_err(|e| e.to_string())?;
+        assert!(
+            execute_command_with_ports(
+                &cmd,
+                RealGitInspectingRunner::new(Arc::clone(clock)),
+                |_| None,
+                clock.as_ref(),
+                temp_id,
+                drain,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(paths.log_file).map_err(|e| e.to_string())?, initial_log);
+    }
+
+    let queue_cmd = parse_cli_args([
+        "babl-f",
+        "backtest",
+        "--fix",
+        fix_oid.as_str(),
+        "--candidate",
+        "clippy::unwrap_used",
+        "--rule-id",
+        "clippy:unwrap-used",
+        "--repo",
+        &paths.repo_dir.to_string_lossy(),
+        "--scratch-dir",
+        &paths.scratch_dir.to_string_lossy(),
+        "--signal-log",
+        &paths.log_file.to_string_lossy(),
+        "--burndown",
+        "queue-plan-task",
+        "--plan-file",
+        "plan.yaml",
+        "--json",
+    ])
+    .map_err(|e| e.to_string())?;
+    let queue_json = execute_command_with_ports(
+        &queue_cmd,
+        RealGitInspectingRunner::new(Arc::clone(clock)),
+        |_| None,
+        clock.as_ref(),
+        temp_id,
+        drain,
+    )
+    .map_err(|e| e.to_string())?;
+    let queue_parsed: GoldenBacktestV1 =
+        serde_json::from_str(&queue_json).map_err(|e| format!("decode queue: {e}"))?;
+    assert_eq!(queue_parsed.burndown.mode, BurndownMode::QueuePlanTask);
+    assert_eq!(queue_parsed.burndown.gate_status, BurndownGateStatus::Permitted);
+    assert_eq!(
+        queue_parsed.burndown.queued_task_id.as_deref(),
+        Some("T-BURNDOWN-CLIPPY-UNWRAP-USED")
+    );
+    Ok(())
+}
+
+/// `@BABL-22`: Opt-in sandboxed burn-down fails closed on unratified rules and
+/// protected base branches without mutating the repository, plan, or signal log,
+/// and executes tracked `QueuePlanTask` and isolated `DraftBranch` autofixes only
+/// for ratified rules without ever mutating `main`, matching the V1 golden fixture.
+#[test]
+fn babl_22_sandboxed_burndown_gating_and_isolated_draft_branch_golden() -> Result<(), String> {
+    let dir = fresh_scenario_dir("babl-22-burndown");
+    let repo_dir = dir.join("repo");
+    let scratch_dir = dir.join("scratch");
+    let log_file = dir.join("signals.jsonl");
+    let (_, fix_oid) = init_bug_and_fix_git_repo(&repo_dir)?;
+    write_proposed_and_ratified_log(&log_file, &fix_oid)?;
+    let initial_log = fs::read_to_string(&log_file).map_err(|e| e.to_string())?;
+
+    let clock = Arc::new(ManualClock::new());
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(22).ok_or("nz")?);
+    let drain = ManualDrainWait::new(Arc::clone(&clock));
+
+    let paths = BacktestFixturePaths {
+        repo_dir: &repo_dir,
+        scratch_dir: &scratch_dir,
+        log_file: &log_file,
+    };
+    assert_burndown_refusals_and_queue(&paths, &fix_oid, &initial_log, &clock, &temp_id, &drain)?;
+
+    let draft_cmd = parse_cli_args([
+        "babl-f",
+        "backtest",
+        "--fix",
+        fix_oid.as_str(),
+        "--candidate",
+        "clippy::unwrap_used",
+        "--kind",
+        "clippy-config",
+        "--rule-id",
+        "clippy:unwrap-used",
+        "--repo",
+        &repo_dir.to_string_lossy(),
+        "--scratch-dir",
+        &scratch_dir.to_string_lossy(),
+        "--signal-log",
+        &log_file.to_string_lossy(),
+        "--crate",
+        "symbiote-babl",
+        "--tag",
+        "@BABL-22",
+        "--burndown",
+        "draft-branch",
+        "--draft-branch",
+        "draft/burndown-unwrap",
+        "--autofix-tool",
+        "clippy-fix",
+        "--json",
+    ])
+    .map_err(|e| e.to_string())?;
+    let mut draft_runner = RealGitInspectingRunner::new(Arc::clone(&clock));
+    draft_runner.apply_autofix_edit = true;
+    let draft_json = execute_command_with_ports(
+        &draft_cmd,
+        draft_runner,
+        |_| None,
+        clock.as_ref(),
+        &temp_id,
+        &drain,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut parsed: GoldenBacktestV1 =
+        serde_json::from_str(&draft_json).map_err(|e| format!("decode draft: {e}"))?;
+    assert_eq!(parsed.cleaned_worktrees, 3);
+    assert_eq!(parsed.burndown.draft_branch.as_deref(), Some("draft/burndown-unwrap"));
+    assert_eq!(parsed.burndown.changed_files, vec!["src/lib.rs".to_owned()]);
+
+    assert_eq!(run_real_git(&repo_dir, &["rev-parse", "main"])?, fix_oid.as_str());
+    let draft_tip = run_real_git(&repo_dir, &["rev-parse", "draft/burndown-unwrap"])?;
+    assert_ne!(draft_tip, fix_oid.as_str());
+    let remaining: Vec<_> =
+        fs::read_dir(&scratch_dir).map_err(|e| e.to_string())?.flatten().collect();
+    assert_eq!(remaining.len(), 0);
+
+    normalize_backtest_for_golden(&mut parsed, "@BABL-22")?;
+    let golden: GoldenBacktestV1 =
+        serde_json::from_str(include_str!("../fixtures/babl_f_backtest_burndown_v1.json"))
+            .map_err(|e| format!("decode golden burndown: {e}"))?;
+    assert_eq!(parsed, golden);
+
     drop(fs::remove_dir_all(&dir));
     Ok(())
 }

@@ -1,0 +1,58 @@
+{
+  "format_version": 1,
+  "subcommand": "backtest",
+  "signal_log": "signals.jsonl",
+  "event_id": "15:1",
+  "fix_commit": "0123456789abcdef0123456789abcdef01234567",
+  "parent_commit": "fedcba9876543210fedcba9876543210fedcba98",
+  "detector_kind": "clippy_config",
+  "candidate": "clippy::unwrap_used",
+  "rule_id": "clippy:unwrap-used",
+  "pre_fix_caught": true,
+  "pre_fix_witness": "src/lib.rs:1: error: clippy::unwrap_used",
+  "post_fix_false_positives": 0,
+  "verdict": "clean_catch",
+  "footprint": {
+    "spec_lines": 1,
+    "spec_bytes": 19,
+    "pre_fix_runtime_ms": 25,
+    "post_fix_runtime_ms": 15,
+    "external_dependencies": 0
+  },
+  "cleaned_worktrees": 3,
+  "burndown": {
+    "mode": "draft_branch",
+    "gate_status": "permitted",
+    "autofix_tool": "clippy_fix",
+    "draft_branch": "draft/burndown-unwrap",
+    "changed_files": [
+      "src/lib.rs"
+    ]
+  },
+  "event": {
+    "format_version": 1,
+    "source": "static_verify",
+    "stratum": "L2",
+    "status": "observed",
+    "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+    "affected_crates": [
+      "symbiote-babl"
+    ],
+    "linked_tags": [
+      "@BABL-22"
+    ],
+    "causal_parents": [],
+    "body": {
+      "kind": "observation",
+      "summary": "ToolCandidateBacktested: kind=clippy_config rule=clippy:unwrap-used fix=0123456789ab verdict=clean_catch fp=0 lines=1 bytes=19 ms=40",
+      "target_layer": "deterministic_tool",
+      "witness": {
+        "witness_kind": "historical_backtest",
+        "fix_commit": "0123456789abcdef0123456789abcdef01234567",
+        "pre_fix_caught": true,
+        "post_fix_false_positives": 0,
+        "detector_rule": "clippy:unwrap-used"
+      }
+    }
+  }
+}

@@ -1,32 +1,38 @@
+use core::num::NonZeroU32;
 use core::str::FromStr as _;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::prelude::*;
+use symbiote_adapter_cli::{CliTimeoutSecs, FakeProcessRunner, ProcessExit, ProcessOutput};
 use symbiote_babl::{
-    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict,
-    LinkedTags, MutationExitCheck, ObservationPayload, PreferenceStatus, PreferenceTension,
-    PreventionLayer, RationaleText, RequirementTag, RetirementGateStatus, RuleId, SignalBody,
-    SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
-    plan_promotions,
+    AffectedCrates, BurndownMode, CandidateDetectorKind, CandidateSpec, CausalParents, ClaimStatus,
+    CrateName, FormatVersion, GitOid, HumanVerdict, LinkedTags, MutationExitCheck,
+    ObservationPayload, PreferenceStatus, PreferenceTension, PreventionLayer, RationaleText,
+    RequirementTag, RetirementGateStatus, RuleId, SignalBody, SignalEvent, SignalEventParams,
+    SignalLog, SignalSource, SignalSummary, WorkStratum, plan_promotions,
 };
 use symbiote_event_log::{EventCapacity, EventId};
-use symbiote_runtime::{BablSignalLogRecord, FALLBACK_COMMIT_OID_HEX, encode_babl_signal_record};
+use symbiote_runtime::{
+    BablSignalLogRecord, FALLBACK_COMMIT_OID_HEX, ManualClock, ManualTempIdPort,
+    encode_babl_signal_record,
+};
 use verin::ClosedSet as _;
 
 use super::{
-    BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, BABLF_HUMAN_RULING_PRODUCER_ID,
-    BABLF_PROPOSAL_PRODUCER_ID, BablFCommand, BablFDecideOptions, BablFOutput,
-    BablFPreferenceCounts, BablFProposeOptions, BablFRecordMode, BablFReportOptions,
+    BABLF_BACKTEST_PRODUCER_ID, BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID,
+    BABLF_HUMAN_RULING_PRODUCER_ID, BABLF_PROPOSAL_PRODUCER_ID, BablFCommand, BablFDecideOptions,
+    BablFOutput, BablFPreferenceCounts, BablFProposeOptions, BablFRecordMode, BablFReportOptions,
     BablFSubcommand, BablFTradeOffInput, ProducerHeads, admit_and_encode_proposal_event,
-    append_line_durably, decode_babl_f_signal_log_str, decode_signal_line, execute_babl_f,
-    execute_babl_f_decide, execute_babl_f_propose, execute_babl_f_propose_with_fallback,
-    execute_babl_f_report, next_producer_event_id, parse_babl_f_preferences_markdown,
+    append_line_durably, decode_babl_f_signal_log_str, decode_signal_line, execute_babl_f_decide,
+    execute_babl_f_propose, execute_babl_f_propose_with_fallback, execute_babl_f_report,
+    execute_babl_f_with_ports, next_producer_event_id, parse_babl_f_preferences_markdown,
     parse_event_id_arg, parse_human_verdict_arg, resolve_propose_commit_oid,
 };
+use crate::backtest::{BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS};
 use crate::cli::OutputFormat;
 use crate::review::{PreferencesPath, SignalLogPath};
-use crate::watch::SignalLogRecord as WatchSignalLogRecord;
+use crate::watch::{SignalLogRecord as WatchSignalLogRecord, WatchRepoPath, WatchScratchDir};
 
 static PROP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -99,9 +105,10 @@ mod babl_f_props {
                 prop_assert_eq!(BablFSubcommand::from_str(sub.as_str()), Ok(sub));
                 prop_assert_eq!(sub.to_string(), sub.as_str());
             }
-            prop_assert_eq!(BablFSubcommand::verus_from_index(3), None);
+            prop_assert_eq!(BablFSubcommand::verus_from_index(4), None);
             prop_assert_eq!(BablFSubcommand::verus_parse_bytes(b"bad"), None);
             prop_assert!(BablFSubcommand::parse("bad").is_err());
+            prop_assert_eq!(BABLF_BACKTEST_PRODUCER_ID, 15);
 
             prop_assert_eq!(BablFRecordMode::default(), BablFRecordMode::DryRun);
             prop_assert!(!BablFRecordMode::DryRun.writes_to_log());
@@ -338,13 +345,19 @@ mod babl_f_props {
                         PreferencesPath::try_new(pref_file.to_string_lossy().into_owned()),
                     )
                 {
+                    let clock = ManualClock::new();
+                    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+                    let mut runner = FakeProcessRunner::new();
                     let rep_cmd = BablFCommand::Report(BablFReportOptions {
                         signal_log: log_path.clone(),
                         preferences: Some(pref_path.clone()),
                         format,
                     });
                     prop_assert_eq!(rep_cmd.format(), format);
-                    let rep_ok = matches!(execute_babl_f(&rep_cmd), Ok(BablFOutput::Report(_)));
+                    let rep_ok = matches!(
+                        execute_babl_f_with_ports(&rep_cmd, &mut runner, &clock, &temp_id),
+                        Ok(BablFOutput::Report(_))
+                    );
                     prop_assert!(rep_ok);
 
                     let dry_cmd = BablFCommand::Propose(BablFProposeOptions {
@@ -355,7 +368,10 @@ mod babl_f_props {
                         format,
                     });
                     prop_assert_eq!(dry_cmd.format(), format);
-                    let dry_ok = matches!(execute_babl_f(&dry_cmd), Ok(BablFOutput::Propose(_)));
+                    let dry_ok = matches!(
+                        execute_babl_f_with_ports(&dry_cmd, &mut runner, &clock, &temp_id),
+                        Ok(BablFOutput::Propose(_))
+                    );
                     prop_assert!(dry_ok);
 
                     let rec_cmd = BablFCommand::Propose(BablFProposeOptions {
@@ -365,11 +381,52 @@ mod babl_f_props {
                         record_mode: BablFRecordMode::AppendToLog,
                         format,
                     });
-                    let rec_res = execute_babl_f(&rec_cmd);
+                    let rec_res = execute_babl_f_with_ports(&rec_cmd, &mut runner, &clock, &temp_id);
                     prop_assert!(rec_res.is_ok());
                     // Second call skips already-recorded proposals
-                    let rec_dup = execute_babl_f(&rec_cmd);
+                    let rec_dup = execute_babl_f_with_ports(&rec_cmd, &mut runner, &clock, &temp_id);
                     prop_assert!(rec_dup.is_ok());
+
+                    if let (Ok(bt_sig), Ok(bt_cand), Ok(bt_repo), Ok(bt_sc)) = (
+                        SignalLogPath::try_new(dir.join("bt.jsonl").to_string_lossy().into_owned()),
+                        CandidateSpec::try_new("clippy::unwrap_used".to_owned()),
+                        WatchRepoPath::try_new(dir.to_string_lossy().into_owned()),
+                        WatchScratchDir::try_new(dir.join("sc").to_string_lossy().into_owned()),
+                    ) {
+                        let bt_cmd = BablFCommand::Backtest(Box::new(BablFBacktestOptions {
+                            fix_commit: oid.clone(),
+                            candidate: bt_cand,
+                            detector_kind: CandidateDetectorKind::ClippyConfig,
+                            rule_id: None,
+                            repo_path: bt_repo,
+                            scratch_dir: Some(bt_sc),
+                            signal_log: bt_sig,
+                            timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                            stratum: WorkStratum::L2,
+                            affected_crates: AffectedCrates::empty(),
+                            linked_tags: LinkedTags::empty(),
+                            burndown_mode: BurndownMode::Disabled,
+                            plan_file: None,
+                            draft_branch: None,
+                            autofix_tool: None,
+                            format,
+                        }));
+                        prop_assert_eq!(bt_cmd.format(), format);
+                        let mut bt_runner = FakeProcessRunner::new();
+                        bt_runner.push_output(ProcessOutput::new(
+                            ProcessExit::SUCCESS,
+                            "1111111111111111111111111111111111111111",
+                            "",
+                        ));
+                        for _ in 0..8 {
+                            bt_runner.push_output(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
+                        }
+                        let bt_ok = matches!(
+                            execute_babl_f_with_ports(&bt_cmd, &mut bt_runner, &clock, &temp_id),
+                            Ok(BablFOutput::Backtest(_))
+                        );
+                        prop_assert!(bt_ok);
+                    }
 
                     if let Ok(BablFOutput::Propose(p_out)) = rec_res
                         && let Some(&target_id) = p_out.recorded_event_ids.first()
@@ -404,7 +461,7 @@ mod babl_f_props {
                         }));
                         prop_assert_eq!(dec_cmd.format(), format);
                         let dec_ok = matches!(
-                            execute_babl_f(&dec_cmd),
+                            execute_babl_f_with_ports(&dec_cmd, &mut runner, &clock, &temp_id),
                             Ok(BablFOutput::Decide(ref d))
                                 if d.retirement_gate_status == Some(RetirementGateStatus::Satisfied)
                         );

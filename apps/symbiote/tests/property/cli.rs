@@ -1320,11 +1320,91 @@ mod complete_cli_surface {
                 "--retired-layer",
                 "--mutants-tested",
                 "--mutants-killed",
+                "--fix",
+                "--candidate",
+                "--kind",
+                "--rule-id",
+                "--timeout-secs",
+                "--crate",
+                "--tag",
+                "--burndown",
+                "--plan-file",
+                "--draft-branch",
+                "--autofix-tool",
             ] {
                 prop_assert_eq!(
                     requested_output_format_os(["babl-f", "decide", flag, "--json"]),
                     OutputFormat::Json
                 );
+            }
+
+            // Cover babl-f backtest CLI parsing, defaults, value parsers, and flag conflicts
+            let fix = "0123456789abcdef0123456789abcdef01234567";
+            prop_assert!(parse_cli_args([
+                "babl-f", "backtest", "--fix", fix, "--candidate", "clippy::unwrap_used",
+                "--signal-log", "s.jsonl",
+            ]).is_ok());
+            prop_assert!(parse_cli_args([
+                "babl-f", "backtest", "--fix", fix, "--candidate", "clippy::unwrap_used",
+                "--kind", "xtask-verify-check", "--rule-id", "rule:u", "--repo", "/tmp/r",
+                "--scratch-dir", "/tmp/sc", "--signal-log", "s.jsonl", "--timeout-secs", "90",
+                "--stratum", "L3", "--crate", "symbiote-babl", "--tag", "@BABL-21",
+                "--burndown", "queue-plan-task", "--plan-file", "plan.yaml", "--json",
+            ]).is_ok());
+            prop_assert!(parse_cli_args([
+                "babl-f", "backtest", "--fix", fix, "--candidate", "r.yml",
+                "--kind", "ast-grep-rule", "--signal-log", "s.jsonl",
+                "--burndown", "draft-branch", "--draft-branch", "draft/x",
+                "--autofix-tool", "ast-grep-rewrite",
+            ]).is_ok());
+            prop_assert_eq!(
+                parse_cli_args([
+                    "babl-f", "backtest", "--fix", fix, "--candidate", "c",
+                    "--signal-log", "s.jsonl", "--plan-file", "plan.yaml",
+                ]),
+                Err(CliParseError::ConflictingFlags { first: "--plan-file", second: "--burndown" })
+            );
+            prop_assert_eq!(
+                parse_cli_args([
+                    "babl-f", "backtest", "--fix", fix, "--candidate", "c",
+                    "--signal-log", "s.jsonl", "--draft-branch", "draft/x",
+                ]),
+                Err(CliParseError::ConflictingFlags { first: "--draft-branch", second: "--burndown" })
+            );
+            prop_assert_eq!(
+                parse_cli_args([
+                    "babl-f", "backtest", "--fix", fix, "--candidate", "c",
+                    "--signal-log", "s.jsonl", "--autofix-tool", "clippy-fix",
+                ]),
+                Err(CliParseError::ConflictingFlags { first: "--autofix-tool", second: "--burndown" })
+            );
+            prop_assert_eq!(
+                parse_cli_args([
+                    "babl-f", "backtest", "--fix", fix, "--candidate", "c",
+                    "--signal-log", "s.jsonl", "--burndown", "draft-branch",
+                ]),
+                Err(CliParseError::MissingRequiredFlag("--draft-branch"))
+            );
+            for bad_argv in [
+                vec!["babl-f", "backtest", "--fix", "bad", "--candidate", "c", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", " ", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", "c", "--kind", "bad", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", "c", "--rule-id", " ", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", "c", "--timeout-secs", "0", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", "c", "--crate", "BadCrate", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", "c", "--crate", "symbiote-babl", "--crate", "symbiote-babl", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", "c", "--tag", "bad", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", "c", "--tag", "@BABL-21", "--tag", "@BABL-21", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", "c", "--burndown", "bad", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", "c", "--burndown", "queue-plan-task", "--plan-file", " ", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", "c", "--burndown", "draft-branch", "--draft-branch", " ", "--signal-log", "s.jsonl"],
+                vec!["babl-f", "backtest", "--fix", fix, "--candidate", "c", "--burndown", "draft-branch", "--draft-branch", "draft/x", "--autofix-tool", "bad", "--signal-log", "s.jsonl"],
+            ] {
+                let is_invalid = matches!(
+                    parse_cli_args(bad_argv),
+                    Err(CliParseError::InvalidFlagValue { .. })
+                );
+                prop_assert!(is_invalid);
             }
         }
     }

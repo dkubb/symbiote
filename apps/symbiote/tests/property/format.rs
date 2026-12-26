@@ -1219,6 +1219,73 @@ mod complete_text_and_json_formatters {
                         super::super::format_babl_f_output(&dec_out, OutputFormat::Json)
                             .contains("\"subcommand\": \"decide\"")
                     );
+
+                    if let (Ok(bt_sig), Ok(bt_id), Ok(bt_oid), Ok(bt_parent), Ok(bt_rule), Ok(bt_cand), Ok(bt_sum)) = (
+                        crate::review::SignalLogPath::try_new("signals.jsonl".to_owned()),
+                        symbiote_event_log::EventId::try_new(15, 1),
+                        symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
+                        symbiote_babl::GitOid::try_new("fedcba9876543210fedcba9876543210fedcba98"),
+                        symbiote_babl::RuleId::try_new("clippy:unwrap".to_owned()),
+                        symbiote_babl::CandidateSpec::try_new("clippy::unwrap_used".to_owned()),
+                        symbiote_babl::SignalSummary::try_new("ToolCandidateBacktested".to_owned()),
+                    ) {
+                        let bt_fp = symbiote_babl::MaintenanceFootprint {
+                            spec_lines: symbiote_babl::FootprintLines::const_new::<1>(),
+                            spec_bytes: symbiote_babl::FootprintBytes::const_new::<19>(),
+                            pre_fix_runtime_ms: symbiote_babl::FootprintRuntimeMs::const_new::<20>(),
+                            post_fix_runtime_ms: symbiote_babl::FootprintRuntimeMs::const_new::<10>(),
+                            external_dependencies: symbiote_babl::FootprintDepsCount::const_new::<0>(),
+                        };
+                        let bt_ev = symbiote_babl::build_backtest_signal_event(
+                            symbiote_babl::BacktestEventParams {
+                                fix_commit: bt_oid.clone(),
+                                detector_kind: symbiote_babl::CandidateDetectorKind::ClippyConfig,
+                                rule_id: bt_rule.clone(),
+                                stratum: symbiote_babl::WorkStratum::L2,
+                                pre_fix_caught: has_warning,
+                                post_fix_false_positives: 0,
+                                summary: bt_sum,
+                                affected_crates: symbiote_babl::AffectedCrates::empty(),
+                                linked_tags: symbiote_babl::LinkedTags::empty(),
+                                causal_parents: symbiote_babl::CausalParents::empty(),
+                            },
+                        );
+                        let bt_out = crate::babl_f::BablFOutput::Backtest(Box::new(
+                            crate::backtest::BablFBacktestOutput {
+                                signal_log: bt_sig,
+                                event_id: bt_id,
+                                fix_commit: bt_oid,
+                                parent_commit: bt_parent,
+                                detector_kind: symbiote_babl::CandidateDetectorKind::ClippyConfig,
+                                candidate: bt_cand,
+                                rule_id: bt_rule,
+                                pre_fix_caught: has_warning,
+                                pre_fix_witness: has_warning.then(|| "err".to_owned()),
+                                post_fix_false_positives: 0,
+                                verdict: symbiote_babl::check_backtest_verdict(has_warning, 0),
+                                footprint: bt_fp,
+                                cleaned_worktrees: 2,
+                                burndown: crate::backtest::BurndownReport {
+                                    mode: symbiote_babl::BurndownMode::Disabled,
+                                    gate_status: symbiote_babl::BurndownGateStatus::Disabled,
+                                    autofix_tool: None,
+                                    plan_file: None,
+                                    queued_task_id: has_warning.then(|| "T-B".to_owned()),
+                                    draft_branch: has_warning.then(|| "draft/b".to_owned()),
+                                    changed_files: Vec::new(),
+                                },
+                                event: bt_ev,
+                            },
+                        ));
+                        prop_assert!(
+                            super::super::format_babl_f_output(&bt_out, OutputFormat::Text)
+                                .contains("Symbiote babl-f Historical Backtest")
+                        );
+                        prop_assert!(
+                            super::super::format_babl_f_output(&bt_out, OutputFormat::Json)
+                                .contains("\"subcommand\": \"backtest\"")
+                        );
+                    }
                 }
             }
         }
