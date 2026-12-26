@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v4"
+  version: "2026-12-v5"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -78,9 +78,9 @@ Report task handoffs in this exact order:
 1. **Ambiguities & Parent Q&A**: every clarifying question asked, its answer,
    and where the missing invariant or decision was folded into durable docs.
 1. **SDLC Friction, Preferences & Lint Candidates**: observed process/tooling
-   friction, newly exposed engineering preferences, and candidate Clippy,
-   `xtask verify`, or `ast-grep` rules recorded durably (or explicit
-   `none observed`, never self-applied to policy mid-task).
+   friction, newly exposed engineering preferences, and candidate Clippy or
+   `xtask verify` rules recorded durably (or explicit `none observed`, never
+   self-applied to policy mid-task).
 
 ## Utilities
 
@@ -90,6 +90,9 @@ Compose these existing skills for their owned methods:
   re-observation loop, question tasks, and Git reconciliation.
 - `daas` — governing engineering principles, trade-off discipline, and audit
   approval rules.
+- `sdlc` — portable architectures, verification ladder, bug-to-class fan-out,
+  probe-first flag-and-fix promotion, cluster escalation, and dual-adversarial
+  convergence rules (this SOP supplies only Symbiote-local bindings).
 - `data-modelling` — domain allowlists, state-space reduction, type-driven
   invariants, execution coverage, and mutation evidence.
 - `state-space-minimization` and `state-space-minimization-formal` — shrinking
@@ -151,7 +154,7 @@ references wholesale:
 | `L4 Governance` | Process §§ 1, 5; `recursive-ratchet.md`; `babl-f-pack-schema.md`; `L4` rules in `spec/PREFERENCES.md` |
 | `L3 Architecture and Boundaries` | `repo-baseline.md`; `gates.md` §§ 1, 3, 9; `L3` rules in `spec/PREFERENCES.md` |
 | `L2 Contracts and Data Models` | Process § 3; `triad-and-glossary.md`; `gates.md` § 8; `L2` rules in `spec/PREFERENCES.md` |
-| `L1 Concrete Execution and Triage` | Process §§ 2, 4; `gates.md` §§ 2, 4, 5, 6, 7; `L1` rules in `spec/PREFERENCES.md` |
+| `L1 Concrete Execution and Triage` | Process §§ 2, 4; `gates.md` §§ 1, 2, 4, 5, 6, 7; `L1` rules in `spec/PREFERENCES.md` |
 
 ## Process
 
@@ -276,12 +279,16 @@ and apply the triad according to task maturity and boundary criticality:
   `./tests/property/` **across the entire workspace (never halfway)**, and only
   after verifying that `rti` still discovers method-scoped unit and property
   tests in that layout.
-- **Bug-fix representation and twins gate**: before implementing any bug fix,
-  answer two explicit questions: *"What tighter type, closed set, typestate, or
-  Verus invariant makes this bug unrepresentable?"* and *"What twin stores,
-  readers, or callers share the same invariant?"* Prefer fixing the
-  representation (landing the tighter type and fix atomically) over layering a
-  point runtime check onto a loose type, and update every twin together.
+- **Bug-fix representation gate and async sibling fan-out (`sdlc` §2)**:
+  before implementing any bug fix, answer two explicit questions: *"What
+  tighter type, closed set, typestate, or Verus invariant makes this bug
+  unrepresentable?"* and *"What twin stores, readers, or callers share the same
+  invariant?"* Land the representation fix (updating compiler-enforced callers
+  and obvious same-module twins synchronously) in the atomic instance commit,
+  and immediately register a decoupled async `T-SWEEP-*` task in `plan.yaml`
+  via `dag-chart` for every confirmed production bug (with a `<5 min`
+  fast-disprove exit via a disposable `ast-grep` probe backtested at
+  `<fix-commit>~1`).
 - **Convention-preserving refactor gate**: whenever a refactoring establishes a
   reusable tooling, library, or structural distinction (such as `regex-lite`
   over hand-rolled scanners, structured parsers over text matching, or
@@ -339,9 +346,12 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
   invariant or decision into durable repo docs before closing the task.
 - Planner verifies gates first, then reviews intent alignment and cross-branch
   interface overlap (explicit converge-or-diverge decision). Launch 1–2
-  read-only trailing code reviews in the background via `codex` CLI as
-  foreground work advances to the next task, and triage all findings before
-  push or milestone closeout.
+  read-only trailing code reviews in the background via `codex` CLI for
+  ordinary surfaces as foreground work advances, and run dual-adversarial
+  convergence (`sdlc` §8, bound in `recursive-ratchet.md` §5) on
+  high-criticality `publishable` crates and seams. Triage all findings before
+  push or milestone closeout, and spawn `T-ARCH-*` / `T-RATCHET-*` escalation
+  tasks immediately when any bug class hits the `>= 2` cluster circuit breaker.
 - Schedule an explicit **SDLC Ratchet** task in `plan.yaml` after every
   milestone or vertical-slice wave so recorded friction and preferences
   actually graduate into `spec/GLOSSARY.md`, `spec/PREFERENCES.md`,
@@ -394,9 +404,18 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - Every new or changed artifact class (code, specs, skills, docs, configs)
   asked *"How do we verify this deterministically?"* and placed each invariant
   into either a mechanical check or a documented pre-/post-context review rule.
-- Every bug fix answered the representation-and-twins gate (preferring a
-  tighter type, closed set, typestate, or Verus invariant over a point runtime
-  check and auditing twin stores, readers, and callers).
+- Every confirmed production bug fix answered the representation-and-twins
+  gate synchronously for compiler-enforced callers and obvious same-module
+  twins, and queued an async `T-SWEEP-*` sibling-sweep task (or closed it with
+  fast-disprove structural probe evidence), with isolated per-public-function
+  `cargo xtask rti` (100.00% 4-axis coverage per suite and 0 survivors) at
+  `publishable` sweep or cluster-escalation closure.
+- Recurring bug clusters (`>= 2` siblings, review-round recurrences, or lint
+  exclusions) triggered `T-ARCH-*` / `T-RATCHET-*` escalation, and
+  high-criticality `publishable` surfaces passed back-to-back dual-adversarial
+  `CLEAN` convergence with unshared-branch `PRE_TREE == POST_TREE`
+  normalization (converged pre-rewrite `HEAD` vs. post-rewrite `HEAD`) before
+  `cargo xtask merge-pr`.
 - Every refactoring that introduced a reusable tooling, library, or structural
   distinction captured it in `spec/PREFERENCES.md` (with provenance) or a
   mechanical gate so fresh subagents do not regress to the replaced pattern.

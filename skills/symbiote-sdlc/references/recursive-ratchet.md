@@ -108,16 +108,37 @@ code workers, and trailing code reviewers):
   `Add T-... to plan.yaml`). Never piggyback an unrelated `plan.yaml` addition
   into a commit created for another purpose.
 
-## 5. Trailing background code reviews (`codex` CLI) `[L4]`
+## 5. Trailing background code reviews and dual-adversarial convergence `[L4]`
 
-Pair fast foreground progress with independent cross-model review in the
-background (`daas`: seek perspectives that challenge shared assumptions):
+Compose portable `sdlc` (`references/recursive-improvement.md` §8) for the
+general review and convergence rules. Symbiote binds those rules as follows:
 
-- **Authorized subagent delegation**: agents are permitted to invoke `codex`
-  via the `codex` CLI (or `codex-coordination`) as a subagent, including
-  running 1–2 instances in the background using **Astra 6.3 xhigh on fast**
-  for trailing code reviews while the foreground session advances to the next
-  task.
+- **Ordinary surfaces (single trailing background review via `codex` CLI)**:
+  agents are permitted to invoke `codex` via the `codex` CLI (or
+  `codex-coordination`) as a subagent, including running 1–2 read-only
+  instances in the background using **Astra 6.3 xhigh on fast** for trailing
+  code reviews on ordinary CLI, glue, and doc changes while the foreground
+  session advances to the next task.
+- **High-criticality `publishable` surfaces (dual-adversarial convergence)**:
+  apply `sdlc` §8 back-to-back dual-adversarial `CLEAN` convergence to
+  `symbiote-petri`, `symbiote-event-log`, `symbiote-context`,
+  `symbiote-kernel`, `symbiote-plan` (parser and compiler),
+  `symbiote-provider-contract`, and process, session-recovery, gate-loop, or
+  security-boundary modules in `symbiote-adapter-cli` and `apps/symbiote`
+  (ordinary CLI flag parsing, help text, and output formatting stay on single
+  trailing review):
+    1. **Adversary A (generative/empirical)**: fresh external model (such as
+       `claude` or `codex` Astra 6.3 xhigh on fast) running scratch
+       differential probes, fuzz harnesses, or asymptotic scaling benchmarks.
+    1. **Adversary B (analytical/grammar and sibling auditor)**: fresh
+       independent `research` subagent auditing spec/grammar conformance,
+       invariants, and sibling files.
+    1. **Stopping rule, circuit breaker, and normalization**: enforce `sdlc`
+       §8 back-to-back `VERDICT: CLEAN` on the exact same unchanged tree, the
+       `>= 2` same-class recurrence redesign trigger (`T-ARCH-*` /
+       `T-RATCHET-*`), the 6-round hard operator pause, and unshared-branch
+       `PRE_TREE == POST_TREE` `fixup!` normalization (converged pre-rewrite
+       `HEAD` vs. post-rewrite `HEAD`) prior to `cargo xtask merge-pr`.
 - **Read-only, revision-pinned isolation**: give each trailing reviewer an
   exact commit range (`<base>..<head>`) and keep it strictly read-only. Never
   let a background reviewer edit files or run `rti --mutate` inside an active
@@ -150,8 +171,8 @@ background (`daas`: seek perspectives that challenge shared assumptions):
     1. **Defect already on `main`**: keep the tracked `Fix` task in `plan.yaml`
        and repair it in its own atomic commit.
     1. **Recurring pattern or taste distinction**: record it in `plan.yaml` as
-       a candidate preference, `xtask verify` check, `ast-grep` rule, or Clippy
-       lint for the next `T-RATCHET-*` task.
+       a candidate preference, `xtask verify` check, or Clippy lint for the
+       next `T-RATCHET-*` task (using `ast-grep` only as a one-off probe).
 
 ## 6. Recording engineering preferences (`spec/PREFERENCES.md`) `[L4]`
 
@@ -166,19 +187,20 @@ in chat history:
        what good property it preserves.
     1. **Revisit when** — concrete evidence or changed condition that would
        justify revising or retiring the preference.
-    1. **Enforcement owner & status** — `prose/rubric`, `clippy`, `ast-grep`,
+    1. **Enforcement owner & status** — `prose/rubric`, `clippy`,
        `xtask verify`, `type`, or `test/proof`, tagged explicitly as active or
-       `planned (<TASK-ID>)`.
+       `planned (<TASK-ID>)` (`ast-grep` is probe-only, not a permanent CI
+       owner).
 - Carry the same **constraint provenance** (`stratum`, `origin_task`,
   `enforcement_owner`, and `Revisit when:`) on every residual entry in
   `spec/PREFERENCES.md`, every mechanical check in `xtask`, every workspace
-  lint and `.cargo/deny.toml` descriptor, every `ast-grep` rule, and every
-  shrinking allowlist entry so rules never fossilize after their founding
-  assumption changes.
+  lint and `.cargo/deny.toml` descriptor, and every shrinking allowlist entry
+  so rules never fossilize after their founding assumption changes.
 - **Per-iteration preference capture and shift-left graduation**: capture newly
   exposed engineering preferences on every iteration in task handoffs, evaluate
   each preference for shift-left enforcement (compiler type -> Clippy ->
-  `xtask verify` -> `ast-grep` -> residual prose), and once a preference is
+  `xtask verify` -> residual prose, using `ast-grep` only as a one-off probe
+  before writing `xtask verify` code), and once a preference is
   100% mechanically enforced with readable prose metadata inside its enforcing
   tool, graduate it out of `spec/PREFERENCES.md` to shrink worker pre-context
   while keeping the full union readable via `cargo xtask preferences`.
@@ -196,10 +218,11 @@ in chat history:
 - Treat personal preference as the final tiebreaker only after stating
   alternatives, criteria, and evidence.
 
-## 7. Automating lints: Clippy to the max, `xtask verify`, and `ast-grep` `[L4]`
+## 7. Automating lints: Clippy, `xtask verify`, and `ast-grep` probes `[L4]`
 
-Move mechanical preferences and recurring review corrections out of prompt text
-into deterministic lints as soon as they earn their cost:
+Compose portable `sdlc` (`references/recursive-improvement.md` §5) for the
+probe-first flag-and-fix promotion ladder. Symbiote binds it as follows (with
+`dylint` kept retired):
 
 - **Ratchet Clippy upward to the max**: enable strict workspace lint groups
   (including `pedantic`, `nursery`, and earned `restriction` lints) and turn
@@ -222,17 +245,21 @@ into deterministic lints as soon as they earn their cost:
   lint (`clippy.toml` `disallowed-methods` / `disallowed-types`) can reject the
   violation at compile time with less maintenance mass.
 - **Probe with `ast-grep`, enforce natively in `xtask verify`**: treat
-  `ast-grep` strictly as a fast one-off probe to confirm a matching pattern
-  exists across the codebase before investing effort in writing permanent
-  native Rust (`syn`) code. Once a pattern is confirmed and cannot be expressed
-  cleanly via Rust types or built-in Clippy lints, encode the permanent check
-  natively in `cargo xtask verify` rather than leaving enforcement in
-  `ast-grep`.
-- **Auto-fix before failing**: whenever a Clippy lint has a safe,
-  semantics-preserving repair, run `cargo clippy --fix` deterministically before
-  escalating to the model and verify the auto-fixed diff through normal gates.
-  When a safe auto-fix is not possible, fail the lint or check with a clear
-  diagnostic explaining the violated rule and expected fix.
+  `ast-grep` strictly as a fast one-off discovery probe (plus existing opt-in
+  `cargo xtask primitive-audit`) to test `<fix-commit>~1` and confirm real
+  matches exist before investing effort in writing permanent native Rust
+  (`syn`) code. Once a pattern is confirmed and cannot be expressed cleanly via
+  Rust types or built-in Clippy lints, encode the permanent check natively in
+  `cargo xtask verify` rather than maintaining a permanent `ast-grep` CI lint
+  registry.
+- **Check-only blocking CI and opt-in auto-fix**: keep `cargo xtask lint` and
+  `cargo xtask verify` check-only (blocking) in CI without mutating trees.
+  Whenever a Clippy lint (or safe native rewrite) has a deterministic,
+  semantics-preserving repair proven against `<fix-commit>~1` or a fixture
+  (compile + lint + regression test pass), run `cargo clippy --fix` first in
+  dev or fixup lanes before escalating to LLM edits and verify the diff through
+  normal gates. When a safe auto-fix is not possible, fail the lint or check
+  with a clear diagnostic explaining the violated rule and expected fix.
 - **Staged adoption (for every new Clippy lint or `xtask verify` check)**:
     1. Run the candidate rule in **advisory** mode across the whole codebase to
        calibrate false positives and true boundaries.
@@ -310,6 +337,18 @@ input to the SDLC itself:
    bounded product work (unless a verification failure triggers stop-the-line).
    Persist non-empty candidates into `plan.yaml` follow-up notes or tasks so
    they survive ephemeral worker chat.
+1. **Fan out async sibling sweeps and escalate clusters (`sdlc` §§ 2, 6)**:
+   after landing any confirmed production bug fix, register a decoupled
+   `T-SWEEP-*` task in `plan.yaml` via `dag-chart` for an isolated `dag-chart`
+   or `trailblazer` worker to run a disposable `ast-grep` probe backtested at
+   `<fix-commit>~1` (closing cleanly with query witness if zero siblings match
+   within `<5 min`). When any bug class trips the `>= 2` circuit breaker
+   (confirmed siblings, review-round recurrences in the same class or helper,
+   or ad-hoc lint exclusions), register a `T-ARCH-*` or `T-RATCHET-*`
+   escalation task in `plan.yaml` to tighten `verin` types or Verus proofs,
+   retire superseded Tier 1/2 checks via `Revisit when:`, and pass isolated
+   per-public-function `cargo xtask rti` (100.00% 4-axis coverage per suite
+   and 0 survivors) before task closure.
 1. **Run a post-milestone SDLC Ratchet task**: schedule an explicit
    `T-RATCHET-*` task in `plan.yaml` at the end of every vertical-slice
    milestone to aggregate friction across tasks and promote recurring patterns.
