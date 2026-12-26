@@ -214,16 +214,20 @@ into deterministic lints as soon as they earn their cost:
   with `.unwrap_or_default()`, `.unwrap_or(dummy)`, or `.ok().unwrap_or(...)`
   in production code or tests to evade `clippy::unwrap_used` or mask invalid
   state. Propagate errors with `?` or fail loudly, and graduate recurring
-  patterns into `cargo xtask verify` and `ast-grep` checks.
+  patterns into built-in Clippy (`clippy.toml` `disallowed-methods`) or
+  `cargo xtask verify` checks.
 - **Prefer compiler-enforced boundaries over custom AST scanners**: before
   writing a new `syn` or text scanner in `xtask`, check whether Rust module
   visibility, a sealed constructor token, a `verin` type, or a built-in Clippy
-  lint can reject the violation at compile time with less maintenance mass.
-- **Graduate custom preferences into `xtask verify` or `ast-grep`**: when a
-  ratified preference or domain-specific invariant cannot be expressed cleanly
-  via Rust types or built-in Clippy lints, implement it as a
-  `cargo xtask verify` check or an `ast-grep` rule in
-  `cargo xtask primitive-audit`.
+  lint (`clippy.toml` `disallowed-methods` / `disallowed-types`) can reject the
+  violation at compile time with less maintenance mass.
+- **Probe with `ast-grep`, enforce natively in `xtask verify`**: treat
+  `ast-grep` strictly as a fast one-off probe to confirm a matching pattern
+  exists across the codebase before investing effort in writing permanent
+  native Rust (`syn`) code. Once a pattern is confirmed and cannot be expressed
+  cleanly via Rust types or built-in Clippy lints, encode the permanent check
+  natively in `cargo xtask verify` rather than leaving enforcement in
+  `ast-grep`.
 - **Auto-fix before failing**: whenever a Clippy lint has a safe,
   semantics-preserving repair, run `cargo clippy --fix` deterministically before
   escalating to the model and verify the auto-fixed diff through normal gates.

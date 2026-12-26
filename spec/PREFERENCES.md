@@ -179,24 +179,33 @@ stratum rubric plus compact hard constraints:
       (`active`).
     - `Revisit when:` Symbiote intentionally diverges from `vs-next` repo
       conventions and ratifies a standalone baseline.
-- **Automate preferences via `xtask verify`, Clippy, and `ast-grep` (`dylint`
-    retired):** Candidate custom rules observed during execution are logged in
-    task handoffs and promoted into built-in Clippy lints, `cargo xtask verify`
-    (`syn` AST, manifest, and documentation ratchets), or
-    `cargo xtask primitive-audit` (`ast-grep` structural rules). `dylint` was
-    formally retired in `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION` because
-    custom `rustc_private` dynamic-library lints add nightly ABI pinning and
-    cross-platform build overhead that `xtask verify`, Clippy, and `ast-grep`
-    already enforce deterministically on the pinned stable MSRV.
+- **Automate preferences via native Rust enforcement (`dylint` retired;
+    `ast-grep` exploratory only):** Candidate custom rules observed during
+    execution are logged in task handoffs and promoted into permanent native
+    enforcement: Rust types/visibility/`verin`-Verus first, then built-in
+    Clippy lints (including `clippy.toml` `disallowed-methods` /
+    `disallowed-types` for type-resolved bans), then `cargo xtask verify`
+    (`syn` AST, manifest, and documentation ratchets). Treat `ast-grep`
+    strictly as a quick one-off exploratory probe to verify a matching pattern
+    exists in the codebase before investing effort in writing permanent native
+    Rust (`syn`) code — not as a permanent enforcement endpoint. `dylint`
+    remains retired (ratified in
+    `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION` and reaffirmed in
+    `T-Q-REOPEN-DYLINT-FOR-TYPED-AUTOLINTS`) because custom `rustc_private`
+    dynamic-library lints add nightly ABI pinning and cross-platform build
+    overhead that stable Clippy and `xtask verify` avoid.
     - `stratum`: `L4 Governance`.
     - `origin_task`: `T-Q-ATLAS-ROUTING-ADAPTER-SEAM-AND-PRODUCER-PROVENANCE`
       (ratified in `20f0b849`; `dylint` formally retired in
-      `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION`).
-    - `enforcement_owner`: `clippy`, `xtask verify`, `xtask primitive-audit`,
-      and `prose/rubric` (`active`).
-    - `Revisit when:` a workspace-wide rule genuinely requires `rustc` type- or
-      HIR-resolution information that `syn`, `ast-grep`, and built-in Clippy
-      lints cannot express cleanly.
+      `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION`; retirement reaffirmed and
+      `ast-grep` scoped to exploratory probes in
+      `T-Q-REOPEN-DYLINT-FOR-TYPED-AUTOLINTS`).
+    - `enforcement_owner`: `clippy`, `xtask verify`, and `prose/rubric`
+      (`active`); `ast-grep` (`xtask primitive-audit`, exploratory probe only).
+    - `Revisit when:` recurring workspace-wide regressions genuinely require
+      custom `rustc` HIR/type-checker passes or `MachineApplicable` autofixes
+      that Rust types, built-in Clippy (`clippy.toml`), and `xtask verify`
+      cannot enforce cleanly.
 - **Prefer `#[expect(..., reason = "...")]` over bare `#[allow(...)]`:** Use
     Rust 2024 `#[expect]` with an explicit reason so stale lint suppressions
     fail automatically once the underlying issue is removed.
