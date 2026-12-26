@@ -26,7 +26,7 @@ use symbiote_runtime::{
 use verin::Predicate as _;
 
 use super::{
-    CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
+    CommitBuildCache, CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
     DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading, DstCovReadingError, DstFailureScope,
     GitRefName, MAX_CONSECUTIVE_HARNESS_FAILURES, MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR,
@@ -34,23 +34,24 @@ use super::{
     MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef, SafeGitRefError, SeedWindow,
     SeedWindowError, SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME,
     WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME,
-    WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
-    WatchExplorationMode, WatchLogFormatVersion, WatchMaxCycles, WatchMaxPasses, WatchOptions,
-    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath,
-    WatchScratchDir, WatchSignalLogDecodeError, WatchStopReason, WatchWindowBudgetMs,
-    allows_harness_retry, append_signal_line_with_io, bounded_output_split_budgets,
-    build_causal_parents, build_linked_tags, build_watch_command_spec,
-    classify_nonzero_pass_outcome, collect_pass_artifacts_with_tag, emit_signal_record_from_parts,
-    encode_observation_record_json, encode_repro_witness_json, execute_watch_dyn_with_cargo,
-    execute_watch_with_ports, extract_mutant_crate_name_with_fallback, format_bounded_pass_output,
-    format_pass_summary, has_dst_finished_window_receipt, load_signal_log,
-    next_harness_failure_streak, next_watch_event_id, parse_and_replay_signal_log,
-    parse_common_git_dir, parse_dst_cov_reading, parse_dst_failure_line, parse_dst_failure_records,
-    parse_dst_failure_witnesses, parse_dst_failure_witnesses_with_tag,
-    parse_dst_finished_window_receipt_line, parse_signal_event_params, parse_signal_log_path,
-    parse_signal_summary, parse_surviving_mutant_witness,
-    parse_surviving_mutant_witness_with_fallback, parse_watch_scratch_dir, parse_watch_working_dir,
-    persist_pass_output_artifact, persist_pass_output_artifact_with_io, plan_cycle_passes,
+    WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchBuildCacheAction,
+    WatchCycleLimit, WatchDstSweepScope, WatchExplorationMode, WatchLogFormatVersion,
+    WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind,
+    WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchScratchDir, WatchSignalLogDecodeError,
+    WatchStopReason, WatchWindowBudgetMs, allows_harness_retry, append_signal_line_with_io,
+    bounded_output_split_budgets, build_causal_parents, build_linked_tags,
+    build_watch_command_spec, classify_nonzero_pass_outcome, collect_pass_artifacts_with_tag,
+    emit_signal_record_from_parts, encode_observation_record_json, encode_repro_witness_json,
+    execute_watch_dyn_with_cargo, execute_watch_with_ports,
+    extract_mutant_crate_name_with_fallback, format_bounded_pass_output, format_pass_summary,
+    has_dst_finished_window_receipt, load_signal_log, next_harness_failure_streak,
+    next_watch_event_id, parse_and_replay_signal_log, parse_common_git_dir, parse_dst_cov_reading,
+    parse_dst_failure_line, parse_dst_failure_records, parse_dst_failure_witnesses,
+    parse_dst_failure_witnesses_with_tag, parse_dst_finished_window_receipt_line,
+    parse_signal_event_params, parse_signal_log_path, parse_signal_summary,
+    parse_surviving_mutant_witness, parse_surviving_mutant_witness_with_fallback,
+    parse_watch_scratch_dir, parse_watch_working_dir, persist_pass_output_artifact,
+    persist_pass_output_artifact_with_io, plan_build_cache_action, plan_cycle_passes,
     rehydrate_commit_states, resolve_common_git_dir, resolve_default_signal_log_path,
     resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
     write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
@@ -921,11 +922,8 @@ proptest! {
                 runner.push_ok("no cov");
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_fail(2, "generic");
-                runner.push_ok("");
-                runner.push_ok("");
-                // Cycle 2: dst + cov baseline + mutants MISSED
+                // Cycle 2 (reuses OID_1 worktree): dst + cov baseline + mutants MISSED
                 runner.push_ok(&format!("{OID_1}\n"));
-                runner.push_wt_add();
                 runner.push_ok("dst");
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_ok("TOTAL 75% (lines: 150/200)\n");
@@ -936,21 +934,15 @@ proptest! {
                     stderr: String::new(),
                     create_wt_dir: false,
                 });
-                runner.push_ok("");
-                runner.push_ok("");
-                // Cycle 3: dst + cov improving (160/200) + mutants pass
+                // Cycle 3 (reuses OID_1 worktree): dst + cov improving (160/200) + mutants pass
                 runner.push_ok(&format!("{OID_1}\n"));
-                runner.push_wt_add();
                 runner.push_ok("dst");
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_ok("TOTAL 80% (lines: 160/200)\n");
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_ok("caught");
-                runner.push_ok("");
-                runner.push_ok("");
-                // Cycle 4: dst + cov plateau (160/200) + mutants pass
+                // Cycle 4 (reuses OID_1 worktree): dst + cov plateau (160/200) + mutants pass + exit cleanup
                 runner.push_ok(&format!("{OID_1}\n"));
-                runner.push_wt_add();
                 runner.push_ok("dst");
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_ok("TOTAL 80% (lines: 160/200)\n");
@@ -960,8 +952,8 @@ proptest! {
                 runner.push_ok("");
                 prop_assert!(execute_watch_with_ports(&o_cont, &mut runner, &clock, &temp_id, &drain, &interrupt).is_ok());
 
-                // Continuous with max_passes=1 -> empty planned pass list on cycle 2
-                let mut o_idle = opts;
+                // Continuous with max_passes=1 -> empty planned pass list on cycle 2 clears OID_1
+                let mut o_idle = opts.clone();
                 o_idle.exploration_mode = WatchExplorationMode::Continuous;
                 o_idle.max_passes = WatchMaxPasses::const_new::<1>();
                 o_idle.cycle_limit = WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<2>());
@@ -973,10 +965,36 @@ proptest! {
                 r_idle.push_ok(&format!("{OID_1}\n"));
                 r_idle.push_wt_add();
                 r_idle.push_ok("verify");
-                r_idle.push_ok("");
-                r_idle.push_ok("");
                 r_idle.push_ok(&format!("{OID_1}\n"));
+                r_idle.push_ok("");
+                r_idle.push_ok("");
                 prop_assert!(execute_watch_with_ports(&o_idle, &mut r_idle, &clock, &temp_id, &drain, &interrupt).is_ok());
+
+                // Continuous commit change replaces OID_1 with OID_2
+                let mut o_switch = opts;
+                o_switch.exploration_mode = WatchExplorationMode::Continuous;
+                o_switch.max_passes = WatchMaxPasses::const_new::<2>();
+                o_switch.cycle_limit = WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<2>());
+                o_switch.signal_log_path = SignalLogPath::try_new(
+                    dir.join("switch.jsonl").to_string_lossy().into_owned(),
+                )
+                .ok();
+                let mut r_switch = PropWatchRunner::new(Arc::clone(&clock));
+                r_switch.push_ok(&format!("{OID_1}\n"));
+                r_switch.push_wt_add();
+                r_switch.push_ok("verify 1");
+                r_switch.push_ok(&format!("{OID_1}\n"));
+                r_switch.push_ok("dst 1");
+                r_switch.push_ok(&format!("{OID_2}\n"));
+                r_switch.push_ok("");
+                r_switch.push_ok("");
+                r_switch.push_wt_add();
+                r_switch.push_ok("verify 2");
+                r_switch.push_ok(&format!("{OID_2}\n"));
+                r_switch.push_ok("dst 2");
+                r_switch.push_ok("");
+                r_switch.push_ok("");
+                prop_assert!(execute_watch_with_ports(&o_switch, &mut r_switch, &clock, &temp_id, &drain, &interrupt).is_ok());
             }
             _ => {
                 // Cycle budget exhaustion (both Ok and log write Err on pass 2) + single-pass max_passes=4
@@ -1527,6 +1545,73 @@ proptest! {
             }
         }
 
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn watch_dst_sweep_scope_and_commit_build_cache_preserve_invariants(
+        completed_windows in 0u32..10,
+        case_id in 0u32..500,
+    ) {
+        for &scope in WatchDstSweepScope::members() {
+            prop_assert_eq!(WatchDstSweepScope::parse(scope.as_str()), Ok(scope));
+        }
+        prop_assert!(WatchDstSweepScope::parse("invalid").is_err());
+        let expected_scope = if completed_windows == 0 {
+            WatchDstSweepScope::FullSuite
+        } else {
+            WatchDstSweepScope::SeedTracksOnly
+        };
+        let actual_scope = WatchDstSweepScope::for_completed_windows(completed_windows);
+        prop_assert_eq!(actual_scope, expected_scope);
+        prop_assert_eq!(actual_scope.uses_seed_tracks_only_flag(), completed_windows > 0);
+        prop_assert!(!WatchDstSweepScope::for_completed_windows(0).uses_seed_tracks_only_flag());
+        prop_assert!(WatchDstSweepScope::for_completed_windows(1).uses_seed_tracks_only_flag());
+
+        for &action in WatchBuildCacheAction::members() {
+            prop_assert_eq!(WatchBuildCacheAction::parse(action.as_str()), Ok(action));
+        }
+        prop_assert!(WatchBuildCacheAction::parse("invalid").is_err());
+        prop_assert_eq!(plan_build_cache_action(None), WatchBuildCacheAction::PinFresh);
+        prop_assert_eq!(plan_build_cache_action(Some(true)), WatchBuildCacheAction::Reuse);
+        prop_assert_eq!(plan_build_cache_action(Some(false)), WatchBuildCacheAction::Replace);
+
+        let dir = prop_temp_dir("cache", case_id);
+        let scratch = dir.join("scratch");
+        drop(fs::create_dir_all(&scratch));
+        let clock = Arc::new(ManualClock::new());
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+        let t5 = CliTimeoutSecs::const_new::<5>();
+        if let (Ok(repo), Ok(oid1), Ok(oid2)) = (
+            WatchRepoPath::try_new(".".to_owned()),
+            GitOid::try_new(OID_1),
+            GitOid::try_new(OID_2),
+        ) {
+            let mut runner = PropWatchRunner::new(Arc::clone(&clock));
+            let mut cache = CommitBuildCache::empty();
+            prop_assert!(!cache.clear(&mut runner, &repo, t5));
+
+            runner.push_wt_add();
+            let first = cache
+                .ensure_for_commit(&mut runner, &repo, &scratch, &oid1, &temp_id, t5)
+                .map(|(p, c)| (p.worktree_path.clone(), p.target_path.clone(), c));
+            prop_assert!(first.is_ok());
+
+            let reused = cache
+                .ensure_for_commit(&mut runner, &repo, &scratch, &oid1, &temp_id, t5)
+                .map(|(p, c)| (p.worktree_path.clone(), p.target_path.clone(), c));
+            prop_assert_eq!(reused, first);
+
+            runner.push_ok("");
+            runner.push_ok("");
+            runner.push_wt_add();
+            let replaced = cache
+                .ensure_for_commit(&mut runner, &repo, &scratch, &oid2, &temp_id, t5)
+                .map(|(p, c)| (p.worktree_path.clone(), p.target_path.clone(), c));
+            prop_assert!(replaced.as_ref().is_ok_and(|(_, _, cleaned)| *cleaned));
+            prop_assert!(cache.clear(&mut runner, &repo, t5));
+            prop_assert!(!cache.clear(&mut runner, &repo, t5));
+        }
         drop(fs::remove_dir_all(&dir));
     }
 }

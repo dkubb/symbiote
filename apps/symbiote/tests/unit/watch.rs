@@ -25,7 +25,7 @@ use symbiote_runtime::{
 use verin::Predicate as _;
 
 use super::{
-    CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
+    CommitBuildCache, CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
     DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading,
     DstCovReadingError, DstFailureScope, DstFailureWitness, DstFinishedWindowReceipt, GitRefName,
@@ -34,23 +34,24 @@ use super::{
     MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef, SafeGitRefError, SeedWindow,
     SeedWindowError, SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME,
     WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME,
-    WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
-    WatchExplorationMode, WatchLogFormatVersion, WatchMaxCycles, WatchMaxPasses, WatchOptions,
-    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath,
-    WatchScratchDir, WatchSignalLogDecodeError, WatchStopReason, WatchWindowBudgetMs,
-    allows_harness_retry, append_signal_line_with_io, bounded_output_split_budgets,
-    build_causal_parents, build_linked_tags, build_watch_command_spec,
-    classify_nonzero_pass_outcome, collect_pass_artifacts_with_tag, emit_signal_record_from_parts,
-    encode_observation_record_json, encode_repro_witness_json, execute_watch_dyn_with_cargo,
-    execute_watch_with_ports, extract_mutant_crate_name_with_fallback, format_bounded_pass_output,
-    format_pass_summary, has_dst_finished_window_receipt, load_signal_log,
-    next_harness_failure_streak, next_watch_event_id, parse_and_replay_signal_log,
-    parse_common_git_dir, parse_dst_cov_reading, parse_dst_failure_line, parse_dst_failure_records,
-    parse_dst_failure_witnesses, parse_dst_failure_witnesses_with_tag,
-    parse_dst_finished_window_receipt_line, parse_signal_event_params, parse_signal_log_path,
-    parse_signal_summary, parse_surviving_mutant_witness,
-    parse_surviving_mutant_witness_with_fallback, parse_watch_scratch_dir, parse_watch_working_dir,
-    persist_pass_output_artifact, persist_pass_output_artifact_with_io, plan_cycle_passes,
+    WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchBuildCacheAction,
+    WatchCycleLimit, WatchDstSweepScope, WatchExplorationMode, WatchLogFormatVersion,
+    WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind,
+    WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchScratchDir, WatchSignalLogDecodeError,
+    WatchStopReason, WatchWindowBudgetMs, allows_harness_retry, append_signal_line_with_io,
+    bounded_output_split_budgets, build_causal_parents, build_linked_tags,
+    build_watch_command_spec, classify_nonzero_pass_outcome, collect_pass_artifacts_with_tag,
+    emit_signal_record_from_parts, encode_observation_record_json, encode_repro_witness_json,
+    execute_watch_dyn_with_cargo, execute_watch_with_ports,
+    extract_mutant_crate_name_with_fallback, format_bounded_pass_output, format_pass_summary,
+    has_dst_finished_window_receipt, load_signal_log, next_harness_failure_streak,
+    next_watch_event_id, parse_and_replay_signal_log, parse_common_git_dir, parse_dst_cov_reading,
+    parse_dst_failure_line, parse_dst_failure_records, parse_dst_failure_witnesses,
+    parse_dst_failure_witnesses_with_tag, parse_dst_finished_window_receipt_line,
+    parse_signal_event_params, parse_signal_log_path, parse_signal_summary,
+    parse_surviving_mutant_witness, parse_surviving_mutant_witness_with_fallback,
+    parse_watch_scratch_dir, parse_watch_working_dir, persist_pass_output_artifact,
+    persist_pass_output_artifact_with_io, plan_build_cache_action, plan_cycle_passes,
     rehydrate_commit_states, resolve_common_git_dir, resolve_default_signal_log_path,
     resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
     write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
@@ -1466,9 +1467,9 @@ fn execute_watch_continuous_empty_idle_plan_skips_pinning() {
         r_empty.push_ok(&format!("{OID_A}\n"));
         r_empty.push_worktree_add_ok();
         r_empty.push_ok("verify ok");
-        r_empty.push_ok("");
-        r_empty.push_ok("");
         r_empty.push_ok(&format!("{OID_A}\n"));
+        r_empty.push_ok("");
+        r_empty.push_ok("");
         let rep_empty = execute_watch_with_ports(
             &opts_empty,
             &mut r_empty,
@@ -1480,6 +1481,7 @@ fn execute_watch_continuous_empty_idle_plan_skips_pinning() {
         .ok()?;
         assert_eq!(rep_empty.commits_evaluated, 1);
         assert_eq!(rep_empty.cycles_executed, 2);
+        assert_eq!(rep_empty.cleaned_worktrees, 1);
 
         drop(fs::remove_dir_all(&dir));
         Some(())
@@ -1519,11 +1521,8 @@ fn execute_watch_continuous_probes_detect_plateaus_and_surviving_mutants() {
         r_probes.push_ok("cov unparseable");
         r_probes.push_ok(&format!("{OID_A}\n"));
         r_probes.push_fail(2, "generic mutant failure");
-        r_probes.push_ok("");
-        r_probes.push_ok("");
 
         r_probes.push_ok(&format!("{OID_A}\n"));
-        r_probes.push_worktree_add_ok();
         r_probes.push_ok("dst ok");
         r_probes.push_ok(&format!("{OID_A}\n"));
         r_probes.push_ok("TOTAL 75% 80% 75% (lines: 150/200)\n");
@@ -1534,21 +1533,15 @@ fn execute_watch_continuous_probes_detect_plateaus_and_surviving_mutants() {
             stderr: String::new(),
             create_wt_dir: false,
         });
-        r_probes.push_ok("");
-        r_probes.push_ok("");
 
         r_probes.push_ok(&format!("{OID_A}\n"));
-        r_probes.push_worktree_add_ok();
         r_probes.push_ok("dst ok");
         r_probes.push_ok(&format!("{OID_A}\n"));
         r_probes.push_ok("TOTAL 80% 80% 80% (lines: 160/200)\n");
         r_probes.push_ok(&format!("{OID_A}\n"));
         r_probes.push_ok("all mutants caught");
-        r_probes.push_ok("");
-        r_probes.push_ok("");
 
         r_probes.push_ok(&format!("{OID_A}\n"));
-        r_probes.push_worktree_add_ok();
         r_probes.push_ok("dst ok");
         r_probes.push_ok(&format!("{OID_A}\n"));
         r_probes.push_ok("TOTAL 80% 80% 80% (lines: 160/200)\n");
@@ -1570,6 +1563,7 @@ fn execute_watch_continuous_probes_detect_plateaus_and_surviving_mutants() {
         assert_eq!(exp.seed_windows_executed, 4);
         assert_eq!(exp.coverage_plateaus_detected, 1);
         assert_eq!(exp.surviving_mutants_detected, 1);
+        assert_eq!(rep_probes.cleaned_worktrees, 1);
 
         drop(fs::remove_dir_all(&dir));
         Some(())
@@ -2190,6 +2184,114 @@ fn execute_watch_emits_multiple_dst_failure_witnesses_and_propagates_artifact_st
             execute_watch_with_ports(&opts_err, &mut r_err, &clock, &temp_id, &drain, &interrupt)
                 .is_err()
         );
+
+        drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn watch_dst_sweep_scope_and_build_cache_lifecycle_enforce_reuse_and_single_slot_invariants() {
+    let checked = (|| -> Option<()> {
+        for &scope in WatchDstSweepScope::members() {
+            assert_eq!(WatchDstSweepScope::parse(scope.as_str()), Ok(scope));
+        }
+        assert!(WatchDstSweepScope::parse("bogus").is_err());
+        assert_eq!(WatchDstSweepScope::for_completed_windows(0), WatchDstSweepScope::FullSuite);
+        assert_eq!(
+            WatchDstSweepScope::for_completed_windows(1),
+            WatchDstSweepScope::SeedTracksOnly
+        );
+        assert!(!WatchDstSweepScope::FullSuite.uses_seed_tracks_only_flag());
+        assert!(WatchDstSweepScope::SeedTracksOnly.uses_seed_tracks_only_flag());
+
+        for &action in WatchBuildCacheAction::members() {
+            assert_eq!(WatchBuildCacheAction::parse(action.as_str()), Ok(action));
+        }
+        assert!(WatchBuildCacheAction::parse("bogus").is_err());
+        assert_eq!(plan_build_cache_action(None), WatchBuildCacheAction::PinFresh);
+        assert_eq!(plan_build_cache_action(Some(true)), WatchBuildCacheAction::Reuse);
+        assert_eq!(plan_build_cache_action(Some(false)), WatchBuildCacheAction::Replace);
+
+        let dir = fresh_temp_dir("build-cache-lifecycle");
+        let scratch = dir.join("scratch");
+        fs::create_dir_all(&scratch).ok()?;
+        let repo = WatchRepoPath::try_new(".".to_owned()).ok()?;
+        let oid_a = GitOid::try_new(OID_A).ok()?;
+        let oid_b = GitOid::try_new(OID_B).ok()?;
+        let t10 = CliTimeoutSecs::const_new::<10>();
+        let clock = Arc::new(ManualClock::new());
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(333)?);
+
+        let mut runner = ScriptedWatchRunner::new(Arc::clone(&clock));
+        let mut cache = CommitBuildCache::empty();
+        assert!(!cache.clear(&mut runner, &repo, t10));
+
+        // PinFresh for OID_A
+        runner.push_worktree_add_ok();
+        let (first_wt, first_target, cleaned_a) = {
+            let (pinned, cleaned) = cache
+                .ensure_for_commit(&mut runner, &repo, &scratch, &oid_a, &temp_id, t10)
+                .ok()?;
+            (pinned.worktree_path.clone(), pinned.target_path.clone(), cleaned)
+        };
+        assert!(!cleaned_a);
+        assert!(first_wt.exists());
+        assert!(first_target.exists());
+
+        // Reuse for OID_A -> zero extra git calls, identical directories
+        let (reused_wt, reused_target, cleaned_reuse) = {
+            let (pinned, cleaned) = cache
+                .ensure_for_commit(&mut runner, &repo, &scratch, &oid_a, &temp_id, t10)
+                .ok()?;
+            (pinned.worktree_path.clone(), pinned.target_path.clone(), cleaned)
+        };
+        assert!(!cleaned_reuse);
+        assert_eq!(reused_wt, first_wt);
+        assert_eq!(reused_target, first_target);
+
+        // Replace with OID_B -> clears OID_A first, then pins OID_B
+        runner.push_ok("");
+        runner.push_ok("");
+        runner.push_worktree_add_ok();
+        let (second_wt, second_target, cleaned_b) = {
+            let (pinned, cleaned) = cache
+                .ensure_for_commit(&mut runner, &repo, &scratch, &oid_b, &temp_id, t10)
+                .ok()?;
+            (pinned.worktree_path.clone(), pinned.target_path.clone(), cleaned)
+        };
+        assert!(cleaned_b);
+        assert!(!first_wt.exists());
+        assert!(!first_target.exists());
+        assert!(second_wt.exists());
+        assert!(second_target.exists());
+
+        // Replace failure when pinning next commit still cleans the previous commit cleanly
+        runner.push_ok("");
+        runner.push_ok("");
+        runner.push_fail(128, "worktree add failed");
+        runner.push_ok("");
+        runner.push_ok("");
+        assert!(
+            cache.ensure_for_commit(&mut runner, &repo, &scratch, &oid_a, &temp_id, t10).is_err()
+        );
+        assert!(!second_wt.exists());
+        assert!(!second_target.exists());
+        assert!(!cache.clear(&mut runner, &repo, t10));
+
+        // Direct Drop of PinnedCommitWorktree removes directories even without explicit clear()
+        runner.push_worktree_add_ok();
+        let dropped_paths = {
+            let pinned =
+                super::pin_detached_worktree(&mut runner, &repo, &scratch, &oid_a, &temp_id, t10)
+                    .ok()?;
+            let pair = (pinned.worktree_path.clone(), pinned.target_path.clone());
+            assert!(pair.0.exists() && pair.1.exists());
+            pair
+        };
+        assert!(!dropped_paths.0.exists());
+        assert!(!dropped_paths.1.exists());
 
         drop(fs::remove_dir_all(&dir));
         Some(())

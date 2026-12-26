@@ -100,3 +100,13 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       When consecutive watch cycles attempt the commit until the consecutive harness retry ceiling is reached and a newer commit later arrives
       Then no harness-failed sweep advances the persisted commit seed cursor while any reported seed failure witness still persists cleanly
       And once the consecutive harness retry ceiling is reached the broken commit stops spawning further sweeps while the newer commit evaluates from its own seed cursor
+
+  Rule: Consecutive cycles on one commit reuse one pinned worktree and build cache, execute seed-window tracks only after the first completed window, and clean up deterministically
+
+    @WATCH-12
+    Scenario: Consecutive cycles on one commit reuse one worktree and target directory, switch to seed-tracks-only after the first completed window, and bound active builds to one across commit changes, preemption, errors, and exit
+      Given a watched local repository in continuous mode with a persistent JSONL signal log
+      When consecutive cycles evaluate commit S across multiple seed windows, a newer commit S2 later arrives, and another listener encounters a mid-cycle error or preemption
+      Then consecutive cycles on commit S execute inside the same detached worktree and isolated build cache directory with at most one active worktree and target directory on disk at any time
+      And the first uncompleted sweep on a commit executes the full simulation suite while every sweep after the first completed window on that commit passes the seed-tracks-only option across cycles and restarts
+      And commit change, preemption, harness retry exhaustion, mid-cycle error, and normal or interrupted exit each remove the active detached worktree and target directory deterministically

@@ -1,5 +1,5 @@
 //! Lockstep Gherkin scenario integration tests for `spec/features/watch.feature`
-//! (`@WATCH-01`..`@WATCH-11`).
+//! (`@WATCH-01`..`@WATCH-12`).
 
 #![forbid(unsafe_code)]
 
@@ -662,6 +662,64 @@ fn make_continuous_options(
     })
 }
 
+fn has_arg(spec: &CommandSpec, needle: &str) -> bool {
+    spec.args.as_slice().iter().any(|arg| arg == needle)
+}
+
+fn assert_watch_06_restarted_process(
+    opts: &WatchOptions,
+    clock: &Arc<ManualClock>,
+    temp_id: &ManualTempIdPort,
+    drain: &ManualDrainWait,
+    interrupt: &AtomicBool,
+) -> Option<()> {
+    let ok = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
+    let mut runner2 = RecordingPreemptRunner::new(
+        Arc::clone(clock),
+        20,
+        vec![
+            ok(&format!("{OID_S1}\n")),
+            ok(""),
+            ok("dst 20..30 ok"),
+            ok(&format!("{OID_S2}\n")),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok("verify s2 ok"),
+            ok(&format!("{OID_S2}\n")),
+            ok("dst s2 0..10 ok"),
+            ok(""),
+            ok(""),
+        ],
+    );
+    let rep2 =
+        execute_watch_with_ports(opts, &mut runner2, clock, temp_id, drain, interrupt).ok()?;
+    assert_eq!((rep2.cleaned_worktrees, rep2.passes.len()), (2, 3));
+    assert_eq!(
+        (rep2.passes[0].pass, rep2.passes[0].commit_oid.as_str()),
+        (WatchPassKind::DstSweep, OID_S1)
+    );
+    assert_eq!(
+        (rep2.passes[0].seed_window?.start_seed(), rep2.passes[0].seed_window?.next_seed()),
+        (20, 30)
+    );
+    assert!(has_arg(&runner2.cargo_specs[0].0, "--seed-tracks-only"));
+    assert_eq!(
+        (rep2.passes[1].pass, rep2.passes[1].commit_oid.as_str()),
+        (WatchPassKind::StaticVerify, OID_S2)
+    );
+    assert_eq!(
+        (rep2.passes[2].pass, rep2.passes[2].commit_oid.as_str()),
+        (WatchPassKind::DstSweep, OID_S2)
+    );
+    assert_eq!(
+        (rep2.passes[2].seed_window?.start_seed(), rep2.passes[2].seed_window?.next_seed()),
+        (0, 10)
+    );
+    assert!(!has_arg(&runner2.cargo_specs[2].0, "--seed-tracks-only"));
+    Some(())
+}
+
 // @WATCH-06
 #[test]
 fn watch_06_continuous_idle_exploration_persists_non_overlapping_seed_cursors_across_restarts() {
@@ -678,29 +736,22 @@ fn watch_06_continuous_idle_exploration_persists_non_overlapping_seed_cursors_ac
             None,
             None,
         )?;
-
         let clock = Arc::new(ManualClock::new());
         let drain = ManualDrainWait::new(Arc::clone(&clock));
         let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::new(606)?);
         let interrupt = AtomicBool::new(false);
         let ok = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
 
-        // Process 1: 2 continuous cycles on S1 -> StaticVerify + DstSweep[0..10) then DstSweep[10..20)
         let mut runner1 = RecordingPreemptRunner::new(
             Arc::clone(&clock),
             20,
             vec![
-                // Cycle 1: S1 rev-parse, wt add, static_verify, rev-parse S1, dst[0..10), wt remove, wt prune
                 ok(&format!("{OID_S1}\n")),
                 ok(""),
                 ok("verify ok"),
                 ok(&format!("{OID_S1}\n")),
                 ok("dst 0..10 ok"),
-                ok(""),
-                ok(""),
-                // Cycle 2: S1 rev-parse, wt add, dst[10..20), wt remove, wt prune
                 ok(&format!("{OID_S1}\n")),
-                ok(""),
                 ok("dst 10..20 ok"),
                 ok(""),
                 ok(""),
@@ -710,64 +761,28 @@ fn watch_06_continuous_idle_exploration_persists_non_overlapping_seed_cursors_ac
             execute_watch_with_ports(&opts, &mut runner1, &clock, &temp_id, &drain, &interrupt)
                 .ok()?;
         assert_eq!(rep1.exploration.as_ref().map(|e| e.seed_windows_executed), Some(2));
-        assert_eq!(rep1.passes.len(), 3);
-        let w0 = rep1.passes[1].seed_window?;
-        let w1 = rep1.passes[2].seed_window?;
+        assert_eq!((rep1.cleaned_worktrees, rep1.passes.len()), (1, 3));
+        let (w0, w1) = (rep1.passes[1].seed_window?, rep1.passes[2].seed_window?);
         assert_eq!(w0, SeedWindow::try_new(0, SeedCount::const_new::<10>())?);
         assert_eq!(w1, SeedWindow::try_new(10, SeedCount::const_new::<10>())?);
         assert_eq!((w0.start_seed(), w0.seed_count().as_u32(), w0.next_seed()), (0, 10, 10));
         assert_eq!((w1.start_seed(), w1.seed_count().as_u32(), w1.next_seed()), (10, 10, 20));
-        assert!(runner1.cargo_specs[1].0.args.as_slice().contains(&"--start-seed".to_owned()));
-        assert!(runner1.cargo_specs[1].0.args.as_slice().contains(&"0".to_owned()));
-        assert!(runner1.cargo_specs[2].0.args.as_slice().contains(&"10".to_owned()));
+        assert!(has_arg(&runner1.cargo_specs[1].0, "--start-seed"));
+        assert!(has_arg(&runner1.cargo_specs[1].0, "0"));
+        assert!(!has_arg(&runner1.cargo_specs[1].0, "--seed-tracks-only"));
+        assert!(has_arg(&runner1.cargo_specs[2].0, "10"));
+        assert!(has_arg(&runner1.cargo_specs[2].0, "--seed-tracks-only"));
         let raw_log_after_p1 = fs::read_to_string(&log_file).ok()?;
         assert!(!raw_log_after_p1.contains("workflow_seed"));
         assert!(!raw_log_after_p1.contains("schedule_seed"));
         assert!(!raw_log_after_p1.contains("fault_seed"));
 
-        // Process 2 (restart against the same signal log): Cycle 1 on S1 resumes at [20..30),
-        // Cycle 2 sees new commit S2 and starts S2 cleanly at [0..10).
-        let mut runner2 = RecordingPreemptRunner::new(
-            Arc::clone(&clock),
-            20,
-            vec![
-                // Cycle 1: S1 rev-parse, wt add, dst[20..30) (static_verify skipped!), wt remove, wt prune
-                ok(&format!("{OID_S1}\n")),
-                ok(""),
-                ok("dst 20..30 ok"),
-                ok(""),
-                ok(""),
-                // Cycle 2: S2 rev-parse, wt add, static_verify, rev-parse S2, dst[0..10), wt remove, wt prune
-                ok(&format!("{OID_S2}\n")),
-                ok(""),
-                ok("verify s2 ok"),
-                ok(&format!("{OID_S2}\n")),
-                ok("dst s2 0..10 ok"),
-                ok(""),
-                ok(""),
-            ],
-        );
-        let rep2 =
-            execute_watch_with_ports(&opts, &mut runner2, &clock, &temp_id, &drain, &interrupt)
-                .ok()?;
-        assert_eq!(rep2.passes.len(), 3);
-        assert_eq!(rep2.passes[0].pass, WatchPassKind::DstSweep);
-        assert_eq!(rep2.passes[0].commit_oid.as_str(), OID_S1);
-        assert_eq!(rep2.passes[0].seed_window?.start_seed(), 20);
-        assert_eq!(rep2.passes[0].seed_window?.next_seed(), 30);
-        assert_eq!(rep2.passes[1].pass, WatchPassKind::StaticVerify);
-        assert_eq!(rep2.passes[1].commit_oid.as_str(), OID_S2);
-        assert_eq!(rep2.passes[2].pass, WatchPassKind::DstSweep);
-        assert_eq!(rep2.passes[2].commit_oid.as_str(), OID_S2);
-        assert_eq!(rep2.passes[2].seed_window?.start_seed(), 0);
-        assert_eq!(rep2.passes[2].seed_window?.next_seed(), 10);
+        assert_watch_06_restarted_process(&opts, &clock, &temp_id, &drain, &interrupt)?;
 
         let (records, log) = load_signal_log(&log_file).ok()?;
-        assert_eq!(records.len(), 6);
-        assert_eq!(log.len(), 6);
+        assert_eq!((records.len(), log.len()), (6, 6));
         assert!(records.iter().all(|rec| rec.format_version == WatchLogFormatVersion::CURRENT));
 
-        // Legacy V1 continuous signal log also restores S1's seed cursor to 20.
         let (v1_records, v1_log) = parse_and_replay_signal_log(include_str!(
             "../fixtures/watch_continuous_signal_log_v1.jsonl"
         ))
@@ -822,11 +837,8 @@ fn watch_07_periodic_dst_cov_plateau_and_dst_mutants_surviving_mutant_emit_obser
                 ok("dst 0..10 ok"),
                 ok(&format!("{OID_S1}\n")),
                 ok(cov_table),
-                ok(""),
-                ok(""),
-                // Cycle 2: DstSweep[10..20) + DstCovProbe (plateau 150/200) + DstMutantsProbe (MISSED)
+                // Cycle 2 (reuses S1 worktree!): DstSweep[10..20) + DstCovProbe (plateau 150/200) + DstMutantsProbe (MISSED), exit cleanup
                 ok(&format!("{OID_S1}\n")),
-                ok(""),
                 ok("dst 10..20 ok"),
                 ok(&format!("{OID_S1}\n")),
                 ok(cov_table),
@@ -936,16 +948,13 @@ fn watch_08_cycle_window_budget_exhaustion_and_mid_exploration_preemption_clean_
                 ok(""),
                 ok("verify s1 ok"),
                 ok(&format!("{OID_S1}\n")),
-                ok(""),
-                ok(""),
-                // Cycle 2: S1 DstSweep[0..10) (50ms) -> rev-parse S2 -> PREEMPT DstCovProbe!
+                // Cycle 2 (reuses S1 worktree!): S1 DstSweep[0..10) (50ms) -> rev-parse S2 -> PREEMPT DstCovProbe -> cleanup S1!
                 ok(&format!("{OID_S1}\n")),
-                ok(""),
                 ok("dst s1 0..10 ok"),
                 ok(&format!("{OID_S2}\n")),
                 ok(""),
                 ok(""),
-                // Cycle 3: pending S2 StaticVerify (50ms) -> rev-parse S2 -> cycle budget exhausted before DstSweep
+                // Cycle 3: pending S2 StaticVerify (50ms) -> rev-parse S2 -> cycle budget exhausted before DstSweep -> exit cleanup S2
                 ok(""),
                 ok("verify s2 ok"),
                 ok(&format!("{OID_S2}\n")),
@@ -959,7 +968,7 @@ fn watch_08_cycle_window_budget_exhaustion_and_mid_exploration_preemption_clean_
                 .ok()?;
         assert_eq!(rep.stop_reason, WatchStopReason::MaxCyclesReached);
         assert_eq!(rep.preemptions, 1);
-        assert_eq!(rep.cleaned_worktrees, 3);
+        assert_eq!(rep.cleaned_worktrees, 2);
         assert_eq!(rep.passes[0].pass, WatchPassKind::StaticVerify);
         assert_eq!(rep.passes[0].outcome, WatchPassOutcome::Passed);
         assert_eq!(rep.passes[1].pass, WatchPassKind::DstSweep);
@@ -1256,23 +1265,17 @@ fn watch_11_harness_failures_preserve_seed_cursor_and_bound_retries_until_newer_
                 ok("verify ok"),
                 ok(&format!("{OID_S1}\n")),
                 partial_dst_fail,
-                ok(""),
-                ok(""),
-                // Cycle 2 on S1: retries window [0..10), build error -> HarnessFailed (2/3)
+                // Cycle 2 on S1 (reuses S1 worktree!): retries window [0..10), build error -> HarnessFailed (2/3)
                 ok(&format!("{OID_S1}\n")),
-                ok(""),
                 build_fail.clone(),
-                ok(""),
-                ok(""),
-                // Cycle 3 on S1: retries window [0..10), build error -> HarnessFailed (3/3, limit reached)
+                // Cycle 3 on S1 (reuses S1 worktree!): retries window [0..10), build error -> HarnessFailed (3/3, limit reached)
                 ok(&format!("{OID_S1}\n")),
-                ok(""),
                 build_fail,
-                ok(""),
-                ok(""),
-                // Cycle 4 on S1: rev-parse returns S1, retry ceiling reached -> NO worktree pin, NO cargo call!
+                // Cycle 4 on S1: rev-parse returns S1, retry ceiling reached -> clears S1 worktree, NO cargo call!
                 ok(&format!("{OID_S1}\n")),
-                // Cycle 5 on S2: newer commit arrives -> evaluates StaticVerify + DstSweep[0..10) cleanly!
+                ok(""),
+                ok(""),
+                // Cycle 5 on S2: newer commit arrives -> pins S2, evaluates StaticVerify + DstSweep[0..10), exit cleanup!
                 ok(&format!("{OID_S2}\n")),
                 ok(""),
                 ok("verify s2 ok"),
@@ -1288,7 +1291,7 @@ fn watch_11_harness_failures_preserve_seed_cursor_and_bound_retries_until_newer_
                 .ok()?;
         assert_eq!(report.cycles_executed, 5);
         assert_eq!(report.commits_evaluated, 4);
-        assert_eq!(report.cleaned_worktrees, 4);
+        assert_eq!(report.cleaned_worktrees, 2);
         assert_eq!(report.last_completed_commit.as_ref().map(GitOid::as_str), Some(OID_S2));
         assert_eq!(report.exploration.as_ref().map(|e| e.seed_windows_executed), Some(1));
 
@@ -1469,15 +1472,14 @@ fn the_default_signal_log_is_durable() {
     assert_eq!(checked, Some(()));
 }
 
-/// Known flaw: `T-EFF-WATCH-REUSE-COMMIT-BUILD`. Remove `should_panic` with the fix.
+/// Regression test for `T-EFF-WATCH-REUSE-COMMIT-BUILD`.
 #[test]
-#[should_panic(expected = "each cycle on one commit builds in new directories")]
 fn cycles_on_one_commit_reuse_the_build() {
     let success = ProcessOutput::new(ProcessExit::SUCCESS, "", "");
     let cycles = sweep_twice("rebuild", success);
     assert!(cycles.is_some(), "the two watch cycles did not complete");
     // `cargo xtask dst` builds the simulator below its working directory.
-    let builds = cycles.map(|cycles| {
+    let builds = cycles.as_ref().map(|cycles| {
         let build = |(spec, env): &(CommandSpec, ChildEnvPolicy)| {
             (spec.working_dir.clone(), env.build_cache().clone())
         };
@@ -1487,4 +1489,229 @@ fn cycles_on_one_commit_reuse_the_build() {
         builds.is_some_and(|builds| builds[0] == builds[1]),
         "each cycle on one commit builds in new directories"
     );
+    let seed_tracks_only_flags = cycles.as_ref().map(|cycles| {
+        cycles
+            .sweeps
+            .iter()
+            .map(|(spec, _)| spec.args.as_slice().iter().any(|arg| arg == "--seed-tracks-only"))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        seed_tracks_only_flags,
+        Some(vec![false, true]),
+        "window 1 must run the full suite and window 2 must run --seed-tracks-only"
+    );
+}
+
+fn commit_file_to_repo(
+    repo_dir: &Path,
+    filename: &str,
+    content: &str,
+    message: &str,
+) -> Option<GitOid> {
+    let mut runner = StdProcessRunner::with_clock(SystemClock::new());
+    let run_git = |r: &mut StdProcessRunner<SystemClock>, args: &[&str]| -> Option<ProcessOutput> {
+        let mut full = vec!["-C".to_owned(), repo_dir.to_string_lossy().into_owned()];
+        full.extend(args.iter().map(|s| (*s).to_owned()));
+        let spec = CommandSpec {
+            program: symbiote_adapter_cli::ProgramName::try_new("git".to_owned()).ok()?,
+            args: symbiote_adapter_cli::CommandArgs::try_new(full).ok()?,
+            stdin: symbiote_adapter_cli::CommandStdin::empty(),
+            working_dir: None,
+        };
+        let out = r.run_with_timeout(&spec, CliTimeoutSecs::const_new::<30>()).ok()?;
+        out.exit.is_success().then_some(out)
+    };
+    fs::write(repo_dir.join(filename), content).ok()?;
+    drop(run_git(&mut runner, &["add", filename])?);
+    drop(run_git(&mut runner, &["commit", "-m", message])?);
+    let rev = run_git(&mut runner, &["rev-parse", "main"])?;
+    GitOid::try_new(rev.stdout).ok()
+}
+
+struct BoundedScratchAuditRunner {
+    git_runner: StdProcessRunner<SystemClock>,
+    repo_dir: PathBuf,
+    scratch_dir: PathBuf,
+    cargo_specs: Vec<(CommandSpec, ChildEnvPolicy)>,
+    max_active_worktrees: usize,
+    max_active_targets: usize,
+    advance_after_cargo_call: Option<usize>,
+    fail_rev_parse_after_cargo_call: Option<usize>,
+    advanced: bool,
+    clock: Arc<ManualClock>,
+}
+
+impl BoundedScratchAuditRunner {
+    fn count_active_dirs(&self) -> (usize, usize) {
+        let mut wt = 0usize;
+        let mut target = 0usize;
+        if let Ok(entries) = fs::read_dir(&self.scratch_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(WATCH_WORKTREE_PREFIX) {
+                    wt += 1;
+                } else if name.starts_with(WATCH_TARGET_PREFIX) {
+                    target += 1;
+                }
+            }
+        }
+        (wt, target)
+    }
+}
+
+impl ProcessRunner for BoundedScratchAuditRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        if self.fail_rev_parse_after_cargo_call.is_some_and(|n| self.cargo_specs.len() >= n)
+            && spec.args.as_slice().get(2).map(String::as_str) == Some("rev-parse")
+        {
+            return Ok(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::new(128)),
+                "",
+                "simulated ref disappearance",
+            ));
+        }
+        self.git_runner.run(spec)
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: CliTimeoutSecs,
+    ) -> Result<ProcessOutput, ProcessError> {
+        if self.fail_rev_parse_after_cargo_call.is_some_and(|n| self.cargo_specs.len() >= n)
+            && spec.args.as_slice().get(2).map(String::as_str) == Some("rev-parse")
+        {
+            return Ok(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::new(128)),
+                "",
+                "simulated ref disappearance",
+            ));
+        }
+        self.git_runner.run_with_timeout(spec, timeout)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        _timeout: Option<CliTimeoutSecs>,
+        _budget_ms: Option<u64>,
+        _cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        let (wt, target) = self.count_active_dirs();
+        self.max_active_worktrees = self.max_active_worktrees.max(wt);
+        self.max_active_targets = self.max_active_targets.max(target);
+        self.cargo_specs.push((spec.clone(), env_policy.clone()));
+        let _ = self.clock.advance_millis(25);
+        if !self.advanced
+            && self.advance_after_cargo_call.is_some_and(|n| self.cargo_specs.len() == n)
+        {
+            self.advanced = true;
+            drop(commit_file_to_repo(&self.repo_dir, "second.txt", "v2\n", "Second commit"));
+        }
+        Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "ok", "")))
+    }
+}
+
+// @WATCH-12
+#[test]
+fn watch_12_continuous_cycles_reuse_commit_build_switch_to_seed_tracks_only_and_bound_active_worktrees()
+ {
+    let checked = (|| -> Option<()> {
+        let root = temp_test_dir("watch12");
+        let repo_dir = root.join("repo");
+        let scratch_dir = root.join("scratch");
+        let log_file = root.join("signals.jsonl");
+        let oid_s1 = init_local_git_repo(&repo_dir)?;
+
+        let opts = make_continuous_options(
+            &repo_dir,
+            &scratch_dir,
+            &log_file,
+            WatchMaxCycles::const_new::<3>(),
+            None,
+            None,
+            None,
+        )?;
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::new(1212)?);
+        let interrupt = AtomicBool::new(false);
+
+        // Cycles 1 & 2 evaluate S1 (reusing worktree + target; cycle 2 adds --seed-tracks-only).
+        // After cargo call 3 (cycle 2's dst sweep), main advances to S2 -> Cycle 3 replaces S1
+        // before pinning S2 and runs full suite (no --seed-tracks-only) for S2's first window.
+        let mut runner = BoundedScratchAuditRunner {
+            git_runner: StdProcessRunner::with_clock(SystemClock::new()),
+            repo_dir: repo_dir.clone(),
+            scratch_dir: scratch_dir.clone(),
+            cargo_specs: Vec::new(),
+            max_active_worktrees: 0,
+            max_active_targets: 0,
+            advance_after_cargo_call: Some(3),
+            fail_rev_parse_after_cargo_call: None,
+            advanced: false,
+            clock: Arc::clone(&clock),
+        };
+
+        let report =
+            execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+
+        assert_eq!(report.stop_reason, WatchStopReason::MaxCyclesReached);
+        assert_eq!(report.cleaned_worktrees, 2);
+        assert_eq!(runner.max_active_worktrees, 1);
+        assert_eq!(runner.max_active_targets, 1);
+        assert_eq!(runner.cargo_specs.len(), 5);
+
+        let build_of = |idx: usize| {
+            (
+                runner.cargo_specs[idx].0.working_dir.clone(),
+                runner.cargo_specs[idx].1.build_cache().clone(),
+            )
+        };
+        // Cycle 1 verify (0), Cycle 1 dst[0..10) (1), Cycle 2 dst[10..20) (2) all share S1 build.
+        assert_eq!(build_of(0), build_of(1));
+        assert_eq!(build_of(1), build_of(2));
+        // Cycle 3 verify (3) and Cycle 3 dst[0..10) (4) share S2 build, distinct from S1.
+        assert_ne!(build_of(2), build_of(3));
+        assert_eq!(build_of(3), build_of(4));
+
+        assert!(
+            !runner.cargo_specs[1].0.args.as_slice().contains(&"--seed-tracks-only".to_owned())
+        );
+        assert!(runner.cargo_specs[2].0.args.as_slice().contains(&"--seed-tracks-only".to_owned()));
+        assert!(
+            !runner.cargo_specs[4].0.args.as_slice().contains(&"--seed-tracks-only".to_owned())
+        );
+        assert_ne!(report.last_completed_commit.as_ref(), Some(&oid_s1));
+        assert_eq!(runner.count_active_dirs(), (0, 0));
+
+        // Second listener fails mid-loop on Cycle 2 rev-parse -> active build is still removed cleanly.
+        let mut err_runner = BoundedScratchAuditRunner {
+            git_runner: StdProcessRunner::with_clock(SystemClock::new()),
+            repo_dir,
+            scratch_dir: scratch_dir.clone(),
+            cargo_specs: Vec::new(),
+            max_active_worktrees: 0,
+            max_active_targets: 0,
+            advance_after_cargo_call: None,
+            fail_rev_parse_after_cargo_call: Some(1),
+            advanced: false,
+            clock: Arc::clone(&clock),
+        };
+        let err_res =
+            execute_watch_with_ports(&opts, &mut err_runner, &clock, &temp_id, &drain, &interrupt);
+        assert!(err_res.is_err());
+        assert!(
+            err_runner.cargo_specs[0].0.args.as_slice().contains(&"--seed-tracks-only".to_owned()),
+            "restarted listener on S2 must keep --seed-tracks-only after S2's first completed window"
+        );
+        assert_eq!(err_runner.count_active_dirs(), (0, 0));
+
+        drop(fs::remove_dir_all(&root));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }

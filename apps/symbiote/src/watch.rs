@@ -340,6 +340,37 @@ pub enum WatchPassOutcome {
     Preempted,
 }
 
+/// Closed two-state scope for `sym watch` `cargo xtask dst` invocations on a commit.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WatchDstSweepScope {
+    /// Execute the full `symbiote-sim` suite (all fixed tests plus all seed-window tracks)
+    /// for a commit's initial uncompleted window.
+    #[verin(wire = "full_suite")]
+    FullSuite,
+    /// Execute only the `SEED_WINDOW_TRACKS` tracks (`--seed-tracks-only`) after the
+    /// commit has already completed at least one full window, still requiring a complete
+    /// receipt from every seed-window track.
+    #[verin(wire = "seed_tracks_only")]
+    SeedTracksOnly,
+}
+
+/// Closed three-state transition decision for the single-slot commit build cache when
+/// preparing to evaluate a target commit OID.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WatchBuildCacheAction {
+    /// Keep and reuse the existing pinned worktree and isolated Cargo target directory.
+    #[verin(wire = "reuse")]
+    Reuse,
+    /// Pin a fresh detached worktree and isolated Cargo target directory when no slot is active.
+    #[verin(wire = "pin_fresh")]
+    PinFresh,
+    /// Remove the active worktree and target directory for the prior commit before pinning the new one.
+    #[verin(wire = "replace")]
+    Replace,
+}
+
 /// Closed three-state termination reason for a `sym watch` run.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -665,6 +696,55 @@ verin::verus! {
                 out <==> self == Self::Continuous,
         {
             matches!(self, Self::Continuous)
+        }
+    }
+
+    impl WatchDstSweepScope {
+        /// Choose the `cargo xtask dst` scope for a commit given how many seed windows
+        /// have already completed on that commit.
+        #[inline]
+        #[must_use]
+        pub const fn for_completed_windows(completed_windows: u32) -> (out: Self)
+            ensures
+                (completed_windows == 0) <==> (out == Self::FullSuite),
+                (completed_windows > 0) <==> (out == Self::SeedTracksOnly),
+        {
+            if completed_windows == 0 {
+                Self::FullSuite
+            } else {
+                Self::SeedTracksOnly
+            }
+        }
+
+        /// Return `true` iff `--seed-tracks-only` must be passed to `cargo xtask dst`.
+        #[inline]
+        #[must_use]
+        pub const fn uses_seed_tracks_only_flag(self) -> (out: bool)
+            ensures
+                out <==> (self == Self::SeedTracksOnly),
+        {
+            matches!(self, Self::SeedTracksOnly)
+        }
+    }
+
+    /// Decide how the single-slot commit build cache transitions given whether an active
+    /// worktree exists and matches the target commit (`None` = no active slot,
+    /// `Some(true)` = active slot matches target commit, `Some(false)` = active slot is
+    /// pinned to a different commit).
+    #[inline]
+    #[must_use]
+    pub const fn plan_build_cache_action(
+        active_matches_commit: Option<bool>,
+    ) -> (out: WatchBuildCacheAction)
+        ensures
+            active_matches_commit is None <==> out == WatchBuildCacheAction::PinFresh,
+            active_matches_commit == Some(true) <==> out == WatchBuildCacheAction::Reuse,
+            active_matches_commit == Some(false) <==> out == WatchBuildCacheAction::Replace,
+    {
+        match active_matches_commit {
+            None => WatchBuildCacheAction::PinFresh,
+            Some(true) => WatchBuildCacheAction::Reuse,
+            Some(false) => WatchBuildCacheAction::Replace,
         }
     }
 
@@ -1354,12 +1434,93 @@ pub struct WatchReport {
     pub exploration: Option<WatchExplorationSummary>,
 }
 
-/// Active detached scratch worktree and isolated Cargo target directory pair.
-struct ActiveScratchWorktree {
+/// Active detached scratch worktree and isolated Cargo target directory pair
+/// owned for one pinned Git commit OID.
+///
+/// The zero-branch `Drop` implementation guarantees filesystem removal even on
+/// unexpected unwinding; normal lifecycle exits call [`CommitBuildCache::clear`]
+/// first so Git worktree metadata is pruned cleanly as well.
+pub(crate) struct PinnedCommitWorktree {
+    commit_oid: GitOid,
     worktree_path: PathBuf,
     worktree_dir: WorkingDir,
     target_path: PathBuf,
     target_dir: WorkingDir,
+}
+
+impl Drop for PinnedCommitWorktree {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.worktree_path));
+        drop(fs::remove_dir_all(&self.target_path));
+    }
+}
+
+/// Single-slot owner of at most one pinned scratch worktree and isolated Cargo
+/// target directory keyed by immutable Git commit OID.
+///
+/// Enforces by construction that consecutive cycles on one commit reuse the
+/// same worktree and build cache, while switching commits removes the prior
+/// worktree and build cache before creating the replacement so at most one
+/// active build exists on disk per watcher at any time.
+pub(crate) struct CommitBuildCache {
+    active: Option<PinnedCommitWorktree>,
+}
+
+impl CommitBuildCache {
+    pub(crate) fn empty() -> Self {
+        Self { active: None }
+    }
+
+    pub(crate) fn clear(
+        &mut self,
+        runner: &mut dyn ProcessRunner,
+        repo_path: &WatchRepoPath,
+        timeout: CliTimeoutSecs,
+    ) -> bool {
+        let Some(active) = self.active.take() else {
+            return false;
+        };
+        cleanup_worktree_path(
+            runner,
+            repo_path,
+            &active.worktree_path,
+            &active.target_path,
+            timeout,
+        );
+        true
+    }
+
+    pub(crate) fn ensure_for_commit(
+        &mut self,
+        runner: &mut dyn ProcessRunner,
+        repo_path: &WatchRepoPath,
+        scratch_dir: &Path,
+        commit_oid: &GitOid,
+        temp_id: &dyn TempIdPort,
+        timeout: CliTimeoutSecs,
+    ) -> Result<(&PinnedCommitWorktree, bool), AppError> {
+        let action = plan_build_cache_action(
+            self.active.as_ref().map(|existing| existing.commit_oid == *commit_oid),
+        );
+        let cleaned_prior = match action {
+            WatchBuildCacheAction::Reuse | WatchBuildCacheAction::PinFresh => false,
+            WatchBuildCacheAction::Replace => self.clear(runner, repo_path, timeout),
+        };
+        let active = if let Some(ref existing) = self.active {
+            existing
+        } else {
+            let pinned = pin_detached_worktree(
+                runner,
+                repo_path,
+                scratch_dir,
+                commit_oid,
+                temp_id,
+                timeout,
+            )?;
+            self.active.insert(pinned)
+        };
+        Ok((active, cleaned_prior))
+    }
 }
 
 /// Rehydrated per-commit exploration cursor and probe state.
@@ -2397,7 +2558,7 @@ fn pin_detached_worktree(
     commit_oid: &GitOid,
     temp_id: &dyn TempIdPort,
     timeout: CliTimeoutSecs,
-) -> Result<ActiveScratchWorktree, AppError> {
+) -> Result<PinnedCommitWorktree, AppError> {
     let short_oid = &commit_oid.as_str()[..12];
     let suffix = format!("{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
     let worktree_path = scratch_dir.join(format!("{WATCH_WORKTREE_PREFIX}{suffix}"));
@@ -2421,7 +2582,13 @@ fn pin_detached_worktree(
         cleanup_worktree_path(runner, repo_path, &worktree_path, &target_path, timeout);
         return Err(err);
     }
-    Ok(ActiveScratchWorktree { worktree_path, worktree_dir, target_path, target_dir })
+    Ok(PinnedCommitWorktree {
+        commit_oid: commit_oid.clone(),
+        worktree_path,
+        worktree_dir,
+        target_path,
+        target_dir,
+    })
 }
 
 fn pass_command_args(
@@ -2429,21 +2596,38 @@ fn pass_command_args(
     commit_oid: &GitOid,
     start_seed: u64,
     dst_seeds: SeedCount,
+    dst_scope: WatchDstSweepScope,
 ) -> CommandArgs {
     match pass {
         WatchPassKind::StaticVerify => {
             CommandArgs::from_array(["xtask".to_owned(), "verify".to_owned()])
         }
-        WatchPassKind::DstSweep => CommandArgs::from_array([
-            "xtask".to_owned(),
-            "dst".to_owned(),
-            "--profile".to_owned(),
-            "bounded".to_owned(),
-            "--start-seed".to_owned(),
-            start_seed.to_string(),
-            "--seeds".to_owned(),
-            dst_seeds.as_u32().to_string(),
-        ]),
+        WatchPassKind::DstSweep => {
+            if dst_scope.uses_seed_tracks_only_flag() {
+                CommandArgs::from_array([
+                    "xtask".to_owned(),
+                    "dst".to_owned(),
+                    "--profile".to_owned(),
+                    "bounded".to_owned(),
+                    "--start-seed".to_owned(),
+                    start_seed.to_string(),
+                    "--seeds".to_owned(),
+                    dst_seeds.as_u32().to_string(),
+                    "--seed-tracks-only".to_owned(),
+                ])
+            } else {
+                CommandArgs::from_array([
+                    "xtask".to_owned(),
+                    "dst".to_owned(),
+                    "--profile".to_owned(),
+                    "bounded".to_owned(),
+                    "--start-seed".to_owned(),
+                    start_seed.to_string(),
+                    "--seeds".to_owned(),
+                    dst_seeds.as_u32().to_string(),
+                ])
+            }
+        }
         WatchPassKind::DstCovProbe => {
             CommandArgs::from_array(["xtask".to_owned(), "dst-cov".to_owned()])
         }
@@ -2488,16 +2672,17 @@ struct PassRunOutput {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single internal helper driving one verification pass with explicit seed cursor and clamped cycle budget"
+    reason = "single internal helper driving one verification pass with explicit seed cursor, DST sweep scope, and clamped cycle budget"
 )]
 fn run_verification_pass(
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
     cargo_program: &ProgramName,
-    active: &ActiveScratchWorktree,
+    active: &PinnedCommitWorktree,
     pass: WatchPassKind,
     commit_oid: &GitOid,
     start_seed: u64,
+    dst_scope: WatchDstSweepScope,
     active_window: Option<SeedWindow>,
     options: &WatchOptions,
     effective_budget_ms: u64,
@@ -2505,7 +2690,7 @@ fn run_verification_pass(
 ) -> PassRunOutput {
     let spec = CommandSpec {
         program: cargo_program.clone(),
-        args: pass_command_args(pass, commit_oid, start_seed, options.dst_seeds),
+        args: pass_command_args(pass, commit_oid, start_seed, options.dst_seeds, dst_scope),
         stdin: CommandStdin::empty(),
         working_dir: Some(active.worktree_dir.clone()),
     };
@@ -2963,14 +3148,14 @@ fn finalize_executed_pass(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single internal helper encapsulating pinned-worktree pass execution so the caller enforces one RAII cleanup path"
+    reason = "single internal helper encapsulating pinned-worktree pass execution so the caller enforces one commit-build-cache lifecycle"
 )]
 fn run_commit_passes(
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
     cargo_program: &ProgramName,
-    active: &ActiveScratchWorktree,
+    active: &PinnedCommitWorktree,
     commit_oid: &GitOid,
     planned: Vec<WatchPassKind>,
     commit_state: &mut CommitExplorationState,
@@ -3042,6 +3227,7 @@ fn run_commit_passes(
         let active_window = (pass == WatchPassKind::DstSweep)
             .then(|| SeedWindow::try_new(commit_state.next_seed, options.dst_seeds))
             .flatten();
+        let dst_scope = WatchDstSweepScope::for_completed_windows(commit_state.completed_windows);
         let run_output = run_verification_pass(
             runner,
             clock,
@@ -3050,6 +3236,7 @@ fn run_commit_passes(
             pass,
             commit_oid,
             commit_state.next_seed,
+            dst_scope,
             active_window,
             options,
             effective_budget_ms,
@@ -3102,56 +3289,6 @@ where
     execute_watch_dyn(options, runner, &clock, &temp_id, &drain_wait, interrupt)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single internal helper pairing detached-worktree pin, pass execution, and unconditional cleanup"
-)]
-fn evaluate_pinned_commit(
-    options: &WatchOptions,
-    runner: &mut dyn ProcessRunner,
-    clock: &dyn ClockPort,
-    temp_id: &dyn TempIdPort,
-    cargo_program: &ProgramName,
-    scratch_path: &Path,
-    log_path: &Path,
-    commit_oid: &GitOid,
-    planned: Vec<WatchPassKind>,
-    commit_state: &mut CommitExplorationState,
-    last_seq: &mut u64,
-    interrupt: &AtomicBool,
-) -> Result<CommitPassesOutcome, AppError> {
-    let active = pin_detached_worktree(
-        runner,
-        &options.repo_path,
-        scratch_path,
-        commit_oid,
-        temp_id,
-        options.pass_budget_secs,
-    )?;
-    let eval_result = run_commit_passes(
-        runner,
-        clock,
-        temp_id,
-        cargo_program,
-        &active,
-        commit_oid,
-        planned,
-        commit_state,
-        options,
-        log_path,
-        last_seq,
-        interrupt,
-    );
-    cleanup_worktree_path(
-        runner,
-        &options.repo_path,
-        &active.worktree_path,
-        &active.target_path,
-        options.pass_budget_secs,
-    );
-    eval_result
-}
-
 struct WatchRunAccum {
     cycles_executed: u32,
     commits_evaluated: u32,
@@ -3183,9 +3320,12 @@ impl WatchRunAccum {
         }
     }
 
+    fn record_cleaned_worktree(&mut self, cleaned: bool) {
+        self.cleaned_worktrees = self.cleaned_worktrees.saturating_add(u32::from(cleaned));
+    }
+
     fn record_evaluation(&mut self, commit_oid: GitOid, eval: CommitPassesOutcome) {
         self.commits_evaluated = self.commits_evaluated.saturating_add(1);
-        self.cleaned_worktrees = self.cleaned_worktrees.saturating_add(1);
         self.signals_emitted = self.signals_emitted.saturating_add(eval.emitted);
         self.seed_windows_executed =
             self.seed_windows_executed.saturating_add(eval.seed_windows_executed);
@@ -3235,6 +3375,105 @@ impl WatchRunAccum {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal loop helper separated from entry so the caller enforces unconditional build-cache cleanup on both Ok and Err"
+)]
+fn run_watch_loop(
+    options: &WatchOptions,
+    runner: &mut dyn ProcessRunner,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
+    drain_wait: &dyn DrainWaitPort,
+    cargo_program: &ProgramName,
+    scratch_path: &Path,
+    log_path: &Path,
+    commit_states: &mut BTreeMap<GitOid, CommitExplorationState>,
+    last_seq: &mut u64,
+    interrupt: &AtomicBool,
+    build_cache: &mut CommitBuildCache,
+    acc: &mut WatchRunAccum,
+) -> Result<WatchStopReason, AppError> {
+    loop {
+        if interrupt.load(Ordering::Acquire) {
+            return Ok(WatchStopReason::Interrupted);
+        }
+        let commit_oid = match acc.pending_commit.take() {
+            Some(preempted_oid) => preempted_oid,
+            None => resolve_ref_commit_oid(
+                runner,
+                &options.repo_path,
+                &options.git_ref,
+                options.pass_budget_secs,
+            )?,
+        };
+        acc.cycles_executed = acc.cycles_executed.saturating_add(1);
+
+        let should_evaluate = options.exploration_mode.is_continuous()
+            || acc.last_completed_commit.as_ref() != Some(&commit_oid);
+        let planned = if should_evaluate {
+            let commit_state = commit_states.entry(commit_oid.clone()).or_default();
+            plan_cycle_passes(options, commit_state)
+        } else {
+            Vec::new()
+        };
+
+        if planned.is_empty() {
+            acc.record_cleaned_worktree(build_cache.clear(
+                runner,
+                &options.repo_path,
+                options.pass_budget_secs,
+            ));
+        } else {
+            let commit_state = commit_states.entry(commit_oid.clone()).or_default();
+            let (active, cleaned_prior) = build_cache.ensure_for_commit(
+                runner,
+                &options.repo_path,
+                scratch_path,
+                &commit_oid,
+                temp_id,
+                options.pass_budget_secs,
+            )?;
+            acc.record_cleaned_worktree(cleaned_prior);
+            let eval = run_commit_passes(
+                runner,
+                clock,
+                temp_id,
+                cargo_program,
+                active,
+                &commit_oid,
+                planned,
+                commit_state,
+                options,
+                log_path,
+                last_seq,
+                interrupt,
+            )?;
+            let preempted = eval.preempted_by.is_some();
+            let completed = eval.completed;
+            acc.record_evaluation(commit_oid, eval);
+            if preempted || (!options.exploration_mode.is_continuous() && completed) {
+                acc.record_cleaned_worktree(build_cache.clear(
+                    runner,
+                    &options.repo_path,
+                    options.pass_budget_secs,
+                ));
+            }
+        }
+
+        if let Some(reason) = options
+            .cycle_limit
+            .stop_reason_after_cycle(acc.cycles_executed, interrupt.load(Ordering::Acquire))
+        {
+            return Ok(reason);
+        }
+        if acc.pending_commit.is_none() {
+            drain_wait
+                .wait(DrainWaitKind::BlockedPoll, Duration::from_millis(options.poll_ms.as_u64()));
+        }
+    }
+}
+
 pub(crate) fn execute_watch_dyn_with_cargo(
     options: &WatchOptions,
     runner: &mut dyn ProcessRunner,
@@ -3272,57 +3511,29 @@ pub(crate) fn execute_watch_dyn_with_cargo(
         options.pass_budget_secs,
     )?;
     let mut acc = WatchRunAccum::new(cleaned_worktrees);
+    let mut build_cache = CommitBuildCache::empty();
 
-    let stop_reason = loop {
-        if interrupt.load(Ordering::Acquire) {
-            break WatchStopReason::Interrupted;
-        }
-        let commit_oid = match acc.pending_commit.take() {
-            Some(preempted_oid) => preempted_oid,
-            None => resolve_ref_commit_oid(
-                runner,
-                &options.repo_path,
-                &options.git_ref,
-                options.pass_budget_secs,
-            )?,
-        };
-        acc.cycles_executed = acc.cycles_executed.saturating_add(1);
-
-        let should_evaluate = options.exploration_mode.is_continuous()
-            || acc.last_completed_commit.as_ref() != Some(&commit_oid);
-        if should_evaluate {
-            let commit_state = commit_states.entry(commit_oid.clone()).or_default();
-            let planned = plan_cycle_passes(options, commit_state);
-            if !planned.is_empty() {
-                let eval = evaluate_pinned_commit(
-                    options,
-                    runner,
-                    clock,
-                    temp_id,
-                    &cargo_program,
-                    scratch_path,
-                    log_path,
-                    &commit_oid,
-                    planned,
-                    commit_state,
-                    &mut last_seq,
-                    interrupt,
-                )?;
-                acc.record_evaluation(commit_oid, eval);
-            }
-        }
-
-        if let Some(reason) = options
-            .cycle_limit
-            .stop_reason_after_cycle(acc.cycles_executed, interrupt.load(Ordering::Acquire))
-        {
-            break reason;
-        }
-        if acc.pending_commit.is_none() {
-            drain_wait
-                .wait(DrainWaitKind::BlockedPoll, Duration::from_millis(options.poll_ms.as_u64()));
-        }
-    };
+    let loop_result = run_watch_loop(
+        options,
+        runner,
+        clock,
+        temp_id,
+        drain_wait,
+        &cargo_program,
+        scratch_path,
+        log_path,
+        &mut commit_states,
+        &mut last_seq,
+        interrupt,
+        &mut build_cache,
+        &mut acc,
+    );
+    acc.record_cleaned_worktree(build_cache.clear(
+        runner,
+        &options.repo_path,
+        options.pass_budget_secs,
+    ));
+    let stop_reason = loop_result?;
 
     Ok(acc.into_report(options, scratch_dir, signal_log_path, stop_reason))
 }
