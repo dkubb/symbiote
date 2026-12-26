@@ -2001,15 +2001,22 @@ mod full_transport_contracts {
                 Err(io::Error::other("no thread"))
             });
             prop_assert!(sp_fail1.is_err(), "reaper spawn failure must return Err");
-            let sp_fail2 = sp_ok.spawn_inner_with_thread_spawner(&base_req, None, None, &mut |task| {
-                calls += 1;
-                if calls == 1 {
-                    thread::Builder::new().spawn(task)
-                } else {
-                    Err(io::Error::other("no worker"))
-                }
-            });
+            let (jtx_fail2, jrx_fail2) = mpsc::sync_channel(1);
+            let sp_fail2 = sp_ok.spawn_inner_with_thread_spawner(
+                &base_req,
+                None,
+                Some(jtx_fail2),
+                &mut |task| {
+                    calls += 1;
+                    if calls == 1 {
+                        thread::Builder::new().spawn(task)
+                    } else {
+                        Err(io::Error::other("no worker"))
+                    }
+                },
+            );
             prop_assert!(sp_fail2.is_err(), "worker spawn failure must return Err");
+            prop_assert_eq!(jrx_fail2.recv_timeout(std::time::Duration::from_secs(5)), Ok(()));
             let (jtx_ok, jrx_ok) = mpsc::sync_channel(1);
             if let Ok(mut h_ok) = sp_ok.spawn_post_json_with_join_signal(&base_req, Some(5_000), jtx_ok) {
                 let _ = jrx_ok.recv();
