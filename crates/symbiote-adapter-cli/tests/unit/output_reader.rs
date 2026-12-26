@@ -238,11 +238,20 @@ mod system_pipe {
         use nix::fcntl::{FcntlArg, OFlag, fcntl};
 
         let checked = (|| -> Option<()> {
-            let (reader, _writer) = io::pipe().ok()?;
+            let (reader, writer) = io::pipe().ok()?;
             let other = reader.try_clone().ok()?;
-            let _stream = crate::ChildOutputStream::from_pipe(reader).ok()?;
+            let stream = crate::ChildOutputStream::from_pipe(reader).ok()?;
             let flags = OFlag::from_bits_truncate(fcntl(&other, FcntlArg::F_GETFL).ok()?);
             assert!(flags.contains(OFlag::O_NONBLOCK));
+            drop((other, writer));
+            let mut slot = stream.into_slot();
+            let started = Instant::now();
+            while slot.poll("stdout") == Ok(false) {
+                assert!(started.elapsed() < Duration::from_secs(5), "reader stream did not finish");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(slot.poll("stdout"), Ok(true));
+            assert_eq!(slot.into_bytes(), b"");
             Some(())
         })();
         assert_eq!(checked, Some(()));
