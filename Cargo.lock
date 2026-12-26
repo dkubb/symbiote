@@ -487,6 +487,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "symbiote-babl"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "verin",
+ "vstd",
+]
+
+[[package]]
 name = "symbiote-context"
 version = "0.0.0"
 dependencies = [

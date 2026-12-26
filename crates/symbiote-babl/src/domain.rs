@@ -1,0 +1,708 @@
+//! Bounded `verin` domain types and closed sets for `symbiote-babl`.
+
+use alloc::string::String;
+use core::fmt;
+use core::num::NonZeroU8;
+
+use thiserror::Error;
+
+/// Maximum number of distinct [`CrateName`] values linked to one signal.
+pub const MAX_AFFECTED_CRATES: usize = 64;
+
+/// Maximum number of distinct [`RequirementTag`] values linked to one signal.
+pub const MAX_LINKED_TAGS: usize = 64;
+
+/// Maximum number of distinct causal parent `EventId`s linked to one signal.
+pub const MAX_CAUSAL_PARENTS: usize = 64;
+
+/// Explicit wire format discriminator for `symbiote-babl` signal payloads (`1..=1`).
+///
+/// Backed by [`NonZeroU8`] so zero is unrepresentable in layout and
+/// `Option<FormatVersion>` carries zero size overhead.
+#[verin::domain(1..=1)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FormatVersion(NonZeroU8);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<FormatVersion>>() == core::mem::size_of::<FormatVersion>());
+const _: () = assert!(core::mem::size_of::<FormatVersion>() == core::mem::size_of::<u8>());
+
+impl FormatVersion {
+    /// Initial explicitly discriminated `symbiote-babl` wire format (`1`).
+    pub const V1: Self = Self::const_new::<1>();
+
+    /// Current wire format emitted on newly serialized signals (`1`).
+    pub const CURRENT: Self = Self::V1;
+
+    /// Decode a raw numeric format discriminator fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnsupportedFormatVersion`] when `raw` is not equal to `1`.
+    pub fn decode_wire(raw: u8) -> Result<Self, UnsupportedFormatVersion> {
+        if crate::proofs::check_format_version_wire(raw) {
+            Ok(Self::V1)
+        } else {
+            Err(UnsupportedFormatVersion { found: raw })
+        }
+    }
+}
+
+/// Fail-closed error returned when a wire format discriminator is unsupported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("unsupported babl format_version `{found}`; expected `1`")]
+pub struct UnsupportedFormatVersion {
+    /// Unsupported numeric discriminator supplied by caller or wire input.
+    pub found: u8,
+}
+
+/// Closed four-level engineering Work Stratum taxonomy (`L4` through `L1`).
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkStratum {
+    /// Governance: planning, prioritization, merge topology, authority order, and SDLC ratchets.
+    #[verin(wire = "L4")]
+    L4,
+    /// Architecture and Boundaries: crate layering, injectable ports, supply-chain pins, and tooling.
+    #[verin(wire = "L3")]
+    L3,
+    /// Contracts and Data Models: domain types, Verus laws, Gherkin specs, glossary, and oracles.
+    #[verin(wire = "L2")]
+    L2,
+    /// Concrete Execution and Triage: local hygiene, tests, coverage/RTI gates, and tactical fixes.
+    #[verin(wire = "L1")]
+    L1,
+}
+
+/// Closed seven-state lifecycle classification of a `symbiote-babl` claim.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClaimStatus {
+    /// Raw machine-observed signal emitted by telemetry, verification, or exploration.
+    #[verin(wire = "observed")]
+    Observed,
+    /// Synthesized failure class or cluster inferred from one or more observations.
+    #[verin(wire = "inferred")]
+    Inferred,
+    /// Concrete guardrail, compaction, or preference change awaiting human ruling.
+    #[verin(wire = "proposed")]
+    Proposed,
+    /// Claim ratified by explicit human ruling.
+    #[verin(wire = "accepted")]
+    Accepted,
+    /// Active tension between competing preferences, packs, or disconfirming evidence.
+    #[verin(wire = "contested")]
+    Contested,
+    /// Absorbing terminal state for a claim replaced by a stronger or newer ruling.
+    #[verin(wire = "superseded")]
+    Superseded,
+    /// Absorbing terminal state for a claim declined by explicit human ruling.
+    #[verin(wire = "rejected")]
+    Rejected,
+}
+
+/// Closed five-layer Prevention and Maintenance-Cost Ladder (strongest to weakest).
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PreventionLayer {
+    /// Strongest: make invalid states unrepresentable via Rust types and visibility.
+    #[verin(wire = "type_shape")]
+    TypeShape,
+    /// Formal boundary proofs (`verin` + Verus / Lean invariants).
+    #[verin(wire = "boundary_proof")]
+    BoundaryProof,
+    /// Deterministic static tools (Clippy, `cargo xtask verify`, `cargo deny`).
+    #[verin(wire = "deterministic_tool")]
+    DeterministicTool,
+    /// Dynamic verification suites (unit, property, DST, coverage, mutation, backtests).
+    #[verin(wire = "evaluation")]
+    Evaluation,
+    /// Weakest: residual prose preferences, skills, and human review checklists.
+    #[verin(wire = "guidance")]
+    Guidance,
+}
+
+/// Closed nine-variant taxonomy of signal producers feeding the causal signal log.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignalSource {
+    /// Deterministic Simulation Testing seed sweep (`cargo xtask dst`).
+    #[verin(wire = "dst_sweep")]
+    DstSweep,
+    /// Deterministic Simulation Testing coverage measurement (`cargo xtask dst-cov`).
+    #[verin(wire = "dst_cov")]
+    DstCov,
+    /// Diff-scoped Deterministic Simulation Testing mutation audit (`cargo xtask dst-mutants`).
+    #[verin(wire = "dst_mutants")]
+    DstMutants,
+    /// Live `1x` soft-limit threshold crossing emitted by `SoftLimitObserver`.
+    #[verin(wire = "soft_limit")]
+    SoftLimit,
+    /// Operational telemetry emitted during `sym` plan execution.
+    #[verin(wire = "run_plan_telemetry")]
+    RunPlanTelemetry,
+    /// Deterministic static check failure (`cargo xtask verify`, Clippy, or docs lint).
+    #[verin(wire = "static_verify")]
+    StaticVerify,
+    /// Read-only foreign pack or peer cross-review finding.
+    #[verin(wire = "cross_review")]
+    CrossReview,
+    /// Spec-only clean-room rebuild drill finding.
+    #[verin(wire = "clean_room_rebuild_drill")]
+    CleanRoomRebuildDrill,
+    /// Explicit human decision recorded by the repository owner.
+    #[verin(wire = "human_ruling")]
+    HumanRuling,
+}
+
+/// Closed five-state human decision verdict on a proposed or contested claim.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HumanVerdict {
+    /// Accept the claim as proposed.
+    #[verin(wire = "accepted")]
+    Accepted,
+    /// Accept the claim with explicit modifications recorded in the rationale.
+    #[verin(wire = "modified")]
+    Modified,
+    /// Reject the claim permanently.
+    #[verin(wire = "rejected")]
+    Rejected,
+    /// Mark the claim contested pending trade-off resolution or further evidence.
+    #[verin(wire = "contested")]
+    Contested,
+    /// Defer decision while leaving the claim proposed.
+    #[verin(wire = "deferred")]
+    Deferred,
+}
+
+/// Validated 40-character lowercase hexadecimal Git SHA-1 commit OID.
+#[verin::domain(normalize(trim_ascii), bytes(40), each_char(ascii_hexdigit_lower))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitSha1(String);
+
+/// Validated 64-character lowercase hexadecimal Git SHA-256 commit OID.
+#[verin::domain(normalize(trim_ascii), bytes(64), each_char(ascii_hexdigit_lower))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitSha256(String);
+
+/// Validated immutable Git object identifier (exact 40-hex SHA-1 or 64-hex SHA-256).
+///
+/// Intermediate lengths (`41..=63`) and non-hex characters are unrepresentable by
+/// construction. Leading/trailing ASCII whitespace is trimmed and uppercase ASCII
+/// hex digits are normalized to lowercase during [`Self::try_new`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GitOid {
+    /// 40-character lowercase hexadecimal SHA-1 Git OID.
+    Sha1(GitSha1),
+    /// 64-character lowercase hexadecimal SHA-256 Git OID.
+    Sha256(GitSha256),
+}
+
+/// Validation error returned when parsing a [`GitOid`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum GitOidError {
+    /// Length after ASCII trimming was neither 40 (SHA-1) nor 64 (SHA-256).
+    #[error("Git OID must be 40 (SHA-1) or 64 (SHA-256) hex characters, got {len}")]
+    InvalidLength {
+        /// Trimmed byte length encountered.
+        len: usize,
+    },
+    /// Input contained a non-hexadecimal character.
+    #[error("Git OID must contain only ASCII hexadecimal characters")]
+    InvalidHex,
+}
+
+impl GitOid {
+    /// Construct a validated [`GitOid`] from a raw string, trimming outer ASCII
+    /// whitespace and normalizing hexadecimal digits to lowercase.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitOidError::InvalidLength`] if the trimmed length is neither 40
+    /// nor 64, or [`GitOidError::InvalidHex`] if any byte is not ASCII hexadecimal.
+    pub fn try_new(raw: impl AsRef<str>) -> Result<Self, GitOidError> {
+        let trimmed = raw.as_ref().trim_ascii();
+        let len = trimmed.len();
+        if len != 40 && len != 64 {
+            return Err(GitOidError::InvalidLength { len });
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if len == 40 {
+            GitSha1::try_new(lower).map(Self::Sha1).map_err(|_| GitOidError::InvalidHex)
+        } else {
+            GitSha256::try_new(lower).map(Self::Sha256).map_err(|_| GitOidError::InvalidHex)
+        }
+    }
+
+    /// Borrow the canonical lowercase hexadecimal OID string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Sha1(s) => s.as_str(),
+            Self::Sha256(s) => s.as_str(),
+        }
+    }
+
+    /// Return `true` when this OID is a 64-hex SHA-256 commit hash.
+    #[must_use]
+    pub const fn is_sha256(&self) -> bool {
+        matches!(self, Self::Sha256(_))
+    }
+}
+
+impl fmt::Display for GitOid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl TryFrom<String> for GitOid {
+    type Error = GitOidError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for GitOid {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for GitOid {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Uppercase ASCII prefix of a Gherkin [`RequirementTag`] (`1..=32` bytes).
+#[verin::domain(bytes(1..=32), each_char(ascii_uppercase))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequirementTagPrefix(String);
+
+/// ASCII numeric suffix of a Gherkin [`RequirementTag`] (`1..=16` bytes).
+#[verin::domain(bytes(1..=16), each_char(ascii_digit))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequirementTagDigits(String);
+
+/// Validated Gherkin requirement tag in canonical `@PREFIX-NN` form.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequirementTag {
+    /// Non-empty uppercase ASCII feature prefix (`A..=Z`, `1..=32` bytes).
+    prefix: RequirementTagPrefix,
+    /// Non-empty ASCII numeric scenario suffix (`0..=9`, `1..=16` bytes).
+    digits: RequirementTagDigits,
+}
+
+/// Validation error returned when parsing a [`RequirementTag`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RequirementTagError {
+    /// Tag lacked the leading `@` sigil.
+    #[error("requirement tag must start with `@`")]
+    MissingAtPrefix,
+    /// Tag lacked the `-` separator between prefix and digits.
+    #[error("requirement tag must contain `-` separating prefix and digits")]
+    MissingSeparator,
+    /// Prefix violated uppercase ASCII `1..=32` bounds.
+    #[error("invalid requirement tag prefix: expected 1..=32 uppercase ASCII letters")]
+    InvalidPrefix,
+    /// Numeric suffix violated ASCII digit `1..=16` bounds.
+    #[error("invalid requirement tag digits: expected 1..=16 ASCII digits")]
+    InvalidDigits,
+}
+
+impl RequirementTag {
+    /// Construct a [`RequirementTag`] from validated prefix and digit components.
+    #[must_use]
+    pub const fn from_parts(prefix: RequirementTagPrefix, digits: RequirementTagDigits) -> Self {
+        Self { prefix, digits }
+    }
+
+    /// Borrow the validated uppercase ASCII prefix component.
+    #[must_use]
+    pub const fn prefix(&self) -> &RequirementTagPrefix {
+        &self.prefix
+    }
+
+    /// Borrow the validated ASCII digit suffix component.
+    #[must_use]
+    pub const fn digits(&self) -> &RequirementTagDigits {
+        &self.digits
+    }
+
+    /// Parse a canonical `@PREFIX-NN` requirement tag string (trimming outer ASCII whitespace).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RequirementTagError`] if syntax or component bounds are violated.
+    pub fn parse(raw: &str) -> Result<Self, RequirementTagError> {
+        let trimmed = raw.trim_ascii();
+        let body = trimmed.strip_prefix('@').ok_or(RequirementTagError::MissingAtPrefix)?;
+        let (prefix_raw, digits_raw) =
+            body.split_once('-').ok_or(RequirementTagError::MissingSeparator)?;
+        let prefix = RequirementTagPrefix::try_new(String::from(prefix_raw))
+            .map_err(|_| RequirementTagError::InvalidPrefix)?;
+        let digits = RequirementTagDigits::try_new(String::from(digits_raw))
+            .map_err(|_| RequirementTagError::InvalidDigits)?;
+        Ok(Self::from_parts(prefix, digits))
+    }
+}
+
+impl fmt::Display for RequirementTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "@{}-{}", self.prefix.as_str(), self.digits.as_str())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for RequirementTag {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for RequirementTag {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Typed error returned when a [`CrateName`] does not begin with an ASCII lowercase letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
+#[error("crate name must begin with an ASCII lowercase letter")]
+pub struct LeadingLowercaseError;
+
+/// Pure `verin` predicate requiring values to begin with an ASCII lowercase letter (`a..=z`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LeadingLowercaseAscii;
+
+impl verin::Predicate<str> for LeadingLowercaseAscii {
+    type Error = LeadingLowercaseError;
+
+    fn check(value: &str) -> Result<(), Self::Error> {
+        if value.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+            Ok(())
+        } else {
+            Err(LeadingLowercaseError)
+        }
+    }
+}
+
+/// Normalized, bounded workspace crate package name (`1..=64` ASCII bytes).
+///
+/// Must start with an ASCII lowercase letter (`a..=z`) and contain only ASCII
+/// lowercase letters, ASCII digits, `-`, or `_`.
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=64),
+    each_char(ascii_lowercase | ascii_digit | '-' | '_'),
+    predicate(LeadingLowercaseAscii),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CrateName(String);
+
+/// Bounded identifier for a preference, detector, or policy rule (`1..=128` ASCII bytes).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=128),
+    each_char(ascii_alphanumeric | '-' | '_' | '.' | ':' | '/')
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RuleId(String);
+
+/// Bounded single-line human-readable summary of a signal or proposal (`1..=512` bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=512), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SignalSummary(String);
+
+/// Bounded non-empty UTF-8 rationale or trade-off context (`1..=4096` bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=4096))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RationaleText(String);
+
+/// Bounded single-line mutation witness descriptor (`1..=256` printable bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=256), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MutantSpec(String);
+
+verin::verus! {
+    impl WorkStratum {
+        /// Spec rank of this Work Stratum (`L4 = 4` down to `L1 = 1`).
+        pub open spec fn spec_rank(self) -> u8 {
+            match self {
+                Self::L4 => 4,
+                Self::L3 => 3,
+                Self::L2 => 2,
+                Self::L1 => 1,
+            }
+        }
+
+        /// Spec strict authority order (`self` higher than `other`).
+        pub open spec fn spec_is_higher_than(self, other: Self) -> bool {
+            self.spec_rank() > other.spec_rank()
+        }
+
+        /// Return the strictly ordered rank of this Work Stratum (`L4 = 4` down to `L1 = 1`).
+        #[must_use]
+        pub const fn rank(self) -> (res: u8)
+            ensures
+                res == self.spec_rank(),
+                1 <= res && res <= 4,
+                (res == 4) <==> (self == WorkStratum::L4),
+                (res == 3) <==> (self == WorkStratum::L3),
+                (res == 2) <==> (self == WorkStratum::L2),
+                (res == 1) <==> (self == WorkStratum::L1),
+        {
+            match self {
+                Self::L4 => 4,
+                Self::L3 => 3,
+                Self::L2 => 2,
+                Self::L1 => 1,
+            }
+        }
+
+        /// Return `true` iff `self` sits strictly higher in authority than `other`.
+        #[must_use]
+        pub const fn is_higher_than(self, other: Self) -> (res: bool)
+            ensures
+                res == self.spec_is_higher_than(other),
+        {
+            self.rank() > other.rank()
+        }
+    }
+
+    impl ClaimStatus {
+        /// Spec predicate identifying absorbing terminal lifecycle states.
+        pub open spec fn spec_is_terminal(self) -> bool {
+            matches!(self, Self::Superseded | Self::Rejected)
+        }
+
+        /// Spec predicate identifying raw machine observations.
+        pub open spec fn spec_is_raw_observation(self) -> bool {
+            matches!(self, Self::Observed)
+        }
+
+        /// Spec predicate identifying states requiring explicit human ruling.
+        pub open spec fn spec_requires_human_ruling(self) -> bool {
+            matches!(self, Self::Accepted | Self::Superseded | Self::Rejected)
+        }
+
+        /// Return `true` iff this lifecycle state is absorbing (`Superseded` or `Rejected`).
+        #[must_use]
+        pub const fn is_terminal(self) -> (res: bool)
+            ensures
+                res == self.spec_is_terminal(),
+        {
+            matches!(self, Self::Superseded | Self::Rejected)
+        }
+
+        /// Return `true` iff this state represents a raw machine observation (`Observed`).
+        #[must_use]
+        pub const fn is_raw_observation(self) -> (res: bool)
+            ensures
+                res == self.spec_is_raw_observation(),
+        {
+            matches!(self, Self::Observed)
+        }
+
+        /// Return `true` iff entering this state requires an explicit human ruling.
+        #[must_use]
+        pub const fn requires_human_ruling(self) -> (res: bool)
+            ensures
+                res == self.spec_requires_human_ruling(),
+        {
+            matches!(self, Self::Accepted | Self::Superseded | Self::Rejected)
+        }
+
+        /// Return `true` iff transitioning directly from `self` to `next` is permitted.
+        #[must_use]
+        pub const fn can_transition_to(self, next: Self) -> (res: bool)
+            ensures
+                res == crate::proofs::spec_claim_transition(self, next),
+                self.spec_is_terminal() ==> !res,
+                (self == ClaimStatus::Observed && next == ClaimStatus::Accepted) ==> !res,
+                (self == next) ==> !res,
+        {
+            crate::proofs::check_claim_transition(self, next)
+        }
+    }
+
+    impl PreventionLayer {
+        /// Spec strength rank of this prevention layer (`TypeShape = 5` down to `Guidance = 1`).
+        pub open spec fn spec_strength_rank(self) -> u8 {
+            match self {
+                Self::TypeShape => 5,
+                Self::BoundaryProof => 4,
+                Self::DeterministicTool => 3,
+                Self::Evaluation => 2,
+                Self::Guidance => 1,
+            }
+        }
+
+        /// Spec strict prevention order (`self` stronger than `other`).
+        pub open spec fn spec_is_stronger_than(self, other: Self) -> bool {
+            self.spec_strength_rank() > other.spec_strength_rank()
+        }
+
+        /// Spec non-regressing supersession preorder (`self` at least as strong as `older`).
+        pub open spec fn spec_can_supersede(self, older: Self) -> bool {
+            self.spec_strength_rank() >= older.spec_strength_rank()
+        }
+
+        /// Return the strictly ordered prevention strength (`TypeShape = 5` down to `Guidance = 1`).
+        #[must_use]
+        pub const fn strength_rank(self) -> (res: u8)
+            ensures
+                res == self.spec_strength_rank(),
+                1 <= res && res <= 5,
+                (res == 5) <==> (self == PreventionLayer::TypeShape),
+                (res == 4) <==> (self == PreventionLayer::BoundaryProof),
+                (res == 3) <==> (self == PreventionLayer::DeterministicTool),
+                (res == 2) <==> (self == PreventionLayer::Evaluation),
+                (res == 1) <==> (self == PreventionLayer::Guidance),
+        {
+            match self {
+                Self::TypeShape => 5,
+                Self::BoundaryProof => 4,
+                Self::DeterministicTool => 3,
+                Self::Evaluation => 2,
+                Self::Guidance => 1,
+            }
+        }
+
+        /// Return `true` iff `self` prevents defects strictly earlier than `other`.
+        #[must_use]
+        pub const fn is_stronger_than(self, other: Self) -> (res: bool)
+            ensures
+                res == self.spec_is_stronger_than(other),
+        {
+            self.strength_rank() > other.strength_rank()
+        }
+
+        /// Return `true` iff a proposal at `self` may supersede a guardrail at `older`
+        /// without regressing downward along the prevention ladder.
+        #[must_use]
+        pub const fn can_supersede(self, older: Self) -> (res: bool)
+            ensures
+                res == self.spec_can_supersede(older),
+        {
+            crate::proofs::check_layer_supersedes(self, older)
+        }
+    }
+
+    impl SignalSource {
+        /// Spec predicate identifying explicit human ruling producers.
+        pub open spec fn spec_is_human(self) -> bool {
+            matches!(self, Self::HumanRuling)
+        }
+
+        /// Spec predicate identifying automated producers.
+        pub open spec fn spec_is_automated(self) -> bool {
+            !self.spec_is_human()
+        }
+
+        /// Return `true` iff this producer represents an explicit human decision.
+        #[must_use]
+        pub const fn is_human(self) -> (res: bool)
+            ensures
+                res == self.spec_is_human(),
+        {
+            matches!(self, Self::HumanRuling)
+        }
+
+        /// Return `true` iff this producer is automated rather than human.
+        #[must_use]
+        pub const fn is_automated(self) -> (res: bool)
+            ensures
+                res == self.spec_is_automated(),
+        {
+            !self.is_human()
+        }
+
+        /// Return `true` iff `self` is permitted to emit a signal carrying `target`.
+        #[must_use]
+        pub const fn allows_status(self, target: ClaimStatus) -> (res: bool)
+            ensures
+                res == crate::proofs::spec_source_allows_status(self, target),
+                (self.spec_is_automated() && target.spec_requires_human_ruling()) ==> !res,
+        {
+            crate::proofs::check_source_allows_status(self, target)
+        }
+    }
+
+    impl HumanVerdict {
+        /// Spec mapping from `HumanVerdict` to its resulting `ClaimStatus`.
+        pub open spec fn spec_resulting_claim_status(self) -> ClaimStatus {
+            crate::proofs::spec_human_verdict_status(self)
+        }
+
+        /// Return the canonical [`ClaimStatus`] produced by this human ruling verdict.
+        #[must_use]
+        pub const fn resulting_claim_status(self) -> (res: ClaimStatus)
+            ensures
+                res == self.spec_resulting_claim_status(),
+                (self == HumanVerdict::Accepted) ==> (res == ClaimStatus::Accepted),
+                (self == HumanVerdict::Modified) ==> (res == ClaimStatus::Accepted),
+                (self == HumanVerdict::Rejected) ==> (res == ClaimStatus::Rejected),
+                (self == HumanVerdict::Contested) ==> (res == ClaimStatus::Contested),
+                (self == HumanVerdict::Deferred) ==> (res == ClaimStatus::Proposed),
+        {
+            crate::proofs::check_human_verdict_status(self)
+        }
+
+        /// Return `true` iff this verdict decisively resolves the claim (`Accepted`, `Modified`, or `Rejected`).
+        #[must_use]
+        pub const fn is_decisive(self) -> (res: bool)
+            ensures
+                res <==> (self == HumanVerdict::Accepted
+                    || self == HumanVerdict::Modified
+                    || self == HumanVerdict::Rejected),
+        {
+            matches!(self, Self::Accepted | Self::Modified | Self::Rejected)
+        }
+    }
+}
+
+#[cfg(feature = "proptest")]
+impl proptest::arbitrary::Arbitrary for GitOid {
+    type Parameters = ();
+    type Strategy = proptest::strategy::BoxedStrategy<Self>;
+
+    fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
+        use proptest::prelude::*;
+        prop_oneof![
+            any::<GitSha1>().prop_map(Self::Sha1),
+            any::<GitSha256>().prop_map(Self::Sha256),
+        ]
+        .boxed()
+    }
+}
+
+#[cfg(feature = "proptest")]
+impl proptest::arbitrary::Arbitrary for RequirementTag {
+    type Parameters = ();
+    type Strategy = proptest::strategy::BoxedStrategy<Self>;
+
+    fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
+        use proptest::prelude::*;
+        (any::<RequirementTagPrefix>(), any::<RequirementTagDigits>())
+            .prop_map(|(prefix, digits)| Self::from_parts(prefix, digits))
+            .boxed()
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/domain.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/domain.rs"]
+mod proptests;

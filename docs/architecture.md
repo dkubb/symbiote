@@ -52,7 +52,8 @@ flowchart TB
     sched["symbiote-scheduler"]
   end
 
-  subgraph T2["Tier 2: Plan Compiler, Runtime, and Shared Provider Contract"]
+  subgraph T2["Tier 2: Plan Compiler, Runtime, Signal Schema, and Shared Provider Contract"]
+    babl["symbiote-babl"]
     plan["symbiote-plan"]
     runtime["symbiote-runtime"]
     pcontract["symbiote-provider-contract"]
@@ -200,8 +201,14 @@ exceptions:
     four-state `SessionDisposition` (`Selected`, `Blocked`,
     `Stuck(UnmatchedToken)`, `Waiting`).
 
-### Tier 2 — Plan Compiler, Injectable Runtime, and Shared Provider Contract
+### Tier 2 — Plan Compiler, Runtime, Signal Schema, and Shared Provider Contract
 
+- **`symbiote-babl`:** Pure `#![no_std]` Sans-I/O causal signal, claim-lifecycle,
+    and trade-off domain schema (`FormatVersion`, `WorkStratum`, `ClaimStatus`,
+    `PreventionLayer`, `SignalSource`, `HumanVerdict`, `GitOid`,
+    `RequirementTag`, `CrateName`, `RuleId`, `SignalSummary`, `RationaleText`,
+    `MutantSpec`, and Verus-verified lifecycle, ladder-ordering, and
+    producer-authorization laws).
 - **`symbiote-plan`:** Pure `#![no_std]` `dag-chart` `plan.yaml` parser,
     acyclic `TaskGraph` validator, `PlanFilter` selector, and `WorkflowNet`
     compiler emitting a `CompiledPlan` with deterministic `CapabilityId`-to-

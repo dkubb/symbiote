@@ -1,0 +1,39 @@
+[package]
+name                   = "symbiote-babl"
+version                = "0.0.0"
+description            = "Pure Sans-I/O causal signal, claim-lifecycle, and trade-off event schema for Symbiote."
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+publish.workspace      = true
+
+[package.metadata.symbiote]
+tier = 2
+
+[package.metadata.verus]
+verify = true
+
+[features]
+default  = ["serde"]
+verus    = ["verin/verus", "dep:vstd"]
+serde    = ["verin/serde", "dep:serde"]
+proptest = ["verin/proptest", "dep:proptest"]
+
+[dependencies]
+proptest  = { version = "1.6", default-features = false, features = ["std"], optional = true }
+serde     = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
+thiserror = { workspace = true }
+verin     = { workspace = true }
+vstd      = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+
+[dev-dependencies]
+proptest   = { version = "1.6", default-features = false, features = ["std"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "babl_scenarios"
+path = "tests/integration/babl_scenarios.rs"

@@ -1,0 +1,202 @@
+use alloc::format;
+use alloc::string::String;
+use core::str::FromStr as _;
+
+use proptest::prelude::*;
+use verin::Predicate as _;
+
+use super::{
+    ClaimStatus, CrateName, FormatVersion, GitOid, GitOidError, HumanVerdict,
+    LeadingLowercaseAscii, LeadingLowercaseError, MutantSpec, PreventionLayer, RationaleText,
+    RequirementTag, RequirementTagError, RuleId, SignalSource, SignalSummary,
+    UnsupportedFormatVersion, WorkStratum,
+};
+
+fn arb_work_stratum() -> impl Strategy<Value = WorkStratum> {
+    prop::sample::select(WorkStratum::members())
+}
+
+fn arb_claim_status() -> impl Strategy<Value = ClaimStatus> {
+    prop::sample::select(ClaimStatus::members())
+}
+
+fn arb_prevention_layer() -> impl Strategy<Value = PreventionLayer> {
+    prop::sample::select(PreventionLayer::members())
+}
+
+fn arb_signal_source() -> impl Strategy<Value = SignalSource> {
+    prop::sample::select(SignalSource::members())
+}
+
+fn arb_human_verdict() -> impl Strategy<Value = HumanVerdict> {
+    prop::sample::select(HumanVerdict::members())
+}
+
+fn arb_git_oid_str() -> impl Strategy<Value = String> {
+    prop_oneof!["[0-9a-f]{40}", "[0-9a-f]{64}"]
+}
+
+proptest! {
+    #[test]
+    fn format_version_decode_wire_accepts_iff_one(raw in any::<u8>()) {
+        let decoded = FormatVersion::decode_wire(raw);
+        if raw == 1 {
+            prop_assert_eq!(decoded, Ok(FormatVersion::V1));
+            prop_assert_eq!(FormatVersion::CURRENT, FormatVersion::V1);
+            prop_assert_eq!(FormatVersion::from_str("1"), Ok(FormatVersion::V1));
+        } else {
+            prop_assert_eq!(decoded, Err(UnsupportedFormatVersion { found: raw }));
+            let raw_str = format!("{raw}");
+            prop_assert!(FormatVersion::from_str(&raw_str).is_err());
+        }
+        prop_assert!(FormatVersion::from_str("abc").is_err());
+    }
+
+    #[test]
+    fn work_stratum_and_prevention_layer_satisfy_strict_total_order_axioms(
+        s_a in arb_work_stratum(),
+        s_b in arb_work_stratum(),
+        s_c in arb_work_stratum(),
+        p_a in arb_prevention_layer(),
+        p_b in arb_prevention_layer(),
+        p_c in arb_prevention_layer(),
+    ) {
+        prop_assert_eq!(WorkStratum::parse(s_a.as_str()), Ok(s_a));
+        prop_assert!(!s_a.is_higher_than(s_a));
+        prop_assert!(s_a == s_b || s_a.is_higher_than(s_b) ^ s_b.is_higher_than(s_a));
+        if s_a.is_higher_than(s_b) && s_b.is_higher_than(s_c) {
+            prop_assert!(s_a.is_higher_than(s_c));
+        }
+
+        prop_assert_eq!(PreventionLayer::parse(p_a.as_str()), Ok(p_a));
+        prop_assert!(!p_a.is_stronger_than(p_a));
+        prop_assert!(p_a == p_b || p_a.is_stronger_than(p_b) ^ p_b.is_stronger_than(p_a));
+        if p_a.is_stronger_than(p_b) && p_b.is_stronger_than(p_c) {
+            prop_assert!(p_a.is_stronger_than(p_c));
+        }
+        prop_assert!(p_a.can_supersede(p_a));
+        prop_assert_eq!(p_a.can_supersede(p_b), p_a.strength_rank() >= p_b.strength_rank());
+    }
+
+    #[test]
+    fn claim_status_signal_source_and_human_verdict_satisfy_authorization_invariants(
+        cur in arb_claim_status(),
+        next in arb_claim_status(),
+        src in arb_signal_source(),
+        verdict in arb_human_verdict(),
+    ) {
+        prop_assert_eq!(ClaimStatus::parse(cur.as_str()), Ok(cur));
+        prop_assert_eq!(SignalSource::parse(src.as_str()), Ok(src));
+        prop_assert_eq!(HumanVerdict::parse(verdict.as_str()), Ok(verdict));
+
+        prop_assert_eq!(src.is_human(), !src.is_automated());
+        if cur.is_terminal() || cur == next {
+            prop_assert!(!cur.can_transition_to(next));
+        }
+        if cur.is_raw_observation() && next == ClaimStatus::Accepted {
+            prop_assert!(!cur.can_transition_to(next));
+        }
+        if src.is_automated() && next.requires_human_ruling() {
+            prop_assert!(!src.allows_status(next));
+        }
+        let resulting = verdict.resulting_claim_status();
+        prop_assert!(SignalSource::HumanRuling.allows_status(resulting));
+        prop_assert_eq!(
+            verdict.is_decisive(),
+            matches!(verdict, HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Rejected)
+        );
+    }
+
+    #[test]
+    fn git_oid_round_trips_valid_sha1_and_sha256_and_rejects_bad_lengths_and_hex(
+        oid_raw in arb_git_oid_str(),
+        bad_len in prop_oneof![0usize..40, 41usize..64, 65usize..80],
+        bad_is_sha256 in any::<bool>(),
+    ) {
+        let parsed = GitOid::try_new(&oid_raw);
+        prop_assert!(parsed.is_ok());
+        if let Ok(oid) = parsed {
+            let canonical = oid.as_str();
+            prop_assert_eq!(oid.is_sha256(), canonical.len() == 64);
+            prop_assert_eq!(format!("{oid}"), canonical);
+
+            let padded_upper = format!("  {}  ", canonical.to_ascii_uppercase());
+            prop_assert_eq!(GitOid::try_new(&padded_upper), Ok(oid.clone()));
+            prop_assert_eq!(GitOid::try_from(String::from(canonical)), Ok(oid.clone()));
+
+            #[cfg(feature = "serde")]
+            {
+                let encoded = serde_json::to_string(&oid);
+                prop_assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    prop_assert_eq!(serde_json::from_str::<GitOid>(&json).ok(), Some(oid));
+                }
+                prop_assert!(serde_json::from_str::<GitOid>("\"not-hex\"").is_err());
+                prop_assert!(serde_json::from_str::<GitOid>("123").is_err());
+            }
+        }
+
+        let wrong_len = "a".repeat(bad_len);
+        prop_assert_eq!(GitOid::try_new(&wrong_len), Err(GitOidError::InvalidLength { len: bad_len }));
+        let bad_hex = if bad_is_sha256 { "g".repeat(64) } else { "g".repeat(40) };
+        prop_assert_eq!(GitOid::try_new(&bad_hex), Err(GitOidError::InvalidHex));
+    }
+
+    #[test]
+    fn requirement_tag_and_crate_name_round_trip_and_reject_malformed(
+        prefix in "[A-Z]{1,12}",
+        digits in "[0-9]{1,8}",
+        crate_raw in "[a-z][a-z0-9_-]{0,20}",
+        rule_raw in "[A-Za-z0-9_.:/-]{1,24}",
+        summary_raw in "[A-Za-z0-9][A-Za-z0-9 _.-]{0,31}",
+    ) {
+        let tag_str = format!("@{prefix}-{digits}");
+        let parsed_tag = RequirementTag::parse(&format!(" {tag_str} "));
+        prop_assert!(parsed_tag.is_ok());
+        if let Ok(tag) = parsed_tag {
+            prop_assert_eq!(format!("{tag}"), tag_str);
+            prop_assert_eq!(
+                RequirementTag::from_parts(tag.prefix().clone(), tag.digits().clone()),
+                tag.clone()
+            );
+            #[cfg(feature = "serde")]
+            {
+                let encoded = serde_json::to_string(&tag);
+                prop_assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    prop_assert_eq!(serde_json::from_str::<RequirementTag>(&json).ok(), Some(tag));
+                }
+                prop_assert!(serde_json::from_str::<RequirementTag>("\"bad\"").is_err());
+                prop_assert!(serde_json::from_str::<RequirementTag>("123").is_err());
+            }
+        }
+
+        prop_assert_eq!(RequirementTag::parse("NOAT-01"), Err(RequirementTagError::MissingAtPrefix));
+        prop_assert_eq!(RequirementTag::parse("@NOSEP"), Err(RequirementTagError::MissingSeparator));
+        prop_assert_eq!(RequirementTag::parse("@low-01"), Err(RequirementTagError::InvalidPrefix));
+        prop_assert_eq!(RequirementTag::parse("@BABL-zz"), Err(RequirementTagError::InvalidDigits));
+
+        let cn = CrateName::try_new(crate_raw);
+        prop_assert!(cn.is_ok());
+        if let Ok(name) = cn {
+            prop_assert_eq!(LeadingLowercaseAscii::check(name.as_str()), Ok(()));
+        }
+        prop_assert_eq!(LeadingLowercaseAscii::check("-dash"), Err(LeadingLowercaseError));
+        prop_assert!(RuleId::try_new(rule_raw).is_ok());
+        prop_assert!(SignalSummary::try_new(summary_raw.clone()).is_ok());
+        prop_assert!(RationaleText::try_new(summary_raw.clone()).is_ok());
+        prop_assert!(MutantSpec::try_new(summary_raw).is_ok());
+    }
+}
+
+#[cfg(feature = "proptest")]
+proptest! {
+    #[test]
+    fn arbitrary_feature_impls_produce_valid_git_oids_and_tags(
+        oid in any::<GitOid>(),
+        tag in any::<RequirementTag>(),
+    ) {
+        prop_assert_eq!(GitOid::try_new(oid.as_str()), Ok(oid));
+        prop_assert_eq!(RequirementTag::parse(&format!("{tag}")), Ok(tag));
+    }
+}
