@@ -10,7 +10,7 @@ use symbiote_runtime::ManualClock;
 use symbiote_sim::{
     DST_CONFLUENCE_TRIALS_ENV, DST_SEED_COUNT_ENV, DST_START_SEED_ENV, MAX_DST_CONFLUENCE_TRIALS,
     MAX_DST_SEED_COUNT, MAX_REPORTED_DST_FAILURES, RequestedSeedWindow, SeedWindowFailures,
-    run_seed_window_track_with_env,
+    SeedWindowReceiptStatus, run_seed_window_track_with_env,
 };
 
 static UNIT_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -45,7 +45,19 @@ fn parses_valid_windows_and_accessors_match_bounds() -> Result<(), String> {
     assert_eq!(parsed.start(), 5000);
     assert_eq!(parsed.count().get(), 25);
     assert_eq!(parsed.trials().get(), 8);
-    assert_eq!(parsed.format_receipt(42), "start_seed=5000 seeds=25 trials=8 elapsed_ms=42\n");
+    assert_eq!(
+        parsed.format_receipt(42, SeedWindowReceiptStatus::Passed),
+        "start_seed=5000 seeds=25 trials=8 elapsed_ms=42 status=passed\n"
+    );
+    assert_eq!(
+        parsed.format_receipt(42, SeedWindowReceiptStatus::Failed),
+        "start_seed=5000 seeds=25 trials=8 elapsed_ms=42 status=failed\n"
+    );
+    assert_eq!(SeedWindowReceiptStatus::Passed.as_str(), "passed");
+    assert_eq!(SeedWindowReceiptStatus::Failed.as_str(), "failed");
+    assert_eq!(SeedWindowReceiptStatus::Passed, clone_value(&SeedWindowReceiptStatus::Passed));
+    assert_ne!(SeedWindowReceiptStatus::Passed, SeedWindowReceiptStatus::Failed);
+    assert!(format!("{:?}", SeedWindowReceiptStatus::Failed).contains("Failed"));
     assert_eq!(parsed, clone_value(&parsed));
     assert_ne!(parsed, RequestedSeedWindow::DEFAULT);
     assert!(format!("{parsed:?}").contains("5000"));
@@ -173,20 +185,23 @@ fn runs_seeds_reports_failures_repeats_panics_and_limits_output() -> Result<(), 
     Ok(())
 }
 
-#[test]
-fn track_runner_writes_receipts_and_surfaces_env_seed_window_and_io_errors() -> Result<(), String> {
-    let dir = fresh_temp_dir("track")?;
-    let clock = ManualClock::new();
-    let lookup_ok = |name: &str| match name {
+fn standard_lookup(name: &str) -> Result<String, env::VarError> {
+    match name {
         DST_START_SEED_ENV => Ok("100".to_owned()),
         DST_SEED_COUNT_ENV => Ok("3".to_owned()),
         DST_CONFLUENCE_TRIALS_ENV => Ok("4".to_owned()),
         _ => Err(env::VarError::NotPresent),
-    };
+    }
+}
 
-    // Pass with receipt written including measured elapsed_ms.
+#[test]
+fn track_runner_writes_passed_and_failed_receipts() -> Result<(), String> {
+    let dir = fresh_temp_dir("track")?;
+    let clock = ManualClock::new();
+
+    // Pass with receipt written including measured elapsed_ms and status=passed.
     run_seed_window_track_with_env(
-        lookup_ok,
+        standard_lookup,
         Some(&dir),
         "demo",
         &clock,
@@ -200,12 +215,79 @@ fn track_runner_writes_receipts_and_surfaces_env_seed_window_and_io_errors() -> 
         },
     )?;
     let receipt = fs::read_to_string(dir.join("demo.receipt")).map_err(|err| err.to_string())?;
-    assert_eq!(receipt, "start_seed=100 seeds=3 trials=4 elapsed_ms=45\n");
+    assert_eq!(receipt, "start_seed=100 seeds=3 trials=4 elapsed_ms=45 status=passed\n");
 
     // Pass without receipt dir.
-    run_seed_window_track_with_env(lookup_ok, None, "demo", &clock, |_, _| Ok(()), |_| Ok(()))?;
+    run_seed_window_track_with_env(
+        standard_lookup,
+        None,
+        "demo",
+        &clock,
+        |_, _| Ok(()),
+        |_| Ok(()),
+    )?;
 
-    // Env parse failure stops before any seed runs.
+    // Seed failure returns formatted summary and writes a failed receipt after finishing the window.
+    let seed_err = run_seed_window_track_with_env(
+        standard_lookup,
+        Some(&dir),
+        "seed_fail",
+        &clock,
+        |seed, _| {
+            let _ = clock.advance(Duration::from_millis(5));
+            if seed == 101 { Err("broken".to_owned()) } else { Ok(()) }
+        },
+        |_| Ok(()),
+    );
+    assert!(seed_err.as_ref().is_err_and(|msg| {
+        msg.contains("seed_fail: 1 of 3 seeds failed (3 ran)") && msg.contains("seed=101")
+    }));
+    let seed_fail_receipt =
+        fs::read_to_string(dir.join("seed_fail.receipt")).map_err(|err| err.to_string())?;
+    assert_eq!(seed_fail_receipt, "start_seed=100 seeds=3 trials=4 elapsed_ms=20 status=failed\n");
+
+    // Seed failure without receipt dir skips writing a receipt.
+    let seed_err_no_dir = run_seed_window_track_with_env(
+        standard_lookup,
+        None,
+        "seed_fail_no_dir",
+        &clock,
+        |_, _| Err("broken".to_owned()),
+        |_| Ok(()),
+    );
+    assert!(seed_err_no_dir.is_err());
+
+    // Window check failure formats whole-window replay command and writes a failed receipt.
+    let window_err = run_seed_window_track_with_env(
+        standard_lookup,
+        Some(&dir),
+        "window_fail",
+        &clock,
+        |_, _| {
+            let _ = clock.advance(Duration::from_millis(3));
+            Ok(())
+        },
+        |_| Err("too few faults".to_owned()),
+    );
+    assert!(window_err.as_ref().is_err_and(|msg| {
+        msg.contains("DST-FAILURE track=window_fail start_seed=100 seeds=3 trials=4")
+            && msg.contains("--start-seed 100 --seeds 3 --trials 4")
+            && msg.contains("error=too few faults")
+    }));
+    let window_fail_receipt =
+        fs::read_to_string(dir.join("window_fail.receipt")).map_err(|err| err.to_string())?;
+    assert_eq!(window_fail_receipt, "start_seed=100 seeds=3 trials=4 elapsed_ms=9 status=failed\n");
+
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn track_runner_surfaces_env_and_receipt_io_errors() -> Result<(), String> {
+    let dir = fresh_temp_dir("track-errors")?;
+    let clock = ManualClock::new();
+
+    // Env parse failure stops before any seed runs and writes no receipt.
     let ran_any = AtomicBool::new(false);
     let bad_env = run_seed_window_track_with_env(
         |name| match name {
@@ -223,41 +305,12 @@ fn track_runner_writes_receipts_and_surfaces_env_seed_window_and_io_errors() -> 
     );
     assert!(bad_env.is_err());
     assert!(!ran_any.load(Ordering::Relaxed));
+    assert!(!dir.join("bad_env.receipt").exists());
 
-    // Seed failure returns formatted summary without writing receipt.
-    let seed_err = run_seed_window_track_with_env(
-        lookup_ok,
-        Some(&dir),
-        "seed_fail",
-        &clock,
-        |seed, _| if seed == 101 { Err("broken".to_owned()) } else { Ok(()) },
-        |_| Ok(()),
-    );
-    assert!(seed_err.as_ref().is_err_and(|msg| {
-        msg.contains("seed_fail: 1 of 3 seeds failed (3 ran)") && msg.contains("seed=101")
-    }));
-    assert!(!dir.join("seed_fail.receipt").exists());
-
-    // Window check failure formats whole-window replay command without writing receipt.
-    let window_err = run_seed_window_track_with_env(
-        lookup_ok,
-        Some(&dir),
-        "window_fail",
-        &clock,
-        |_, _| Ok(()),
-        |_| Err("too few faults".to_owned()),
-    );
-    assert!(window_err.as_ref().is_err_and(|msg| {
-        msg.contains("DST-FAILURE track=window_fail start_seed=100 seeds=3 trials=4")
-            && msg.contains("--start-seed 100 --seeds 3 --trials 4")
-            && msg.contains("error=too few faults")
-    }));
-    assert!(!dir.join("window_fail.receipt").exists());
-
-    // Unwritable receipt directory returns an error.
+    // Unwritable receipt directory returns an error on pass, seed failure, and window failure.
     let missing_dir = dir.join("missing");
     let io_err = run_seed_window_track_with_env(
-        lookup_ok,
+        standard_lookup,
         Some(&missing_dir),
         "io_fail",
         &clock,
@@ -265,6 +318,32 @@ fn track_runner_writes_receipts_and_surfaces_env_seed_window_and_io_errors() -> 
         |_| Ok(()),
     );
     assert!(io_err.as_ref().is_err_and(|msg| msg.contains("io_fail: cannot write the receipt")));
+
+    let seed_io_err = run_seed_window_track_with_env(
+        standard_lookup,
+        Some(&missing_dir),
+        "seed_io_fail",
+        &clock,
+        |_, _| Err("broken".to_owned()),
+        |_| Ok(()),
+    );
+    assert!(seed_io_err.as_ref().is_err_and(|msg| {
+        msg.contains("seed_io_fail: 3 of 3 seeds failed")
+            && msg.contains("seed_io_fail: cannot write the receipt")
+    }));
+
+    let window_io_err = run_seed_window_track_with_env(
+        standard_lookup,
+        Some(&missing_dir),
+        "window_io_fail",
+        &clock,
+        |_, _| Ok(()),
+        |_| Err("too few faults".to_owned()),
+    );
+    assert!(window_io_err.as_ref().is_err_and(|msg| {
+        msg.contains("DST-FAILURE track=window_io_fail")
+            && msg.contains("window_io_fail: cannot write the receipt")
+    }));
 
     drop(fs::remove_dir_all(&dir));
     Ok(())

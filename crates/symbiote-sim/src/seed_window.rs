@@ -3,7 +3,8 @@
 //! Both `crates/symbiote-sim` and `apps/symbiote` DST tracks read the same
 //! `SYMBIOTE_DST_*` environment variables, execute each seed in the requested
 //! window, format `DST-FAILURE` replay lines identically, and write one receipt
-//! per passing track proving the window that executed.
+//! per finished track proving the window, measured elapsed milliseconds, and
+//! whether the track passed or failed.
 
 use std::env;
 use std::fs;
@@ -24,8 +25,29 @@ pub const DST_SEED_COUNT_ENV: &str = "SYMBIOTE_DST_SEED_COUNT";
 /// Environment variable naming the confluence trial count per seed.
 pub const DST_CONFLUENCE_TRIALS_ENV: &str = "SYMBIOTE_DST_CONFLUENCE_TRIALS";
 
-/// Environment variable naming the directory where passing tracks write receipts.
+/// Environment variable naming the directory where finished tracks write receipts.
 pub const DST_RECEIPT_DIR_ENV: &str = "SYMBIOTE_DST_RECEIPT_DIR";
+
+/// Whether a seed-window track that executed every seed in its requested window
+/// passed or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedWindowReceiptStatus {
+    /// Every seed and window check in the requested window passed.
+    Passed,
+    /// Every seed in the requested window ran, and at least one seed or window check failed.
+    Failed,
+}
+
+impl SeedWindowReceiptStatus {
+    /// Return the canonical receipt wire label (`"passed"` or `"failed"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+        }
+    }
+}
 
 /// Upper bound on seeds in one window, equal to the `cargo xtask dst --seeds` bound.
 pub const MAX_DST_SEED_COUNT: u32 = 100_000;
@@ -158,20 +180,31 @@ impl RequestedSeedWindow {
         Self::from_env_with(|name| env::var(name))
     }
 
-    /// Format the receipt payload proving this window executed in `elapsed_ms` milliseconds.
+    /// Format the receipt payload proving this window executed in `elapsed_ms` milliseconds
+    /// with the given finished-window `status`.
     #[must_use]
-    pub fn format_receipt(self, elapsed_ms: u64) -> String {
+    pub fn format_receipt(self, elapsed_ms: u64, status: SeedWindowReceiptStatus) -> String {
         let Self { start, count, trials } = self;
-        format!("start_seed={start} seeds={count} trials={trials} elapsed_ms={elapsed_ms}\n")
+        format!(
+            "start_seed={start} seeds={count} trials={trials} elapsed_ms={elapsed_ms} status={}\n",
+            status.as_str()
+        )
     }
 
-    /// Write the proof receipt that `track` ran this whole window in `elapsed_ms` milliseconds.
+    /// Write the proof receipt that `track` ran this whole window in `elapsed_ms` milliseconds
+    /// and record whether it passed or failed.
     ///
     /// # Errors
     ///
     /// Returns an error if the receipt file cannot be written inside `dir`.
-    pub fn write_receipt(self, dir: &Path, track: &str, elapsed_ms: u64) -> Result<(), String> {
-        fs::write(dir.join(format!("{track}.receipt")), self.format_receipt(elapsed_ms))
+    pub fn write_receipt(
+        self,
+        dir: &Path,
+        track: &str,
+        elapsed_ms: u64,
+        status: SeedWindowReceiptStatus,
+    ) -> Result<(), String> {
+        fs::write(dir.join(format!("{track}.receipt")), self.format_receipt(elapsed_ms, status))
             .map_err(|err| format!("{track}: cannot write the receipt: {err}"))
     }
 
@@ -260,8 +293,38 @@ pub struct SeedWindowFailures {
     pub lines: Vec<String>,
 }
 
+fn maybe_write_receipt(
+    window: RequestedSeedWindow,
+    receipt_dir: Option<&Path>,
+    track: &str,
+    elapsed_ms: u64,
+    status: SeedWindowReceiptStatus,
+) -> Result<(), String> {
+    match receipt_dir {
+        Some(dir) => window.write_receipt(dir, track, elapsed_ms, status),
+        None => Ok(()),
+    }
+}
+
+fn append_failed_receipt_error(
+    window: RequestedSeedWindow,
+    receipt_dir: Option<&Path>,
+    track: &str,
+    elapsed_ms: u64,
+    mut msg: String,
+) -> String {
+    if let Err(receipt_err) =
+        maybe_write_receipt(window, receipt_dir, track, elapsed_ms, SeedWindowReceiptStatus::Failed)
+    {
+        msg.push('\n');
+        msg.push_str(&receipt_err);
+    }
+    msg
+}
+
 /// Run `check` for each seed in the window read via `lookup`, run `check_window`
-/// once across the completed window, and write a receipt if `receipt_dir` is set.
+/// once across the completed window, and write a receipt if `receipt_dir` is set
+/// whenever every seed in the requested window executed (whether passing or failing).
 ///
 /// # Errors
 ///
@@ -294,28 +357,45 @@ fn run_seed_window_track_dyn(
     let window = RequestedSeedWindow::from_env_dyn(lookup)?;
     let failures = window.run_seeds_dyn(track, clock, check);
     if !failures.lines.is_empty() {
-        return Err(format!(
+        let msg = format!(
             "{track}: {} of {} seeds failed ({} ran)\n{}",
             failures.failed_seeds,
             window.count(),
             failures.executed,
             failures.lines.join("\n")
+        );
+        return Err(append_failed_receipt_error(
+            window,
+            receipt_dir,
+            track,
+            failures.elapsed_ms,
+            msg,
         ));
     }
-    check_window(window.count().get()).map_err(|error| {
+    if let Err(error) = check_window(window.count().get()) {
         let start = window.start();
         let count = window.count();
         let trials = window.trials();
-        format!(
+        let msg = format!(
             "DST-FAILURE track={track} start_seed={start} seeds={count} trials={trials} \
              replay=\"cargo xtask dst --profile bounded --start-seed {start} --seeds {count} \
              --trials {trials} --filter 'test(=seed_window::{track})'\" error={error}"
-        )
-    })?;
-    match receipt_dir {
-        Some(dir) => window.write_receipt(dir, track, failures.elapsed_ms),
-        None => Ok(()),
+        );
+        return Err(append_failed_receipt_error(
+            window,
+            receipt_dir,
+            track,
+            failures.elapsed_ms,
+            msg,
+        ));
     }
+    maybe_write_receipt(
+        window,
+        receipt_dir,
+        track,
+        failures.elapsed_ms,
+        SeedWindowReceiptStatus::Passed,
+    )
 }
 
 #[cfg(test)]

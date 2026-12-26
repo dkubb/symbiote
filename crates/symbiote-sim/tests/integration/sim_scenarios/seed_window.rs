@@ -2,8 +2,10 @@
 //!
 //! Every track is one test, so a failure names its track, and tracks run in
 //! parallel. Without a requested window the tracks run a small default window.
-//! With `SYMBIOTE_DST_RECEIPT_DIR` set, each passing track writes a receipt that
-//! states the window it ran, and `cargo xtask dst` refuses a run without them.
+//! With `SYMBIOTE_DST_RECEIPT_DIR` set, each track that finishes the window
+//! writes a receipt stating the window, elapsed milliseconds, and whether it
+//! passed or failed, and `cargo xtask dst` refuses a run that cannot prove
+//! every required track ran.
 
 use std::env;
 use std::fmt::Debug;
@@ -158,6 +160,7 @@ mod requested_window {
     use symbiote_sim::{
         DST_CONFLUENCE_TRIALS_ENV, DST_RECEIPT_DIR_ENV, DST_SEED_COUNT_ENV, DST_START_SEED_ENV,
         MAX_REPORTED_DST_FAILURES, RequestedSeedWindow, SeedWindowFailures,
+        SeedWindowReceiptStatus, run_seed_window_track_with_env,
     };
 
     fn window(start: u64, count: u32, trials: u8) -> Option<RequestedSeedWindow> {
@@ -290,6 +293,7 @@ mod requested_window {
         assert!(receipt.as_ref().is_ok_and(|raw| {
             raw.trim_end()
                 .strip_prefix("start_seed=5000 seeds=3 trials=8 elapsed_ms=")
+                .and_then(|rest| rest.strip_suffix(" status=passed"))
                 .is_some_and(|ms| ms.parse::<u64>().is_ok())
         }));
     }
@@ -305,17 +309,77 @@ mod requested_window {
     }
 
     #[test]
-    fn a_receipt_states_the_window() {
+    fn a_receipt_states_the_window_elapsed_ms_and_status() {
         let dir = env::temp_dir().join(format!("symbiote-sim-receipt-{}", std::process::id()));
         assert!(fs::create_dir_all(&dir).is_ok());
-        let written = window(5000, 25, 8).map(|w| w.write_receipt(&dir, "planted", 125));
-        let receipt = fs::read_to_string(dir.join("planted.receipt"));
+        let passed_written = window(5000, 25, 8)
+            .map(|w| w.write_receipt(&dir, "planted_ok", 125, SeedWindowReceiptStatus::Passed));
+        let passed_receipt = fs::read_to_string(dir.join("planted_ok.receipt"));
+        let failed_written = window(5000, 25, 8)
+            .map(|w| w.write_receipt(&dir, "planted_fail", 42, SeedWindowReceiptStatus::Failed));
+        let failed_receipt = fs::read_to_string(dir.join("planted_fail.receipt"));
         assert!(fs::remove_dir_all(&dir).is_ok());
-        assert_eq!(written, Some(Ok(())));
+        assert_eq!(passed_written, Some(Ok(())));
         assert_eq!(
-            receipt.ok(),
-            Some("start_seed=5000 seeds=25 trials=8 elapsed_ms=125\n".to_owned())
+            passed_receipt.ok(),
+            Some("start_seed=5000 seeds=25 trials=8 elapsed_ms=125 status=passed\n".to_owned())
         );
-        assert!(window(1, 1, 1).is_some_and(|w| w.write_receipt(&dir, "planted", 0).is_err()));
+        assert_eq!(failed_written, Some(Ok(())));
+        assert_eq!(
+            failed_receipt.ok(),
+            Some("start_seed=5000 seeds=25 trials=8 elapsed_ms=42 status=failed\n".to_owned())
+        );
+        assert!(window(1, 1, 1).is_some_and(|w| {
+            w.write_receipt(&dir, "planted", 0, SeedWindowReceiptStatus::Passed).is_err()
+        }));
+    }
+
+    #[test]
+    fn a_failed_track_writes_a_failed_receipt_after_finishing_the_window() {
+        let dir = env::temp_dir().join(format!("symbiote-sim-fail-receipt-{}", std::process::id()));
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let clock = ManualClock::new();
+        let lookup = |name: &str| match name {
+            DST_START_SEED_ENV => Ok("5000".to_owned()),
+            DST_SEED_COUNT_ENV => Ok("4".to_owned()),
+            DST_CONFLUENCE_TRIALS_ENV => Ok("2".to_owned()),
+            _ => Err(env::VarError::NotPresent),
+        };
+
+        let seed_err = run_seed_window_track_with_env(
+            lookup,
+            Some(&dir),
+            "seed_fail_track",
+            &clock,
+            |seed, _| if seed == 5002 { Err("planted".to_owned()) } else { Ok(()) },
+            |_| Ok(()),
+        );
+        assert!(
+            seed_err.as_ref().is_err_and(|msg| msg.contains("DST-FAILURE track=seed_fail_track"))
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("seed_fail_track.receipt")).ok(),
+            Some("start_seed=5000 seeds=4 trials=2 elapsed_ms=0 status=failed\n".to_owned())
+        );
+
+        let window_err = run_seed_window_track_with_env(
+            lookup,
+            Some(&dir),
+            "window_fail_track",
+            &clock,
+            |_, _| Ok(()),
+            |_| Err("too few faults".to_owned()),
+        );
+        assert!(
+            window_err
+                .as_ref()
+                .is_err_and(|msg| msg.contains("DST-FAILURE track=window_fail_track"))
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("window_fail_track.receipt")).ok(),
+            Some("start_seed=5000 seeds=4 trials=2 elapsed_ms=0 status=failed\n".to_owned())
+        );
+
+        assert!(fs::remove_dir_all(&dir).is_ok());
     }
 }

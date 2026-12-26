@@ -1700,16 +1700,11 @@ fn app_power_loss_unstarted_session_seeds_report_not_started() {
 }
 
 mod seed_window {
-    use std::num::{NonZeroU8, NonZeroU32};
+    use std::env;
     use std::path::Path;
-    use std::process::Command;
-    use std::{env, fs};
 
-    use symbiote_runtime::{ManualClock, SystemClock};
-    use symbiote_sim::{
-        DST_CONFLUENCE_TRIALS_ENV, DST_RECEIPT_DIR_ENV, DST_SEED_COUNT_ENV, DST_START_SEED_ENV,
-        RequestedSeedWindow, SeedWindowFailures, run_seed_window_track_with_env,
-    };
+    use symbiote_runtime::SystemClock;
+    use symbiote_sim::{DST_RECEIPT_DIR_ENV, run_seed_window_track_with_env};
 
     use super::{run_app_crash_and_resume_seed, run_app_power_loss_seed};
 
@@ -1759,82 +1754,123 @@ mod seed_window {
         assert_eq!(result.map_err(report), Ok(()));
     }
 
-    /// Negative control: an app-track defect reachable only inside the requested
-    /// seed window fails with the exact failing seed, track name, and replay
-    /// command, and passes when the window excludes that seed.
-    ///
-    /// Bound to `spec/features/app.feature` (`@APP-44`).
-    #[test]
-    fn app_seed_window_negative_control_catches_in_window_defect() {
-        let clock = ManualClock::new();
-        let window = RequestedSeedWindow::try_new(
-            5000,
-            NonZeroU32::MIN.saturating_add(4),
-            NonZeroU8::MIN.saturating_add(1),
-        );
-        assert!(window.is_ok());
-        let Ok(in_window) = window else {
-            return;
-        };
-        let defect = |seed: u64, _: usize| {
-            if seed == 5003 { Err("planted app defect".to_owned()) } else { Ok(()) }
-        };
-        let failed = in_window.run_seeds("app_crash_and_resume", &clock, defect);
-        assert_eq!(failed.executed, 5);
-        assert_eq!(failed.failed_seeds, 1);
-        assert!(failed.lines.first().is_some_and(|line| {
-            line.starts_with(
-                "DST-FAILURE track=app_crash_and_resume seed=5003 trials=2 repeats=true ",
-            ) && line.contains(
-                "replay=\"cargo xtask dst --profile bounded --start-seed 5003 --seeds 1 --trials 2 --filter 'test(=seed_window::app_crash_and_resume)'\"",
-            ) && line.ends_with("error=planted app defect")
-        }));
+    mod requested_window {
+        use std::num::{NonZeroU8, NonZeroU32};
+        use std::process::Command;
+        use std::{env, fs};
 
-        let outside_window = RequestedSeedWindow::try_new(
-            5005,
-            NonZeroU32::MIN.saturating_add(4),
-            NonZeroU8::MIN.saturating_add(1),
-        );
-        assert!(outside_window.is_ok());
-        if let Ok(outside) = outside_window {
-            let clean = outside.run_seeds("app_crash_and_resume", &clock, defect);
-            assert_eq!(clean, SeedWindowFailures { executed: 5, ..SeedWindowFailures::default() });
+        use symbiote_runtime::ManualClock;
+        use symbiote_sim::{
+            DST_CONFLUENCE_TRIALS_ENV, DST_RECEIPT_DIR_ENV, DST_SEED_COUNT_ENV, DST_START_SEED_ENV,
+            RequestedSeedWindow, SeedWindowFailures, run_seed_window_track_with_env,
+        };
+
+        /// Negative control: an app-track defect reachable only inside the requested
+        /// seed window fails with the exact failing seed, track name, and replay
+        /// command, writes a failed-status receipt after finishing the window, and
+        /// passes when the window excludes that seed.
+        ///
+        /// Bound to `spec/features/app.feature` (`@APP-44`).
+        #[test]
+        fn app_seed_window_negative_control_catches_in_window_defect() {
+            let clock = ManualClock::new();
+            let window = RequestedSeedWindow::try_new(
+                5000,
+                NonZeroU32::MIN.saturating_add(4),
+                NonZeroU8::MIN.saturating_add(1),
+            );
+            assert!(window.is_ok());
+            let Ok(in_window) = window else {
+                return;
+            };
+            let defect = |seed: u64, _: usize| {
+                if seed == 5003 { Err("planted app defect".to_owned()) } else { Ok(()) }
+            };
+            let failed = in_window.run_seeds("app_crash_and_resume", &clock, defect);
+            assert_eq!(failed.executed, 5);
+            assert_eq!(failed.failed_seeds, 1);
+            assert!(failed.lines.first().is_some_and(|line| {
+                line.starts_with(
+                    "DST-FAILURE track=app_crash_and_resume seed=5003 trials=2 repeats=true ",
+                ) && line.contains(
+                    "replay=\"cargo xtask dst --profile bounded --start-seed 5003 --seeds 1 --trials 2 --filter 'test(=seed_window::app_crash_and_resume)'\"",
+                ) && line.ends_with("error=planted app defect")
+            }));
+
+            let dir = env::temp_dir().join(format!("symbiote-app-dst-fail-{}", std::process::id()));
+            drop(fs::remove_dir_all(&dir));
+            assert!(fs::create_dir_all(&dir).is_ok());
+            let failed_track = run_seed_window_track_with_env(
+                |name| match name {
+                    DST_START_SEED_ENV => Ok("5000".to_owned()),
+                    DST_SEED_COUNT_ENV => Ok("5".to_owned()),
+                    DST_CONFLUENCE_TRIALS_ENV => Ok("2".to_owned()),
+                    _ => Err(env::VarError::NotPresent),
+                },
+                Some(&dir),
+                "app_crash_and_resume",
+                &clock,
+                defect,
+                |_| Ok(()),
+            );
+            assert!(failed_track.is_err());
+            assert_eq!(
+                fs::read_to_string(dir.join("app_crash_and_resume.receipt")).ok(),
+                Some("start_seed=5000 seeds=5 trials=2 elapsed_ms=0 status=failed\n".to_owned())
+            );
+            assert!(fs::remove_dir_all(&dir).is_ok());
+
+            let outside_window = RequestedSeedWindow::try_new(
+                5005,
+                NonZeroU32::MIN.saturating_add(4),
+                NonZeroU8::MIN.saturating_add(1),
+            );
+            assert!(outside_window.is_ok());
+            if let Ok(outside) = outside_window {
+                let clean = outside.run_seeds("app_crash_and_resume", &clock, defect);
+                assert_eq!(
+                    clean,
+                    SeedWindowFailures { executed: 5, ..SeedWindowFailures::default() }
+                );
+            }
         }
-    }
 
-    /// End-to-end child-process check proving `seed_window::app_crash_and_resume`
-    /// reads `SYMBIOTE_DST_*` from the environment, rejects invalid windows before
-    /// running, and writes a receipt for the executed window.
-    ///
-    /// Bound to `spec/features/app.feature` (`@APP-44`).
-    #[test]
-    fn app_track_takes_its_window_from_the_environment() {
-        let dir = env::temp_dir().join(format!("symbiote-app-dst-env-{}", std::process::id()));
-        drop(fs::remove_dir_all(&dir));
-        assert!(fs::create_dir_all(&dir).is_ok());
-        let run = |count: &str| {
-            env::current_exe().and_then(|exe| {
-                Command::new(exe)
-                    .args(["--exact", "seed_window::app_crash_and_resume"])
-                    .env(DST_START_SEED_ENV, "5000")
-                    .env(DST_SEED_COUNT_ENV, count)
-                    .env(DST_CONFLUENCE_TRIALS_ENV, "2")
-                    .env(DST_RECEIPT_DIR_ENV, &dir)
-                    .output()
-            })
-        };
-        let rejected = run("0").map(|output| output.status.success());
-        let unwritten = fs::read_dir(&dir).map(Iterator::count);
-        let accepted = run("2").map(|output| output.status.success());
-        let receipt = fs::read_to_string(dir.join("app_crash_and_resume.receipt"));
-        assert!(fs::remove_dir_all(&dir).is_ok());
-        assert_eq!((rejected.ok(), unwritten.ok()), (Some(false), Some(0)));
-        assert_eq!(accepted.ok(), Some(true));
-        assert!(receipt.as_ref().is_ok_and(|raw| {
-            raw.trim_end()
-                .strip_prefix("start_seed=5000 seeds=2 trials=2 elapsed_ms=")
-                .is_some_and(|ms| ms.parse::<u64>().is_ok())
-        }));
+        /// End-to-end child-process check proving `seed_window::app_crash_and_resume`
+        /// reads `SYMBIOTE_DST_*` from the environment, rejects invalid windows before
+        /// running, and writes a receipt with elapsed duration and status for the
+        /// executed window.
+        ///
+        /// Bound to `spec/features/app.feature` (`@APP-44`).
+        #[test]
+        fn app_track_takes_its_window_from_the_environment() {
+            let dir = env::temp_dir().join(format!("symbiote-app-dst-env-{}", std::process::id()));
+            drop(fs::remove_dir_all(&dir));
+            assert!(fs::create_dir_all(&dir).is_ok());
+            let run = |count: &str| {
+                env::current_exe().and_then(|exe| {
+                    Command::new(exe)
+                        .args(["--exact", "seed_window::app_crash_and_resume"])
+                        .env(DST_START_SEED_ENV, "5000")
+                        .env(DST_SEED_COUNT_ENV, count)
+                        .env(DST_CONFLUENCE_TRIALS_ENV, "2")
+                        .env(DST_RECEIPT_DIR_ENV, &dir)
+                        .output()
+                })
+            };
+            let rejected = run("0").map(|output| output.status.success());
+            let unwritten = fs::read_dir(&dir).map(Iterator::count);
+            let accepted = run("2").map(|output| output.status.success());
+            let receipt = fs::read_to_string(dir.join("app_crash_and_resume.receipt"));
+            assert!(fs::remove_dir_all(&dir).is_ok());
+            assert_eq!((rejected.ok(), unwritten.ok()), (Some(false), Some(0)));
+            assert_eq!(accepted.ok(), Some(true));
+            assert!(receipt.as_ref().is_ok_and(|raw| {
+                raw.trim_end()
+                    .strip_prefix("start_seed=5000 seeds=2 trials=2 elapsed_ms=")
+                    .and_then(|rest| rest.strip_suffix(" status=passed"))
+                    .is_some_and(|ms| ms.parse::<u64>().is_ok())
+            }));
+        }
     }
 }
 

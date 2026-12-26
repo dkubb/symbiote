@@ -443,6 +443,6 @@ Feature: Symbiote composition root and CLI/session policy binary
     Scenario: Application simulation tracks execute the requested seed window, report failing seeds with replay commands, and record window receipts
       Given a requested seed window with a start seed, a seed count, and a confluence trial count
       When the application crash-and-resume and power-loss simulation tracks execute over the requested window
-      Then each track executes every seed in the requested window and records a receipt with the window and elapsed duration when a receipt directory is configured
+      Then each track executes every seed in the requested window and records a receipt with the window, elapsed duration, and whether it passed or failed when a receipt directory is configured
       And a seed-specific application defect fails the track only when the requested window includes that seed and reports the failing seed, track name, and replay command
       And without a requested window each track executes a bounded default window so ordinary test suites stay fast

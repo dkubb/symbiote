@@ -11,7 +11,7 @@ use symbiote_runtime::ManualClock;
 use symbiote_sim::{
     DST_CONFLUENCE_TRIALS_ENV, DST_SEED_COUNT_ENV, DST_START_SEED_ENV, MAX_DST_CONFLUENCE_TRIALS,
     MAX_DST_SEED_COUNT, MAX_REPORTED_DST_FAILURES, RequestedSeedWindow, SeedWindowFailures,
-    run_seed_window_track_with_env,
+    SeedWindowReceiptStatus, run_seed_window_track_with_env,
 };
 
 static PROP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -49,9 +49,20 @@ proptest! {
             let window_dbg = format!("{window:?}");
             prop_assert!(window_dbg.contains(&start_s));
             prop_assert_eq!(
-                window.format_receipt(17),
-                format!("start_seed={start} seeds={count} trials={trials} elapsed_ms=17\n")
+                window.format_receipt(17, SeedWindowReceiptStatus::Passed),
+                format!("start_seed={start} seeds={count} trials={trials} elapsed_ms=17 status=passed\n")
             );
+            prop_assert_eq!(
+                window.format_receipt(17, SeedWindowReceiptStatus::Failed),
+                format!("start_seed={start} seeds={count} trials={trials} elapsed_ms=17 status=failed\n")
+            );
+            prop_assert_eq!(
+                SeedWindowReceiptStatus::Passed,
+                clone_value(&SeedWindowReceiptStatus::Passed)
+            );
+            prop_assert_ne!(SeedWindowReceiptStatus::Passed, SeedWindowReceiptStatus::Failed);
+            let status_dbg = format!("{:?}", SeedWindowReceiptStatus::Failed);
+            prop_assert!(status_dbg.contains("Failed"));
             let env_window = RequestedSeedWindow::from_env_with(|name| match name {
                 DST_START_SEED_ENV => Ok(start_s.clone()),
                 DST_SEED_COUNT_ENV => Ok(count_s.clone()),
@@ -198,7 +209,10 @@ proptest! {
             Ok(())
         );
         let written = fs::read_to_string(dir.join("prop_track.receipt")).ok();
-        prop_assert_eq!(written, Some(window.format_receipt(u64::from(count) * step_ms)));
+        prop_assert_eq!(
+            written,
+            Some(window.format_receipt(u64::from(count) * step_ms, SeedWindowReceiptStatus::Passed))
+        );
         prop_assert_eq!(
             run_seed_window_track_with_env(
                 lookup,
@@ -222,11 +236,27 @@ proptest! {
             |_| Ok(()),
         );
         prop_assert!(bad_env.is_err());
+        prop_assert!(!dir.join("prop_bad_env.receipt").exists());
         prop_assert!(
             run_seed_window_track_with_env(
                 lookup,
                 Some(&dir),
                 "prop_seed_fail",
+                &clock,
+                |_, _| Err("seed fail".to_owned()),
+                |_| Ok(()),
+            )
+            .is_err()
+        );
+        prop_assert_eq!(
+            fs::read_to_string(dir.join("prop_seed_fail.receipt")).ok(),
+            Some(window.format_receipt(0, SeedWindowReceiptStatus::Failed))
+        );
+        prop_assert!(
+            run_seed_window_track_with_env(
+                lookup,
+                None,
+                "prop_seed_fail_none",
                 &clock,
                 |_, _| Err("seed fail".to_owned()),
                 |_| Ok(()),
@@ -244,6 +274,10 @@ proptest! {
             )
             .is_err()
         );
+        prop_assert_eq!(
+            fs::read_to_string(dir.join("prop_window_fail.receipt")).ok(),
+            Some(window.format_receipt(0, SeedWindowReceiptStatus::Failed))
+        );
         let missing = dir.join("missing");
         prop_assert!(
             run_seed_window_track_with_env(
@@ -253,6 +287,28 @@ proptest! {
                 &clock,
                 |_, _| Ok(()),
                 |_| Ok(()),
+            )
+            .is_err()
+        );
+        prop_assert!(
+            run_seed_window_track_with_env(
+                lookup,
+                Some(&missing),
+                "prop_seed_io_fail",
+                &clock,
+                |_, _| Err("seed fail".to_owned()),
+                |_| Ok(()),
+            )
+            .is_err()
+        );
+        prop_assert!(
+            run_seed_window_track_with_env(
+                lookup,
+                Some(&missing),
+                "prop_window_io_fail",
+                &clock,
+                |_, _| Ok(()),
+                |_| Err("window fail".to_owned()),
             )
             .is_err()
         );

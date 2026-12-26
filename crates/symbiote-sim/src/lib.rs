@@ -223,7 +223,7 @@ pub use crate::scheduler_stress::{
 pub use crate::seed_window::{
     DST_CONFLUENCE_TRIALS_ENV, DST_RECEIPT_DIR_ENV, DST_SEED_COUNT_ENV, DST_START_SEED_ENV,
     MAX_DST_CONFLUENCE_TRIALS, MAX_DST_SEED_COUNT, MAX_REPORTED_DST_FAILURES, RequestedSeedWindow,
-    SeedWindowFailures, run_seed_window_track_with_env,
+    SeedWindowFailures, SeedWindowReceiptStatus, run_seed_window_track_with_env,
 };
 pub use crate::store::FaultyEventLogStore;
 pub use crate::sweep::{
