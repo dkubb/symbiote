@@ -7,13 +7,17 @@
 //! optimized speed with all debug and overflow assertions active without
 //! invalidating the main Cargo build cache.
 //!
+//! The seed-window tracks write one receipt each. A run that cannot prove that
+//! every track ran the requested window fails, so an ignored window cannot pass.
+//!
 //! This command is strictly opt-in / scheduled and is NEVER wired into
 //! `cargo xtask ci`.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::io;
 use std::path::Path;
 use std::process::Command;
+use std::{fs, io, process};
 
 use crate::domain::{
     DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile, MAX_DST_CONFLUENCE_TRIALS,
@@ -27,6 +31,28 @@ pub(crate) const ISOLATED_TARGET_SUBDIR: &str = "dst-sweep";
 /// Fixed Cargo package providing the DST oracle and chaos tracks.
 pub(crate) const DST_TEST_PACKAGE: &str = "symbiote-sim";
 
+/// Seed-window tracks in `sim_scenarios/seed_window.rs`. A run must have a receipt from
+/// each, so a track that is added or removed on one side only fails the run.
+pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
+    "atlas_routing",
+    "clock_deadline",
+    "continuous_sweep",
+    "coordinator_misuse",
+    "durable_artifact",
+    "env_policy",
+    "kernel_targeted_fuzz",
+    "multi_session",
+    "ordered_reports",
+    "plan_dag_context",
+    "plan_gate_loop",
+    "plan_grammar",
+    "port_lifecycle",
+    "power_loss",
+    "process_control",
+    "provider_json",
+    "setsid_containment",
+];
+
 /// Default starting seed for `cargo xtask dst`.
 pub(crate) const DEFAULT_START_SEED: u64 = 1;
 
@@ -37,6 +63,8 @@ struct DstSweepConfig {
     seeds: DstSeedCount,
     trials: DstConfluenceTrials,
     filter: Option<DstFilterExpr>,
+    /// Whether the command line names a seed window (`--start-seed`, `--seeds`, or `--trials`).
+    window_requested: bool,
     dry_run: bool,
 }
 
@@ -67,7 +95,8 @@ fn run_with_program(
 ) -> Result<(), String> {
     let config = parse_args(extra_args)?;
     let isolated_dir = repo_root.join("target").join(ISOLATED_TARGET_SUBDIR);
-    let spec = build_dst_command_spec(cargo_program, &isolated_dir, &config, extra_envs);
+    let receipts = isolated_dir.join(format!("receipts-{}", process::id()));
+    let spec = build_dst_command_spec(cargo_program, &isolated_dir, &receipts, &config, extra_envs);
 
     writeln!(
         out,
@@ -86,7 +115,64 @@ fn run_with_program(
         return Ok(());
     }
 
-    run_command_spec(repo_root, &spec)
+    // A leftover directory from a stopped run must not prove this one, so it has to be new.
+    drop(fs::remove_dir_all(&receipts));
+    fs::create_dir_all(&isolated_dir)
+        .and_then(|()| fs::create_dir(&receipts))
+        .map_err(|err| format!("failed to create `{}`: {err}", receipts.display()))?;
+    let outcome =
+        run_command_spec(repo_root, &spec).and_then(|()| check_receipts(&receipts, &config));
+    drop(fs::remove_dir_all(&receipts));
+    let summary = outcome?;
+    writeln!(out, "dst: {summary}").map_err(|err| format!("failed to write dst summary: {err}"))
+}
+
+/// Check that the seed-window tracks ran the window in `config`, and describe the proof.
+///
+/// Without `--filter`, every track must have run. With `--filter`, at least one must
+/// have run if the command line names a window.
+fn check_receipts(dir: &Path, config: &DstSweepConfig) -> Result<String, String> {
+    let entries = fs::read_dir(dir)
+        .and_then(Iterator::collect::<io::Result<Vec<_>>>)
+        .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
+    let window = format!(
+        "start_seed={} seeds={} trials={}",
+        config.start_seed,
+        config.seeds.as_u32(),
+        config.trials.as_u8()
+    );
+    let mut ran = BTreeSet::new();
+    for path in entries.iter().map(fs::DirEntry::path) {
+        let receipt = fs::read_to_string(&path)
+            .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+        let track = SEED_WINDOW_TRACKS
+            .iter()
+            .copied()
+            .find(|track| path.file_name() == Some(OsStr::new(&format!("{track}.receipt"))))
+            .filter(|_| receipt.trim_end() == window)
+            .ok_or_else(|| {
+                format!("`{}` does not prove `{window}`: `{receipt}`", path.display())
+            })?;
+        let _ = ran.insert(track);
+    }
+    let missing: Vec<&str> =
+        SEED_WINDOW_TRACKS.iter().copied().filter(|track| !ran.contains(track)).collect();
+    if missing.is_empty() {
+        return Ok(format!("all {} seed-window tracks ran {window}", ran.len()));
+    }
+    match (&config.filter, ran.is_empty()) {
+        (Some(_), false) => {
+            let names: Vec<&str> = ran.into_iter().collect();
+            Ok(format!("only these seed-window tracks ran {window}: {}", names.join(", ")))
+        }
+        (Some(_), _) if !config.window_requested => {
+            Ok("the filter selected no seed-window track, so no seed window ran".to_owned())
+        }
+        _ => Err(format!(
+            "the tests passed, but these seed-window tracks did not run {window}: {}",
+            missing.join(", ")
+        )),
+    }
 }
 
 fn parse_profile(raw: &str) -> Result<DstSweepProfile, String> {
@@ -186,12 +272,14 @@ fn parse_args(extra_args: &[String]) -> Result<DstSweepConfig, String> {
     }
 
     let resolved_profile = profile.unwrap_or(DstSweepProfile::Deep);
+    let window_requested = start_seed.is_some() || seeds.is_some() || trials.is_some();
     Ok(DstSweepConfig {
         profile: resolved_profile,
         start_seed: start_seed.unwrap_or(DEFAULT_START_SEED),
         seeds: seeds.unwrap_or_else(|| resolved_profile.default_seed_count()),
         trials: trials.unwrap_or_else(DstConfluenceTrials::default_trials),
         filter,
+        window_requested,
         dry_run,
     })
 }
@@ -199,6 +287,7 @@ fn parse_args(extra_args: &[String]) -> Result<DstSweepConfig, String> {
 fn build_dst_command_spec(
     cargo_program: &OsStr,
     isolated_dir: &Path,
+    receipts: &Path,
     config: &DstSweepConfig,
     extra_envs: &[(OsString, OsString)],
 ) -> CommandSpec {
@@ -208,6 +297,8 @@ fn build_dst_command_spec(
         OsString::from("-p"),
         OsString::from(DST_TEST_PACKAGE),
         OsString::from("--release"),
+        OsString::from("--profile"),
+        OsString::from("dst"),
     ];
     if config.profile.runs_ignored() {
         args.push(OsString::from("--run-ignored"));
@@ -223,7 +314,7 @@ fn build_dst_command_spec(
         (OsString::from("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS"), OsString::from("true")),
         (OsString::from("CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS"), OsString::from("true")),
         (OsString::from("PROPTEST_DISABLE_FAILURE_PERSISTENCE"), OsString::from("1")),
-        (OsString::from("SYMBIOTE_DST_PROFILE"), OsString::from(config.profile.as_str())),
+        (OsString::from("SYMBIOTE_DST_RECEIPT_DIR"), receipts.as_os_str().to_os_string()),
         (OsString::from("SYMBIOTE_DST_START_SEED"), OsString::from(config.start_seed.to_string())),
         (
             OsString::from("SYMBIOTE_DST_SEED_COUNT"),

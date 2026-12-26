@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     DEFAULT_START_SEED, DST_TEST_PACKAGE, DstSweepConfig, ISOLATED_TARGET_SUBDIR,
-    build_dst_command_spec, format_command_spec, parse_args, run, run_with_program,
+    SEED_WINDOW_TRACKS, build_dst_command_spec, format_command_spec, parse_args, run,
+    run_with_program,
 };
 use crate::domain::{DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile};
 
@@ -79,6 +80,7 @@ fn parses_defaults_and_all_supported_flag_forms() -> Result<(), String> {
             seeds: DstSweepProfile::Deep.default_seed_count(),
             trials: DstConfluenceTrials::default_trials(),
             filter: None,
+            window_requested: false,
             dry_run: false,
         }
     );
@@ -104,6 +106,7 @@ fn parses_defaults_and_all_supported_flag_forms() -> Result<(), String> {
             seeds: DstSeedCount::from_u32(128).ok_or("128 valid")?,
             trials: DstConfluenceTrials::from_u8(16).ok_or("16 valid")?,
             filter: Some(DstFilterExpr::try_new(s("test(sim_23)")).map_err(|e| e.to_string())?),
+            window_requested: true,
             dry_run: true,
         }
     );
@@ -165,10 +168,11 @@ fn rejects_missing_duplicate_invalid_and_unsupported_arguments() {
 #[test]
 fn builds_isolated_dst_verification_profile_command_spec() -> Result<(), String> {
     let isolated_dir = Path::new("/repo/target").join(ISOLATED_TARGET_SUBDIR);
+    let receipts = Path::new("/repo/receipts");
 
     let bounded_cfg = parse_args(&[s("--profile=bounded")])?;
     let bounded_spec =
-        build_dst_command_spec(OsStr::new("cargo"), &isolated_dir, &bounded_cfg, &[]);
+        build_dst_command_spec(OsStr::new("cargo"), &isolated_dir, receipts, &bounded_cfg, &[]);
     assert_eq!(
         bounded_spec.args,
         vec![
@@ -177,6 +181,8 @@ fn builds_isolated_dst_verification_profile_command_spec() -> Result<(), String>
             OsString::from("-p"),
             OsString::from(DST_TEST_PACKAGE),
             OsString::from("--release"),
+            OsString::from("--profile"),
+            OsString::from("dst"),
         ]
     );
     assert!(
@@ -198,6 +204,7 @@ fn builds_isolated_dst_verification_profile_command_spec() -> Result<(), String>
     let deep_spec = build_dst_command_spec(
         OsStr::new("cargo"),
         &isolated_dir,
+        receipts,
         &deep_cfg,
         &[(OsString::from("EXTRA_KEY"), OsString::from("extra_val"))],
     );
@@ -208,7 +215,11 @@ fn builds_isolated_dst_verification_profile_command_spec() -> Result<(), String>
     assert!(deep_spec.envs.contains(&(OsString::from("EXTRA_KEY"), OsString::from("extra_val"))));
 
     let formatted = format_command_spec(&deep_spec);
-    assert!(formatted.contains("cargo nextest run -p symbiote-sim --release --run-ignored all"));
+    assert!(
+        formatted.contains(
+            "cargo nextest run -p symbiote-sim --release --profile dst --run-ignored all"
+        )
+    );
     Ok(())
 }
 
@@ -264,7 +275,14 @@ fn runs_dry_run_and_propagates_write_spawn_and_exit_errors() -> Result<(), Strin
     }
 
     let mut ok_out = Vec::new();
-    run_with_program(&temp.path, &[s("--profile=bounded")], ok_sh.as_os_str(), &[], &mut ok_out)?;
+    let unproven = run_with_program(
+        &temp.path,
+        &[s("--profile=bounded")],
+        ok_sh.as_os_str(),
+        &[],
+        &mut ok_out,
+    );
+    assert!(unproven.is_err_and(|m| m.contains("the tests passed, but these")));
 
     let mut fail_out = Vec::new();
     let exit_err = run_with_program(
@@ -288,6 +306,103 @@ fn runs_dry_run_and_propagates_write_spawn_and_exit_errors() -> Result<(), Strin
 
     assert_eq!(super::run(&temp.path, &[s("--dry-run")]), Ok(()));
     assert!(super::run(&temp.path, &[s("--unknown")]).is_err());
+    Ok(())
+}
+
+/// Write a stand-in for Cargo. `sh nextest run ...` runs this file, which writes a
+/// receipt for each track in `$RAN`, with the window in `$WINDOW` if it is set.
+fn write_fake_nextest(dir: &Path) -> io::Result<()> {
+    fs::write(
+        dir.join("nextest"),
+        r#"for track in $RAN; do
+    seeds="start_seed=$SYMBIOTE_DST_START_SEED seeds=$SYMBIOTE_DST_SEED_COUNT"
+    echo "${WINDOW:-$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS}" \
+        > "$SYMBIOTE_DST_RECEIPT_DIR/$track.receipt"
+done
+[ -z "$EXTRA_ENTRY" ] || mkdir "$SYMBIOTE_DST_RECEIPT_DIR/directory"
+[ -z "$NO_DIR" ] || rm -r "$SYMBIOTE_DST_RECEIPT_DIR"
+"#,
+    )
+}
+
+fn run_fake_nextest(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    out: &mut dyn io::Write,
+) -> Result<(), String> {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let envs: Vec<_> = envs.iter().map(|&(k, v)| (OsString::from(k), OsString::from(v))).collect();
+    run_with_program(dir, &args, OsStr::new("sh"), &envs, out)
+}
+
+/// Command-line arguments, stand-in settings, and the expected text.
+type ReceiptCase<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
+
+#[test]
+fn a_run_passes_only_with_proof_of_the_requested_window() -> Result<(), String> {
+    let temp = TempDir::new("receipts")?;
+    write_fake_nextest(&temp.path).map_err(|e| e.to_string())?;
+    let window = ["--start-seed=5000", "--seeds=25", "--trials=8"];
+    let filtered = ["--start-seed=5000", "--seeds=25", "--trials=8", "--filter=test(x)"];
+
+    let every = SEED_WINDOW_TRACKS.join(" ");
+    let all_but_one = SEED_WINDOW_TRACKS[1..].join(" ");
+    let passing: [ReceiptCase<'_>; 3] = [
+        (
+            &window,
+            &[("RAN", &every)],
+            "dst: all 17 seed-window tracks ran start_seed=5000 seeds=25 trials=8\n",
+        ),
+        (
+            &filtered,
+            &[("RAN", "power_loss env_policy")],
+            "tracks ran start_seed=5000 seeds=25 trials=8: env_policy, power_loss\n",
+        ),
+        (&["--filter=test(x)"], &[("RAN", "")], "so no seed window ran\n"),
+    ];
+    for (args, envs, expected) in passing {
+        let mut out = Vec::new();
+        run_fake_nextest(&temp.path, args, envs, &mut out)?;
+        let text = String::from_utf8(out).map_err(|e| e.to_string())?;
+        assert!(text.ends_with(expected), "{args:?}: {text}");
+    }
+
+    let failing: [ReceiptCase<'_>; 10] = [
+        (&window, &[("RAN", "")], "tracks did not run"),
+        (&filtered, &[("RAN", "")], "tracks did not run"),
+        (&["--trials=8", "--filter=test(x)"], &[("RAN", "")], "tracks did not run"),
+        (&["--seeds=25", "--filter=test(x)"], &[("RAN", "")], "tracks did not run"),
+        (&[], &[("RAN", "")], "tracks did not run"),
+        (&window, &[("RAN", &all_but_one)], "seeds=25 trials=8: atlas_routing"),
+        (
+            &window,
+            &[("RAN", "env_policy"), ("WINDOW", "start_seed=1 seeds=25 trials=8")],
+            "does not prove",
+        ),
+        (&window, &[("RAN", "unknown")], "does not prove"),
+        (&window, &[("RAN", ""), ("EXTRA_ENTRY", "1")], "failed to read"),
+        (&window, &[("RAN", ""), ("NO_DIR", "1")], "failed to read"),
+    ];
+    for (args, envs, expected) in failing {
+        let result = run_fake_nextest(&temp.path, args, envs, &mut Vec::new());
+        assert!(result.as_ref().is_err_and(|e| e.contains(expected)), "{envs:?}: {result:?}");
+    }
+
+    let ran_all = [("RAN", every.as_str())];
+    let mut second_line_fails = FailAfterFirstLine { saw_newline: false };
+    let unwritten = run_fake_nextest(&temp.path, &window, &ran_all, &mut second_line_fails);
+    assert!(unwritten.is_err_and(|e| e.contains("failed to write dst summary")));
+    let left_over: Vec<_> = fs::read_dir(temp.path.join("target").join(ISOLATED_TARGET_SUBDIR))
+        .map_err(|e| e.to_string())?
+        .collect();
+    assert!(left_over.is_empty(), "receipts remain: {left_over:?}");
+
+    // The receipt directory cannot be created below a file.
+    let blocked = TempDir::new("receipts-blocked")?;
+    fs::write(blocked.path.join("target"), "").map_err(|e| e.to_string())?;
+    let blocked_run = run_fake_nextest(&blocked.path, &window, &ran_all, &mut Vec::new());
+    assert!(blocked_run.is_err_and(|e| e.contains("failed to create")));
     Ok(())
 }
 

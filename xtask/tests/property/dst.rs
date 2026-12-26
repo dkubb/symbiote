@@ -6,8 +6,8 @@ use std::path::Path;
 use proptest::prelude::*;
 
 use super::{
-    DEFAULT_START_SEED, DST_TEST_PACKAGE, ISOLATED_TARGET_SUBDIR, build_dst_command_spec,
-    format_command_spec, parse_args, run, run_with_program,
+    DEFAULT_START_SEED, DST_TEST_PACKAGE, ISOLATED_TARGET_SUBDIR, SEED_WINDOW_TRACKS,
+    build_dst_command_spec, format_command_spec, parse_args, run, run_with_program,
 };
 use crate::domain::{
     DstConfluenceTrials, DstSweepProfile, MAX_DST_CONFLUENCE_TRIALS, MAX_DST_SEED_COUNT,
@@ -34,6 +34,33 @@ impl io::Write for FailOnLine {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Write a stand-in for Cargo. `sh nextest run ...` runs this file, which writes a
+/// receipt for each track in `$RAN`, with the window in `$WINDOW` if it is set.
+fn write_fake_nextest(dir: &Path) -> io::Result<()> {
+    fs::write(
+        dir.join("nextest"),
+        r#"for track in $RAN; do
+    seeds="start_seed=$SYMBIOTE_DST_START_SEED seeds=$SYMBIOTE_DST_SEED_COUNT"
+    echo "${WINDOW:-$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS}" \
+        > "$SYMBIOTE_DST_RECEIPT_DIR/$track.receipt"
+done
+[ -z "$EXTRA_ENTRY" ] || mkdir "$SYMBIOTE_DST_RECEIPT_DIR/directory"
+[ -z "$NO_DIR" ] || rm -r "$SYMBIOTE_DST_RECEIPT_DIR"
+"#,
+    )
+}
+
+fn run_fake_nextest(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    out: &mut dyn io::Write,
+) -> Result<(), String> {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let envs: Vec<_> = envs.iter().map(|&(k, v)| (OsString::from(k), OsString::from(v))).collect();
+    run_with_program(dir, &args, OsStr::new("sh"), &envs, out)
 }
 
 proptest! {
@@ -106,6 +133,7 @@ proptest! {
             let spec = build_dst_command_spec(
                 OsStr::new("cargo"),
                 &isolated,
+                Path::new("/tmp/repo/receipts"),
                 &cfg,
                 &[(OsString::from("EXTRA"), OsString::from("1"))],
             );
@@ -167,10 +195,10 @@ proptest! {
         let mut fail_plan = FailOnLine { fail_line: 1, lines_seen: 0 };
         prop_assert!(run_with_program(&tmp, &dry_args, OsStr::new("cargo"), &[], &mut fail_plan).is_err());
 
-        // Real subprocess execution: Ok (`true`), non-zero (`false`), spawn error (missing program)
+        // Real subprocess execution: no receipts (`true`), non-zero (`false`), spawn error (missing program)
         let mut buf = Vec::new();
         let live_args = vec!["--profile=bounded".to_owned(), "--seeds=1".to_owned()];
-        prop_assert!(run_with_program(&tmp, &live_args, OsStr::new("true"), &[], &mut buf).is_ok());
+        prop_assert!(run_with_program(&tmp, &live_args, OsStr::new("true"), &[], &mut buf).is_err());
         prop_assert!(run_with_program(&tmp, &live_args, OsStr::new("false"), &[], &mut buf).is_err());
         prop_assert!(
             run_with_program(
@@ -183,6 +211,56 @@ proptest! {
             .is_err()
         );
 
+        drop(fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn a_run_passes_only_when_every_receipt_matches_the_window(
+        start in 0u64..=u64::from(u32::MAX),
+        seeds in 1u32..=MAX_DST_SEED_COUNT,
+        trials in 1u8..=MAX_DST_CONFLUENCE_TRIALS,
+        missing in 0..SEED_WINDOW_TRACKS.len(),
+    ) {
+        let tmp = std::env::temp_dir().join(format!(
+            "xtask-dst-receipt-prop-{}-{start}-{seeds}",
+            std::process::id()
+        ));
+        drop(fs::remove_dir_all(&tmp));
+        prop_assert!(fs::create_dir_all(&tmp).is_ok());
+        prop_assert!(write_fake_nextest(&tmp).is_ok());
+        let flags =
+            [format!("--start-seed={start}"), format!("--seeds={seeds}"), format!("--trials={trials}")];
+        let window: Vec<&str> = flags.iter().map(String::as_str).collect();
+        let filtered: Vec<&str> = window.iter().copied().chain(["--filter=test(x)"]).collect();
+        let every = SEED_WINDOW_TRACKS.join(" ");
+        let mut some = SEED_WINDOW_TRACKS.to_vec();
+        let _ = some.remove(missing);
+        let some = some.join(" ");
+        let other = format!("start_seed={} seeds={seeds} trials={trials}", start + 1);
+        let all = [("RAN", every.as_str())];
+        let some = [("RAN", some.as_str())];
+        let wrong = [all[0], ("WINDOW", other.as_str())];
+        let mut out = Vec::new();
+
+        prop_assert_eq!(run_fake_nextest(&tmp, &window, &all, &mut out), Ok(()));
+        prop_assert_eq!(run_fake_nextest(&tmp, &filtered, &some, &mut out), Ok(()));
+        prop_assert_eq!(run_fake_nextest(&tmp, &filtered[3..], &[("RAN", "")], &mut out), Ok(()));
+        prop_assert!(run_fake_nextest(&tmp, &window, &some, &mut out).is_err());
+        prop_assert!(run_fake_nextest(&tmp, &window, &[("RAN", "unknown")], &mut out).is_err());
+        prop_assert!(run_fake_nextest(&tmp, &window, &wrong, &mut out).is_err());
+        prop_assert!(run_fake_nextest(&tmp, &filtered, &[("RAN", "")], &mut out).is_err());
+        for flag in &window {
+            let one_flag = [*flag, "--filter=test(x)"];
+            prop_assert!(run_fake_nextest(&tmp, &one_flag, &[("RAN", "")], &mut out).is_err());
+        }
+        for broken in ["EXTRA_ENTRY", "NO_DIR"] {
+            prop_assert!(run_fake_nextest(&tmp, &window, &[("RAN", ""), (broken, "1")], &mut out).is_err());
+        }
+        let mut fail_summary = FailOnLine { fail_line: 1, lines_seen: 0 };
+        prop_assert!(run_fake_nextest(&tmp, &window, &all, &mut fail_summary).is_err());
+        prop_assert!(fs::remove_dir_all(tmp.join("target")).is_ok());
+        prop_assert!(fs::write(tmp.join("target"), "").is_ok());
+        prop_assert!(run_fake_nextest(&tmp, &window, &all, &mut out).is_err());
         drop(fs::remove_dir_all(&tmp));
     }
 }
