@@ -8,6 +8,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
+#[cfg(test)]
+extern crate self as symbiote_sim;
+
 /// Construct a single-item `Context<String>` from a compile-time-verified
 /// `&'static str` literal without introducing runtime failure branches.
 macro_rules! sim_context {
@@ -56,6 +59,7 @@ mod rng;
 mod runtime_edge_tracks;
 mod scenario;
 mod scheduler_stress;
+mod seed_window;
 mod store;
 mod sweep;
 mod tier0_models;
@@ -215,6 +219,11 @@ pub use crate::scheduler_stress::{
     CAP_SCHED_B1, CAP_SCHED_B2, CAP_SCHED_B3, CAP_SCHED_B4, CAP_SCHED_JOIN, CAP_SCHED_START,
     DifferentialPolicyReport, EXPECTED_SCHEDULER_CONTEXT, PolicyRunReport, RankerKind,
     STRESS_CAPACITIES, SchedulerStressScenario, run_scheduler_stress_scenario,
+};
+pub use crate::seed_window::{
+    DST_CONFLUENCE_TRIALS_ENV, DST_RECEIPT_DIR_ENV, DST_SEED_COUNT_ENV, DST_START_SEED_ENV,
+    MAX_DST_CONFLUENCE_TRIALS, MAX_DST_SEED_COUNT, MAX_REPORTED_DST_FAILURES, RequestedSeedWindow,
+    SeedWindowFailures, run_seed_window_track_with_env,
 };
 pub use crate::store::FaultyEventLogStore;
 pub use crate::sweep::{

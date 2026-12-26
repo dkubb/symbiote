@@ -294,7 +294,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And a failed track states the number of failed seeds and, for the first eight, the command that replays the seed and whether the seed fails again when it runs alone
       And a window of ten or more seeds in which the sweep fires too few faults fails with the command that replays the whole window
       And a partial, malformed, or out-of-range window stops the run before any seed runs
-      And each track that passes records the window that it ran
+      And each track that passes records the window and elapsed duration that it ran
 
   Rule: Opening the logs of a Session never damages or replaces a file, whatever fails during the open
 
