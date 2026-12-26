@@ -3,7 +3,8 @@ use symbiote_provider_contract::PromptText;
 
 use super::{
     ContentPartDto, GatewayError, OutputItemDto, ResponsesRequestDto, ResponsesResponseDto,
-    TextConfigDto, TextFormatDto, build_responses_request, extract_output_text,
+    TextConfigDto, TextFormatDto, build_responses_request, decode_open_responses_sse,
+    extract_output_text,
 };
 use crate::config::{EndpointUrl, ModelName, OpenResponsesConfig, SystemInstructions};
 
@@ -168,6 +169,87 @@ mod extract_output_text {
                 extract_output_text(&incomplete_msg),
                 Err(GatewayError::IncompleteMessageStatus(msg_status))
             );
+        }
+    }
+}
+
+mod decode_open_responses_sse {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn reassembles_streams_and_classifies_empty_framing_and_error_outcomes(
+            text_chunk in "[a-zA-Z0-9][a-zA-Z0-9 _-]{0,15}",
+            comment in "[a-zA-Z0-9 _-]{0,16}",
+            bad_field in "[a-z]{4,10}",
+        ) {
+            prop_assume!(
+                bad_field != "event"
+                    && bad_field != "data"
+                    && bad_field != "id"
+                    && bad_field != "retry"
+            );
+            let comment_only = format!(":{comment}\n\n");
+            for empty in ["", comment_only.as_str(), "data: [DONE]\n\n"] {
+                prop_assert_eq!(
+                    decode_open_responses_sse(empty),
+                    Err(GatewayError::IncompleteStream)
+                );
+            }
+            let unknown_field = format!("{bad_field}: value\n");
+            for bad_sse in ["not-an-sse-line\n", unknown_field.as_str(), "data: {bad\n\n"] {
+                prop_assert!(matches!(
+                    decode_open_responses_sse(bad_sse),
+                    Err(GatewayError::MalformedStreamEvent(_))
+                ));
+            }
+            // Streamed text delta fallback + ignored function-call deltas and other lifecycle events.
+            let sse_text = format!(
+                "data: {{\"type\":\"response.created\"}}\n\ndata: {{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc1\",\"delta\":\"{{\"}}\n\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"{text_chunk}\"}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\",\"status\":\"completed\",\"output\":[]}}}}\n\n"
+            );
+            prop_assert_eq!(
+                decode_open_responses_sse(&sse_text).and_then(|r| extract_output_text(&r)),
+                Ok(text_chunk.clone())
+            );
+            // Streamed output_item.done fallback.
+            let sse_item = format!(
+                "data: {{\"type\":\"response.output_item.done\",\"item\":{{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text_chunk}\"}}]}}}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\",\"status\":\"completed\",\"output\":[]}}}}\n\n"
+            );
+            prop_assert_eq!(
+                decode_open_responses_sse(&sse_item).and_then(|r| extract_output_text(&r)),
+                Ok(text_chunk)
+            );
+            // Completed with empty output + no deltas/items, and completed with non-empty output.
+            let sse_empty_done = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[]}}\n\n";
+            prop_assert!(decode_open_responses_sse(sse_empty_done).is_ok());
+            let sse_nonempty_done = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\"}]}}\n\n";
+            prop_assert!(decode_open_responses_sse(sse_nonempty_done).is_ok());
+            // Failed with error, failed without error, error event, and non-empty truncated stream.
+            let sse_fail_err = "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r1\",\"status\":\"failed\",\"error\":{\"code\":\"c\",\"message\":\"boom\"}}}\n\n";
+            prop_assert_eq!(
+                decode_open_responses_sse(sse_fail_err),
+                Err(GatewayError::ApiError {
+                    code: Some("c".to_owned()),
+                    message: "boom".to_owned(),
+                })
+            );
+            let sse_fail_noerr = "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r1\",\"status\":\"incomplete\"}}\n\n";
+            prop_assert_eq!(
+                decode_open_responses_sse(sse_fail_noerr),
+                Err(GatewayError::IncompleteStatus("incomplete".to_owned()))
+            );
+            let sse_err_ev = "data: {\"type\":\"error\",\"error\":{\"code\":\"x\",\"message\":\"err\"}}\n\n";
+            prop_assert_eq!(
+                decode_open_responses_sse(sse_err_ev),
+                Err(GatewayError::ApiError {
+                    code: Some("x".to_owned()),
+                    message: "err".to_owned(),
+                })
+            );
+            let sse_trunc = "data: {\"type\":\"response.created\"}\n\n";
+            prop_assert_eq!(decode_open_responses_sse(sse_trunc), Err(GatewayError::IncompleteStream));
         }
     }
 }

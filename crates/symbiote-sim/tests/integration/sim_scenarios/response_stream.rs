@@ -194,7 +194,7 @@ struct Exchange {
     /// Id, name and arguments of each tool call.
     calls: Vec<(String, &'static str, Value)>,
     tokens: Option<Tokens>,
-    /// The stream ends inside an event, or before the first one.
+    /// The stream ends inside an event.
     is_cut_inside: bool,
 }
 
@@ -403,10 +403,8 @@ fn exchange(rng: &mut SimRng, id: u64) -> Exchange {
     if fault == Fault::Torn {
         body.truncate(body.floor_char_boundary(torn_at));
     }
-    // Known flaw: `T-BUG-EMPTY-STREAM-BLAMED-ON-MODEL`. A stream without any event is called
-    // malformed. Remove the test for an empty body with the fix.
-    let is_whole_part = body.ends_with(&line_end.repeat(2));
-    let is_cut_inside = fault == Fault::Torn && (body.is_empty() || !is_whole_part);
+    let is_whole_part = body.is_empty() || body.ends_with(&line_end.repeat(2));
+    let is_cut_inside = fault == Fault::Torn && !is_whole_part;
     if !fault.is_charged() {
         tokens = None;
         calls.clear();

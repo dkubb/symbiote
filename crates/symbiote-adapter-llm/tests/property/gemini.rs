@@ -86,6 +86,78 @@ mod decode_gemini_sse {
                 Err(GeminiGatewayError::UnexpectedRole(role))
             );
         }
+
+        #[test]
+        fn classifies_empty_framing_error_refusal_role_usage_and_truncation_outcomes(
+            text_chunk in "[a-zA-Z0-9][a-zA-Z0-9 _-]{0,15}",
+            comment in "[a-zA-Z0-9 _-]{0,16}",
+            bad_field in "[a-z]{4,10}",
+        ) {
+            prop_assume!(
+                bad_field != "event"
+                    && bad_field != "data"
+                    && bad_field != "id"
+                    && bad_field != "retry"
+            );
+            let comment_only = format!(":{comment}\n\n");
+            for empty in ["", comment_only.as_str(), "data: [DONE]\n\n"] {
+                prop_assert_eq!(
+                    decode_gemini_sse(empty),
+                    Err(GeminiGatewayError::IncompleteStream)
+                );
+            }
+            let unknown_field = format!("{bad_field}: value\n");
+            for bad_sse in ["not-an-sse-line\n", unknown_field.as_str(), "data: {bad\n\n"] {
+                prop_assert!(matches!(
+                    decode_gemini_sse(bad_sse),
+                    Err(GeminiGatewayError::MalformedStreamEvent(_))
+                ));
+            }
+            let sse_no_role = format!(
+                "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"{text_chunk}\"}}]}}}}]}}\n\ndata: {{\"candidates\":[{{\"finishReason\":\"STOP\"}}]}}\n\n"
+            );
+            prop_assert_eq!(
+                decode_gemini_sse(&sse_no_role).and_then(|r| extract_gemini_output_text(&r)),
+                Ok(text_chunk.clone())
+            );
+            prop_assert_eq!(
+                decode_gemini_sse(r#"data: {"error":{"message":"boom"}}"#),
+                Err(GeminiGatewayError::ApiError {
+                    code: None,
+                    status: None,
+                    message: "boom".to_owned(),
+                })
+            );
+            prop_assert_eq!(
+                decode_gemini_sse(
+                    r#"data: {"candidates":[{"content":{"role":"user","parts":[{"text":"x"}]}}]}"#,
+                ),
+                Err(GeminiGatewayError::UnexpectedRole("user".to_owned()))
+            );
+            prop_assert_eq!(
+                decode_gemini_sse(r#"data: {"candidates":[{"finishReason":"SAFETY"}]}"#),
+                Err(GeminiGatewayError::Refusal("SAFETY".to_owned()))
+            );
+            prop_assert_eq!(
+                decode_gemini_sse(r#"data: {"candidates":[{"finishReason":"MAX_TOKENS"}]}"#),
+                Err(GeminiGatewayError::IncompleteFinishReason("MAX_TOKENS".to_owned()))
+            );
+            prop_assert_eq!(
+                decode_gemini_sse(
+                    r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}"#,
+                ),
+                Err(GeminiGatewayError::IncompleteStream)
+            );
+            let sse_with_usage = format!(
+                "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"{text_chunk}\"}}]}},\"finishReason\":\"STOP\"}}]}}\n\ndata: {{\"usageMetadata\":{{\"promptTokenCount\":10}}}}\n\n"
+            );
+            let dec_sse = decode_gemini_sse(&sse_with_usage);
+            prop_assert!(dec_sse.as_ref().is_ok_and(|r| r.usage_metadata.is_some()));
+            prop_assert_eq!(
+                dec_sse.and_then(|r| extract_gemini_output_text(&r)),
+                Ok(text_chunk)
+            );
+        }
     }
 }
 

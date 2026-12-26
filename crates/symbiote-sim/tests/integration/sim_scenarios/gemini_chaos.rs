@@ -257,7 +257,10 @@ fn hostile(rng: &mut SimRng, model: &Model) -> Result<(), SimError> {
         reject(Gateway::decode_response(bad), malformed, "gemini_json_syntax")?;
         reject(decode_gemini_sse(&format!("data: {bad}\n\n")), malformed, "gemini_sse_json")?;
     }
-    for raw in ["", "bad line", "bogus: x", "data:\n\n", "data: [DONE]\n\n"] {
+    for raw in ["", ": only comment\n\n", "data: [DONE]\n\n"] {
+        reject(decode_gemini_sse(raw), |e| *e == Error::IncompleteStream, "gemini_sse_empty")?;
+    }
+    for raw in ["bad line", "bogus: x", "data:\n\n"] {
         reject(decode_gemini_sse(raw), malformed, "gemini_sse_framing")?;
     }
     for line in ["bad line", "bogus: x"] {

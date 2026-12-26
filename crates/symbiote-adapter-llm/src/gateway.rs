@@ -17,7 +17,7 @@ use crate::accounting::{
     TokenCount, TokenUsage, ToolCall, ToolCallDto, ToolDefinition, parse_tool_call_dto,
 };
 use crate::config::OpenResponsesConfig;
-use crate::sse::parse_sse_events;
+use crate::sse::parse_sse_stream_events;
 
 /// Canonical JSON Schema identifier sent in `OpenResponses` `text.format.name`.
 pub const PROVIDER_RESPONSE_SCHEMA_NAME: &str = "symbiote_provider_response";
@@ -1133,12 +1133,16 @@ pub fn parse_open_responses_stream_event(
 ///
 /// # Errors
 ///
-/// Returns [`GatewayError`] if SSE framing is invalid, any JSON event is
-/// malformed, an error/failure event is received, or the stream ends before
-/// `response.completed`.
+/// Returns [`GatewayError::IncompleteStream`] if the stream ends with zero SSE
+/// events or before `response.completed`, [`GatewayError::MalformedStreamEvent`]
+/// if SSE framing is invalid or any JSON event is malformed, or the corresponding
+/// provider error variant on an error/failure event.
 pub fn decode_open_responses_sse(raw_sse: &str) -> Result<ResponsesResponseDto, GatewayError> {
-    let events = parse_sse_events(raw_sse)
-        .map_err(|err| GatewayError::MalformedStreamEvent(err.to_string()))?;
+    let events = parse_sse_stream_events(
+        raw_sse,
+        GatewayError::IncompleteStream,
+        GatewayError::MalformedStreamEvent,
+    )?;
 
     let mut streamed_text = String::new();
     let mut streamed_items: Vec<OutputItemDto> = Vec::new();

@@ -305,6 +305,7 @@ fn malformed_open_responses_bodies() -> Vec<String> {
     let dup_key_body = r#"{"id":"resp_dup","status":"completed","output":[{"type":"message","role":"user","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"outcome\":1,\"context_delta\":[\"accepted\"]}"}]}]}"#.to_owned();
 
     vec![
+        String::new(),
         "not-json-at-all".to_owned(),
         completed_response_json(r#"{"outcome":0,"context_delta":[]}"#),
         completed_response_json(&invalid_inline),
@@ -1672,6 +1673,28 @@ fn drive_any_until_quiescent<W: symbiote_runtime::WorkerPort<String>>(
     None
 }
 
+/// Assert that an `OpenResponses` stream closing before completion fails its `Job`
+/// with [`FailureKind::CapabilityError`] and records no usage.
+fn assert_incomplete_open_responses_stream_fails_job(
+    cfg: OpenResponsesConfig,
+    wf: WorkflowNet<CapabilityId, GuardTag>,
+    initial_ctx: Context<String>,
+    incomplete_sse: String,
+    session_id: SessionId,
+) -> Option<()> {
+    let mut transport = FakeHttpTransport::new();
+    transport.push_json_ok(response_body(incomplete_sse)?);
+    let mut coord = build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
+    drop(coord.start_session(session_id, wf, initial_ctx, GuardTag::const_new::<1>()).ok()?);
+    assert_eq!(drive_until_quiescent(&mut coord, 16)?, TickOutcome::Idle);
+    assert!(coord.view().event_log().accepted().iter().any(|event| matches!(
+        event.payload(),
+        Fact::JobFailed { reason: FailureKind::CapabilityError, .. }
+    )));
+    assert_eq!(coord.worker().last_usage(), None);
+    Some(())
+}
+
 /// Bound to `spec/features/adapter-llm.feature` (`@ALLM-13`).
 #[test]
 fn allm_13_open_responses_sse_streaming_prompt_cache_and_token_cost_accounting() {
@@ -1684,6 +1707,20 @@ fn allm_13_open_responses_sse_streaming_prompt_cache_and_token_cost_accounting()
                 .with_prompt_cache_key(cache_key)
                 .with_streaming(true)
                 .with_pricing(sample_pricing());
+            assert_incomplete_open_responses_stream_fails_job(
+                cfg.clone(),
+                wf.clone(),
+                initial_ctx.clone(),
+                String::new(),
+                SessionId::const_new::<131>(),
+            )?;
+            assert_incomplete_open_responses_stream_fails_job(
+                cfg.clone(),
+                wf.clone(),
+                initial_ctx.clone(),
+                "event: response.created\ndata: {\"type\":\"response.created\"}\n\n".to_owned(),
+                SessionId::const_new::<132>(),
+            )?;
             let completed = json!({
                 "type": "response.completed",
                 "response": {
@@ -1945,32 +1982,39 @@ fn allm_15_native_gemini_generate_content_session_with_cache_splice_and_accounti
     assert_eq!(checked, Some(()));
 }
 
-/// Assert that a Gemini stream with model output after its `STOP` chunk fails its `Job`.
-fn assert_late_gemini_output_fails_job(
-    cfg: GeminiConfig,
-    wf: WorkflowNet<CapabilityId, GuardTag>,
-    initial_ctx: Context<String>,
-    late_sse: String,
+/// Assert that incomplete Gemini streams (empty or carrying model output after
+/// `STOP`) fail their `Job` with [`FailureKind::CapabilityError`].
+fn assert_incomplete_gemini_streams_fail_job(
+    cfg: &GeminiConfig,
+    wf: &WorkflowNet<CapabilityId, GuardTag>,
+    initial_ctx: &Context<String>,
+    incomplete_streams: &[String],
 ) -> Option<()> {
-    let mut transport = FakeHttpTransport::new();
-    transport.push_json_ok(response_body(late_sse)?);
-    let mut coord = Coordinator::new(
-        InMemoryEventLogStore::new(),
-        InMemoryPatternCatalog::new(),
-        GeminiWorkerPort::new(cfg, transport, Vec::new()),
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
-        ContextStore::new(),
-    );
-    let tag = GuardTag::const_new::<1>();
-    drop(coord.start_session(SessionId::const_new::<15>(), wf, initial_ctx, tag).ok()?);
-    assert_eq!(drive_any_until_quiescent(&mut coord, 16)?, TickOutcome::Idle);
-    assert!(coord.view().event_log().accepted().iter().any(|event| matches!(
-        event.payload(),
-        Fact::JobFailed { reason: FailureKind::CapabilityError, .. }
-    )));
-    assert_eq!(coord.worker().last_usage(), None);
-    assert_eq!(coord.worker().last_tool_calls(), &[]);
+    for bad_sse in incomplete_streams {
+        let mut transport = FakeHttpTransport::new();
+        transport.push_json_ok(response_body(bad_sse.clone())?);
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            GeminiWorkerPort::new(cfg.clone(), transport, Vec::new()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        let tag = GuardTag::const_new::<1>();
+        drop(
+            coord
+                .start_session(SessionId::const_new::<15>(), wf.clone(), initial_ctx.clone(), tag)
+                .ok()?,
+        );
+        assert_eq!(drive_any_until_quiescent(&mut coord, 16)?, TickOutcome::Idle);
+        assert!(coord.view().event_log().accepted().iter().any(|event| matches!(
+            event.payload(),
+            Fact::JobFailed { reason: FailureKind::CapabilityError, .. }
+        )));
+        assert_eq!(coord.worker().last_usage(), None);
+        assert_eq!(coord.worker().last_tool_calls(), &[]);
+    }
     Some(())
 }
 
@@ -2025,12 +2069,8 @@ fn allm_16_native_gemini_sse_streaming_and_function_call_execution() {
                 }
             });
             let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: {usage_only}\n\n");
-            assert_late_gemini_output_fails_job(
-                cfg.clone(),
-                wf.clone(),
-                initial_ctx.clone(),
-                format!("{sse}data: {chunk1}\n\n"),
-            )?;
+            let incomplete = [String::new(), format!("{sse}data: {chunk1}\n\n")];
+            assert_incomplete_gemini_streams_fail_job(&cfg, &wf, &initial_ctx, &incomplete)?;
             let mut transport = FakeHttpTransport::new();
             transport.push_json_ok(response_body(sse)?);
 
