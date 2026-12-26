@@ -315,7 +315,7 @@ impl SoftLimitObserver for NoopSoftLimitObserver {
 }
 
 /// Bounded in-memory [`SoftLimitObserver`] retaining the highest observed
-/// [`SoftLimitCrossing`] for each [`BoundedResourceKind`] (at most 6 entries).
+/// [`SoftLimitCrossing`] for each [`BoundedResourceKind`] (at most 7 entries).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RecordingSoftLimitObserver {
     crossings: BTreeMap<BoundedResourceKind, SoftLimitCrossing>,
@@ -337,7 +337,7 @@ impl RecordingSoftLimitObserver {
     }
 
     /// Return the number of distinct [`BoundedResourceKind`]s that crossed
-    /// their soft limit (`0..=6`).
+    /// their soft limit (`0..=7`).
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
