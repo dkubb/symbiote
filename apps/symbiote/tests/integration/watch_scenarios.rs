@@ -1715,3 +1715,159 @@ fn watch_12_continuous_cycles_reuse_commit_build_switch_to_seed_tracks_only_and_
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn assert_sim_37_babl_f_report(
+    repo_dir: &Path,
+    log_file: &Path,
+    track: &str,
+    clock: &Arc<ManualClock>,
+    temp_id: &ManualTempIdPort,
+    drain: &ManualDrainWait,
+) -> Option<()> {
+    let log_str = log_file.to_string_lossy().into_owned();
+    let repo_str = repo_dir.to_string_lossy().into_owned();
+    let cmd = parse_cli_args([
+        "babl-f",
+        "report",
+        "--repo",
+        &repo_str,
+        "--signal-log",
+        &log_str,
+        "--json",
+    ])
+    .ok()?;
+    let report_json = execute_command_with_ports(
+        &cmd,
+        StdProcessRunner::with_clock(SystemClock::new()),
+        |_| None,
+        clock,
+        temp_id,
+        drain,
+    )
+    .ok()?;
+    let parsed: Value = serde_json::from_str(&report_json).ok()?;
+    assert_eq!(parsed["format_version"].as_u64(), Some(1));
+    assert_eq!(parsed["subcommand"].as_str(), Some("report"));
+    assert_eq!(parsed["total_events"].as_u64(), Some(3));
+    assert!(parsed["clusters"].as_array()?.iter().any(|cluster| {
+        cluster["representative_witness"]["witness_kind"].as_str() == Some("dst_seed")
+            && cluster["representative_witness"]["seed"].as_u64() == Some(3)
+            && cluster["sample_summary"].as_str().is_some_and(|s| s.contains(track))
+    }));
+    assert!(parsed["orthogonal_challenges"].as_array()?.iter().any(|ch| {
+        ch["kind"].as_str() == Some("disconfirming_counterexample")
+            && ch["witness"]["witness_kind"].as_str() == Some("dst_seed")
+            && ch["witness"]["seed"].as_u64() == Some(3)
+            && ch["summary"].as_str().is_some_and(|s| s.contains(track))
+    }));
+    Some(())
+}
+
+fn run_sim_37_canary_track(label: &str, track: &str, marker: &str) -> Option<()> {
+    let root = temp_test_dir(&format!("sim37-{label}"));
+    let repo_dir = root.join("repo");
+    let scratch_dir = root.join("scratch");
+    let log_file = root.join("babl-f-signals.jsonl");
+    let commit_oid = init_local_git_repo(&repo_dir)?;
+
+    let mut opts = make_continuous_options(
+        &repo_dir,
+        &scratch_dir,
+        &log_file,
+        WatchMaxCycles::const_new::<2>(),
+        None,
+        None,
+        None,
+    )?;
+    opts.dst_seeds = SeedCount::const_new::<2>();
+
+    let expected_replay = format!(
+        "cargo xtask dst --profile bounded --start-seed 3 --seeds 1 --trials 8 --filter 'test(=seed_window::{track})'"
+    );
+    let dst_failure_line = format!(
+        "DST-FAILURE track={track} seed=3 trials=8 repeats=true replay=\"{expected_replay}\" error={marker}"
+    );
+
+    let clock = Arc::new(ManualClock::new());
+    let drain = ManualDrainWait::new(Arc::clone(&clock));
+    let temp_id = ManualTempIdPort::new(root.join("tmp"), NonZeroU32::MIN);
+    let mut runner = RealGitStubCargoRunner::new(Arc::clone(&clock));
+    runner.cargo_outcomes.push_back(Ok(ProcessOutput::new(
+        ProcessExit::SUCCESS,
+        "verify: passed\n",
+        "",
+    )));
+    runner.cargo_outcomes.push_back(Ok(ProcessOutput::new(
+        ProcessExit::SUCCESS,
+        "dst: all 39 seed-window tracks ran start_seed=0 seeds=2 trials=8\n",
+        "",
+    )));
+    runner.cargo_outcomes.push_back(Ok(ProcessOutput::new(
+        ProcessExit::Exited(ExitCode::const_new::<1>()),
+        format!("dst: all 39 seed-window tracks finished start_seed=2 seeds=2 trials=8 (failed: {track})\n"),
+        format!("{dst_failure_line}\n"),
+    )));
+
+    let interrupt = AtomicBool::new(false);
+    let report =
+        execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).ok()?;
+    assert_eq!(report.stop_reason, WatchStopReason::MaxCyclesReached);
+    assert_eq!(report.cycles_executed, 2);
+    assert_eq!(report.passes.len(), 3);
+    assert_eq!(report.passes[0].pass, WatchPassKind::StaticVerify);
+    assert_eq!(report.passes[0].outcome, WatchPassOutcome::Passed);
+    assert_eq!(report.passes[1].pass, WatchPassKind::DstSweep);
+    assert_eq!(report.passes[1].outcome, WatchPassOutcome::Passed);
+    assert_eq!(report.passes[1].seed_window.map(SeedWindow::start_seed), Some(0));
+    assert_eq!(report.passes[2].pass, WatchPassKind::DstSweep);
+    assert_eq!(report.passes[2].outcome, WatchPassOutcome::OracleFailed);
+    assert_eq!(report.passes[2].seed_window.map(SeedWindow::start_seed), Some(2));
+    assert_eq!(report.passes[2].commit_oid, commit_oid);
+
+    let (records, signal_log) = load_signal_log(&log_file).ok()?;
+    assert_eq!((records.len(), signal_log.len()), (3, 3));
+    let failed_rec = &records[2];
+    assert_eq!(failed_rec.format_version, WatchLogFormatVersion::CURRENT);
+    assert_eq!(failed_rec.event.source(), SignalSource::DstSweep);
+    assert_eq!(failed_rec.event.status(), ClaimStatus::Observed);
+    let SignalBody::Observation(obs) = failed_rec.event.body() else {
+        return None;
+    };
+    assert!(obs.summary.as_str().contains(&format!("track={track}")));
+    assert!(obs.summary.as_str().contains("seed=3"));
+    assert!(obs.summary.as_str().contains(&format!("replay=\"{expected_replay}\"")));
+    assert!(obs.summary.as_str().contains(marker));
+    let Some(ReproWitness::DstSeed { seed, scenario, artifact_digest }) = &obs.witness else {
+        return None;
+    };
+    assert_eq!(*seed, 3);
+    assert_eq!(scenario.to_string(), "@SIM-30");
+    let digest = artifact_digest.as_ref()?;
+    assert!(watch_artifacts_dir(&log_file).join(digest.storage_file_name()).is_file());
+
+    assert_sim_37_babl_f_report(&repo_dir, &log_file, track, &clock, &temp_id, &drain)?;
+
+    let remaining_wt = fs::read_dir(&scratch_dir)
+        .ok()?
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(WATCH_WORKTREE_PREFIX));
+    assert!(!remaining_wt, "scratch worktree remained after watch exit");
+    drop(fs::remove_dir_all(&root));
+    Some(())
+}
+
+/// `@SIM-37`: continuous `sym watch` over planted kernel (`kernel_commands`),
+/// file store (`durable_worlds`), and app (`app_crash_and_resume`) defects
+/// passes window 1 `[0..2)`, fails window 2 `[2..4)` at seed 3, records a
+/// `DstSeed` witness with the exact replay command, and surfaces the finding
+/// in `sym babl-f report --json` while removing scratch worktrees cleanly.
+#[test]
+fn sim_37_planted_defect_canary_surfaces_dst_seed_witness_across_tracks() {
+    for (label, track, marker) in [
+        ("kernel", "kernel_commands", "canary_kernel_defect"),
+        ("file-store", "durable_worlds", "canary_file_store_defect"),
+        ("app", "app_crash_and_resume", "canary_app_defect"),
+    ] {
+        assert_eq!(run_sim_37_canary_track(label, track, marker), Some(()));
+    }
+}

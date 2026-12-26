@@ -22,7 +22,7 @@ use crate::accounting::{
 use crate::config::GeminiConfig;
 use crate::gateway::{StrictJsonValue, decode_optional_string_field, decode_required_string_field};
 use crate::output_cover::StreamedOutput;
-use crate::sse::parse_sse_events;
+use crate::sse::parse_sse_stream_events;
 
 /// Canonical JSON media type sent in Gemini `generationConfig.responseMimeType`.
 pub const GEMINI_JSON_MIME_TYPE: &str = "application/json";
@@ -1042,14 +1042,19 @@ const STOP_FINISH_REASON: &str = "STOP";
 ///
 /// # Errors
 ///
-/// Returns [`GeminiGatewayError`] when SSE framing is invalid, any chunk is
-/// malformed, an API/refusal/block error occurs, or the stream ends without
-/// `"STOP"` on or after its last chunk of model output.
+/// Returns [`GeminiGatewayError::IncompleteStream`] when the stream ends with
+/// zero SSE events or without `"STOP"` on or after its last chunk of model
+/// output, [`GeminiGatewayError::MalformedStreamEvent`] when SSE framing is
+/// invalid or any chunk is malformed, or the corresponding provider error
+/// variant on an API/refusal/block error.
 pub fn decode_gemini_sse(
     raw_sse: &str,
 ) -> Result<GeminiGenerateContentResponseDto, GeminiGatewayError> {
-    let events = parse_sse_events(raw_sse)
-        .map_err(|err| GeminiGatewayError::MalformedStreamEvent(err.to_string()))?;
+    let events = parse_sse_stream_events(
+        raw_sse,
+        GeminiGatewayError::IncompleteStream,
+        GeminiGatewayError::MalformedStreamEvent,
+    )?;
 
     let mut output = StreamedOutput::new();
     let mut merged_role: Option<String> = None;

@@ -539,7 +539,7 @@ proptest! {
             // Passing floor for both `symbiote-sim` (>= 14) and `xtask` (>= 674) succeeds!
             write_exec(
                 &fake_verus,
-                "#!/bin/sh\nprintf 'verification results:: 700 verified, 0 errors\\n'\n",
+                "#!/bin/sh\nprintf 'verification results:: 2000 verified, 0 errors\\n'\n",
             )
             .map_err(TestCaseError::fail)?;
             prop_assert!(

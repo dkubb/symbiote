@@ -12,7 +12,7 @@ commit, PR handoff, or periodic drift audit.
 | **`provisional` / `[WIP]` / convergence `fixup!` checkpoint** (exploratory or intermediate review-loop commit on an unshared task branch) | Fast dev loop only: `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, targeted `cargo xtask test`, `cargo xtask docs` (if Markdown changed). | `coverage`, `rti --mutate`, `rti-all`, `dst-cov`. |
 | **`publishable` commit / hardening closure** (every retained atomic commit and every `publishable` `T-SWEEP-*`, `T-ARCH-*`, or `T-RATCHET-*` task closure) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint` (including exhaustive enum matching in `symbiote-sim`), `cargo xtask verify` (port parity, composition-root isolation, `@DST` tag linkage, and `check_blackbox_unit_prop_imports` public-API test import enforcement), `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped isolated RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed public functions (each function reaches 100.00% 4-axis coverage and 0 survivors under its own unit suite alone and its own property suite alone). | Full-workspace `rti-all`, `dst-cov`, `dst-mutants` (unless explicitly requested). |
 | **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci` (including bounded `symbiote-sim` tracks under `.config/nextest.toml` seed windows), `cargo xtask coverage` (enforcing strict 100.00% 4-axis coverage across both the workspace and standalone `xtask`), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` or `fixup!` commits, valid `Task:` trailers, reconciled `plan.yaml`, and back-to-back dual-adversarial `CLEAN` convergence with unshared-branch `PRE_TREE == POST_TREE` normalization (converged pre-rewrite `HEAD` vs. post-rewrite `HEAD`) on high-criticality surfaces (`recursive-ratchet.md` §5). Push verified branches to `dkubb/${verb}/${slug}` and watch hosted Linux CI without blocking downstream fan-out; fast-forward `main` once CI is green. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
-| **Periodic / explicit deep audit** (drift check, DST plateau check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask dst` (isolated `target/dst-sweep` deep multi-seed sweep runner with `--profile`, `--seeds`, `--filter`, `--confluence`), `cargo xtask dst-cov` (isolated target dir running `sim_scenarios` via `cargo llvm-cov nextest` to measure DST coverage plateaus), `cargo xtask dst-mutants` (diff-scoped `cargo mutants` against `sim_scenarios` in isolated `target/dst-mutants`), `cargo xtask primitive-audit`. | Never run on every edit or wire into ordinary `cargo xtask ci`. |
+| **Periodic / explicit deep audit** (drift check, DST plateau check, release hardening, or requested audit; continuous DST hunts start or restart only on an explicit instruction from Dan per [`dst-hunt-loop.md`](dst-hunt-loop.md)) | `cargo xtask rti-all`, `cargo xtask dst` (isolated `target/dst-sweep` deep multi-seed sweep runner with `--profile`, `--start-seed`, `--seeds`, `--trials`, `--seed-tracks-only`, `--filter`), `cargo xtask dst-canary` (opt-in planted-defect hunter canary across kernel, file store, and app tracks), `cargo xtask dst-cov` (isolated target dir running `sim_scenarios` via `cargo llvm-cov nextest` to measure DST coverage plateaus), `cargo xtask dst-mutants` (diff-scoped `cargo mutants` against `sim_scenarios` in isolated `target/dst-mutants`), `cargo xtask primitive-audit`. | Never run on every edit or wire into ordinary `cargo xtask ci` or `pre-push`. |
 
 Rules:
 
@@ -362,9 +362,13 @@ fast commit-time gates instead of running full DST sweeps on every commit:
    matched by `crates/symbiote-sim`, record the matching `symbiote-sim`
    generator, oracle, or port update (or an explicit `N/A` rationale) in the
    handoff's Contract & Spec Delta and Verification Evidence.
-1. **Opt-in deep audits (never in `cargo xtask ci`)**: run `cargo xtask dst`,
+1. **Opt-in deep audits and DST hunt operating loop (never in
+   `cargo xtask ci`)**: run `cargo xtask dst`, `cargo xtask dst-canary`,
    `cargo xtask dst-cov`, and `cargo xtask dst-mutants` periodically or when
-   auditing oracle strength on critical modules.
+   auditing oracle strength on critical modules. Follow
+   [`dst-hunt-loop.md`](dst-hunt-loop.md) for explicit owner start authority,
+   pre-flight canary validation, `sym watch` operation, finding triage,
+   round-over-round coverage comparison, and CPU/disk limits.
 
 ## 9. Gates Inside a Plan Task (`active`) `[L3]`
 

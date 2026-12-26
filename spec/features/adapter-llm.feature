@@ -30,7 +30,7 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
     @ALLM-03
     Scenario: Coordinator fails a Job with validation rejection when provider output violates wire or domain rules
       Given a Coordinator wired with an OpenResponses WorkerPort over an injectable HTTP transport
-      When the HTTP transport returns malformed JSON, positional JSON arrays, duplicate JSON object keys, a non-assistant or incomplete output message, an out-of-range GuardTag, an invalid inline WorkflowNet, or a refusal content part
+      When the HTTP transport returns an empty body, malformed JSON, positional JSON arrays, duplicate JSON object keys, a non-assistant or incomplete output message, an out-of-range GuardTag, an invalid inline WorkflowNet, or a refusal content part
       Then the OpenResponses WorkerPort reports failure with validation rejection
       And Coordinator admits Job failure without mutating any downstream Place Marking
 
@@ -129,6 +129,7 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
       Then every recorded HTTP exchange sets stream true and includes prompt_cache_key
       And Coordinator completes the Session with the accumulated Context
       And the OpenResponses WorkerPort records cached input tokens, reasoning tokens, and discounted micro-dollar cost totals
+      And a stream that closes before emitting any event or before a completion event fails closed with capability error
 
   Rule: OpenResponses WorkerPort validates structured function_call tool-calling outputs through the Anti-Corruption Layer
 
@@ -159,7 +160,7 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
       When the HTTP transport returns streamGenerateContent SSE chunks merging incremental text/tool parts and usageMetadata across events
       Then every recorded HTTP exchange targets models/<model>:streamGenerateContent?alt=sse with functionDeclarations
       And Coordinator completes the Session from the decoded streaming functionCall payload
-      And a stream whose last chunk of model output is not covered by a STOP finish reason fails closed as an incomplete stream, while a usage-only chunk after STOP is accepted
+      And a stream that closes before emitting any event or whose last chunk of model output is not covered by a STOP finish reason fails closed as an incomplete stream with capability error, while a usage-only chunk after STOP is accepted
       And the Gemini WorkerPort retains the validated Gemini tool calls and accumulated token usage
 
   Rule: Native Gemini credentials stay redacted, isolated to curl stdin, and forbidden on plaintext non-loopback endpoints

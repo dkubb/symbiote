@@ -640,8 +640,25 @@ fn probes_linux_leader_zombie_status_and_ps_fallback_deterministically() {
         probe_linux_leader_is_zombie_in(&root, pid103, &mut |_| unreachable_ps()).ok(),
         Some(true)
     );
+    assert!(fs::write(root.join("103/status"), "State:\tS (sleeping)\nThreads:\t1\n").is_ok());
+    assert_eq!(
+        probe_linux_leader_is_zombie_in(&root, pid103, &mut |_| unreachable_ps()).ok(),
+        Some(false)
+    );
+    assert!(fs::write(root.join("103/status"), "State:\tX (dead)\nThreads:\t0\n").is_ok());
+    assert_eq!(
+        probe_linux_leader_is_zombie_in(&root, pid103, &mut |_| unreachable_ps())
+            .err()
+            .map(|err| err.kind()),
+        Some(io::ErrorKind::NotFound)
+    );
     assert!(fs::write(root.join("103/status"), "corrupt").is_ok());
-    assert!(probe_linux_leader_is_zombie_in(&root, pid103, &mut |_| unreachable_ps()).is_err());
+    assert_eq!(
+        probe_linux_leader_is_zombie_in(&root, pid103, &mut |_| unreachable_ps())
+            .err()
+            .map(|err| err.kind()),
+        Some(io::ErrorKind::Other)
+    );
 
     let missing_pid = PosixPid::const_new::<104>();
     assert_eq!(
@@ -905,10 +922,9 @@ fn probe_group_beside_an_ended_process(
 
 /// Linux gives the group of a process as -1 when it was reaped after its `stat` was opened.
 ///
-/// Known flaw: `T-BUG-LINUX-GROUP-SCAN-ENDED-PROCESS`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-25`).
 #[cfg(unix)]
 #[test]
-#[should_panic(expected = "a process without a group stopped the scan")]
 fn linux_group_scan_passes_over_a_process_reaped_before_its_stat() {
     let probed = probe_group_beside_an_ended_process(
         "no-group",
@@ -925,10 +941,9 @@ fn linux_group_scan_passes_over_a_process_reaped_before_its_stat() {
 
 /// Linux gives a process no threads when it was reaped after its `status` was opened.
 ///
-/// Known flaw: `T-BUG-LINUX-GROUP-SCAN-ENDED-PROCESS`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-25`).
 #[cfg(unix)]
 #[test]
-#[should_panic(expected = "a process without threads stopped the scan")]
 fn linux_group_scan_passes_over_a_member_reaped_before_its_status() {
     let probed = probe_group_beside_an_ended_process(
         "no-threads",

@@ -848,6 +848,74 @@ pub enum PrMergeStateStatus {
     Unstable,
 }
 
+/// Closed three-variant planted-defect canary target track taxonomy for
+/// `cargo xtask dst-canary` covering kernel, file store, and application tracks.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DstCanaryTarget {
+    /// Kernel command fuzzing track (`kernel_commands`).
+    #[verin(wire = "kernel")]
+    Kernel,
+    /// Durable file-store world track (`durable_worlds`).
+    #[verin(wire = "file-store")]
+    FileStore,
+    /// In-process application crash-and-resume track (`app_crash_and_resume`).
+    #[verin(wire = "app")]
+    App,
+}
+
+/// Closed four-variant target selector for `cargo xtask dst-canary --target`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DstCanarySelection {
+    /// Run all three canary tracks (kernel, file store, and app).
+    #[verin(wire = "all")]
+    All,
+    /// Run only the kernel track canary.
+    #[verin(wire = "kernel")]
+    Kernel,
+    /// Run only the file-store track canary.
+    #[verin(wire = "file-store")]
+    FileStore,
+    /// Run only the application track canary.
+    #[verin(wire = "app")]
+    App,
+}
+
+impl DstCanarySelection {
+    /// Return the ordered slice of [`DstCanaryTarget`]s selected by `self`.
+    #[must_use]
+    pub const fn targets(self) -> &'static [DstCanaryTarget] {
+        match self {
+            Self::All => DstCanaryTarget::members(),
+            Self::Kernel => &[DstCanaryTarget::Kernel],
+            Self::FileStore => &[DstCanaryTarget::FileStore],
+            Self::App => &[DstCanaryTarget::App],
+        }
+    }
+}
+
+/// Bounded seeds-per-window count (`1..=16`) for `cargo xtask dst-canary`.
+///
+/// Backed by [`NonZeroU8`] so `0` is unrepresentable in layout and
+/// `Option<CanaryWindowSize>` carries zero size overhead.
+#[verin::domain(1..=16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CanaryWindowSize(NonZeroU8);
+
+const _: () = assert!(std::mem::size_of::<Option<CanaryWindowSize>>() == std::mem::size_of::<u8>());
+
+/// Bounded per-pass watch budget in seconds (`30..=3_600`) for `cargo xtask dst-canary`.
+///
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// `Option<CanaryPassBudgetSecs>` carries zero size overhead.
+#[verin::domain(30..=3_600)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CanaryPassBudgetSecs(NonZeroU16);
+
+const _: () =
+    assert!(std::mem::size_of::<Option<CanaryPassBudgetSecs>>() == std::mem::size_of::<u16>());
+
 /// Closed set of GitHub `reviewDecision` values returned by `gh pr view`.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2133,6 +2201,169 @@ verin::verus! {
                 out == self.spec_blocks_merge(),
         {
             !matches!(self, Self::Approved)
+        }
+    }
+
+    /// Minimum permitted canary seeds per window (`1`).
+    pub const MIN_CANARY_WINDOW_SIZE: u8 = 1;
+
+    /// Default canary seeds per window (`2`: window 1 is `[0..2)`, window 2 is `[2..4)`, target seed `3`).
+    pub const DEFAULT_CANARY_WINDOW_SIZE: u8 = 2;
+
+    /// Maximum permitted canary seeds per window (`16`).
+    pub const MAX_CANARY_WINDOW_SIZE: u8 = 16;
+
+    /// Minimum permitted canary per-pass watch budget in seconds (`30`).
+    pub const MIN_CANARY_PASS_BUDGET_SECS: u16 = 30;
+
+    /// Default canary per-pass watch budget in seconds (`600`).
+    pub const DEFAULT_CANARY_PASS_BUDGET_SECS: u16 = 600;
+
+    /// Maximum permitted canary per-pass watch budget in seconds (`3_600`).
+    pub const MAX_CANARY_PASS_BUDGET_SECS: u16 = 3_600;
+
+    /// Prove that canary window and pass-budget defaults lie strictly within their domains.
+    pub proof fn lemma_canary_defaults_in_bounds()
+        ensures
+            MIN_CANARY_WINDOW_SIZE <= DEFAULT_CANARY_WINDOW_SIZE,
+            DEFAULT_CANARY_WINDOW_SIZE <= MAX_CANARY_WINDOW_SIZE,
+            MIN_CANARY_PASS_BUDGET_SECS <= DEFAULT_CANARY_PASS_BUDGET_SECS,
+            DEFAULT_CANARY_PASS_BUDGET_SECS <= MAX_CANARY_PASS_BUDGET_SECS,
+    {
+    }
+
+    impl DstCanarySelection {
+        /// Specification predicate: `true` when `self` includes `target`.
+        pub open spec fn spec_includes(self, target: DstCanaryTarget) -> bool {
+            match self {
+                DstCanarySelection::All => true,
+                DstCanarySelection::Kernel => matches!(target, DstCanaryTarget::Kernel),
+                DstCanarySelection::FileStore => matches!(target, DstCanaryTarget::FileStore),
+                DstCanarySelection::App => matches!(target, DstCanaryTarget::App),
+            }
+        }
+
+        /// Return `true` when `self` includes `target`.
+        #[inline]
+        #[must_use]
+        pub const fn includes(self, target: DstCanaryTarget) -> (out: bool)
+            ensures
+                out == self.spec_includes(target),
+        {
+            match self {
+                Self::All => true,
+                Self::Kernel => matches!(target, DstCanaryTarget::Kernel),
+                Self::FileStore => matches!(target, DstCanaryTarget::FileStore),
+                Self::App => matches!(target, DstCanaryTarget::App),
+            }
+        }
+    }
+
+    impl CanaryWindowSize {
+        /// Construct the default canary window size (`2` seeds per window).
+        #[inline]
+        #[must_use]
+        pub const fn default_window() -> (out: Self)
+            ensures
+                out@ == DEFAULT_CANARY_WINDOW_SIZE,
+                MIN_CANARY_WINDOW_SIZE <= out@ && out@ <= MAX_CANARY_WINDOW_SIZE,
+        {
+            Self::const_new::<DEFAULT_CANARY_WINDOW_SIZE>()
+        }
+
+        /// Return the underlying seeds-per-window count (`1..=16`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self@,
+                MIN_CANARY_WINDOW_SIZE <= out && out <= MAX_CANARY_WINDOW_SIZE,
+        {
+            self.as_inner().get()
+        }
+
+        /// Construct a [`CanaryWindowSize`] from a raw `u8` in `1..=16`.
+        #[inline]
+        #[must_use]
+        pub fn from_u8(raw: u8) -> (out: Option<Self>)
+            ensures
+                (MIN_CANARY_WINDOW_SIZE <= raw && raw <= MAX_CANARY_WINDOW_SIZE) <==> out is Some,
+                out matches Some(val) ==> val@ == raw,
+        {
+            let nz = NonZeroU8::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+
+        /// Return the inclusive start seed of Window 2 (`== window_size`), immediately after Window 1 `[0..window_size)`.
+        #[inline]
+        #[must_use]
+        pub const fn second_window_start(self) -> (out: u64)
+            ensures
+                out == self@ as u64,
+                out >= 1,
+        {
+            self.as_u8() as u64
+        }
+
+        /// Return the exclusive end seed of Window 2 (`== 2 * window_size`).
+        #[inline]
+        #[must_use]
+        pub const fn second_window_next(self) -> (out: u64)
+            ensures
+                out == (self@ as u64) * 2,
+                out > self@ as u64,
+        {
+            (self.as_u8() as u64) * 2
+        }
+
+        /// Return the planted failing seed (`2 * window_size - 1`), proven strictly
+        /// outside Window 1 `[0..window_size)` and strictly inside Window 2 `[window_size..2*window_size)`.
+        #[inline]
+        #[must_use]
+        pub const fn target_seed(self) -> (out: u64)
+            ensures
+                out == (self@ as u64) * 2 - 1,
+                out >= self@ as u64,
+                out < (self@ as u64) * 2,
+        {
+            self.second_window_next() - 1
+        }
+    }
+
+    impl CanaryPassBudgetSecs {
+        /// Construct the default per-pass watch budget (`600` seconds).
+        #[inline]
+        #[must_use]
+        pub const fn default_budget() -> (out: Self)
+            ensures
+                out@ == DEFAULT_CANARY_PASS_BUDGET_SECS,
+                MIN_CANARY_PASS_BUDGET_SECS <= out@ && out@ <= MAX_CANARY_PASS_BUDGET_SECS,
+        {
+            Self::const_new::<DEFAULT_CANARY_PASS_BUDGET_SECS>()
+        }
+
+        /// Return the underlying pass budget in seconds (`30..=3_600`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                MIN_CANARY_PASS_BUDGET_SECS <= out && out <= MAX_CANARY_PASS_BUDGET_SECS,
+        {
+            self.as_inner().get()
+        }
+
+        /// Construct a [`CanaryPassBudgetSecs`] from a raw `u16` in `30..=3_600`.
+        #[inline]
+        #[must_use]
+        pub fn from_u16(raw: u16) -> (out: Option<Self>)
+            ensures
+                (MIN_CANARY_PASS_BUDGET_SECS <= raw && raw <= MAX_CANARY_PASS_BUDGET_SECS)
+                    <==> out is Some,
+                out matches Some(val) ==> val@ == raw,
+        {
+            let nz = NonZeroU16::new(raw)?;
+            Self::try_new(nz).ok()
         }
     }
 }

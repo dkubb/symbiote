@@ -18,10 +18,11 @@ use super::{
     ConfirmedTermination, ContainmentTier, DEFAULT_CLI_TIMEOUT_SECS, ExitCode, FailedProcessExit,
     FakeProcessRunner, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus, MAX_CLI_TIMEOUT_SECS,
     MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_POSIX_PID, MAX_PROCESS_OUTPUT_BYTES,
-    ManagedChildPort, NonZeroExitCode, OsProcessControl, PosixPid, ProcessControlPort,
-    ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus,
-    ProgramName, SessionEscapeStatus, SpawnedProcess, StdProcessRunner, StdinDeliveryState,
-    TerminationProofBasis, ThreadedProcessSpawner, WorkingDir,
+    ManagedChildPort, NonZeroExitCode, OsProcessControl, PosixPid, ProcStatPgid,
+    ProcStatusZombieProbe, ProcessControlPort, ProcessError, ProcessExit, ProcessOutput,
+    ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, SessionEscapeStatus,
+    SpawnedProcess, StdProcessRunner, StdinDeliveryState, TerminationProofBasis,
+    ThreadedProcessSpawner, WorkingDir,
 };
 
 /// More output than a pipe holds: 1 MiB, and one piece of 8 KiB that the reader has read but not
@@ -1155,6 +1156,101 @@ mod group_probe_status {
             assert!(!GroupProbeStatus::NoLiveMembers.requires_post_reap_absence_probe());
             assert!(!GroupProbeStatus::LiveMembersRemain.requires_post_reap_absence_probe());
             assert!(GroupProbeStatus::RestrictedVisibility.requires_post_reap_absence_probe());
+        }
+    }
+}
+
+mod proc_stat_pgid {
+    use super::*;
+
+    mod belongs_to_group {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_matching_group_variant() {
+            let target = PosixPid::const_new::<42>();
+            assert!(ProcStatPgid::Group(42).belongs_to_group(target));
+            assert!(!ProcStatPgid::Group(0).belongs_to_group(target));
+            assert!(!ProcStatPgid::Group(99).belongs_to_group(target));
+            assert!(!ProcStatPgid::Gone.belongs_to_group(target));
+            assert!(!ProcStatPgid::Malformed.belongs_to_group(target));
+        }
+    }
+
+    mod can_skip_in_group_scan {
+        use super::*;
+
+        #[test]
+        fn skips_other_groups_kernel_threads_and_gone_entries() {
+            let target = PosixPid::const_new::<42>();
+            assert!(!ProcStatPgid::Group(42).can_skip_in_group_scan(target));
+            assert!(ProcStatPgid::Group(0).can_skip_in_group_scan(target));
+            assert!(ProcStatPgid::Group(99).can_skip_in_group_scan(target));
+            assert!(ProcStatPgid::Gone.can_skip_in_group_scan(target));
+            assert!(!ProcStatPgid::Malformed.can_skip_in_group_scan(target));
+        }
+    }
+
+    mod is_malformed {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_malformed() {
+            assert!(!ProcStatPgid::Group(42).is_malformed());
+            assert!(!ProcStatPgid::Gone.is_malformed());
+            assert!(ProcStatPgid::Malformed.is_malformed());
+        }
+    }
+}
+
+mod proc_status_zombie_probe {
+    use verin::ClosedSet as _;
+
+    use super::*;
+
+    mod allows_group_scan_continue {
+        use super::*;
+
+        #[test]
+        fn returns_true_for_waitable_zombie_and_gone() {
+            assert_eq!(ProcStatusZombieProbe::COUNT, 4);
+            for (idx, &probe) in ProcStatusZombieProbe::members().iter().enumerate() {
+                let count = usize::from(probe.allows_group_scan_continue())
+                    + usize::from(probe.has_live_member())
+                    + usize::from(probe.is_malformed());
+                assert_eq!(count, 1);
+                assert_eq!(probe.index(), idx);
+                assert_eq!(ProcStatusZombieProbe::parse(probe.as_str()), Ok(probe));
+            }
+            assert!(!ProcStatusZombieProbe::Alive.allows_group_scan_continue());
+            assert!(ProcStatusZombieProbe::WaitableZombie.allows_group_scan_continue());
+            assert!(ProcStatusZombieProbe::Gone.allows_group_scan_continue());
+            assert!(!ProcStatusZombieProbe::Malformed.allows_group_scan_continue());
+            assert!(serde_json::from_str::<ProcStatusZombieProbe>("123").is_err());
+        }
+    }
+
+    mod has_live_member {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_alive() {
+            assert!(ProcStatusZombieProbe::Alive.has_live_member());
+            assert!(!ProcStatusZombieProbe::WaitableZombie.has_live_member());
+            assert!(!ProcStatusZombieProbe::Gone.has_live_member());
+            assert!(!ProcStatusZombieProbe::Malformed.has_live_member());
+        }
+    }
+
+    mod is_malformed {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_malformed() {
+            assert!(!ProcStatusZombieProbe::Alive.is_malformed());
+            assert!(!ProcStatusZombieProbe::WaitableZombie.is_malformed());
+            assert!(!ProcStatusZombieProbe::Gone.is_malformed());
+            assert!(ProcStatusZombieProbe::Malformed.is_malformed());
         }
     }
 }

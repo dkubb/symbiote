@@ -42,6 +42,7 @@ const STUB_HANDLERS: CommandHandlers = CommandHandlers {
     verus: step_ok_or_fail,
     coverage: step_args_ok_or_fail,
     dst: step_args_ok_or_fail,
+    dst_canary: step_args_ok_or_fail,
     dst_cov: step_args_ok_or_fail,
     dst_mutants: step_args_ok_or_fail,
     deny: step_ok_or_fail,

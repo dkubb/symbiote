@@ -1,6 +1,8 @@
 //! Bounded Server-Sent Events (SSE) framing parser shared by `OpenResponses`
 //! and Gemini streaming response decoders.
 
+use core::fmt;
+
 verin::verus! {
     /// Maximum number of SSE events permitted in a single streamed HTTP response (`4_096`).
     pub const MAX_SSE_EVENTS: usize = 4_096;
@@ -11,7 +13,66 @@ verin::verus! {
             1 <= MAX_SSE_EVENTS,
     {
     }
+
+    /// Typed fail-closed error returned by [`parse_sse_events`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum SseParseError {
+        /// Stream contained no SSE `data:` events before termination.
+        EmptyStream,
+        /// Non-blank, non-comment SSE line lacked a `:` field separator or had an unknown syntax.
+        MalformedLine(String),
+        /// Event count exceeded [`MAX_SSE_EVENTS`].
+        TooManyEvents {
+            /// Maximum permitted event count.
+            max: usize,
+        },
+    }
+
+    /// Failure classification separating zero-event premature stream closure from
+    /// malformed SSE framing or event-count limit violations.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum SseFailureClass {
+        /// Stream ended before yielding any event (premature EOF / truncation).
+        Incomplete,
+        /// Stream violated SSE line framing syntax or exceeded [`MAX_SSE_EVENTS`].
+        Malformed,
+    }
+
+    impl SseParseError {
+        /// Classify an SSE parse failure so streaming decoders never conflate a
+        /// zero-event stream closure with malformed model or wire output.
+        #[inline]
+        #[must_use]
+        pub(crate) const fn failure_class(&self) -> (out: SseFailureClass)
+            ensures
+                match self {
+                    SseParseError::EmptyStream => out == SseFailureClass::Incomplete,
+                    SseParseError::MalformedLine(_) | SseParseError::TooManyEvents { .. } => {
+                        out == SseFailureClass::Malformed
+                    }
+                },
+        {
+            match self {
+                Self::EmptyStream => SseFailureClass::Incomplete,
+                Self::MalformedLine(_) | Self::TooManyEvents { .. } => SseFailureClass::Malformed,
+            }
+        }
+    }
 }
+
+impl fmt::Display for SseParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyStream => f.write_str("SSE stream contained zero events"),
+            Self::MalformedLine(line) => write!(f, "malformed SSE field line: `{line}`"),
+            Self::TooManyEvents { max } => {
+                write!(f, "SSE stream exceeded maximum event count {max}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for SseParseError {}
 
 /// One decoded Server-Sent Events frame carrying an optional `event:` name and
 /// joined `data:` payload.
@@ -23,21 +84,18 @@ pub struct SseEvent {
     pub data: String,
 }
 
-/// Typed fail-closed error returned by [`parse_sse_events`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SseParseError {
-    /// Stream contained no SSE `data:` events before termination.
-    #[error("SSE stream contained zero events")]
-    EmptyStream,
-    /// Non-blank, non-comment SSE line lacked a `:` field separator or had an unknown syntax.
-    #[error("malformed SSE field line: `{0}`")]
-    MalformedLine(String),
-    /// Event count exceeded [`MAX_SSE_EVENTS`].
-    #[error("SSE stream exceeded maximum event count {max}")]
-    TooManyEvents {
-        /// Maximum permitted event count.
-        max: usize,
-    },
+/// Parse an SSE stream for a provider decoder using [`SseParseError::failure_class`]
+/// so zero-event streams always map to `incomplete` while framing and bound errors
+/// map to `malformed`.
+pub(crate) fn parse_sse_stream_events<E>(
+    raw: &str,
+    incomplete: E,
+    malformed: fn(String) -> E,
+) -> Result<Vec<SseEvent>, E> {
+    parse_sse_events(raw).map_err(|err| match err.failure_class() {
+        SseFailureClass::Incomplete => incomplete,
+        SseFailureClass::Malformed => malformed(err.to_string()),
+    })
 }
 
 fn flush_sse_event(

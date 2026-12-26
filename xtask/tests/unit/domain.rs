@@ -467,6 +467,79 @@ fn dst_sweep_domain_types_enforce_bounds_and_wire_names() -> Result<(), String> 
 }
 
 #[test]
+fn dst_canary_domain_types_enforce_bounds_targets_and_window_math() -> Result<(), String> {
+    use super::{
+        CanaryPassBudgetSecs, CanaryWindowSize, DEFAULT_CANARY_PASS_BUDGET_SECS,
+        DEFAULT_CANARY_WINDOW_SIZE, DstCanarySelection, DstCanaryTarget,
+        MAX_CANARY_PASS_BUDGET_SECS, MAX_CANARY_WINDOW_SIZE, MIN_CANARY_PASS_BUDGET_SECS,
+        MIN_CANARY_WINDOW_SIZE,
+    };
+
+    for &target in DstCanaryTarget::members() {
+        assert_eq!(DstCanaryTarget::parse(target.as_str()), Ok(target));
+    }
+    assert!(DstCanaryTarget::parse("unknown").is_err());
+
+    for &sel in DstCanarySelection::members() {
+        assert_eq!(DstCanarySelection::parse(sel.as_str()), Ok(sel));
+    }
+    assert!(DstCanarySelection::parse("unknown").is_err());
+    assert_eq!(DstCanarySelection::All.targets(), DstCanaryTarget::members());
+    assert_eq!(DstCanarySelection::Kernel.targets(), &[DstCanaryTarget::Kernel]);
+    assert_eq!(DstCanarySelection::FileStore.targets(), &[DstCanaryTarget::FileStore]);
+    assert_eq!(DstCanarySelection::App.targets(), &[DstCanaryTarget::App]);
+
+    for &target in DstCanaryTarget::members() {
+        assert!(DstCanarySelection::All.includes(target));
+        assert_eq!(DstCanarySelection::Kernel.includes(target), target == DstCanaryTarget::Kernel);
+        assert_eq!(
+            DstCanarySelection::FileStore.includes(target),
+            target == DstCanaryTarget::FileStore
+        );
+        assert_eq!(DstCanarySelection::App.includes(target), target == DstCanaryTarget::App);
+    }
+
+    let def_win = CanaryWindowSize::default_window();
+    assert_eq!(def_win.as_u8(), DEFAULT_CANARY_WINDOW_SIZE);
+    assert_eq!(def_win.second_window_start(), 2);
+    assert_eq!(def_win.second_window_next(), 4);
+    assert_eq!(def_win.target_seed(), 3);
+    assert_eq!(CanaryWindowSize::from_u8(0), None);
+    assert_eq!(CanaryWindowSize::from_u8(MAX_CANARY_WINDOW_SIZE + 1), None);
+    let min_win = CanaryWindowSize::from_u8(MIN_CANARY_WINDOW_SIZE).ok_or("min window")?;
+    let max_win = CanaryWindowSize::from_u8(MAX_CANARY_WINDOW_SIZE).ok_or("max window")?;
+    assert_eq!(min_win.as_u8(), MIN_CANARY_WINDOW_SIZE);
+    assert_eq!(min_win.target_seed(), 1);
+    assert_eq!(max_win.as_u8(), MAX_CANARY_WINDOW_SIZE);
+    assert_eq!(max_win.target_seed(), 31);
+    assert_eq!(min_win.as_inner().get(), MIN_CANARY_WINDOW_SIZE);
+    assert_eq!(min_win.into_inner().get(), MIN_CANARY_WINDOW_SIZE);
+    assert_eq!(CanaryWindowSize::try_from(std::num::NonZeroU8::MIN), Ok(min_win));
+    assert_eq!(format!("{min_win}"), "1");
+    assert_eq!("2".parse::<CanaryWindowSize>(), Ok(def_win));
+    assert!("0".parse::<CanaryWindowSize>().is_err());
+
+    let def_budget = CanaryPassBudgetSecs::default_budget();
+    assert_eq!(def_budget.as_u16(), DEFAULT_CANARY_PASS_BUDGET_SECS);
+    assert_eq!(CanaryPassBudgetSecs::from_u16(0), None);
+    assert_eq!(CanaryPassBudgetSecs::from_u16(MIN_CANARY_PASS_BUDGET_SECS - 1), None);
+    assert_eq!(CanaryPassBudgetSecs::from_u16(MAX_CANARY_PASS_BUDGET_SECS + 1), None);
+    let min_b = CanaryPassBudgetSecs::from_u16(MIN_CANARY_PASS_BUDGET_SECS).ok_or("min budget")?;
+    let max_b = CanaryPassBudgetSecs::from_u16(MAX_CANARY_PASS_BUDGET_SECS).ok_or("max budget")?;
+    assert_eq!(min_b.as_u16(), MIN_CANARY_PASS_BUDGET_SECS);
+    assert_eq!(max_b.as_u16(), MAX_CANARY_PASS_BUDGET_SECS);
+    assert_eq!(min_b.as_inner().get(), MIN_CANARY_PASS_BUDGET_SECS);
+    assert_eq!(min_b.into_inner().get(), MIN_CANARY_PASS_BUDGET_SECS);
+    let nz_min_b = NonZeroU16::new(MIN_CANARY_PASS_BUDGET_SECS).ok_or("nonzero min budget")?;
+    assert_eq!(CanaryPassBudgetSecs::try_from(nz_min_b), Ok(min_b));
+    assert_eq!(format!("{min_b}"), "30");
+    assert_eq!("600".parse::<CanaryPassBudgetSecs>(), Ok(def_budget));
+    assert!("0".parse::<CanaryPassBudgetSecs>().is_err());
+    assert!("10".parse::<CanaryPassBudgetSecs>().is_err());
+    Ok(())
+}
+
+#[test]
 fn merge_pr_domain_types_enforce_bounds_and_wire_names() -> Result<(), String> {
     use super::{
         GitBranchName, GitRemoteName, InvalidGitBranchNameError, PrMergeStateStatus,

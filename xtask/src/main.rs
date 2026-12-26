@@ -10,6 +10,7 @@ mod commit_msg;
 mod coverage;
 mod domain;
 mod dst;
+mod dst_canary;
 mod dst_cov;
 mod dst_mutants;
 mod hygiene;
@@ -86,6 +87,9 @@ enum TaskCommand {
     /// Run opt-in DST deep-sweep verification (`symbiote-sim` release + debug/overflow assertions).
     #[verin(wire = "dst")]
     Dst,
+    /// Run opt-in end-to-end planted-defect canary check for the DST hunter.
+    #[verin(wire = "dst-canary")]
+    DstCanary,
     /// Run opt-in DST-only LLVM-cov coverage across production crates.
     #[verin(wire = "dst-cov")]
     DstCov,
@@ -174,6 +178,10 @@ fn print_usage() {
             eprintln!(
                 "  dst [--profile <bounded|deep|full>] [--start-seed <U64>] [--seeds <COUNT>] [--trials <COUNT>] [--seed-tracks-only|--filter <EXPR>] [--dry-run]"
             );
+        } else if variant == TaskCommand::DstCanary {
+            eprintln!(
+                "  dst-canary [--target <all|kernel|file-store|app>] [--seeds-per-window <1..=16>] [--pass-budget-secs <30..=3600>] [--dry-run]"
+            );
         } else if variant == TaskCommand::DstMutants {
             eprintln!(
                 "  dst-mutants [--base <REV>] [--file <PATH>]... [--timeout <SECS>] [--list]"
@@ -216,6 +224,7 @@ struct CommandHandlers {
     verus: fn(&Path) -> Result<(), String>,
     coverage: fn(&Path, &[String]) -> Result<(), String>,
     dst: fn(&Path, &[String]) -> Result<(), String>,
+    dst_canary: fn(&Path, &[String]) -> Result<(), String>,
     dst_cov: fn(&Path, &[String]) -> Result<(), String>,
     dst_mutants: fn(&Path, &[String]) -> Result<(), String>,
     deny: fn(&Path) -> Result<(), String>,
@@ -239,6 +248,7 @@ const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
     verus: verus_runner::run_verus,
     coverage: coverage::run,
     dst: dst::run,
+    dst_canary: dst_canary::run,
     dst_cov: dst_cov::run_dst_coverage,
     dst_mutants: dst_mutants::run,
     deny: runner::run_deny,
@@ -271,6 +281,7 @@ fn dispatch_with(
         TaskCommand::Verus => (handlers.verus)(repo_root),
         TaskCommand::Coverage => (handlers.coverage)(repo_root, extra_args),
         TaskCommand::Dst => (handlers.dst)(repo_root, extra_args),
+        TaskCommand::DstCanary => (handlers.dst_canary)(repo_root, extra_args),
         TaskCommand::DstCov => (handlers.dst_cov)(repo_root, extra_args),
         TaskCommand::DstMutants => (handlers.dst_mutants)(repo_root, extra_args),
         TaskCommand::Deny => (handlers.deny)(repo_root),

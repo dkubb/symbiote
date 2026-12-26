@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 
-use super::{MAX_SSE_EVENTS, SseEvent, SseParseError, parse_sse_events};
+use super::{MAX_SSE_EVENTS, SseEvent, SseFailureClass, SseParseError, parse_sse_events};
 
 mod parse_sse_events {
     use super::*;
@@ -59,20 +59,29 @@ mod parse_sse_events {
                 Ok(vec![SseEvent { event: None, data: line_a }])
             );
 
-            // Empty / comment-only / [DONE]-only streams fail closed with EmptyStream.
+            // Empty / comment-only / [DONE]-only streams fail closed with EmptyStream (Incomplete).
             prop_assert_eq!(parse_sse_events(""), Err(SseParseError::EmptyStream));
             prop_assert_eq!(parse_sse_events(":comment\n\ndata: [DONE]\n"), Err(SseParseError::EmptyStream));
+            prop_assert_eq!(SseParseError::EmptyStream.failure_class(), SseFailureClass::Incomplete);
+            prop_assert!(!SseParseError::EmptyStream.to_string().is_empty());
 
-            // Missing colon and unknown field names fail closed with MalformedLine.
-            prop_assert_eq!(
-                parse_sse_events("no_colon_line\n"),
-                Err(SseParseError::MalformedLine("no_colon_line".to_owned()))
-            );
+            // Missing colon and unknown field names fail closed with MalformedLine (Malformed).
+            let missing_colon = SseParseError::MalformedLine("no_colon_line".to_owned());
+            prop_assert_eq!(parse_sse_events("no_colon_line\n"), Err(missing_colon.clone()));
+            prop_assert_eq!(missing_colon.failure_class(), SseFailureClass::Malformed);
+            prop_assert!(!missing_colon.to_string().is_empty());
             let bad_line = format!("{bad_field}: value");
             prop_assert_eq!(
                 parse_sse_events(&bad_line),
                 Err(SseParseError::MalformedLine(bad_line))
             );
+            let too_many = SseParseError::TooManyEvents { max: MAX_SSE_EVENTS };
+            prop_assert_eq!(too_many.failure_class(), SseFailureClass::Malformed);
+            prop_assert!(!too_many.to_string().is_empty());
+            let incomplete_dbg = format!("{:?}", SseFailureClass::Incomplete);
+            let malformed_dbg = format!("{:?}", SseFailureClass::Malformed);
+            prop_assert!(!incomplete_dbg.is_empty());
+            prop_assert!(!malformed_dbg.is_empty());
         }
     }
 

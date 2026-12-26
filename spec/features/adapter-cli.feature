@@ -226,3 +226,12 @@ Feature: Local CLI provider adapter for agy and codex
       When a second worker remains silent past the liveness threshold before the hard timeout
       Then the stalled worker is terminated cleanly and reports Failed with TimedOut and CliFailureClass LivenessTimedOut
       And child commands constructed with SharedTargetDir or Sccache inject only the shared target-directory or compiler-wrapper environment variable without weakening secret isolation
+
+  Rule: Linux process-group scans pass over reaped processes while failing closed on malformed process files
+
+    @ACLI-25
+    Scenario: Linux process-group scan passes over processes reaped between open and read without masking malformed process files
+      Given a Linux process tree with an unrestricted proc filesystem containing a zombie process-group leader alongside another process
+      When the other process is reaped after its stat file opens so its process group reads as -1, or a group member is reaped after its status file opens so its thread count reads as 0
+      Then the process-group stop scan passes over the reaped process and confirms that no live members remain
+      And genuinely malformed stat or status files still fail the process-group scan closed with an error

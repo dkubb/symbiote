@@ -48,6 +48,7 @@ pub use self::ports::{
 };
 pub use self::process_group::{
     GroupKillOutcome, GroupProbeStatus, LeaderPollStatus, MAX_POSIX_PID, PosixPid, PosixPidError,
+    ProcStatPgid, ProcStatusZombieProbe,
 };
 pub use self::streams::{ChildOutputSender, ChildOutputStream, ChildStdinStream};
 pub use self::types::{
