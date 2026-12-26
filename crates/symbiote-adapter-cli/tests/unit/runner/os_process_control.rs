@@ -162,9 +162,19 @@ mod process_control_port {
             let mut control = OsProcessControl::new();
             let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
                 let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
-                assert!(control.start_stdout(&mut child)?.is_some());
+                let stdout_stream = control.start_stdout(&mut child)?;
+                assert!(stdout_stream.is_some());
                 assert!(control.start_stdout(&mut child)?.is_none());
                 reap_real_child(&mut child);
+                if let Some(stream) = stdout_stream {
+                    let mut slot = stream.into_slot();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while slot.poll("stdout") == Ok(false) {
+                        assert!(Instant::now() < deadline, "timed out draining stdout stream");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(slot.poll("stdout"), Ok(true));
+                }
                 Ok::<(), std::io::Error>(())
             });
             assert!(matches!(checked, Some(Ok(()))));
@@ -179,9 +189,20 @@ mod process_control_port {
             let mut control = OsProcessControl::new();
             let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
                 let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
-                assert!(control.start_stderr(&mut child)?.is_some());
+                let stderr_stream = control.start_stderr(&mut child)?;
+                assert!(stderr_stream.is_some());
                 assert!(control.start_stderr(&mut child)?.is_none());
                 reap_real_child(&mut child);
+                if let Some(stream) = stderr_stream {
+                    let mut slot = stream.into_slot();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while slot.poll("stderr") == Ok(false) {
+                        assert!(Instant::now() < deadline, "timed out draining stderr stream");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(slot.poll("stderr"), Ok(true));
+                    assert_eq!(slot.into_bytes(), b"");
+                }
                 Ok::<(), std::io::Error>(())
             });
             assert!(matches!(checked, Some(Ok(()))));
@@ -204,11 +225,24 @@ fn spawns_child_and_takes_pipes_idempotently() {
         assert_eq!(child.session_escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
         assert!(control.start_stdin(&mut child, &spec.stdin)?.is_none());
         assert!(control.start_stdin(&mut child, &spec.stdin)?.is_none());
-        assert!(control.start_stdout(&mut child)?.is_some());
+        let stdout_stream = control.start_stdout(&mut child)?;
+        assert!(stdout_stream.is_some());
         assert!(control.start_stdout(&mut child)?.is_none());
-        assert!(control.start_stderr(&mut child)?.is_some());
+        let stderr_stream = control.start_stderr(&mut child)?;
+        assert!(stderr_stream.is_some());
         assert!(control.start_stderr(&mut child)?.is_none());
         reap_real_child(&mut child);
+        for (name, stream) in [("stdout", stdout_stream), ("stderr", stderr_stream)] {
+            if let Some(stream) = stream {
+                let mut slot = stream.into_slot();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while slot.poll(name) == Ok(false) {
+                    assert!(Instant::now() < deadline, "timed out draining {name} stream");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(slot.poll(name), Ok(true));
+            }
+        }
         assert_eq!(child.probe_reaped_group_absent().ok(), Some(true));
         Ok::<(), std::io::Error>(())
     });
