@@ -336,6 +336,52 @@ mod file_artifact_store {
         assert_eq!(checked, Some(()));
     }
 
+    /// Put blobs of one byte while every directory sync fails, then once more each while syncs
+    /// work. Gives the number of blobs on disk, or `None` when the set-up fails.
+    fn blobs_after_failed_syncs(
+        label: &str,
+        max_artifacts: usize,
+        max_total_bytes: u64,
+    ) -> Option<usize> {
+        let dir = TempDir::new(label);
+        let mut store =
+            FileArtifactStore::open_with_limits(&dir.path, 8, max_artifacts, max_total_bytes)
+                .ok()?;
+        for blob in [b"a", b"b", b"c"] {
+            // A refusal at the limit is correct, so the results do not matter here.
+            drop(store.put_with_sync_dir(blob, &mut |_| {
+                Err(crate::event_store::StoreError::Io {
+                    op: crate::StoreIoOp::SyncDirectory,
+                    kind: crate::StoreIoErrorKind::TimedOut,
+                })
+            }));
+            drop(store.put_with_sync_dir(blob, &mut |_| Ok(())));
+        }
+        fs::read_dir(&dir.path).ok().map(Iterator::count)
+    }
+
+    /// A blob whose directory sync failed is on disk, so it must count toward the file limit.
+    ///
+    /// Known flaw: `T-BUG-ARTIFACT-LIMIT-AFTER-FAILED-SYNC`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "more blobs than the file limit")]
+    fn a_failed_directory_sync_does_not_let_the_store_pass_its_file_limit() {
+        let blobs = blobs_after_failed_syncs("file-limit-sync", 1, 100);
+        assert!(blobs.is_some(), "set-up failed");
+        assert_eq!(blobs, Some(1), "more blobs than the file limit");
+    }
+
+    /// The same blob must count toward the limit on total bytes.
+    ///
+    /// Known flaw: `T-BUG-ARTIFACT-LIMIT-AFTER-FAILED-SYNC`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "more bytes than the total limit")]
+    fn a_failed_directory_sync_does_not_let_the_store_pass_its_byte_limit() {
+        let blobs = blobs_after_failed_syncs("byte-limit-sync", 100, 1);
+        assert!(blobs.is_some(), "set-up failed");
+        assert_eq!(blobs, Some(1), "more bytes than the total limit");
+    }
+
     #[test]
     fn check_directory_health_accepts_absent_or_valid_dir_and_rejects_empty_or_file() {
         let dir = TempDir::new("dir-health");
