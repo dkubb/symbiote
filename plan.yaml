@@ -1637,10 +1637,14 @@ tasks:
 - id: T-SWEEP-BABL-PROJECTION-LIFECYCLE
   title: Sweep workspace for event-sourced projections reading birth status
   description: 'Maturity: publishable. Async sibling-sweep fan-out (symbiote-sdlc 2026-12-v5 §3) for T-BUG-BABL-LIFECYCLE-AND-SUPERSEDED: write a targeted ast-grep probe for event-sourced projections reading immutable birth payload status instead of replay-projected effective status, backtest the probe against fix commit 95536c55c620145c2fd3458d064620dd078df0cb~1 (must catch the pre-fix SignalLog::admit defect and report 0 false positives at 95536c55c620145c2fd3458d064620dd078df0cb), and sweep crates/ and apps/ for sibling instances. Fast-disprove exit (<5 min) if zero siblings remain; escalate to T-ARCH-*/T-RATCHET-* if >= 2 sibling instances cluster.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-BABL-LIFECYCLE-AND-SUPERSEDED
+  git_branch: dkubb/change/doc-sync-post-babl-projections
+  git_base_revision: cbc4ca6c9516fe0e7022073100f4ff4717c74d46
+  git_head_revision: cbc4ca6c9516fe0e7022073100f4ff4717c74d46
+  evidence: 'Fast-disprove PASS (0 confirmed siblings across crates/ and apps/ on d6c9ea71e / cbc4ca6c9): disposable ast-grep 0.45.3 queries (admit-reads-birth-payload and accepted-any-ruling-check) backtested cleanly against 95536c55c620145c2fd3458d064620dd078df0cb~1 (reproducing crates/symbiote-babl/src/log.rs:58-75 and crates/symbiote-babl/src/preference.rs:546-552), then scanned all crates/ and apps/ with 0 matches on HEAD; audited all 4 production EventLog<T> instantiations (symbiote-babl, symbiote-kernel, symbiote-runtime, symbiote-sim) plus every .get(...) and .payload().status() site (confirmed clean). Per probe-first rule (sdlc 2026-12-v2 §5), no permanent syn scanner warranted.'
 - id: T-TEST-PERSISTED-WIRE-SCHEMA-MANIFEST
   title: Lock recursive persisted wire schemas and nested closed-set strings to FormatVersion::CURRENT
   description: 'Maturity: publishable. Today crates/symbiote-runtime/tests/integration/persisted_shape_snapshot.rs checks top-level field keys only, allowing silent renames of nested persisted #[verin(wire = ...)] closed-set values (such as SpliceRejectionReason and CompositeEntryRejectionReason variants serialized inside Fact records) without any test failure even though strict decoding would reject historical logs. Fix: generate and check in a recursive persisted wire-schema manifest (e.g., format_v2.schema.json covering all persisted record fields and nested closed-set wire strings recursively) bound directly to FormatVersion::CURRENT, fail tests whenever the live schema diverges from the checked-in manifest for FormatVersion::CURRENT, and expand checked-in v2 event-log fixtures to include at least one line per Fact variant. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
