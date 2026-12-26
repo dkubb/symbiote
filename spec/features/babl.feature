@@ -4,7 +4,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
 
     @BABL-01
     Scenario: Closed sets and domain wrappers enforce bounds, normalization, and wire round-trips
-      Given closed sets WorkStratum (L4, L3, L2, L1), ClaimStatus (observed, inferred, proposed, accepted, contested, superseded, rejected), PreventionLayer (type_shape, boundary_proof, deterministic_tool, evaluation, guidance), SignalSource (dst_sweep, dst_cov, dst_mutants, soft_limit, run_plan_telemetry, static_verify, cross_review, clean_room_rebuild_drill, human_ruling), and HumanVerdict (accepted, modified, rejected, contested, deferred)
+      Given closed sets WorkStratum (L4, L3, L2, L1), ClaimStatus (observed, inferred, proposed, accepted, contested, superseded, rejected), PreventionLayer (type_shape, boundary_proof, deterministic_tool, evaluation, guidance), SignalSource (dst_sweep, dst_cov, dst_mutants, soft_limit, run_plan_telemetry, static_verify, cross_review, clean_room_rebuild_drill, human_ruling), and HumanVerdict (accepted, modified, superseded, rejected, contested, deferred)
       And bounded domain types FormatVersion (1), GitOid (exact 40-hex SHA-1 or 64-hex SHA-256), RequirementTag (@PREFIX-NN), CrateName (lowercase ASCII identifier), RuleId, SignalSummary, RationaleText, and MutantSpec
       When domain construction, parsing, and closed-set serialization execute
       Then valid inputs normalize and round-trip across wire strings and JSON
@@ -58,9 +58,10 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
     Scenario: SignalLog admits valid causal chains and refuses missing parents or illegal lifecycle transitions
       Given a SignalLog backed by EventLog admitting Observed, Proposed, Contested, and HumanRuling SignalEvents
       When causal admission and query filters execute
-      Then valid causal chains advance CausalDepth deterministically and expose crate, RequirementTag, PreferenceTension, and TradeOffCaseStudy queries
+      Then valid causal chains advance CausalDepth deterministically and expose crate, RequirementTag, PreferenceTension, active contested tension, and TradeOffCaseStudy queries
+      And active contested tension queries exclude PreferenceTension events already resolved by a HumanRuling
       And missing causal parents fail closed with a missing-cause refusal
-      And HumanRuling transitions violating ClaimStatus lifecycle laws fail closed with a domain-rejected refusal
+      And HumanRuling transitions violating projected ClaimStatus lifecycle laws (including any ruling after terminal Rejected or Superseded) fail closed with a domain-rejected refusal
 
   Rule: Wire compatibility enforces explicit FormatVersion discrimination across golden V1 fixtures
 
@@ -146,7 +147,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
     @BABL-16
     Scenario: Applying a HumanRuling validates causal parents, ClaimStatus transitions, retirement gates, and preference supersession
       Given a SignalLog with Observed, Proposed, and Contested claims and active preference rules
-      When human rulings apply Accepted, Modified, Rejected, Contested, and Deferred verdicts with rationale, optional TradeOffCaseStudy, supersession links, and mutation exit checks
+      When human rulings apply Accepted, Modified, Superseded, Rejected, Contested, and Deferred verdicts with rationale, optional TradeOffCaseStudy, supersession links, and mutation exit checks
       Then missing target events, illegal ClaimStatus transitions, and unsatisfied retirement gates fail closed without mutating the SignalLog
       And accepted superseding rulings transition superseded or retired preferences to absorbing terminal PreferenceStatus values that no longer boost future alignment scores
 

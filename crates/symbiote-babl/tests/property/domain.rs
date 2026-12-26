@@ -103,7 +103,13 @@ proptest! {
         prop_assert!(SignalSource::HumanRuling.allows_status(resulting));
         prop_assert_eq!(
             verdict.is_decisive(),
-            matches!(verdict, HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Rejected)
+            matches!(
+                verdict,
+                HumanVerdict::Accepted
+                    | HumanVerdict::Modified
+                    | HumanVerdict::Superseded
+                    | HumanVerdict::Rejected
+            )
         );
     }
 
@@ -198,5 +204,49 @@ proptest! {
     ) {
         prop_assert_eq!(GitOid::try_new(oid.as_str()), Ok(oid));
         prop_assert_eq!(RequirementTag::parse(&format!("{tag}")), Ok(tag));
+    }
+}
+
+mod human_verdict {
+    use super::*;
+
+    mod resulting_claim_status {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn maps_every_variant_to_authorized_claim_status(verdict in arb_human_verdict()) {
+                let status = verdict.resulting_claim_status();
+                prop_assert!(SignalSource::HumanRuling.allows_status(status));
+                let expected = match verdict {
+                    HumanVerdict::Accepted | HumanVerdict::Modified => ClaimStatus::Accepted,
+                    HumanVerdict::Superseded => ClaimStatus::Superseded,
+                    HumanVerdict::Rejected => ClaimStatus::Rejected,
+                    HumanVerdict::Contested => ClaimStatus::Contested,
+                    HumanVerdict::Deferred => ClaimStatus::Proposed,
+                };
+                prop_assert_eq!(status, expected);
+            }
+        }
+    }
+
+    mod is_decisive {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn agrees_with_decisive_variant_partition(verdict in arb_human_verdict()) {
+                prop_assert_eq!(
+                    verdict.is_decisive(),
+                    matches!(
+                        verdict,
+                        HumanVerdict::Accepted
+                            | HumanVerdict::Modified
+                            | HumanVerdict::Superseded
+                            | HumanVerdict::Rejected
+                    )
+                );
+            }
+        }
     }
 }

@@ -120,6 +120,7 @@ mod check_human_verdict_status {
     fn maps_every_verdict_to_expected_authorized_status() {
         assert_eq!(check_human_verdict_status(HumanVerdict::Accepted), ClaimStatus::Accepted);
         assert_eq!(check_human_verdict_status(HumanVerdict::Modified), ClaimStatus::Accepted);
+        assert_eq!(check_human_verdict_status(HumanVerdict::Superseded), ClaimStatus::Superseded);
         assert_eq!(check_human_verdict_status(HumanVerdict::Rejected), ClaimStatus::Rejected);
         assert_eq!(check_human_verdict_status(HumanVerdict::Contested), ClaimStatus::Contested);
         assert_eq!(check_human_verdict_status(HumanVerdict::Deferred), ClaimStatus::Proposed);

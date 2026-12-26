@@ -68,6 +68,8 @@ fn babl_01_closed_sets_and_domain_wrappers_enforce_bounds_and_wire_values() {
     for &v in HumanVerdict::members() {
         assert_eq!(HumanVerdict::parse(v.as_str()), Ok(v));
     }
+    assert_eq!(HumanVerdict::parse("superseded"), Ok(HumanVerdict::Superseded));
+    assert_eq!(HumanVerdict::Superseded.resulting_claim_status(), ClaimStatus::Superseded);
 
     assert!(GitOid::try_new("a".repeat(40)).is_ok());
     assert!(GitOid::try_new("b".repeat(64)).is_ok());
@@ -323,6 +325,106 @@ fn ruling_body(
     SignalBody::HumanRuling(HumanRulingPayload { target_event, verdict, rationale, trade_off })
 }
 
+fn assert_projected_terminal_refusal(
+    log: &mut SignalLog,
+    oid: &GitOid,
+    target: EventId,
+    rationale: &RationaleText,
+) -> Result<(), String> {
+    let (e6, e7) = (ev_id(1, 6)?, ev_id(1, 7)?);
+    let parents = CausalParents::try_new(vec![target]).ok().unwrap_or_default();
+    let reject = make_event(
+        oid.clone(),
+        SignalSource::HumanRuling,
+        WorkStratum::L4,
+        ClaimStatus::Rejected,
+        parents.clone(),
+        ruling_body(target, HumanVerdict::Rejected, rationale.clone(), None),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(e6, reject).is_ok());
+    assert_eq!(log.effective_status(target), Some(ClaimStatus::Rejected));
+    let resurrect = make_event(
+        oid.clone(),
+        SignalSource::HumanRuling,
+        WorkStratum::L4,
+        ClaimStatus::Contested,
+        parents,
+        ruling_body(target, HumanVerdict::Contested, rationale.clone(), None),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        log.admit(e7, resurrect),
+        Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+            target,
+            from: ClaimStatus::Rejected,
+            to: ClaimStatus::Contested,
+        }))
+    );
+
+    // Active contested tensions exclude tensions already resolved by a HumanRuling.
+    let (t_id, r_id) = (ev_id(1, 8)?, ev_id(1, 9)?);
+    let r_a = RuleId::try_new(String::from("pref:t1")).map_err(|e| format!("{e:?}"))?;
+    let r_b = RuleId::try_new(String::from("pref:t2")).map_err(|e| format!("{e:?}"))?;
+    let tension = PreferenceTension::try_new(r_a, r_b, WorkStratum::L4, rationale.clone())
+        .map_err(|e| format!("{e:?}"))?;
+    let t_ev = make_event(
+        oid.clone(),
+        SignalSource::CrossReview,
+        WorkStratum::L4,
+        ClaimStatus::Contested,
+        CausalParents::empty(),
+        SignalBody::PreferenceTension(tension.clone()),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(t_id, t_ev).is_ok());
+    assert_eq!(log.active_contested_tensions().collect::<Vec<_>>(), vec![(t_id, &tension)]);
+
+    let resolve_t = make_event(
+        oid.clone(),
+        SignalSource::HumanRuling,
+        WorkStratum::L4,
+        ClaimStatus::Accepted,
+        CausalParents::try_new(vec![t_id]).ok().unwrap_or_default(),
+        ruling_body(t_id, HumanVerdict::Accepted, rationale.clone(), None),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(r_id, resolve_t).is_ok());
+    assert!(log.active_contested_tensions().next().is_none());
+
+    // Accepted -> Superseded succeeds and terminal Superseded blocks subsequent rulings.
+    let (s_id, post_s_id) = (ev_id(1, 10)?, ev_id(1, 11)?);
+    let supersede_t = make_event(
+        oid.clone(),
+        SignalSource::HumanRuling,
+        WorkStratum::L4,
+        ClaimStatus::Superseded,
+        CausalParents::try_new(vec![t_id]).ok().unwrap_or_default(),
+        ruling_body(t_id, HumanVerdict::Superseded, rationale.clone(), None),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(s_id, supersede_t).is_ok());
+    assert_eq!(log.effective_status(t_id), Some(ClaimStatus::Superseded));
+    let reopen_superseded = make_event(
+        oid.clone(),
+        SignalSource::HumanRuling,
+        WorkStratum::L4,
+        ClaimStatus::Contested,
+        CausalParents::try_new(vec![t_id]).ok().unwrap_or_default(),
+        ruling_body(t_id, HumanVerdict::Contested, rationale.clone(), None),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        log.admit(post_s_id, reopen_superseded),
+        Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+            target: t_id,
+            from: ClaimStatus::Superseded,
+            to: ClaimStatus::Contested,
+        }))
+    );
+    Ok(())
+}
+
 /// @BABL-06
 #[test]
 fn babl_06_signal_log_causal_admission_lifecycle_and_queries() -> Result<(), String> {
@@ -410,15 +512,17 @@ fn babl_06_signal_log_causal_admission_lifecycle_and_queries() -> Result<(), Str
 
     let missing = ev_id(9, 1)?;
     let orphan = make_event(
-        oid,
+        oid.clone(),
         SignalSource::HumanRuling,
         WorkStratum::L4,
         ClaimStatus::Rejected,
         CausalParents::try_new(vec![missing]).ok().unwrap_or_default(),
-        ruling_body(missing, HumanVerdict::Rejected, rationale, None),
+        ruling_body(missing, HumanVerdict::Rejected, rationale.clone(), None),
     )
     .map_err(|e| format!("{e:?}"))?;
     assert!(matches!(log.admit(e5, orphan), Err(Refusal::MissingCause { .. })));
+
+    assert_projected_terminal_refusal(&mut log, &oid, e1, &rationale)?;
 
     assert_eq!(log.events_for_crate(&krate).count(), 2);
     assert_eq!(log.events_for_tag(&tag).count(), 2);
@@ -814,7 +918,7 @@ fn babl_16_human_ruling_validates_gates_and_updates_active_preference_ranking() 
             event_id: ev_id(3, 1)?,
             target_event: prop_id,
             verdict: HumanVerdict::Accepted,
-            commit_oid: oid,
+            commit_oid: oid.clone(),
             rationale: RationaleText::try_new(String::from("all mutants killed"))
                 .map_err(|e| format!("{e:?}"))?,
             trade_off: None,
@@ -834,6 +938,35 @@ fn babl_16_human_ruling_validates_gates_and_updates_active_preference_ranking() 
 
     let after = plan_promotions(&log, &prefs);
     assert!(after.proposals[0].evidence.score < score_before);
+    assert_superseded_accepted_proposal(&mut log, &mut prefs, prop_id, oid)?;
+    Ok(())
+}
+
+fn assert_superseded_accepted_proposal(
+    log: &mut SignalLog,
+    prefs: &mut [PreferenceRule],
+    prop_id: EventId,
+    oid: GitOid,
+) -> Result<(), String> {
+    let superseded = apply_human_ruling(
+        log,
+        prefs,
+        RulingRequest {
+            event_id: ev_id(3, 2)?,
+            target_event: prop_id,
+            verdict: HumanVerdict::Superseded,
+            commit_oid: oid,
+            rationale: RationaleText::try_new(String::from("superseded by stronger rule"))
+                .map_err(|e| format!("{e:?}"))?,
+            trade_off: None,
+            supersedes_rule: None,
+            retirement_gate: None,
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(superseded.prior_status, ClaimStatus::Accepted);
+    assert_eq!(superseded.resulting_status, ClaimStatus::Superseded);
+    assert_eq!(log.effective_status(prop_id), Some(ClaimStatus::Superseded));
     Ok(())
 }
 

@@ -81,9 +81,99 @@ fn bounded_unique_list_enforces_capacity_and_uniqueness_and_serde() {
         Err(BoundedListError::TooManyElements { found: 3, max: 2 })
     );
     assert_eq!(
+        format!("{}", BoundedListError::TooManyElements { found: 3, max: 2 }),
+        "bounded list length 3 exceeds maximum 2"
+    );
+    assert_eq!(
         BoundedUniqueList::<u8, 2>::try_new(vec![7, 7]),
         Err(BoundedListError::DuplicateElement { index: 1 })
     );
+    assert_eq!(
+        format!("{}", BoundedListError::DuplicateElement { index: 1 }),
+        "bounded list contains duplicate element at index 1"
+    );
+}
+
+mod bounded_unique_list {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn accepts_bounded_distinct_and_rejects_overflow_or_duplicates() {
+            assert_eq!(BoundedUniqueList::<u8, 3>::try_new(vec![]).map(|l| l.len()), Ok(0));
+            assert_eq!(
+                BoundedUniqueList::<u8, 3>::try_new(vec![1, 2, 3]).map(|l| l.as_slice().to_vec()),
+                Ok(vec![1, 2, 3])
+            );
+            assert_eq!(
+                BoundedUniqueList::<u8, 3>::try_new(vec![1, 2, 3, 4]),
+                Err(BoundedListError::TooManyElements { found: 4, max: 3 })
+            );
+            assert_eq!(
+                BoundedUniqueList::<u8, 3>::try_new(vec![1, 2, 1]),
+                Err(BoundedListError::DuplicateElement { index: 2 })
+            );
+            assert_eq!(
+                BoundedUniqueList::<u8, 3>::try_new(vec![5, 5, 9]),
+                Err(BoundedListError::DuplicateElement { index: 1 })
+            );
+        }
+    }
+
+    mod as_slice {
+        use super::*;
+
+        #[test]
+        fn returns_exact_validated_slice() -> Result<(), String> {
+            assert_eq!(BoundedUniqueList::<u8, 3>::empty().as_slice(), &[0u8; 0]);
+            let list =
+                BoundedUniqueList::<u8, 3>::try_new(vec![4, 9]).map_err(|e| format!("{e:?}"))?;
+            assert_eq!(list.as_slice(), &[4, 9]);
+            Ok(())
+        }
+    }
+
+    mod contains {
+        use super::*;
+
+        #[test]
+        fn finds_present_elements_and_returns_false_for_absent() -> Result<(), String> {
+            assert!(!BoundedUniqueList::<u8, 3>::empty().contains(&1));
+            let list = BoundedUniqueList::<u8, 3>::try_new(vec![3, 7, 11])
+                .map_err(|e| format!("{e:?}"))?;
+            assert!(list.contains(&3));
+            assert!(list.contains(&7));
+            assert!(list.contains(&11));
+            assert!(!list.contains(&5));
+            Ok(())
+        }
+    }
+}
+
+mod bounded_list_error {
+    use super::*;
+
+    mod display {
+        use super::*;
+
+        mod fmt {
+            use super::*;
+
+            #[test]
+            fn formats_overflow_and_duplicate_variants() {
+                assert_eq!(
+                    format!("{}", BoundedListError::TooManyElements { found: 5, max: 3 }),
+                    "bounded list length 5 exceeds maximum 3"
+                );
+                assert_eq!(
+                    format!("{}", BoundedListError::DuplicateElement { index: 2 }),
+                    "bounded list contains duplicate element at index 2"
+                );
+            }
+        }
+    }
 }
 
 #[test]

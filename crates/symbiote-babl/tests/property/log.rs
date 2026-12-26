@@ -161,3 +161,234 @@ proptest! {
         }
     }
 }
+
+mod signal_log {
+    use super::*;
+
+    fn prop_ruling(
+        oid: GitOid,
+        target_event: EventId,
+        verdict: HumanVerdict,
+    ) -> Result<SignalEvent, TestCaseError> {
+        let rationale = RationaleText::try_new(String::from("ruling"))
+            .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+        let parents = CausalParents::try_new(vec![target_event])
+            .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+        SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L4,
+            status: verdict.resulting_claim_status(),
+            commit_oid: oid,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: parents,
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event,
+                verdict,
+                rationale,
+                trade_off: None,
+            }),
+        })
+        .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))
+    }
+
+    fn prop_obs(oid: GitOid) -> Result<SignalEvent, TestCaseError> {
+        let summary = SignalSummary::try_new(String::from("obs"))
+            .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+        SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::SoftLimit,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Observed,
+            commit_oid: oid,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Observation(ObservationPayload {
+                summary,
+                target_layer: None,
+                witness: None,
+            }),
+        })
+        .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))
+    }
+
+    mod effective_status {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn tracks_latest_ruling_and_isolates_unrelated_events(
+                follow_verdict in prop::sample::select(HumanVerdict::members()),
+            ) {
+                let mut log = SignalLog::default();
+                let oid = GitOid::try_new("0123456789abcdef".repeat(4))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let (e1, e2, e3, e4, missing) =
+                    (ev_id(1, 1)?, ev_id(1, 2)?, ev_id(1, 3)?, ev_id(2, 1)?, ev_id(9, 9)?);
+
+                prop_assert_eq!(log.effective_status(missing), None);
+                prop_assert!(log.admit(e1, prop_obs(oid.clone())?).is_ok());
+                prop_assert!(log.admit(e4, prop_obs(oid.clone())?).is_ok());
+                prop_assert_eq!(log.effective_status(e1), Some(ClaimStatus::Observed));
+
+                prop_assert!(log.admit(e2, prop_ruling(oid.clone(), e1, HumanVerdict::Contested)?).is_ok());
+                prop_assert_eq!(log.effective_status(e1), Some(ClaimStatus::Contested));
+                prop_assert_eq!(log.effective_status(e4), Some(ClaimStatus::Observed));
+
+                let next_status = follow_verdict.resulting_claim_status();
+                let res = log.admit(e3, prop_ruling(oid, e1, follow_verdict)?);
+                if next_status == ClaimStatus::Contested {
+                    prop_assert!(res.is_err());
+                    prop_assert_eq!(log.effective_status(e1), Some(ClaimStatus::Contested));
+                } else {
+                    prop_assert!(res.is_ok());
+                    prop_assert_eq!(log.effective_status(e1), Some(next_status));
+                }
+            }
+        }
+    }
+
+    mod admit {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn refuses_any_ruling_after_terminal_rejected_and_enforces_projected_chain(
+                resurrection in prop::sample::select(HumanVerdict::members()),
+            ) {
+                let mut log = SignalLog::default();
+                let oid = GitOid::try_new("0123456789abcdef".repeat(4))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let (e1, e2, e3, e4, e5, e6, e7) = (
+                    ev_id(1, 1)?,
+                    ev_id(1, 2)?,
+                    ev_id(1, 3)?,
+                    ev_id(1, 4)?,
+                    ev_id(2, 1)?,
+                    ev_id(2, 2)?,
+                    ev_id(2, 3)?,
+                );
+
+                // Multi-step chain: Observed -> Contested -> Accepted; Accepted -> Rejected fails.
+                prop_assert!(log.admit(e1, prop_obs(oid.clone())?).is_ok());
+                prop_assert!(log.admit(e2, prop_ruling(oid.clone(), e1, HumanVerdict::Contested)?).is_ok());
+                prop_assert!(log.admit(e3, prop_ruling(oid.clone(), e1, HumanVerdict::Accepted)?).is_ok());
+                prop_assert_eq!(
+                    log.admit(e4, prop_ruling(oid.clone(), e1, HumanVerdict::Rejected)?),
+                    Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+                        target: e1,
+                        from: ClaimStatus::Accepted,
+                        to: ClaimStatus::Rejected,
+                    }))
+                );
+
+                // Accepted -> Superseded succeeds and terminal Superseded blocks every verdict.
+                let (e8, e9) = (ev_id(3, 1)?, ev_id(3, 2)?);
+                prop_assert!(log.admit(e8, prop_ruling(oid.clone(), e1, HumanVerdict::Superseded)?).is_ok());
+                prop_assert_eq!(log.effective_status(e1), Some(ClaimStatus::Superseded));
+                prop_assert_eq!(
+                    log.admit(e9, prop_ruling(oid.clone(), e1, resurrection)?),
+                    Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+                        target: e1,
+                        from: ClaimStatus::Superseded,
+                        to: resurrection.resulting_claim_status(),
+                    }))
+                );
+
+                // Terminal Rejected blocks every HumanVerdict variant from resurrecting e5.
+                prop_assert!(log.admit(e5, prop_obs(oid.clone())?).is_ok());
+                prop_assert!(log.admit(e6, prop_ruling(oid.clone(), e5, HumanVerdict::Rejected)?).is_ok());
+                prop_assert_eq!(
+                    log.admit(e7, prop_ruling(oid, e5, resurrection)?),
+                    Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+                        target: e5,
+                        from: ClaimStatus::Rejected,
+                        to: resurrection.resulting_claim_status(),
+                    }))
+                );
+            }
+        }
+    }
+
+    mod active_contested_tensions {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn filters_by_projected_contested_status(
+                verdict in prop::sample::select(HumanVerdict::members()),
+                recontest in any::<bool>(),
+            ) {
+                let mut log = SignalLog::default();
+                let oid = GitOid::try_new("0123456789abcdef".repeat(4))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let (t1_id, t2_id, r1_id, r2_id) =
+                    (ev_id(1, 1)?, ev_id(1, 2)?, ev_id(2, 1)?, ev_id(2, 2)?);
+                let r_a = RuleId::try_new(String::from("r:a"))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let r_b = RuleId::try_new(String::from("r:b"))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let r_c = RuleId::try_new(String::from("r:c"))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let rat = RationaleText::try_new(String::from("ctx"))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+
+                let t1 = PreferenceTension::try_new(r_a.clone(), r_b, WorkStratum::L4, rat.clone())
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let t2 = PreferenceTension::try_new(r_a, r_c, WorkStratum::L4, rat)
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let t1_ev = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::CrossReview,
+                    stratum: WorkStratum::L4,
+                    status: ClaimStatus::Contested,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: SignalBody::PreferenceTension(t1.clone()),
+                })
+                .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let t2_ev = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::CrossReview,
+                    stratum: WorkStratum::L4,
+                    status: ClaimStatus::Contested,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: SignalBody::PreferenceTension(t2.clone()),
+                })
+                .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+
+                prop_assert!(log.admit(t1_id, t1_ev).is_ok());
+                prop_assert!(log.admit(t2_id, t2_ev).is_ok());
+                prop_assert_eq!(
+                    log.active_contested_tensions().collect::<Vec<_>>(),
+                    vec![(t1_id, &t1), (t2_id, &t2)]
+                );
+
+                let first_res = log.admit(r1_id, prop_ruling(oid.clone(), t1_id, verdict)?);
+                if verdict == HumanVerdict::Contested {
+                    prop_assert!(first_res.is_err());
+                } else {
+                    prop_assert!(first_res.is_ok());
+                    if recontest && matches!(verdict, HumanVerdict::Accepted | HumanVerdict::Modified) {
+                        prop_assert!(
+                            log.admit(r2_id, prop_ruling(oid, t1_id, HumanVerdict::Contested)?).is_ok()
+                        );
+                    }
+                }
+
+                let expected: Vec<(EventId, &PreferenceTension)> = log
+                    .contested_tensions()
+                    .filter(|&(id, _)| log.effective_status(id) == Some(ClaimStatus::Contested))
+                    .collect();
+                prop_assert_eq!(log.active_contested_tensions().collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+}
