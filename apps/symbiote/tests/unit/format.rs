@@ -1066,7 +1066,7 @@ mod format_cli_error {
 mod format_watch_report_tests {
     use super::*;
     use crate::cli::SeedCount;
-    use crate::watch::{
+    use symbiote_babl_runner::watch::{
         GitRefName, SeedWindow, SignalLogPath, WatchExplorationMode, WatchExplorationSummary,
         WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchRepoPath, WatchReport,
         WatchScratchDir, WatchStopReason,
@@ -1154,7 +1154,7 @@ mod format_review_summary {
     use symbiote_babl::{AffectedCrates, CrateName, GitOid, WorkStratum};
 
     use super::*;
-    use crate::review::{
+    use symbiote_babl_runner::review::{
         PackId, PackSchemaVersion, PackVersion, ReviewIsolation, ReviewMode, ReviewSummary,
         RevisionRange, SignalLogPath,
     };
@@ -1222,11 +1222,11 @@ mod format_babl_f {
     use symbiote_event_log::EventId;
 
     use super::*;
-    use crate::babl_f::{
+    use symbiote_babl_runner::babl_f::{
         BablFDecideOutput, BablFOutput, BablFPreferenceCounts, BablFProposeOutput, BablFRecordMode,
         BablFReportOutput,
     };
-    use crate::review::SignalLogPath;
+    use symbiote_babl_runner::review::SignalLogPath;
 
     fn sample_log_and_prefs() -> Option<(SignalLog, Vec<PreferenceRule>, GitOid, EventId)> {
         let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
@@ -1407,33 +1407,39 @@ mod format_babl_f {
                     linked_tags: symbiote_babl::LinkedTags::empty(),
                     causal_parents: symbiote_babl::CausalParents::empty(),
                 });
-            let bt_out = BablFOutput::Backtest(Box::new(crate::backtest::BablFBacktestOutput {
-                signal_log: crate::review::SignalLogPath::try_new("signals.jsonl".to_owned())
+            let bt_out = BablFOutput::Backtest(Box::new(
+                symbiote_babl_runner::backtest::BablFBacktestOutput {
+                    signal_log: symbiote_babl_runner::review::SignalLogPath::try_new(
+                        "signals.jsonl".to_owned(),
+                    )
                     .ok()?,
-                event_id: symbiote_event_log::EventId::try_new(15, 1).ok()?,
-                fix_commit: oid,
-                parent_commit: parent_oid,
-                detector_kind: symbiote_babl::CandidateDetectorKind::ClippyConfig,
-                candidate: symbiote_babl::CandidateSpec::try_new("clippy::unwrap_used".to_owned())
+                    event_id: symbiote_event_log::EventId::try_new(15, 1).ok()?,
+                    fix_commit: oid,
+                    parent_commit: parent_oid,
+                    detector_kind: symbiote_babl::CandidateDetectorKind::ClippyConfig,
+                    candidate: symbiote_babl::CandidateSpec::try_new(
+                        "clippy::unwrap_used".to_owned(),
+                    )
                     .ok()?,
-                rule_id: bt_rule,
-                pre_fix_caught: true,
-                pre_fix_witness: Some("error: unwrap_used".to_owned()),
-                post_fix_false_positives: 0,
-                verdict: symbiote_babl::BacktestVerdict::CleanCatch,
-                footprint: bt_fp,
-                cleaned_worktrees: 3,
-                burndown: crate::backtest::BurndownReport {
-                    mode: symbiote_babl::BurndownMode::DraftBranch,
-                    gate_status: symbiote_babl::BurndownGateStatus::Permitted,
-                    autofix_tool: Some(symbiote_babl::AutofixToolKind::ClippyFix),
-                    plan_file: None,
-                    queued_task_id: Some("T-BURNDOWN-CLIPPY".to_owned()),
-                    draft_branch: Some("draft/unwrap".to_owned()),
-                    changed_files: vec!["src/lib.rs".to_owned()],
+                    rule_id: bt_rule,
+                    pre_fix_caught: true,
+                    pre_fix_witness: Some("error: unwrap_used".to_owned()),
+                    post_fix_false_positives: 0,
+                    verdict: symbiote_babl::BacktestVerdict::CleanCatch,
+                    footprint: bt_fp,
+                    cleaned_worktrees: 3,
+                    burndown: symbiote_babl_runner::backtest::BurndownReport {
+                        mode: symbiote_babl::BurndownMode::DraftBranch,
+                        gate_status: symbiote_babl::BurndownGateStatus::Permitted,
+                        autofix_tool: Some(symbiote_babl::AutofixToolKind::ClippyFix),
+                        plan_file: None,
+                        queued_task_id: Some("T-BURNDOWN-CLIPPY".to_owned()),
+                        draft_branch: Some("draft/unwrap".to_owned()),
+                        changed_files: vec!["src/lib.rs".to_owned()],
+                    },
+                    event: bt_event,
                 },
-                event: bt_event,
-            }));
+            ));
             let bt_text = super::super::format_babl_f_output(&bt_out, OutputFormat::Text);
             assert!(bt_text.contains("Symbiote babl-f Historical Backtest"));
             assert!(bt_text.contains("pre_fix_witness: error: unwrap_used"));

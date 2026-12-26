@@ -45,6 +45,18 @@ mod babl_telemetry {
             prop_assert!(fa.rollback_poison_enforced);
             prop_assert!(fa.file_store_parity_passed);
 
+            #[cfg(feature = "adapters")]
+            {
+                let ra = crate::run_babl_runner_orchestration_scenario(seed);
+                let rb = crate::run_babl_runner_orchestration_scenario(seed);
+                prop_assert_eq!(ra, rb);
+                prop_assert!(ra.telemetry_events_emitted >= 1);
+                prop_assert_eq!(ra.review_signals_recorded, 2);
+                prop_assert!(ra.proposals_recorded >= 1);
+                prop_assert!(ra.write_fault_refused_cleanly);
+                prop_assert!(ra.ruling_accepted);
+            }
+
             if let Some(oid) = resolve_commit_oid(None) {
                 let mut empty = SignalLog::with_defaults();
                 prop_assert!(!verify_direct_observed_to_accepted_refused(&mut empty, oid.clone()));
@@ -60,6 +72,49 @@ mod babl_telemetry {
                 prop_assert_eq!(sim_store.tail_health(), LogTailHealth::Clean);
                 prop_assert!(!step_babl_sim_tick(&mut idle_coord, &oid, &mut sim_store));
             }
+        }
+    }
+}
+
+mod run_babl_signal_store_fault_scenario {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn deterministic_and_verifies_all_fault_classes(seed in 1u64..=1_000) {
+            let a = super::run_babl_signal_store_fault_scenario(seed);
+            let b = super::run_babl_signal_store_fault_scenario(seed);
+            prop_assert_eq!(a, b);
+            prop_assert_eq!(a.seed.0, seed);
+            prop_assert_eq!(a.write_failures_recovered, 2);
+            prop_assert_eq!(a.lock_refusals_enforced, 1);
+            prop_assert!(a.torn_tail_recovered);
+            prop_assert!(a.rollback_poison_enforced);
+            prop_assert!(a.file_store_parity_passed);
+        }
+    }
+}
+
+#[cfg(feature = "adapters")]
+mod run_babl_runner_orchestration_scenario {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn deterministic_tier3_runner_simulation(seed in 1u64..=1_000) {
+            let a = crate::run_babl_runner_orchestration_scenario(seed);
+            let b = crate::run_babl_runner_orchestration_scenario(seed);
+            prop_assert_eq!(a, b);
+            prop_assert_eq!(a.seed.0, seed);
+            prop_assert!(a.telemetry_events_emitted >= 1);
+            prop_assert_eq!(a.review_signals_recorded, 2);
+            prop_assert!(a.proposals_recorded >= 1);
+            prop_assert!(a.write_fault_refused_cleanly);
+            prop_assert!(a.ruling_accepted);
         }
     }
 }

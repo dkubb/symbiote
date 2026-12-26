@@ -283,7 +283,7 @@ fn scopes_for_source_path(rel_path: &Path) -> &'static [GlossaryScope] {
         (Some("crates"), Some("symbiote-atlas")) => &[GlossaryScope::Atlas],
         (Some("crates"), Some("symbiote-babl")) => &[GlossaryScope::Babl],
         (Some("crates"), Some("symbiote-plan")) => &[GlossaryScope::Plan],
-        (Some("crates"), Some("symbiote-runtime" | "symbiote-sim")) => {
+        (Some("crates"), Some("symbiote-babl-runner" | "symbiote-runtime" | "symbiote-sim")) => {
             &[GlossaryScope::Runtime, GlossaryScope::Babl]
         }
         (Some("crates"), Some("symbiote-adapter-llm" | "symbiote-provider-contract")) => {

@@ -36,8 +36,8 @@ use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
 use symbiote_runtime::sync_probe::sync_data;
 use symbiote_runtime::{ClockPort, DrainWaitKind, DrainWaitPort, TempIdPort};
 
-use crate::cli::{OutputFormat, PollIntervalMs, SeedCount};
-use crate::session::AppError;
+use crate::error::RunnerError;
+use crate::types::{OutputFormat, PollIntervalMs, SeedCount, lock_exclusive_file};
 
 /// Prefix for scratch detached worktree directories created under `scratch_dir`.
 pub const WATCH_WORKTREE_PREFIX: &str = "symbiote-watch-wt-";
@@ -231,8 +231,8 @@ impl CommonGitDir {
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::InvalidConfig`] if the resulting path violates [`SignalLogPath`] bounds.
-    pub fn default_signal_log_path(&self) -> Result<SignalLogPath, AppError> {
+    /// Returns [`RunnerError::InvalidConfig`] if the resulting path violates [`SignalLogPath`] bounds.
+    pub fn default_signal_log_path(&self) -> Result<SignalLogPath, RunnerError> {
         let default_path = Path::new(self.as_str())
             .join(WATCH_SIGNAL_LOG_DIR_NAME)
             .join(WATCH_SIGNAL_LOG_FILE_NAME);
@@ -1440,12 +1440,26 @@ pub struct WatchReport {
 /// The zero-branch `Drop` implementation guarantees filesystem removal even on
 /// unexpected unwinding; normal lifecycle exits call [`CommitBuildCache::clear`]
 /// first so Git worktree metadata is pruned cleanly as well.
-pub(crate) struct PinnedCommitWorktree {
+pub struct PinnedCommitWorktree {
     commit_oid: GitOid,
     worktree_path: PathBuf,
     worktree_dir: WorkingDir,
     target_path: PathBuf,
     target_dir: WorkingDir,
+}
+
+impl PinnedCommitWorktree {
+    /// Path to the pinned scratch worktree directory on disk.
+    #[must_use]
+    pub fn worktree_path(&self) -> &Path {
+        &self.worktree_path
+    }
+
+    /// Path to the isolated Cargo target directory paired with this worktree.
+    #[must_use]
+    pub fn target_path(&self) -> &Path {
+        &self.target_path
+    }
 }
 
 impl Drop for PinnedCommitWorktree {
@@ -1462,16 +1476,19 @@ impl Drop for PinnedCommitWorktree {
 /// same worktree and build cache, while switching commits removes the prior
 /// worktree and build cache before creating the replacement so at most one
 /// active build exists on disk per watcher at any time.
-pub(crate) struct CommitBuildCache {
+pub struct CommitBuildCache {
     active: Option<PinnedCommitWorktree>,
 }
 
 impl CommitBuildCache {
-    pub(crate) fn empty() -> Self {
+    /// Construct an empty build cache holding no pinned worktree.
+    #[must_use]
+    pub fn empty() -> Self {
         Self { active: None }
     }
 
-    pub(crate) fn clear(
+    /// Remove any active worktree and build cache, returning `true` when an entry was cleared.
+    pub fn clear(
         &mut self,
         runner: &mut dyn ProcessRunner,
         repo_path: &WatchRepoPath,
@@ -1490,7 +1507,12 @@ impl CommitBuildCache {
         true
     }
 
-    pub(crate) fn ensure_for_commit(
+    /// Reuse, pin fresh, or replace the cached detached worktree for `commit_oid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunnerError`] if pinning the detached worktree or creating its target directory fails.
+    pub fn ensure_for_commit(
         &mut self,
         runner: &mut dyn ProcessRunner,
         repo_path: &WatchRepoPath,
@@ -1498,7 +1520,7 @@ impl CommitBuildCache {
         commit_oid: &GitOid,
         temp_id: &dyn TempIdPort,
         timeout: CliTimeoutSecs,
-    ) -> Result<(&PinnedCommitWorktree, bool), AppError> {
+    ) -> Result<(&PinnedCommitWorktree, bool), RunnerError> {
         let action = plan_build_cache_action(
             self.active.as_ref().map(|existing| existing.commit_oid == *commit_oid),
         );
@@ -1525,13 +1547,19 @@ impl CommitBuildCache {
 
 /// Rehydrated per-commit exploration cursor and probe state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct CommitExplorationState {
-    pub(crate) next_seed: u64,
-    pub(crate) completed_windows: u32,
-    pub(crate) consecutive_harness_failures: u8,
-    pub(crate) last_cov_reading: Option<DstCovReading>,
-    pub(crate) static_verified: bool,
-    pub(crate) last_event_id: Option<EventId>,
+pub struct CommitExplorationState {
+    /// Next starting DST seed cursor for this commit.
+    pub next_seed: u64,
+    /// Number of completed DST seed windows for this commit.
+    pub completed_windows: u32,
+    /// Number of consecutive harness failures observed without a finished receipt.
+    pub consecutive_harness_failures: u8,
+    /// Most recent parsed `dst-cov` line coverage reading.
+    pub last_cov_reading: Option<DstCovReading>,
+    /// Whether `StaticVerify` has already completed for this commit.
+    pub static_verified: bool,
+    /// Most recent causal [`EventId`] emitted by `sym watch` for this commit.
+    pub last_event_id: Option<EventId>,
 }
 
 /// Outcome of running planned verification passes inside one pinned worktree.
@@ -1545,22 +1573,32 @@ struct CommitPassesOutcome {
     records: Vec<WatchPassRecord>,
 }
 
-pub(crate) fn parse_watch_working_dir(raw: String) -> Result<WorkingDir, AppError> {
-    WorkingDir::try_new(raw).map_err(|err| AppError::InvalidConfig {
+/// Parse a validated [`WorkingDir`] for `sym watch` subprocess execution.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when `raw` violates [`WorkingDir`] bounds.
+pub fn parse_watch_working_dir(raw: String) -> Result<WorkingDir, RunnerError> {
+    WorkingDir::try_new(raw).map_err(|err| RunnerError::InvalidConfig {
         field: "watch_working_dir",
         detail: err.to_string(),
     })
 }
 
-pub(crate) fn build_watch_command_spec(
+/// Build a bounded [`CommandSpec`] for `sym watch` subprocess execution.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if program, args, or working directory fail validation.
+pub fn build_watch_command_spec(
     program: &str,
     args: Vec<String>,
     working_dir: Option<&str>,
-) -> Result<CommandSpec, AppError> {
+) -> Result<CommandSpec, RunnerError> {
     let program = ProgramName::try_new(program.to_owned()).map_err(|err| {
-        AppError::InvalidConfig { field: "watch_command", detail: err.to_string() }
+        RunnerError::InvalidConfig { field: "watch_command", detail: err.to_string() }
     })?;
-    let args = CommandArgs::try_new(args).map_err(|err| AppError::InvalidConfig {
+    let args = CommandArgs::try_new(args).map_err(|err| RunnerError::InvalidConfig {
         field: "watch_command_args",
         detail: err.to_string(),
     })?;
@@ -1571,8 +1609,13 @@ pub(crate) fn build_watch_command_spec(
     Ok(CommandSpec { program, args, stdin: CommandStdin::empty(), working_dir })
 }
 
-pub(crate) fn parse_signal_summary(raw: String) -> Result<SignalSummary, AppError> {
-    SignalSummary::try_new(raw).map_err(|err| AppError::InvalidConfig {
+/// Parse a validated [`SignalSummary`] for `sym watch` signals.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when `raw` violates [`SignalSummary`] bounds.
+pub fn parse_signal_summary(raw: String) -> Result<SignalSummary, RunnerError> {
+    SignalSummary::try_new(raw).map_err(|err| RunnerError::InvalidConfig {
         field: "watch_signal_summary",
         detail: err.to_string(),
     })
@@ -1650,7 +1693,9 @@ impl DstFailureWitness {
         detail
     }
 
-    pub(crate) fn to_repro_witness_with_tag(
+    /// Convert this failure diagnostic into a [`ReproWitness::DstSeed`] linked to `scenario_tag`.
+    #[must_use]
+    pub fn to_repro_witness_with_tag(
         &self,
         scenario_tag: &str,
         artifact_digest: Option<ArtifactDigest>,
@@ -1672,38 +1717,59 @@ impl DstFailureWitness {
     }
 }
 
-pub(crate) fn build_causal_parents(ids: Vec<EventId>) -> Result<CausalParents, AppError> {
-    CausalParents::try_new(ids).map_err(|err| AppError::InvalidConfig {
+/// Construct a validated [`CausalParents`] list for a `sym watch` signal.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] on duplicate or oversized parents.
+pub fn build_causal_parents(ids: Vec<EventId>) -> Result<CausalParents, RunnerError> {
+    CausalParents::try_new(ids).map_err(|err| RunnerError::InvalidConfig {
         field: "watch_causal_parents",
         detail: err.to_string(),
     })
 }
 
-pub(crate) fn build_linked_tags(tags: Vec<RequirementTag>) -> Result<LinkedTags, AppError> {
-    LinkedTags::try_new(tags).map_err(|err| AppError::InvalidConfig {
+/// Construct a validated [`LinkedTags`] list for a `sym watch` signal.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] on duplicate or oversized tags.
+pub fn build_linked_tags(tags: Vec<RequirementTag>) -> Result<LinkedTags, RunnerError> {
+    LinkedTags::try_new(tags).map_err(|err| RunnerError::InvalidConfig {
         field: "watch_linked_tags",
         detail: err.to_string(),
     })
 }
 
-pub(crate) fn parse_signal_event_params(
-    params: SignalEventParams,
-) -> Result<SignalEvent, AppError> {
-    SignalEvent::try_new(params).map_err(|err| AppError::InvalidConfig {
+/// Construct a validated [`SignalEvent`] from `params`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] on domain invariant violations.
+pub fn parse_signal_event_params(params: SignalEventParams) -> Result<SignalEvent, RunnerError> {
+    SignalEvent::try_new(params).map_err(|err| RunnerError::InvalidConfig {
         field: "watch_signal_event",
         detail: err.to_string(),
     })
 }
 
-pub(crate) fn next_watch_event_id(last_seq: u64) -> Result<EventId, AppError> {
+/// Allocate the next monotonic [`EventId`] for [`WATCH_PRODUCER_ID`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if sequence allocation fails.
+pub fn next_watch_event_id(last_seq: u64) -> Result<EventId, RunnerError> {
     let next_seq = last_seq.saturating_add(1);
-    EventId::try_new(WATCH_PRODUCER_ID, next_seq)
-        .map_err(|err| AppError::InvalidConfig { field: "watch_event_id", detail: err.to_string() })
+    EventId::try_new(WATCH_PRODUCER_ID, next_seq).map_err(|err| RunnerError::InvalidConfig {
+        field: "watch_event_id",
+        detail: err.to_string(),
+    })
 }
 
 /// Exhaustively encode every [`ReproWitness`] variant and field into canonical
 /// `symbiote-babl` wire JSON so adding a witness variant or field fails at compile time.
-pub(crate) fn encode_repro_witness_json(witness: &ReproWitness) -> serde_json::Value {
+#[must_use]
+pub fn encode_repro_witness_json(witness: &ReproWitness) -> serde_json::Value {
     match witness {
         ReproWitness::DstSeed { seed, scenario, artifact_digest } => {
             let mut obj = serde_json::Map::from_iter([
@@ -1752,7 +1818,9 @@ pub(crate) fn encode_repro_witness_json(witness: &ReproWitness) -> serde_json::V
     }
 }
 
-pub(crate) fn encode_observation_record_json(
+/// Encode one `sym watch` observation record as a canonical JSONL line string.
+#[must_use]
+pub fn encode_observation_record_json(
     event_id: EventId,
     event: &SignalEvent,
     summary: &SignalSummary,
@@ -1854,7 +1922,9 @@ pub fn parse_dst_cov_reading(stdout: &str) -> Option<DstCovReading> {
     None
 }
 
-pub(crate) fn extract_mutant_crate_name_with_fallback(
+/// Extract the owning [`CrateName`] from a surviving mutant descriptor, falling back to `fallback_crate`.
+#[must_use]
+pub fn extract_mutant_crate_name_with_fallback(
     descriptor: &str,
     fallback_crate: &str,
 ) -> Option<CrateName> {
@@ -1869,7 +1939,9 @@ pub(crate) fn extract_mutant_crate_name_with_fallback(
     CrateName::try_new(fallback_crate.to_owned()).ok()
 }
 
-pub(crate) fn parse_surviving_mutant_witness_with_fallback(
+/// Parse the first `MISSED` surviving mutant witness with an explicit fallback crate name.
+#[must_use]
+pub fn parse_surviving_mutant_witness_with_fallback(
     stdout: &str,
     stderr: &str,
     fallback_crate: &str,
@@ -1979,7 +2051,9 @@ pub fn parse_dst_failure_records(stdout: &str, stderr: &str) -> Vec<DstFailureWi
     parsed
 }
 
-pub(crate) fn parse_dst_failure_witnesses_with_tag(
+/// Parse `DST-FAILURE` witnesses linked to an explicit `scenario_tag`.
+#[must_use]
+pub fn parse_dst_failure_witnesses_with_tag(
     stdout: &str,
     stderr: &str,
     scenario_tag: &str,
@@ -2048,7 +2122,9 @@ pub fn has_dst_finished_window_receipt(stdout: &str, stderr: &str, window: SeedW
     })
 }
 
-pub(crate) fn classify_nonzero_pass_outcome(
+/// Classify a non-zero exit from a verification pass as an oracle failure or a harness failure.
+#[must_use]
+pub fn classify_nonzero_pass_outcome(
     pass: WatchPassKind,
     active_window: Option<SeedWindow>,
     stdout: &str,
@@ -2135,36 +2211,48 @@ pub fn format_bounded_pass_output(
     bounded.into_bytes()
 }
 
-pub(crate) fn write_artifact_bytes(
-    writer: &mut dyn io::Write,
-    bytes: &[u8],
-) -> Result<(), AppError> {
-    writer.write_all(bytes).map_err(|err| AppError::Io {
+/// Write raw artifact bytes to `writer`, mapping I/O failures into [`RunnerError::Io`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] on write failure.
+pub fn write_artifact_bytes(writer: &mut dyn io::Write, bytes: &[u8]) -> Result<(), RunnerError> {
+    writer.write_all(bytes).map_err(|err| RunnerError::Io {
         operation: "write watch artifact temp file",
         detail: err.to_string(),
     })
 }
 
-pub(crate) fn write_artifact_bytes_file(file: &mut File, bytes: &[u8]) -> Result<(), AppError> {
+/// Write raw artifact bytes to a [`File`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] on write failure.
+pub fn write_artifact_bytes_file(file: &mut File, bytes: &[u8]) -> Result<(), RunnerError> {
     write_artifact_bytes(file, bytes)
 }
 
-pub(crate) fn persist_pass_output_artifact_with_io(
+/// Persist bounded pass output bytes into `<signal_log_dir>/artifacts/` with injectable I/O hooks.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if size limits, digest calculation, file creation, sync, or rename fails.
+pub fn persist_pass_output_artifact_with_io(
     signal_log_path: &Path,
     temp_id: &dyn TempIdPort,
     bytes: &[u8],
     max_bytes: usize,
     digester: fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
-    write_fn: fn(&mut File, &[u8]) -> Result<(), AppError>,
+    write_fn: fn(&mut File, &[u8]) -> Result<(), RunnerError>,
     sync_fn: fn(&File) -> io::Result<()>,
-) -> Result<ArtifactDigest, AppError> {
+) -> Result<ArtifactDigest, RunnerError> {
     if bytes.len() > max_bytes {
-        return Err(AppError::Io {
+        return Err(RunnerError::Io {
             operation: "persist watch pass output artifact",
             detail: format!("pass output size {} exceeds maximum {max_bytes} bytes", bytes.len()),
         });
     }
-    let digest = digester(bytes).map_err(|err| AppError::InvalidConfig {
+    let digest = digester(bytes).map_err(|err| RunnerError::InvalidConfig {
         field: "watch_artifact_digest",
         detail: err.to_string(),
     })?;
@@ -2177,16 +2265,16 @@ pub(crate) fn persist_pass_output_artifact_with_io(
     }
     let tmp_name = format!(".{file_name}-{}-{}.tmp", temp_id.owner_id().get(), temp_id.next_seq());
     let tmp_path = artifacts_dir.join(tmp_name);
-    let write_res = (|| -> Result<(), AppError> {
+    let write_res = (|| -> Result<(), RunnerError> {
         let mut file =
             OpenOptions::new().create_new(true).write(true).open(&tmp_path).map_err(|err| {
-                AppError::Io {
+                RunnerError::Io {
                     operation: "create watch artifact temp file",
                     detail: err.to_string(),
                 }
             })?;
         write_fn(&mut file, bytes)?;
-        sync_fn(&file).map_err(|err| AppError::Io {
+        sync_fn(&file).map_err(|err| RunnerError::Io {
             operation: "sync watch artifact temp file",
             detail: err.to_string(),
         })
@@ -2197,7 +2285,7 @@ pub(crate) fn persist_pass_output_artifact_with_io(
     }
     if let Err(err) = fs::rename(&tmp_path, &final_path) {
         drop(fs::remove_file(&tmp_path));
-        return Err(AppError::Io {
+        return Err(RunnerError::Io {
             operation: "publish watch artifact file",
             detail: err.to_string(),
         });
@@ -2205,11 +2293,16 @@ pub(crate) fn persist_pass_output_artifact_with_io(
     Ok(digest)
 }
 
-pub(crate) fn persist_pass_output_artifact(
+/// Persist bounded pass output bytes into `<signal_log_dir>/artifacts/` using SHA-256 and `sync_data`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if size limits, digest calculation, or filesystem persistence fails.
+pub fn persist_pass_output_artifact(
     signal_log_path: &Path,
     temp_id: &dyn TempIdPort,
     bytes: &[u8],
-) -> Result<ArtifactDigest, AppError> {
+) -> Result<ArtifactDigest, RunnerError> {
     persist_pass_output_artifact_with_io(
         signal_log_path,
         temp_id,
@@ -2221,7 +2314,9 @@ pub(crate) fn persist_pass_output_artifact(
     )
 }
 
-pub(crate) fn rehydrate_commit_states(
+/// Rehydrate per-commit exploration cursors and probe history from replayed signal records.
+#[must_use]
+pub fn rehydrate_commit_states(
     records: &[SignalLogRecord],
 ) -> BTreeMap<GitOid, CommitExplorationState> {
     let mut states: BTreeMap<GitOid, CommitExplorationState> = BTreeMap::new();
@@ -2246,15 +2341,20 @@ pub(crate) fn rehydrate_commit_states(
     states
 }
 
-pub(crate) fn write_signal_line(writer: &mut dyn io::Write, line: &str) -> Result<(), AppError> {
-    writeln!(writer, "{line}").map_err(|err| AppError::Io {
+/// Write one newline-terminated JSONL line to `writer`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] on write failure.
+pub fn write_signal_line(writer: &mut dyn io::Write, line: &str) -> Result<(), RunnerError> {
+    writeln!(writer, "{line}").map_err(|err| RunnerError::Io {
         operation: "append watch signal log",
         detail: err.to_string(),
     })
 }
 
-fn create_dir_checked(path: &Path, operation: &'static str) -> Result<(), AppError> {
-    fs::create_dir_all(path).map_err(|err| AppError::Io { operation, detail: err.to_string() })
+fn create_dir_checked(path: &Path, operation: &'static str) -> Result<(), RunnerError> {
+    fs::create_dir_all(path).map_err(|err| RunnerError::Io { operation, detail: err.to_string() })
 }
 
 /// Parse a `babl-f` JSONL signal log from UTF-8 text and admit every line into
@@ -2263,11 +2363,11 @@ fn create_dir_checked(path: &Path, operation: &'static str) -> Result<(), AppErr
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] when any non-empty JSONL line fails fail-closed decoding
+/// Returns [`RunnerError`] when any non-empty JSONL line fails fail-closed decoding
 /// or [`SignalLog::admit`] refuses causal admission.
 pub fn parse_and_replay_signal_log(
     jsonl: &str,
-) -> Result<(Vec<SignalLogRecord>, SignalLog), AppError> {
+) -> Result<(Vec<SignalLogRecord>, SignalLog), RunnerError> {
     let mut records = Vec::new();
     let mut log = SignalLog::with_defaults();
     for (idx, line) in jsonl.lines().enumerate() {
@@ -2276,12 +2376,12 @@ pub fn parse_and_replay_signal_log(
             continue;
         }
         let record: SignalLogRecord =
-            serde_json::from_str(trimmed).map_err(|err| AppError::InvalidConfig {
+            serde_json::from_str(trimmed).map_err(|err| RunnerError::InvalidConfig {
                 field: "signal_log",
                 detail: format!("invalid signal log line {}: {err}", idx + 1),
             })?;
         drop(log.admit(record.event_id, record.event.clone()).map_err(|refusal| {
-            AppError::InvalidConfig {
+            RunnerError::InvalidConfig {
                 field: "signal_log",
                 detail: format!("signal log line {} refused by SignalLog: {refusal:?}", idx + 1),
             }
@@ -2297,60 +2397,89 @@ pub fn parse_and_replay_signal_log(
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Io`] on filesystem read failure or
-/// [`AppError::InvalidConfig`] when existing content fails fail-closed decoding
+/// Returns [`RunnerError::Io`] on filesystem read failure or
+/// [`RunnerError::InvalidConfig`] when existing content fails fail-closed decoding
 /// or causal admission.
-pub fn load_signal_log(path: &Path) -> Result<(Vec<SignalLogRecord>, SignalLog), AppError> {
+pub fn load_signal_log(path: &Path) -> Result<(Vec<SignalLogRecord>, SignalLog), RunnerError> {
     if !path.exists() {
         return Ok((Vec::new(), SignalLog::with_defaults()));
     }
-    let content = fs::read_to_string(path).map_err(|err| AppError::Io {
+    let content = fs::read_to_string(path).map_err(|err| RunnerError::Io {
         operation: "read watch signal log",
         detail: err.to_string(),
     })?;
     parse_and_replay_signal_log(&content)
 }
 
-pub(crate) fn write_signal_line_file(file: &mut File, line: &str) -> Result<(), AppError> {
+/// Write one newline-terminated JSONL line to `file`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] on write failure.
+pub fn write_signal_line_file(file: &mut File, line: &str) -> Result<(), RunnerError> {
     write_signal_line(file, line)
 }
 
-pub(crate) fn append_signal_line_with_io(
+/// Append one single-writer-locked JSONL line to `path` with injectable write and sync hooks.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if directory setup, file open, exclusive locking,
+/// writing, or syncing fails.
+pub fn append_signal_line_with_io(
     path: &Path,
     line: &str,
-    write_fn: fn(&mut File, &str) -> Result<(), AppError>,
+    write_fn: fn(&mut File, &str) -> Result<(), RunnerError>,
     sync_fn: fn(&File) -> io::Result<()>,
-) -> Result<(), AppError> {
+) -> Result<(), RunnerError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         create_dir_checked(parent, "create signal log parent directory")?;
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path).map_err(|err| {
-        AppError::Io { operation: "open watch signal log", detail: err.to_string() }
+    let file = OpenOptions::new().create(true).append(true).open(path).map_err(|err| {
+        RunnerError::Io { operation: "open watch signal log", detail: err.to_string() }
     })?;
-    write_fn(&mut file, line)?;
-    sync_fn(&file)
-        .map_err(|err| AppError::Io { operation: "sync watch signal log", detail: err.to_string() })
+    let mut lock = lock_exclusive_file(file, "lock watch signal log")?;
+    write_fn(lock.file_mut(), line)?;
+    sync_fn(lock.file()).map_err(|err| RunnerError::Io {
+        operation: "sync watch signal log",
+        detail: err.to_string(),
+    })
 }
 
-pub(crate) fn parse_watch_scratch_dir(raw: String) -> Result<WatchScratchDir, AppError> {
+/// Parse a validated [`WatchScratchDir`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when `raw` violates [`WatchScratchDir`] bounds.
+pub fn parse_watch_scratch_dir(raw: String) -> Result<WatchScratchDir, RunnerError> {
     WatchScratchDir::try_new(raw)
-        .map_err(|err| AppError::InvalidConfig { field: "scratch_dir", detail: err.to_string() })
+        .map_err(|err| RunnerError::InvalidConfig { field: "scratch_dir", detail: err.to_string() })
 }
 
-pub(crate) fn parse_signal_log_path(raw: String) -> Result<SignalLogPath, AppError> {
+/// Parse a validated [`SignalLogPath`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when `raw` violates [`SignalLogPath`] bounds.
+pub fn parse_signal_log_path(raw: String) -> Result<SignalLogPath, RunnerError> {
     SignalLogPath::try_new(raw)
-        .map_err(|err| AppError::InvalidConfig { field: "signal_log", detail: err.to_string() })
+        .map_err(|err| RunnerError::InvalidConfig { field: "signal_log", detail: err.to_string() })
 }
 
-pub(crate) fn parse_common_git_dir(raw: String) -> Result<CommonGitDir, AppError> {
+/// Parse a validated [`CommonGitDir`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when `raw` violates [`CommonGitDir`] bounds.
+pub fn parse_common_git_dir(raw: String) -> Result<CommonGitDir, RunnerError> {
     CommonGitDir::try_new(raw)
-        .map_err(|err| AppError::InvalidConfig { field: "signal_log", detail: err.to_string() })
+        .map_err(|err| RunnerError::InvalidConfig { field: "signal_log", detail: err.to_string() })
 }
 
 fn resolve_scratch_dir(
     options: &WatchOptions,
     temp_id: &dyn TempIdPort,
-) -> Result<WatchScratchDir, AppError> {
+) -> Result<WatchScratchDir, RunnerError> {
     if let Some(dir) = &options.scratch_dir {
         return Ok(dir.clone());
     }
@@ -2368,14 +2497,14 @@ fn resolve_scratch_dir(
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Io`] if Git fails to execute or exits non-zero, or
-/// [`AppError::InvalidConfig`] if the returned path is empty or violates
+/// Returns [`RunnerError::Io`] if Git fails to execute or exits non-zero, or
+/// [`RunnerError::InvalidConfig`] if the returned path is empty or violates
 /// [`CommonGitDir`] bounds.
 pub fn resolve_common_git_dir(
     runner: &mut dyn ProcessRunner,
     repo_path: &WatchRepoPath,
     timeout: CliTimeoutSecs,
-) -> Result<CommonGitDir, AppError> {
+) -> Result<CommonGitDir, RunnerError> {
     let stdout = run_git_command(
         runner,
         repo_path,
@@ -2392,13 +2521,13 @@ pub fn resolve_common_git_dir(
 ///
 /// # Errors
 ///
-/// Propagates [`AppError`] if common Git directory discovery fails or the
+/// Propagates [`RunnerError`] if common Git directory discovery fails or the
 /// resulting path violates [`SignalLogPath`] bounds.
 pub fn resolve_default_signal_log_path(
     runner: &mut dyn ProcessRunner,
     repo_path: &WatchRepoPath,
     timeout: CliTimeoutSecs,
-) -> Result<SignalLogPath, AppError> {
+) -> Result<SignalLogPath, RunnerError> {
     resolve_common_git_dir(runner, repo_path, timeout)?.default_signal_log_path()
 }
 
@@ -2407,27 +2536,32 @@ pub fn resolve_default_signal_log_path(
 ///
 /// # Errors
 ///
-/// Propagates [`AppError`] when `explicit` is `None` and durable default
+/// Propagates [`RunnerError`] when `explicit` is `None` and durable default
 /// resolution fails.
 pub fn resolve_signal_log_path(
     explicit: Option<&SignalLogPath>,
     runner: &mut dyn ProcessRunner,
     repo_path: &WatchRepoPath,
     timeout: CliTimeoutSecs,
-) -> Result<SignalLogPath, AppError> {
+) -> Result<SignalLogPath, RunnerError> {
     if let Some(path) = explicit {
         return Ok(path.clone());
     }
     resolve_default_signal_log_path(runner, repo_path, timeout)
 }
 
-pub(crate) fn run_git_command_with_program(
+/// Execute a Git command against `repo_path` with an explicit executable name via `runner`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if `program` is invalid, execution fails, or Git exits non-zero.
+pub fn run_git_command_with_program(
     runner: &mut dyn ProcessRunner,
     program: &str,
     repo_path: &WatchRepoPath,
     args: Vec<String>,
     timeout: CliTimeoutSecs,
-) -> Result<String, AppError> {
+) -> Result<String, RunnerError> {
     let mut full_args = Vec::with_capacity(args.len() + 2);
     full_args.push("-C".to_owned());
     full_args.push(repo_path.as_str().to_owned());
@@ -2435,10 +2569,10 @@ pub(crate) fn run_git_command_with_program(
     let spec = build_watch_command_spec(program, full_args, None)?;
     let output = runner
         .run_with_timeout(&spec, timeout)
-        .map_err(|err| AppError::Io { operation: "run git command", detail: err.to_string() })?;
+        .map_err(|err| RunnerError::Io { operation: "run git command", detail: err.to_string() })?;
     if !output.exit.is_success() {
         let stderr = output.stderr.trim_ascii();
-        return Err(AppError::Io {
+        return Err(RunnerError::Io {
             operation: "run git command",
             detail: format!("git exited with {}: {stderr}", output.exit),
         });
@@ -2451,7 +2585,7 @@ fn run_git_command(
     repo_path: &WatchRepoPath,
     args: Vec<String>,
     timeout: CliTimeoutSecs,
-) -> Result<String, AppError> {
+) -> Result<String, RunnerError> {
     run_git_command_with_program(runner, "git", repo_path, args, timeout)
 }
 
@@ -2460,7 +2594,7 @@ fn resolve_ref_commit_oid(
     repo_path: &WatchRepoPath,
     git_ref: &GitRefName,
     timeout: CliTimeoutSecs,
-) -> Result<GitOid, AppError> {
+) -> Result<GitOid, RunnerError> {
     let rev = format!("{}^{{commit}}", git_ref.as_str());
     let stdout = run_git_command(
         runner,
@@ -2468,7 +2602,7 @@ fn resolve_ref_commit_oid(
         vec!["rev-parse".to_owned(), "--verify".to_owned(), rev],
         timeout,
     )?;
-    GitOid::try_new(&stdout).map_err(|err| AppError::InvalidConfig {
+    GitOid::try_new(&stdout).map_err(|err| RunnerError::InvalidConfig {
         field: "git_ref",
         detail: format!("invalid commit OID from git rev-parse: {err}"),
     })
@@ -2503,12 +2637,12 @@ fn cleanup_stale_scratch_worktrees(
     repo_path: &WatchRepoPath,
     scratch_dir: &Path,
     timeout: CliTimeoutSecs,
-) -> Result<u32, AppError> {
+) -> Result<u32, RunnerError> {
     if !scratch_dir.exists() {
         create_dir_checked(scratch_dir, "create watch scratch directory")?;
         return Ok(0);
     }
-    let entries = fs::read_dir(scratch_dir).map_err(|err| AppError::Io {
+    let entries = fs::read_dir(scratch_dir).map_err(|err| RunnerError::Io {
         operation: "read watch scratch directory",
         detail: err.to_string(),
     })?;
@@ -2551,14 +2685,19 @@ fn cleanup_stale_scratch_worktrees(
     Ok(cleaned)
 }
 
-fn pin_detached_worktree(
+/// Pin an isolated detached Git worktree and paired Cargo target directory for `commit_oid`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if path validation, target directory creation, or `git worktree add` fails.
+pub fn pin_detached_worktree(
     runner: &mut dyn ProcessRunner,
     repo_path: &WatchRepoPath,
     scratch_dir: &Path,
     commit_oid: &GitOid,
     temp_id: &dyn TempIdPort,
     timeout: CliTimeoutSecs,
-) -> Result<PinnedCommitWorktree, AppError> {
+) -> Result<PinnedCommitWorktree, RunnerError> {
     let short_oid = &commit_oid.as_str()[..12];
     let suffix = format!("{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
     let worktree_path = scratch_dir.join(format!("{WATCH_WORKTREE_PREFIX}{suffix}"));
@@ -2640,7 +2779,9 @@ fn pass_command_args(
     }
 }
 
-pub(crate) fn format_pass_summary(
+/// Format a bounded single-line `sym watch` pass summary string.
+#[must_use]
+pub fn format_pass_summary(
     pass: WatchPassKind,
     outcome: WatchPassOutcome,
     commit_oid: &GitOid,
@@ -2741,11 +2882,16 @@ fn run_verification_pass(
     PassRunOutput { outcome, elapsed_ms, stdout, stderr, detail }
 }
 
+/// Assemble, validate, and durably append one `sym watch` [`SignalLogRecord`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if signal validation or locked JSONL append fails.
 #[expect(
     clippy::too_many_arguments,
     reason = "single internal helper assembling and appending one WatchLogFormatVersion::CURRENT SignalLogRecord"
 )]
-pub(crate) fn emit_signal_record_from_parts(
+pub fn emit_signal_record_from_parts(
     signal_log_path: &Path,
     last_seq: &mut u64,
     commit_oid: &GitOid,
@@ -2757,7 +2903,7 @@ pub(crate) fn emit_signal_record_from_parts(
     witness: Option<&ReproWitness>,
     seed_window: Option<SeedWindow>,
     coverage_reading: Option<DstCovReading>,
-) -> Result<EventId, AppError> {
+) -> Result<EventId, RunnerError> {
     let event_id = next_watch_event_id(*last_seq)?;
     let summary = parse_signal_summary(summary_raw)?;
     let causal_parents = build_causal_parents(parent_ids)?;
@@ -2808,7 +2954,7 @@ fn emit_pass_signal(
     witness: Option<&ReproWitness>,
     seed_window: Option<SeedWindow>,
     coverage_reading: Option<DstCovReading>,
-) -> Result<EventId, AppError> {
+) -> Result<EventId, RunnerError> {
     let summary_raw = format_pass_summary(pass, outcome, commit_oid, detail);
     emit_signal_record_from_parts(
         signal_log_path,
@@ -2825,7 +2971,9 @@ fn emit_pass_signal(
     )
 }
 
-pub(crate) fn plan_cycle_passes(
+/// Plan the ordered sequence of verification and exploration passes for one watch cycle.
+#[must_use]
+pub fn plan_cycle_passes(
     options: &WatchOptions,
     state: &CommitExplorationState,
 ) -> Vec<WatchPassKind> {
@@ -2864,18 +3012,30 @@ pub(crate) fn plan_cycle_passes(
     planned
 }
 
-pub(crate) struct PlannedPassSignal {
-    pub(crate) detail: Option<String>,
-    pub(crate) witness: Option<ReproWitness>,
-    pub(crate) linked_tags: Vec<RequirementTag>,
+/// One planned `sym watch` signal payload assembled from pass output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedPassSignal {
+    /// Optional single-line diagnostic detail suffix.
+    pub detail: Option<String>,
+    /// Optional structured [`ReproWitness`] attached to the observation.
+    pub witness: Option<ReproWitness>,
+    /// Linked Gherkin requirement tags for the signal.
+    pub linked_tags: Vec<RequirementTag>,
 }
 
-pub(crate) struct PassArtifacts {
-    pub(crate) signals: Vec<PlannedPassSignal>,
-    pub(crate) persisted_window: Option<SeedWindow>,
-    pub(crate) persisted_cov_reading: Option<DstCovReading>,
-    pub(crate) plateau_detected: bool,
-    pub(crate) surviving_mutant_detected: bool,
+/// Pure pass-artifact summary assembled from one completed watch verification pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassArtifacts {
+    /// Signals planned for emission into the watch signal log.
+    pub signals: Vec<PlannedPassSignal>,
+    /// Seed window persisted when a DST sweep advances the seed cursor.
+    pub persisted_window: Option<SeedWindow>,
+    /// Coverage reading persisted from a `dst-cov` probe.
+    pub persisted_cov_reading: Option<DstCovReading>,
+    /// Whether consecutive `dst-cov` probes detected a coverage plateau.
+    pub plateau_detected: bool,
+    /// Whether a `dst-mutants` probe detected a surviving mutant.
+    pub surviving_mutant_detected: bool,
 }
 
 fn format_failure_detail_with_artifact(
@@ -2889,11 +3049,12 @@ fn format_failure_detail_with_artifact(
     }
 }
 
+/// Purely assemble [`PassArtifacts`] from a completed watch pass with an explicit DST failure tag.
 #[expect(
     clippy::too_many_arguments,
     reason = "pure internal helper assembling pass signals, witnesses, and cursor updates without performing filesystem I/O"
 )]
-pub(crate) fn collect_pass_artifacts_with_tag(
+pub fn collect_pass_artifacts_with_tag(
     pass: WatchPassKind,
     outcome: WatchPassOutcome,
     active_window: Option<SeedWindow>,
@@ -3016,7 +3177,7 @@ fn record_cycle_budget_timeout(
     budget_ms: u32,
     commit_state: &mut CommitExplorationState,
     out: &mut CommitPassesOutcome,
-) -> Result<(), AppError> {
+) -> Result<(), RunnerError> {
     let detail = format!("exceeded cycle window budget of {budget_ms}ms");
     let id = emit_pass_signal(
         log_path,
@@ -3060,7 +3221,7 @@ fn finalize_executed_pass(
     prior_pass_event: &mut Option<EventId>,
     commit_state: &mut CommitExplorationState,
     out: &mut CommitPassesOutcome,
-) -> Result<(), AppError> {
+) -> Result<(), RunnerError> {
     let outcome = run_output.outcome;
     let mut persisted_window = None;
     let event_id = if outcome.emits_signal() {
@@ -3163,7 +3324,7 @@ fn run_commit_passes(
     log_path: &Path,
     last_seq: &mut u64,
     interrupt: &AtomicBool,
-) -> Result<CommitPassesOutcome, AppError> {
+) -> Result<CommitPassesOutcome, RunnerError> {
     let cycle_started = clock.now();
     let mut out = CommitPassesOutcome {
         completed: true,
@@ -3269,7 +3430,7 @@ fn run_commit_passes(
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] when resolving scratch/log paths, loading an existing
+/// Returns [`RunnerError`] when resolving scratch/log paths, loading an existing
 /// signal log, resolving the watched Git ref, pinning a detached worktree, or
 /// appending to the `babl-f` JSONL signal log fails.
 pub fn execute_watch_with_ports<R, Clk, T, W>(
@@ -3279,7 +3440,7 @@ pub fn execute_watch_with_ports<R, Clk, T, W>(
     temp_id: &T,
     drain_wait: &W,
     interrupt: &AtomicBool,
-) -> Result<WatchReport, AppError>
+) -> Result<WatchReport, RunnerError>
 where
     R: ProcessRunner,
     Clk: ClockPort + ?Sized,
@@ -3393,7 +3554,7 @@ fn run_watch_loop(
     interrupt: &AtomicBool,
     build_cache: &mut CommitBuildCache,
     acc: &mut WatchRunAccum,
-) -> Result<WatchStopReason, AppError> {
+) -> Result<WatchStopReason, RunnerError> {
     loop {
         if interrupt.load(Ordering::Acquire) {
             return Ok(WatchStopReason::Interrupted);
@@ -3474,7 +3635,12 @@ fn run_watch_loop(
     }
 }
 
-pub(crate) fn execute_watch_dyn_with_cargo(
+/// Execute the `sym watch` polling loop with an explicitly injected `cargo_bin` executable name.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if setup, Git discovery, pass persistence, or cleanup fails.
+pub fn execute_watch_dyn_with_cargo(
     options: &WatchOptions,
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
@@ -3482,9 +3648,9 @@ pub(crate) fn execute_watch_dyn_with_cargo(
     drain_wait: &dyn DrainWaitPort,
     interrupt: &AtomicBool,
     cargo_bin: &str,
-) -> Result<WatchReport, AppError> {
+) -> Result<WatchReport, RunnerError> {
     let cargo_program = ProgramName::try_new(cargo_bin.to_owned()).map_err(|err| {
-        AppError::InvalidConfig { field: "watch_command", detail: err.to_string() }
+        RunnerError::InvalidConfig { field: "watch_command", detail: err.to_string() }
     })?;
     let scratch_dir = resolve_scratch_dir(options, temp_id)?;
     let signal_log_path = resolve_signal_log_path(
@@ -3538,14 +3704,19 @@ pub(crate) fn execute_watch_dyn_with_cargo(
     Ok(acc.into_report(options, scratch_dir, signal_log_path, stop_reason))
 }
 
-pub(crate) fn execute_watch_dyn(
+/// Execute the `sym watch` polling loop using object-safe injected port references.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if setup, Git discovery, pass persistence, or cleanup fails.
+pub fn execute_watch_dyn(
     options: &WatchOptions,
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
     drain_wait: &dyn DrainWaitPort,
     interrupt: &AtomicBool,
-) -> Result<WatchReport, AppError> {
+) -> Result<WatchReport, RunnerError> {
     execute_watch_dyn_with_cargo(options, runner, clock, temp_id, drain_wait, interrupt, "cargo")
 }
 

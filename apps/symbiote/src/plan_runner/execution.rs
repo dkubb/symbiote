@@ -744,7 +744,7 @@ pub(super) struct TelemetryEmissionTracker {
 impl TelemetryEmissionTracker {
     pub(super) fn for_state_dir(state_dir: Option<&Path>) -> Self {
         let signal_emitter = crate::telemetry::resolve_telemetry_commit_oid(state_dir).map(|oid| {
-            crate::telemetry::RunPlanTelemetryEmitter::for_state_dir(
+            crate::telemetry::for_state_dir_telemetry_emitter(
                 state_dir,
                 oid,
                 crate::telemetry::TelemetryBudget::default(),
@@ -782,7 +782,9 @@ impl TelemetryEmissionTracker {
                 let _ = self.last_emitted.insert(snapshot.job_id, current);
                 let event = WorkerTelemetryEvent::from_worker_progress(snapshot);
                 let _ = self.signal_emitter.as_mut().map(|emitter| {
-                    emitter.observe_worker_telemetry(&event);
+                    emitter.observe_job_telemetry(crate::telemetry::worker_telemetry_to_sample(
+                        &event,
+                    ));
                 });
                 progress(&format_worker_telemetry_ndjson(&event));
             }
@@ -801,7 +803,9 @@ impl TelemetryEmissionTracker {
             if (snapshot.elapsed_ms > 0 || prior.is_some()) && prior != Some(current) {
                 let event = WorkerTelemetryEvent::from_worker_progress(snapshot);
                 let _ = self.signal_emitter.as_mut().map(|emitter| {
-                    emitter.observe_worker_telemetry(&event);
+                    emitter.observe_job_telemetry(crate::telemetry::worker_telemetry_to_sample(
+                        &event,
+                    ));
                 });
                 progress(&format_worker_telemetry_ndjson(&event));
             }

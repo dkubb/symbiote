@@ -31,27 +31,22 @@ use symbiote_sim::SimSeed;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::int;
 
-use crate::babl_f::{
-    BablFCommand, BablFDecideOptions, BablFProposeOptions, BablFRecordMode, BablFReportOptions,
-    BablFTradeOffInput, parse_event_id_arg, parse_human_verdict_arg,
-};
-use crate::backtest::{
-    BablFBacktestOptions, DEFAULT_BACKTEST_REPO, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
+use symbiote_babl_runner::{
+    BablFBacktestOptions, BablFCommand, BablFDecideOptions, BablFProposeOptions, BablFRecordMode,
+    BablFReportOptions, BablFTradeOffInput, DEFAULT_BACKTEST_REPO, DEFAULT_BACKTEST_TIMEOUT_SECS,
+    DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
+    DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DraftBranchName, GitRefName,
+    PackManifestPath, PreferencesPath, ReviewOptions, RevisionRange,
+    SignalLogPath as ReviewSignalLogPath, SignalLogPath as WatchSignalLogPath, WatchCycleLimit,
+    WatchExplorationMode, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
+    WatchProbeCadence, WatchRepoPath, WatchScratchDir, WatchWindowBudgetMs,
     parse_autofix_tool_kind_arg, parse_burndown_mode_arg, parse_candidate_detector_kind_arg,
+    parse_event_id_arg, parse_human_verdict_arg,
 };
+pub use symbiote_babl_runner::{OutputFormat, PlanPath, PollIntervalMs, SeedCount};
+
 use crate::plan_runner::{
     GateCliConfig, GateCommandLine, GateSpecPath, GateSpecSource, MAX_GATE_COMMANDS,
-};
-use crate::review::{
-    PackManifestPath, PreferencesPath, ReviewOptions, RevisionRange,
-    SignalLogPath as ReviewSignalLogPath,
-};
-use crate::watch::{
-    DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
-    DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, GitRefName,
-    SignalLogPath as WatchSignalLogPath, WatchCycleLimit, WatchExplorationMode, WatchMaxCycles,
-    WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchProbeCadence, WatchRepoPath,
-    WatchScratchDir, WatchWindowBudgetMs,
 };
 
 verin::verus! {
@@ -274,11 +269,6 @@ verin::verus! {
     }
 }
 
-/// Validated non-empty path to a `dag-chart` `plan.yaml` file (`1..=4096` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PlanPath(String);
-
 /// Validated non-empty path to a durable `Session` state directory (`1..=4096` printable bytes).
 #[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -356,19 +346,6 @@ pub enum ExecutionMode {
     DryRun,
 }
 
-/// Bounded sleep duration in milliseconds between `TickKind::Blocked` polls (`1..=60_000`).
-///
-/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
-/// `Option<PollIntervalMs>` carries zero size overhead.
-#[verin::domain(1..=60_000)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PollIntervalMs(NonZeroU16);
-
-const _: () = assert!(
-    core::mem::size_of::<Option<PollIntervalMs>>() == core::mem::size_of::<PollIntervalMs>()
-);
-const _: () = assert!(core::mem::size_of::<PollIntervalMs>() == core::mem::size_of::<u16>());
-
 /// Bounded consecutive `TickKind::Blocked` poll budget before timing out (`1..=172_800`).
 ///
 /// Backed by [`NonZeroU32`] so `0` is unrepresentable in layout and
@@ -401,18 +378,6 @@ pub enum ReconcileTarget {
     All,
 }
 
-/// Bounded count of consecutive seeds executed by `dst` (`1..=100_000`).
-///
-/// Backed by [`NonZeroU32`] so `0` is unrepresentable in layout and
-/// `Option<SeedCount>` carries zero size overhead.
-#[verin::domain(1..=100_000)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SeedCount(NonZeroU32);
-
-const _: () =
-    assert!(core::mem::size_of::<Option<SeedCount>>() == core::mem::size_of::<SeedCount>());
-const _: () = assert!(core::mem::size_of::<SeedCount>() == core::mem::size_of::<u32>());
-
 /// Bounded maximum `Coordinator::tick` limit for a live `Session` (`1..=10_000`).
 ///
 /// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
@@ -425,30 +390,6 @@ const _: () = assert!(core::mem::size_of::<Option<MaxTicks>>() == core::mem::siz
 const _: () = assert!(core::mem::size_of::<MaxTicks>() == core::mem::size_of::<u16>());
 
 verin::verus! {
-    impl PollIntervalMs {
-        /// Return the underlying poll interval in milliseconds as `u16` (`1..=60_000`).
-        #[inline]
-        #[must_use]
-        pub const fn as_u16(self) -> (out: u16)
-            ensures
-                out == self@,
-                1 <= out && out <= 60_000,
-        {
-            self.as_inner().get()
-        }
-
-        /// Return the underlying poll interval in milliseconds widened to `u64` (`1..=60_000`).
-        #[inline]
-        #[must_use]
-        pub const fn as_u64(self) -> (out: u64)
-            ensures
-                out == self@,
-                1 <= out && out <= 60_000,
-        {
-            self.as_u16() as u64
-        }
-    }
-
     impl MaxBlockedPolls {
         /// Return the underlying consecutive blocked-poll limit as `u32` (`1..=172_800`).
         #[inline]
@@ -470,30 +411,6 @@ verin::verus! {
                 1 <= out && out <= MAX_BLOCKED_POLLS,
         {
             self.as_u32() as usize
-        }
-    }
-
-    impl SeedCount {
-        /// Return the underlying DST seed count as `u32` (`1..=100_000`).
-        #[inline]
-        #[must_use]
-        pub const fn as_u32(self) -> (out: u32)
-            ensures
-                out == self@,
-                1 <= out && out <= 100_000,
-        {
-            self.as_inner().get()
-        }
-
-        /// Return the underlying DST seed count widened to `u64` (`1..=100_000`).
-        #[inline]
-        #[must_use]
-        pub const fn as_u64(self) -> (out: u64)
-            ensures
-                out == self@,
-                1 <= out && out <= 100_000,
-        {
-            self.as_u32() as u64
         }
     }
 
@@ -545,18 +462,6 @@ verin::verus! {
 #[verin::domain(normalize(trim_ascii), bytes(1..=4096))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GoalText(String);
-
-/// Closed set selecting human-readable text or structured JSON CLI output.
-#[verin::closed_set]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum OutputFormat {
-    /// Human-readable plain text summary output.
-    #[verin(wire = "text")]
-    Text,
-    /// Pretty-printed structured JSON output.
-    #[verin(wire = "json")]
-    Json,
-}
 
 /// Closed set selecting clean or chaos fault injection for `demo`.
 #[verin::closed_set]

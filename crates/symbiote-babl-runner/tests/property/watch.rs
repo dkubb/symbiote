@@ -25,7 +25,9 @@ use symbiote_runtime::{
 };
 use verin::Predicate as _;
 
-use super::{
+use symbiote_babl_runner::error::RunnerError;
+use symbiote_babl_runner::types::{OutputFormat, PollIntervalMs, SeedCount};
+use symbiote_babl_runner::watch::{
     CommitBuildCache, CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
     DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading, DstCovReadingError, DstFailureScope,
@@ -56,7 +58,6 @@ use super::{
     resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
     write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
 };
-use crate::cli::{OutputFormat, PollIntervalMs, SeedCount};
 
 const OID_1: &str = "0123456789abcdef0123456789abcdef01234567";
 const OID_2: &str = "fedcba9876543210fedcba9876543210fedcba98";
@@ -691,8 +692,8 @@ proptest! {
         prop_assert!(extract_mutant_crate_name_with_fallback("crates/symbiote-babl", "").is_some());
         prop_assert!(extract_mutant_crate_name_with_fallback("crates/BAD/src/x.rs", "").is_none());
 
-        let cont_v1 = include_str!("../fixtures/watch_continuous_signal_log_v1.jsonl");
-        let cont_v2 = include_str!("../fixtures/watch_continuous_signal_log_v2.jsonl");
+        let cont_v1 = include_str!("../../../../apps/symbiote/tests/fixtures/watch_continuous_signal_log_v1.jsonl");
+        let cont_v2 = include_str!("../../../../apps/symbiote/tests/fixtures/watch_continuous_signal_log_v2.jsonl");
         if let Ok((recs, _)) = parse_and_replay_signal_log(cont_v1) {
             drop(rehydrate_commit_states(&recs));
             let rev: Vec<SignalLogRecord> = recs.into_iter().rev().collect();
@@ -732,7 +733,7 @@ proptest! {
             &sync_file,
             "{}",
             |_, _| {
-                Err(crate::session::AppError::Io {
+                Err(RunnerError::Io {
                     operation: "write",
                     detail: "fail".to_owned(),
                 })
@@ -751,6 +752,21 @@ proptest! {
             append_signal_line_with_io(&sync_file, "{}", write_signal_line_file, |_| Ok(()))
                 .is_ok();
         prop_assert!(sync_ok);
+        if let Ok(lf) =
+            fs::OpenOptions::new().create(true).read(true).append(true).open(&sync_file)
+            && let Ok(held) =
+                symbiote_babl_runner::lock_exclusive_file(lf, "hold prop watch lock")
+        {
+            let locked_err = append_signal_line_with_io(
+                &sync_file,
+                "{}",
+                write_signal_line_file,
+                |_| Ok(()),
+            )
+            .is_err();
+            prop_assert!(locked_err);
+            drop(held);
+        }
         drop(fs::remove_dir_all(&dir));
     }
 
@@ -788,7 +804,7 @@ proptest! {
                 drop(fs::write(scratch.join("other.txt"), "ok"));
                 let durable_dir = common_git.join(WATCH_SIGNAL_LOG_DIR_NAME);
                 drop(fs::create_dir_all(&durable_dir));
-                if let Some(first) = include_str!("../fixtures/watch_signal_log_v1.jsonl").lines().next() {
+                if let Some(first) = include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl").lines().next() {
                     let foreign = first.replacen("\"producer\":7", "\"producer\":1", 1);
                     drop(fs::write(
                         durable_dir.join(WATCH_SIGNAL_LOG_FILE_NAME),
@@ -1121,10 +1137,10 @@ proptest! {
                     let pt = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
                     let target_file = scratch.join(format!("{WATCH_TARGET_PREFIX}{}-1-1", &OID_1[..12]));
                     drop(fs::write(&target_file, "x"));
-                    prop_assert!(super::pin_detached_worktree(&mut runner, &repo, &scratch, &oid, &pt, CliTimeoutSecs::const_new::<5>()).is_err());
+                    prop_assert!(symbiote_babl_runner::watch::pin_detached_worktree(&mut runner, &repo, &scratch, &oid, &pt, CliTimeoutSecs::const_new::<5>()).is_err());
                     drop(fs::remove_file(&target_file));
-                    prop_assert!(super::pin_detached_worktree(&mut runner, &repo, &PathBuf::from("a".repeat(4070)), &oid, &pt, CliTimeoutSecs::const_new::<5>()).is_err());
-                    prop_assert!(super::pin_detached_worktree(&mut runner, &repo, &PathBuf::from("a".repeat(4060)), &oid, &pt, CliTimeoutSecs::const_new::<5>()).is_err());
+                    prop_assert!(symbiote_babl_runner::watch::pin_detached_worktree(&mut runner, &repo, &PathBuf::from("a".repeat(4070)), &oid, &pt, CliTimeoutSecs::const_new::<5>()).is_err());
+                    prop_assert!(symbiote_babl_runner::watch::pin_detached_worktree(&mut runner, &repo, &PathBuf::from("a".repeat(4060)), &oid, &pt, CliTimeoutSecs::const_new::<5>()).is_err());
                 }
                 let mut o_log = opts;
                 o_log.signal_log_path = SignalLogPath::try_new(blocker.join("s.jsonl").to_string_lossy().into_owned()).ok();
@@ -1378,7 +1394,7 @@ proptest! {
             b"wf",
             MAX_WATCH_PASS_OUTPUT_BYTES,
             ArtifactDigest::sha256_from_bytes,
-            |_, _| Err(crate::session::AppError::Io { operation: "w", detail: "fail".to_owned() }),
+            |_, _| Err(RunnerError::Io { operation: "w", detail: "fail".to_owned() }),
             |_| Ok(()),
         )
         .is_err();
@@ -1594,12 +1610,12 @@ proptest! {
             runner.push_wt_add();
             let first = cache
                 .ensure_for_commit(&mut runner, &repo, &scratch, &oid1, &temp_id, t5)
-                .map(|(p, c)| (p.worktree_path.clone(), p.target_path.clone(), c));
+                .map(|(p, c)| (p.worktree_path().to_path_buf(), p.target_path().to_path_buf(), c));
             prop_assert!(first.is_ok());
 
             let reused = cache
                 .ensure_for_commit(&mut runner, &repo, &scratch, &oid1, &temp_id, t5)
-                .map(|(p, c)| (p.worktree_path.clone(), p.target_path.clone(), c));
+                .map(|(p, c)| (p.worktree_path().to_path_buf(), p.target_path().to_path_buf(), c));
             prop_assert_eq!(reused, first);
 
             runner.push_ok("");
@@ -1607,7 +1623,7 @@ proptest! {
             runner.push_wt_add();
             let replaced = cache
                 .ensure_for_commit(&mut runner, &repo, &scratch, &oid2, &temp_id, t5)
-                .map(|(p, c)| (p.worktree_path.clone(), p.target_path.clone(), c));
+                .map(|(p, c)| (p.worktree_path().to_path_buf(), p.target_path().to_path_buf(), c));
             prop_assert!(replaced.as_ref().is_ok_and(|(_, _, cleaned)| *cleaned));
             prop_assert!(cache.clear(&mut runner, &repo, t5));
             prop_assert!(!cache.clear(&mut runner, &repo, t5));

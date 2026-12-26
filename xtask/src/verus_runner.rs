@@ -66,12 +66,12 @@ pub(crate) struct VerusObligationFloor {
 }
 
 /// Checked-in per-package Verus verified-obligation minimum floors across all
-/// 15 verified packages (`crates/*`, `apps/symbiote`, and `xtask`).
+/// 16 verified packages (`crates/*`, `apps/symbiote`, and `xtask`).
 ///
 /// Enforced as `verified >= floor` so parallel additions pass cleanly while
 /// proof deletions or regressions fail `cargo xtask verus` closed.
 pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
-    VerusObligationFloor { package: "symbiote", min_verified: 1103, routing_min_verified: None },
+    VerusObligationFloor { package: "symbiote", min_verified: 582, routing_min_verified: None },
     VerusObligationFloor {
         package: "symbiote-adapter-cli",
         min_verified: 678,
@@ -90,6 +90,11 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     VerusObligationFloor {
         package: "symbiote-babl",
         min_verified: 507,
+        routing_min_verified: None,
+    },
+    VerusObligationFloor {
+        package: "symbiote-babl-runner",
+        min_verified: 521,
         routing_min_verified: None,
     },
     VerusObligationFloor {
@@ -513,7 +518,7 @@ pub(crate) struct VerusPackage {
 /// behind `not(feature = ...)`), and `cargo xtask ci` already type-checks each
 /// optional feature individually via isolated library checks. Running only the
 /// largest declared combination verifies an equal or strictly larger set of
-/// obligations per crate in one pass (15 Verus packages, one pass each).
+/// obligations per crate in one pass (16 Verus packages, one pass each).
 pub(crate) fn plan_verus_feature_sets(pkg: &VerusPackage) -> Vec<&'static str> {
     let features = match (pkg.has_serde, pkg.has_schemars, pkg.has_routing) {
         (false, false, false) => "verus",

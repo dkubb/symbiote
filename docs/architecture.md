@@ -59,9 +59,10 @@ flowchart TB
     pcontract["symbiote-provider-contract"]
   end
 
-  subgraph T3["Tier 3: Provider Adapters"]
+  subgraph T3["Tier 3: Provider Adapters and Wave B/C Orchestration"]
     acli["symbiote-adapter-cli"]
     allm["symbiote-adapter-llm"]
+    babl_runner["symbiote-babl-runner"]
   end
 
   subgraph T4["Tier 4: Deterministic Simulation Harness"]
@@ -104,6 +105,12 @@ flowchart TB
   allm --> runtime
   allm --> pcontract
   allm -. "narrow curl ProcessRunner debt" .-> acli
+  babl_runner --> elog
+  babl_runner --> ctx
+  babl_runner --> babl
+  babl_runner --> kernel
+  babl_runner --> runtime
+  babl_runner --> acli
   sim --> petri
   sim --> elog
   sim --> ctx
@@ -115,6 +122,7 @@ flowchart TB
   sim --> runtime
   sim --> acli
   sim --> allm
+  sim --> babl_runner
   app --> petri
   app --> elog
   app --> ctx
@@ -126,6 +134,7 @@ flowchart TB
   app --> runtime
   app --> acli
   app --> allm
+  app --> babl_runner
   app --> sim
 ```
 
@@ -140,9 +149,12 @@ exceptions:
     `symbiote-kernel` (Tier 1c read-only capacity policy over Tier 1b
     `ExecutionView`), `symbiote-runtime` -> `symbiote-babl` (Tier 2a runtime
     `EventLogSoftLimitObserver` and durable `babl-f` JSONL signal log over Tier
-    2 pure causal signal schema), and `symbiote-provider-contract` ->
+    2 pure causal signal schema), `symbiote-provider-contract` ->
     `symbiote-runtime` (Tier 2b shared provider wire DTOs and prompt rendering
-    over Tier 2a `DispatchedJob` and `ExpansionProposal`).
+    over Tier 2a `DispatchedJob` and `ExpansionProposal`), and
+    `symbiote-babl-runner` -> `symbiote-adapter-cli` (Tier 3 Wave B/C
+    orchestration workflows parameterized over Tier 3 `ProcessRunner` and
+    `ChildEnvPolicy`).
 - **Tracked lateral debt allowlist:** `symbiote-adapter-llm` ->
     `symbiote-adapter-cli` (narrowed solely to `CurlHttpTransport`'s
     `ProcessRunner`/`ChildEnvPolicy` seam after
@@ -246,7 +258,7 @@ exceptions:
     bounded `PromptText` (`MAX_PROMPT_BYTES`), and re-exported canonical
     `ModelName` from `symbiote-atlas`.
 
-### Tier 3 — Provider Adapters
+### Tier 3 — Provider Adapters and Wave B/C Orchestration
 
 - **`symbiote-adapter-cli`:** Local CLI provider adapter driving `agy` and
     `codex` subprocesses as `WorkerPort` implementations (`CliWorkerPort`,
@@ -263,6 +275,16 @@ exceptions:
     dependency on `symbiote-adapter-cli` for `CurlHttpTransport`'s
     `ProcessRunner`/`ChildEnvPolicy` seam until `T-EFF-NATIVE-PROVIDERS`
     replaces `curl` with native HTTP.
+- **`symbiote-babl-runner`:** Wave B/C orchestration workflows extracted out of
+    Tier 5 `apps/symbiote` behind injectable ports (`SignalLogStore`,
+    `ClockPort`, `ProcessRunner`, `TempIdPort`, `DrainWaitPort`): detached-
+    worktree `watch` verification, pluggable cross-review pack loading and
+    signal recording (`review`), `babl-f` report/propose/decide workflows
+    (`babl_f`), historical detector backtesting (`backtest`), and operational
+    telemetry recording (`telemetry`). Extracted to Tier 3 so Tier 4
+    `symbiote-sim` can directly simulate these workflows in-memory against
+    `SimSignalLogStore` while Tier 5 `apps/symbiote` remains a thin composition
+    root.
 
 ### Tier 4 — Deterministic Simulation Harness
 
@@ -277,16 +299,14 @@ exceptions:
 
 - **`apps/symbiote` (package `symbiote`, binaries `sym` and `symbiote`):**
     Composition root and CLI/session policy layer wiring concrete adapters,
-    durable persistence, and simulation commands into `Coordinator`. In addition
-    to fail-closed `verin`-validated CLI argument parsing (`cli.rs`) and output
-    formatting (`format.rs`), `apps/symbiote` currently hosts substantial
-    operational session policy: plan compilation, capability routing,
-    `plan_bindings.json` persistence, budget/poll halting, and resumable
-    concurrent execution (`plan_runner.rs`); lock-free read-only `Session`
-    disposition inspection (`status.rs`); offline operator-attested `InDoubt`
-    reconciliation (`reconcile.rs`); detached-worktree background watch
-    verification emitting `symbiote-babl` `SignalEvent`s (`watch.rs`); and
-    starter catalog/session orchestration (`session.rs`).
+    durable persistence (`FileSignalLogStore`, `SessionPersistence`),
+    `symbiote-babl-runner` workflows, and simulation commands into
+    `Coordinator`. Hosts fail-closed `verin`-validated CLI argument parsing
+    (`cli`), output formatting (`format.rs`), durable plan compilation and
+    resumable concurrent execution (`plan_runner.rs`), lock-free read-only
+    `Session` disposition inspection (`status.rs`), offline operator-attested
+    `InDoubt` reconciliation (`reconcile.rs`), and starter catalog/session
+    orchestration (`session.rs`).
 
 ## 4. Injectable Port and Domain Trait Inventory
 

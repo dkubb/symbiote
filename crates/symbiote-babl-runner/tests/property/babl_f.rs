@@ -14,25 +14,26 @@ use symbiote_babl::{
 };
 use symbiote_event_log::{EventCapacity, EventId};
 use symbiote_runtime::{
-    BablSignalLogRecord, FALLBACK_COMMIT_OID_HEX, ManualClock, ManualTempIdPort,
-    encode_babl_signal_record,
+    BablSignalLogRecord, FALLBACK_COMMIT_OID_HEX, InMemorySignalLogStore, ManualClock,
+    ManualTempIdPort, SignalLogStore as _, encode_babl_signal_record,
 };
 use verin::ClosedSet as _;
 
-use super::{
+use symbiote_babl_runner::babl_f::{
     BABLF_BACKTEST_PRODUCER_ID, BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID,
     BABLF_HUMAN_RULING_PRODUCER_ID, BABLF_PROPOSAL_PRODUCER_ID, BablFCommand, BablFDecideOptions,
     BablFOutput, BablFPreferenceCounts, BablFProposeOptions, BablFRecordMode, BablFReportOptions,
     BablFSubcommand, BablFTradeOffInput, ProducerHeads, admit_and_encode_proposal_event,
     append_line_durably, decode_babl_f_signal_log_str, decode_signal_line, execute_babl_f_decide,
-    execute_babl_f_propose, execute_babl_f_propose_with_fallback, execute_babl_f_report,
+    execute_babl_f_decide_with_store, execute_babl_f_propose, execute_babl_f_propose_with_fallback,
+    execute_babl_f_propose_with_store, execute_babl_f_report, execute_babl_f_report_with_store,
     execute_babl_f_with_ports, next_producer_event_id, parse_babl_f_preferences_markdown,
     parse_event_id_arg, parse_human_verdict_arg, resolve_propose_commit_oid,
 };
-use crate::backtest::{BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS};
-use crate::cli::OutputFormat;
-use crate::review::{PreferencesPath, SignalLogPath};
-use crate::watch::{
+use symbiote_babl_runner::backtest::{BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS};
+use symbiote_babl_runner::review::{PreferencesPath, SignalLogPath};
+use symbiote_babl_runner::types::OutputFormat;
+use symbiote_babl_runner::watch::{
     DEFAULT_WATCH_REPO, SignalLogRecord as WatchSignalLogRecord, WATCH_SIGNAL_LOG_DIR_NAME,
     WATCH_SIGNAL_LOG_FILE_NAME, WatchLogFormatVersion, WatchRepoPath, WatchScratchDir,
 };
@@ -45,6 +46,48 @@ fn fresh_prop_dir(prefix: &str) -> std::path::PathBuf {
     drop(fs::remove_dir_all(&dir));
     drop(fs::create_dir_all(&dir));
     dir
+}
+
+#[derive(Debug)]
+struct PropFaultStore {
+    inner: InMemorySignalLogStore,
+    zero_seq: bool,
+    fail_append: bool,
+}
+
+impl symbiote_runtime::SignalLogStore for PropFaultStore {
+    fn signal_log(&self) -> &SignalLog {
+        self.inner.signal_log()
+    }
+    fn next_seq_for(&self, producer: u16) -> u64 {
+        if self.zero_seq { 0 } else { self.inner.next_seq_for(producer) }
+    }
+    fn last_event_for(&self, producer: u16) -> Option<EventId> {
+        self.inner.last_event_for(producer)
+    }
+    fn tail_health(&self) -> symbiote_runtime::LogTailHealth {
+        self.inner.tail_health()
+    }
+    fn append_event(
+        &mut self,
+        id: EventId,
+        event: SignalEvent,
+    ) -> Result<symbiote_event_log::Accepted<SignalEvent>, symbiote_runtime::BablSignalLogError>
+    {
+        if self.fail_append {
+            Err(symbiote_runtime::BablSignalLogError::LockHeld)
+        } else {
+            self.inner.append_event(id, event)
+        }
+    }
+    fn append_next(
+        &mut self,
+        producer: u16,
+        event: SignalEvent,
+    ) -> Result<symbiote_event_log::Accepted<SignalEvent>, symbiote_runtime::BablSignalLogError>
+    {
+        self.inner.append_next(producer, event)
+    }
 }
 
 fn prop_oid() -> Option<GitOid> {
@@ -840,6 +883,19 @@ mod babl_f_props {
                     }
                     let empty_append_err = append_line_durably(std::path::Path::new(""), "{}").is_err();
                     prop_assert!(empty_append_err);
+                    let locked_p = dir.join("locked.jsonl");
+                    if let Ok(lf) = fs::OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .append(true)
+                        .open(&locked_p)
+                        && let Ok(held) =
+                            symbiote_babl_runner::lock_exclusive_file(lf, "hold prop babl_f lock")
+                    {
+                        let locked_err = append_line_durably(&locked_p, "{}").is_err();
+                        prop_assert!(locked_err);
+                        drop(held);
+                    }
                     let blocker = dir.join("blocker");
                     drop(fs::write(&blocker, "x"));
                     let child_append_err = append_line_durably(&blocker.join("child.jsonl"), "{}").is_err();
@@ -853,6 +909,215 @@ mod babl_f_props {
                     prop_assert!(fail_sync.is_err());
                 }
                 drop(fs::remove_dir_all(&dir));
+
+                // Exercise SignalLogStore-injected babl-f entry points cleanly in property suite.
+                if let (
+                    Some(ev1),
+                    Some(ev2),
+                    Ok(vpath),
+                    Ok(repo_p),
+                    Ok(rat),
+                    Ok(r_win),
+                    Ok(r_yield),
+                    Ok(why),
+                    Ok(ctx),
+                ) = (
+                    prop_obs(
+                        SignalSource::DstSweep,
+                        WorkStratum::L2,
+                        "prop store obs 1",
+                        Some(PreventionLayer::Evaluation),
+                    ),
+                    prop_obs(
+                        SignalSource::DstSweep,
+                        WorkStratum::L2,
+                        "prop store obs 2",
+                        Some(PreventionLayer::Evaluation),
+                    ),
+                    SignalLogPath::try_new("sim://prop_babl.jsonl".to_owned()),
+                    WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()),
+                    RationaleText::try_new("prop accept".to_owned()),
+                    RuleId::try_new("rule-a".to_owned()),
+                    RuleId::try_new("rule-b".to_owned()),
+                    RationaleText::try_new("why".to_owned()),
+                    RationaleText::try_new("ctx".to_owned()),
+                ) {
+                    let mut store = InMemorySignalLogStore::new();
+                    if let Ok(acc1) = store.append_next(10, ev1.clone()) {
+                        drop(store.append_next(10, ev2.clone()));
+                        let rep = execute_babl_f_report_with_store(&store, &[], vpath.clone());
+                        prop_assert_eq!(rep.report.total_events, 2);
+                        prop_assert!(
+                            execute_babl_f_propose_with_store(
+                                &mut store,
+                                &[],
+                                vpath.clone(),
+                                None,
+                                BablFRecordMode::DryRun,
+                            )
+                            .is_ok()
+                        );
+                        if let Ok(rec) = execute_babl_f_propose_with_store(
+                            &mut store,
+                            &[],
+                            vpath.clone(),
+                            None,
+                            BablFRecordMode::AppendToLog,
+                        ) && let Some(&prop_id) = rec.recorded_event_ids.first()
+                        {
+                            prop_assert!(
+                                execute_babl_f_propose_with_store(
+                                    &mut store,
+                                    &[],
+                                    vpath.clone(),
+                                    None,
+                                    BablFRecordMode::AppendToLog,
+                                )
+                                .is_ok()
+                            );
+                            let mut opts = BablFDecideOptions {
+                                repo_path: repo_p,
+                                signal_log: Some(vpath.clone()),
+                                target_event: prop_id,
+                                verdict: HumanVerdict::Accepted,
+                                rationale: rat,
+                                preferences: None,
+                                commit_oid: None,
+                                supersedes_rule: None,
+                                trade_off: Some(BablFTradeOffInput {
+                                    winning_rule: r_win.clone(),
+                                    yielding_rule: r_yield,
+                                    why: why.clone(),
+                                    context: ctx.clone(),
+                                }),
+                                retirement_gate: None,
+                                format: OutputFormat::Json,
+                            };
+                            prop_assert!(
+                                execute_babl_f_decide_with_store(
+                                    &mut store,
+                                    &[],
+                                    &opts,
+                                    vpath.clone(),
+                                )
+                                .is_ok()
+                            );
+                            if let Ok(unknown_id) = EventId::try_new(99, 99) {
+                                opts.target_event = unknown_id;
+                                prop_assert!(
+                                    execute_babl_f_decide_with_store(
+                                        &mut store,
+                                        &[],
+                                        &opts,
+                                        vpath.clone(),
+                                    )
+                                    .is_err()
+                                );
+                            }
+                            opts.target_event = prop_id;
+                            opts.trade_off = Some(BablFTradeOffInput {
+                                winning_rule: r_win.clone(),
+                                yielding_rule: r_win,
+                                why,
+                                context: ctx,
+                            });
+                            prop_assert!(
+                                execute_babl_f_decide_with_store(
+                                    &mut store,
+                                    &[],
+                                    &opts,
+                                    vpath.clone(),
+                                )
+                                .is_err()
+                            );
+                            opts.target_event = acc1.id();
+                            opts.trade_off = None;
+                            prop_assert!(
+                                execute_babl_f_decide_with_store(
+                                    &mut store,
+                                    &[],
+                                    &opts,
+                                    vpath.clone(),
+                                )
+                                .is_err()
+                            );
+                            let mut cap_store = InMemorySignalLogStore::with_capacity(
+                                EventCapacity::const_new::<2>(),
+                                EventCapacity::const_new::<2>(),
+                            );
+                            if let Ok(ca) = cap_store.append_next(10, ev1) {
+                                drop(cap_store.append_next(10, ev2));
+                                prop_assert!(
+                                    execute_babl_f_propose_with_store(
+                                        &mut cap_store,
+                                        &[],
+                                        vpath.clone(),
+                                        None,
+                                        BablFRecordMode::AppendToLog,
+                                    )
+                                    .is_err()
+                                );
+                                opts.target_event = ca.id();
+                                opts.verdict = HumanVerdict::Deferred;
+                                prop_assert!(
+                                    execute_babl_f_decide_with_store(
+                                        &mut cap_store,
+                                        &[],
+                                        &opts,
+                                        vpath.clone(),
+                                    )
+                                    .is_err()
+                                );
+                                let mut empty_s = InMemorySignalLogStore::new();
+                                prop_assert!(
+                                    execute_babl_f_propose_with_store(
+                                        &mut empty_s,
+                                        &[],
+                                        vpath.clone(),
+                                        None,
+                                        BablFRecordMode::DryRun,
+                                    )
+                                    .is_err()
+                                );
+                                if let Some(fev) = prop_obs(
+                                    SignalSource::DstSweep,
+                                    WorkStratum::L2,
+                                    "prop fault",
+                                    Some(PreventionLayer::Evaluation),
+                                ) {
+                                    let mut fs_store = PropFaultStore {
+                                        inner: InMemorySignalLogStore::new(),
+                                        zero_seq: true,
+                                        fail_append: false,
+                                    };
+                                    if let Ok(fa) = fs_store.append_next(10, fev) {
+                                        opts.target_event = fa.id();
+                                        prop_assert!(
+                                            execute_babl_f_decide_with_store(
+                                                &mut fs_store,
+                                                &[],
+                                                &opts,
+                                                vpath.clone(),
+                                            )
+                                            .is_err()
+                                        );
+                                        fs_store.zero_seq = false;
+                                        fs_store.fail_append = true;
+                                        prop_assert!(
+                                            execute_babl_f_decide_with_store(
+                                                &mut fs_store,
+                                                &[],
+                                                &opts,
+                                                vpath,
+                                            )
+                                            .is_err()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -892,6 +1157,122 @@ mod parse_human_verdict_arg {
             prop_assert!(parse_human_verdict_arg(&raw.to_ascii_uppercase()).is_err());
             if !pairs.iter().any(|&(k, _)| k == invalid) {
                 prop_assert!(parse_human_verdict_arg(&invalid).is_err());
+            }
+        }
+    }
+}
+
+mod execute_babl_f_report_with_store {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn reports_exact_event_count_without_mutating_store(count in 0usize..=4) {
+            if let Ok(path) = SignalLogPath::try_new("sim://prop-report.jsonl".to_owned()) {
+                let mut store = InMemorySignalLogStore::new();
+                for i in 0..count {
+                    if let Some(ev) = prop_obs(
+                        SignalSource::DstSweep,
+                        WorkStratum::L2,
+                        &format!("prop report {i}"),
+                        Some(PreventionLayer::Evaluation),
+                    ) {
+                        drop(store.append_next(10, ev));
+                    }
+                }
+                let out = symbiote_babl_runner::execute_babl_f_report_with_store(
+                    &store,
+                    &[],
+                    path.clone(),
+                );
+                prop_assert_eq!(out.signal_log, path);
+                prop_assert_eq!(out.report.total_events, count);
+                prop_assert_eq!(store.signal_log().len(), count);
+            }
+        }
+    }
+}
+
+mod execute_babl_f_propose_with_store {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn dry_run_and_record_are_idempotent_and_fail_closed_on_overflow(extra in 0usize..=1) {
+            if let Ok(path) = SignalLogPath::try_new("sim://prop-propose.jsonl".to_owned()) {
+                let mut empty = InMemorySignalLogStore::new();
+                prop_assert!(
+                    symbiote_babl_runner::execute_babl_f_propose_with_store(
+                        &mut empty,
+                        &[],
+                        path.clone(),
+                        None,
+                        BablFRecordMode::DryRun,
+                    )
+                    .is_err()
+                );
+
+                let mut store = InMemorySignalLogStore::new();
+                let mut cap = InMemorySignalLogStore::with_capacity(
+                    EventCapacity::const_new::<2>(),
+                    EventCapacity::const_new::<2>(),
+                );
+                for i in 0..(2 + extra) {
+                    if let Some(ev) = prop_obs(
+                        SignalSource::DstSweep,
+                        WorkStratum::L2,
+                        &format!("prop propose {i}"),
+                        Some(PreventionLayer::Evaluation),
+                    ) {
+                        drop(store.append_next(10, ev.clone()));
+                        if i < 2 {
+                            drop(cap.append_next(10, ev));
+                        }
+                    }
+                }
+                if let Ok(dry) = symbiote_babl_runner::execute_babl_f_propose_with_store(
+                    &mut store,
+                    &[],
+                    path.clone(),
+                    None,
+                    BablFRecordMode::DryRun,
+                ) {
+                    prop_assert_eq!(dry.record_mode, BablFRecordMode::DryRun);
+                    prop_assert_eq!(dry.recorded_event_ids, Vec::<EventId>::new());
+                }
+                if let Ok(rec) = symbiote_babl_runner::execute_babl_f_propose_with_store(
+                    &mut store,
+                    &[],
+                    path.clone(),
+                    None,
+                    BablFRecordMode::AppendToLog,
+                ) {
+                    prop_assert_eq!(rec.record_mode, BablFRecordMode::AppendToLog);
+                    prop_assert!(!rec.recorded_event_ids.is_empty());
+                    if let Ok(again) = symbiote_babl_runner::execute_babl_f_propose_with_store(
+                        &mut store,
+                        &[],
+                        path.clone(),
+                        None,
+                        BablFRecordMode::AppendToLog,
+                    ) {
+                        prop_assert_eq!(again.recorded_event_ids, Vec::<EventId>::new());
+                    }
+                }
+                prop_assert!(
+                    symbiote_babl_runner::execute_babl_f_propose_with_store(
+                        &mut cap,
+                        &[],
+                        path,
+                        None,
+                        BablFRecordMode::AppendToLog,
+                    )
+                    .is_err()
+                );
             }
         }
     }

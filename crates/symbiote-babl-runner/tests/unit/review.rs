@@ -13,15 +13,18 @@ use symbiote_babl::{
     AffectedCrates, ClaimStatus, FormatVersion, GitOid, LinkedTags, PreventionLayer, RuleId,
     SignalBody, SignalEvent, SignalSource, WorkStratum,
 };
+use symbiote_event_log::EventCapacity;
 use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
+use symbiote_runtime::InMemorySignalLogStore;
 
-use super::{
+use symbiote_babl_runner::error::RunnerError;
+use symbiote_babl_runner::review::{
     DEFAULT_PREFERENCES_REL_PATH, DetectorTier, ExitSemantics, FindingDisposition,
     GitRangeInspection, GitRefSpec, GitRefSpecShapeError, MAX_PACK_MANIFEST_BYTES,
     MAX_PREFERENCES_BYTES, PACK_MANIFEST_FILE_NAME, PackId, PackManifestPath, PackSchemaVersion,
     PackValidationError, PackVersion, PackVersionShape, PackVersionShapeError, PreferencesPath,
     ReviewIsolation, ReviewMode, ReviewOptions, RevisionRange, RevisionRangeError, RubricFileRef,
-    SafeGitRefSpec, SignalLogPath, SignalLogSink, append_signals_jsonl, bounded_signal_summary,
+    SafeGitRefSpec, SignalLogPath, append_signals_jsonl, bounded_signal_summary,
     build_local_rule_id, derive_affected_crates, execute_review_internal,
     execute_review_with_runner, execute_review_with_runner_and_default_preferences,
     extract_detector_command_stances, extract_linked_tags, extract_policy_stances,
@@ -29,11 +32,11 @@ use super::{
     is_added_verus_escape_line, load_active_stratum_rubrics, parse_diff_added_lines,
     parse_diff_name_status, parse_pack_manifest, parse_preferences_markdown,
     parse_preferences_markdown_with, read_bounded_utf8_file, read_bounded_utf8_reader,
-    resolve_pack_paths, run_readonly_git_with_program, slugify_rule_component,
-    try_build_observation_event, try_build_tension_event, write_signals_to_sink,
+    record_review_signals_to_store, resolve_pack_paths, run_readonly_git_with_program,
+    slugify_rule_component, try_build_observation_event, try_build_tension_event,
+    write_signals_with_io,
 };
-use crate::cli::OutputFormat;
-use crate::session::AppError;
+use symbiote_babl_runner::types::OutputFormat;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -161,24 +164,6 @@ struct FailingRead;
 impl io::Read for FailingRead {
     fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
         Err(io::Error::other("injected read failure"))
-    }
-}
-
-struct FaultySink {
-    fail_on: u8,
-}
-
-impl SignalLogSink for FaultySink {
-    fn write_line(&mut self, _line: &str) -> io::Result<()> {
-        if self.fail_on == 1 { Err(io::Error::other("write failed")) } else { Ok(()) }
-    }
-
-    fn flush_sink(&mut self) -> io::Result<()> {
-        if self.fail_on == 2 { Err(io::Error::other("flush failed")) } else { Ok(()) }
-    }
-
-    fn sync_sink(&mut self) -> io::Result<()> {
-        if self.fail_on == 3 { Err(io::Error::other("sync failed")) } else { Ok(()) }
     }
 }
 
@@ -847,12 +832,72 @@ mod helper_edges {
             );
 
             for fail_on in [1u8, 2, 3] {
-                let mut sink = FaultySink { fail_on };
+                let mut write =
+                    |_: &str| if fail_on == 1 { Err(io::Error::other("w")) } else { Ok(()) };
+                let mut flush = || if fail_on == 2 { Err(io::Error::other("f")) } else { Ok(()) };
+                let mut sync = || if fail_on == 3 { Err(io::Error::other("s")) } else { Ok(()) };
                 assert!(
-                    write_signals_to_sink(&mut sink, std::slice::from_ref(&event), "mem").is_err()
+                    write_signals_with_io(
+                        std::slice::from_ref(&event),
+                        "mem",
+                        &mut write,
+                        &mut flush,
+                        &mut sync
+                    )
+                    .is_err()
                 );
             }
-            assert!(append_signals_jsonl(&dir.join("no-such-dir/log.jsonl"), &[event]).is_err());
+            assert!(
+                append_signals_jsonl(
+                    &dir.join("no-such-dir/log.jsonl"),
+                    std::slice::from_ref(&event)
+                )
+                .is_err()
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn records_review_signals_through_injected_store() {
+        let dir = fresh_temp_dir("review-store-lock");
+        let checked = (|| -> Option<()> {
+            let insp = sample_inspection()?;
+            let digest = ArtifactDigest::sha256_from_bytes(b"witness").ok()?;
+            let event = try_build_observation_event(
+                "valid summary",
+                WorkStratum::L1,
+                ClaimStatus::Observed,
+                &insp,
+                PreventionLayer::Evaluation,
+                digest,
+            )
+            .ok()?;
+            let locked_path = dir.join("locked-review.jsonl");
+            let lf = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(&locked_path)
+                .ok()?;
+            let held = symbiote_babl_runner::lock_exclusive_file(lf, "hold review lock").ok()?;
+            assert!(append_signals_jsonl(&locked_path, std::slice::from_ref(&event)).is_err());
+            drop(held);
+            let mut store = InMemorySignalLogStore::new();
+            assert_eq!(
+                record_review_signals_to_store(&mut store, std::slice::from_ref(&event))
+                    .map(|ids| ids.len()),
+                Ok(1)
+            );
+            let mut cap_store = InMemorySignalLogStore::with_capacity(
+                EventCapacity::const_new::<1>(),
+                EventCapacity::const_new::<1>(),
+            );
+            assert!(
+                record_review_signals_to_store(&mut cap_store, &[event.clone(), event]).is_err()
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -942,7 +987,7 @@ mod selective_loading_and_execution {
                 assert!(std::os::unix::fs::symlink(&secret, &log_link).is_ok());
                 assert!(matches!(
                     append_signals_jsonl(&log_link, &[]),
-                    Err(AppError::InvalidConfig { field: "output_log", .. })
+                    Err(RunnerError::InvalidConfig { field: "output_log", .. })
                 ));
                 drop(fs::remove_dir_all(&outside));
             }
@@ -1004,7 +1049,7 @@ Intro bullet before heading ignored:
         let bad_md = "## Governance\n\n- **Missing stratum:** No stratum line here.\n";
         assert!(matches!(
             parse_preferences_markdown(bad_md),
-            Err(AppError::InvalidConfig { field: "preferences", .. })
+            Err(RunnerError::InvalidConfig { field: "preferences", .. })
         ));
         assert!(
             parse_preferences_markdown("## G\n\n- **Empty:** body\n  - `stratum`:   \n").is_err()
@@ -1197,7 +1242,7 @@ Intro bullet before heading ignored:
                 let mut r_fail = scripted_git_runner(oid, names, patch);
                 assert!(matches!(
                     execute_review_internal(&o, &mut r_fail, None, failing_digester),
-                    Err(AppError::InvalidConfig { field: "review", .. })
+                    Err(RunnerError::InvalidConfig { field: "review", .. })
                 ));
             }
 
@@ -1234,7 +1279,7 @@ Intro bullet before heading ignored:
             let mut r_long = scripted_git_runner(oid, "", "");
             assert!(matches!(
                 execute_review_with_runner_and_default_preferences(&o_long, &mut r_long, None),
-                Err(AppError::InvalidConfig { field: "review", .. })
+                Err(RunnerError::InvalidConfig { field: "review", .. })
             ));
             drop(fs::remove_dir_all(&long_dir));
 
@@ -1254,7 +1299,7 @@ Intro bullet before heading ignored:
             let mut r_huge = scripted_git_runner(oid, "", "");
             assert!(matches!(
                 execute_review_with_runner_and_default_preferences(&o_huge, &mut r_huge, None),
-                Err(AppError::InvalidConfig { field: "review", .. })
+                Err(RunnerError::InvalidConfig { field: "review", .. })
             ));
 
             Some(())
@@ -1355,7 +1400,7 @@ Intro bullet before heading ignored:
             err_runner.push_error(ProcessError::IoFailed("spawn failed".to_owned()));
             assert!(matches!(
                 execute_review_with_runner_and_default_preferences(&opts, &mut err_runner, None),
-                Err(AppError::Io { .. })
+                Err(RunnerError::Io { .. })
             ));
 
             let mut exit_runner = FakeProcessRunner::new();
@@ -1366,7 +1411,7 @@ Intro bullet before heading ignored:
             ));
             assert!(matches!(
                 execute_review_with_runner_and_default_preferences(&opts, &mut exit_runner, None),
-                Err(AppError::InvalidConfig { field: "rev", .. })
+                Err(RunnerError::InvalidConfig { field: "rev", .. })
             ));
 
             let mut step2_fail = FakeProcessRunner::new();
@@ -1394,7 +1439,7 @@ Intro bullet before heading ignored:
                     &mut bad_oid_runner,
                     None
                 ),
-                Err(AppError::InvalidConfig { field: "rev", .. })
+                Err(RunnerError::InvalidConfig { field: "rev", .. })
             ));
 
             let mut over_crates = String::new();
@@ -1482,5 +1527,73 @@ Intro bullet before heading ignored:
         })();
         assert_eq!(checked, Some(()));
         drop(fs::remove_dir_all(&dir));
+    }
+}
+
+mod record_review_signals_to_store {
+    use super::*;
+    use symbiote_runtime::SignalLogStore as _;
+
+    #[test]
+    fn appends_signals_monotonically_and_fails_closed_on_capacity_overflow() {
+        let checked = (|| -> Option<()> {
+            let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
+            let insp = GitRangeInspection {
+                head_commit_oid: oid,
+                changed_files: Vec::new(),
+                added_lines: Vec::new(),
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+            };
+            let digest = ArtifactDigest::sha256_from_bytes(b"rti-review").ok()?;
+            let ev1 = try_build_observation_event(
+                "review obs 1",
+                WorkStratum::L2,
+                ClaimStatus::Observed,
+                &insp,
+                PreventionLayer::Evaluation,
+                digest.clone(),
+            )
+            .ok()?;
+            let ev2 = try_build_observation_event(
+                "review obs 2",
+                WorkStratum::L2,
+                ClaimStatus::Observed,
+                &insp,
+                PreventionLayer::Evaluation,
+                digest,
+            )
+            .ok()?;
+
+            let mut store = InMemorySignalLogStore::new();
+            let ids = symbiote_babl_runner::record_review_signals_to_store(
+                &mut store,
+                &[ev1.clone(), ev2.clone()],
+            )
+            .ok()?;
+            assert_eq!(ids.len(), 2);
+            assert_eq!(
+                *ids[0].producer(),
+                symbiote_babl_runner::BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID
+            );
+            assert_eq!(*ids[0].seq(), 1);
+            assert_eq!(*ids[1].seq(), 2);
+            assert_eq!(store.signal_log().len(), 2);
+
+            let mut cap1 = InMemorySignalLogStore::with_capacity(
+                EventCapacity::const_new::<1>(),
+                EventCapacity::const_new::<1>(),
+            );
+            let err = symbiote_babl_runner::record_review_signals_to_store(&mut cap1, &[ev1, ev2]);
+            assert!(matches!(
+                err,
+                Err(RunnerError::Io {
+                    operation: "append cross-review signal to SignalLogStore",
+                    ref detail,
+                }) if !detail.is_empty()
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }

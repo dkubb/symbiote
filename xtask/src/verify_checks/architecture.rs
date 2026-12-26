@@ -473,12 +473,15 @@ fn parse_architecture_trait_inventory(
 ///
 /// `origin_task`: `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`,
 /// `T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE`,
-/// `T-ADD-LIVE-TELEMETRY-SIGNAL-EMITTER`.
+/// `T-ADD-LIVE-TELEMETRY-SIGNAL-EMITTER`,
+/// `T-ARCH-WAVE-BC-SEAMS-AND-SIGNAL-STORE`.
 /// `Revisit when:` `symbiote-scheduler`/`symbiote-kernel`,
-/// `symbiote-provider-contract`/`symbiote-runtime`, or
-/// `symbiote-runtime`/`symbiote-babl` move to distinct architectural tiers in
-/// `docs/architecture.md` or merge.
+/// `symbiote-provider-contract`/`symbiote-runtime`,
+/// `symbiote-runtime`/`symbiote-babl`, or
+/// `symbiote-babl-runner`/`symbiote-adapter-cli` move to distinct architectural
+/// tiers in `docs/architecture.md` or merge.
 pub(super) const ALLOWED_INTRA_TIER_DESIGN_EDGES: &[StaticCrateEdge] = &[
+    StaticCrateEdge::new("symbiote-babl-runner", "symbiote-adapter-cli"),
     StaticCrateEdge::new("symbiote-provider-contract", "symbiote-runtime"),
     StaticCrateEdge::new("symbiote-runtime", "symbiote-babl"),
     StaticCrateEdge::new("symbiote-scheduler", "symbiote-kernel"),

@@ -13,25 +13,26 @@ use symbiote_babl::{
 };
 use symbiote_event_log::{EventCapacity, EventId};
 use symbiote_runtime::{
-    BablSignalLogRecord, FALLBACK_COMMIT_OID_HEX, ManualClock, ManualTempIdPort,
-    encode_babl_signal_record,
+    BablSignalLogRecord, FALLBACK_COMMIT_OID_HEX, InMemorySignalLogStore, ManualClock,
+    ManualTempIdPort, SignalLogStore as _, encode_babl_signal_record,
 };
 use verin::ClosedSet as _;
 
-use super::{
+use symbiote_babl_runner::babl_f::{
     BABLF_BACKTEST_PRODUCER_ID, BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID,
     BABLF_HUMAN_RULING_PRODUCER_ID, BABLF_PROPOSAL_PRODUCER_ID, BablFCommand, BablFDecideOptions,
     BablFOutput, BablFPreferenceCounts, BablFProposeOptions, BablFRecordMode, BablFReportOptions,
     BablFSubcommand, BablFTradeOffInput, ProducerHeads, admit_and_encode_proposal_event,
     append_line_durably, decode_babl_f_signal_log_str, decode_signal_line, execute_babl_f_decide,
-    execute_babl_f_propose, execute_babl_f_propose_with_fallback, execute_babl_f_report,
+    execute_babl_f_decide_with_store, execute_babl_f_propose, execute_babl_f_propose_with_fallback,
+    execute_babl_f_propose_with_store, execute_babl_f_report, execute_babl_f_report_with_store,
     execute_babl_f_with_ports, next_producer_event_id, parse_babl_f_preferences_markdown,
     parse_event_id_arg, parse_human_verdict_arg, resolve_propose_commit_oid,
 };
-use crate::backtest::{BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS};
-use crate::cli::OutputFormat;
-use crate::review::{PreferencesPath, SignalLogPath};
-use crate::watch::{
+use symbiote_babl_runner::backtest::{BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS};
+use symbiote_babl_runner::review::{PreferencesPath, SignalLogPath};
+use symbiote_babl_runner::types::OutputFormat;
+use symbiote_babl_runner::watch::{
     DEFAULT_WATCH_REPO, SignalLogRecord as WatchSignalLogRecord, WATCH_SIGNAL_LOG_DIR_NAME,
     WATCH_SIGNAL_LOG_FILE_NAME, WatchLogFormatVersion, WatchRepoPath, WatchScratchDir,
 };
@@ -1054,8 +1055,427 @@ mod command_execution {
             let blocker = dir.join("blocker");
             fs::write(&blocker, "x").ok()?;
             assert!(append_line_durably(&blocker.join("child.jsonl"), "{}").is_err());
-
+            let locked_path = dir.join("locked.jsonl");
+            let lock_file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(&locked_path)
+                .ok()?;
+            let held =
+                symbiote_babl_runner::lock_exclusive_file(lock_file, "hold babl_f lock").ok()?;
+            assert!(append_line_durably(&locked_path, "{}").is_err());
+            drop(held);
             drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn executes_babl_f_workflows_over_injected_signal_log_store() {
+        let checked = (|| -> Option<()> {
+            // Injectable SignalLogStore entry points (report, propose dry-run + record, decide + errors).
+            let mut store = InMemorySignalLogStore::new();
+            let ev1 = sample_observation(
+                SignalSource::DstSweep,
+                WorkStratum::L2,
+                "obs 1",
+                Some(PreventionLayer::Evaluation),
+                None,
+            )?;
+            let ev2 = sample_observation(
+                SignalSource::DstSweep,
+                WorkStratum::L2,
+                "obs 2",
+                Some(PreventionLayer::Evaluation),
+                None,
+            )?;
+            let acc1 = store.append_next(10, ev1).ok()?;
+            drop(store.append_next(10, ev2).ok()?);
+            let virtual_path =
+                SignalLogPath::try_new("sim://babl_signals.jsonl".to_owned()).ok()?;
+            let rep = execute_babl_f_report_with_store(&store, &[], virtual_path.clone());
+            assert_eq!(rep.report.total_events, 2);
+
+            let dry = execute_babl_f_propose_with_store(
+                &mut store,
+                &[],
+                virtual_path.clone(),
+                None,
+                BablFRecordMode::DryRun,
+            )
+            .ok()?;
+            assert_eq!(dry.recorded_event_ids, Vec::<EventId>::new());
+            let rec = execute_babl_f_propose_with_store(
+                &mut store,
+                &[],
+                virtual_path.clone(),
+                None,
+                BablFRecordMode::AppendToLog,
+            )
+            .ok()?;
+            assert_ne!(rec.recorded_event_ids, Vec::<EventId>::new());
+            let rec_again = execute_babl_f_propose_with_store(
+                &mut store,
+                &[],
+                virtual_path.clone(),
+                None,
+                BablFRecordMode::AppendToLog,
+            )
+            .ok()?;
+            assert_eq!(rec_again.recorded_event_ids, Vec::<EventId>::new());
+
+            let prop_id = rec.recorded_event_ids[0];
+            let r_win = RuleId::try_new("rule-a".to_owned()).ok()?;
+            let r_yield = RuleId::try_new("rule-b".to_owned()).ok()?;
+            let why = RationaleText::try_new("a beats b".to_owned()).ok()?;
+            let ctx = RationaleText::try_new("context".to_owned()).ok()?;
+            let decide_opts = BablFDecideOptions {
+                repo_path: WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?,
+                signal_log: Some(virtual_path.clone()),
+                target_event: prop_id,
+                verdict: HumanVerdict::Accepted,
+                rationale: RationaleText::try_new("accept in store".to_owned()).ok()?,
+                preferences: None,
+                commit_oid: None,
+                supersedes_rule: None,
+                trade_off: Some(BablFTradeOffInput {
+                    winning_rule: r_win.clone(),
+                    yielding_rule: r_yield,
+                    why: why.clone(),
+                    context: ctx.clone(),
+                }),
+                retirement_gate: None,
+                format: OutputFormat::Json,
+            };
+            let decided = execute_babl_f_decide_with_store(
+                &mut store,
+                &[],
+                &decide_opts,
+                virtual_path.clone(),
+            )
+            .ok()?;
+            assert_eq!(decided.resulting_status, ClaimStatus::Accepted);
+
+            assert_injected_store_decide_errors(
+                &mut store,
+                &decide_opts,
+                acc1.id(),
+                r_win,
+                why,
+                ctx,
+                virtual_path,
+            )
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[derive(Debug)]
+    struct FaultStore {
+        inner: InMemorySignalLogStore,
+        zero_seq: bool,
+        fail_append: bool,
+    }
+    impl symbiote_runtime::SignalLogStore for FaultStore {
+        fn signal_log(&self) -> &SignalLog {
+            self.inner.signal_log()
+        }
+        fn next_seq_for(&self, producer: u16) -> u64 {
+            if self.zero_seq { 0 } else { self.inner.next_seq_for(producer) }
+        }
+        fn last_event_for(&self, producer: u16) -> Option<EventId> {
+            self.inner.last_event_for(producer)
+        }
+        fn tail_health(&self) -> symbiote_runtime::LogTailHealth {
+            self.inner.tail_health()
+        }
+        fn append_event(
+            &mut self,
+            id: EventId,
+            event: SignalEvent,
+        ) -> Result<symbiote_event_log::Accepted<SignalEvent>, symbiote_runtime::BablSignalLogError>
+        {
+            if self.fail_append {
+                Err(symbiote_runtime::BablSignalLogError::LockHeld)
+            } else {
+                self.inner.append_event(id, event)
+            }
+        }
+        fn append_next(
+            &mut self,
+            producer: u16,
+            event: SignalEvent,
+        ) -> Result<symbiote_event_log::Accepted<SignalEvent>, symbiote_runtime::BablSignalLogError>
+        {
+            self.inner.append_next(producer, event)
+        }
+    }
+
+    fn assert_injected_store_decide_errors(
+        store: &mut InMemorySignalLogStore,
+        decide_opts: &BablFDecideOptions,
+        obs_id: EventId,
+        r_win: RuleId,
+        why: RationaleText,
+        ctx: RationaleText,
+        virtual_path: SignalLogPath,
+    ) -> Option<()> {
+        let mut bad_target = decide_opts.clone();
+        bad_target.target_event = EventId::try_new(99, 99).ok()?;
+        assert!(
+            execute_babl_f_decide_with_store(store, &[], &bad_target, virtual_path.clone())
+                .is_err()
+        );
+        let mut bad_trade = decide_opts.clone();
+        bad_trade.trade_off = Some(BablFTradeOffInput {
+            winning_rule: r_win.clone(),
+            yielding_rule: r_win,
+            why,
+            context: ctx,
+        });
+        assert!(
+            execute_babl_f_decide_with_store(store, &[], &bad_trade, virtual_path.clone()).is_err()
+        );
+        let mut illegal_direct = decide_opts.clone();
+        illegal_direct.target_event = obs_id;
+        illegal_direct.trade_off = None;
+        assert!(
+            execute_babl_f_decide_with_store(store, &[], &illegal_direct, virtual_path.clone())
+                .is_err()
+        );
+        let mut cap_store = InMemorySignalLogStore::with_capacity(
+            EventCapacity::const_new::<2>(),
+            EventCapacity::const_new::<2>(),
+        );
+        let c_acc = cap_store
+            .append_next(
+                10,
+                sample_observation(
+                    SignalSource::DstSweep,
+                    WorkStratum::L2,
+                    "cap 1",
+                    Some(PreventionLayer::Evaluation),
+                    None,
+                )?,
+            )
+            .ok()?;
+        drop(
+            cap_store
+                .append_next(
+                    10,
+                    sample_observation(
+                        SignalSource::DstSweep,
+                        WorkStratum::L2,
+                        "cap 2",
+                        Some(PreventionLayer::Evaluation),
+                        None,
+                    )?,
+                )
+                .ok()?,
+        );
+        assert!(
+            execute_babl_f_propose_with_store(
+                &mut cap_store,
+                &[],
+                virtual_path.clone(),
+                None,
+                BablFRecordMode::AppendToLog,
+            )
+            .is_err()
+        );
+        let mut cap_decide = illegal_direct;
+        cap_decide.target_event = c_acc.id();
+        cap_decide.verdict = HumanVerdict::Deferred;
+        assert!(
+            execute_babl_f_decide_with_store(
+                &mut cap_store,
+                &[],
+                &cap_decide,
+                virtual_path.clone()
+            )
+            .is_err()
+        );
+
+        // Empty store with no commit_oid fails closed on propose.
+        let mut empty_store = InMemorySignalLogStore::new();
+        assert!(
+            execute_babl_f_propose_with_store(
+                &mut empty_store,
+                &[],
+                virtual_path.clone(),
+                None,
+                BablFRecordMode::DryRun,
+            )
+            .is_err()
+        );
+
+        // Store returning invalid seq 0 or failing append_event fails closed on decide.
+        assert_fault_store_decide_errors(cap_decide, virtual_path)
+    }
+
+    fn assert_fault_store_decide_errors(
+        mut f_decide: BablFDecideOptions,
+        virtual_path: SignalLogPath,
+    ) -> Option<()> {
+        let mut fault_store =
+            FaultStore { inner: InMemorySignalLogStore::new(), zero_seq: true, fail_append: false };
+        let f_acc = fault_store
+            .append_next(
+                10,
+                sample_observation(
+                    SignalSource::DstSweep,
+                    WorkStratum::L2,
+                    "fault 1",
+                    Some(PreventionLayer::Evaluation),
+                    None,
+                )?,
+            )
+            .ok()?;
+        f_decide.target_event = f_acc.id();
+        assert!(
+            execute_babl_f_decide_with_store(
+                &mut fault_store,
+                &[],
+                &f_decide,
+                virtual_path.clone()
+            )
+            .is_err()
+        );
+        fault_store.zero_seq = false;
+        fault_store.fail_append = true;
+        assert!(
+            execute_babl_f_decide_with_store(&mut fault_store, &[], &f_decide, virtual_path)
+                .is_err()
+        );
+        Some(())
+    }
+}
+
+mod execute_babl_f_report_with_store {
+    use super::*;
+
+    #[test]
+    fn summarizes_store_events_and_preferences_without_mutation() {
+        let checked = (|| -> Option<()> {
+            let mut store = InMemorySignalLogStore::new();
+            let ev1 = sample_observation(
+                SignalSource::DstSweep,
+                WorkStratum::L2,
+                "rti report obs 1",
+                Some(PreventionLayer::Evaluation),
+                None,
+            )?;
+            let ev2 = sample_observation(
+                SignalSource::DstSweep,
+                WorkStratum::L2,
+                "rti report obs 2",
+                Some(PreventionLayer::Evaluation),
+                None,
+            )?;
+            drop(store.append_next(10, ev1).ok()?);
+            drop(store.append_next(10, ev2).ok()?);
+            let path = SignalLogPath::try_new("sim://report.jsonl".to_owned()).ok()?;
+            let out =
+                symbiote_babl_runner::execute_babl_f_report_with_store(&store, &[], path.clone());
+            assert_eq!(out.signal_log, path);
+            assert_eq!(out.report.total_events, 2);
+            assert_eq!(out.preference_counts.active, 0);
+            assert_eq!(store.signal_log().len(), 2);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod execute_babl_f_propose_with_store {
+    use super::*;
+
+    #[test]
+    fn dry_run_leaves_store_unchanged_record_persists_once_and_empty_fails_closed() {
+        let checked = (|| -> Option<()> {
+            let path = SignalLogPath::try_new("sim://propose.jsonl".to_owned()).ok()?;
+            let mut empty = InMemorySignalLogStore::new();
+            assert!(
+                symbiote_babl_runner::execute_babl_f_propose_with_store(
+                    &mut empty,
+                    &[],
+                    path.clone(),
+                    None,
+                    BablFRecordMode::DryRun,
+                )
+                .is_err()
+            );
+
+            let mut store = InMemorySignalLogStore::new();
+            for msg in ["rti prop 1", "rti prop 2"] {
+                let ev = sample_observation(
+                    SignalSource::DstSweep,
+                    WorkStratum::L2,
+                    msg,
+                    Some(PreventionLayer::Evaluation),
+                    None,
+                )?;
+                drop(store.append_next(10, ev).ok()?);
+            }
+            let dry = symbiote_babl_runner::execute_babl_f_propose_with_store(
+                &mut store,
+                &[],
+                path.clone(),
+                None,
+                BablFRecordMode::DryRun,
+            )
+            .ok()?;
+            assert_eq!(dry.record_mode, BablFRecordMode::DryRun);
+            assert_eq!(dry.recorded_event_ids, Vec::<EventId>::new());
+            assert_eq!(store.signal_log().len(), 2);
+
+            let rec = symbiote_babl_runner::execute_babl_f_propose_with_store(
+                &mut store,
+                &[],
+                path.clone(),
+                None,
+                BablFRecordMode::AppendToLog,
+            )
+            .ok()?;
+            assert_eq!(rec.record_mode, BablFRecordMode::AppendToLog);
+            assert_ne!(rec.recorded_event_ids, Vec::<EventId>::new());
+            assert_eq!(store.signal_log().len(), 2 + rec.recorded_event_ids.len());
+
+            let again = symbiote_babl_runner::execute_babl_f_propose_with_store(
+                &mut store,
+                &[],
+                path.clone(),
+                None,
+                BablFRecordMode::AppendToLog,
+            )
+            .ok()?;
+            assert_eq!(again.recorded_event_ids, Vec::<EventId>::new());
+
+            let mut cap = InMemorySignalLogStore::with_capacity(
+                EventCapacity::const_new::<2>(),
+                EventCapacity::const_new::<2>(),
+            );
+            for msg in ["rti cap 1", "rti cap 2"] {
+                let ev = sample_observation(
+                    SignalSource::DstSweep,
+                    WorkStratum::L2,
+                    msg,
+                    Some(PreventionLayer::Evaluation),
+                    None,
+                )?;
+                drop(cap.append_next(10, ev).ok()?);
+            }
+            assert!(
+                symbiote_babl_runner::execute_babl_f_propose_with_store(
+                    &mut cap,
+                    &[],
+                    path,
+                    None,
+                    BablFRecordMode::AppendToLog,
+                )
+                .is_err()
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));

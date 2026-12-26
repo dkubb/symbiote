@@ -82,6 +82,8 @@ pub use crate::concurrent_adapter_chaos::{
     run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos,
 };
 
+#[cfg(feature = "adapters")]
+pub use crate::babl_telemetry::{BablRunnerSimReport, run_babl_runner_orchestration_scenario};
 pub use crate::babl_telemetry::{
     BablSignalStoreFaultReport, BablTelemetrySimReport, SimSignalLogFaultConfig, SimSignalLogStore,
     run_babl_signal_store_fault_scenario, run_babl_telemetry_observation_scenario,

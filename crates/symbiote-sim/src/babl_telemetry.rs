@@ -14,6 +14,13 @@ use symbiote_babl::{
     RationaleText, SignalAdmissionError, SignalBody, SignalEvent, SignalEventError,
     SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
+#[cfg(feature = "adapters")]
+use symbiote_babl_runner::{
+    BablFDecideOptions, BablFRecordMode, JobTelemetrySample, OutputFormat, RunPlanTelemetryEmitter,
+    SignalLogPath, TelemetryBudget, WatchRepoPath, execute_babl_f_decide_with_store,
+    execute_babl_f_propose_with_store, execute_babl_f_report_with_store,
+    record_review_signals_to_store,
+};
 use symbiote_context::{Context, ContextStore, EXPECTED_MAX_CONTEXT_TOTAL_BYTES};
 use symbiote_event_log::{Accepted, EventId, Refusal};
 use symbiote_kernel::{CapabilityId, Fact, SessionId};
@@ -202,6 +209,24 @@ pub struct BablSignalStoreFaultReport {
     pub rollback_poison_enforced: bool,
     /// Whether on-disk `FileSignalLogStore` parity (lock contention + torn-tail truncation) passed.
     pub file_store_parity_passed: bool,
+}
+
+/// Deterministic simulation summary returned by [`run_babl_runner_orchestration_scenario`].
+#[cfg(feature = "adapters")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BablRunnerSimReport {
+    /// Deterministic seed driving the simulation.
+    pub seed: SimSeed,
+    /// Number of operational telemetry signals emitted by `RunPlanTelemetryEmitter` into `SimSignalLogStore`.
+    pub telemetry_events_emitted: usize,
+    /// Number of cross-review signals recorded through `record_review_signals_to_store`.
+    pub review_signals_recorded: usize,
+    /// Number of `babl-f` promotion proposals recorded into `SimSignalLogStore`.
+    pub proposals_recorded: usize,
+    /// Whether `execute_babl_f_propose_with_store` failed closed on injected write faults without mutating the log.
+    pub write_fault_refused_cleanly: bool,
+    /// Whether `execute_babl_f_decide_with_store` transitioned the recorded proposal to `Accepted`.
+    pub ruling_accepted: bool,
 }
 
 /// Deterministic simulation summary returned by [`run_babl_telemetry_observation_scenario`].
@@ -539,6 +564,142 @@ fn verify_durable_soft_limit_replay(
         .unwrap_or(false);
     drop(fs::remove_dir_all(&dir));
     matched
+}
+
+/// Execute a deterministic Tier 4 simulation directly invoking Tier 3
+/// `symbiote-babl-runner` orchestration workflows (`RunPlanTelemetryEmitter`,
+/// `record_review_signals_to_store`, `execute_babl_f_report_with_store`,
+/// `execute_babl_f_propose_with_store`, and `execute_babl_f_decide_with_store`)
+/// against [`SimSignalLogStore`] with seeded write-fault injection and zero
+/// filesystem I/O.
+#[cfg(feature = "adapters")]
+#[must_use]
+pub fn run_babl_runner_orchestration_scenario(seed: u64) -> BablRunnerSimReport {
+    let sim_seed = SimSeed(seed);
+    let commit_hex = format!("{seed:040x}");
+    let mut report = BablRunnerSimReport {
+        seed: sim_seed,
+        telemetry_events_emitted: 0,
+        review_signals_recorded: 0,
+        proposals_recorded: 0,
+        write_fault_refused_cleanly: false,
+        ruling_accepted: false,
+    };
+    let _ = resolve_commit_oid(Some(&commit_hex)).map(|oid| {
+        report = run_babl_runner_orchestration_with_oid(sim_seed, &oid);
+    });
+    report
+}
+
+#[cfg(feature = "adapters")]
+fn run_babl_runner_orchestration_with_oid(sim_seed: SimSeed, oid: &GitOid) -> BablRunnerSimReport {
+    // 1. RunPlanTelemetryEmitter over SimSignalLogStore detects budget overrun in-memory.
+    let mut emitter = RunPlanTelemetryEmitter::from_store(
+        Box::new(SimSignalLogStore::new(sim_seed)),
+        oid.clone(),
+        TelemetryBudget::default(),
+    );
+    emitter.observe_job_telemetry(JobTelemetrySample {
+        job_id: symbiote_kernel::JobId::const_new::<1>(),
+        elapsed_ms: 90_000,
+        total_tokens: 500_000,
+        cost_micros: 20_000_000,
+    });
+    let telemetry_events_emitted = emitter.signal_log().len();
+
+    // 2. Cross-review signal recording + babl-f report/propose/decide over SimSignalLogStore.
+    let mut store = SimSignalLogStore::new(sim_seed);
+    let mut review_signals_recorded = 0usize;
+    let mut proposals_recorded = 0usize;
+    let mut write_fault_refused_cleanly = false;
+    let mut ruling_accepted = false;
+
+    let _ = build_sim_telemetry_event(oid.clone(), "sim cross-review observation 1", None)
+        .zip(build_sim_telemetry_event(oid.clone(), "sim cross-review observation 2", None))
+        .zip(SignalLogPath::try_new("sim://babl-signals.jsonl".to_owned()).ok())
+        .map(|((ev1, ev2), log_path)| {
+            drop(record_review_signals_to_store(&mut store, &[ev1, ev2]).map(|ids| {
+                review_signals_recorded = ids.len();
+            }));
+            let rep = execute_babl_f_report_with_store(&store, &[], log_path.clone());
+            let before_fault_len = store.signal_log().len();
+
+            // Inject 100% transient write fault: propose --record must fail closed cleanly.
+            store.set_faults(SimSignalLogFaultConfig {
+                write_fail_pct: Percent::HUNDRED,
+                rollback_fail_pct: Percent::ZERO,
+            });
+            let fault_err = execute_babl_f_propose_with_store(
+                &mut store,
+                &[],
+                log_path.clone(),
+                Some(oid),
+                BablFRecordMode::AppendToLog,
+            )
+            .is_err();
+            write_fault_refused_cleanly = all_true(&[
+                fault_err,
+                store.signal_log().len() == before_fault_len,
+                rep.report.total_events == review_signals_recorded,
+            ]);
+
+            // Clear faults: propose --record persists proposals, then decide accepts the first.
+            store.set_faults(SimSignalLogFaultConfig::clean());
+            drop(
+                execute_babl_f_propose_with_store(
+                    &mut store,
+                    &[],
+                    log_path.clone(),
+                    Some(oid),
+                    BablFRecordMode::AppendToLog,
+                )
+                .map(|prop_out| {
+                    proposals_recorded = prop_out.recorded_event_ids.len();
+                    let _ = prop_out
+                        .recorded_event_ids
+                        .first()
+                        .copied()
+                        .zip(RationaleText::try_new("Accepted in Tier 4 DST".to_owned()).ok())
+                        .zip(WatchRepoPath::try_new(".".to_owned()).ok())
+                        .map(|((target_event, rationale), repo_path)| {
+                            let decide_opts = BablFDecideOptions {
+                                repo_path,
+                                signal_log: Some(log_path.clone()),
+                                target_event,
+                                verdict: HumanVerdict::Accepted,
+                                rationale,
+                                preferences: None,
+                                commit_oid: Some(oid.clone()),
+                                supersedes_rule: None,
+                                trade_off: None,
+                                retirement_gate: None,
+                                format: OutputFormat::Json,
+                            };
+                            drop(
+                                execute_babl_f_decide_with_store(
+                                    &mut store,
+                                    &[],
+                                    &decide_opts,
+                                    log_path,
+                                )
+                                .map(|dec_out| {
+                                    ruling_accepted =
+                                        dec_out.resulting_status == ClaimStatus::Accepted;
+                                }),
+                            );
+                        });
+                }),
+            );
+        });
+
+    BablRunnerSimReport {
+        seed: sim_seed,
+        telemetry_events_emitted,
+        review_signals_recorded,
+        proposals_recorded,
+        write_fault_refused_cleanly,
+        ruling_accepted,
+    }
 }
 
 /// Execute a deterministic simulation verifying [`EventLogSoftLimitObserver`]

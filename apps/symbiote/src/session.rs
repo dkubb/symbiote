@@ -589,6 +589,19 @@ impl From<CliExitCode> for std::process::ExitCode {
     }
 }
 
+impl From<symbiote_babl_runner::RunnerError> for AppError {
+    fn from(err: symbiote_babl_runner::RunnerError) -> Self {
+        match err {
+            symbiote_babl_runner::RunnerError::InvalidConfig { field, detail } => {
+                Self::InvalidConfig { field, detail }
+            }
+            symbiote_babl_runner::RunnerError::Io { operation, detail } => {
+                Self::Io { operation, detail }
+            }
+        }
+    }
+}
+
 impl AppError {
     /// Return the closed [`CliExitCode`] classification for this [`AppError`].
     ///
@@ -1005,15 +1018,6 @@ fn summarize_completed_session(
             },
         )
     })
-}
-
-pub(crate) fn write_soft_limit_warnings(
-    crossings: &[symbiote_runtime::SoftLimitCrossing],
-    sink: &mut dyn std::io::Write,
-) {
-    for crossing in crossings {
-        drop(writeln!(sink, "symbiote: warning: {crossing}"));
-    }
 }
 
 pub(crate) fn log_execution_soft_limits(

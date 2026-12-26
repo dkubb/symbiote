@@ -25,6 +25,7 @@ the full dependency DAG and injectable port inventory.
 | 2 | `crates/symbiote-provider-contract` | Shared provider wire DTOs, strict JSON Schema rendering, prompt bounds, and fail-closed ACL validation. |
 | 3 | `crates/symbiote-adapter-cli` | Local CLI provider adapter (`agy`, `codex`) behind injectable process and cgroup v2 containment seams. |
 | 3 | `crates/symbiote-adapter-llm` | `OpenResponses` `/responses` HTTP provider adapter behind injectable HTTP transport seams. |
+| 3 | `crates/symbiote-babl-runner` | Wave B/C orchestration workflows (`watch`, `review`, `babl-f`, `backtest`, telemetry) behind injectable ports. |
 | 4 | `crates/symbiote-sim` | Seeded Deterministic Simulation Testing (DST) world implementing every injectable `Port` trait in [docs/architecture.md](docs/architecture.md#4-injectable-port-and-domain-trait-inventory). |
 | 5 | `apps/symbiote` (`sym`, `symbiote`) | Application composition root, CLI parser, durable `Session` runner, status inspection, and reconciliation. |
 

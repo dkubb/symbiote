@@ -14,15 +14,17 @@ use symbiote_babl::{
     AffectedCrates, ClaimStatus, FormatVersion, GitOid, LinkedTags, PreventionLayer, RuleId,
     SignalBody, SignalEvent, SignalSource, WorkStratum,
 };
+use symbiote_event_log::EventCapacity;
 use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
+use symbiote_runtime::InMemorySignalLogStore;
 
-use super::{
+use symbiote_babl_runner::review::{
     DEFAULT_PREFERENCES_REL_PATH, DetectorTier, ExitSemantics, FindingDisposition,
     GitRangeInspection, GitRefSpec, GitRefSpecShapeError, MAX_PACK_MANIFEST_BYTES,
     MAX_PREFERENCES_BYTES, PACK_MANIFEST_FILE_NAME, PackId, PackManifestPath, PackSchemaVersion,
     PackValidationError, PackVersion, PackVersionShape, PackVersionShapeError, PreferencesPath,
     ReviewIsolation, ReviewMode, ReviewOptions, RevisionRange, RevisionRangeError, RubricFileRef,
-    SafeGitRefSpec, SignalLogPath, SignalLogSink, append_signals_jsonl, bounded_signal_summary,
+    SafeGitRefSpec, SignalLogPath, append_signals_jsonl, bounded_signal_summary,
     build_local_rule_id, derive_affected_crates, execute_review_internal,
     execute_review_with_runner, execute_review_with_runner_and_default_preferences,
     extract_detector_command_stances, extract_linked_tags, extract_policy_stances,
@@ -30,11 +32,11 @@ use super::{
     is_added_verus_escape_line, load_active_stratum_rubrics, parse_diff_added_lines,
     parse_diff_name_status, parse_pack_manifest, parse_preferences_markdown,
     parse_preferences_markdown_with, read_bounded_utf8_file, read_bounded_utf8_reader,
-    resolve_pack_paths, run_readonly_git_with_program, slugify_rule_component,
-    try_build_observation_event, try_build_tension_event, write_signals_to_sink,
+    record_review_signals_to_store, resolve_pack_paths, run_readonly_git_with_program,
+    slugify_rule_component, try_build_observation_event, try_build_tension_event,
+    write_signals_with_io,
 };
-use crate::cli::OutputFormat;
-use crate::session::AppError;
+use symbiote_babl_runner::types::OutputFormat;
 
 static PROP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -159,24 +161,6 @@ struct PropFailingRead;
 impl io::Read for PropFailingRead {
     fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
         Err(io::Error::other("prop read err"))
-    }
-}
-
-struct PropFaultySink {
-    fail_on: u8,
-}
-
-impl SignalLogSink for PropFaultySink {
-    fn write_line(&mut self, _line: &str) -> io::Result<()> {
-        if self.fail_on == 1 { Err(io::Error::other("write")) } else { Ok(()) }
-    }
-
-    fn flush_sink(&mut self) -> io::Result<()> {
-        if self.fail_on == 2 { Err(io::Error::other("flush")) } else { Ok(()) }
-    }
-
-    fn sync_sink(&mut self) -> io::Result<()> {
-        if self.fail_on == 3 { Err(io::Error::other("sync")) } else { Ok(()) }
     }
 }
 
@@ -838,10 +822,46 @@ proptest! {
             prop_assert!(try_build_observation_event("ok", WorkStratum::L1, ClaimStatus::Accepted, &insp, PreventionLayer::Evaluation, digest.clone()).is_err());
             if let Ok(ev) = try_build_observation_event("ok", WorkStratum::L1, ClaimStatus::Observed, &insp, PreventionLayer::Evaluation, digest) {
                 for fail_on in [1u8, 2, 3] {
-                    let mut sink = PropFaultySink { fail_on };
-                    prop_assert!(write_signals_to_sink(&mut sink, std::slice::from_ref(&ev), "m").is_err());
+                    let failed = write_signals_with_io(
+                        std::slice::from_ref(&ev),
+                        "m",
+                        &mut |_| {
+                            if fail_on == 1 { Err(io::Error::other("write")) } else { Ok(()) }
+                        },
+                        &mut || {
+                            if fail_on == 2 { Err(io::Error::other("flush")) } else { Ok(()) }
+                        },
+                        &mut || {
+                            if fail_on == 3 { Err(io::Error::other("sync")) } else { Ok(()) }
+                        },
+                    )
+                    .is_err();
+                    prop_assert!(failed);
                 }
-                prop_assert!(append_signals_jsonl(&dir.join("no-dir/log.jsonl"), &[ev]).is_err());
+                let mut store = InMemorySignalLogStore::new();
+                prop_assert_eq!(
+                    record_review_signals_to_store(&mut store, std::slice::from_ref(&ev))
+                        .map(|ids| ids.len()),
+                    Ok(1)
+                );
+                let mut cap = InMemorySignalLogStore::with_capacity(
+                    EventCapacity::const_new::<1>(),
+                    EventCapacity::const_new::<1>(),
+                );
+                prop_assert!(record_review_signals_to_store(&mut cap, &[ev.clone(), ev.clone()]).is_err());
+                prop_assert!(append_signals_jsonl(&dir.join("no-dir/log.jsonl"), std::slice::from_ref(&ev)).is_err());
+                let locked_p = dir.join("locked-review.jsonl");
+                if let Ok(lf) = fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .append(true)
+                    .open(&locked_p)
+                    && let Ok(held) =
+                        symbiote_babl_runner::lock_exclusive_file(lf, "hold prop review lock")
+                {
+                    prop_assert!(append_signals_jsonl(&locked_p, &[ev]).is_err());
+                    drop(held);
+                }
             }
             prop_assert!(try_build_tension_event(r1.clone(), r2.clone(), WorkStratum::L4, ClaimStatus::Contested, " ", &insp).is_err());
             prop_assert!(try_build_tension_event(r1.clone(), r1.clone(), WorkStratum::L4, ClaimStatus::Contested, "c", &insp).is_err());
@@ -853,8 +873,76 @@ proptest! {
                 prop_assert!(serde_json::from_str::<SignalEvent>(line).is_ok());
             }
         }
-        drop(AppError::MissingConfig("x"));
         let _ = SignalBody::Observation;
         drop(fs::remove_dir_all(&dir));
+    }
+}
+
+mod record_review_signals_to_store {
+    use super::*;
+    use symbiote_babl_runner::RunnerError;
+    use symbiote_runtime::SignalLogStore as _;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn appends_all_events_in_order_and_fails_closed_at_capacity(count in 1usize..=4) {
+            if let (Ok(oid), Ok(digest)) = (
+                GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
+                ArtifactDigest::sha256_from_bytes(b"prop-rti-review"),
+            ) {
+                let insp = GitRangeInspection {
+                    head_commit_oid: oid,
+                    changed_files: Vec::new(),
+                    added_lines: Vec::new(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                };
+                let signals: Vec<SignalEvent> = (0..count)
+                    .filter_map(|i| {
+                        try_build_observation_event(
+                            &format!("prop review obs {i}"),
+                            WorkStratum::L2,
+                            ClaimStatus::Observed,
+                            &insp,
+                            PreventionLayer::Evaluation,
+                            digest.clone(),
+                        )
+                        .ok()
+                    })
+                    .collect();
+                let mut store = InMemorySignalLogStore::new();
+                if let Ok(ids) =
+                    symbiote_babl_runner::record_review_signals_to_store(&mut store, &signals)
+                {
+                    prop_assert_eq!(ids.len(), signals.len());
+                    prop_assert_eq!(store.signal_log().len(), signals.len());
+                    for (idx, id) in ids.iter().enumerate() {
+                        prop_assert_eq!(
+                            *id.producer(),
+                            symbiote_babl_runner::BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID
+                        );
+                        prop_assert_eq!(*id.seq(), u64::try_from(idx + 1).unwrap_or(0));
+                    }
+                }
+                if signals.len() >= 2 {
+                    let mut cap1 = InMemorySignalLogStore::with_capacity(
+                        EventCapacity::const_new::<1>(),
+                        EventCapacity::const_new::<1>(),
+                    );
+                    let err =
+                        symbiote_babl_runner::record_review_signals_to_store(&mut cap1, &signals);
+                    let is_io_err = matches!(
+                        err,
+                        Err(RunnerError::Io {
+                            operation: "append cross-review signal to SignalLogStore",
+                            ref detail,
+                        }) if !detail.is_empty()
+                    );
+                    prop_assert!(is_io_err);
+                }
+            }
+        }
     }
 }
