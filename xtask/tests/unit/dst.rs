@@ -310,17 +310,24 @@ fn runs_dry_run_and_propagates_write_spawn_and_exit_errors() -> Result<(), Strin
 }
 
 /// Write a stand-in for Cargo. `sh nextest run ...` runs this file, which writes a
-/// receipt for each track in `$RAN`, with the window in `$WINDOW` if it is set.
+/// passing receipt for each track in `$RAN` and a failing receipt for each track in
+/// `$FAILED`, with the window in `$WINDOW` and status suffix in `$STATUS` if set,
+/// and exits with `$EXIT_CODE` (default `0`).
 fn write_fake_nextest(dir: &Path) -> io::Result<()> {
     fs::write(
         dir.join("nextest"),
-        r#"for track in $RAN; do
-    seeds="start_seed=$SYMBIOTE_DST_START_SEED seeds=$SYMBIOTE_DST_SEED_COUNT"
-    echo "${WINDOW:-$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS}" \
+        r#"seeds="start_seed=$SYMBIOTE_DST_START_SEED seeds=$SYMBIOTE_DST_SEED_COUNT"
+for track in $RAN; do
+    echo "${WINDOW:-$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS}${STATUS- status=passed}" \
+        > "$SYMBIOTE_DST_RECEIPT_DIR/$track.receipt"
+done
+for track in $FAILED; do
+    echo "${WINDOW:-$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS} status=failed" \
         > "$SYMBIOTE_DST_RECEIPT_DIR/$track.receipt"
 done
 [ -z "$EXTRA_ENTRY" ] || mkdir "$SYMBIOTE_DST_RECEIPT_DIR/directory"
 [ -z "$NO_DIR" ] || rm -r "$SYMBIOTE_DST_RECEIPT_DIR"
+exit "${EXIT_CODE:-0}"
 "#,
     )
 }
@@ -368,7 +375,7 @@ fn a_run_passes_only_with_proof_of_the_requested_window() -> Result<(), String> 
         assert!(text.ends_with(expected), "{args:?}: {text}");
     }
 
-    let failing: [ReceiptCase<'_>; 10] = [
+    let failing: [ReceiptCase<'_>; 12] = [
         (&window, &[("RAN", "")], "tracks did not run"),
         (&filtered, &[("RAN", "")], "tracks did not run"),
         (&["--trials=8", "--filter=test(x)"], &[("RAN", "")], "tracks did not run"),
@@ -377,9 +384,15 @@ fn a_run_passes_only_with_proof_of_the_requested_window() -> Result<(), String> 
         (&window, &[("RAN", &all_but_one)], "seeds=25 trials=8: atlas_routing"),
         (
             &window,
+            &[("RAN", &all_but_one), ("FAILED", "atlas_routing")],
+            "recorded failure for start_seed=5000 seeds=25 trials=8: atlas_routing",
+        ),
+        (
+            &window,
             &[("RAN", "env_policy"), ("WINDOW", "start_seed=1 seeds=25 trials=8")],
             "does not prove",
         ),
+        (&window, &[("RAN", "env_policy"), ("STATUS", " status=unknown")], "does not prove"),
         (&window, &[("RAN", "unknown")], "does not prove"),
         (&window, &[("RAN", ""), ("EXTRA_ENTRY", "1")], "failed to read"),
         (&window, &[("RAN", ""), ("NO_DIR", "1")], "failed to read"),
@@ -403,6 +416,81 @@ fn a_run_passes_only_with_proof_of_the_requested_window() -> Result<(), String> 
     fs::write(blocked.path.join("target"), "").map_err(|e| e.to_string())?;
     let blocked_run = run_fake_nextest(&blocked.path, &window, &ran_all, &mut Vec::new());
     assert!(blocked_run.is_err_and(|e| e.contains("failed to create")));
+    Ok(())
+}
+
+#[test]
+fn a_failed_run_still_audits_and_reports_seed_window_receipts() -> Result<(), String> {
+    let temp = TempDir::new("failed-receipts")?;
+    write_fake_nextest(&temp.path).map_err(|e| e.to_string())?;
+    let window = ["--start-seed=5000", "--seeds=25", "--trials=8"];
+    let every = SEED_WINDOW_TRACKS.join(" ");
+    let all_but_one = SEED_WINDOW_TRACKS[1..].join(" ");
+
+    let mut complete_fail_out = Vec::new();
+    let complete_fail = run_fake_nextest(
+        &temp.path,
+        &window,
+        &[("RAN", &all_but_one), ("FAILED", "atlas_routing"), ("EXIT_CODE", "1")],
+        &mut complete_fail_out,
+    );
+    let complete_fail_stdout = String::from_utf8(complete_fail_out).map_err(|e| e.to_string())?;
+    assert!(complete_fail.as_ref().is_err_and(|e| {
+        e.contains("exited with")
+            && e.contains(
+                "all 32 seed-window tracks finished start_seed=5000 seeds=25 trials=8 (failed: atlas_routing)",
+            )
+    }));
+    assert!(complete_fail_stdout.ends_with(
+        "dst: all 32 seed-window tracks finished start_seed=5000 seeds=25 trials=8 (failed: atlas_routing)\n"
+    ));
+
+    let mut all_passed_fail_out = Vec::new();
+    let all_passed_fail = run_fake_nextest(
+        &temp.path,
+        &window,
+        &[("RAN", &every), ("EXIT_CODE", "1")],
+        &mut all_passed_fail_out,
+    );
+    let all_passed_stdout = String::from_utf8(all_passed_fail_out).map_err(|e| e.to_string())?;
+    assert!(all_passed_fail.as_ref().is_err_and(|e| {
+        e.contains("all 32 seed-window tracks passed start_seed=5000 seeds=25 trials=8, but the test command failed")
+    }));
+    assert!(all_passed_stdout.ends_with(
+        "dst: all 32 seed-window tracks passed start_seed=5000 seeds=25 trials=8, but the test command failed\n"
+    ));
+
+    let mut incomplete_fail_out = Vec::new();
+    let incomplete_fail = run_fake_nextest(
+        &temp.path,
+        &window,
+        &[("FAILED", "atlas_routing"), ("EXIT_CODE", "1")],
+        &mut incomplete_fail_out,
+    );
+    let incomplete_stdout = String::from_utf8(incomplete_fail_out).map_err(|e| e.to_string())?;
+    assert!(incomplete_fail.as_ref().is_err_and(|e| {
+        e.contains("incomplete start_seed=5000 seeds=25 trials=8: 1/32 seed-window tracks finished")
+    }));
+    assert!(incomplete_stdout.contains(
+        "dst: incomplete start_seed=5000 seeds=25 trials=8: 1/32 seed-window tracks finished"
+    ));
+
+    let fail_receipt_err = run_fake_nextest(
+        &temp.path,
+        &window,
+        &[("NO_DIR", "1"), ("EXIT_CODE", "1")],
+        &mut Vec::new(),
+    );
+    assert!(fail_receipt_err.as_ref().is_err_and(|e| e.contains("failed to read")));
+
+    let mut fail_summary_on_err = FailAfterFirstLine { saw_newline: false };
+    let fail_unwritten = run_fake_nextest(
+        &temp.path,
+        &window,
+        &[("RAN", &all_but_one), ("FAILED", "atlas_routing"), ("EXIT_CODE", "1")],
+        &mut fail_summary_on_err,
+    );
+    assert!(fail_unwritten.is_err_and(|e| e.contains("failed to write dst summary")));
     Ok(())
 }
 

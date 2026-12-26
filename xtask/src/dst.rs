@@ -7,13 +7,16 @@
 //! optimized speed with all debug and overflow assertions active without
 //! invalidating the main Cargo build cache.
 //!
-//! The seed-window tracks write one receipt each. A run that cannot prove that
-//! every track ran the requested window fails, so an ignored window cannot pass.
+//! The seed-window tracks write one receipt each (stating whether the finished
+//! window passed or failed). On pass, every required track must have a passing
+//! receipt; on failure, `cargo xtask dst` still audits and reports the receipts
+//! so callers such as `sym watch` can distinguish a completed oracle failure
+//! from a build error or partial run.
 //!
 //! This command is strictly opt-in / scheduled and is NEVER wired into
 //! `cargo xtask ci`.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
@@ -70,6 +73,12 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
 
 /// Default starting seed for `cargo xtask dst`.
 pub(crate) const DEFAULT_START_SEED: u64 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackReceiptStatus {
+    Passed,
+    Failed,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DstSweepConfig {
@@ -135,18 +144,43 @@ fn run_with_program(
     fs::create_dir_all(&isolated_dir)
         .and_then(|()| fs::create_dir(&receipts))
         .map_err(|err| format!("failed to create `{}`: {err}", receipts.display()))?;
-    let outcome =
-        run_command_spec(repo_root, &spec).and_then(|()| check_receipts(&receipts, &config));
+    let cmd_outcome = run_command_spec(repo_root, &spec);
+    let receipt_outcome = check_receipts(&receipts, &config, cmd_outcome.is_ok());
     drop(fs::remove_dir_all(&receipts));
-    let summary = outcome?;
-    writeln!(out, "dst: {summary}").map_err(|err| format!("failed to write dst summary: {err}"))
+    match (cmd_outcome, receipt_outcome) {
+        (Ok(()), Ok(summary)) => writeln!(out, "dst: {summary}")
+            .map_err(|err| format!("failed to write dst summary: {err}")),
+        (Ok(()), Err(err)) => Err(err),
+        (Err(cmd_err), Ok(summary)) => {
+            writeln!(out, "dst: {summary}")
+                .map_err(|err| format!("failed to write dst summary: {err}"))?;
+            Err(format!("{cmd_err} ({summary})"))
+        }
+        (Err(cmd_err), Err(receipt_err)) => Err(format!("{cmd_err} ({receipt_err})")),
+    }
+}
+
+fn parse_receipt_status(receipt: &str, window: &str) -> Option<TrackReceiptStatus> {
+    let suffix = receipt.trim_end().strip_prefix(window)?;
+    match suffix {
+        " status=passed" => Some(TrackReceiptStatus::Passed),
+        " status=failed" => Some(TrackReceiptStatus::Failed),
+        _ => None,
+    }
 }
 
 /// Check that the seed-window tracks ran the window in `config`, and describe the proof.
 ///
-/// Without `--filter`, every track must have run. With `--filter`, at least one must
-/// have run if the command line names a window.
-fn check_receipts(dir: &Path, config: &DstSweepConfig) -> Result<String, String> {
+/// On a passing run without `--filter`, every track must have a passing receipt
+/// (with `--filter`, at least one must have run if the command line names a window).
+/// On a failing run, still inspects the receipts and reports whether every track
+/// finished the requested window (with at least one recorded failure) or whether
+/// the run was incomplete.
+fn check_receipts(
+    dir: &Path,
+    config: &DstSweepConfig,
+    tests_passed: bool,
+) -> Result<String, String> {
     let entries = fs::read_dir(dir)
         .and_then(Iterator::collect::<io::Result<Vec<_>>>)
         .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
@@ -156,38 +190,69 @@ fn check_receipts(dir: &Path, config: &DstSweepConfig) -> Result<String, String>
         config.seeds.as_u32(),
         config.trials.as_u8()
     );
-    let mut ran = BTreeSet::new();
+    let mut ran = BTreeMap::new();
     for path in entries.iter().map(fs::DirEntry::path) {
         let receipt = fs::read_to_string(&path)
             .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
-        let track = SEED_WINDOW_TRACKS
+        let (track, status) = SEED_WINDOW_TRACKS
             .iter()
             .copied()
             .find(|track| path.file_name() == Some(OsStr::new(&format!("{track}.receipt"))))
-            .filter(|_| receipt.trim_end() == window)
+            .and_then(|track| parse_receipt_status(&receipt, &window).map(|status| (track, status)))
             .ok_or_else(|| {
                 format!("`{}` does not prove `{window}`: `{receipt}`", path.display())
             })?;
-        let _ = ran.insert(track);
+        let _ = ran.insert(track, status);
     }
+    let failed: Vec<&str> = ran
+        .iter()
+        .filter_map(|(&track, &status)| (status == TrackReceiptStatus::Failed).then_some(track))
+        .collect();
     let missing: Vec<&str> =
-        SEED_WINDOW_TRACKS.iter().copied().filter(|track| !ran.contains(track)).collect();
+        SEED_WINDOW_TRACKS.iter().copied().filter(|track| !ran.contains_key(track)).collect();
+    if tests_passed {
+        if !failed.is_empty() {
+            return Err(format!(
+                "the tests passed, but these seed-window tracks recorded failure for {window}: {}",
+                failed.join(", ")
+            ));
+        }
+        if missing.is_empty() {
+            return Ok(format!("all {} seed-window tracks ran {window}", ran.len()));
+        }
+        return match (&config.filter, ran.is_empty()) {
+            (Some(_), false) => {
+                let names: Vec<&str> = ran.keys().copied().collect();
+                Ok(format!("only these seed-window tracks ran {window}: {}", names.join(", ")))
+            }
+            (Some(_), _) if !config.window_requested => {
+                Ok("the filter selected no seed-window track, so no seed window ran".to_owned())
+            }
+            _ => Err(format!(
+                "the tests passed, but these seed-window tracks did not run {window}: {}",
+                missing.join(", ")
+            )),
+        };
+    }
+    if missing.is_empty() && !failed.is_empty() {
+        return Ok(format!(
+            "all {} seed-window tracks finished {window} (failed: {})",
+            ran.len(),
+            failed.join(", ")
+        ));
+    }
     if missing.is_empty() {
-        return Ok(format!("all {} seed-window tracks ran {window}", ran.len()));
+        return Ok(format!(
+            "all {} seed-window tracks passed {window}, but the test command failed",
+            ran.len()
+        ));
     }
-    match (&config.filter, ran.is_empty()) {
-        (Some(_), false) => {
-            let names: Vec<&str> = ran.into_iter().collect();
-            Ok(format!("only these seed-window tracks ran {window}: {}", names.join(", ")))
-        }
-        (Some(_), _) if !config.window_requested => {
-            Ok("the filter selected no seed-window track, so no seed window ran".to_owned())
-        }
-        _ => Err(format!(
-            "the tests passed, but these seed-window tracks did not run {window}: {}",
-            missing.join(", ")
-        )),
-    }
+    Ok(format!(
+        "incomplete {window}: {}/{} seed-window tracks finished (missing: {})",
+        ran.len(),
+        SEED_WINDOW_TRACKS.len(),
+        missing.join(", ")
+    ))
 }
 
 fn parse_profile(raw: &str) -> Result<DstSweepProfile, String> {
