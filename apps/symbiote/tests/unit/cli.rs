@@ -65,6 +65,7 @@ mod app_command {
                 AppCommand::Status,
                 AppCommand::Reconcile,
                 AppCommand::Watch,
+                AppCommand::Review,
             ]
         );
         #[cfg(not(feature = "sim"))]
@@ -77,6 +78,7 @@ mod app_command {
                 AppCommand::Status,
                 AppCommand::Reconcile,
                 AppCommand::Watch,
+                AppCommand::Review,
             ]
         );
         for (idx, &cmd) in AppCommand::members().iter().enumerate() {
@@ -2162,6 +2164,129 @@ mod requested_output_format_os {
         ] {
             assert_eq!(crate::cli::canonical_flag_name(flag), flag);
             let _ = crate::cli::value_taking_flag_name(flag);
+        }
+    }
+}
+
+mod review_flags {
+    use symbiote_babl::WorkStratum;
+
+    use super::*;
+
+    #[test]
+    fn parses_valid_review_invocations_and_rejects_invalid_or_missing_flags() {
+        let minimal = parse_cli_args([
+            "review",
+            "--pack",
+            "packs/babl-f.pack.yaml",
+            "--rev",
+            "main..HEAD",
+            "--stratum",
+            "L2",
+        ]);
+        assert!(matches!(
+            minimal,
+            Ok(CliCommand::Review(ref opts))
+                if opts.pack.as_str() == "packs/babl-f.pack.yaml"
+                    && opts.rev.to_string() == "main..HEAD"
+                    && opts.stratum == WorkStratum::L2
+                    && opts.output_log.is_none()
+                    && opts.preferences.is_none()
+                    && opts.format == OutputFormat::Text
+        ));
+
+        let full = parse_cli_args([
+            "review",
+            "--pack",
+            "packs/babl-f.pack.yaml",
+            "--rev",
+            "origin/main~1..HEAD",
+            "--stratum",
+            "L4",
+            "--output-log",
+            "signals.jsonl",
+            "--preferences",
+            "spec/PREFERENCES.md",
+            "--json",
+        ]);
+        assert!(matches!(
+            full,
+            Ok(CliCommand::Review(ref opts))
+                if opts.output_log.as_ref().map(crate::review::SignalLogPath::as_str)
+                    == Some("signals.jsonl")
+                    && opts.preferences.as_ref().map(crate::review::PreferencesPath::as_str)
+                        == Some("spec/PREFERENCES.md")
+                    && opts.format == OutputFormat::Json
+        ));
+
+        assert_eq!(
+            parse_cli_args(["review", "--rev", "main..HEAD", "--stratum", "L1"]),
+            Err(CliParseError::MissingRequiredFlag("--pack"))
+        );
+        assert_eq!(
+            parse_cli_args(["review", "--pack", "p.yaml", "--stratum", "L1"]),
+            Err(CliParseError::MissingRequiredFlag("--rev"))
+        );
+        assert_eq!(
+            parse_cli_args(["review", "--pack", "p.yaml", "--rev", "main..HEAD"]),
+            Err(CliParseError::MissingRequiredFlag("--stratum"))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_review_flag_values_and_scans_json_flag() {
+        for (bad_args, expected_flag) in [
+            (vec!["review", "--pack", "   ", "--rev", "main..HEAD", "--stratum", "L1"], "--pack"),
+            (vec!["review", "--pack", "p.yaml", "--rev", "HEAD", "--stratum", "L1"], "--rev"),
+            (
+                vec!["review", "--pack", "p.yaml", "--rev", "main..HEAD", "--stratum", "L9"],
+                "--stratum",
+            ),
+            (
+                vec![
+                    "review",
+                    "--pack",
+                    "p.yaml",
+                    "--rev",
+                    "main..HEAD",
+                    "--stratum",
+                    "L1",
+                    "--output-log",
+                    "   ",
+                ],
+                "--output-log",
+            ),
+            (
+                vec![
+                    "review",
+                    "--pack",
+                    "p.yaml",
+                    "--rev",
+                    "main..HEAD",
+                    "--stratum",
+                    "L1",
+                    "--preferences",
+                    "   ",
+                ],
+                "--preferences",
+            ),
+        ] {
+            let err = parse_cli_args(bad_args);
+            assert!(
+                matches!(err, Err(CliParseError::InvalidFlagValue { flag, .. }) if flag == expected_flag),
+                "expected InvalidFlagValue({expected_flag}), got {err:?}"
+            );
+        }
+
+        for flag in ["--pack", "--rev", "--stratum", "--output-log", "--preferences"] {
+            assert_eq!(
+                super::super::requested_output_format_os(["review", flag, "--json"]),
+                OutputFormat::Json
+            );
+            assert_eq!(
+                super::super::requested_output_format_os(["review", flag, "value"]),
+                OutputFormat::Text
+            );
         }
     }
 }

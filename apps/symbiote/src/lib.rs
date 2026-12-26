@@ -14,6 +14,7 @@ mod format;
 mod plan_runner;
 mod provenance;
 mod reconcile;
+mod review;
 mod session;
 mod status;
 mod telemetry;
@@ -268,6 +269,8 @@ fn execute_command_dyn(
         }
         CliCommand::Reconcile(opts) => reconcile_session_jobs(opts)
             .map(|summary| format_reconcile_summary(&summary, opts.format)),
+        CliCommand::Review(opts) => execute_review_with_runner(opts, runner)
+            .map(|summary| format_review_summary(&summary, opts.format)),
         CliCommand::RunPlan(opts) => {
             let spawner = SyncRunnerSpawner(runner);
             let output = execute_plan_with_ports(
@@ -366,7 +369,7 @@ pub use crate::cli::{DemoOptions, DstOptions};
 pub use crate::format::{
     CliOutputFormatVersion, format_cli_error, format_plan_dry_run, format_plan_execution_output,
     format_plan_run_summary, format_provider_schema, format_reconcile_summary,
-    format_session_status, format_session_summary, format_watch_report,
+    format_review_summary, format_session_status, format_session_summary, format_watch_report,
 };
 #[cfg(feature = "sim")]
 pub use crate::format::{format_demo_report, format_dst_reports};
@@ -394,6 +397,19 @@ pub use crate::reconcile::{
     ReconcileResolution, ReconcileSummary, ReconciledJobEntry, ReconciledJobList,
     reconcile_session_jobs,
 };
+pub use crate::review::{
+    ActiveStratumContext, CrossReviewProfile, CrossReviewReviewer, DEFAULT_PREFERENCES_REL_PATH,
+    DetectorTier, ExitSemantics, FindingDisposition, GitRefSpec, GitRefSpecShapeError,
+    HardConstraint, LoadedRubric, LocalPreference, MAX_AUTHORITY_ORDER_ENTRIES, MAX_PACK_DETECTORS,
+    MAX_PACK_HARD_CONSTRAINTS, MAX_PACK_MANIFEST_BYTES, MAX_PACK_REVIEWERS, MAX_PACK_RUBRIC_FILES,
+    MAX_PREFERENCES_BYTES, MAX_RUBRIC_FILE_BYTES, PACK_MANIFEST_FILE_NAME, PackDetector, PackId,
+    PackManifest, PackManifestPath, PackSchemaVersion, PackValidationError, PackVersion,
+    PackVersionShape, PackVersionShapeError, PreferencesPath, ReviewIsolation, ReviewMode,
+    ReviewOptions, ReviewSummary, RevisionRange, RevisionRangeError, RubricFileRef, SafeGitRefSpec,
+    StratumRubric, append_signals_jsonl, execute_review_with_runner,
+    execute_review_with_runner_and_default_preferences, load_active_stratum_rubrics,
+    parse_pack_manifest, parse_preferences_markdown, resolve_pack_paths,
+};
 pub use crate::session::{
     AppError, BudgetStopResumability, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE,
     CAP_TESTS, CAP_VERIFY, CliErrorKind, CliExitCode, DEFAULT_SESSION_CAPACITY, EXIT_CODE_FAILURE,
@@ -411,7 +427,13 @@ pub use crate::status::{
     JobStatusList, JobStatusSummary, MAX_STATUS_JOBS, ProvenanceLogTailHealth, SessionRecordList,
     SessionStatusSummary, StatusDiagnostic, StatusDisposition, inspect_session_status,
 };
-<<<<<<< HEAD
+pub use crate::telemetry::{
+    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,
+    LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter, TelemetryBudget,
+    TokenBudgetLimit, build_operational_signal_event, is_provider_parse_rejection,
+    operational_signal_stratum, operational_signal_subgraph, operational_signal_subgraph_spec,
+    operational_signal_target_layer, resolve_telemetry_commit_oid, sanitize_signal_summary,
+};
 pub use crate::watch::{
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
     DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, GitRefName, MAX_WATCH_CYCLES,
@@ -421,14 +443,6 @@ pub use crate::watch::{
     WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchRepoPath,
     WatchReport, WatchScratchDir, WatchStopReason, execute_watch_with_ports, load_signal_log,
     parse_and_replay_signal_log,
-=======
-pub use crate::telemetry::{
-    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,
-    LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter, TelemetryBudget,
-    TokenBudgetLimit, build_operational_signal_event, is_provider_parse_rejection,
-    operational_signal_stratum, operational_signal_subgraph, operational_signal_subgraph_spec,
-    operational_signal_target_layer, resolve_telemetry_commit_oid, sanitize_signal_summary,
->>>>>>> dkubb/add/live-telemetry-signal-emitter
 };
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through

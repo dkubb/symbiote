@@ -1,0 +1,2228 @@
+//! Read-only `sym review --pack` cross-review runner for pluggable `babl-f` packs.
+//!
+//! Validates `babl-f.pack.yaml` manifests fail-closed, loads only the active
+//! [`WorkStratum`]'s rubrics plus compact hard constraints, inspects a pinned
+//! Git revision range strictly read-only through an injectable [`ProcessRunner`],
+//! emits `FormatVersion::V1` [`SignalEvent`] values with `source_pack`
+//! provenance into an append-only JSONL signal log, and surfaces conflicts
+//! against local preferences as first-class `ClaimStatus::Contested`
+//! [`PreferenceTension`] signals without mutating local policy.
+
+use core::fmt;
+use core::num::NonZeroU8;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
+
+use symbiote_adapter_cli::{CommandArgs, CommandSpec, CommandStdin, ProcessRunner, ProgramName};
+use symbiote_babl::{
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid,
+    LeadingLowercaseAscii, LinkedTags, ObservationPayload, PreferenceTension, PreventionLayer,
+    RationaleText, ReproWitness, RequirementTag, RuleId, SignalBody, SignalEvent,
+    SignalEventParams, SignalSource, SignalSummary, WorkStratum,
+};
+use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
+use thiserror::Error;
+use yaml_rust2::{Yaml, YamlLoader};
+
+use crate::cli::OutputFormat;
+use crate::session::AppError;
+use crate::status::open_readonly_regular_file;
+
+/// Default manifest file name inside a pack directory (`babl-f.pack.yaml`).
+pub const PACK_MANIFEST_FILE_NAME: &str = "babl-f.pack.yaml";
+
+/// Default repository-relative path to residual local engineering preferences.
+pub const DEFAULT_PREFERENCES_REL_PATH: &str = "spec/PREFERENCES.md";
+
+/// Maximum permitted byte size of a `babl-f.pack.yaml` manifest (`256 KiB`).
+pub const MAX_PACK_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// Maximum permitted byte size of one loaded rubric file (`512 KiB`).
+pub const MAX_RUBRIC_FILE_BYTES: usize = 512 * 1024;
+
+/// Maximum permitted byte size of a local preferences Markdown file (`512 KiB`).
+pub const MAX_PREFERENCES_BYTES: usize = 512 * 1024;
+
+/// Maximum number of `authority_order` entries declared in one pack manifest.
+pub const MAX_AUTHORITY_ORDER_ENTRIES: usize = 16;
+
+/// Maximum number of compact `hard_constraints` declared in one pack manifest.
+pub const MAX_PACK_HARD_CONSTRAINTS: usize = 64;
+
+/// Maximum number of rubric file entries declared in one Work Stratum.
+pub const MAX_PACK_RUBRIC_FILES: usize = 64;
+
+/// Maximum number of `detectors` declared in one pack manifest.
+pub const MAX_PACK_DETECTORS: usize = 64;
+
+/// Maximum number of `cross_review.reviewers` declared in one pack manifest.
+pub const MAX_PACK_REVIEWERS: usize = 32;
+
+const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
+    "authority_order",
+    "cross_review",
+    "detectors",
+    "exploration_amplifiers",
+    "hard_constraints",
+    "pack_id",
+    "principles",
+    "schema_version",
+    "stratified_rubrics",
+    "version",
+];
+
+/// Bounded `babl-f.pack.yaml` schema discriminator (`1..=1`).
+///
+/// Backed by [`NonZeroU8`] so `0` is unrepresentable in layout and
+/// `Option<PackSchemaVersion>` carries zero size overhead.
+#[verin::domain(1..=1)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackSchemaVersion(NonZeroU8);
+
+const _: () = assert!(
+    core::mem::size_of::<Option<PackSchemaVersion>>() == core::mem::size_of::<PackSchemaVersion>()
+);
+const _: () = assert!(core::mem::size_of::<PackSchemaVersion>() == core::mem::size_of::<u8>());
+
+impl PackSchemaVersion {
+    /// Current supported `babl-f.pack.yaml` manifest schema (`1`).
+    pub const V1: Self = Self::const_new::<1>();
+}
+
+/// Validated pack identifier (`1..=64` lowercase ASCII identifier starting with `a..=z`).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=64),
+    each_char(ascii_lowercase | ascii_digit | '-' | '_'),
+    predicate(LeadingLowercaseAscii),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackId(String);
+
+/// Typed error returned when a [`PackVersion`] violates pack release-tag shape rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
+#[error(
+    "pack release tag must start with an ASCII alphanumeric character and contain at least one ASCII digit"
+)]
+pub struct PackVersionShapeError;
+
+/// Pure `verin` predicate requiring a [`PackVersion`] to start with ASCII alphanumeric
+/// and include at least one ASCII digit (rejecting floating tags like `latest`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PackVersionShape;
+
+impl verin::Predicate<str> for PackVersionShape {
+    type Error = PackVersionShapeError;
+
+    fn check(value: &str) -> Result<(), Self::Error> {
+        let bytes = value.as_bytes();
+        if bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.iter().any(u8::is_ascii_digit)
+        {
+            Ok(())
+        } else {
+            Err(PackVersionShapeError)
+        }
+    }
+}
+
+/// Validated pinned pack release identifier (`1..=64` ASCII bytes, e.g. `2026-12-v4` or `1.0.0`).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=64),
+    each_char(ascii_alphanumeric | '.' | '-' | '_'),
+    predicate(PackVersionShape),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackVersion(String);
+
+/// Typed error returned when a [`GitRefSpec`] violates safe Git reference syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
+#[error("Git ref must not start with `-`, `/`, or `.`, end with `/` or `.`, or contain `..`")]
+pub struct GitRefSpecShapeError;
+
+/// Pure `verin` predicate blocking Git option injection (`-`), empty path segments,
+/// and nested range dots (`..`) inside one endpoint of a [`RevisionRange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SafeGitRefSpec;
+
+impl verin::Predicate<str> for SafeGitRefSpec {
+    type Error = GitRefSpecShapeError;
+
+    fn check(value: &str) -> Result<(), Self::Error> {
+        let bytes = value.as_bytes();
+        let bad_edge = bytes.first().is_none_or(|b| matches!(b, b'-' | b'/' | b'.'))
+            || bytes.last().is_none_or(|b| matches!(b, b'/' | b'.'));
+        if bad_edge || value.contains("..") { Err(GitRefSpecShapeError) } else { Ok(()) }
+    }
+}
+
+/// Validated single Git revision endpoint (`1..=128` safe ASCII ref bytes).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=128),
+    each_char(ascii_alphanumeric | '.' | '_' | '/' | '-' | '~' | '^'),
+    predicate(SafeGitRefSpec),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitRefSpec(String);
+
+/// Fail-closed validation error returned when parsing a pinned [`RevisionRange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum RevisionRangeError {
+    /// Input omitted the required `..` two-dot range separator.
+    #[error("revision range must use `BASE..HEAD` two-dot syntax")]
+    MissingSeparator,
+    /// Input used unsupported three-dot `...` symmetric-diff syntax.
+    #[error("revision range must use two-dot `BASE..HEAD` syntax, not `...`")]
+    TripleDotUnsupported,
+    /// Base endpoint violated [`GitRefSpec`] invariants.
+    #[error("invalid base ref in revision range")]
+    InvalidBase,
+    /// Head endpoint violated [`GitRefSpec`] invariants.
+    #[error("invalid head ref in revision range")]
+    InvalidHead,
+}
+
+/// Validated two-dot pinned Git revision range (`BASE..HEAD`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RevisionRange {
+    base: GitRefSpec,
+    head: GitRefSpec,
+}
+
+impl RevisionRange {
+    /// Parse a two-dot `BASE..HEAD` revision range fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RevisionRangeError`] if the separator is absent, three-dot
+    /// syntax is supplied, or either endpoint violates [`GitRefSpec`].
+    pub fn parse(raw: &str) -> Result<Self, RevisionRangeError> {
+        let trimmed = raw.trim_ascii();
+        if trimmed.contains("...") {
+            return Err(RevisionRangeError::TripleDotUnsupported);
+        }
+        let (raw_base, raw_head) =
+            trimmed.split_once("..").ok_or(RevisionRangeError::MissingSeparator)?;
+        let base = GitRefSpec::try_new(raw_base.to_owned())
+            .map_err(|_| RevisionRangeError::InvalidBase)?;
+        let head = GitRefSpec::try_new(raw_head.to_owned())
+            .map_err(|_| RevisionRangeError::InvalidHead)?;
+        Ok(Self { base, head })
+    }
+
+    /// Borrow the validated base [`GitRefSpec`].
+    #[inline]
+    #[must_use]
+    pub const fn base(&self) -> &GitRefSpec {
+        &self.base
+    }
+
+    /// Borrow the validated head [`GitRefSpec`].
+    #[inline]
+    #[must_use]
+    pub const fn head(&self) -> &GitRefSpec {
+        &self.head
+    }
+}
+
+impl fmt::Display for RevisionRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}..{}", self.base.as_str(), self.head.as_str())
+    }
+}
+
+/// Validated path to a `babl-f.pack.yaml` manifest or pack directory (`1..=4096` printable bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackManifestPath(String);
+
+pub use crate::watch::SignalLogPath;
+
+/// Validated path to a local preferences Markdown file (`1..=4096` printable bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PreferencesPath(String);
+
+/// Closed four-tier detector execution cadence defined by `babl-f.pack.yaml`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DetectorTier {
+    /// Fast regular dev check.
+    #[verin(wire = "fast")]
+    Fast,
+    /// Per-commit publishable check.
+    #[verin(wire = "publishable-commit")]
+    PublishableCommit,
+    /// Pull-request or milestone CI gate.
+    #[verin(wire = "pr")]
+    Pr,
+    /// Deep opt-in or scheduled check.
+    #[verin(wire = "deep-opt-in")]
+    DeepOptIn,
+}
+
+/// Closed detector exit-semantics classification defined by `babl-f.pack.yaml`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExitSemantics {
+    /// Any finding or error blocks the check fail-closed.
+    #[verin(wire = "fail-closed")]
+    FailClosed,
+    /// Advisory by default unless escalated to strict mode.
+    #[verin(wire = "advisory-or-strict")]
+    AdvisoryOrStrict,
+}
+
+/// Closed cross-review execution posture (strictly read-only).
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReviewMode {
+    /// Strictly read-only inspection without mutating repository files.
+    #[verin(wire = "read-only")]
+    ReadOnly,
+}
+
+/// Closed cross-review isolation guarantee (strictly pinned revision range).
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReviewIsolation {
+    /// Inspection is pinned to an immutable `BASE..HEAD` Git revision range.
+    #[verin(wire = "revision-pinned-range")]
+    RevisionPinnedRange,
+}
+
+/// Closed three-state claim disposition permitted for automated cross-review signals.
+///
+/// Makes human-ruling-only states (`Accepted`, `Superseded`, `Rejected`)
+/// unrepresentable for `sym review` by construction.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FindingDisposition {
+    /// Direct machine-observed finding backed by pinned diff evidence.
+    #[verin(wire = "observed")]
+    Observed,
+    /// Synthesized structural pattern inferred across changed paths.
+    #[verin(wire = "inferred")]
+    Inferred,
+    /// Active tension between a foreign pack rule and a local preference.
+    #[verin(wire = "contested")]
+    Contested,
+}
+
+verin::verus! {
+    impl PackSchemaVersion {
+        /// Return the underlying positive manifest schema discriminator (`1`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self@,
+                out == 1,
+        {
+            self.as_inner().get()
+        }
+    }
+
+    impl FindingDisposition {
+        /// Spec mapping from [`FindingDisposition`] to its [`ClaimStatus`].
+        pub open spec fn spec_claim_status(self) -> ClaimStatus {
+            match self {
+                Self::Observed => ClaimStatus::Observed,
+                Self::Inferred => ClaimStatus::Inferred,
+                Self::Contested => ClaimStatus::Contested,
+            }
+        }
+
+        /// Convert this cross-review disposition into its authorized [`ClaimStatus`].
+        #[inline]
+        #[must_use]
+        pub const fn to_claim_status(self) -> (out: ClaimStatus)
+            ensures
+                out == self.spec_claim_status(),
+                (self == Self::Observed) <==> (out == ClaimStatus::Observed),
+                (self == Self::Inferred) <==> (out == ClaimStatus::Inferred),
+                (self == Self::Contested) <==> (out == ClaimStatus::Contested),
+                !out.spec_requires_human_ruling(),
+        {
+            match self {
+                Self::Observed => ClaimStatus::Observed,
+                Self::Inferred => ClaimStatus::Inferred,
+                Self::Contested => ClaimStatus::Contested,
+            }
+        }
+    }
+
+    /// Formal proof that every [`FindingDisposition`] maps to a [`ClaimStatus`]
+    /// authorized for automated [`SignalSource::CrossReview`] emission without
+    /// ever minting a human-ruling state.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_cross_review_disposition_always_authorized(
+        disposition: FindingDisposition,
+    )
+        ensures
+            SignalSource::CrossReview.spec_is_automated(),
+            !disposition.spec_claim_status().spec_requires_human_ruling(),
+    {
+    }
+}
+
+/// Validated options for the `sym review` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewOptions {
+    /// Path to `babl-f.pack.yaml` or directory containing `babl-f.pack.yaml`.
+    pub pack: PackManifestPath,
+    /// Pinned two-dot Git revision range (`BASE..HEAD`).
+    pub rev: RevisionRange,
+    /// Active [`WorkStratum`] whose rubrics and detectors are loaded.
+    pub stratum: WorkStratum,
+    /// Optional append-only `babl-f` JSONL signal log output path.
+    pub output_log: Option<SignalLogPath>,
+    /// Optional explicit local preferences Markdown file path.
+    pub preferences: Option<PreferencesPath>,
+    /// Output formatting mode (`Text` or `Json`).
+    pub format: OutputFormat,
+}
+
+/// Fail-closed validation error returned when loading or parsing a `babl-f` pack.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PackValidationError {
+    /// Manifest YAML could not be parsed or had an invalid document shape.
+    #[error("invalid pack manifest YAML: {0}")]
+    InvalidYaml(String),
+    /// Required manifest field or active stratum entry was absent.
+    #[error("missing required pack manifest field `{0}`")]
+    MissingField(&'static str),
+    /// Manifest field failed domain or closed-set validation.
+    #[error("invalid pack manifest field `{field}`: {detail}")]
+    InvalidField {
+        /// Manifest field path.
+        field: &'static str,
+        /// Validation failure detail.
+        detail: String,
+    },
+    /// Duplicate identifier appeared inside a pack manifest collection.
+    #[error("duplicate {kind} identifier `{id}` in pack manifest")]
+    DuplicateId {
+        /// Collection kind (`authority_order`, `hard_constraint`, `detector`, or `reviewer`).
+        kind: &'static str,
+        /// Repeated identifier value.
+        id: String,
+    },
+    /// Declared rubric path attempted parent traversal, absolute access, or symlink escape.
+    #[error("rubric path `{path}` escapes pack root")]
+    RubricPathEscape {
+        /// Rejected rubric path.
+        path: String,
+    },
+    /// Active stratum declared a rubric file that does not exist as a regular file.
+    #[error("missing active stratum rubric file `{path}`")]
+    MissingRubricFile {
+        /// Missing rubric relative path.
+        path: String,
+    },
+}
+
+/// Compact non-negotiable hard constraint declared by a `babl-f` pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardConstraint {
+    /// Unique constraint identifier.
+    pub id: RuleId,
+    /// Single-line constraint rule statement.
+    pub rule: SignalSummary,
+    /// Associated detector identifier.
+    pub detector: RuleId,
+}
+
+/// Validated relative rubric file reference (with optional Markdown `#anchor`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RubricFileRef {
+    /// Relative POSIX path under the pack root (verified traversal-free).
+    pub rel_path: String,
+    /// Optional `#anchor` heading fragment.
+    pub fragment: Option<String>,
+}
+
+impl RubricFileRef {
+    /// Render the canonical `rel_path` or `rel_path#fragment` reference string.
+    #[must_use]
+    pub fn display_ref(&self) -> String {
+        match &self.fragment {
+            Some(frag) => format!("{}#{frag}", self.rel_path),
+            None => self.rel_path.clone(),
+        }
+    }
+}
+
+/// Validated rubric bundle for one [`WorkStratum`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StratumRubric {
+    /// Work Stratum owning these rubric files.
+    pub stratum: WorkStratum,
+    /// Human-readable stratum label.
+    pub label: SignalSummary,
+    /// Ordered list of traversal-free rubric file references.
+    pub files: Vec<RubricFileRef>,
+}
+
+/// Validated detector entry declared by a `babl-f` pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackDetector {
+    /// Unique detector identifier.
+    pub id: RuleId,
+    /// Primary [`WorkStratum`] governed by this detector.
+    pub stratum: WorkStratum,
+    /// Execution cadence tier.
+    pub tier: DetectorTier,
+    /// Declared detector command text.
+    pub command: SignalSummary,
+    /// Optional declared autofix command text.
+    pub autofix_command: Option<SignalSummary>,
+    /// Fail-closed or advisory-or-strict exit semantics.
+    pub exit_semantics: ExitSemantics,
+}
+
+/// Validated cross-review reviewer profile declared by a `babl-f` pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossReviewReviewer {
+    /// Unique reviewer profile identifier.
+    pub id: RuleId,
+    /// Target [`WorkStratum`] set evaluated by this reviewer.
+    pub target_strata: Vec<WorkStratum>,
+    /// Focus area identifiers.
+    pub focus: Vec<RuleId>,
+    /// Optional triage routing target.
+    pub triage_route: Option<SignalSummary>,
+}
+
+/// Validated `cross_review` manifest section enforcing read-only pinned inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossReviewProfile {
+    /// Strictly read-only execution mode.
+    pub mode: ReviewMode,
+    /// Strictly revision-pinned range isolation.
+    pub isolation: ReviewIsolation,
+    /// Explicitly disallowed mutating actions (always includes `edit-files`).
+    pub disallowed_actions: Vec<RuleId>,
+    /// Declared reviewer profiles.
+    pub reviewers: Vec<CrossReviewReviewer>,
+}
+
+/// Validated in-memory `babl-f.pack.yaml` manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackManifest {
+    /// Manifest schema discriminator (`1`).
+    pub schema_version: PackSchemaVersion,
+    /// Validated pack identifier.
+    pub pack_id: PackId,
+    /// Validated pinned pack release identifier.
+    pub pack_version: PackVersion,
+    /// Ordered authority hierarchy entries.
+    pub authority_order: Vec<RuleId>,
+    /// Compact hard constraints loaded across every stratum.
+    pub hard_constraints: Vec<HardConstraint>,
+    /// Stratified rubrics keyed by [`WorkStratum`].
+    pub stratified_rubrics: BTreeMap<WorkStratum, StratumRubric>,
+    /// Declared detectors with unique IDs.
+    pub detectors: Vec<PackDetector>,
+    /// Read-only cross-review profile.
+    pub cross_review: CrossReviewProfile,
+}
+
+/// One rubric file loaded strictly for the active [`WorkStratum`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedRubric {
+    /// Canonical relative path (plus optional `#fragment`).
+    pub reference: String,
+    /// Bounded UTF-8 rubric text read from disk.
+    pub content: String,
+}
+
+/// Selectively loaded active-stratum context (never loading unrelated strata).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveStratumContext {
+    /// Active [`WorkStratum`] being reviewed.
+    pub stratum: WorkStratum,
+    /// Rubric files loaded exclusively for `stratum`.
+    pub loaded_rubrics: Vec<LoadedRubric>,
+    /// Unrelated [`WorkStratum`] buckets intentionally skipped without disk reads.
+    pub skipped_strata: Vec<WorkStratum>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StancePolarity {
+    Requires,
+    Forbids,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PolicyStance {
+    polarity: StancePolarity,
+    subject: String,
+}
+
+/// Parsed residual engineering preference from `spec/PREFERENCES.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPreference {
+    /// Canonical local [`RuleId`] (`local:<slug>`).
+    pub rule_id: RuleId,
+    /// Bold preference title extracted from the Markdown bullet.
+    pub title: String,
+    /// Governing [`WorkStratum`] declared by the preference `stratum` metadata bullet.
+    pub stratum: WorkStratum,
+    /// Policy stances extracted from the preference prose.
+    stances: Vec<PolicyStance>,
+}
+
+/// Observable summary returned by a read-only `sym review` execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewSummary {
+    /// Validated pack identifier.
+    pub pack_id: PackId,
+    /// Validated pinned pack release identifier.
+    pub pack_version: PackVersion,
+    /// Validated manifest schema discriminator (`1`).
+    pub pack_schema_version: PackSchemaVersion,
+    /// Cross-review execution mode (`read-only`).
+    pub mode: ReviewMode,
+    /// Cross-review isolation (`revision-pinned-range`).
+    pub isolation: ReviewIsolation,
+    /// Pinned Git revision range (`BASE..HEAD`).
+    pub rev_range: RevisionRange,
+    /// Exact resolved `HEAD` commit [`GitOid`].
+    pub head_commit_oid: GitOid,
+    /// Active [`WorkStratum`] reviewed.
+    pub stratum: WorkStratum,
+    /// Rubric references loaded exclusively for `stratum`.
+    pub loaded_rubrics: Vec<String>,
+    /// Unrelated [`WorkStratum`] entries skipped without reading their rubrics.
+    pub skipped_strata: Vec<WorkStratum>,
+    /// Count of always-on compact hard constraints loaded from the pack.
+    pub hard_constraint_count: usize,
+    /// Count of active-stratum detectors selected from the pack.
+    pub active_detector_count: usize,
+    /// Changed repository-relative file paths observed in `BASE..HEAD`.
+    pub changed_files: Vec<String>,
+    /// Affected workspace crate names derived from `changed_files`.
+    pub affected_crates: AffectedCrates,
+    /// Optional append-only JSONL signal log written during this review.
+    pub output_log: Option<SignalLogPath>,
+    /// Emitted `FormatVersion::V1` [`SignalEvent`] payloads.
+    pub signals: Vec<SignalEvent>,
+}
+
+impl ReviewSummary {
+    /// Count emitted signals matching `status`.
+    #[must_use]
+    pub fn count_by_status(&self, status: ClaimStatus) -> usize {
+        self.signals.iter().filter(|event| event.status() == status).count()
+    }
+}
+
+fn yaml_hash_get<'a>(map: &'a yaml_rust2::yaml::Hash, key: &str) -> Option<&'a Yaml> {
+    map.get(&Yaml::String(key.to_owned()))
+}
+
+fn require_yaml_str<'a>(
+    map: &'a yaml_rust2::yaml::Hash,
+    key: &'static str,
+    field_path: &'static str,
+) -> Result<&'a str, PackValidationError> {
+    let value = yaml_hash_get(map, key).ok_or(PackValidationError::MissingField(field_path))?;
+    value.as_str().ok_or_else(|| PackValidationError::InvalidField {
+        field: field_path,
+        detail: "expected string value".to_owned(),
+    })
+}
+
+fn require_yaml_vec<'a>(
+    map: &'a yaml_rust2::yaml::Hash,
+    key: &'static str,
+    field_path: &'static str,
+) -> Result<&'a [Yaml], PackValidationError> {
+    let value = yaml_hash_get(map, key).ok_or(PackValidationError::MissingField(field_path))?;
+    value.as_vec().map(Vec::as_slice).ok_or_else(|| PackValidationError::InvalidField {
+        field: field_path,
+        detail: "expected YAML sequence".to_owned(),
+    })
+}
+
+fn require_yaml_hash<'a>(
+    map: &'a yaml_rust2::yaml::Hash,
+    key: &'static str,
+    field_path: &'static str,
+) -> Result<&'a yaml_rust2::yaml::Hash, PackValidationError> {
+    let value = yaml_hash_get(map, key).ok_or(PackValidationError::MissingField(field_path))?;
+    value.as_hash().ok_or_else(|| PackValidationError::InvalidField {
+        field: field_path,
+        detail: "expected YAML mapping".to_owned(),
+    })
+}
+
+fn parse_rule_id_field(raw: &str, field: &'static str) -> Result<RuleId, PackValidationError> {
+    RuleId::try_new(raw.to_owned())
+        .map_err(|err| PackValidationError::InvalidField { field, detail: err.to_string() })
+}
+
+fn parse_summary_field(
+    raw: &str,
+    field: &'static str,
+) -> Result<SignalSummary, PackValidationError> {
+    SignalSummary::try_new(raw.to_owned())
+        .map_err(|err| PackValidationError::InvalidField { field, detail: err.to_string() })
+}
+
+fn validate_rubric_file_ref(raw: &str) -> Result<RubricFileRef, PackValidationError> {
+    let trimmed = raw.trim_ascii();
+    let (rel_part, fragment) = match trimmed.split_once('#') {
+        Some((path_part, frag)) => {
+            let clean_frag = frag.trim_ascii();
+            if clean_frag.is_empty() {
+                return Err(PackValidationError::InvalidField {
+                    field: "stratified_rubrics.files",
+                    detail: "rubric fragment after `#` must be non-empty".to_owned(),
+                });
+            }
+            (path_part, Some(clean_frag.to_owned()))
+        }
+        None => (trimmed, None),
+    };
+    if rel_part.is_empty() || rel_part.contains('\0') || rel_part.contains('\\') {
+        return Err(PackValidationError::RubricPathEscape { path: trimmed.to_owned() });
+    }
+    let path = Path::new(rel_part);
+    if path.is_absolute() {
+        return Err(PackValidationError::RubricPathEscape { path: trimmed.to_owned() });
+    }
+    for comp in path.components() {
+        if !matches!(comp, Component::Normal(_) | Component::CurDir) {
+            return Err(PackValidationError::RubricPathEscape { path: trimmed.to_owned() });
+        }
+    }
+    Ok(RubricFileRef { rel_path: rel_part.to_owned(), fragment })
+}
+
+fn parse_schema_version(
+    root: &yaml_rust2::yaml::Hash,
+) -> Result<PackSchemaVersion, PackValidationError> {
+    let raw = yaml_hash_get(root, "schema_version")
+        .ok_or(PackValidationError::MissingField("schema_version"))?;
+    let int_val = raw.as_i64().ok_or_else(|| PackValidationError::InvalidField {
+        field: "schema_version",
+        detail: "expected integer `1`".to_owned(),
+    })?;
+    let byte = u8::try_from(int_val).ok().and_then(NonZeroU8::new);
+    byte.and_then(|nz| PackSchemaVersion::try_new(nz).ok()).ok_or_else(|| {
+        PackValidationError::InvalidField {
+            field: "schema_version",
+            detail: format!("unsupported schema_version `{int_val}`; expected `1`"),
+        }
+    })
+}
+
+fn parse_authority_order(
+    root: &yaml_rust2::yaml::Hash,
+) -> Result<Vec<RuleId>, PackValidationError> {
+    let items = require_yaml_vec(root, "authority_order", "authority_order")?;
+    if items.is_empty() || items.len() > MAX_AUTHORITY_ORDER_ENTRIES {
+        return Err(PackValidationError::InvalidField {
+            field: "authority_order",
+            detail: format!("expected 1..={MAX_AUTHORITY_ORDER_ENTRIES} entries"),
+        });
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for entry in items {
+        let raw = entry.as_str().ok_or_else(|| PackValidationError::InvalidField {
+            field: "authority_order",
+            detail: "authority_order entry must be a string".to_owned(),
+        })?;
+        let id = parse_rule_id_field(raw, "authority_order")?;
+        if !seen.insert(id.clone()) {
+            return Err(PackValidationError::DuplicateId {
+                kind: "authority_order",
+                id: id.as_str().to_owned(),
+            });
+        }
+        out.push(id);
+    }
+    Ok(out)
+}
+
+fn parse_hard_constraints(
+    root: &yaml_rust2::yaml::Hash,
+) -> Result<Vec<HardConstraint>, PackValidationError> {
+    let items = require_yaml_vec(root, "hard_constraints", "hard_constraints")?;
+    if items.is_empty() || items.len() > MAX_PACK_HARD_CONSTRAINTS {
+        return Err(PackValidationError::InvalidField {
+            field: "hard_constraints",
+            detail: format!("expected 1..={MAX_PACK_HARD_CONSTRAINTS} entries"),
+        });
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for entry in items {
+        let map = entry.as_hash().ok_or_else(|| PackValidationError::InvalidField {
+            field: "hard_constraints",
+            detail: "hard_constraints item must be a mapping".to_owned(),
+        })?;
+        let id = parse_rule_id_field(
+            require_yaml_str(map, "id", "hard_constraints.id")?,
+            "hard_constraints.id",
+        )?;
+        if !seen.insert(id.clone()) {
+            return Err(PackValidationError::DuplicateId {
+                kind: "hard_constraint",
+                id: id.as_str().to_owned(),
+            });
+        }
+        let rule = parse_summary_field(
+            require_yaml_str(map, "rule", "hard_constraints.rule")?,
+            "hard_constraints.rule",
+        )?;
+        let detector = parse_rule_id_field(
+            require_yaml_str(map, "detector", "hard_constraints.detector")?,
+            "hard_constraints.detector",
+        )?;
+        out.push(HardConstraint { id, rule, detector });
+    }
+    Ok(out)
+}
+
+fn parse_stratified_rubrics(
+    root: &yaml_rust2::yaml::Hash,
+) -> Result<BTreeMap<WorkStratum, StratumRubric>, PackValidationError> {
+    let map = require_yaml_hash(root, "stratified_rubrics", "stratified_rubrics")?;
+    if map.is_empty() {
+        return Err(PackValidationError::InvalidField {
+            field: "stratified_rubrics",
+            detail: "must declare at least one WorkStratum".to_owned(),
+        });
+    }
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let stratum_key = k.as_str().ok_or_else(|| PackValidationError::InvalidField {
+            field: "stratified_rubrics",
+            detail: "stratum key must be a string".to_owned(),
+        })?;
+        let stratum =
+            WorkStratum::parse(stratum_key).map_err(|_| PackValidationError::InvalidField {
+                field: "stratified_rubrics",
+                detail: format!("unknown WorkStratum `{stratum_key}`; expected L4, L3, L2, or L1"),
+            })?;
+        let entry = v.as_hash().ok_or_else(|| PackValidationError::InvalidField {
+            field: "stratified_rubrics",
+            detail: "stratum rubric entry must be a mapping".to_owned(),
+        })?;
+        let label = parse_summary_field(
+            require_yaml_str(entry, "label", "stratified_rubrics.label")?,
+            "stratified_rubrics.label",
+        )?;
+        let raw_files = require_yaml_vec(entry, "files", "stratified_rubrics.files")?;
+        if raw_files.is_empty() || raw_files.len() > MAX_PACK_RUBRIC_FILES {
+            return Err(PackValidationError::InvalidField {
+                field: "stratified_rubrics.files",
+                detail: format!("expected 1..={MAX_PACK_RUBRIC_FILES} rubric files"),
+            });
+        }
+        let mut files = Vec::with_capacity(raw_files.len());
+        for raw_file in raw_files {
+            let file_str = raw_file.as_str().ok_or_else(|| PackValidationError::InvalidField {
+                field: "stratified_rubrics.files",
+                detail: "rubric file entry must be a string".to_owned(),
+            })?;
+            files.push(validate_rubric_file_ref(file_str)?);
+        }
+        drop(out.insert(stratum, StratumRubric { stratum, label, files }));
+    }
+    Ok(out)
+}
+
+fn parse_detectors(
+    root: &yaml_rust2::yaml::Hash,
+) -> Result<Vec<PackDetector>, PackValidationError> {
+    let items = require_yaml_vec(root, "detectors", "detectors")?;
+    if items.len() > MAX_PACK_DETECTORS {
+        return Err(PackValidationError::InvalidField {
+            field: "detectors",
+            detail: format!("detector count exceeds maximum {MAX_PACK_DETECTORS}"),
+        });
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for entry in items {
+        let map = entry.as_hash().ok_or_else(|| PackValidationError::InvalidField {
+            field: "detectors",
+            detail: "detector entry must be a mapping".to_owned(),
+        })?;
+        let id = parse_rule_id_field(require_yaml_str(map, "id", "detectors.id")?, "detectors.id")?;
+        if !seen.insert(id.clone()) {
+            return Err(PackValidationError::DuplicateId {
+                kind: "detector",
+                id: id.as_str().to_owned(),
+            });
+        }
+        let stratum_str = require_yaml_str(map, "stratum", "detectors.stratum")?;
+        let stratum =
+            WorkStratum::parse(stratum_str).map_err(|_| PackValidationError::InvalidField {
+                field: "detectors.stratum",
+                detail: format!("unknown WorkStratum `{stratum_str}`; expected L4, L3, L2, or L1"),
+            })?;
+        let tier_str = require_yaml_str(map, "tier", "detectors.tier")?;
+        let tier =
+            DetectorTier::parse(tier_str).map_err(|_| PackValidationError::InvalidField {
+                field: "detectors.tier",
+                detail: format!("invalid detector tier `{tier_str}`"),
+            })?;
+        let command = parse_summary_field(
+            require_yaml_str(map, "command", "detectors.command")?,
+            "detectors.command",
+        )?;
+        let autofix_command = match yaml_hash_get(map, "autofix_command") {
+            Some(val) => {
+                let raw = val.as_str().ok_or_else(|| PackValidationError::InvalidField {
+                    field: "detectors.autofix_command",
+                    detail: "expected string value".to_owned(),
+                })?;
+                Some(parse_summary_field(raw, "detectors.autofix_command")?)
+            }
+            None => None,
+        };
+        let exit_str = require_yaml_str(map, "exit_semantics", "detectors.exit_semantics")?;
+        let exit_semantics =
+            ExitSemantics::parse(exit_str).map_err(|_| PackValidationError::InvalidField {
+                field: "detectors.exit_semantics",
+                detail: format!("invalid exit_semantics `{exit_str}`"),
+            })?;
+        out.push(PackDetector { id, stratum, tier, command, autofix_command, exit_semantics });
+    }
+    Ok(out)
+}
+
+fn parse_cross_review_reviewers(
+    map: &yaml_rust2::yaml::Hash,
+) -> Result<Vec<CrossReviewReviewer>, PackValidationError> {
+    let Some(raw_reviewers) = yaml_hash_get(map, "reviewers") else {
+        return Ok(Vec::new());
+    };
+    let items = raw_reviewers.as_vec().ok_or_else(|| PackValidationError::InvalidField {
+        field: "cross_review.reviewers",
+        detail: "expected YAML sequence".to_owned(),
+    })?;
+    if items.len() > MAX_PACK_REVIEWERS {
+        return Err(PackValidationError::InvalidField {
+            field: "cross_review.reviewers",
+            detail: format!("reviewer count exceeds maximum {MAX_PACK_REVIEWERS}"),
+        });
+    }
+    let mut reviewers = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let rmap = item.as_hash().ok_or_else(|| PackValidationError::InvalidField {
+            field: "cross_review.reviewers",
+            detail: "reviewer entry must be a mapping".to_owned(),
+        })?;
+        let id = parse_rule_id_field(
+            require_yaml_str(rmap, "id", "cross_review.reviewers.id")?,
+            "cross_review.reviewers.id",
+        )?;
+        if !seen.insert(id.clone()) {
+            return Err(PackValidationError::DuplicateId {
+                kind: "reviewer",
+                id: id.as_str().to_owned(),
+            });
+        }
+        let raw_strata =
+            require_yaml_vec(rmap, "target_strata", "cross_review.reviewers.target_strata")?;
+        if raw_strata.is_empty() {
+            return Err(PackValidationError::InvalidField {
+                field: "cross_review.reviewers.target_strata",
+                detail: "must declare at least one target WorkStratum".to_owned(),
+            });
+        }
+        let mut target_strata = Vec::with_capacity(raw_strata.len());
+        for s in raw_strata {
+            let s_str = s.as_str().ok_or_else(|| PackValidationError::InvalidField {
+                field: "cross_review.reviewers.target_strata",
+                detail: "stratum must be a string".to_owned(),
+            })?;
+            let parsed =
+                WorkStratum::parse(s_str).map_err(|_| PackValidationError::InvalidField {
+                    field: "cross_review.reviewers.target_strata",
+                    detail: format!("unknown WorkStratum `{s_str}`"),
+                })?;
+            target_strata.push(parsed);
+        }
+        let raw_focus = require_yaml_vec(rmap, "focus", "cross_review.reviewers.focus")?;
+        let mut focus = Vec::with_capacity(raw_focus.len());
+        for f in raw_focus {
+            let f_str = f.as_str().ok_or_else(|| PackValidationError::InvalidField {
+                field: "cross_review.reviewers.focus",
+                detail: "focus entry must be a string".to_owned(),
+            })?;
+            focus.push(parse_rule_id_field(f_str, "cross_review.reviewers.focus")?);
+        }
+        let triage_route = match yaml_hash_get(rmap, "triage_route") {
+            Some(val) => {
+                let raw = val.as_str().ok_or_else(|| PackValidationError::InvalidField {
+                    field: "cross_review.reviewers.triage_route",
+                    detail: "expected string value".to_owned(),
+                })?;
+                Some(parse_summary_field(raw, "cross_review.reviewers.triage_route")?)
+            }
+            None => None,
+        };
+        reviewers.push(CrossReviewReviewer { id, target_strata, focus, triage_route });
+    }
+    Ok(reviewers)
+}
+
+fn parse_cross_review(
+    root: &yaml_rust2::yaml::Hash,
+) -> Result<CrossReviewProfile, PackValidationError> {
+    let map = require_yaml_hash(root, "cross_review", "cross_review")?;
+    let mode_str = require_yaml_str(map, "mode", "cross_review.mode")?;
+    let mode = ReviewMode::parse(mode_str).map_err(|_| PackValidationError::InvalidField {
+        field: "cross_review.mode",
+        detail: format!("unsupported mode `{mode_str}`; expected `read-only`"),
+    })?;
+    let isolation_str = require_yaml_str(map, "isolation", "cross_review.isolation")?;
+    let isolation =
+        ReviewIsolation::parse(isolation_str).map_err(|_| PackValidationError::InvalidField {
+            field: "cross_review.isolation",
+            detail: format!(
+                "unsupported isolation `{isolation_str}`; expected `revision-pinned-range`"
+            ),
+        })?;
+    let raw_disallowed =
+        require_yaml_vec(map, "disallowed_actions", "cross_review.disallowed_actions")?;
+    let mut disallowed_actions = Vec::with_capacity(raw_disallowed.len());
+    for entry in raw_disallowed {
+        let raw = entry.as_str().ok_or_else(|| PackValidationError::InvalidField {
+            field: "cross_review.disallowed_actions",
+            detail: "disallowed action must be a string".to_owned(),
+        })?;
+        disallowed_actions.push(parse_rule_id_field(raw, "cross_review.disallowed_actions")?);
+    }
+    if !disallowed_actions.iter().any(|action| action.as_str() == "edit-files") {
+        return Err(PackValidationError::InvalidField {
+            field: "cross_review.disallowed_actions",
+            detail: "must include `edit-files`".to_owned(),
+        });
+    }
+    let reviewers = parse_cross_review_reviewers(map)?;
+    Ok(CrossReviewProfile { mode, isolation, disallowed_actions, reviewers })
+}
+
+/// Parse and validate a `babl-f.pack.yaml` manifest string fail-closed.
+///
+/// Rejects malformed YAML, multi-document files, unknown top-level keys,
+/// unsupported `schema_version`, invalid `pack_id` or `version`, unknown
+/// [`WorkStratum`] keys, traversal/absolute rubric paths, duplicate IDs, and
+/// non-read-only `cross_review` profiles.
+///
+/// # Errors
+///
+/// Returns [`PackValidationError`] on any schema or domain violation.
+pub fn parse_pack_manifest(raw: &str) -> Result<PackManifest, PackValidationError> {
+    if raw.len() > MAX_PACK_MANIFEST_BYTES {
+        return Err(PackValidationError::InvalidYaml(format!(
+            "manifest exceeds maximum size of {MAX_PACK_MANIFEST_BYTES} bytes"
+        )));
+    }
+    let docs = YamlLoader::load_from_str(raw)
+        .map_err(|err| PackValidationError::InvalidYaml(err.to_string()))?;
+    if docs.len() != 1 {
+        return Err(PackValidationError::InvalidYaml(format!(
+            "expected exactly 1 YAML document, found {}",
+            docs.len()
+        )));
+    }
+    let root = docs[0].as_hash().ok_or_else(|| {
+        PackValidationError::InvalidYaml("root YAML node must be a mapping".to_owned())
+    })?;
+
+    for key in root.keys() {
+        let key_str = key.as_str().ok_or_else(|| {
+            PackValidationError::InvalidYaml("top-level YAML keys must be strings".to_owned())
+        })?;
+        if !ALLOWED_TOP_LEVEL_KEYS.contains(&key_str) {
+            return Err(PackValidationError::InvalidField {
+                field: "manifest",
+                detail: format!("unknown top-level key `{key_str}`"),
+            });
+        }
+    }
+
+    if let Some(principles) = yaml_hash_get(root, "principles")
+        && principles.as_hash().is_none()
+    {
+        return Err(PackValidationError::InvalidField {
+            field: "principles",
+            detail: "expected YAML mapping".to_owned(),
+        });
+    }
+    if let Some(amplifiers) = yaml_hash_get(root, "exploration_amplifiers")
+        && amplifiers.as_vec().is_none()
+    {
+        return Err(PackValidationError::InvalidField {
+            field: "exploration_amplifiers",
+            detail: "expected YAML sequence".to_owned(),
+        });
+    }
+
+    let schema_version = parse_schema_version(root)?;
+    let pack_id =
+        PackId::try_new(require_yaml_str(root, "pack_id", "pack_id")?.to_owned()).map_err(
+            |err| PackValidationError::InvalidField { field: "pack_id", detail: err.to_string() },
+        )?;
+    let pack_version =
+        PackVersion::try_new(require_yaml_str(root, "version", "version")?.to_owned()).map_err(
+            |err| PackValidationError::InvalidField { field: "version", detail: err.to_string() },
+        )?;
+    let authority_order = parse_authority_order(root)?;
+    let hard_constraints = parse_hard_constraints(root)?;
+    let stratified_rubrics = parse_stratified_rubrics(root)?;
+    let detectors = parse_detectors(root)?;
+    let cross_review = parse_cross_review(root)?;
+
+    Ok(PackManifest {
+        schema_version,
+        pack_id,
+        pack_version,
+        authority_order,
+        hard_constraints,
+        stratified_rubrics,
+        detectors,
+        cross_review,
+    })
+}
+
+fn review_err(err: impl fmt::Display) -> AppError {
+    AppError::InvalidConfig { field: "review", detail: err.to_string() }
+}
+
+fn read_bounded_utf8_reader(
+    reader: &mut dyn std::io::Read,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, AppError> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader.take(limit).read_to_end(&mut buf).map_err(|err| AppError::Io {
+        operation: "read review input file",
+        detail: format!("{label}: {err}"),
+    })?;
+    if buf.len() > max_bytes {
+        return Err(AppError::InvalidConfig {
+            field: "pack",
+            detail: format!("file `{label}` exceeds maximum size of {max_bytes} bytes"),
+        });
+    }
+    String::from_utf8(buf).map_err(|err| AppError::InvalidConfig {
+        field: "pack",
+        detail: format!("file `{label}` is not valid UTF-8: {err}"),
+    })
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, AppError> {
+    let mut file = open_readonly_regular_file(path).map_err(|err| AppError::Io {
+        operation: "open review input file",
+        detail: format!("{}: {err:?}", path.display()),
+    })?;
+    read_bounded_utf8_reader(&mut file, max_bytes, &path.display().to_string())
+}
+
+/// Resolve a `--pack <PATH>` argument into `(pack_root, manifest_file)`.
+///
+/// Accepts either a directory containing `babl-f.pack.yaml` or a direct path
+/// to a manifest file.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if the path does not exist or cannot be resolved.
+pub fn resolve_pack_paths(pack_path: &Path) -> Result<(PathBuf, PathBuf), AppError> {
+    let meta = fs::metadata(pack_path).map_err(|err| AppError::Io {
+        operation: "inspect pack path",
+        detail: format!("{}: {err}", pack_path.display()),
+    })?;
+    if meta.is_dir() {
+        let manifest_file = pack_path.join(PACK_MANIFEST_FILE_NAME);
+        Ok((pack_path.to_path_buf(), manifest_file))
+    } else {
+        let pack_root = pack_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        Ok((pack_root, pack_path.to_path_buf()))
+    }
+}
+
+/// Load ONLY the active [`WorkStratum`]'s rubric files from `pack_root` while
+/// verifying canonical containment under `pack_root` (blocking symlink escapes)
+/// and skipping every unrelated [`WorkStratum`] without reading its files.
+///
+/// # Errors
+///
+/// Returns [`PackValidationError`] when `active_stratum` is missing from
+/// `manifest.stratified_rubrics`, any active rubric file is missing/non-regular,
+/// or a symlink resolves outside `pack_root`.
+pub fn load_active_stratum_rubrics(
+    pack_root: &Path,
+    manifest: &PackManifest,
+    active_stratum: WorkStratum,
+) -> Result<ActiveStratumContext, PackValidationError> {
+    let active_rubric = manifest
+        .stratified_rubrics
+        .get(&active_stratum)
+        .ok_or(PackValidationError::MissingField("stratified_rubrics.<active_stratum>"))?;
+    let canonical_root =
+        fs::canonicalize(pack_root).map_err(|err| PackValidationError::InvalidField {
+            field: "pack",
+            detail: format!("failed to canonicalize pack root: {err}"),
+        })?;
+
+    let mut loaded_rubrics = Vec::with_capacity(active_rubric.files.len());
+    for file_ref in &active_rubric.files {
+        let candidate = canonical_root.join(&file_ref.rel_path);
+        let canonical_file = fs::canonicalize(&candidate).map_err(|_| {
+            PackValidationError::MissingRubricFile { path: file_ref.rel_path.clone() }
+        })?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return Err(PackValidationError::RubricPathEscape { path: file_ref.rel_path.clone() });
+        }
+        let content =
+            read_bounded_utf8_file(&canonical_file, MAX_RUBRIC_FILE_BYTES).map_err(|_| {
+                PackValidationError::MissingRubricFile { path: file_ref.rel_path.clone() }
+            })?;
+        loaded_rubrics.push(LoadedRubric { reference: file_ref.display_ref(), content });
+    }
+
+    let skipped_strata: Vec<WorkStratum> = manifest
+        .stratified_rubrics
+        .keys()
+        .copied()
+        .filter(|&stratum| stratum != active_stratum)
+        .collect();
+
+    Ok(ActiveStratumContext { stratum: active_stratum, loaded_rubrics, skipped_strata })
+}
+
+fn parse_flexible_stratum(raw: &str) -> Option<WorkStratum> {
+    let trimmed = raw.trim().trim_matches('`').trim_end_matches('.').trim();
+    let token = trimmed.split_ascii_whitespace().next()?;
+    WorkStratum::parse(token.trim_matches('`')).ok()
+}
+
+fn slugify_rule_component(raw: &str, max_len: usize) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = true;
+    for ch in raw.chars() {
+        if slug.len() >= max_len {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        let _ = slug.pop();
+    }
+    if slug.is_empty() {
+        slug.push_str("rule");
+    }
+    slug
+}
+
+fn normalize_subject_token(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("cargo ")
+        .trim_start_matches('.')
+        .trim_end_matches("()")
+        .trim_matches('`');
+    let first = cleaned
+        .split_once(|c: char| c.is_ascii_whitespace() || c == '(')
+        .map_or(cleaned, |(head, _)| head);
+    let lower = first.to_ascii_lowercase();
+    if lower.len() >= 2
+        && lower.len() <= 64
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+fn classify_clause_polarity(clause_lower: &str) -> Option<StancePolarity> {
+    const FORBID_WORDS: &[&str] = &[
+        "avoid",
+        "ban",
+        "banned",
+        "bans",
+        "disallow",
+        "disallowed",
+        "forbid",
+        "forbidden",
+        "forbids",
+        "never",
+        "no",
+        "prohibit",
+        "prohibits",
+        "retire",
+        "retired",
+    ];
+    const REQUIRE_WORDS: &[&str] = &[
+        "adopt",
+        "always",
+        "enable",
+        "enforce",
+        "enforces",
+        "prefer",
+        "prefers",
+        "recommend",
+        "recommends",
+        "require",
+        "required",
+        "requires",
+        "use",
+        "uses",
+    ];
+    let mut has_forbid = false;
+    let mut has_require = false;
+    for word in clause_lower.split(|c: char| !c.is_ascii_alphabetic()) {
+        if FORBID_WORDS.contains(&word) {
+            has_forbid = true;
+        }
+        if REQUIRE_WORDS.contains(&word) {
+            has_require = true;
+        }
+    }
+    match (has_require, has_forbid) {
+        (true, false) => Some(StancePolarity::Requires),
+        (false, true) => Some(StancePolarity::Forbids),
+        _ => None,
+    }
+}
+
+fn extract_backtick_spans(text: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while let Some((_, after_open)) = rest.split_once('`') {
+        let Some((span, after_close)) = after_open.split_once('`') else {
+            break;
+        };
+        spans.push(span);
+        rest = after_close;
+    }
+    spans
+}
+
+fn extract_policy_stances(text: &str) -> Vec<PolicyStance> {
+    let mut stances = Vec::new();
+    for clause in text.split(['.', ';', ',', '(', ')', '\n']) {
+        let lower = clause.to_ascii_lowercase();
+        let Some(polarity) = classify_clause_polarity(&lower) else {
+            continue;
+        };
+        for span in extract_backtick_spans(clause) {
+            if let Some(subject) = normalize_subject_token(span) {
+                let candidate = PolicyStance { polarity, subject };
+                if !stances.contains(&candidate) {
+                    stances.push(candidate);
+                }
+            }
+        }
+    }
+    stances
+}
+
+fn extract_detector_command_stances(command: &str) -> Vec<PolicyStance> {
+    let mut stances = Vec::new();
+    for part in command.split("&&") {
+        let mut tokens = part.split_ascii_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        let raw_subject = if first == "cargo" { tokens.next().unwrap_or(first) } else { first };
+        if let Some(subject) = normalize_subject_token(raw_subject) {
+            let stance = PolicyStance { polarity: StancePolarity::Requires, subject };
+            if !stances.contains(&stance) {
+                stances.push(stance);
+            }
+        }
+    }
+    stances
+}
+
+/// Parse residual local engineering preferences from `spec/PREFERENCES.md` Markdown.
+///
+/// Follows the repository's `## ` heading, top-level bullet, and `stratum`
+/// metadata bullet format used by `cargo xtask preferences`, ignoring fenced code blocks.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidConfig`] if a residual preference bullet lacks a
+/// valid `stratum` metadata line.
+pub fn parse_preferences_markdown(markdown: &str) -> Result<Vec<LocalPreference>, AppError> {
+    parse_preferences_markdown_with(markdown, build_local_rule_id)
+}
+
+fn parse_preferences_markdown_with(
+    markdown: &str,
+    id_builder: fn(&str) -> Result<RuleId, AppError>,
+) -> Result<Vec<LocalPreference>, AppError> {
+    let mut raw_entries: Vec<(usize, &str, Vec<&str>)> = Vec::new();
+    let mut in_fence = false;
+    let mut in_section = false;
+    let mut current: Option<(usize, &str, Vec<&str>)> = None;
+
+    for (idx, line) in markdown.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if line.starts_with("## ") {
+            if let Some(entry) = current.take() {
+                raw_entries.push(entry);
+            }
+            in_section = true;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if line.starts_with("- ") || line.starts_with("* ") {
+            if let Some(entry) = current.take() {
+                raw_entries.push(entry);
+            }
+            current = Some((idx + 1, line, Vec::new()));
+        } else if let Some((_, _, ref mut rest)) = current {
+            rest.push(line);
+        }
+    }
+    if let Some(entry) = current.take() {
+        raw_entries.push(entry);
+    }
+
+    let mut out = Vec::with_capacity(raw_entries.len());
+    for (line_no, first, rest) in raw_entries {
+        let body = first[2..].trim();
+        let title = body
+            .strip_prefix("**")
+            .and_then(|tail| tail.split_once("**"))
+            .map_or_else(|| body.to_owned(), |(t, _)| t.trim_end_matches(':').trim().to_owned());
+
+        let mut stratum: Option<WorkStratum> = None;
+        let mut prose_lines = vec![body];
+        for line in rest {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("- `stratum`:") {
+                stratum = parse_flexible_stratum(val);
+            } else if !trimmed.starts_with("- `origin_task`:")
+                && !trimmed.starts_with("- `enforcement_owner`:")
+                && !trimmed.starts_with("- `Revisit when:`")
+                && !trimmed.is_empty()
+            {
+                prose_lines.push(trimmed);
+            }
+        }
+        let stratum = stratum.ok_or_else(|| AppError::InvalidConfig {
+            field: "preferences",
+            detail: format!("preference `{title}` at line {line_no} lacks valid `- `stratum`:`"),
+        })?;
+        let slug = slugify_rule_component(&title, 100);
+        let rule_id = id_builder(&slug)?;
+        let prose = prose_lines.join(" ");
+        let stances = extract_policy_stances(&prose);
+        out.push(LocalPreference { rule_id, title, stratum, stances });
+    }
+    Ok(out)
+}
+
+fn build_local_rule_id(slug: &str) -> Result<RuleId, AppError> {
+    RuleId::try_new(format!("local:{slug}"))
+        .map_err(|err| AppError::InvalidConfig { field: "preferences", detail: err.to_string() })
+}
+
+struct GitRangeInspection {
+    head_commit_oid: GitOid,
+    changed_files: Vec<String>,
+    added_lines: Vec<(String, String)>,
+    affected_crates: AffectedCrates,
+    linked_tags: LinkedTags,
+}
+
+fn run_readonly_git_with_program(
+    runner: &mut dyn ProcessRunner,
+    program_name: &str,
+    args: CommandArgs,
+) -> Result<String, AppError> {
+    let program = ProgramName::try_new(program_name)
+        .map_err(|err| AppError::InvalidConfig { field: "rev", detail: err.to_string() })?;
+    let spec = CommandSpec { program, args, stdin: CommandStdin::default(), working_dir: None };
+    let output = runner.run(&spec).map_err(|err| AppError::Io {
+        operation: "run read-only git inspection",
+        detail: err.to_string(),
+    })?;
+    if !output.exit.is_success() {
+        return Err(AppError::InvalidConfig {
+            field: "rev",
+            detail: format!(
+                "read-only git inspection failed ({}): {}",
+                output.exit,
+                output.stderr.trim()
+            ),
+        });
+    }
+    Ok(output.stdout)
+}
+
+fn run_readonly_git(runner: &mut dyn ProcessRunner, args: CommandArgs) -> Result<String, AppError> {
+    run_readonly_git_with_program(runner, "git", args)
+}
+
+fn derive_affected_crates(changed_files: &[String]) -> Result<AffectedCrates, AppError> {
+    let mut names = BTreeSet::new();
+    for path in changed_files {
+        let candidate = if let Some(rest) = path.strip_prefix("crates/") {
+            rest.split('/').next()
+        } else if path.starts_with("apps/symbiote/") {
+            Some("symbiote")
+        } else if path.starts_with("xtask/") {
+            Some("xtask")
+        } else {
+            None
+        };
+        if let Some(raw_name) = candidate
+            && let Ok(crate_name) = CrateName::try_new(raw_name.to_owned())
+        {
+            let _ = names.insert(crate_name);
+        }
+    }
+    let list: Vec<CrateName> = names.into_iter().collect();
+    AffectedCrates::try_new(list).map_err(review_err)
+}
+
+fn extract_linked_tags(added_lines: &[(String, String)]) -> Result<LinkedTags, AppError> {
+    let mut tags = BTreeSet::new();
+    for (_, line) in added_lines {
+        for token in line.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '@' | '-')) {
+            if token.starts_with('@')
+                && let Ok(tag) = RequirementTag::parse(token)
+            {
+                let _ = tags.insert(tag);
+            }
+        }
+    }
+    let list: Vec<RequirementTag> = tags.into_iter().collect();
+    LinkedTags::try_new(list).map_err(review_err)
+}
+
+fn parse_diff_name_status(stdout: &str) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split('\t');
+        let _status = parts.next();
+        if let Some(path) = parts.next_back() {
+            let _ = paths.insert(path.to_owned());
+        }
+    }
+    paths.into_iter().collect()
+}
+
+fn parse_diff_added_lines(stdout: &str) -> Vec<(String, String)> {
+    let mut current_file = String::new();
+    let mut added = Vec::new();
+    for line in stdout.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            path.clone_into(&mut current_file);
+        } else if let Some(added_line) = line.strip_prefix('+')
+            && !line.starts_with("+++")
+            && !current_file.is_empty()
+        {
+            added.push((current_file.clone(), added_line.to_owned()));
+        }
+    }
+    added
+}
+
+fn inspect_git_range(
+    rev_range: &RevisionRange,
+    runner: &mut dyn ProcessRunner,
+) -> Result<GitRangeInspection, AppError> {
+    let head_spec = format!("{}^{{commit}}", rev_range.head().as_str());
+    let head_out = run_readonly_git(
+        runner,
+        CommandArgs::from_array([
+            "rev-parse".to_owned(),
+            "--verify".to_owned(),
+            "--quiet".to_owned(),
+            head_spec,
+        ]),
+    )?;
+    let head_commit_oid = GitOid::try_new(&head_out)
+        .map_err(|err| AppError::InvalidConfig { field: "rev", detail: err.to_string() })?;
+
+    let range_arg = rev_range.to_string();
+    let names_out = run_readonly_git(
+        runner,
+        CommandArgs::from_array(["diff".to_owned(), "--name-status".to_owned(), range_arg.clone()]),
+    )?;
+    let patch_out = run_readonly_git(
+        runner,
+        CommandArgs::from_array([
+            "diff".to_owned(),
+            "--unified=0".to_owned(),
+            "--no-color".to_owned(),
+            range_arg,
+        ]),
+    )?;
+
+    let changed_files = parse_diff_name_status(&names_out);
+    let added_lines = parse_diff_added_lines(&patch_out);
+    let affected_crates = derive_affected_crates(&changed_files)?;
+    let linked_tags = extract_linked_tags(&added_lines)?;
+
+    Ok(GitRangeInspection {
+        head_commit_oid,
+        changed_files,
+        added_lines,
+        affected_crates,
+        linked_tags,
+    })
+}
+
+fn bounded_signal_summary(raw: &str) -> Result<SignalSummary, AppError> {
+    let cleaned: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let trimmed = cleaned.trim();
+    let bounded = if trimmed.len() > 512 {
+        let cut = trimmed.floor_char_boundary(512);
+        &trimmed[..cut]
+    } else {
+        trimmed
+    };
+    SignalSummary::try_new(bounded.to_owned()).map_err(review_err)
+}
+
+struct ObservationBuildContext<'a> {
+    manifest: &'a PackManifest,
+    rev_range: &'a RevisionRange,
+    stratum: WorkStratum,
+    inspection: &'a GitRangeInspection,
+    digester: fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
+}
+
+fn has_extension_ci(file: &str, ext: &str) -> bool {
+    Path::new(file).extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+fn try_build_observation_event(
+    summary_text: &str,
+    stratum: WorkStratum,
+    status: ClaimStatus,
+    inspection: &GitRangeInspection,
+    target_layer: PreventionLayer,
+    digest: ArtifactDigest,
+) -> Result<SignalEvent, AppError> {
+    let summary = bounded_signal_summary(summary_text)?;
+    SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::CrossReview,
+        stratum,
+        status,
+        commit_oid: inspection.head_commit_oid.clone(),
+        affected_crates: inspection.affected_crates.clone(),
+        linked_tags: inspection.linked_tags.clone(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Observation(ObservationPayload {
+            summary,
+            target_layer: Some(target_layer),
+            witness: Some(ReproWitness::ArtifactEvidence { digest }),
+        }),
+    })
+    .map_err(review_err)
+}
+
+fn build_observation_signal(
+    ctx: &ObservationBuildContext<'_>,
+    disposition: FindingDisposition,
+    rule_id: &str,
+    target_layer: PreventionLayer,
+    detail: &str,
+) -> Result<SignalEvent, AppError> {
+    let summary_text = format!(
+        "[source_pack={}@{} rule={rule_id}] {detail}",
+        ctx.manifest.pack_id.as_str(),
+        ctx.manifest.pack_version.as_str()
+    );
+    let witness_input = format!(
+        "{}|{}|{}|{}|{}|{}",
+        ctx.manifest.pack_id.as_str(),
+        ctx.manifest.pack_version.as_str(),
+        ctx.rev_range,
+        ctx.inspection.head_commit_oid.as_str(),
+        rule_id,
+        detail
+    );
+    let digest = (ctx.digester)(witness_input.as_bytes()).map_err(review_err)?;
+    try_build_observation_event(
+        &summary_text,
+        ctx.stratum,
+        disposition.to_claim_status(),
+        ctx.inspection,
+        target_layer,
+        digest,
+    )
+}
+
+fn is_added_unsafe_code_line(file: &str, line: &str) -> bool {
+    if !has_extension_ci(file, "rs") {
+        return false;
+    }
+    let trimmed = line.trim();
+    if trimmed.starts_with("//") || trimmed.contains("forbid(unsafe_code)") {
+        return false;
+    }
+    trimmed.contains("unsafe {")
+        || trimmed.contains("unsafe fn ")
+        || trimmed.contains("unsafe impl")
+}
+
+fn is_added_panic_shortcut_line(file: &str, line: &str) -> bool {
+    if !has_extension_ci(file, "rs") {
+        return false;
+    }
+    let trimmed = line.trim();
+    if trimmed.starts_with("//") {
+        return false;
+    }
+    trimmed.contains(".unwrap()")
+        || trimmed.contains(".expect(")
+        || trimmed.contains("panic!(")
+        || trimmed.contains("todo!(")
+}
+
+fn is_added_verus_escape_line(file: &str, line: &str) -> bool {
+    if !has_extension_ci(file, "rs") {
+        return false;
+    }
+    let trimmed = line.trim();
+    if trimmed.starts_with("//") {
+        return false;
+    }
+    trimmed.contains("admit(") || trimmed.contains("assume(")
+}
+
+fn is_added_unpinned_manifest_line(file: &str, line: &str) -> bool {
+    let is_manifest = file.ends_with("Cargo.toml")
+        || has_extension_ci(file, "yml")
+        || has_extension_ci(file, "yaml");
+    if !is_manifest {
+        return false;
+    }
+    let trimmed = line.trim();
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    trimmed.contains("-latest") || trimmed.contains(":latest") || trimmed.contains("\"*\"")
+}
+
+fn evaluate_hard_constraint_findings(
+    ctx: &ObservationBuildContext<'_>,
+    signals: &mut Vec<SignalEvent>,
+) -> Result<(), AppError> {
+    let touches_product = ctx
+        .inspection
+        .changed_files
+        .iter()
+        .any(|p| p.starts_with("crates/") || p.starts_with("apps/"));
+    let touches_sdlc =
+        ctx.inspection.changed_files.iter().any(|p| {
+            p.starts_with("skills/") || p == "spec/PREFERENCES.md" || p.starts_with("xtask/")
+        });
+
+    for constraint in &ctx.manifest.hard_constraints {
+        let id_lower = constraint.id.as_str().to_ascii_lowercase();
+        if id_lower.contains("unsafe") {
+            if let Some((file, _)) =
+                ctx.inspection.added_lines.iter().find(|(f, l)| is_added_unsafe_code_line(f, l))
+            {
+                signals.push(build_observation_signal(
+                    ctx,
+                    FindingDisposition::Observed,
+                    constraint.id.as_str(),
+                    PreventionLayer::TypeShape,
+                    &format!("added unsafe Rust construct in `{file}`"),
+                )?);
+            }
+        } else if id_lower.contains("python") {
+            if let Some(file) =
+                ctx.inspection.changed_files.iter().find(|p| has_extension_ci(p, "py"))
+            {
+                signals.push(build_observation_signal(
+                    ctx,
+                    FindingDisposition::Observed,
+                    constraint.id.as_str(),
+                    PreventionLayer::DeterministicTool,
+                    &format!("added or modified Python file `{file}`"),
+                )?);
+            }
+        } else if id_lower.contains("self-grading") && touches_product && touches_sdlc {
+            signals.push(build_observation_signal(
+                ctx,
+                FindingDisposition::Inferred,
+                constraint.id.as_str(),
+                PreventionLayer::Guidance,
+                "revision range mixes product crates with SDLC or preference artifacts",
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_l2_findings(
+    ctx: &ObservationBuildContext<'_>,
+    primary_rule: &str,
+    signals: &mut Vec<SignalEvent>,
+) -> Result<(), AppError> {
+    if let Some((file, _)) =
+        ctx.inspection.added_lines.iter().find(|(f, l)| is_added_verus_escape_line(f, l))
+    {
+        signals.push(build_observation_signal(
+            ctx,
+            FindingDisposition::Observed,
+            primary_rule,
+            PreventionLayer::BoundaryProof,
+            &format!("added proof escape in `{file}`"),
+        )?);
+    }
+    let touches_src = ctx
+        .inspection
+        .changed_files
+        .iter()
+        .any(|p| p.contains("/src/") && has_extension_ci(p, "rs"));
+    let touches_spec = ctx.inspection.changed_files.iter().any(|p| p.starts_with("spec/features/"));
+    if touches_src && !touches_spec {
+        signals.push(build_observation_signal(
+            ctx,
+            FindingDisposition::Inferred,
+            primary_rule,
+            PreventionLayer::Evaluation,
+            "changed Rust source modules without updating lockstep Gherkin scenarios",
+        )?);
+    }
+    Ok(())
+}
+
+fn evaluate_l3_findings(
+    ctx: &ObservationBuildContext<'_>,
+    primary_rule: &str,
+    signals: &mut Vec<SignalEvent>,
+) -> Result<(), AppError> {
+    if let Some((file, _)) =
+        ctx.inspection.added_lines.iter().find(|(f, l)| is_added_unpinned_manifest_line(f, l))
+    {
+        signals.push(build_observation_signal(
+            ctx,
+            FindingDisposition::Observed,
+            primary_rule,
+            PreventionLayer::DeterministicTool,
+            &format!("added unpinned floating tag or wildcard in `{file}`"),
+        )?);
+    }
+    let touches_cargo = ctx.inspection.changed_files.iter().any(|p| p.ends_with("Cargo.toml"));
+    let touches_arch = ctx.inspection.changed_files.iter().any(|p| p == "docs/architecture.md");
+    if touches_cargo && !touches_arch {
+        signals.push(build_observation_signal(
+            ctx,
+            FindingDisposition::Inferred,
+            primary_rule,
+            PreventionLayer::DeterministicTool,
+            "changed crate manifest without syncing docs/architecture.md",
+        )?);
+    }
+    Ok(())
+}
+
+fn evaluate_active_stratum_findings(
+    ctx: &ObservationBuildContext<'_>,
+    signals: &mut Vec<SignalEvent>,
+) -> Result<(), AppError> {
+    let active_detectors: Vec<&PackDetector> =
+        ctx.manifest.detectors.iter().filter(|d| d.stratum == ctx.stratum).collect();
+    if active_detectors.is_empty() {
+        return Ok(());
+    }
+    let primary_rule = active_detectors[0].id.as_str();
+    match ctx.stratum {
+        WorkStratum::L1 => {
+            if let Some((file, _)) =
+                ctx.inspection.added_lines.iter().find(|(f, l)| is_added_panic_shortcut_line(f, l))
+            {
+                signals.push(build_observation_signal(
+                    ctx,
+                    FindingDisposition::Observed,
+                    primary_rule,
+                    PreventionLayer::DeterministicTool,
+                    &format!("added panic-prone shortcut in `{file}`"),
+                )?);
+            }
+            Ok(())
+        }
+        WorkStratum::L2 => evaluate_l2_findings(ctx, primary_rule, signals),
+        WorkStratum::L3 => evaluate_l3_findings(ctx, primary_rule, signals),
+        WorkStratum::L4 => {
+            let touches_governance = ctx
+                .inspection
+                .changed_files
+                .iter()
+                .any(|p| p.starts_with("skills/") || p == "spec/PREFERENCES.md");
+            if touches_governance {
+                signals.push(build_observation_signal(
+                    ctx,
+                    FindingDisposition::Inferred,
+                    primary_rule,
+                    PreventionLayer::Guidance,
+                    "modified governance skills or preferences requiring read-back review",
+                )?);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn collect_foreign_rule_stances(
+    manifest: &PackManifest,
+    active_ctx: &ActiveStratumContext,
+) -> Vec<(String, Vec<PolicyStance>)> {
+    let mut rules = Vec::new();
+    for constraint in &manifest.hard_constraints {
+        let stances = extract_policy_stances(constraint.rule.as_str());
+        if !stances.is_empty() {
+            rules.push((constraint.id.as_str().to_owned(), stances));
+        }
+    }
+    for detector in manifest.detectors.iter().filter(|d| d.stratum == active_ctx.stratum) {
+        let stances = extract_detector_command_stances(detector.command.as_str());
+        if !stances.is_empty() {
+            rules.push((detector.id.as_str().to_owned(), stances));
+        }
+    }
+    for rubric in &active_ctx.loaded_rubrics {
+        let stances = extract_policy_stances(&rubric.content);
+        if !stances.is_empty() {
+            let slug = slugify_rule_component(&rubric.reference, 48);
+            rules.push((format!("rubric/{slug}"), stances));
+        }
+    }
+    rules
+}
+
+fn try_build_tension_event(
+    first_rule: RuleId,
+    second_rule: RuleId,
+    stratum: WorkStratum,
+    status: ClaimStatus,
+    context_text: &str,
+    inspection: &GitRangeInspection,
+) -> Result<SignalEvent, AppError> {
+    let context = RationaleText::try_new(context_text.to_owned()).map_err(review_err)?;
+    let tension = PreferenceTension::try_new(first_rule, second_rule, stratum, context)
+        .map_err(review_err)?;
+    SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::CrossReview,
+        stratum,
+        status,
+        commit_oid: inspection.head_commit_oid.clone(),
+        affected_crates: inspection.affected_crates.clone(),
+        linked_tags: inspection.linked_tags.clone(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::PreferenceTension(tension),
+    })
+    .map_err(review_err)
+}
+
+fn evaluate_preference_tensions(
+    manifest: &PackManifest,
+    active_ctx: &ActiveStratumContext,
+    local_preferences: &[LocalPreference],
+    inspection: &GitRangeInspection,
+    signals: &mut Vec<SignalEvent>,
+) -> Result<(), AppError> {
+    let foreign_rules = collect_foreign_rule_stances(manifest, active_ctx);
+    let mut emitted_pairs: BTreeSet<(RuleId, RuleId)> = BTreeSet::new();
+
+    for local in local_preferences.iter().filter(|p| p.stratum == active_ctx.stratum) {
+        for (foreign_id, foreign_stances) in &foreign_rules {
+            let conflict = local.stances.iter().find_map(|ls| {
+                foreign_stances.iter().find_map(|fs| {
+                    if ls.subject == fs.subject && ls.polarity != fs.polarity {
+                        Some((&ls.subject, ls.polarity, fs.polarity))
+                    } else {
+                        None
+                    }
+                })
+            });
+            let Some((subject, local_pol, foreign_pol)) = conflict else {
+                continue;
+            };
+            let foreign_rule_raw = format!(
+                "pack:{}/{}/{foreign_id}",
+                manifest.pack_id.as_str(),
+                manifest.pack_version.as_str()
+            );
+            let second_rule = RuleId::try_new(foreign_rule_raw).map_err(review_err)?;
+            if !emitted_pairs.insert((local.rule_id.clone(), second_rule.clone())) {
+                continue;
+            }
+            let local_verb = match local_pol {
+                StancePolarity::Forbids => "forbids",
+                StancePolarity::Requires => "requires",
+            };
+            let foreign_verb = match foreign_pol {
+                StancePolarity::Forbids => "forbids",
+                StancePolarity::Requires => "requires",
+            };
+            let context_text = format!(
+                "source_pack={}@{}: foreign rule `{foreign_id}` {foreign_verb} `{subject}` while local preference `{}` {local_verb} `{subject}`.",
+                manifest.pack_id.as_str(),
+                manifest.pack_version.as_str(),
+                local.title
+            );
+            let event = try_build_tension_event(
+                local.rule_id.clone(),
+                second_rule,
+                active_ctx.stratum,
+                FindingDisposition::Contested.to_claim_status(),
+                &context_text,
+                inspection,
+            )?;
+            signals.push(event);
+        }
+    }
+    Ok(())
+}
+
+trait SignalLogSink {
+    fn write_line(&mut self, line: &str) -> std::io::Result<()>;
+    fn flush_sink(&mut self) -> std::io::Result<()>;
+    fn sync_sink(&mut self) -> std::io::Result<()>;
+}
+
+impl SignalLogSink for fs::File {
+    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+        writeln!(self, "{line}")
+    }
+
+    fn flush_sink(&mut self) -> std::io::Result<()> {
+        self.flush()
+    }
+
+    fn sync_sink(&mut self) -> std::io::Result<()> {
+        self.sync_data()
+    }
+}
+
+fn write_signals_to_sink(
+    sink: &mut dyn SignalLogSink,
+    signals: &[SignalEvent],
+    label: &str,
+) -> Result<(), AppError> {
+    for event in signals {
+        let line = serde_json::json!(event).to_string();
+        sink.write_line(&line).map_err(|err| AppError::Io {
+            operation: "append signal event to JSONL log",
+            detail: format!("{label}: {err}"),
+        })?;
+    }
+    sink.flush_sink().map_err(|err| AppError::Io {
+        operation: "flush signal log",
+        detail: format!("{label}: {err}"),
+    })?;
+    sink.sync_sink().map_err(|err| AppError::Io {
+        operation: "sync signal log",
+        detail: format!("{label}: {err}"),
+    })
+}
+
+/// Append validated `FormatVersion::V1` [`SignalEvent`] records to an
+/// append-only JSONL signal log file without truncating prior lines.
+///
+/// Rejects symlinks and non-regular files fail-closed.
+///
+/// # Errors
+///
+/// Returns [`AppError::Io`] or [`AppError::InvalidConfig`] if `path` is a
+/// symlink or non-regular file or cannot be written and synced.
+pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), AppError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(AppError::InvalidConfig {
+            field: "output_log",
+            detail: format!(
+                "`{}` must be a regular file, not a symlink or directory",
+                path.display()
+            ),
+        });
+    }
+    let mut file =
+        OpenOptions::new().create(true).append(true).open(path).map_err(|err| AppError::Io {
+            operation: "open signal log for append",
+            detail: format!("{}: {err}", path.display()),
+        })?;
+    write_signals_to_sink(&mut file, signals, &path.display().to_string())
+}
+
+fn load_local_preferences(
+    explicit: Option<&PreferencesPath>,
+    default_preferences_path: Option<&Path>,
+) -> Result<Vec<LocalPreference>, AppError> {
+    match explicit {
+        Some(path) => {
+            let raw = read_bounded_utf8_file(Path::new(path.as_str()), MAX_PREFERENCES_BYTES)?;
+            parse_preferences_markdown(&raw)
+        }
+        None => match default_preferences_path {
+            Some(path) if path.is_file() => {
+                let raw = read_bounded_utf8_file(path, MAX_PREFERENCES_BYTES)?;
+                parse_preferences_markdown(&raw)
+            }
+            _ => Ok(Vec::new()),
+        },
+    }
+}
+
+/// Execute read-only `sym review` using an injectable [`ProcessRunner`] and
+/// optional fallback preferences path when `--preferences` is omitted.
+///
+/// # Errors
+///
+/// Returns [`AppError`] on fail-closed pack validation failure, rubric path
+/// escape, missing active rubric, read-only Git range inspection failure,
+/// preferences parsing error, or JSONL log append error.
+pub fn execute_review_with_runner_and_default_preferences(
+    options: &ReviewOptions,
+    runner: &mut dyn ProcessRunner,
+    default_preferences_path: Option<&Path>,
+) -> Result<ReviewSummary, AppError> {
+    execute_review_internal(
+        options,
+        runner,
+        default_preferences_path,
+        ArtifactDigest::sha256_from_bytes,
+    )
+}
+
+fn execute_review_internal(
+    options: &ReviewOptions,
+    runner: &mut dyn ProcessRunner,
+    default_preferences_path: Option<&Path>,
+    digester: fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
+) -> Result<ReviewSummary, AppError> {
+    let (pack_root, manifest_path) = resolve_pack_paths(Path::new(options.pack.as_str()))?;
+    let raw_manifest = read_bounded_utf8_file(&manifest_path, MAX_PACK_MANIFEST_BYTES)?;
+    let manifest = parse_pack_manifest(&raw_manifest)
+        .map_err(|err| AppError::InvalidConfig { field: "pack", detail: err.to_string() })?;
+    let active_ctx = load_active_stratum_rubrics(&pack_root, &manifest, options.stratum)
+        .map_err(|err| AppError::InvalidConfig { field: "pack", detail: err.to_string() })?;
+    let local_preferences =
+        load_local_preferences(options.preferences.as_ref(), default_preferences_path)?;
+
+    let inspection = inspect_git_range(&options.rev, runner)?;
+    let obs_ctx = ObservationBuildContext {
+        manifest: &manifest,
+        rev_range: &options.rev,
+        stratum: options.stratum,
+        inspection: &inspection,
+        digester,
+    };
+    let mut signals = Vec::new();
+    evaluate_hard_constraint_findings(&obs_ctx, &mut signals)?;
+    evaluate_active_stratum_findings(&obs_ctx, &mut signals)?;
+    evaluate_preference_tensions(
+        &manifest,
+        &active_ctx,
+        &local_preferences,
+        &inspection,
+        &mut signals,
+    )?;
+
+    if let Some(log_path) = &options.output_log {
+        append_signals_jsonl(Path::new(log_path.as_str()), &signals)?;
+    }
+
+    let active_detector_count =
+        manifest.detectors.iter().filter(|d| d.stratum == options.stratum).count();
+    let loaded_rubrics = active_ctx.loaded_rubrics.into_iter().map(|r| r.reference).collect();
+
+    Ok(ReviewSummary {
+        pack_id: manifest.pack_id,
+        pack_version: manifest.pack_version,
+        pack_schema_version: manifest.schema_version,
+        mode: manifest.cross_review.mode,
+        isolation: manifest.cross_review.isolation,
+        rev_range: options.rev.clone(),
+        head_commit_oid: inspection.head_commit_oid,
+        stratum: options.stratum,
+        loaded_rubrics,
+        skipped_strata: active_ctx.skipped_strata,
+        hard_constraint_count: manifest.hard_constraints.len(),
+        active_detector_count,
+        changed_files: inspection.changed_files,
+        affected_crates: inspection.affected_crates,
+        output_log: options.output_log.clone(),
+        signals,
+    })
+}
+
+/// Execute read-only `sym review` using an injectable [`ProcessRunner`] and
+/// the default repository `spec/PREFERENCES.md` fallback when `--preferences`
+/// is omitted.
+///
+/// # Errors
+///
+/// Returns [`AppError`] on fail-closed pack validation, Git inspection,
+/// preferences parsing, or JSONL log append failures.
+pub fn execute_review_with_runner(
+    options: &ReviewOptions,
+    runner: &mut dyn ProcessRunner,
+) -> Result<ReviewSummary, AppError> {
+    execute_review_with_runner_and_default_preferences(
+        options,
+        runner,
+        Some(Path::new(DEFAULT_PREFERENCES_REL_PATH)),
+    )
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/review.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/review.rs"]
+mod proptests;

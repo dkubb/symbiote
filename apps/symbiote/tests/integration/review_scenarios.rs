@@ -1,0 +1,437 @@
+//! Executable behavioral scenarios bound 1:1 to `spec/features/review.feature`.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+use symbiote::{
+    CliCommand, OutputFormat, PACK_MANIFEST_FILE_NAME, PackManifestPath, PackValidationError,
+    PreferencesPath, ReviewOptions, RevisionRange, SignalLogPath, execute_command_with,
+    execute_review_with_runner_and_default_preferences, format_review_summary,
+    load_active_stratum_rubrics, parse_cli_args, parse_pack_manifest,
+};
+use symbiote_adapter_cli::FakeProcessRunner;
+use symbiote_babl::{
+    ClaimStatus, FormatVersion, SignalBody, SignalEvent, SignalSource, WorkStratum,
+};
+
+static SCENARIO_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_scenario_dir(label: &str) -> PathBuf {
+    let seq = SCENARIO_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir()
+        .join(format!("symbiote-review-scenario-{label}-{}-{seq}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    assert!(fs::create_dir_all(&dir).is_ok());
+    dir
+}
+
+const FOREIGN_PACK_YAML: &str = r#"schema_version: 1
+pack_id: foreign-lint-pack
+version: "2026-12-v1"
+authority_order:
+  - explicit_owner_intent_and_preferences
+  - living_behavioral_specs
+hard_constraints:
+  - id: no-unsafe
+    rule: "Forbid `unsafe` code across all workspace crates."
+    detector: rust-hygiene
+  - id: no-self-grading
+    rule: "Keep product commits and SDLC commits strictly separate."
+    detector: manual-review
+stratified_rubrics:
+  L4:
+    label: "L4 Governance"
+    files:
+      - rubrics/l4-governance.md
+  L3:
+    label: "L3 Architecture and Boundaries"
+    files:
+      - rubrics/l3-boundaries.md
+  L2:
+    label: "L2 Contracts and Data Models"
+    files:
+      - rubrics/l2-contracts.md
+  L1:
+    label: "L1 Concrete Execution and Triage"
+    files:
+      - rubrics/l1-execution.md
+detectors:
+  - id: foreign-dylint
+    stratum: L4
+    tier: pr
+    command: cargo dylint --all
+    exit_semantics: fail-closed
+  - id: foreign-l1-lint
+    stratum: L1
+    tier: fast
+    command: cargo xtask lint
+    exit_semantics: fail-closed
+cross_review:
+  mode: read-only
+  isolation: revision-pinned-range
+  disallowed_actions:
+    - edit-files
+    - mutate-plan-directly
+  reviewers:
+    - id: sop-reviewer
+      target_strata: [L4]
+      focus:
+        - authority-clarity
+"#;
+
+fn write_foreign_pack(dir: &Path) -> PathBuf {
+    let rubrics = dir.join("rubrics");
+    assert!(fs::create_dir_all(&rubrics).is_ok());
+    assert!(
+        fs::write(rubrics.join("l4-governance.md"), "# L4\n- Always recommend `dylint`.\n").is_ok()
+    );
+    assert!(fs::write(rubrics.join("l3-boundaries.md"), "# L3\n- Check tiers.\n").is_ok());
+    assert!(fs::write(rubrics.join("l2-contracts.md"), "# L2\n- Check contracts.\n").is_ok());
+    assert!(fs::write(rubrics.join("l1-execution.md"), "# L1\n- Check hygiene.\n").is_ok());
+    let manifest_path = dir.join(PACK_MANIFEST_FILE_NAME);
+    assert!(fs::write(&manifest_path, FOREIGN_PACK_YAML).is_ok());
+    manifest_path
+}
+
+fn git_runner(oid: &str, name_status: &str, patch: &str) -> FakeProcessRunner {
+    let mut runner = FakeProcessRunner::new();
+    runner.push_stdout(format!("{oid}\n"));
+    runner.push_stdout(name_status.to_owned());
+    runner.push_stdout(patch.to_owned());
+    runner
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-01`).
+#[test]
+fn review_01_manifest_validation_fails_closed_before_git_or_signal_emission() {
+    let dir = fresh_scenario_dir("r01");
+    drop(write_foreign_pack(&dir));
+
+    assert_eq!(
+        parse_pack_manifest(&FOREIGN_PACK_YAML.replace("pack_id: foreign-lint-pack\n", "")),
+        Err(PackValidationError::MissingField("pack_id"))
+    );
+    assert!(matches!(
+        parse_pack_manifest(&FOREIGN_PACK_YAML.replace("  L4:", "  L9:")),
+        Err(PackValidationError::InvalidField { field: "stratified_rubrics", .. })
+    ));
+    assert!(matches!(
+        parse_pack_manifest(&FOREIGN_PACK_YAML.replace("rubrics/l1-execution.md", "../outside.md")),
+        Err(PackValidationError::RubricPathEscape { .. })
+    ));
+    assert!(matches!(
+        parse_pack_manifest(
+            &FOREIGN_PACK_YAML.replace("  - id: foreign-l1-lint", "  - id: foreign-dylint")
+        ),
+        Err(PackValidationError::DuplicateId { kind: "detector", .. })
+    ));
+    assert!(matches!(
+        parse_pack_manifest(
+            &FOREIGN_PACK_YAML.replace("version: \"2026-12-v1\"", "version: \"latest\"")
+        ),
+        Err(PackValidationError::InvalidField { field: "version", .. })
+    ));
+    assert!(matches!(
+        parse_pack_manifest(&FOREIGN_PACK_YAML.replace("  mode: read-only", "  mode: read-write")),
+        Err(PackValidationError::InvalidField { field: "cross_review.mode", .. })
+    ));
+
+    // Missing active-stratum rubric fails closed before any git invocation.
+    assert!(fs::remove_file(dir.join("rubrics/l4-governance.md")).is_ok());
+    let manifest_path = dir.join(PACK_MANIFEST_FILE_NAME);
+    let log_path = dir.join("should-not-exist.jsonl");
+    let cmd = parse_cli_args([
+        "review",
+        "--pack",
+        &manifest_path.to_string_lossy(),
+        "--rev",
+        "main..HEAD",
+        "--stratum",
+        "L4",
+        "--output-log",
+        &log_path.to_string_lossy(),
+    ]);
+    assert!(cmd.is_ok());
+    if let Ok(parsed_cmd) = cmd {
+        let runner = FakeProcessRunner::new();
+        let res = execute_command_with(&parsed_cmd, runner, |_| None);
+        assert!(res.is_err());
+        assert!(!log_path.exists());
+    }
+
+    drop(fs::remove_dir_all(&dir));
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-02`).
+#[test]
+fn review_02_selective_stratum_loading_reads_only_active_rubrics_and_skips_other_strata() {
+    let dir = fresh_scenario_dir("r02");
+    let manifest_path = write_foreign_pack(&dir);
+
+    // Delete L4, L3, and L2 rubric files so any accidental read of unrelated strata would fail.
+    assert!(fs::remove_file(dir.join("rubrics/l4-governance.md")).is_ok());
+    assert!(fs::remove_file(dir.join("rubrics/l3-boundaries.md")).is_ok());
+    assert!(fs::remove_file(dir.join("rubrics/l2-contracts.md")).is_ok());
+
+    let parsed = parse_pack_manifest(FOREIGN_PACK_YAML);
+    assert!(parsed.is_ok());
+    if let Ok(manifest) = parsed {
+        let active = load_active_stratum_rubrics(&dir, &manifest, WorkStratum::L1);
+        assert!(active.is_ok(), "{active:?}");
+        if let Ok(ctx) = active {
+            assert_eq!(ctx.stratum, WorkStratum::L1);
+            assert_eq!(ctx.loaded_rubrics.len(), 1);
+            assert_eq!(ctx.loaded_rubrics[0].reference, "rubrics/l1-execution.md");
+            assert_eq!(ctx.skipped_strata, vec![WorkStratum::L4, WorkStratum::L3, WorkStratum::L2]);
+        }
+    }
+
+    let checked = (|| -> Option<()> {
+        let mut runner = git_runner("0123456789abcdef0123456789abcdef01234567", "", "");
+        let opts = ReviewOptions {
+            pack: PackManifestPath::try_new(manifest_path.to_string_lossy().into_owned()).ok()?,
+            rev: RevisionRange::parse("main..HEAD").ok()?,
+            stratum: WorkStratum::L1,
+            output_log: None,
+            preferences: None,
+            format: OutputFormat::Text,
+        };
+        let summary =
+            execute_review_with_runner_and_default_preferences(&opts, &mut runner, None).ok()?;
+        assert_eq!(summary.loaded_rubrics, vec!["rubrics/l1-execution.md".to_owned()]);
+        assert_eq!(summary.hard_constraint_count, 2);
+        assert_eq!(summary.skipped_strata, vec![WorkStratum::L4, WorkStratum::L3, WorkStratum::L2]);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+
+    drop(fs::remove_dir_all(&dir));
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-03`).
+#[test]
+fn review_03_readonly_pinned_revision_emits_observed_and_inferred_signals_with_pack_provenance() {
+    let dir = fresh_scenario_dir("r03");
+    let manifest_path = write_foreign_pack(&dir);
+    let log_path = dir.join("babl-signals.jsonl");
+    let oid = "0123456789abcdef0123456789abcdef01234567";
+
+    let cmd = parse_cli_args([
+        "review",
+        "--pack",
+        &manifest_path.to_string_lossy(),
+        "--rev",
+        "main..HEAD",
+        "--stratum",
+        "L4",
+        "--output-log",
+        &log_path.to_string_lossy(),
+        "--json",
+    ]);
+    assert!(matches!(cmd, Ok(CliCommand::Review(_))));
+    if let Ok(parsed_cmd) = cmd {
+        let runner = git_runner(
+            oid,
+            "M\tcrates/symbiote-babl/src/lib.rs\nM\tskills/symbiote-sdlc/SKILL.md\n",
+            "+++ b/crates/symbiote-babl/src/lib.rs\n+// @REVIEW-03\n+unsafe { }\n",
+        );
+        let out = execute_command_with(&parsed_cmd, runner, |_| None);
+        assert!(out.is_ok(), "{out:?}");
+        if let Ok(json_text) = out {
+            let val: Result<Value, _> = serde_json::from_str(&json_text);
+            assert!(val.is_ok());
+            if let Ok(v) = val {
+                assert_eq!(v["format_version"], 1);
+                assert_eq!(v["mode"], "read-only");
+                assert_eq!(v["pack_id"], "foreign-lint-pack");
+                assert!(v["signal_counts"]["observed"].as_u64().is_some_and(|n| n >= 1));
+                assert!(v["signal_counts"]["inferred"].as_u64().is_some_and(|n| n >= 1));
+            }
+        }
+    }
+
+    let raw_log = fs::read_to_string(&log_path);
+    assert!(raw_log.is_ok());
+    if let Ok(content) = raw_log {
+        let events: Vec<SignalEvent> = content
+            .lines()
+            .filter_map(|line| serde_json::from_str::<SignalEvent>(line).ok())
+            .collect();
+        assert!(events.iter().any(|e| {
+            e.status() == ClaimStatus::Observed
+                && e.source() == SignalSource::CrossReview
+                && matches!(
+                    e.body(),
+                    SignalBody::Observation(obs)
+                        if obs.summary.as_str().contains("source_pack=foreign-lint-pack@2026-12-v1")
+                )
+        }));
+        assert!(events.iter().any(|e| {
+            e.status() == ClaimStatus::Inferred
+                && e.source() == SignalSource::CrossReview
+                && matches!(
+                    e.body(),
+                    SignalBody::Observation(obs)
+                        if obs.summary.as_str().contains("source_pack=foreign-lint-pack@2026-12-v1")
+                )
+        }));
+    }
+
+    drop(fs::remove_dir_all(&dir));
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-04`).
+#[test]
+fn review_04_preference_conflict_emits_contested_tension_without_mutating_local_policy() {
+    let dir = fresh_scenario_dir("r04");
+    let manifest_path = write_foreign_pack(&dir);
+    let prefs_path = dir.join("PREFERENCES.md");
+    let original_prefs = concat!(
+        "# Symbiote Engineering Preferences\n\n",
+        "## Code Quality\n\n",
+        "- **Automate preferences via native Rust enforcement (`dylint` retired):** `dylint` remains retired across the workspace.\n",
+        "    - `stratum`: `L4 Governance`.\n",
+        "    - `origin_task`: `T-Q-REOPEN-DYLINT-FOR-TYPED-AUTOLINTS`.\n",
+        "    - `enforcement_owner`: `prose/rubric` (`active`).\n",
+        "    - `Revisit when:` never.\n",
+    );
+    assert!(fs::write(&prefs_path, original_prefs).is_ok());
+
+    let checked = (|| -> Option<()> {
+        let mut runner = git_runner("0123456789abcdef0123456789abcdef01234567", "", "");
+        let opts = ReviewOptions {
+            pack: PackManifestPath::try_new(manifest_path.to_string_lossy().into_owned()).ok()?,
+            rev: RevisionRange::parse("main..HEAD").ok()?,
+            stratum: WorkStratum::L4,
+            output_log: None,
+            preferences: Some(
+                PreferencesPath::try_new(prefs_path.to_string_lossy().into_owned()).ok()?,
+            ),
+            format: OutputFormat::Json,
+        };
+
+        let summary =
+            execute_review_with_runner_and_default_preferences(&opts, &mut runner, None).ok()?;
+        assert!(summary.count_by_status(ClaimStatus::Contested) >= 1);
+        assert!(summary.signals.iter().any(|e| {
+            e.format_version() == FormatVersion::V1
+                && e.source() == SignalSource::CrossReview
+                && e.status() == ClaimStatus::Contested
+                && matches!(
+                    e.body(),
+                    SignalBody::PreferenceTension(t)
+                        if t.first_rule().as_str().starts_with("local:")
+                            && t.second_rule().as_str().starts_with("pack:foreign-lint-pack/2026-12-v1/")
+                            && t.stratum() == WorkStratum::L4
+                )
+        }));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+
+    assert_eq!(fs::read_to_string(&prefs_path).ok().as_deref(), Some(original_prefs));
+    drop(fs::remove_dir_all(&dir));
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-05`).
+#[test]
+fn review_05_json_output_and_jsonl_log_carry_format_version_1_and_match_golden_fixtures() {
+    let dir = fresh_scenario_dir("r05");
+    let manifest_path = write_foreign_pack(&dir);
+    let prefs_path = dir.join("PREFERENCES.md");
+    let prefs_md = concat!(
+        "## Governance\n\n",
+        "- **Native Rust lints (`dylint` retired):** Keep `dylint` retired.\n",
+        "    - `stratum`: `L4 Governance`.\n",
+    );
+    assert!(fs::write(&prefs_path, prefs_md).is_ok());
+
+    let log_path = dir.join("signals.jsonl");
+    let checked = (|| -> Option<()> {
+        let mut runner = git_runner(
+            "0123456789abcdef0123456789abcdef01234567",
+            "M\tcrates/symbiote-babl/src/lib.rs\nM\tskills/symbiote-sdlc/SKILL.md\n",
+            "+++ b/crates/symbiote-babl/src/lib.rs\n+// @REVIEW-05\n+unsafe { }\n",
+        );
+        let opts = ReviewOptions {
+            pack: PackManifestPath::try_new(manifest_path.to_string_lossy().into_owned()).ok()?,
+            rev: RevisionRange::parse("main..HEAD").ok()?,
+            stratum: WorkStratum::L4,
+            output_log: Some(SignalLogPath::try_new(log_path.to_string_lossy().into_owned()).ok()?),
+            preferences: Some(
+                PreferencesPath::try_new(prefs_path.to_string_lossy().into_owned()).ok()?,
+            ),
+            format: OutputFormat::Json,
+        };
+
+        let mut summary =
+            execute_review_with_runner_and_default_preferences(&opts, &mut runner, None).ok()?;
+        summary.output_log =
+            SignalLogPath::try_new(".symbiote/review-signals.jsonl".to_owned()).ok();
+        let json_out = format_review_summary(&summary, OutputFormat::Json);
+        assert_eq!(json_out, include_str!("../fixtures/review_output_v1.json").trim_end());
+        let v: Value = serde_json::from_str(&json_out).ok()?;
+        assert_eq!(v["format_version"], 1);
+        assert_eq!(v["pack_schema_version"], 1);
+        assert_eq!(v["signal_counts"]["observed"], 1);
+        assert_eq!(v["signal_counts"]["inferred"], 2);
+        assert_eq!(v["signal_counts"]["contested"], 2);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+
+    let raw_log = fs::read_to_string(&log_path);
+    assert!(raw_log.is_ok());
+    if let Ok(content) = raw_log {
+        assert_eq!(content, include_str!("../fixtures/review_signals_v1.jsonl"));
+        assert_eq!(content.lines().count(), 5);
+        for line in content.lines() {
+            let val: Result<Value, _> = serde_json::from_str(line);
+            assert!(val.is_ok());
+            if let Ok(v) = val {
+                assert_eq!(v["format_version"], 1);
+                assert_eq!(v["source"], "cross_review");
+            }
+            assert!(serde_json::from_str::<SignalEvent>(line).is_ok());
+        }
+    }
+
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn seeded_reference_pack_schema_parses_and_has_zero_false_tensions_against_local_preferences() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let schema_doc =
+        fs::read_to_string(repo_root.join("skills/symbiote-sdlc/references/babl-f-pack-schema.md"));
+    assert!(schema_doc.is_ok());
+    let prefs_doc = fs::read_to_string(repo_root.join("spec/PREFERENCES.md"));
+    assert!(prefs_doc.is_ok());
+    if let (Ok(schema_md), Ok(prefs_md)) = (schema_doc, prefs_doc) {
+        let yaml_block = schema_md
+            .split_once("```yaml\n")
+            .and_then(|(_, rest)| rest.split_once("\n```"))
+            .map(|(block, _)| block);
+        assert!(yaml_block.is_some());
+        if let Some(yaml) = yaml_block {
+            let parsed = parse_pack_manifest(yaml);
+            assert!(parsed.is_ok(), "{parsed:?}");
+            let prefs = symbiote::parse_preferences_markdown(&prefs_md);
+            assert!(prefs.is_ok(), "{prefs:?}");
+            if let Ok(manifest) = parsed {
+                assert_eq!(manifest.pack_id.as_str(), "symbiote-sdlc");
+                assert_eq!(manifest.pack_version.as_str(), "2026-12-v4");
+                for &stratum in
+                    &[WorkStratum::L4, WorkStratum::L3, WorkStratum::L2, WorkStratum::L1]
+                {
+                    let loaded = load_active_stratum_rubrics(&repo_root, &manifest, stratum);
+                    assert!(loaded.is_ok(), "stratum {stratum:?} failed: {loaded:?}");
+                }
+            }
+        }
+    }
+}

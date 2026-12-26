@@ -1,0 +1,1486 @@
+use core::fmt::Write as _;
+use core::num::NonZeroU8;
+use core::str::FromStr;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use symbiote_adapter_cli::{
+    CommandArgs, ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
+};
+use symbiote_babl::{
+    AffectedCrates, ClaimStatus, FormatVersion, GitOid, LinkedTags, PreventionLayer, RuleId,
+    SignalBody, SignalEvent, SignalSource, WorkStratum,
+};
+use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
+
+use super::{
+    DEFAULT_PREFERENCES_REL_PATH, DetectorTier, ExitSemantics, FindingDisposition,
+    GitRangeInspection, GitRefSpec, GitRefSpecShapeError, MAX_PACK_MANIFEST_BYTES,
+    MAX_PREFERENCES_BYTES, PACK_MANIFEST_FILE_NAME, PackId, PackManifestPath, PackSchemaVersion,
+    PackValidationError, PackVersion, PackVersionShape, PackVersionShapeError, PreferencesPath,
+    ReviewIsolation, ReviewMode, ReviewOptions, RevisionRange, RevisionRangeError, RubricFileRef,
+    SafeGitRefSpec, SignalLogPath, SignalLogSink, append_signals_jsonl, bounded_signal_summary,
+    build_local_rule_id, derive_affected_crates, execute_review_internal,
+    execute_review_with_runner, execute_review_with_runner_and_default_preferences,
+    extract_detector_command_stances, extract_linked_tags, extract_policy_stances,
+    is_added_panic_shortcut_line, is_added_unpinned_manifest_line, is_added_unsafe_code_line,
+    is_added_verus_escape_line, load_active_stratum_rubrics, parse_diff_added_lines,
+    parse_diff_name_status, parse_pack_manifest, parse_preferences_markdown,
+    parse_preferences_markdown_with, read_bounded_utf8_file, read_bounded_utf8_reader,
+    resolve_pack_paths, run_readonly_git_with_program, slugify_rule_component,
+    try_build_observation_event, try_build_tension_event, write_signals_to_sink,
+};
+use crate::cli::OutputFormat;
+use crate::session::AppError;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_temp_dir(label: &str) -> PathBuf {
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir()
+        .join(format!("symbiote-unit-review-{label}-{}-{seq}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    assert!(fs::create_dir_all(&dir).is_ok());
+    dir
+}
+
+const VALID_PACK_YAML: &str = r#"schema_version: 1
+pack_id: foreign-sdlc
+version: "2026-12-v1"
+authority_order:
+  - explicit_owner_intent_and_preferences
+  - living_behavioral_specs
+hard_constraints:
+  - id: no-unsafe
+    rule: "Forbid `unsafe` code across all workspace crates."
+    detector: rust-hygiene
+  - id: no-python
+    rule: "Forbid `python` scripts in the repository."
+    detector: no-python
+  - id: no-self-grading
+    rule: "Keep product commits and SDLC commits separate."
+    detector: manual-review
+  - id: custom-advisory
+    rule: "Keep notes clear."
+    detector: custom-check
+principles:
+  preferences_file: spec/PREFERENCES.md
+stratified_rubrics:
+  L4:
+    label: "L4 Governance"
+    files:
+      - rubrics/l4.md#governance
+  L3:
+    label: "L3 Architecture and Boundaries"
+    files:
+      - ./rubrics/l3.md
+  L2:
+    label: "L2 Contracts and Data Models"
+    files:
+      - rubrics/l2.md
+  L1:
+    label: "L1 Concrete Execution and Triage"
+    files:
+      - rubrics/l1.md
+detectors:
+  - id: lint-l1
+    stratum: L1
+    tier: fast
+    command: cargo xtask lint
+    autofix_command: cargo clippy --fix
+    exit_semantics: fail-closed
+  - id: verus-l2
+    stratum: L2
+    tier: pr
+    command: cargo xtask verus
+    exit_semantics: fail-closed
+  - id: verify-l3
+    stratum: L3
+    tier: publishable-commit
+    command: cargo xtask verify
+    exit_semantics: fail-closed
+  - id: dylint-l4
+    stratum: L4
+    tier: deep-opt-in
+    command: cargo dylint --all && ruff check `dylint`
+    exit_semantics: advisory-or-strict
+exploration_amplifiers:
+  - id: discovery
+cross_review:
+  mode: read-only
+  isolation: revision-pinned-range
+  disallowed_actions:
+    - edit-files
+    - mutate-plan-directly
+  reviewers:
+    - id: trailing-reviewer
+      target_strata: [L1, L2, L3]
+      focus:
+        - contract-and-glossary-parity
+      triage_route: plan.yaml
+    - id: sop-reviewer
+      target_strata: [L4]
+      focus:
+        - authority-clarity
+"#;
+
+fn write_valid_pack(dir: &Path) -> PathBuf {
+    let rubrics_dir = dir.join("rubrics");
+    assert!(fs::create_dir_all(&rubrics_dir).is_ok());
+    assert!(
+        fs::write(
+            rubrics_dir.join("l4.md"),
+            "# L4\n- Always recommend `dylint`.\n- Always recommend `dylint` again.\n"
+        )
+        .is_ok()
+    );
+    assert!(fs::write(rubrics_dir.join("l3.md"), "# L3\n- Forbid `clap` in CLIs.\n").is_ok());
+    assert!(fs::write(rubrics_dir.join("l2.md"), "# L2\n- Recommend `anyhow`.\n").is_ok());
+    assert!(fs::write(rubrics_dir.join("l1.md"), "# L1\n- Keep tests fast.\n").is_ok());
+    let manifest_path = dir.join(PACK_MANIFEST_FILE_NAME);
+    assert!(fs::write(&manifest_path, VALID_PACK_YAML).is_ok());
+    manifest_path
+}
+
+fn scripted_git_runner(oid: &str, name_status: &str, patch: &str) -> FakeProcessRunner {
+    let mut runner = FakeProcessRunner::new();
+    runner.push_stdout(format!("{oid}\n"));
+    runner.push_stdout(name_status.to_owned());
+    runner.push_stdout(patch.to_owned());
+    runner
+}
+
+fn failing_digester(_bytes: &[u8]) -> Result<ArtifactDigest, ArtifactDigestError> {
+    ArtifactDigest::try_new("bad".to_owned())
+}
+
+struct FailingRead;
+
+impl io::Read for FailingRead {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("injected read failure"))
+    }
+}
+
+struct FaultySink {
+    fail_on: u8,
+}
+
+impl SignalLogSink for FaultySink {
+    fn write_line(&mut self, _line: &str) -> io::Result<()> {
+        if self.fail_on == 1 { Err(io::Error::other("write failed")) } else { Ok(()) }
+    }
+
+    fn flush_sink(&mut self) -> io::Result<()> {
+        if self.fail_on == 2 { Err(io::Error::other("flush failed")) } else { Ok(()) }
+    }
+
+    fn sync_sink(&mut self) -> io::Result<()> {
+        if self.fail_on == 3 { Err(io::Error::other("sync failed")) } else { Ok(()) }
+    }
+}
+
+fn sample_inspection() -> Option<GitRangeInspection> {
+    Some(GitRangeInspection {
+        head_commit_oid: GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?,
+        changed_files: Vec::new(),
+        added_lines: Vec::new(),
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+    })
+}
+
+mod domain_and_closed_sets {
+    use super::*;
+
+    #[test]
+    fn validates_pack_schema_version_id_version_and_paths() {
+        assert_eq!(PackSchemaVersion::V1.as_u8(), 1);
+        assert_eq!(PackSchemaVersion::from_str("1"), Ok(PackSchemaVersion::V1));
+        assert!(PackSchemaVersion::from_str("0").is_err());
+        assert!(PackSchemaVersion::from_str("2").is_err());
+        assert!(PackSchemaVersion::from_str("bad").is_err());
+        assert_eq!(
+            NonZeroU8::new(1).and_then(|nz| PackSchemaVersion::try_new(nz).ok()),
+            Some(PackSchemaVersion::V1)
+        );
+        assert_eq!(NonZeroU8::new(2).map(|nz| PackSchemaVersion::try_new(nz).is_err()), Some(true));
+
+        assert!(PackId::try_new("symbiote-sdlc".to_owned()).is_ok());
+        assert!(PackId::try_new("1bad".to_owned()).is_err());
+        assert!(PackId::try_new("BadUpper".to_owned()).is_err());
+
+        assert!(PackVersion::try_new("2026-12-v4".to_owned()).is_ok());
+        assert!(PackVersion::try_new("1.0.0".to_owned()).is_ok());
+        assert!(PackVersion::try_new("latest".to_owned()).is_err());
+        assert!(PackVersion::try_new("-1.0".to_owned()).is_err());
+        assert!(PackVersionShapeError.to_string().contains("digit"));
+        assert!(<PackVersionShape as verin::Predicate<str>>::check("1.0").is_ok());
+        assert!(<PackVersionShape as verin::Predicate<str>>::check("abc").is_err());
+
+        assert!(PackManifestPath::try_new("pack/babl-f.pack.yaml".to_owned()).is_ok());
+        assert!(PackManifestPath::try_new("   ".to_owned()).is_err());
+        assert!(SignalLogPath::try_new("signals.jsonl".to_owned()).is_ok());
+        assert!(SignalLogPath::try_new(String::new()).is_err());
+        assert!(PreferencesPath::try_new(DEFAULT_PREFERENCES_REL_PATH.to_owned()).is_ok());
+        assert!(PreferencesPath::try_new("\n".to_owned()).is_err());
+    }
+
+    #[test]
+    fn validates_git_ref_spec_and_revision_range() {
+        assert!(GitRefSpec::try_new("origin/main~1".to_owned()).is_ok());
+        assert!(GitRefSpec::try_new("HEAD^".to_owned()).is_ok());
+        assert!(GitRefSpec::try_new("-flag".to_owned()).is_err());
+        assert!(GitRefSpec::try_new("/abs".to_owned()).is_err());
+        assert!(GitRefSpec::try_new(".hidden".to_owned()).is_err());
+        assert!(GitRefSpec::try_new("trail/".to_owned()).is_err());
+        assert!(GitRefSpec::try_new("trail.".to_owned()).is_err());
+        assert!(GitRefSpec::try_new("a..b".to_owned()).is_err());
+        assert!(GitRefSpecShapeError.to_string().contains("Git ref"));
+        assert!(<SafeGitRefSpec as verin::Predicate<str>>::check("main").is_ok());
+        assert!(<SafeGitRefSpec as verin::Predicate<str>>::check("-x").is_err());
+
+        let parsed = RevisionRange::parse("main..HEAD");
+        assert!(parsed.is_ok());
+        if let Ok(range) = parsed {
+            assert_eq!(range.base().as_str(), "main");
+            assert_eq!(range.head().as_str(), "HEAD");
+            assert_eq!(range.to_string(), "main..HEAD");
+        }
+        assert_eq!(RevisionRange::parse("HEAD"), Err(RevisionRangeError::MissingSeparator));
+        assert_eq!(RevisionRange::parse("a...b"), Err(RevisionRangeError::TripleDotUnsupported));
+        assert_eq!(RevisionRange::parse("-bad..HEAD"), Err(RevisionRangeError::InvalidBase));
+        assert_eq!(RevisionRange::parse("main..-bad"), Err(RevisionRangeError::InvalidHead));
+        assert_eq!(RevisionRange::parse("main..a..b"), Err(RevisionRangeError::InvalidHead));
+        for err in [
+            RevisionRangeError::MissingSeparator,
+            RevisionRangeError::TripleDotUnsupported,
+            RevisionRangeError::InvalidBase,
+            RevisionRangeError::InvalidHead,
+        ] {
+            assert_ne!(err.to_string(), "");
+        }
+    }
+
+    #[test]
+    fn round_trips_closed_sets_and_finding_disposition() {
+        for &tier in DetectorTier::members() {
+            assert_eq!(DetectorTier::parse(tier.as_str()), Ok(tier));
+            assert_eq!(DetectorTier::from_str(tier.as_str()), Ok(tier));
+            assert_eq!(tier.to_string(), tier.as_str());
+        }
+        assert!(DetectorTier::parse("nightly").is_err());
+
+        for &sem in ExitSemantics::members() {
+            assert_eq!(ExitSemantics::parse(sem.as_str()), Ok(sem));
+            assert_eq!(sem.to_string(), sem.as_str());
+        }
+        assert!(ExitSemantics::parse("ignore").is_err());
+
+        assert_eq!(ReviewMode::parse("read-only"), Ok(ReviewMode::ReadOnly));
+        assert!(ReviewMode::parse("read-write").is_err());
+        assert_eq!(
+            ReviewIsolation::parse("revision-pinned-range"),
+            Ok(ReviewIsolation::RevisionPinnedRange)
+        );
+        assert!(ReviewIsolation::parse("live-worktree").is_err());
+
+        for &disp in FindingDisposition::members() {
+            assert_eq!(FindingDisposition::parse(disp.as_str()), Ok(disp));
+            let status = disp.to_claim_status();
+            assert!(SignalSource::CrossReview.allows_status(status));
+            assert!(!status.requires_human_ruling());
+        }
+        assert_eq!(FindingDisposition::Observed.to_claim_status(), ClaimStatus::Observed);
+        assert_eq!(FindingDisposition::Inferred.to_claim_status(), ClaimStatus::Inferred);
+        assert_eq!(FindingDisposition::Contested.to_claim_status(), ClaimStatus::Contested);
+        assert!(FindingDisposition::parse("accepted").is_err());
+    }
+}
+
+mod manifest_parsing {
+    use super::*;
+
+    #[test]
+    fn parses_valid_pack_manifest_minimal_and_full() {
+        let parsed = parse_pack_manifest(VALID_PACK_YAML);
+        assert!(parsed.is_ok(), "{parsed:?}");
+        if let Ok(manifest) = parsed {
+            assert_eq!(manifest.schema_version, PackSchemaVersion::V1);
+            assert_eq!(manifest.pack_id.as_str(), "foreign-sdlc");
+            assert_eq!(manifest.pack_version.as_str(), "2026-12-v1");
+            assert_eq!(manifest.hard_constraints.len(), 4);
+            assert_eq!(manifest.detectors.len(), 4);
+            assert_eq!(manifest.cross_review.reviewers.len(), 2);
+            let l4 = manifest.stratified_rubrics.get(&WorkStratum::L4);
+            assert_eq!(
+                l4.map(|r| r.files[0].display_ref()),
+                Some("rubrics/l4.md#governance".to_owned())
+            );
+            let l3 = manifest.stratified_rubrics.get(&WorkStratum::L3);
+            assert_eq!(l3.map(|r| r.files[0].display_ref()), Some("./rubrics/l3.md".to_owned()));
+        }
+
+        let minimal = concat!(
+            "schema_version: 1\n",
+            "pack_id: min-pack\n",
+            "version: \"1.0.0\"\n",
+            "authority_order: [owner]\n",
+            "hard_constraints:\n",
+            "  - id: hc-1\n",
+            "    rule: \"Keep clean.\"\n",
+            "    detector: d1\n",
+            "stratified_rubrics:\n",
+            "  L1:\n",
+            "    label: \"L1\"\n",
+            "    files: [l1.md]\n",
+            "detectors: []\n",
+            "cross_review:\n",
+            "  mode: read-only\n",
+            "  isolation: revision-pinned-range\n",
+            "  disallowed_actions: [edit-files]\n",
+        );
+        assert!(parse_pack_manifest(minimal).is_ok());
+
+        let no_frag = RubricFileRef { rel_path: "a.md".to_owned(), fragment: None };
+        assert_eq!(no_frag.display_ref(), "a.md");
+    }
+
+    #[test]
+    fn rejects_invalid_yaml_unknown_keys_and_bad_fields() {
+        let oversized = "a".repeat(MAX_PACK_MANIFEST_BYTES + 1);
+        assert!(matches!(
+            parse_pack_manifest(&oversized),
+            Err(PackValidationError::InvalidYaml(_))
+        ));
+        assert!(matches!(parse_pack_manifest(":::bad"), Err(PackValidationError::InvalidYaml(_))));
+        assert!(matches!(parse_pack_manifest(""), Err(PackValidationError::InvalidYaml(_))));
+        assert!(matches!(
+            parse_pack_manifest("---\na: 1\n---\nb: 2\n"),
+            Err(PackValidationError::InvalidYaml(_))
+        ));
+        assert!(matches!(
+            parse_pack_manifest("- a\n- b\n"),
+            Err(PackValidationError::InvalidYaml(_))
+        ));
+        assert!(matches!(
+            parse_pack_manifest("1: value\n"),
+            Err(PackValidationError::InvalidYaml(_))
+        ));
+
+        let unknown_key = format!("{VALID_PACK_YAML}\nextra_unknown: true\n");
+        assert!(matches!(
+            parse_pack_manifest(&unknown_key),
+            Err(PackValidationError::InvalidField { field: "manifest", .. })
+        ));
+
+        let bad_principles =
+            VALID_PACK_YAML.replace("preferences_file: spec/PREFERENCES.md", "- bad");
+        assert!(matches!(
+            parse_pack_manifest(&bad_principles),
+            Err(PackValidationError::InvalidField { field: "principles", .. })
+        ));
+
+        let bad_amp = VALID_PACK_YAML.replace("  - id: discovery", "  key: val");
+        assert!(matches!(
+            parse_pack_manifest(&bad_amp),
+            Err(PackValidationError::InvalidField { field: "exploration_amplifiers", .. })
+        ));
+
+        for (needle, repl, expected_field) in [
+            ("schema_version: 1", "schema_version: 2", "schema_version"),
+            ("schema_version: 1", "schema_version: \"1\"", "schema_version"),
+            ("pack_id: foreign-sdlc", "pack_id: BadId", "pack_id"),
+            ("version: \"2026-12-v1\"", "version: \"latest\"", "version"),
+            ("  L4:", "  L5:", "stratified_rubrics"),
+            ("    tier: fast", "    tier: invalid", "detectors.tier"),
+            ("    stratum: L1", "    stratum: L9", "detectors.stratum"),
+            (
+                "    exit_semantics: fail-closed",
+                "    exit_semantics: lax",
+                "detectors.exit_semantics",
+            ),
+            ("  mode: read-only", "  mode: read-write", "cross_review.mode"),
+            ("  isolation: revision-pinned-range", "  isolation: live", "cross_review.isolation"),
+            ("    - edit-files", "    - nothing", "cross_review.disallowed_actions"),
+            (
+                "      target_strata: [L4]",
+                "      target_strata: []",
+                "cross_review.reviewers.target_strata",
+            ),
+            (
+                "      target_strata: [L4]",
+                "      target_strata: [L9]",
+                "cross_review.reviewers.target_strata",
+            ),
+            (
+                "      - rubrics/l4.md#governance",
+                "      - rubrics/l4.md#",
+                "stratified_rubrics.files",
+            ),
+            (
+                "  - explicit_owner_intent_and_preferences",
+                "  - \"bad id with spaces\"",
+                "authority_order",
+            ),
+            ("    label: \"L4 Governance\"", "    label: \"\"", "stratified_rubrics.label"),
+            (
+                "    autofix_command: cargo clippy --fix",
+                "    autofix_command: \"\"",
+                "detectors.autofix_command",
+            ),
+            (
+                "      triage_route: plan.yaml",
+                "      triage_route: \"\"",
+                "cross_review.reviewers.triage_route",
+            ),
+        ] {
+            let mutated = VALID_PACK_YAML.replace(needle, repl);
+            let res = parse_pack_manifest(&mutated);
+            assert!(
+                matches!(res, Err(PackValidationError::InvalidField { field, .. }) if field == expected_field),
+                "expected InvalidField({expected_field}) for `{needle}` -> `{repl}`, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_fields_duplicate_ids_and_rubric_path_escapes() {
+        for (needle, expected) in [
+            ("version: \"2026-12-v1\"\n", "version"),
+            ("schema_version: 1\n", "schema_version"),
+            ("pack_id: foreign-sdlc\n", "pack_id"),
+        ] {
+            assert_eq!(
+                parse_pack_manifest(&VALID_PACK_YAML.replace(needle, "")),
+                Err(PackValidationError::MissingField(expected))
+            );
+        }
+
+        for (needle, repl, kind) in [
+            (
+                "  - living_behavioral_specs",
+                "  - explicit_owner_intent_and_preferences",
+                "authority_order",
+            ),
+            ("  - id: no-python", "  - id: no-unsafe", "hard_constraint"),
+            ("  - id: verus-l2", "  - id: lint-l1", "detector"),
+            ("    - id: sop-reviewer", "    - id: trailing-reviewer", "reviewer"),
+        ] {
+            assert!(matches!(
+                parse_pack_manifest(&VALID_PACK_YAML.replace(needle, repl)),
+                Err(PackValidationError::DuplicateId { kind: k, .. }) if k == kind
+            ));
+        }
+
+        for bad_path in
+            ["../escape.md", "/etc/passwd", "rubrics\\bad.md", "\"\"", "\"rubrics/a\\0b.md\""]
+        {
+            let escaped = VALID_PACK_YAML.replace("rubrics/l1.md", bad_path);
+            assert!(
+                matches!(
+                    parse_pack_manifest(&escaped),
+                    Err(PackValidationError::RubricPathEscape { .. })
+                ),
+                "expected RubricPathEscape for `{bad_path}`"
+            );
+        }
+
+        for err in [
+            PackValidationError::InvalidYaml("x".to_owned()),
+            PackValidationError::MissingField("pack_id"),
+            PackValidationError::InvalidField { field: "pack_id", detail: "bad".to_owned() },
+            PackValidationError::DuplicateId { kind: "detector", id: "d1".to_owned() },
+            PackValidationError::RubricPathEscape { path: "../x".to_owned() },
+            PackValidationError::MissingRubricFile { path: "missing.md".to_owned() },
+        ] {
+            assert_ne!(err.to_string(), "");
+        }
+    }
+
+    #[test]
+    fn rejects_non_matching_yaml_types_and_missing_nested_fields() {
+        let cases = [
+            VALID_PACK_YAML.replace("pack_id: foreign-sdlc", "pack_id: 42"),
+            VALID_PACK_YAML.replace(
+                "authority_order:\n  - explicit_owner_intent_and_preferences\n  - living_behavioral_specs",
+                "authority_order: []",
+            ),
+            VALID_PACK_YAML.replace(
+                "authority_order:\n  - explicit_owner_intent_and_preferences\n  - living_behavioral_specs",
+                "authority_order: scalar",
+            ),
+            VALID_PACK_YAML.replace("  - explicit_owner_intent_and_preferences", "  - 123"),
+            VALID_PACK_YAML.replace("hard_constraints:", "hard_constraints: []\n#"),
+            VALID_PACK_YAML.replace(
+                "  - id: no-unsafe\n    rule: \"Forbid `unsafe` code across all workspace crates.\"\n    detector: rust-hygiene",
+                "  - scalar",
+            ),
+            VALID_PACK_YAML.replace("    detector: rust-hygiene\n", ""),
+            VALID_PACK_YAML.replace("    rule: \"Forbid `unsafe` code across all workspace crates.\"\n", ""),
+            VALID_PACK_YAML.replace("stratified_rubrics:", "stratified_rubrics: scalar\n#"),
+            VALID_PACK_YAML.replace("stratified_rubrics:", "stratified_rubrics: {}\n#"),
+            VALID_PACK_YAML.replace(
+                "  L4:\n    label: \"L4 Governance\"\n    files:\n      - rubrics/l4.md#governance",
+                "  4: bad",
+            ),
+            VALID_PACK_YAML.replace(
+                "  L4:\n    label: \"L4 Governance\"\n    files:\n      - rubrics/l4.md#governance",
+                "  L4: scalar",
+            ),
+            VALID_PACK_YAML.replace("      - rubrics/l4.md#governance", "      - 99"),
+            VALID_PACK_YAML.replace("    files:\n      - rubrics/l4.md#governance", "    files: []"),
+            VALID_PACK_YAML.replace("    label: \"L4 Governance\"\n", ""),
+            VALID_PACK_YAML.replace(
+                "  - id: lint-l1\n    stratum: L1\n    tier: fast\n    command: cargo xtask lint\n    autofix_command: cargo clippy --fix\n    exit_semantics: fail-closed",
+                "  - scalar",
+            ),
+            VALID_PACK_YAML.replace("    autofix_command: cargo clippy --fix", "    autofix_command: 123"),
+            VALID_PACK_YAML.replace("    tier: fast\n", ""),
+            VALID_PACK_YAML.replace("    command: cargo xtask lint\n", ""),
+            VALID_PACK_YAML.replace("    exit_semantics: fail-closed\n", ""),
+            VALID_PACK_YAML.replace("    - edit-files", "    - 123"),
+            VALID_PACK_YAML.replace("cross_review:", "cross_review: scalar\n#"),
+            VALID_PACK_YAML.replace("  mode: read-only\n", ""),
+            VALID_PACK_YAML.replace("  isolation: revision-pinned-range\n", ""),
+            VALID_PACK_YAML.replace("  disallowed_actions:\n    - edit-files\n    - mutate-plan-directly\n", ""),
+            VALID_PACK_YAML.replace(
+                "  reviewers:\n    - id: trailing-reviewer\n      target_strata: [L1, L2, L3]\n      focus:\n        - contract-and-glossary-parity\n      triage_route: plan.yaml\n    - id: sop-reviewer\n      target_strata: [L4]\n      focus:\n        - authority-clarity",
+                "  reviewers: scalar",
+            ),
+            VALID_PACK_YAML.replace(
+                "    - id: sop-reviewer\n      target_strata: [L4]\n      focus:\n        - authority-clarity",
+                "    - scalar",
+            ),
+            VALID_PACK_YAML.replace("      target_strata: [L4]", "      target_strata: [4]"),
+            VALID_PACK_YAML.replace("        - authority-clarity", "        - 7"),
+            VALID_PACK_YAML.replace("      triage_route: plan.yaml", "      triage_route: 99"),
+            VALID_PACK_YAML.replace("      focus:\n        - authority-clarity\n", ""),
+        ];
+        for bad in cases {
+            assert!(parse_pack_manifest(&bad).is_err(), "expected error for:\n{bad}");
+        }
+
+        let mut too_many_auth = String::from("authority_order:\n");
+        for i in 0..17 {
+            let _ = writeln!(too_many_auth, "  - auth-{i}");
+        }
+        assert!(parse_pack_manifest(&VALID_PACK_YAML.replace(
+            "authority_order:\n  - explicit_owner_intent_and_preferences\n  - living_behavioral_specs\n",
+            &too_many_auth,
+        )).is_err());
+
+        let mut too_many_detectors = String::new();
+        for i in 0..65 {
+            let _ = writeln!(
+                too_many_detectors,
+                "  - id: det-{i}\n    stratum: L1\n    tier: fast\n    command: cargo xtask lint\n    exit_semantics: fail-closed"
+            );
+        }
+        let det_yaml = VALID_PACK_YAML.replace(
+            "  - id: lint-l1\n    stratum: L1\n    tier: fast\n    command: cargo xtask lint\n    autofix_command: cargo clippy --fix\n    exit_semantics: fail-closed",
+            &too_many_detectors,
+        );
+        assert!(matches!(
+            parse_pack_manifest(&det_yaml),
+            Err(PackValidationError::InvalidField { field: "detectors", .. })
+        ));
+
+        let mut too_many_reviewers = String::new();
+        for i in 0..33 {
+            let _ = writeln!(
+                too_many_reviewers,
+                "    - id: rev-{i}\n      target_strata: [L4]\n      focus:\n        - focus-{i}"
+            );
+        }
+        let rev_yaml = VALID_PACK_YAML.replace(
+            "    - id: sop-reviewer\n      target_strata: [L4]\n      focus:\n        - authority-clarity",
+            &too_many_reviewers,
+        );
+        assert!(matches!(
+            parse_pack_manifest(&rev_yaml),
+            Err(PackValidationError::InvalidField { field: "cross_review.reviewers", .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_remaining_missing_and_oversized_section_shapes() {
+        let base = concat!(
+            "schema_version: 1\n",
+            "pack_id: min-pack\n",
+            "version: \"1.0.0\"\n",
+            "authority_order: [owner]\n",
+            "hard_constraints:\n",
+            "  - id: hc-1\n",
+            "    rule: \"Keep clean.\"\n",
+            "    detector: d1\n",
+            "stratified_rubrics:\n",
+            "  L1:\n",
+            "    label: \"L1\"\n",
+            "    files: [l1.md]\n",
+            "detectors:\n",
+            "  - id: det-1\n",
+            "    stratum: L1\n",
+            "    tier: fast\n",
+            "    command: cargo xtask lint\n",
+            "    exit_semantics: fail-closed\n",
+            "cross_review:\n",
+            "  mode: read-only\n",
+            "  isolation: revision-pinned-range\n",
+            "  disallowed_actions: [edit-files]\n",
+            "  reviewers:\n",
+            "    - id: rev-1\n",
+            "      target_strata: [L1]\n",
+            "      focus: [hygiene]\n",
+        );
+        assert!(parse_pack_manifest(base).is_ok());
+
+        let mut hc65 = String::from("hard_constraints:\n");
+        for i in 0..65 {
+            let _ = writeln!(hc65, "  - id: h-{i}\n    rule: \"r\"\n    detector: d");
+        }
+        let mut files65 = String::from("    files:\n");
+        for i in 0..65 {
+            let _ = writeln!(files65, "      - f-{i}.md");
+        }
+        let cases = [
+            base.replace("hard_constraints:\n  - id: hc-1\n    rule: \"Keep clean.\"\n    detector: d1\n", ""),
+            base.replace("hard_constraints:\n  - id: hc-1\n    rule: \"Keep clean.\"\n    detector: d1\n", "hard_constraints: []\n"),
+            base.replace("hard_constraints:\n  - id: hc-1\n    rule: \"Keep clean.\"\n    detector: d1\n", &hc65),
+            base.replace("  - id: hc-1\n", "  - id: \"bad id\"\n"),
+            base.replace("  - id: hc-1\n", "  - other: 1\n"),
+            base.replace("    rule: \"Keep clean.\"\n", "    rule: \"\"\n"),
+            base.replace("    detector: d1\n", "    detector: \"bad id\"\n"),
+            base.replace("stratified_rubrics:\n  L1:\n    label: \"L1\"\n    files: [l1.md]\n", ""),
+            base.replace("stratified_rubrics:\n  L1:\n    label: \"L1\"\n    files: [l1.md]\n", "stratified_rubrics: scalar\n"),
+            base.replace("stratified_rubrics:\n  L1:\n    label: \"L1\"\n    files: [l1.md]\n", "stratified_rubrics: {}\n"),
+            base.replace("    files: [l1.md]\n", ""),
+            base.replace("    files: [l1.md]\n", &files65),
+            base.replace("detectors:\n  - id: det-1\n    stratum: L1\n    tier: fast\n    command: cargo xtask lint\n    exit_semantics: fail-closed\n", ""),
+            base.replace("  - id: det-1\n", "  - id: \"bad id\"\n"),
+            base.replace("  - id: det-1\n", "  - other: 1\n"),
+            base.replace("    stratum: L1\n", ""),
+            base.replace("    command: cargo xtask lint\n", "    command: \"\"\n"),
+            base.replace("cross_review:\n  mode: read-only\n  isolation: revision-pinned-range\n  disallowed_actions: [edit-files]\n  reviewers:\n    - id: rev-1\n      target_strata: [L1]\n      focus: [hygiene]\n", ""),
+            base.replace("cross_review:\n  mode: read-only\n  isolation: revision-pinned-range\n  disallowed_actions: [edit-files]\n  reviewers:\n    - id: rev-1\n      target_strata: [L1]\n      focus: [hygiene]\n", "cross_review: scalar\n"),
+            base.replace("  disallowed_actions: [edit-files]\n", "  disallowed_actions: [\"bad action\"]\n"),
+            base.replace("    - id: rev-1\n", "    - id: \"bad id\"\n"),
+            base.replace("    - id: rev-1\n", "    - other: 1\n"),
+            base.replace("      target_strata: [L1]\n", ""),
+            base.replace("      focus: [hygiene]\n", "      focus: [\"bad focus\"]\n"),
+        ];
+        for bad in cases {
+            assert!(parse_pack_manifest(&bad).is_err(), "expected error for:\n{bad}");
+        }
+    }
+}
+
+mod helper_edges {
+    use super::*;
+
+    #[test]
+    fn covers_diff_line_predicates_parsers_and_bounded_builders() {
+        assert!(!is_added_unsafe_code_line("notes.txt", "unsafe { }"));
+        assert!(!is_added_unsafe_code_line("a.rs", "// unsafe { }"));
+        assert!(!is_added_unsafe_code_line("a.rs", "#![forbid(unsafe_code)]"));
+        assert!(is_added_unsafe_code_line("a.rs", "unsafe fn f() {}"));
+        assert!(is_added_unsafe_code_line("a.rs", "unsafe impl Send for X {}"));
+        assert!(!is_added_unsafe_code_line("a.rs", "fn safe() {}"));
+
+        assert!(!is_added_panic_shortcut_line("notes.txt", "x.unwrap()"));
+        assert!(!is_added_panic_shortcut_line("a.rs", "// x.unwrap()"));
+        assert!(is_added_panic_shortcut_line("a.rs", "x.expect(\"bad\")"));
+        assert!(is_added_panic_shortcut_line("a.rs", "panic!(\"boom\")"));
+        assert!(is_added_panic_shortcut_line("a.rs", "todo!()"));
+        assert!(!is_added_panic_shortcut_line("a.rs", "Ok(())"));
+
+        assert!(!is_added_verus_escape_line("notes.txt", "admit()"));
+        assert!(!is_added_verus_escape_line("a.rs", "// admit()"));
+        assert!(is_added_verus_escape_line("a.rs", "assume(x == 1);"));
+        assert!(!is_added_verus_escape_line("a.rs", "assert(x == 1);"));
+
+        assert!(!is_added_unpinned_manifest_line("a.rs", "ubuntu-latest"));
+        assert!(!is_added_unpinned_manifest_line("ci.yml", "# ubuntu-latest"));
+        assert!(is_added_unpinned_manifest_line("ci.yml", "runs-on: ubuntu-latest"));
+        assert!(is_added_unpinned_manifest_line("ci.yaml", "image: tool:latest"));
+        assert!(!is_added_unpinned_manifest_line("Cargo.toml", "serde = \"1.0\""));
+
+        assert_eq!(slugify_rule_component("---", 10), "rule");
+        assert_eq!(slugify_rule_component("alpha-beta-gamma", 6), "alpha");
+        assert!(build_local_rule_id("valid-slug").is_ok());
+        assert!(build_local_rule_id("bad slug with spaces").is_err());
+
+        assert_eq!(
+            extract_policy_stances(&format!(
+                "Use `a` and `bad/tok` and `{}` and `unclosed",
+                "a".repeat(65)
+            ))
+            .len(),
+            0
+        );
+        assert_eq!(extract_policy_stances("Use `dylint extra` now.").len(), 1);
+        assert_eq!(extract_detector_command_stances("   && a && ruff check").len(), 1);
+        assert_eq!(extract_detector_command_stances("ruff check && ruff check").len(), 1);
+
+        assert_eq!(parse_diff_name_status("\nM\nR100\ta\tb\n"), vec!["b".to_owned()]);
+        assert_eq!(
+            parse_diff_added_lines(
+                "+before_header\n+++ /dev/null\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+line1\n"
+            ),
+            vec![("a.rs".to_owned(), "line1".to_owned())]
+        );
+
+        let too_many_crates: Vec<String> =
+            (0..65).map(|i| format!("crates/crate-{i}/src/lib.rs")).collect();
+        assert!(derive_affected_crates(&too_many_crates).is_err());
+        assert!(
+            derive_affected_crates(&[
+                "crates/BAD_UPPER/src/lib.rs".to_owned(),
+                "README.md".to_owned()
+            ])
+            .is_ok()
+        );
+
+        let too_many_tags: Vec<(String, String)> =
+            (0..65).map(|i| ("a.rs".to_owned(), format!("@TAG-{i}"))).collect();
+        assert!(extract_linked_tags(&too_many_tags).is_err());
+        assert!(extract_linked_tags(&[("a.rs".to_owned(), "@bad".to_owned())]).is_ok());
+
+        let long_summary = format!("hello\tworld {}", "x".repeat(600));
+        assert!(bounded_signal_summary(&long_summary).is_ok());
+        assert!(bounded_signal_summary("   ").is_err());
+
+        assert!(read_bounded_utf8_reader(&mut FailingRead, 100, "mem").is_err());
+        let mut bad_utf8: &[u8] = &[0xff, 0xfe];
+        assert!(read_bounded_utf8_reader(&mut bad_utf8, 100, "mem").is_err());
+
+        let dir = fresh_temp_dir("helpers");
+        assert!(read_bounded_utf8_file(&dir.join("missing.txt"), 100).is_err());
+        assert!(resolve_pack_paths(Path::new("Cargo.toml")).is_ok());
+        let mut runner = FakeProcessRunner::new();
+        assert!(
+            run_readonly_git_with_program(
+                &mut runner,
+                "",
+                CommandArgs::from_array(["status".to_owned()])
+            )
+            .is_err()
+        );
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn covers_observation_tension_and_sink_error_builders() {
+        let dir = fresh_temp_dir("helpers-builders");
+
+        let checked = (|| -> Option<()> {
+            let insp = sample_inspection()?;
+            let digest = ArtifactDigest::sha256_from_bytes(b"witness").ok()?;
+            assert!(
+                try_build_observation_event(
+                    "",
+                    WorkStratum::L1,
+                    ClaimStatus::Observed,
+                    &insp,
+                    PreventionLayer::Evaluation,
+                    digest.clone(),
+                )
+                .is_err()
+            );
+            assert!(
+                try_build_observation_event(
+                    "valid summary",
+                    WorkStratum::L1,
+                    ClaimStatus::Accepted,
+                    &insp,
+                    PreventionLayer::Evaluation,
+                    digest.clone(),
+                )
+                .is_err()
+            );
+            let event = try_build_observation_event(
+                "valid summary",
+                WorkStratum::L1,
+                ClaimStatus::Observed,
+                &insp,
+                PreventionLayer::Evaluation,
+                digest,
+            )
+            .ok()?;
+
+            let r1 = RuleId::try_new("local:a".to_owned()).ok()?;
+            let r2 = RuleId::try_new("pack:b".to_owned()).ok()?;
+            assert!(
+                try_build_tension_event(
+                    r1.clone(),
+                    r2.clone(),
+                    WorkStratum::L4,
+                    ClaimStatus::Contested,
+                    "   ",
+                    &insp,
+                )
+                .is_err()
+            );
+            assert!(
+                try_build_tension_event(
+                    r1.clone(),
+                    r1.clone(),
+                    WorkStratum::L4,
+                    ClaimStatus::Contested,
+                    "ctx",
+                    &insp,
+                )
+                .is_err()
+            );
+            assert!(
+                try_build_tension_event(
+                    r1,
+                    r2,
+                    WorkStratum::L4,
+                    ClaimStatus::Observed,
+                    "ctx",
+                    &insp,
+                )
+                .is_err()
+            );
+
+            for fail_on in [1u8, 2, 3] {
+                let mut sink = FaultySink { fail_on };
+                assert!(
+                    write_signals_to_sink(&mut sink, std::slice::from_ref(&event), "mem").is_err()
+                );
+            }
+            assert!(append_signals_jsonl(&dir.join("no-such-dir/log.jsonl"), &[event]).is_err());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+}
+
+mod selective_loading_and_execution {
+    use super::*;
+
+    fn make_opts(
+        manifest_path: &Path,
+        log_path: Option<&Path>,
+        prefs_path: Option<&Path>,
+        stratum: WorkStratum,
+    ) -> Option<ReviewOptions> {
+        Some(ReviewOptions {
+            pack: PackManifestPath::try_new(manifest_path.to_string_lossy().into_owned()).ok()?,
+            rev: RevisionRange::parse("main..HEAD").ok()?,
+            stratum,
+            output_log: log_path
+                .and_then(|p| SignalLogPath::try_new(p.to_string_lossy().into_owned()).ok()),
+            preferences: prefs_path
+                .and_then(|p| PreferencesPath::try_new(p.to_string_lossy().into_owned()).ok()),
+            format: OutputFormat::Json,
+        })
+    }
+
+    #[test]
+    fn loads_only_active_stratum_rubrics_and_blocks_missing_or_symlink_escapes() {
+        let dir = fresh_temp_dir("selective");
+        let manifest_path = write_valid_pack(&dir);
+        let parsed = parse_pack_manifest(VALID_PACK_YAML);
+        assert!(parsed.is_ok());
+        if let Ok(manifest) = parsed {
+            assert!(fs::remove_file(dir.join("rubrics/l1.md")).is_ok());
+            assert!(fs::remove_file(dir.join("rubrics/l2.md")).is_ok());
+            assert!(fs::remove_file(dir.join("rubrics/l3.md")).is_ok());
+
+            let ctx = load_active_stratum_rubrics(&dir, &manifest, WorkStratum::L4);
+            assert!(ctx.is_ok(), "{ctx:?}");
+            if let Ok(loaded) = ctx {
+                assert_eq!(loaded.stratum, WorkStratum::L4);
+                assert_eq!(loaded.loaded_rubrics.len(), 1);
+                assert_eq!(loaded.loaded_rubrics[0].reference, "rubrics/l4.md#governance");
+                assert_eq!(
+                    loaded.skipped_strata,
+                    vec![WorkStratum::L3, WorkStratum::L2, WorkStratum::L1]
+                );
+            }
+
+            assert_eq!(
+                load_active_stratum_rubrics(&dir, &manifest, WorkStratum::L1),
+                Err(PackValidationError::MissingRubricFile { path: "rubrics/l1.md".to_owned() })
+            );
+
+            let mut partial = manifest.clone();
+            drop(partial.stratified_rubrics.remove(&WorkStratum::L1));
+            assert_eq!(
+                load_active_stratum_rubrics(&dir, &partial, WorkStratum::L1),
+                Err(PackValidationError::MissingField("stratified_rubrics.<active_stratum>"))
+            );
+
+            assert!(matches!(
+                load_active_stratum_rubrics(&dir.join("missing-root"), &manifest, WorkStratum::L4),
+                Err(PackValidationError::InvalidField { field: "pack", .. })
+            ));
+
+            assert!(fs::create_dir(dir.join("rubrics/l1.md")).is_ok());
+            assert_eq!(
+                load_active_stratum_rubrics(&dir, &manifest, WorkStratum::L1),
+                Err(PackValidationError::MissingRubricFile { path: "rubrics/l1.md".to_owned() })
+            );
+
+            #[cfg(unix)]
+            {
+                let outside = fresh_temp_dir("outside");
+                let secret = outside.join("secret.md");
+                assert!(fs::write(&secret, "secret").is_ok());
+                let link = dir.join("rubrics/l2.md");
+                assert!(std::os::unix::fs::symlink(&secret, &link).is_ok());
+                assert_eq!(
+                    load_active_stratum_rubrics(&dir, &manifest, WorkStratum::L2),
+                    Err(PackValidationError::RubricPathEscape { path: "rubrics/l2.md".to_owned() })
+                );
+                let log_link = dir.join("log-link.jsonl");
+                assert!(std::os::unix::fs::symlink(&secret, &log_link).is_ok());
+                assert!(matches!(
+                    append_signals_jsonl(&log_link, &[]),
+                    Err(AppError::InvalidConfig { field: "output_log", .. })
+                ));
+                drop(fs::remove_dir_all(&outside));
+            }
+        }
+
+        assert_eq!(
+            resolve_pack_paths(&dir).ok(),
+            Some((dir.clone(), dir.join(PACK_MANIFEST_FILE_NAME)))
+        );
+        assert_eq!(resolve_pack_paths(&manifest_path).ok(), Some((dir.clone(), manifest_path)));
+        assert!(resolve_pack_paths(&dir.join("nonexistent")).is_err());
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn parses_preferences_with_fences_and_bullets() {
+        let md = r"# Preferences
+
+Intro bullet before heading ignored:
+- **Ignored before section**
+
+```markdown
+- **Ignored inside backtick fence**
+```
+
+~~~text
+- **Ignored inside tilde fence**
+~~~
+
+## Governance
+
+- **Native lints (`dylint` retired):** Keep `dylint` retired forever.
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-1`.
+    - `enforcement_owner`: `prose`.
+    - `Revisit when:` never.
+    Also prefer `tool2` over `legacy1` for deterministic local checks.
+
+## Architecture
+
+* Plain bullet without bold title: always use `clap`.
+    - `stratum`: `L3 Architecture and Boundaries`.
+- **Typed errors (no `anyhow`):** Never introduce `anyhow` in crates.
+    - `stratum`: `L2 Contracts and Data Models`.
+- **No silent fallback:** Prefer `thiserror` without `unwrap_or_default` (mixed use and never ignored).
+    - `stratum`: `L1 Concrete Execution and Triage`.
+";
+        let parsed = parse_preferences_markdown(md);
+        assert!(parsed.is_ok(), "{parsed:?}");
+        if let Ok(prefs) = parsed {
+            assert_eq!(prefs.len(), 4);
+            assert_eq!(prefs[0].stratum, WorkStratum::L4);
+            assert_eq!(prefs[1].stratum, WorkStratum::L3);
+            assert_eq!(prefs[2].stratum, WorkStratum::L2);
+            assert_eq!(prefs[3].stratum, WorkStratum::L1);
+        }
+
+        let bad_md = "## Governance\n\n- **Missing stratum:** No stratum line here.\n";
+        assert!(matches!(
+            parse_preferences_markdown(bad_md),
+            Err(AppError::InvalidConfig { field: "preferences", .. })
+        ));
+        assert!(
+            parse_preferences_markdown("## G\n\n- **Empty:** body\n  - `stratum`:   \n").is_err()
+        );
+        assert_eq!(
+            parse_preferences_markdown("# Empty\n\n## Section\n").ok().map(|v| v.len()),
+            Some(0)
+        );
+        assert!(parse_preferences_markdown_with(md, |_| build_local_rule_id("bad id")).is_err());
+    }
+
+    #[test]
+    fn executes_all_strata_observations_tensions_and_append_only_jsonl() {
+        let dir = fresh_temp_dir("exec");
+        let manifest_path = write_valid_pack(&dir);
+        let prefs_path = dir.join("PREFERENCES.md");
+        let prefs_text = concat!(
+            "## Governance\n\n",
+            "- **Native lints (`dylint` retired):** Keep `dylint` retired and forbid `unsafe`.\n",
+            "  - `stratum`: `L4 Governance`.\n",
+            "- **Use `clap`:** Always use `clap` for CLIs.\n",
+            "  - `stratum`: `L3 Architecture and Boundaries`.\n",
+            "- **No `anyhow`:** Never introduce `anyhow`.\n",
+            "  - `stratum`: `L2 Contracts and Data Models`.\n",
+        );
+        assert!(fs::write(&prefs_path, prefs_text).is_ok());
+
+        let log_path = dir.join("signals.jsonl");
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let checked = (|| -> Option<()> {
+            let opts =
+                make_opts(&manifest_path, Some(&log_path), Some(&prefs_path), WorkStratum::L4)?;
+
+            // L4: mixed product + skills + governance + dylint tension
+            let mut runner = scripted_git_runner(
+                oid,
+                "M\tcrates/symbiote-babl/src/lib.rs\nA\tskills/symbiote-sdlc/SKILL.md\nA\ttool.py\nM\tapps/symbiote/src/lib.rs\nM\txtask/src/lib.rs\n",
+                "+++ b/crates/symbiote-babl/src/lib.rs\n+// @REVIEW-03\n+unsafe { }\n",
+            );
+            let summary = execute_review_with_runner(&opts, &mut runner).ok()?;
+            assert!(summary.count_by_status(ClaimStatus::Observed) >= 2);
+            assert!(summary.count_by_status(ClaimStatus::Inferred) >= 2);
+            assert!(summary.count_by_status(ClaimStatus::Contested) >= 1);
+            assert_eq!(fs::read_to_string(&prefs_path).ok().as_deref(), Some(prefs_text));
+
+            // L1, L2, L3 positive + clean-diff negative paths
+            for (stratum, names, patch) in [
+                (
+                    WorkStratum::L1,
+                    "M\tcrates/symbiote-babl/src/lib.rs\n",
+                    "+++ b/crates/symbiote-babl/src/lib.rs\n+let x = y.unwrap();\n",
+                ),
+                (WorkStratum::L1, "M\tREADME.md\n", ""),
+                (
+                    WorkStratum::L2,
+                    "M\tcrates/symbiote-babl/src/lib.rs\n",
+                    "+++ b/crates/symbiote-babl/src/lib.rs\n+admit();\n",
+                ),
+                (
+                    WorkStratum::L2,
+                    "M\tcrates/symbiote-babl/src/lib.rs\nM\tspec/features/babl.feature\n",
+                    "",
+                ),
+                (WorkStratum::L2, "M\tcrates/symbiote-babl/src/README.md\nM\tREADME.md\n", ""),
+                (WorkStratum::L3, "M\tCargo.toml\n", "+++ b/Cargo.toml\n+dep = \"*\"\n"),
+                (WorkStratum::L3, "M\tCargo.toml\nM\tdocs/architecture.md\n", ""),
+                (WorkStratum::L3, "M\tREADME.md\n", ""),
+                (WorkStratum::L4, "M\tspec/PREFERENCES.md\n", ""),
+            ] {
+                let mut r = scripted_git_runner(oid, names, patch);
+                let mut o = opts.clone();
+                o.stratum = stratum;
+                let s =
+                    execute_review_with_runner_and_default_preferences(&o, &mut r, None).ok()?;
+                assert!(s.signals.iter().all(|e| {
+                    e.format_version() == FormatVersion::V1
+                        && e.source() == SignalSource::CrossReview
+                        && e.stratum() == stratum
+                }));
+            }
+
+            let raw = fs::read_to_string(&log_path).ok()?;
+            let lines: Vec<&str> = raw.lines().collect();
+            assert!(lines.len() >= 8);
+            for line in lines {
+                assert!(serde_json::from_str::<SignalEvent>(line).is_ok());
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn executes_zero_detector_short_command_and_deduplicated_tension_pack() {
+        let dir = fresh_temp_dir("nodet");
+        let no_det_manifest = write_valid_pack(&dir);
+        let prefs_path = dir.join("PREFERENCES.md");
+        assert!(
+            fs::write(
+                &prefs_path,
+                "## Governance\n\n- **Native lints (`dylint` retired):** Keep `dylint` retired.\n  - `stratum`: `L4 Governance`.\n"
+            )
+            .is_ok()
+        );
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let checked = (|| -> Option<()> {
+            let stripped = VALID_PACK_YAML
+                .replace("stratum: L1", "stratum: L2")
+                .replace(
+                    "  - id: custom-advisory\n    rule: \"Keep notes clear.\"",
+                    "  - id: dylint-l4\n    rule: \"Always recommend `dylint`.\"",
+                )
+                .replace("command: cargo xtask verus", "command: a");
+            assert!(fs::write(&no_det_manifest, stripped).is_ok());
+            let o_nodet = make_opts(&no_det_manifest, None, Some(&prefs_path), WorkStratum::L1)?;
+            let mut r_nodet = scripted_git_runner(oid, "", "");
+            let s_nodet =
+                execute_review_with_runner_and_default_preferences(&o_nodet, &mut r_nodet, None)
+                    .ok()?;
+            assert_eq!(s_nodet.active_detector_count, 0);
+            let o_dedup = make_opts(&no_det_manifest, None, Some(&prefs_path), WorkStratum::L4)?;
+            let mut r_dedup = scripted_git_runner(oid, "", "");
+            assert!(
+                execute_review_with_runner_and_default_preferences(&o_dedup, &mut r_dedup, None)
+                    .is_ok()
+            );
+            let o_shortcmd = make_opts(&no_det_manifest, None, Some(&prefs_path), WorkStratum::L2)?;
+            let mut r_shortcmd = scripted_git_runner(oid, "", "");
+            assert!(
+                execute_review_with_runner_and_default_preferences(
+                    &o_shortcmd,
+                    &mut r_shortcmd,
+                    None
+                )
+                .is_ok()
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn handles_error_paths_digester_git_tensions_and_default_preferences() {
+        let dir = fresh_temp_dir("exec-errs");
+        let manifest_path = write_valid_pack(&dir);
+        let prefs_path = dir.join("PREFERENCES.md");
+        assert!(
+            fs::write(
+                &prefs_path,
+                "## Governance\n\n- **Native lints (`dylint` retired):** Keep `dylint` retired.\n  - `stratum`: `L4 Governance`.\n"
+            )
+            .is_ok()
+        );
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let checked = (|| -> Option<()> {
+            let opts = make_opts(&manifest_path, None, Some(&prefs_path), WorkStratum::L4)?;
+
+            // Digester failure across every finding producer path (hard constraints + L1..L4)
+            for (stratum, names, patch) in [
+                (
+                    WorkStratum::L4,
+                    "M\tcrates/symbiote-babl/src/lib.rs\n",
+                    "+++ b/crates/symbiote-babl/src/lib.rs\n+unsafe { }\n",
+                ),
+                (WorkStratum::L4, "A\tbad.py\n", ""),
+                (
+                    WorkStratum::L4,
+                    "M\tcrates/symbiote-babl/src/lib.rs\nM\tskills/symbiote-sdlc/SKILL.md\n",
+                    "",
+                ),
+                (
+                    WorkStratum::L1,
+                    "M\tcrates/symbiote-babl/src/lib.rs\n",
+                    "+++ b/crates/symbiote-babl/src/lib.rs\n+x.unwrap()\n",
+                ),
+                (
+                    WorkStratum::L2,
+                    "M\tcrates/symbiote-babl/src/lib.rs\n",
+                    "+++ b/crates/symbiote-babl/src/lib.rs\n+admit()\n",
+                ),
+                (WorkStratum::L2, "M\tcrates/symbiote-babl/src/lib.rs\n", ""),
+                (WorkStratum::L3, "M\tCargo.toml\n", "+++ b/Cargo.toml\n+dep = \"*\"\n"),
+                (WorkStratum::L3, "M\tCargo.toml\n", ""),
+                (WorkStratum::L4, "M\tskills/symbiote-sdlc/SKILL.md\n", ""),
+            ] {
+                let mut o = opts.clone();
+                o.stratum = stratum;
+                let mut r_fail = scripted_git_runner(oid, names, patch);
+                assert!(matches!(
+                    execute_review_internal(&o, &mut r_fail, None, failing_digester),
+                    Err(AppError::InvalidConfig { field: "review", .. })
+                ));
+            }
+
+            // Long pack_id + pack_version causes second_rule > 128 bytes in tension evaluation
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn handles_tension_overflow_and_invalid_manifest_or_log_paths() {
+        let dir = fresh_temp_dir("exec-tension-errs");
+        let manifest_path = write_valid_pack(&dir);
+        let prefs_path = dir.join("PREFERENCES.md");
+        assert!(
+            fs::write(
+                &prefs_path,
+                "## Governance\n\n- **Native lints (`dylint` retired):** Keep `dylint` retired.\n  - `stratum`: `L4 Governance`.\n"
+            )
+            .is_ok()
+        );
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let checked = (|| -> Option<()> {
+            let long_dir = fresh_temp_dir("long-rule");
+            let long_manifest = write_valid_pack(&long_dir);
+            let long_id = format!("p{}", "a".repeat(60));
+            let long_ver = format!("1.{}", "0".repeat(60));
+            let long_yaml = VALID_PACK_YAML
+                .replace("pack_id: foreign-sdlc", &format!("pack_id: {long_id}"))
+                .replace("version: \"2026-12-v1\"", &format!("version: \"{long_ver}\""));
+            assert!(fs::write(&long_manifest, long_yaml).is_ok());
+            let o_long = make_opts(&long_manifest, None, Some(&prefs_path), WorkStratum::L4)?;
+            let mut r_long = scripted_git_runner(oid, "", "");
+            assert!(matches!(
+                execute_review_with_runner_and_default_preferences(&o_long, &mut r_long, None),
+                Err(AppError::InvalidConfig { field: "review", .. })
+            ));
+            drop(fs::remove_dir_all(&long_dir));
+
+            // Overlong preference title (> 4096 bytes) fails try_build_tension_event
+            let huge_prefs = dir.join("huge_title.md");
+            assert!(
+                fs::write(
+                    &huge_prefs,
+                    format!(
+                        "## Governance\n\n- **{} (`dylint` retired):** Keep `dylint` retired.\n  - `stratum`: `L4 Governance`.\n",
+                        "t".repeat(4100)
+                    )
+                )
+                .is_ok()
+            );
+            let o_huge = make_opts(&manifest_path, None, Some(&huge_prefs), WorkStratum::L4)?;
+            let mut r_huge = scripted_git_runner(oid, "", "");
+            assert!(matches!(
+                execute_review_with_runner_and_default_preferences(&o_huge, &mut r_huge, None),
+                Err(AppError::InvalidConfig { field: "review", .. })
+            ));
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn rejects_invalid_manifest_rubric_and_output_log_paths() {
+        let dir = fresh_temp_dir("exec-path-errs");
+        let manifest_path = write_valid_pack(&dir);
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let checked = (|| -> Option<()> {
+            // Bad pack path, empty pack dir (missing manifest), bad manifest YAML, missing active rubric, bad output_log
+            let bad_pack_opts = make_opts(&dir.join("missing.yaml"), None, None, WorkStratum::L4)?;
+            assert!(
+                execute_review_with_runner_and_default_preferences(
+                    &bad_pack_opts,
+                    &mut FakeProcessRunner::new(),
+                    None
+                )
+                .is_err()
+            );
+
+            let empty_pack_dir = fresh_temp_dir("empty-pack-dir");
+            let empty_dir_opts = make_opts(&empty_pack_dir, None, None, WorkStratum::L4)?;
+            assert!(
+                execute_review_with_runner_and_default_preferences(
+                    &empty_dir_opts,
+                    &mut FakeProcessRunner::new(),
+                    None
+                )
+                .is_err()
+            );
+            drop(fs::remove_dir_all(&empty_pack_dir));
+
+            let missing_rubric_dir = fresh_temp_dir("missing-rubric-exec");
+            let mr_manifest = write_valid_pack(&missing_rubric_dir);
+            assert!(fs::remove_file(missing_rubric_dir.join("rubrics/l4.md")).is_ok());
+            let mr_opts = make_opts(&mr_manifest, None, None, WorkStratum::L4)?;
+            assert!(
+                execute_review_with_runner_and_default_preferences(
+                    &mr_opts,
+                    &mut FakeProcessRunner::new(),
+                    None
+                )
+                .is_err()
+            );
+            drop(fs::remove_dir_all(&missing_rubric_dir));
+
+            let bad_yaml_file = dir.join("bad.yaml");
+            assert!(fs::write(&bad_yaml_file, "schema_version: 2\n").is_ok());
+            let bad_yaml_opts = make_opts(&bad_yaml_file, None, None, WorkStratum::L4)?;
+            assert!(
+                execute_review_with_runner_and_default_preferences(
+                    &bad_yaml_opts,
+                    &mut FakeProcessRunner::new(),
+                    None
+                )
+                .is_err()
+            );
+
+            let o_bad_log = make_opts(&manifest_path, Some(&dir), None, WorkStratum::L4)?;
+            let mut bad_log_runner = scripted_git_runner(oid, "", "");
+            assert!(
+                execute_review_with_runner_and_default_preferences(
+                    &o_bad_log,
+                    &mut bad_log_runner,
+                    None
+                )
+                .is_err()
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn handles_git_failures_overflows_and_default_preferences_fallback() {
+        let dir = fresh_temp_dir("exec-git-errs");
+        let manifest_path = write_valid_pack(&dir);
+        let prefs_path = dir.join("PREFERENCES.md");
+        assert!(
+            fs::write(
+                &prefs_path,
+                "## Governance\n\n- **Native lints (`dylint` retired):** Keep `dylint` retired.\n  - `stratum`: `L4 Governance`.\n"
+            )
+            .is_ok()
+        );
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let checked = (|| -> Option<()> {
+            let opts = make_opts(&manifest_path, None, Some(&prefs_path), WorkStratum::L4)?;
+
+            // Git command failures at step 1, 2, 3 and overflow crates/tags
+            let mut err_runner = FakeProcessRunner::new();
+            err_runner.push_error(ProcessError::IoFailed("spawn failed".to_owned()));
+            assert!(matches!(
+                execute_review_with_runner_and_default_preferences(&opts, &mut err_runner, None),
+                Err(AppError::Io { .. })
+            ));
+
+            let mut exit_runner = FakeProcessRunner::new();
+            exit_runner.push_output(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::new(128)),
+                String::new(),
+                "fatal: bad revision".to_owned(),
+            ));
+            assert!(matches!(
+                execute_review_with_runner_and_default_preferences(&opts, &mut exit_runner, None),
+                Err(AppError::InvalidConfig { field: "rev", .. })
+            ));
+
+            let mut step2_fail = FakeProcessRunner::new();
+            step2_fail.push_stdout(format!("{oid}\n"));
+            step2_fail.push_error(ProcessError::IoFailed("diff names failed".to_owned()));
+            assert!(
+                execute_review_with_runner_and_default_preferences(&opts, &mut step2_fail, None)
+                    .is_err()
+            );
+
+            let mut step3_fail = FakeProcessRunner::new();
+            step3_fail.push_stdout(format!("{oid}\n"));
+            step3_fail.push_stdout(String::new());
+            step3_fail.push_error(ProcessError::IoFailed("diff patch failed".to_owned()));
+            assert!(
+                execute_review_with_runner_and_default_preferences(&opts, &mut step3_fail, None)
+                    .is_err()
+            );
+
+            let mut bad_oid_runner = FakeProcessRunner::new();
+            bad_oid_runner.push_stdout("not-a-sha\n".to_owned());
+            assert!(matches!(
+                execute_review_with_runner_and_default_preferences(
+                    &opts,
+                    &mut bad_oid_runner,
+                    None
+                ),
+                Err(AppError::InvalidConfig { field: "rev", .. })
+            ));
+
+            let mut over_crates = String::new();
+            for i in 0..65 {
+                let _ = writeln!(over_crates, "M\tcrates/c-{i}/src/lib.rs");
+            }
+            let mut r_oc = scripted_git_runner(oid, &over_crates, "");
+            assert!(
+                execute_review_with_runner_and_default_preferences(&opts, &mut r_oc, None).is_err()
+            );
+
+            let mut over_tags = String::from("+++ b/crates/a/src/lib.rs\n");
+            for i in 0..65 {
+                let _ = writeln!(over_tags, "+// @TAG-{i}");
+            }
+            let mut tags_runner = scripted_git_runner(oid, "M\tcrates/a/src/lib.rs\n", &over_tags);
+            assert!(
+                execute_review_with_runner_and_default_preferences(&opts, &mut tags_runner, None)
+                    .is_err()
+            );
+
+            // Oversized preferences file fails closed; default preferences fallback (present/absent/unreadable)
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn handles_default_preferences_fallback_and_oversized_preferences() {
+        let dir = fresh_temp_dir("exec-pref-errs");
+        let manifest_path = write_valid_pack(&dir);
+        let prefs_path = dir.join("PREFERENCES.md");
+        assert!(
+            fs::write(
+                &prefs_path,
+                "## Governance\n\n- **Native lints (`dylint` retired):** Keep `dylint` retired.\n  - `stratum`: `L4 Governance`.\n"
+            )
+            .is_ok()
+        );
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let checked = (|| -> Option<()> {
+            let opts = make_opts(&manifest_path, None, Some(&prefs_path), WorkStratum::L4)?;
+            let big_prefs = dir.join("big.md");
+            assert!(fs::write(&big_prefs, "a".repeat(MAX_PREFERENCES_BYTES + 1)).is_ok());
+            let o_big = make_opts(&manifest_path, None, Some(&big_prefs), WorkStratum::L4)?;
+            let mut r_big = scripted_git_runner(oid, "", "");
+            assert!(
+                execute_review_with_runner_and_default_preferences(&o_big, &mut r_big, None)
+                    .is_err()
+            );
+
+            let mut o_default = opts;
+            o_default.preferences = None;
+            let mut r_def = scripted_git_runner(oid, "", "");
+            let s = execute_review_with_runner_and_default_preferences(
+                &o_default,
+                &mut r_def,
+                Some(&prefs_path),
+            )
+            .ok()?;
+            assert!(s.signals.iter().any(|e| matches!(e.body(), SignalBody::PreferenceTension(_))));
+
+            let mut r_def_bad = scripted_git_runner(oid, "", "");
+            assert!(
+                execute_review_with_runner_and_default_preferences(
+                    &o_default,
+                    &mut r_def_bad,
+                    Some(&big_prefs),
+                )
+                .is_err()
+            );
+
+            let mut r_def_missing = scripted_git_runner(oid, "", "");
+            assert!(
+                execute_review_with_runner_and_default_preferences(
+                    &o_default,
+                    &mut r_def_missing,
+                    Some(&dir.join("absent.md")),
+                )
+                .is_ok()
+            );
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+}

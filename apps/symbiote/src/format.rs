@@ -5,6 +5,7 @@ use core::num::NonZeroU8;
 
 use serde_json::{Map, Value, json};
 use symbiote_adapter_cli::provider_response_json_schema;
+use symbiote_babl::ClaimStatus;
 use symbiote_kernel::ScopeRollup;
 #[cfg(feature = "sim")]
 use symbiote_sim::{SimReport, SimSeed};
@@ -15,6 +16,7 @@ use crate::plan_runner::{
 };
 use crate::provenance::{GitCommitOid, ReconcileRationaleProvenance, WorktreeCommitProvenance};
 use crate::reconcile::{ReconcileResolution, ReconcileSummary, ReconciledJobEntry};
+use crate::review::ReviewSummary;
 use crate::session::{AppError, SessionSummary};
 use crate::status::{JobProducerProvenance, JobStatusSummary, SessionStatusSummary};
 use crate::watch::{WatchPassRecord, WatchReport};
@@ -882,6 +884,76 @@ pub fn format_watch_report(report: &WatchReport, format: OutputFormat) -> String
             rec.elapsed_ms,
         );
     }
+    out
+}
+
+/// Format a read-only cross-review [`ReviewSummary`] according to [`OutputFormat`].
+#[must_use]
+pub fn format_review_summary(summary: &ReviewSummary, format: OutputFormat) -> String {
+    let observed = summary.count_by_status(ClaimStatus::Observed);
+    let inferred = summary.count_by_status(ClaimStatus::Inferred);
+    let contested = summary.count_by_status(ClaimStatus::Contested);
+    let skipped: Vec<&str> = summary.skipped_strata.iter().map(|s| s.as_str()).collect();
+    let crates: Vec<&str> =
+        summary.affected_crates.as_slice().iter().map(symbiote_babl::CrateName::as_str).collect();
+
+    if format == OutputFormat::Json {
+        let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+            "mode": summary.mode.as_str(),
+            "isolation": summary.isolation.as_str(),
+            "pack_id": summary.pack_id.as_str(),
+            "pack_version": summary.pack_version.as_str(),
+            "pack_schema_version": summary.pack_schema_version.as_u8(),
+            "rev_range": summary.rev_range.to_string(),
+            "head_commit_oid": summary.head_commit_oid.as_str(),
+            "stratum": summary.stratum.as_str(),
+            "loaded_rubrics": summary.loaded_rubrics,
+            "skipped_strata": skipped,
+            "hard_constraint_count": summary.hard_constraint_count,
+            "active_detector_count": summary.active_detector_count,
+            "changed_files": summary.changed_files,
+            "affected_crates": crates,
+            "output_log": summary.output_log.as_ref().map(crate::review::SignalLogPath::as_str),
+            "signal_counts": {
+                "observed": observed,
+                "inferred": inferred,
+                "contested": contested,
+                "total": summary.signals.len(),
+            },
+            "signals": summary.signals,
+        });
+        return format!("{value:#}");
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Symbiote Cross-Review Summary");
+    let _ = writeln!(
+        out,
+        "pack: {}@{} (schema_version={})",
+        summary.pack_id.as_str(),
+        summary.pack_version.as_str(),
+        summary.pack_schema_version.as_u8()
+    );
+    let _ = writeln!(out, "mode: {} ({})", summary.mode.as_str(), summary.isolation.as_str());
+    let _ = writeln!(out, "rev_range: {}", summary.rev_range);
+    let _ = writeln!(out, "head_commit_oid: {}", summary.head_commit_oid.as_str());
+    let _ = writeln!(out, "stratum: {}", summary.stratum.as_str());
+    let _ = writeln!(out, "loaded_rubrics: {}", summary.loaded_rubrics.len());
+    for rubric in &summary.loaded_rubrics {
+        let _ = writeln!(out, "  - {rubric}");
+    }
+    let _ = writeln!(out, "skipped_strata: [{}]", skipped.join(", "));
+    let _ = writeln!(out, "hard_constraints: {}", summary.hard_constraint_count);
+    let _ = writeln!(out, "active_detectors: {}", summary.active_detector_count);
+    let _ = writeln!(out, "changed_files: {}", summary.changed_files.len());
+    let _ = writeln!(
+        out,
+        "signals: total={} observed={observed} inferred={inferred} contested={contested}",
+        summary.signals.len()
+    );
+    let log_label = summary.output_log.as_ref().map_or("none", |p| p.as_str());
+    let _ = write!(out, "output_log: {log_label}");
     out
 }
 

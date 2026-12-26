@@ -1005,6 +1005,99 @@ mod complete_cli_surface {
                 requested_output_format_os(["run", "--goal", "--json"]),
                 OutputFormat::Json
             );
+            for flag in ["--pack", "--rev", "--stratum", "--output-log", "--preferences"] {
+                prop_assert_eq!(
+                    requested_output_format_os(["review", flag, "--json"]),
+                    OutputFormat::Json
+                );
+                prop_assert_eq!(
+                    requested_output_format_os(["review", flag, "val"]),
+                    OutputFormat::Text
+                );
+            }
+            for stratum in ["L1", "L2", "L3", "L4"] {
+                let parsed_text = parse_cli_args([
+                    "review",
+                    "--pack",
+                    "packs/babl-f.pack.yaml",
+                    "--rev",
+                    "main..HEAD",
+                    "--stratum",
+                    stratum,
+                ]);
+                prop_assert!(matches!(
+                    parsed_text,
+                    Ok(CliCommand::Review(ref o)) if o.format == OutputFormat::Text
+                ));
+                let parsed_json = parse_cli_args([
+                    "review",
+                    "--pack",
+                    "packs/babl-f.pack.yaml",
+                    "--rev",
+                    "main..HEAD",
+                    "--stratum",
+                    stratum,
+                    "--output-log",
+                    "signals.jsonl",
+                    "--preferences",
+                    "spec/PREFERENCES.md",
+                    "--json",
+                ]);
+                prop_assert!(matches!(
+                    parsed_json,
+                    Ok(CliCommand::Review(ref o))
+                        if o.format == OutputFormat::Json
+                            && o.output_log.is_some()
+                            && o.preferences.is_some()
+                ));
+            }
+            let bad_pack = matches!(
+                parse_cli_args(["review", "--pack", " ", "--rev", "main..HEAD", "--stratum", "L1"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--pack", .. })
+            );
+            prop_assert!(bad_pack);
+            let bad_rev = matches!(
+                parse_cli_args(["review", "--pack", "p.yaml", "--rev", "bad", "--stratum", "L1"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--rev", .. })
+            );
+            prop_assert!(bad_rev);
+            let bad_stratum = matches!(
+                parse_cli_args([
+                    "review", "--pack", "p.yaml", "--rev", "main..HEAD", "--stratum", "L9"
+                ]),
+                Err(CliParseError::InvalidFlagValue { flag: "--stratum", .. })
+            );
+            prop_assert!(bad_stratum);
+            let bad_log = matches!(
+                parse_cli_args([
+                    "review",
+                    "--pack",
+                    "p.yaml",
+                    "--rev",
+                    "main..HEAD",
+                    "--stratum",
+                    "L1",
+                    "--output-log",
+                    " ",
+                ]),
+                Err(CliParseError::InvalidFlagValue { flag: "--output-log", .. })
+            );
+            prop_assert!(bad_log);
+            let bad_pref = matches!(
+                parse_cli_args([
+                    "review",
+                    "--pack",
+                    "p.yaml",
+                    "--rev",
+                    "main..HEAD",
+                    "--stratum",
+                    "L1",
+                    "--preferences",
+                    " ",
+                ]),
+                Err(CliParseError::InvalidFlagValue { flag: "--preferences", .. })
+            );
+            prop_assert!(bad_pref);
             #[cfg(unix)]
             {
                 use std::os::unix::ffi::OsStringExt;
