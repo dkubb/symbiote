@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v5"
+  version: "2026-12-v6"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -140,6 +140,11 @@ Load these local references when needed:
 - [`references/babl-f-pack-schema.md`](references/babl-f-pack-schema.md) —
   portable `babl-f` SDLC Pack manifest schema, L4–L1 Work Strata definitions,
   and the seeded reference pack mapping for `skills/symbiote-sdlc/`.
+- [`references/dst-hunt-loop.md`](references/dst-hunt-loop.md) —
+  continuous DST hunt operating loop: explicit owner start gate, planted-defect
+  canary pre-flight (`cargo xtask dst-canary`), starting/observing/stopping
+  `sym watch`, finding deduplication and replay triage, round-over-round
+  coverage readings, and CPU/memory/disk limits.
 
 ## Stratum Loading Index `[L4]`
 
@@ -151,10 +156,10 @@ references wholesale:
 
 | Work Stratum | Load These Rubrics |
 | --- | --- |
-| `L4 Governance` | Process §§ 1, 5; `recursive-ratchet.md`; `babl-f-pack-schema.md`; `L4` rules in `spec/PREFERENCES.md` |
-| `L3 Architecture and Boundaries` | `repo-baseline.md`; `gates.md` §§ 1, 3, 9; `L3` rules in `spec/PREFERENCES.md` |
-| `L2 Contracts and Data Models` | Process § 3; `triad-and-glossary.md`; `gates.md` § 8; `L2` rules in `spec/PREFERENCES.md` |
-| `L1 Concrete Execution and Triage` | Process §§ 2, 4; `gates.md` §§ 1, 2, 4, 5, 6, 7; `L1` rules in `spec/PREFERENCES.md` |
+| `L4 Governance` | Process §§ 1, 5; `recursive-ratchet.md`; `babl-f-pack-schema.md`; `dst-hunt-loop.md` § 1; `L4` rules in `spec/PREFERENCES.md` |
+| `L3 Architecture and Boundaries` | `repo-baseline.md`; `gates.md` §§ 1, 3, 9; `dst-hunt-loop.md` §§ 1, 6; `L3` rules in `spec/PREFERENCES.md` |
+| `L2 Contracts and Data Models` | Process § 3; `triad-and-glossary.md`; `gates.md` § 8; `dst-hunt-loop.md` §§ 1, 2, 4, 5; `L2` rules in `spec/PREFERENCES.md` |
+| `L1 Concrete Execution and Triage` | Process §§ 2, 4; `gates.md` §§ 1, 2, 4, 5, 6, 7; `dst-hunt-loop.md` §§ 1, 3, 6; `L1` rules in `spec/PREFERENCES.md` |
 
 ## Process
 

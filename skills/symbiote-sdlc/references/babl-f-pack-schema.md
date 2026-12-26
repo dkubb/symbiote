@@ -73,16 +73,23 @@ stratified_rubrics:
       - skills/symbiote-sdlc/SKILL.md#1-plan-and-decompose-planner-session-l4
       - skills/symbiote-sdlc/references/recursive-ratchet.md
       - skills/symbiote-sdlc/references/babl-f-pack-schema.md
+      - skills/symbiote-sdlc/references/dst-hunt-loop.md#1-explicit-authority-gate-l4
   L3:
     label: "L3 Architecture and Boundaries"
     files:
       - skills/symbiote-sdlc/references/repo-baseline.md
       - skills/symbiote-sdlc/references/gates.md#1-trigger-to-gate-matrix-l3
+      - skills/symbiote-sdlc/references/dst-hunt-loop.md#1-explicit-authority-gate-l4
+      - skills/symbiote-sdlc/references/dst-hunt-loop.md#6-cpu-memory-and-disk-limits-l3
   L2:
     label: "L2 Contracts and Data Models"
     files:
       - skills/symbiote-sdlc/references/triad-and-glossary.md
       - skills/symbiote-sdlc/references/gates.md#8-dst-lag-prevention-gates-and-evidence-l2
+      - skills/symbiote-sdlc/references/dst-hunt-loop.md#1-explicit-authority-gate-l4
+      - skills/symbiote-sdlc/references/dst-hunt-loop.md#2-pre-flight-planted-defect-canary-l2
+      - skills/symbiote-sdlc/references/dst-hunt-loop.md#4-finding-triage-and-resolution-pipeline-l2
+      - skills/symbiote-sdlc/references/dst-hunt-loop.md#5-coverage-readings-to-compare-each-round-l2
   L1:
     label: "L1 Concrete Execution and Triage"
     files:
@@ -90,6 +97,9 @@ stratified_rubrics:
       - skills/symbiote-sdlc/references/gates.md#4-required-rust-test-structure-zero-incidental-coverage-l1
       - skills/symbiote-sdlc/references/gates.md#6-prevent-at-strongest-layer-feedback-loop-l1
       - skills/symbiote-sdlc/references/gates.md#7-diagnosing-rti-failures-l1
+      - skills/symbiote-sdlc/references/dst-hunt-loop.md#1-explicit-authority-gate-l4
+      - skills/symbiote-sdlc/references/dst-hunt-loop.md#3-starting-observing-and-stopping-the-hunter-l1
+      - skills/symbiote-sdlc/references/dst-hunt-loop.md#6-cpu-memory-and-disk-limits-l3
 
 detectors:
   - id: fmt-and-lint
@@ -150,8 +160,10 @@ exploration_amplifiers:
   - id: deterministic-simulation
     stratum: L2
     command: cargo xtask dst
+    canary_command: cargo xtask dst-canary
     coverage_command: cargo xtask dst-cov
     mutation_command: cargo xtask dst-mutants
+    reference: skills/symbiote-sdlc/references/dst-hunt-loop.md
   - id: historical-backtest
     stratum: L4
     protocol: "git worktree add --detach <tmp> <fix-commit>~1"
@@ -192,7 +204,8 @@ schema:
   `spec/PREFERENCES.md`.
 - **Stratified rubrics:** every section in [`../SKILL.md`](../SKILL.md),
   [`gates.md`](gates.md), [`triad-and-glossary.md`](triad-and-glossary.md),
-  [`recursive-ratchet.md`](recursive-ratchet.md), and
+  [`recursive-ratchet.md`](recursive-ratchet.md),
+  [`dst-hunt-loop.md`](dst-hunt-loop.md), and
   [`repo-baseline.md`](repo-baseline.md) carries an explicit `[L4]`, `[L3]`,
   `[L2]`, or `[L1]` tag matched by the Stratum Loading Index in
   [`../SKILL.md`](../SKILL.md).
