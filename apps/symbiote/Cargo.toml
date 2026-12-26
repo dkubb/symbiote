@@ -64,6 +64,10 @@ name = "persisted_shape_snapshot"
 path = "tests/integration/persisted_shape_snapshot.rs"
 
 [[test]]
+name = "watch_scenarios"
+path = "tests/integration/watch_scenarios.rs"
+
+[[test]]
 name              = "app_dst"
 path              = "tests/integration/app_dst.rs"
 required-features = ["sim"]
