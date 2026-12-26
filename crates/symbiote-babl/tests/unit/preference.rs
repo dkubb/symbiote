@@ -606,3 +606,115 @@ mod check_cross_preference_alignment {
         Ok(())
     }
 }
+
+mod resolve_preference_states {
+    use super::*;
+
+    #[test]
+    fn replays_tensions_tradeoffs_and_markers_on_accepted_and_superseded_rulings()
+    -> Result<(), String> {
+        resolve_preference_states_replays_tensions_tradeoffs_and_markers()?;
+
+        let mut log = SignalLog::with_defaults();
+        let (prop_id, accept_id, supersede_id) = (ev_id(5, 1)?, ev_id(5, 2)?, ev_id(5, 3)?);
+        admit_proposal(
+            &mut log,
+            prop_id,
+            WorkStratum::L2,
+            "pref:old",
+            PreventionLayer::Evaluation,
+            None,
+            None,
+        )?;
+        let accept_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Accepted,
+            commit_oid: oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![prop_id]).unwrap_or_default(),
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: prop_id,
+                verdict: HumanVerdict::Accepted,
+                rationale: rationale("accepted initially")?,
+                trade_off: None,
+            }),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(log.admit(accept_id, accept_ev).is_ok());
+
+        let supersede_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Superseded,
+            commit_oid: oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![prop_id]).unwrap_or_default(),
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: prop_id,
+                verdict: HumanVerdict::Superseded,
+                rationale: rationale("replaced [supersedes=pref:old]")?,
+                trade_off: None,
+            }),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(log.admit(supersede_id, supersede_ev).is_ok());
+
+        let rules = vec![
+            make_rule(
+                "pref:old",
+                WorkStratum::L2,
+                PreventionLayer::Evaluation,
+                "topic:sup",
+                &[],
+                None,
+            )?,
+            make_rule(
+                "pref:kept",
+                WorkStratum::L2,
+                PreventionLayer::Evaluation,
+                "topic:kept",
+                &[],
+                None,
+            )?,
+        ];
+        // A Rejected ruling must not apply `[supersedes=...]` or `[retires=...]` markers.
+        let (kept_prop_id, reject_id) = (ev_id(5, 4)?, ev_id(5, 5)?);
+        admit_proposal(
+            &mut log,
+            kept_prop_id,
+            WorkStratum::L2,
+            "pref:kept",
+            PreventionLayer::Evaluation,
+            None,
+            None,
+        )?;
+        let reject_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Rejected,
+            commit_oid: oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![kept_prop_id]).unwrap_or_default(),
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: kept_prop_id,
+                verdict: HumanVerdict::Rejected,
+                rationale: rationale("rejected [supersedes=pref:kept]")?,
+                trade_off: None,
+            }),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(log.admit(reject_id, reject_ev).is_ok());
+
+        let resolved = resolve_preference_states(&rules, &log);
+        assert_eq!(resolved[0].status, PreferenceStatus::Superseded);
+        assert_eq!(resolved[1].status, PreferenceStatus::Active);
+        Ok(())
+    }
+}

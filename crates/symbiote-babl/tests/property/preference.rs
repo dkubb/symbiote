@@ -496,3 +496,144 @@ mod check_cross_preference_alignment {
         }
     }
 }
+
+mod resolve_preference_states {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn replays_tensions_tradeoffs_and_markers_for_accepted_and_superseded(
+            verdict in prop::sample::select(HumanVerdict::members()),
+            include_trade_off in any::<bool>(),
+            retire_marker in any::<bool>(),
+        ) {
+            let oid = GitOid::try_new("b".repeat(40))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let mut log = SignalLog::with_defaults();
+            let (t_id, r_id, obs_id) = (
+                EventId::try_new(1, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                EventId::try_new(1, 2).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                EventId::try_new(1, 3).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            );
+            let r_win = RuleId::try_new(String::from("r:win"))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let r_yield = RuleId::try_new(String::from("r:yield"))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+
+            let t_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::CrossReview,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Contested,
+                commit_oid: oid.clone(),
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::PreferenceTension(
+                    PreferenceTension::try_new(
+                        r_win.clone(),
+                        r_yield.clone(),
+                        WorkStratum::L2,
+                        RationaleText::try_new(String::from("ctx"))
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    )
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                ),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(t_id, t_ev).is_ok());
+
+            let obs_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::DstSweep,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Observed,
+                commit_oid: oid.clone(),
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: SignalSummary::try_new(String::from("obs"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    target_layer: None,
+                    witness: None,
+                }),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(obs_id, obs_ev).is_ok());
+
+            let marker_text = if retire_marker {
+                "ruling [retires=r:marked] [supersedes=r:unknown]"
+            } else {
+                "ruling [supersedes=r:marked] [retires=r:unknown]"
+            };
+            let study = if include_trade_off {
+                Some(
+                    TradeOffCaseStudy::try_new(
+                        r_win,
+                        r_yield,
+                        WorkStratum::L2,
+                        RationaleText::try_new(String::from("why"))
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        RationaleText::try_new(String::from("ctx"))
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    )
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                )
+            } else {
+                None
+            };
+            if verdict != HumanVerdict::Contested {
+                let r_ev = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::HumanRuling,
+                    stratum: WorkStratum::L2,
+                    status: verdict.resulting_claim_status(),
+                    commit_oid: oid,
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::try_new(vec![t_id]).unwrap_or_default(),
+                    body: SignalBody::HumanRuling(HumanRulingPayload {
+                        target_event: t_id,
+                        verdict,
+                        rationale: RationaleText::try_new(String::from(marker_text))
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        trade_off: study,
+                    }),
+                })
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                prop_assert!(log.admit(r_id, r_ev).is_ok());
+            }
+
+            let rules = vec![
+                rule("r:win", WorkStratum::L2, PreventionLayer::TypeShape, "t:1", &[], None)?,
+                rule("r:yield", WorkStratum::L2, PreventionLayer::Guidance, "t:1", &[], None)?,
+                rule("r:marked", WorkStratum::L2, PreventionLayer::Evaluation, "t:2", &[], None)?,
+            ];
+            let resolved = resolve_preference_states(&rules, &log);
+            prop_assert!(resolve_preference_states(&[], &log).is_empty());
+
+            let applies_markers = matches!(
+                verdict,
+                HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+            );
+            if include_trade_off && verdict != HumanVerdict::Contested {
+                prop_assert_eq!(resolved[0].status, PreferenceStatus::Active);
+                prop_assert_eq!(resolved[1].status, PreferenceStatus::Superseded);
+            } else {
+                prop_assert_eq!(resolved[0].status, PreferenceStatus::Contested);
+                prop_assert_eq!(resolved[1].status, PreferenceStatus::Contested);
+            }
+            if applies_markers {
+                let expected_marked = if retire_marker {
+                    PreferenceStatus::Retired
+                } else {
+                    PreferenceStatus::Superseded
+                };
+                prop_assert_eq!(resolved[2].status, expected_marked);
+            } else {
+                prop_assert_eq!(resolved[2].status, PreferenceStatus::Active);
+            }
+        }
+    }
+}

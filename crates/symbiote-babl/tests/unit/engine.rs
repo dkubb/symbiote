@@ -822,4 +822,114 @@ mod apply_human_ruling {
         human_ruling_re_supersede_and_admission_refusal_guards()?;
         Ok(())
     }
+
+    #[test]
+    fn supersedes_accepted_proposal_with_retirement_gate_and_blocks_post_superseded()
+    -> Result<(), String> {
+        let (mut log, mut prefs) = seed_engine_fixture()?;
+        let plan = plan_promotions(&log, &prefs);
+        let prop_id = ev_id(2, 1)?;
+        assert!(
+            log.admit(
+                prop_id,
+                plan.proposals[0].to_signal_event(oid()?).map_err(|e| format!("{e:?}"))?
+            )
+            .is_ok()
+        );
+        assert!(
+            apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: ev_id(9, 1)?,
+                    target_event: prop_id,
+                    verdict: HumanVerdict::Accepted,
+                    commit_oid: oid()?,
+                    rationale: rationale("accept first")?,
+                    trade_off: None,
+                    supersedes_rule: None,
+                    retirement_gate: None,
+                },
+            )
+            .is_ok()
+        );
+
+        // Unsatisfied retirement gate fails closed on HumanVerdict::Superseded.
+        assert_eq!(
+            apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: ev_id(9, 2)?,
+                    target_event: prop_id,
+                    verdict: HumanVerdict::Superseded,
+                    commit_oid: oid()?,
+                    rationale: rationale("supersede without mutants")?,
+                    trade_off: None,
+                    supersedes_rule: Some(rule_id("pref:boundary-prose")?),
+                    retirement_gate: Some(MutationExitCheck {
+                        replacement_layer: PreventionLayer::TypeShape,
+                        retired_layer: PreventionLayer::Guidance,
+                        mutants_tested: 2,
+                        mutants_killed: 1,
+                        witness: None,
+                    }),
+                },
+            ),
+            Err(RulingError::RetirementGateUnsatisfied {
+                status: RetirementGateStatus::SurvivingMutantsRemain,
+            })
+        );
+
+        // Satisfied retirement gate supersedes the accepted proposal and retires the rule.
+        let outcome = apply_human_ruling(
+            &mut log,
+            &mut prefs,
+            RulingRequest {
+                event_id: ev_id(9, 2)?,
+                target_event: prop_id,
+                verdict: HumanVerdict::Superseded,
+                commit_oid: oid()?,
+                rationale: rationale("superseded by stronger rule")?,
+                trade_off: None,
+                supersedes_rule: Some(rule_id("pref:boundary-prose")?),
+                retirement_gate: Some(MutationExitCheck {
+                    replacement_layer: PreventionLayer::TypeShape,
+                    retired_layer: PreventionLayer::Guidance,
+                    mutants_tested: 2,
+                    mutants_killed: 2,
+                    witness: None,
+                }),
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(outcome.prior_status, ClaimStatus::Accepted);
+        assert_eq!(outcome.resulting_status, ClaimStatus::Superseded);
+        assert_eq!(effective_claim_status(&log, prop_id), Some(ClaimStatus::Superseded));
+        assert_eq!(prefs[0].status, PreferenceStatus::Retired);
+
+        // Terminal Superseded blocks any subsequent HumanRuling.
+        assert_eq!(
+            apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: ev_id(9, 3)?,
+                    target_event: prop_id,
+                    verdict: HumanVerdict::Contested,
+                    commit_oid: oid()?,
+                    rationale: rationale("cannot reopen superseded")?,
+                    trade_off: None,
+                    supersedes_rule: None,
+                    retirement_gate: None,
+                },
+            ),
+            Err(RulingError::InvalidClaimTransition {
+                target: prop_id,
+                from: ClaimStatus::Superseded,
+                to: ClaimStatus::Contested,
+            })
+        );
+        Ok(())
+    }
 }

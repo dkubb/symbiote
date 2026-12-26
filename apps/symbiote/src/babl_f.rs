@@ -336,8 +336,9 @@ pub fn parse_event_id_arg(raw: &str) -> Result<EventId, String> {
 }
 
 /// Parse a [`HumanVerdict`] CLI argument accepting either short verb forms
-/// (`accept`, `modify`, `reject`, `contest`, `defer`) or canonical wire forms
-/// (`accepted`, `modified`, `rejected`, `contested`, `deferred`).
+/// (`accept`, `modify`, `supersede`, `reject`, `contest`, `defer`) or canonical
+/// wire forms (`accepted`, `modified`, `superseded`, `rejected`, `contested`,
+/// `deferred`).
 ///
 /// # Errors
 ///
@@ -346,11 +347,12 @@ pub fn parse_human_verdict_arg(raw: &str) -> Result<HumanVerdict, String> {
     match raw.trim_ascii() {
         "accept" | "accepted" => Ok(HumanVerdict::Accepted),
         "modify" | "modified" => Ok(HumanVerdict::Modified),
+        "supersede" | "superseded" => Ok(HumanVerdict::Superseded),
         "reject" | "rejected" => Ok(HumanVerdict::Rejected),
         "contest" | "contested" => Ok(HumanVerdict::Contested),
         "defer" | "deferred" => Ok(HumanVerdict::Deferred),
         _ => Err(
-            "expected one of: accept, modify, reject, contest, defer (or accepted, modified, rejected, contested, deferred)"
+            "expected one of: accept, modify, supersede, reject, contest, defer (or accepted, modified, superseded, rejected, contested, deferred)"
                 .to_owned(),
         ),
     }

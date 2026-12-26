@@ -376,7 +376,11 @@ proptest! {
         if verdict == HumanVerdict::Deferred {
             let is_invalid = matches!(ruling_res, Err(RulingError::InvalidClaimTransition { .. }));
             prop_assert!(is_invalid);
-        } else if matches!(verdict, HumanVerdict::Accepted | HumanVerdict::Modified) && !gate.is_satisfied() {
+        } else if matches!(
+            verdict,
+            HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+        ) && !gate.is_satisfied()
+        {
             let is_unsat = matches!(ruling_res, Err(RulingError::RetirementGateUnsatisfied { .. }));
             prop_assert!(is_unsat);
         } else {
@@ -814,7 +818,11 @@ mod apply_human_ruling {
             if verdict == HumanVerdict::Deferred {
                 let is_invalid = matches!(res, Err(RulingError::InvalidClaimTransition { .. }));
                 prop_assert!(is_invalid);
-            } else if matches!(verdict, HumanVerdict::Accepted | HumanVerdict::Modified) && !gate.is_satisfied() {
+            } else if matches!(
+                verdict,
+                HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+            ) && !gate.is_satisfied()
+            {
                 let is_unsat = matches!(res, Err(RulingError::RetirementGateUnsatisfied { .. }));
                 prop_assert!(is_unsat);
             } else {
@@ -823,7 +831,10 @@ mod apply_human_ruling {
                     prop_assert_eq!(outcome.prior_status, ClaimStatus::Proposed);
                     prop_assert_eq!(outcome.resulting_status, verdict.resulting_claim_status());
                     prop_assert_eq!(log.effective_status(prop_id), Some(outcome.resulting_status));
-                    if matches!(verdict, HumanVerdict::Accepted | HumanVerdict::Modified) {
+                    if matches!(
+                        verdict,
+                        HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+                    ) {
                         let expected_p2 = if include_trade_off {
                             PreferenceStatus::Superseded
                         } else {

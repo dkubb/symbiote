@@ -529,6 +529,8 @@ fn babl_19_decide_records_validated_rulings_and_fails_closed() -> Result<(), Str
         serde_json::from_str(golden_raw).map_err(|e| format!("decode golden decide: {e}"))?;
     assert_eq!(parsed, golden);
 
+    assert_supersede_and_terminal_refusal(&log_str, &log_file)?;
+
     let _ = (
         format_babl_f_report,
         format_babl_f_propose,
@@ -537,6 +539,49 @@ fn babl_19_decide_records_validated_rulings_and_fails_closed() -> Result<(), Str
         OutputFormat::Json,
     );
     drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+fn assert_supersede_and_terminal_refusal(log_str: &str, log_file: &Path) -> Result<(), String> {
+    let sup_json = run_cli([
+        "babl-f",
+        "decide",
+        "--signal-log",
+        log_str,
+        "--target",
+        "13:1",
+        "--verdict",
+        "supersede",
+        "--rationale",
+        "Supersede accepted proposal with stronger boundary invariant.",
+        "--commit",
+        FIXED_COMMIT_OID,
+        "--json",
+    ])
+    .map_err(|e| e.to_string())?;
+    let sup_parsed: GoldenDecideV1 =
+        serde_json::from_str(&sup_json).map_err(|e| format!("decode supersede decide: {e}"))?;
+    assert_eq!(sup_parsed.verdict, HumanVerdict::Superseded);
+    assert_eq!(sup_parsed.prior_status, ClaimStatus::Accepted);
+    assert_eq!(sup_parsed.resulting_status, ClaimStatus::Superseded);
+
+    let after_superseded = fs::read_to_string(log_file).map_err(|e| e.to_string())?;
+    assert!(
+        run_cli([
+            "babl-f",
+            "decide",
+            "--signal-log",
+            log_str,
+            "--target",
+            "13:1",
+            "--verdict",
+            "contest",
+            "--rationale",
+            "Cannot contest a superseded proposal.",
+        ])
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(log_file).map_err(|e| e.to_string())?, after_superseded);
     Ok(())
 }
 

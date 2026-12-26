@@ -68,6 +68,8 @@ fn babl_01_closed_sets_and_domain_wrappers_enforce_bounds_and_wire_values() {
     for &v in HumanVerdict::members() {
         assert_eq!(HumanVerdict::parse(v.as_str()), Ok(v));
     }
+    assert_eq!(HumanVerdict::parse("superseded"), Ok(HumanVerdict::Superseded));
+    assert_eq!(HumanVerdict::Superseded.resulting_claim_status(), ClaimStatus::Superseded);
 
     assert!(GitOid::try_new("a".repeat(40)).is_ok());
     assert!(GitOid::try_new("b".repeat(64)).is_ok());
@@ -389,6 +391,37 @@ fn assert_projected_terminal_refusal(
     .map_err(|e| format!("{e:?}"))?;
     assert!(log.admit(r_id, resolve_t).is_ok());
     assert!(log.active_contested_tensions().next().is_none());
+
+    // Accepted -> Superseded succeeds and terminal Superseded blocks subsequent rulings.
+    let (s_id, post_s_id) = (ev_id(1, 10)?, ev_id(1, 11)?);
+    let supersede_t = make_event(
+        oid.clone(),
+        SignalSource::HumanRuling,
+        WorkStratum::L4,
+        ClaimStatus::Superseded,
+        CausalParents::try_new(vec![t_id]).ok().unwrap_or_default(),
+        ruling_body(t_id, HumanVerdict::Superseded, rationale.clone(), None),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(s_id, supersede_t).is_ok());
+    assert_eq!(log.effective_status(t_id), Some(ClaimStatus::Superseded));
+    let reopen_superseded = make_event(
+        oid.clone(),
+        SignalSource::HumanRuling,
+        WorkStratum::L4,
+        ClaimStatus::Contested,
+        CausalParents::try_new(vec![t_id]).ok().unwrap_or_default(),
+        ruling_body(t_id, HumanVerdict::Contested, rationale.clone(), None),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        log.admit(post_s_id, reopen_superseded),
+        Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+            target: t_id,
+            from: ClaimStatus::Superseded,
+            to: ClaimStatus::Contested,
+        }))
+    );
     Ok(())
 }
 
@@ -885,7 +918,7 @@ fn babl_16_human_ruling_validates_gates_and_updates_active_preference_ranking() 
             event_id: ev_id(3, 1)?,
             target_event: prop_id,
             verdict: HumanVerdict::Accepted,
-            commit_oid: oid,
+            commit_oid: oid.clone(),
             rationale: RationaleText::try_new(String::from("all mutants killed"))
                 .map_err(|e| format!("{e:?}"))?,
             trade_off: None,
@@ -905,6 +938,35 @@ fn babl_16_human_ruling_validates_gates_and_updates_active_preference_ranking() 
 
     let after = plan_promotions(&log, &prefs);
     assert!(after.proposals[0].evidence.score < score_before);
+    assert_superseded_accepted_proposal(&mut log, &mut prefs, prop_id, oid)?;
+    Ok(())
+}
+
+fn assert_superseded_accepted_proposal(
+    log: &mut SignalLog,
+    prefs: &mut [PreferenceRule],
+    prop_id: EventId,
+    oid: GitOid,
+) -> Result<(), String> {
+    let superseded = apply_human_ruling(
+        log,
+        prefs,
+        RulingRequest {
+            event_id: ev_id(3, 2)?,
+            target_event: prop_id,
+            verdict: HumanVerdict::Superseded,
+            commit_oid: oid,
+            rationale: RationaleText::try_new(String::from("superseded by stronger rule"))
+                .map_err(|e| format!("{e:?}"))?,
+            trade_off: None,
+            supersedes_rule: None,
+            retirement_gate: None,
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(superseded.prior_status, ClaimStatus::Accepted);
+    assert_eq!(superseded.resulting_status, ClaimStatus::Superseded);
+    assert_eq!(log.effective_status(prop_id), Some(ClaimStatus::Superseded));
     Ok(())
 }
 

@@ -152,6 +152,8 @@ mod cli_parsers {
             ("accepted", HumanVerdict::Accepted),
             ("modify", HumanVerdict::Modified),
             ("modified", HumanVerdict::Modified),
+            ("supersede", HumanVerdict::Superseded),
+            ("superseded", HumanVerdict::Superseded),
             ("reject", HumanVerdict::Rejected),
             ("rejected", HumanVerdict::Rejected),
             ("contest", HumanVerdict::Contested),
@@ -161,6 +163,33 @@ mod cli_parsers {
         ] {
             assert_eq!(parse_human_verdict_arg(raw), Ok(expected));
         }
+        assert!(parse_human_verdict_arg("unknown").is_err());
+    }
+}
+
+mod parse_human_verdict_arg {
+    use super::*;
+
+    #[test]
+    fn parses_all_six_verdict_forms_and_rejects_unknown() {
+        for (raw, expected) in [
+            ("accept", HumanVerdict::Accepted),
+            ("accepted", HumanVerdict::Accepted),
+            ("  accept  ", HumanVerdict::Accepted),
+            ("modify", HumanVerdict::Modified),
+            ("modified", HumanVerdict::Modified),
+            ("supersede", HumanVerdict::Superseded),
+            ("superseded", HumanVerdict::Superseded),
+            ("reject", HumanVerdict::Rejected),
+            ("rejected", HumanVerdict::Rejected),
+            ("contest", HumanVerdict::Contested),
+            ("contested", HumanVerdict::Contested),
+            ("defer", HumanVerdict::Deferred),
+            ("deferred", HumanVerdict::Deferred),
+        ] {
+            assert_eq!(parse_human_verdict_arg(raw), Ok(expected));
+        }
+        assert!(parse_human_verdict_arg("ACCEPT").is_err());
         assert!(parse_human_verdict_arg("unknown").is_err());
     }
 }

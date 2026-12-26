@@ -155,7 +155,7 @@ pub enum SignalSource {
     HumanRuling,
 }
 
-/// Closed five-state human decision verdict on a proposed or contested claim.
+/// Closed six-state human decision verdict on a proposed, contested, or accepted claim.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HumanVerdict {
@@ -165,6 +165,9 @@ pub enum HumanVerdict {
     /// Accept the claim with explicit modifications recorded in the rationale.
     #[verin(wire = "modified")]
     Modified,
+    /// Mark the claim superseded by a newer or stronger claim or ruling.
+    #[verin(wire = "superseded")]
+    Superseded,
     /// Reject the claim permanently.
     #[verin(wire = "rejected")]
     Rejected,
@@ -651,6 +654,7 @@ verin::verus! {
                 res == self.spec_resulting_claim_status(),
                 (self == HumanVerdict::Accepted) ==> (res == ClaimStatus::Accepted),
                 (self == HumanVerdict::Modified) ==> (res == ClaimStatus::Accepted),
+                (self == HumanVerdict::Superseded) ==> (res == ClaimStatus::Superseded),
                 (self == HumanVerdict::Rejected) ==> (res == ClaimStatus::Rejected),
                 (self == HumanVerdict::Contested) ==> (res == ClaimStatus::Contested),
                 (self == HumanVerdict::Deferred) ==> (res == ClaimStatus::Proposed),
@@ -658,15 +662,16 @@ verin::verus! {
             crate::proofs::verified_human_verdict_status(self)
         }
 
-        /// Return `true` iff this verdict decisively resolves the claim (`Accepted`, `Modified`, or `Rejected`).
+        /// Return `true` iff this verdict decisively resolves the claim (`Accepted`, `Modified`, `Superseded`, or `Rejected`).
         #[must_use]
         pub const fn is_decisive(self) -> (res: bool)
             ensures
                 res <==> (self == HumanVerdict::Accepted
                     || self == HumanVerdict::Modified
+                    || self == HumanVerdict::Superseded
                     || self == HumanVerdict::Rejected),
         {
-            matches!(self, Self::Accepted | Self::Modified | Self::Rejected)
+            matches!(self, Self::Accepted | Self::Modified | Self::Superseded | Self::Rejected)
         }
     }
 }

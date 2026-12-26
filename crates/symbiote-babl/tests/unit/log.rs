@@ -324,6 +324,21 @@ mod signal_log {
                 }))
             );
 
+            // Accepted -> Superseded succeeds and terminal Superseded blocks any subsequent ruling.
+            let (e8, e9) = (ev_id(3, 1)?, ev_id(3, 2)?);
+            assert!(
+                log.admit(e8, ruling_event(e1, HumanVerdict::Superseded, "supersede")?).is_ok()
+            );
+            assert_eq!(log.effective_status(e1), Some(ClaimStatus::Superseded));
+            assert_eq!(
+                log.admit(e9, ruling_event(e1, HumanVerdict::Contested, "reopen superseded")?),
+                Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+                    target: e1,
+                    from: ClaimStatus::Superseded,
+                    to: ClaimStatus::Contested,
+                }))
+            );
+
             // Terminal Rejected blocks any subsequent resurrection ruling.
             assert!(
                 log.admit(e5, obs_event(AffectedCrates::empty(), LinkedTags::empty())?).is_ok()

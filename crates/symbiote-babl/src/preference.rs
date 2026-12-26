@@ -304,7 +304,10 @@ pub fn resolve_preference_states(rules: &[PreferenceRule], log: &SignalLog) -> V
                         );
                     }
                 }
-                if accepted.payload().status() == ClaimStatus::Accepted {
+                if matches!(
+                    accepted.payload().status(),
+                    ClaimStatus::Accepted | ClaimStatus::Superseded
+                ) {
                     for (rule_id, target_status) in
                         extract_ruling_rule_markers(ruling.rationale.as_str())
                     {
