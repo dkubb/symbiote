@@ -1,0 +1,375 @@
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use proptest::prelude::*;
+use symbiote_event_log::EventId;
+
+use super::{
+    MutationExitCheck, PreferenceAlignmentKind, PreferenceRule, PreferenceStatus,
+    RetirementGateStatus, bounded_rationale, bounded_rule_id, bounded_summary,
+    check_cross_preference_alignment, extract_ruling_rule_markers, resolve_preference_states,
+};
+use crate::domain::{
+    ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MutantSpec, PreventionLayer,
+    RationaleText, RuleId, SignalSource, SignalSummary, WorkStratum,
+};
+use crate::event::{
+    AffectedCrates, CausalParents, HumanRulingPayload, LinkedTags, ObservationPayload,
+    PreferenceTension, ProposalPayload, ReproWitness, SignalBody, SignalEvent, SignalEventParams,
+    TradeOffCaseStudy,
+};
+use crate::log::SignalLog;
+
+fn rule(
+    id: &str,
+    stratum: WorkStratum,
+    layer: PreventionLayer,
+    topic: &str,
+    crates: &[&str],
+    supersedes: Option<&str>,
+) -> Result<PreferenceRule, TestCaseError> {
+    let crate_list =
+        crates.iter().filter_map(|c| CrateName::try_new(String::from(*c)).ok()).collect();
+    let rule_id =
+        RuleId::try_new(String::from(id)).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+    let title = SignalSummary::try_new(String::from(id))
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+    let topic_id =
+        RuleId::try_new(String::from(topic)).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+    let supersedes_rule = match supersedes {
+        Some(s) => Some(
+            RuleId::try_new(String::from(s)).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+        ),
+        None => None,
+    };
+    Ok(PreferenceRule {
+        rule_id,
+        title,
+        stratum,
+        layer,
+        status: PreferenceStatus::Active,
+        topic: topic_id,
+        affected_crates: AffectedCrates::try_new(crate_list).unwrap_or_default(),
+        linked_tags: LinkedTags::empty(),
+        supersedes_rule,
+    })
+}
+
+proptest! {
+    #[test]
+    fn preference_status_and_gate_properties(
+        st in prop::sample::select(PreferenceStatus::members()),
+        next in prop::sample::select(PreferenceStatus::members()),
+        rep in prop::sample::select(PreventionLayer::members()),
+        ret in prop::sample::select(PreventionLayer::members()),
+        tested in 0u32..5,
+        killed in 0u32..5,
+        kind in prop::sample::select(PreferenceAlignmentKind::members()),
+    ) {
+        prop_assert_eq!(PreferenceStatus::parse(st.as_str()), Ok(st));
+        prop_assert_eq!(
+            st.is_terminal(),
+            matches!(st, PreferenceStatus::Superseded | PreferenceStatus::Retired)
+        );
+        prop_assert_eq!(st.is_active(), st == PreferenceStatus::Active);
+        prop_assert_eq!(st.can_transition_to(next), !st.is_terminal() && st != next);
+        prop_assert_eq!(PreferenceAlignmentKind::parse(kind.as_str()), Ok(kind));
+
+        let check = MutationExitCheck {
+            replacement_layer: rep,
+            retired_layer: ret,
+            mutants_tested: tested,
+            mutants_killed: killed,
+            witness: None,
+        };
+        let gate = check.gate_status();
+        prop_assert_eq!(RetirementGateStatus::parse(gate.as_str()), Ok(gate));
+        prop_assert_eq!(check.is_satisfied(), gate.is_satisfied());
+        prop_assert_eq!(
+            check.is_satisfied(),
+            rep.is_stronger_than(ret) && tested > 0 && killed == tested
+        );
+    }
+
+    #[test]
+    fn bounded_helpers_and_markers_never_violate_bounds(
+        raw in "[a-zA-Z0-9 _!\\n\\t\\[\\]=:-]{0,160}",
+        mode in 0u8..4,
+    ) {
+        let input = match mode {
+            0 => String::new(),
+            1 => String::from("   \n\t  "),
+            2 => format!("{raw}{}", "x".repeat(4200)),
+            _ => raw.clone(),
+        };
+        let rid = bounded_rule_id(&input, "fb:rule");
+        prop_assert!(rid.is_some());
+        if let Some(r) = rid {
+            prop_assert!((1..=128).contains(&r.as_str().len()));
+        }
+        let sum = bounded_summary(&input);
+        prop_assert!(sum.is_some());
+        let rat = bounded_rationale(&input);
+        prop_assert!(rat.is_some());
+
+        let marked = format!("{raw} [supersedes=r:1] [retires=r:2] [supersedes=] [supersedes=unclosed");
+        let parsed = extract_ruling_rule_markers(&marked);
+        prop_assert!(parsed.len() >= 2);
+    }
+
+    #[test]
+    fn resolve_and_alignment_preserve_supersession_and_gate_semantics(
+        l1 in prop::sample::select(PreventionLayer::members()),
+        l2 in prop::sample::select(PreventionLayer::members()),
+        s1 in prop::sample::select(WorkStratum::members()),
+        s2 in prop::sample::select(WorkStratum::members()),
+        clean_bt in any::<bool>(),
+        resolve_tension in any::<bool>(),
+        add_mutant in any::<bool>(),
+    ) {
+        let oid = GitOid::try_new("b".repeat(40))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let mut log = SignalLog::with_defaults();
+        let mut seq = 1u64;
+
+        let ra = RuleId::try_new(String::from("r:a"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let prop_payload = ProposalPayload::try_new(
+            ra.clone(),
+            l1,
+            None,
+            SignalSummary::try_new(String::from("prop"))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            RationaleText::try_new(String::from("rat"))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            Some(ReproWitness::HistoricalBacktest {
+                fix_commit: oid.clone(),
+                pre_fix_caught: clean_bt,
+                post_fix_false_positives: u32::from(!clean_bt),
+                detector_rule: ra,
+            }),
+        )
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let prop_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: s1,
+            status: ClaimStatus::Proposed,
+            commit_oid: oid.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Proposal(prop_payload),
+        })
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let ev1_id = EventId::try_new(1, seq)
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert!(log.admit(ev1_id, prop_ev).is_ok());
+        seq += 1;
+
+        let no_wit_prop = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: s1,
+            status: ClaimStatus::Proposed,
+            commit_oid: oid.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Proposal(
+                ProposalPayload::try_new(
+                    RuleId::try_new(String::from("r:a"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    l1,
+                    None,
+                    SignalSummary::try_new(String::from("nowit"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    RationaleText::try_new(String::from("rat"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    None,
+                )
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            ),
+        })
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let ev1b_id = EventId::try_new(1, seq)
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert!(log.admit(ev1b_id, no_wit_prop).is_ok());
+        seq += 1;
+
+        if add_mutant {
+            let krate = CrateName::try_new(String::from("symbiote-babl"))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let mutant = MutantSpec::try_new(String::from("m:1"))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let mut_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::DstMutants,
+                stratum: s2,
+                status: ClaimStatus::Observed,
+                commit_oid: oid.clone(),
+                affected_crates: AffectedCrates::try_new(vec![krate.clone()]).unwrap_or_default(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: SignalSummary::try_new(String::from("mutant"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    target_layer: None,
+                    witness: Some(ReproWitness::SurvivingMutant {
+                        mutant,
+                        target_crate: krate,
+                        artifact_digest: None,
+                    }),
+                }),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let ev2_id = EventId::try_new(1, seq)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(ev2_id, mut_ev).is_ok());
+            seq += 1;
+        }
+
+        let tension_id = EventId::try_new(1, seq)
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let rt1 = RuleId::try_new(String::from("r:t1"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let rt2 = RuleId::try_new(String::from("r:t2"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let tension = PreferenceTension::try_new(
+            rt1.clone(),
+            rt2.clone(),
+            WorkStratum::L2,
+            RationaleText::try_new(String::from("ctx"))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+        )
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let t_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::CrossReview,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Contested,
+            commit_oid: oid.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::PreferenceTension(tension),
+        })
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert!(log.admit(tension_id, t_ev).is_ok());
+        seq += 1;
+
+        if resolve_tension {
+            let study = TradeOffCaseStudy::try_new(
+                rt1,
+                rt2,
+                WorkStratum::L2,
+                RationaleText::try_new(String::from("why"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                RationaleText::try_new(String::from("ctx"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            )
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let r_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::HumanRuling,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Accepted,
+                commit_oid: oid,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::try_new(vec![tension_id]).unwrap_or_default(),
+                body: SignalBody::HumanRuling(HumanRulingPayload {
+                    target_event: tension_id,
+                    verdict: HumanVerdict::Accepted,
+                    rationale: RationaleText::try_new(String::from("ok [retires=r:ret] [supersedes=r:missing]"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: Some(study),
+                }),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let ev_r = EventId::try_new(1, seq)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(ev_r, r_ev).is_ok());
+            // Cover absent-rule lookups in resolve_preference_states.
+            prop_assert!(resolve_preference_states(&[], &log).is_empty());
+        } else {
+            let def_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::HumanRuling,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Proposed,
+                commit_oid: oid,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::try_new(vec![tension_id]).unwrap_or_default(),
+                body: SignalBody::HumanRuling(HumanRulingPayload {
+                    target_event: tension_id,
+                    verdict: HumanVerdict::Deferred,
+                    rationale: RationaleText::try_new(String::from("deferred"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: None,
+                }),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let ev_d = EventId::try_new(1, seq)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(ev_d, def_ev).is_ok());
+        }
+
+        let rules = if resolve_tension {
+            vec![
+                rule("r:a", s1, l1, "t:shared", &["symbiote-babl"], None)?,
+                rule("r:b", s2, l2, "t:shared", &["symbiote-babl"], None)?,
+                rule("r:t1", WorkStratum::L2, PreventionLayer::TypeShape, "t:other", &[], None)?,
+                rule("r:t2", WorkStratum::L2, PreventionLayer::Guidance, "t:other2", &[], None)?,
+                rule("r:exp-l", WorkStratum::L3, PreventionLayer::TypeShape, "t:e1", &[], Some("r:exp-r"))?,
+                rule("r:exp-r", WorkStratum::L1, PreventionLayer::Guidance, "t:e2", &[], None)?,
+                rule("r:exp-base", WorkStratum::L1, PreventionLayer::Guidance, "t:e3", &[], None)?,
+                rule("r:exp-sup", WorkStratum::L3, PreventionLayer::TypeShape, "t:e4", &[], Some("r:exp-base"))?,
+                rule("r:dup-z", WorkStratum::L1, PreventionLayer::Evaluation, "t:dup", &[], None)?,
+                rule("r:dup-a", WorkStratum::L1, PreventionLayer::Evaluation, "t:dup", &[], None)?,
+                rule("r:ret", WorkStratum::L1, PreventionLayer::Guidance, "t:ret", &[], None)?,
+            ]
+        } else {
+            vec![
+                rule("r:a", s1, l1, "t:shared", &["symbiote-kernel"], None)?,
+                rule("r:b", s2, l2, "t:shared", &[], None)?,
+                rule("r:ret", WorkStratum::L1, PreventionLayer::Guidance, "t:ret", &[], None)?,
+            ]
+        };
+        let resolved = resolve_preference_states(&rules, &log);
+        let (findings, compactions) = check_cross_preference_alignment(&resolved, &log);
+        #[cfg(feature = "serde")]
+        {
+            let j_r = serde_json::to_string(&resolved)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let d_r: alloc::vec::Vec<PreferenceRule> =
+                serde_json::from_str(&j_r).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert_eq!(d_r, resolved.clone());
+            let j_f = serde_json::to_string(&findings)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let d_f: alloc::vec::Vec<super::PreferenceAlignmentFinding> =
+                serde_json::from_str(&j_f).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert_eq!(d_f, findings.clone());
+            let j_c = serde_json::to_string(&compactions)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let d_c: alloc::vec::Vec<super::CompactionProposal> =
+                serde_json::from_str(&j_c).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert_eq!(d_c, compactions.clone());
+        }
+        if l1 == l2 {
+            prop_assert!(
+                findings.iter().any(|f| f.kind == PreferenceAlignmentKind::DuplicateAtSameLayer)
+            );
+        } else {
+            prop_assert!(
+                findings.iter().any(|f| f.kind == PreferenceAlignmentKind::SupersededByStrongerLayer)
+            );
+            prop_assert!(!compactions.is_empty());
+        }
+        prop_assert_eq!(
+            findings.iter().any(|f| f.kind == PreferenceAlignmentKind::ActiveTension),
+            !resolve_tension
+        );
+    }
+}

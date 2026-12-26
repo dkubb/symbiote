@@ -1,0 +1,1021 @@
+//! Pure Sans-I/O deterministic clustering, prevention-ladder promotion,
+//! alignment ranking, dedicated Orthogonal Challenges extraction, and
+//! human ruling application for `symbiote-babl`.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cmp::Reverse;
+
+use symbiote_event_log::{Accepted, EventId, Refusal};
+use thiserror::Error;
+
+use crate::domain::{
+    ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MAX_AFFECTED_CRATES,
+    MAX_CAUSAL_PARENTS, MAX_LINKED_TAGS, PreventionLayer, RationaleText, RequirementTag, RuleId,
+    SignalSource, SignalSummary, WorkStratum,
+};
+use crate::event::{
+    AffectedCrates, CausalParents, HumanRulingPayload, LinkedTags, ProposalPayload, ReproWitness,
+    SignalBody, SignalEvent, SignalEventError, SignalEventParams, TradeOffCaseStudy,
+};
+use crate::log::{SignalAdmissionError, SignalLog};
+use crate::preference::{
+    CompactionProposal, MutationExitCheck, PreferenceAlignmentFinding, PreferenceRule,
+    PreferenceStatus, RetirementGateStatus, bounded_rationale, bounded_rule_id, bounded_summary,
+    check_cross_preference_alignment, resolve_preference_states,
+};
+use crate::proofs::{
+    check_alignment_score, check_challenge_lane, check_claim_transition,
+    check_failure_class_target_layer, check_human_verdict_status, check_layer_gain,
+    check_orthogonal_challenge_kind, check_preference_transition, check_promote_one_layer,
+    check_route_prevention_layer,
+};
+
+/// Closed five-variant root weakness classification routing clusters along the
+/// [`PreventionLayer`] ladder.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FailureClass {
+    /// Loose type or wire shape permitting invalid states at runtime.
+    #[verin(wire = "invalid_state_representation")]
+    InvalidStateRepresentation,
+    /// Cross-field, capacity, or boundary invariant broken at a module seam.
+    #[verin(wire = "boundary_invariant_violation")]
+    BoundaryInvariantViolation,
+    /// Static lint, pinning, hygiene, or structural policy violation.
+    #[verin(wire = "static_policy_violation")]
+    StaticPolicyViolation,
+    /// Simulation, coverage plateau, surviving mutant, or operational telemetry gap.
+    #[verin(wire = "oracle_or_coverage_gap")]
+    OracleOrCoverageGap,
+    /// Residual governance, checklist, or documentation guidance gap.
+    #[verin(wire = "process_guidance_gap")]
+    ProcessGuidanceGap,
+}
+
+/// Closed two-lane classification separating alignment-ranked proposals from
+/// non-suppressed dissenting challenge evidence.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignalLane {
+    /// Standard promotion proposals ranked by inspectable event-linked alignment evidence.
+    #[verin(wire = "alignment_ranked")]
+    AlignmentRanked,
+    /// Dedicated non-suppressed lane for foreign findings, contested tensions, and counterexamples.
+    #[verin(wire = "orthogonal_challenge")]
+    OrthogonalChallenge,
+}
+
+/// Closed three-variant classification explaining why a signal enters the
+/// dedicated [`SignalLane::OrthogonalChallenge`] lane.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OrthogonalChallengeKind {
+    /// Finding emitted by a foreign `babl-f` cross-review pack.
+    #[verin(wire = "foreign_pack_finding")]
+    ForeignPackFinding,
+    /// `ClaimStatus::Contested` signal or competing-preference tension.
+    #[verin(wire = "contested_preference_tension")]
+    ContestedPreferenceTension,
+    /// Disconfirming simulation seed or surviving-mutant counterexample.
+    #[verin(wire = "disconfirming_counterexample")]
+    DisconfirmingCounterexample,
+}
+
+/// Deterministic bounded summary grouping recurring `Observed` weaknesses by
+/// [`FailureClass`] and twin locations with explicit causal parent `EventId`s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct WeaknessCluster {
+    /// Deterministic identifier naming this weakness cluster.
+    pub cluster_id: RuleId,
+    /// Root [`FailureClass`] shared by observations in this cluster.
+    pub failure_class: FailureClass,
+    /// Dominant [`SignalSource`] that produced observations in this cluster.
+    pub primary_source: SignalSource,
+    /// Highest governing [`WorkStratum`] across clustered observations.
+    pub stratum: WorkStratum,
+    /// Weakest current detection [`PreventionLayer`] observed for this cluster.
+    pub current_layer: PreventionLayer,
+    /// Recommended stronger [`PreventionLayer`] along the prevention ladder.
+    pub recommended_layer: PreventionLayer,
+    /// Number of recurring observations grouped into this cluster (`>= 1`).
+    pub recurrence_count: u16,
+    /// Bounded union of twin affected workspace crates across observations.
+    pub affected_crates: AffectedCrates,
+    /// Bounded union of linked Gherkin requirement tags across observations.
+    pub linked_tags: LinkedTags,
+    /// Explicit causal parent `EventId`s linking this cluster to raw logged observations.
+    pub causal_parents: CausalParents,
+    /// Representative bounded summary from the earliest observation in this cluster.
+    pub sample_summary: SignalSummary,
+    /// Optional representative reproducible witness from clustered observations.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub representative_witness: Option<ReproWitness>,
+}
+
+/// Inspectable event-linked alignment evidence justifying a proposal's rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct AlignmentEvidence {
+    /// Active preference [`RuleId`]s matched by this cluster's stratum, crates, tags, or topic.
+    pub matched_preference_rules: Vec<RuleId>,
+    /// Number of recurring observations backing this proposal.
+    pub recurrence_count: u16,
+    /// Current detection [`PreventionLayer`].
+    pub current_layer: PreventionLayer,
+    /// Recommended stronger target [`PreventionLayer`].
+    pub target_layer: PreventionLayer,
+    /// Strength gain along the prevention ladder (`0..=4`).
+    pub layer_gain: u8,
+    /// Highest governing [`WorkStratum`].
+    pub stratum: WorkStratum,
+    /// Whether a clean historical backtest witness accompanies this cluster.
+    pub has_clean_backtest: bool,
+    /// Explicit causal parent `EventId`s linking this evidence to admitted observations.
+    pub causal_parents: CausalParents,
+    /// Deterministic alignment score derived via [`check_alignment_score`].
+    pub score: u32,
+}
+
+/// Ranked prevention-ladder promotion proposal emitted in [`SignalLane::AlignmentRanked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct PromotionProposal {
+    /// Deterministic cluster identifier backing this proposal.
+    pub cluster_id: RuleId,
+    /// Root [`FailureClass`] addressed by this proposal.
+    pub failure_class: FailureClass,
+    /// Dominant automated [`SignalSource`] from the backing observations.
+    pub source: SignalSource,
+    /// Explicit lane tag (always [`SignalLane::AlignmentRanked`]).
+    pub lane: SignalLane,
+    /// Validated `symbiote-babl` [`ProposalPayload`] ready for causal admission.
+    pub proposal: ProposalPayload,
+    /// Governing [`WorkStratum`].
+    pub stratum: WorkStratum,
+    /// Bounded union of twin affected crates.
+    pub affected_crates: AffectedCrates,
+    /// Bounded union of linked requirement tags.
+    pub linked_tags: LinkedTags,
+    /// Inspectable event-linked alignment score breakdown.
+    pub evidence: AlignmentEvidence,
+    /// Optional paired mutation-gated compaction/retirement proposal when a weaker rule is superseded.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub paired_compaction: Option<CompactionProposal>,
+}
+
+impl PromotionProposal {
+    /// Materialize this promotion proposal into a validated `ClaimStatus::Proposed` [`SignalEvent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SignalEventError`] if cross-field signal validation fails.
+    pub fn to_signal_event(&self, commit_oid: GitOid) -> Result<SignalEvent, SignalEventError> {
+        SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: self.source,
+            stratum: self.stratum,
+            status: ClaimStatus::Proposed,
+            commit_oid,
+            affected_crates: self.affected_crates.clone(),
+            linked_tags: self.linked_tags.clone(),
+            causal_parents: self.evidence.causal_parents.clone(),
+            body: SignalBody::Proposal(self.proposal.clone()),
+        })
+    }
+}
+
+/// Non-suppressed dissenting signal emitted strictly in [`SignalLane::OrthogonalChallenge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct OrthogonalChallenge {
+    /// Admitted causal [`EventId`] of the dissenting signal.
+    pub event_id: EventId,
+    /// Explicit lane tag (always [`SignalLane::OrthogonalChallenge`]).
+    pub lane: SignalLane,
+    /// Reason this signal entered the orthogonal challenge lane.
+    pub kind: OrthogonalChallengeKind,
+    /// Original [`SignalSource`] of the dissenting signal.
+    pub source: SignalSource,
+    /// Governing [`WorkStratum`].
+    pub stratum: WorkStratum,
+    /// Effective [`ClaimStatus`] after applying subsequent human rulings in the log.
+    pub effective_status: ClaimStatus,
+    /// Affected workspace crates carried by the signal.
+    pub affected_crates: AffectedCrates,
+    /// Linked Gherkin requirement tags carried by the signal.
+    pub linked_tags: LinkedTags,
+    /// Bounded single-line summary of the orthogonal challenge.
+    pub summary: SignalSummary,
+    /// Optional competing-preference tension payload.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub tension: Option<crate::event::PreferenceTension>,
+    /// Optional disconfirming simulation or mutation witness.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub witness: Option<ReproWitness>,
+}
+
+/// Deterministic analysis report returned by [`analyze_signal_log`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct PromotionReport {
+    /// Total admitted events scanned from the [`SignalLog`].
+    pub total_events: usize,
+    /// Deterministic weakness clusters grouped by [`FailureClass`] and twin locations.
+    pub clusters: Vec<WeaknessCluster>,
+    /// Preference rules after replaying tensions and human rulings from the log.
+    pub preferences: Vec<PreferenceRule>,
+    /// Cross-preference alignment findings over the resolved preference union.
+    pub alignment_findings: Vec<PreferenceAlignmentFinding>,
+    /// Mutation-gated compaction and retirement proposals over superseded rules.
+    pub compaction_proposals: Vec<CompactionProposal>,
+    /// Dedicated non-suppressed Orthogonal Challenges lane.
+    pub orthogonal_challenges: Vec<OrthogonalChallenge>,
+}
+
+/// Complete promotion and compaction plan returned by [`plan_promotions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct PromotionPlan {
+    /// Alignment-ranked promotion proposals in [`SignalLane::AlignmentRanked`].
+    pub proposals: Vec<PromotionProposal>,
+    /// Dedicated non-suppressed Orthogonal Challenges in [`SignalLane::OrthogonalChallenge`].
+    pub orthogonal_challenges: Vec<OrthogonalChallenge>,
+    /// Standalone cross-preference compaction and retirement proposals.
+    pub compaction_proposals: Vec<CompactionProposal>,
+    /// Cross-preference alignment findings over the resolved preference union.
+    pub alignment_findings: Vec<PreferenceAlignmentFinding>,
+    /// Resolved preference rules reflecting active, contested, superseded, and retired states.
+    pub preferences: Vec<PreferenceRule>,
+}
+
+/// Input parameters for applying a human ruling into a causal [`SignalLog`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RulingRequest {
+    /// Fresh causal [`EventId`] allocated for the emitted `HumanRuling` signal.
+    pub event_id: EventId,
+    /// Existing parent [`EventId`] in the [`SignalLog`] being ruled on.
+    pub target_event: EventId,
+    /// Explicit [`HumanVerdict`] selected by the repository owner.
+    pub verdict: HumanVerdict,
+    /// Exact Git commit OID linked to this human ruling.
+    pub commit_oid: GitOid,
+    /// Bounded human rationale explaining the ruling.
+    pub rationale: RationaleText,
+    /// Optional resolved [`TradeOffCaseStudy`] recorded alongside the ruling.
+    pub trade_off: Option<TradeOffCaseStudy>,
+    /// Optional older [`RuleId`] transitioned to `Superseded` or `Retired` by an accepted ruling.
+    pub supersedes_rule: Option<RuleId>,
+    /// Optional [`MutationExitCheck`] gating retirement acceptance fail-closed.
+    pub retirement_gate: Option<MutationExitCheck>,
+}
+
+/// Validated outcome produced by [`apply_human_ruling`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RulingOutcome {
+    /// Admitted causal [`EventId`] of the recorded human ruling.
+    pub accepted_event_id: EventId,
+    /// Causal parent [`EventId`] that was ruled on.
+    pub target_event: EventId,
+    /// Effective [`ClaimStatus`] of `target_event` immediately before this ruling.
+    pub prior_status: ClaimStatus,
+    /// Resulting [`ClaimStatus`] produced by this ruling.
+    pub resulting_status: ClaimStatus,
+    /// Applied [`HumanVerdict`].
+    pub verdict: HumanVerdict,
+    /// Preference rules whose [`PreferenceStatus`] transitioned during this ruling.
+    pub transitioned_rules: Vec<(RuleId, PreferenceStatus)>,
+    /// Verified [`RetirementGateStatus`] when a [`MutationExitCheck`] accompanied the ruling.
+    pub retirement_gate_status: Option<RetirementGateStatus>,
+    /// Admitted `HumanRuling` [`SignalEvent`].
+    pub event: SignalEvent,
+}
+
+/// Fail-closed error returned by [`apply_human_ruling`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RulingError {
+    /// The referenced `target_event` does not exist in the [`SignalLog`].
+    #[error("unknown target event `{target}` in signal log")]
+    UnknownTargetEvent {
+        /// Missing parent [`EventId`].
+        target: EventId,
+    },
+    /// The requested [`HumanVerdict`] violates [`ClaimStatus`] transition laws.
+    #[error("illegal claim transition on `{target}`: `{from}` -> `{to}`")]
+    InvalidClaimTransition {
+        /// Target parent [`EventId`].
+        target: EventId,
+        /// Effective status before the ruling.
+        from: ClaimStatus,
+        /// Disallowed target status.
+        to: ClaimStatus,
+    },
+    /// Retirement acceptance was blocked because the [`MutationExitCheck`] was not satisfied.
+    #[error("retirement gate unsatisfied: `{status}`")]
+    RetirementGateUnsatisfied {
+        /// Failing [`RetirementGateStatus`].
+        status: RetirementGateStatus,
+    },
+    /// A superseded or retired rule could not legally transition from its current [`PreferenceStatus`].
+    #[error("illegal preference transition on `{rule_id}`: `{from}` -> `{to}`")]
+    InvalidPreferenceTransition {
+        /// Preference rule identifier.
+        rule_id: RuleId,
+        /// Current preference status.
+        from: PreferenceStatus,
+        /// Disallowed target preference status.
+        to: PreferenceStatus,
+    },
+    /// Causal admission into [`SignalLog`] refused the ruling.
+    #[error("signal log refused human ruling: {refusal:?}")]
+    AdmissionRefused {
+        /// Underlying causal admission refusal.
+        refusal: Refusal<SignalAdmissionError>,
+    },
+}
+
+/// Compute the effective [`ClaimStatus`] of `target_id` after applying all
+/// admitted `HumanRuling` signals targeting it in `log`.
+#[must_use]
+pub fn effective_claim_status(log: &SignalLog, target_id: EventId) -> Option<ClaimStatus> {
+    let base = log.get(target_id)?.payload().status();
+    Some(effective_status_from_base(log, target_id, base))
+}
+
+fn effective_status_from_base(
+    log: &SignalLog,
+    target_id: EventId,
+    mut current: ClaimStatus,
+) -> ClaimStatus {
+    for accepted in log.accepted() {
+        if let SignalBody::HumanRuling(ruling) = accepted.payload().body()
+            && ruling.target_event == target_id
+        {
+            current = accepted.payload().status();
+        }
+    }
+    current
+}
+
+const REPR_KEYWORDS: &[&str] = &["unsafe", "unrepresentable", "parse rejection", "invalid state"];
+const BOUNDARY_KEYWORDS: &[&str] = &["soft limit", "soft-limit", "boundary", "proof", "invariant"];
+const STATIC_KEYWORDS: &[&str] = &["clippy", "lint", "unpinned", "python"];
+
+fn contains_any_keyword(haystack: &str, keywords: &[&str]) -> bool {
+    keywords.iter().any(|kw| haystack.contains(kw))
+}
+
+/// Deterministically classify an observation [`SignalEvent`] into its root [`FailureClass`].
+#[must_use]
+pub fn classify_observation_failure_class(event: &SignalEvent) -> FailureClass {
+    let (summary_lower, hint) = match event.body() {
+        SignalBody::Observation(obs) => {
+            (obs.summary.as_str().to_ascii_lowercase(), obs.target_layer)
+        }
+        SignalBody::Proposal(prop) => {
+            (prop.summary().as_str().to_ascii_lowercase(), Some(prop.target_layer()))
+        }
+        SignalBody::PreferenceTension(_) | SignalBody::HumanRuling(_) => {
+            return FailureClass::ProcessGuidanceGap;
+        }
+    };
+
+    if contains_any_keyword(&summary_lower, REPR_KEYWORDS) {
+        return FailureClass::InvalidStateRepresentation;
+    }
+    if event.source() == SignalSource::SoftLimit
+        || contains_any_keyword(&summary_lower, BOUNDARY_KEYWORDS)
+    {
+        return FailureClass::BoundaryInvariantViolation;
+    }
+    if event.source() == SignalSource::StaticVerify
+        || contains_any_keyword(&summary_lower, STATIC_KEYWORDS)
+    {
+        return FailureClass::StaticPolicyViolation;
+    }
+    if matches!(
+        event.source(),
+        SignalSource::DstSweep
+            | SignalSource::DstCov
+            | SignalSource::DstMutants
+            | SignalSource::RunPlanTelemetry
+    ) {
+        return FailureClass::OracleOrCoverageGap;
+    }
+    match hint {
+        Some(PreventionLayer::TypeShape) => FailureClass::InvalidStateRepresentation,
+        Some(PreventionLayer::BoundaryProof) => FailureClass::BoundaryInvariantViolation,
+        Some(PreventionLayer::DeterministicTool) => FailureClass::StaticPolicyViolation,
+        Some(PreventionLayer::Evaluation) => FailureClass::OracleOrCoverageGap,
+        Some(PreventionLayer::Guidance) | None => FailureClass::ProcessGuidanceGap,
+    }
+}
+
+const fn source_detection_layer(source: SignalSource) -> PreventionLayer {
+    match source {
+        SignalSource::StaticVerify => PreventionLayer::DeterministicTool,
+        SignalSource::DstSweep
+        | SignalSource::DstCov
+        | SignalSource::DstMutants
+        | SignalSource::SoftLimit
+        | SignalSource::RunPlanTelemetry => PreventionLayer::Evaluation,
+        SignalSource::CrossReview
+        | SignalSource::CleanRoomRebuildDrill
+        | SignalSource::HumanRuling => PreventionLayer::Guidance,
+    }
+}
+
+const fn has_disconfirming_witness(body: &SignalBody) -> bool {
+    match body {
+        SignalBody::Observation(obs) => matches!(
+            obs.witness,
+            Some(ReproWitness::DstSeed { .. } | ReproWitness::SurvivingMutant { .. })
+        ),
+        SignalBody::Proposal(_) | SignalBody::PreferenceTension(_) | SignalBody::HumanRuling(_) => {
+            false
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ClusterKey {
+    failure_class: FailureClass,
+    anchor: String,
+}
+
+fn cluster_key_for(event: &SignalEvent, failure_class: FailureClass) -> ClusterKey {
+    let anchor = if let Some(first_tag) = event.linked_tags().as_slice().iter().min() {
+        format!("tag:{first_tag}")
+    } else if let Some(first_crate) = event.affected_crates().as_slice().iter().min() {
+        format!("crate:{}", first_crate.as_str())
+    } else {
+        String::from("workspace")
+    };
+    ClusterKey { failure_class, anchor }
+}
+
+struct ClusterAccumulator {
+    failure_class: FailureClass,
+    anchor: String,
+    primary_source: SignalSource,
+    stratum: WorkStratum,
+    current_layer: PreventionLayer,
+    strongest_hint: Option<PreventionLayer>,
+    recurrence_count: u16,
+    crates: BTreeSet<CrateName>,
+    tags: BTreeSet<RequirementTag>,
+    parents: BTreeSet<EventId>,
+    sample_summary: SignalSummary,
+    witness: Option<ReproWitness>,
+}
+
+fn build_clusters(log: &SignalLog) -> Vec<WeaknessCluster> {
+    let mut map: BTreeMap<ClusterKey, ClusterAccumulator> = BTreeMap::new();
+
+    for accepted in log.accepted() {
+        let event = accepted.payload();
+        let SignalBody::Observation(obs) = event.body() else {
+            continue;
+        };
+        let effective = effective_claim_status(log, accepted.id()).unwrap_or(event.status());
+        if effective.is_terminal() {
+            continue;
+        }
+        let failure_class = classify_observation_failure_class(event);
+        let key = cluster_key_for(event, failure_class);
+        let det_layer = source_detection_layer(event.source());
+
+        let acc = map.entry(key).or_insert_with(|| ClusterAccumulator {
+            failure_class,
+            anchor: cluster_key_for(event, failure_class).anchor,
+            primary_source: event.source(),
+            stratum: event.stratum(),
+            current_layer: det_layer,
+            strongest_hint: obs.target_layer,
+            recurrence_count: 0,
+            crates: BTreeSet::new(),
+            tags: BTreeSet::new(),
+            parents: BTreeSet::new(),
+            sample_summary: obs.summary.clone(),
+            witness: obs.witness.clone(),
+        });
+
+        acc.recurrence_count = acc.recurrence_count.saturating_add(1);
+        if event.stratum().rank() > acc.stratum.rank() {
+            acc.stratum = event.stratum();
+        }
+        if det_layer.strength_rank() < acc.current_layer.strength_rank() {
+            acc.current_layer = det_layer;
+        }
+        if let Some(hint) = obs.target_layer {
+            acc.strongest_hint = Some(
+                acc.strongest_hint.map_or(hint, |prev| check_route_prevention_layer(prev, hint)),
+            );
+        }
+        if acc.witness.is_none() && obs.witness.is_some() {
+            acc.witness.clone_from(&obs.witness);
+        }
+        for krate in event.affected_crates().as_slice() {
+            let _ = acc.crates.insert(krate.clone());
+        }
+        for tag in event.linked_tags().as_slice() {
+            let _ = acc.tags.insert(tag.clone());
+        }
+        let _ = acc.parents.insert(accepted.id());
+    }
+
+    let mut clusters: Vec<WeaknessCluster> = map
+        .into_values()
+        .filter_map(|acc| {
+            let class_target = check_failure_class_target_layer(acc.failure_class);
+            let mut recommended = check_route_prevention_layer(acc.current_layer, class_target);
+            if let Some(hint) = acc.strongest_hint {
+                recommended = check_route_prevention_layer(recommended, hint);
+            }
+            if acc.recurrence_count >= 2 && recommended == acc.current_layer {
+                recommended = check_promote_one_layer(recommended);
+            }
+
+            let crate_vec: Vec<CrateName> =
+                acc.crates.into_iter().take(MAX_AFFECTED_CRATES).collect();
+            let tag_vec: Vec<RequirementTag> = acc.tags.into_iter().take(MAX_LINKED_TAGS).collect();
+            let parent_vec: Vec<EventId> =
+                acc.parents.into_iter().take(MAX_CAUSAL_PARENTS).collect();
+            let affected_crates = AffectedCrates::try_new(crate_vec).unwrap_or_default();
+            let linked_tags = LinkedTags::try_new(tag_vec).unwrap_or_default();
+            let causal_parents = CausalParents::try_new(parent_vec).unwrap_or_default();
+            let cluster_id = bounded_rule_id(
+                &format!("cluster:{}:{}", acc.failure_class.as_str(), acc.anchor),
+                "cluster:weakness",
+            );
+
+            cluster_id.map(|cluster_id| WeaknessCluster {
+                cluster_id,
+                failure_class: acc.failure_class,
+                primary_source: acc.primary_source,
+                stratum: acc.stratum,
+                current_layer: acc.current_layer,
+                recommended_layer: recommended,
+                recurrence_count: acc.recurrence_count,
+                affected_crates,
+                linked_tags,
+                causal_parents,
+                sample_summary: acc.sample_summary,
+                representative_witness: acc.witness,
+            })
+        })
+        .collect();
+
+    clusters.sort_by_key(|c| {
+        (
+            Reverse(c.recurrence_count),
+            Reverse(c.recommended_layer.strength_rank()),
+            Reverse(c.stratum.rank()),
+            c.cluster_id.clone(),
+        )
+    });
+    clusters
+}
+
+fn challenge_summary(accepted: &Accepted<SignalEvent>) -> Option<SignalSummary> {
+    match accepted.payload().body() {
+        SignalBody::Observation(obs) => Some(obs.summary.clone()),
+        SignalBody::Proposal(prop) => Some(prop.summary().clone()),
+        SignalBody::PreferenceTension(tension) => bounded_summary(&format!(
+            "Contested preference tension `{}` vs `{}` at {}",
+            tension.first_rule().as_str(),
+            tension.second_rule().as_str(),
+            tension.stratum().as_str(),
+        )),
+        SignalBody::HumanRuling(ruling) => bounded_summary(&format!(
+            "Contested human ruling on `{}`: {}",
+            ruling.target_event,
+            ruling.rationale.as_str(),
+        )),
+    }
+}
+
+fn extract_orthogonal_challenges(log: &SignalLog) -> Vec<OrthogonalChallenge> {
+    let mut challenges = Vec::new();
+    for accepted in log.accepted() {
+        let event = accepted.payload();
+        let effective = effective_claim_status(log, accepted.id()).unwrap_or(event.status());
+        let disconfirming = has_disconfirming_witness(event.body());
+        let Some(kind) = check_orthogonal_challenge_kind(
+            event.source(),
+            effective,
+            event.body().kind(),
+            disconfirming,
+        ) else {
+            continue;
+        };
+        let lane = check_challenge_lane(Some(kind), 0);
+        let tension = match event.body() {
+            SignalBody::PreferenceTension(t) => Some(t.clone()),
+            SignalBody::Observation(_) | SignalBody::Proposal(_) | SignalBody::HumanRuling(_) => {
+                None
+            }
+        };
+        let witness = match event.body() {
+            SignalBody::Observation(obs) => obs.witness.clone(),
+            SignalBody::Proposal(prop) => prop.witness().cloned(),
+            SignalBody::PreferenceTension(_) | SignalBody::HumanRuling(_) => None,
+        };
+        challenges.extend(challenge_summary(accepted).map(|summary| OrthogonalChallenge {
+            event_id: accepted.id(),
+            lane,
+            kind,
+            source: event.source(),
+            stratum: event.stratum(),
+            effective_status: effective,
+            affected_crates: event.affected_crates().clone(),
+            linked_tags: event.linked_tags().clone(),
+            summary,
+            tension,
+            witness,
+        }));
+    }
+
+    challenges.sort_by_key(|c| {
+        (c.effective_status.is_terminal(), c.kind, Reverse(c.stratum.rank()), c.event_id)
+    });
+    challenges
+}
+
+/// Analyze `log` and `preferences` deterministically, producing weakness clusters,
+/// resolved preference states, cross-preference alignment findings, compaction
+/// proposals, and the separate non-suppressed Orthogonal Challenges lane.
+#[must_use]
+pub fn analyze_signal_log(log: &SignalLog, preferences: &[PreferenceRule]) -> PromotionReport {
+    let resolved_preferences = resolve_preference_states(preferences, log);
+    let clusters = build_clusters(log);
+    let (alignment_findings, compaction_proposals) =
+        check_cross_preference_alignment(&resolved_preferences, log);
+    let orthogonal_challenges = extract_orthogonal_challenges(log);
+
+    PromotionReport {
+        total_events: log.len(),
+        clusters,
+        preferences: resolved_preferences,
+        alignment_findings,
+        compaction_proposals,
+        orthogonal_challenges,
+    }
+}
+
+fn matching_active_preferences(
+    cluster: &WeaknessCluster,
+    preferences: &[PreferenceRule],
+) -> Vec<RuleId> {
+    let mut matched = BTreeSet::new();
+    for rule in preferences {
+        if !rule.status.is_active() {
+            continue;
+        }
+        let crate_match = !rule.affected_crates.is_empty()
+            && rule.affected_crates.as_slice().iter().any(|c| cluster.affected_crates.contains(c));
+        let tag_match = !rule.linked_tags.is_empty()
+            && rule.linked_tags.as_slice().iter().any(|t| cluster.linked_tags.contains(t));
+        let topic_match = rule.topic.as_str() == cluster.failure_class.as_str();
+        let stratum_match = rule.stratum == cluster.stratum && rule.affected_crates.is_empty();
+        if crate_match || tag_match || topic_match || stratum_match {
+            let _ = matched.insert(rule.rule_id.clone());
+        }
+    }
+    matched.into_iter().collect()
+}
+
+fn find_paired_compaction(
+    cluster: &WeaknessCluster,
+    preferences: &[PreferenceRule],
+    compactions: &[CompactionProposal],
+) -> Option<CompactionProposal> {
+    for compaction in compactions {
+        if compaction.replacement_layer == cluster.recommended_layer
+            && compaction.retired_layer == cluster.current_layer
+        {
+            return Some(compaction.clone());
+        }
+    }
+    // Synthesize a paired compaction proposal whenever an active preference rule
+    // governs this cluster's failure class at a strictly weaker prevention layer.
+    for rule in preferences {
+        if rule.status.is_active()
+            && rule.topic.as_str() == cluster.failure_class.as_str()
+            && cluster.recommended_layer.is_stronger_than(rule.layer)
+        {
+            let check = MutationExitCheck {
+                replacement_layer: cluster.recommended_layer,
+                retired_layer: rule.layer,
+                mutants_tested: 0,
+                mutants_killed: 0,
+                witness: cluster.representative_witness.clone(),
+            };
+            let gate_status = check.gate_status();
+            let proposal_id = bounded_rule_id(
+                &format!(
+                    "compact:{}:retires:{}",
+                    cluster.cluster_id.as_str(),
+                    rule.rule_id.as_str()
+                ),
+                "compact:cluster",
+            );
+            let summary = bounded_summary(&format!(
+                "Retire `{}` ({}) once `{}` ({}) passes mutation exit checks",
+                rule.rule_id.as_str(),
+                rule.layer.as_str(),
+                cluster.cluster_id.as_str(),
+                cluster.recommended_layer.as_str(),
+            ));
+            let rationale = bounded_rationale(&format!(
+                "Cluster `{}` promotes `{}` from `{}` to `{}`; retiring `{}` requires verified mutation exit evidence (`{}`).",
+                cluster.cluster_id.as_str(),
+                cluster.failure_class.as_str(),
+                rule.layer.as_str(),
+                cluster.recommended_layer.as_str(),
+                rule.rule_id.as_str(),
+                gate_status.as_str(),
+            ));
+            return proposal_id.zip(summary).zip(rationale).map(
+                |((proposal_id, summary), rationale)| CompactionProposal {
+                    proposal_id,
+                    superseding_rule: cluster.cluster_id.clone(),
+                    retiring_rule: rule.rule_id.clone(),
+                    replacement_layer: cluster.recommended_layer,
+                    retired_layer: rule.layer,
+                    stratum: cluster.stratum,
+                    gate_status,
+                    mutation_exit_check: check,
+                    causal_parents: cluster.causal_parents.clone(),
+                    summary,
+                    rationale,
+                },
+            );
+        }
+    }
+    None
+}
+
+fn build_promotion_proposal(
+    cluster: &WeaknessCluster,
+    report: &PromotionReport,
+) -> Option<PromotionProposal> {
+    let matched = matching_active_preferences(cluster, &report.preferences);
+    let matched_count = u16::try_from(matched.len()).unwrap_or(u16::MAX);
+    let layer_gain = check_layer_gain(cluster.current_layer, cluster.recommended_layer);
+    let has_clean_backtest =
+        cluster.representative_witness.as_ref().is_some_and(ReproWitness::is_clean_backtest_catch);
+    let score = check_alignment_score(
+        cluster.recurrence_count,
+        matched_count,
+        layer_gain,
+        cluster.stratum,
+        has_clean_backtest,
+    );
+    let rule_id =
+        bounded_rule_id(&format!("promote:{}", cluster.cluster_id.as_str()), "promote:rule");
+    let summary = bounded_summary(&format!(
+        "Promote `{}` ({}x) from `{}` to `{}`: {}",
+        cluster.failure_class.as_str(),
+        cluster.recurrence_count,
+        cluster.current_layer.as_str(),
+        cluster.recommended_layer.as_str(),
+        cluster.sample_summary.as_str(),
+    ));
+    let rationale = bounded_rationale(&format!(
+        "Cluster `{}` recurred {} time(s) at `{}` with {} active preference match(es) (score={score}); promote to `{}`.",
+        cluster.cluster_id.as_str(),
+        cluster.recurrence_count,
+        cluster.current_layer.as_str(),
+        matched_count,
+        cluster.recommended_layer.as_str(),
+    ));
+    let supersedes_layer = if cluster.recommended_layer.is_stronger_than(cluster.current_layer) {
+        Some(cluster.current_layer)
+    } else {
+        None
+    };
+    let payload =
+        rule_id.zip(summary).zip(rationale).and_then(|((rule_id, summary), rationale)| {
+            ProposalPayload::try_new(
+                rule_id,
+                cluster.recommended_layer,
+                supersedes_layer,
+                summary,
+                rationale,
+                cluster.representative_witness.clone(),
+            )
+            .ok()
+        });
+    payload.map(|payload| {
+        let paired_compaction =
+            find_paired_compaction(cluster, &report.preferences, &report.compaction_proposals);
+        let evidence = AlignmentEvidence {
+            matched_preference_rules: matched,
+            recurrence_count: cluster.recurrence_count,
+            current_layer: cluster.current_layer,
+            target_layer: cluster.recommended_layer,
+            layer_gain,
+            stratum: cluster.stratum,
+            has_clean_backtest,
+            causal_parents: cluster.causal_parents.clone(),
+            score,
+        };
+        PromotionProposal {
+            cluster_id: cluster.cluster_id.clone(),
+            failure_class: cluster.failure_class,
+            source: cluster.primary_source,
+            lane: check_challenge_lane(None, score),
+            proposal: payload,
+            stratum: cluster.stratum,
+            affected_crates: cluster.affected_crates.clone(),
+            linked_tags: cluster.linked_tags.clone(),
+            evidence,
+            paired_compaction,
+        }
+    })
+}
+
+/// Synthesize alignment-ranked [`PromotionProposal`]s, paired compaction proposals,
+/// and the separate non-suppressed [`OrthogonalChallenge`] lane from `log` and `preferences`.
+#[must_use]
+pub fn plan_promotions(log: &SignalLog, preferences: &[PreferenceRule]) -> PromotionPlan {
+    let report = analyze_signal_log(log, preferences);
+    let mut proposals: Vec<PromotionProposal> = report
+        .clusters
+        .iter()
+        .filter_map(|cluster| build_promotion_proposal(cluster, &report))
+        .collect();
+
+    proposals.sort_by_key(|p| {
+        (
+            Reverse(p.evidence.score),
+            Reverse(p.proposal.target_layer().strength_rank()),
+            p.cluster_id.clone(),
+        )
+    });
+
+    PromotionPlan {
+        proposals,
+        orthogonal_challenges: report.orthogonal_challenges,
+        compaction_proposals: report.compaction_proposals,
+        alignment_findings: report.alignment_findings,
+        preferences: report.preferences,
+    }
+}
+
+type PlannedPreferenceTransitions = (Vec<(usize, RuleId, PreferenceStatus)>, String);
+
+fn plan_preference_transitions(
+    preferences: &[PreferenceRule],
+    request: &RulingRequest,
+    retirement_gate_status: Option<RetirementGateStatus>,
+) -> Result<PlannedPreferenceTransitions, RulingError> {
+    let mut planned: BTreeMap<usize, (RuleId, PreferenceStatus)> = BTreeMap::new();
+    if let Some(study) = &request.trade_off {
+        for (idx, rule) in preferences.iter().enumerate() {
+            if &rule.rule_id == study.yielding_rule() {
+                if !check_preference_transition(rule.status, PreferenceStatus::Superseded) {
+                    return Err(RulingError::InvalidPreferenceTransition {
+                        rule_id: rule.rule_id.clone(),
+                        from: rule.status,
+                        to: PreferenceStatus::Superseded,
+                    });
+                }
+                drop(planned.insert(idx, (rule.rule_id.clone(), PreferenceStatus::Superseded)));
+            } else if &rule.rule_id == study.winning_rule()
+                && rule.status == PreferenceStatus::Contested
+            {
+                drop(planned.insert(idx, (rule.rule_id.clone(), PreferenceStatus::Active)));
+            }
+        }
+    }
+
+    let mut rationale_text = String::from(request.rationale.as_str());
+    if let Some(ref sup_rule) = request.supersedes_rule
+        && matches!(request.verdict, HumanVerdict::Accepted | HumanVerdict::Modified)
+    {
+        let next_pref_status =
+            if retirement_gate_status.is_some_and(RetirementGateStatus::is_satisfied) {
+                PreferenceStatus::Retired
+            } else {
+                PreferenceStatus::Superseded
+            };
+        for (idx, rule) in preferences.iter().enumerate() {
+            if &rule.rule_id == sup_rule {
+                if !check_preference_transition(rule.status, next_pref_status) {
+                    return Err(RulingError::InvalidPreferenceTransition {
+                        rule_id: rule.rule_id.clone(),
+                        from: rule.status,
+                        to: next_pref_status,
+                    });
+                }
+                let _ =
+                    planned.entry(idx).or_insert_with(|| (rule.rule_id.clone(), next_pref_status));
+            }
+        }
+        let marker = if next_pref_status == PreferenceStatus::Retired {
+            format!(" [retires={}]", sup_rule.as_str())
+        } else {
+            format!(" [supersedes={}]", sup_rule.as_str())
+        };
+        rationale_text.push_str(&marker);
+    }
+
+    let transitions = planned.into_iter().map(|(idx, (id, status))| (idx, id, status)).collect();
+    Ok((transitions, rationale_text))
+}
+
+/// Apply an explicit human ruling into `log`, validating causal parent linkage,
+/// [`ClaimStatus`] transitions, optional [`MutationExitCheck`] retirement gates,
+/// and [`PreferenceStatus`] transitions atomically (fail-closed before mutation).
+///
+/// # Errors
+///
+/// Returns [`RulingError`] without mutating `log` or `preferences` when any
+/// parent lookup, lifecycle transition, retirement gate, or admission check fails.
+pub fn apply_human_ruling(
+    log: &mut SignalLog,
+    preferences: &mut [PreferenceRule],
+    request: RulingRequest,
+) -> Result<RulingOutcome, RulingError> {
+    let target = log
+        .get(request.target_event)
+        .ok_or(RulingError::UnknownTargetEvent { target: request.target_event })?;
+    let target_stratum = target.payload().stratum();
+    let target_crates = target.payload().affected_crates().clone();
+    let target_tags = target.payload().linked_tags().clone();
+    let prior_status =
+        effective_status_from_base(log, request.target_event, target.payload().status());
+    let resulting_status = check_human_verdict_status(request.verdict);
+    if !check_claim_transition(prior_status, resulting_status) {
+        return Err(RulingError::InvalidClaimTransition {
+            target: request.target_event,
+            from: prior_status,
+            to: resulting_status,
+        });
+    }
+
+    let retirement_gate_status =
+        request.retirement_gate.as_ref().map(MutationExitCheck::gate_status);
+    if matches!(request.verdict, HumanVerdict::Accepted | HumanVerdict::Modified)
+        && let Some(gate_status) = retirement_gate_status
+        && !gate_status.is_satisfied()
+    {
+        return Err(RulingError::RetirementGateUnsatisfied { status: gate_status });
+    }
+
+    let (planned_rule_transitions, rationale_text) =
+        plan_preference_transitions(preferences, &request, retirement_gate_status)?;
+
+    let rationale = bounded_rationale(&rationale_text).unwrap_or(request.rationale);
+    let event = SignalEvent::from_human_ruling(
+        target_stratum,
+        request.commit_oid,
+        target_crates,
+        target_tags,
+        HumanRulingPayload {
+            target_event: request.target_event,
+            verdict: request.verdict,
+            rationale,
+            trade_off: request.trade_off,
+        },
+    );
+    let accepted = log
+        .admit(request.event_id, event.clone())
+        .map_err(|refusal| RulingError::AdmissionRefused { refusal })?;
+
+    let mut transitioned_rules = Vec::with_capacity(planned_rule_transitions.len());
+    for (idx, rule_id, next_status) in planned_rule_transitions {
+        preferences[idx].status = next_status;
+        transitioned_rules.push((rule_id, next_status));
+    }
+
+    Ok(RulingOutcome {
+        accepted_event_id: accepted.id(),
+        target_event: request.target_event,
+        prior_status,
+        resulting_status,
+        verdict: request.verdict,
+        transitioned_rules,
+        retirement_gate_status,
+        event,
+    })
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/engine.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/engine.rs"]
+mod proptests;

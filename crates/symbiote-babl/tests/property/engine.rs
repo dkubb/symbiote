@@ -1,0 +1,587 @@
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use proptest::prelude::*;
+use symbiote_event_log::EventId;
+
+use super::{
+    FailureClass, OrthogonalChallengeKind, RulingError, RulingRequest, SignalLane,
+    analyze_signal_log, apply_human_ruling, classify_observation_failure_class,
+    effective_claim_status, plan_promotions,
+};
+use crate::domain::{
+    ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MutantSpec, PreventionLayer,
+    RationaleText, RequirementTag, RuleId, SignalSource, SignalSummary, WorkStratum,
+};
+use crate::event::{
+    AffectedCrates, CausalParents, LinkedTags, ObservationPayload, PreferenceTension,
+    ProposalPayload, ReproWitness, SignalBody, SignalEvent, SignalEventParams, TradeOffCaseStudy,
+};
+use crate::log::SignalLog;
+use crate::preference::{MutationExitCheck, PreferenceRule, PreferenceStatus};
+
+fn oid() -> Result<GitOid, TestCaseError> {
+    GitOid::try_new("c".repeat(40)).map_err(|e| TestCaseError::fail(format!("{e:?}")))
+}
+
+proptest! {
+    #[test]
+    fn failure_class_and_lane_closed_sets_round_trip(
+        class in prop::sample::select(FailureClass::members()),
+        lane in prop::sample::select(SignalLane::members()),
+        kind in prop::sample::select(OrthogonalChallengeKind::members()),
+        src in prop::sample::select(SignalSource::members()),
+        hint in prop::option::of(prop::sample::select(PreventionLayer::members())),
+        msg_idx in 0usize..5,
+    ) {
+        prop_assert_eq!(FailureClass::parse(class.as_str()), Ok(class));
+        prop_assert_eq!(SignalLane::parse(lane.as_str()), Ok(lane));
+        prop_assert_eq!(OrthogonalChallengeKind::parse(kind.as_str()), Ok(kind));
+
+        let msgs = ["unsafe code", "soft limit hit", "clippy lint", "plain note", "invalid state"];
+        if src.allows_status(ClaimStatus::Observed) {
+            let sum = SignalSummary::try_new(String::from(msgs[msg_idx]))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: src,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Observed,
+                commit_oid: oid()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: sum,
+                    target_layer: hint,
+                    witness: None,
+                }),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let _ = classify_observation_failure_class(&ev);
+        }
+        // Cover every hint arm under a neutral CleanRoomRebuildDrill observation.
+        let neutral = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::CleanRoomRebuildDrill,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Observed,
+            commit_oid: oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Observation(ObservationPayload {
+                summary: SignalSummary::try_new(String::from("neutral drill note"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                target_layer: hint,
+                witness: None,
+            }),
+        })
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let _ = classify_observation_failure_class(&neutral);
+    }
+
+    #[test]
+    fn engine_never_regresses_layers_or_suppresses_orthogonal_challenges(
+        recurrence in 1u8..=3,
+        include_foreign in any::<bool>(),
+        include_tension in any::<bool>(),
+        include_dst_witness in any::<bool>(),
+        include_tag in any::<bool>(),
+        include_crate in any::<bool>(),
+        verdict in prop::sample::select(HumanVerdict::members()),
+        mutants_tested in 0u32..3,
+        mutants_killed in 0u32..3,
+    ) {
+        let mut log = SignalLog::with_defaults();
+        let mut seq = 1u64;
+        let krate = CrateName::try_new(String::from("symbiote-babl"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let tag = RequirementTag::parse("@BABL-14")
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+
+        let crates = if include_crate {
+            AffectedCrates::try_new(vec![krate.clone()]).unwrap_or_default()
+        } else {
+            AffectedCrates::empty()
+        };
+        let tags = if include_tag {
+            LinkedTags::try_new(vec![tag.clone()]).unwrap_or_default()
+        } else {
+            LinkedTags::empty()
+        };
+
+        for i in 0..recurrence {
+            let witness = if include_dst_witness && i == 1 {
+                Some(ReproWitness::DstSeed {
+                    seed: u64::from(i) + 1,
+                    scenario: tag.clone(),
+                    artifact_digest: None,
+                })
+            } else if !include_dst_witness && i == 1 {
+                let mutant = MutantSpec::try_new(String::from("src/lib.rs:1:1"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                Some(ReproWitness::SurvivingMutant {
+                    mutant,
+                    target_crate: krate.clone(),
+                    artifact_digest: None,
+                })
+            } else {
+                None
+            };
+            let src = if include_dst_witness {
+                match i {
+                    0 => SignalSource::StaticVerify,
+                    1 => SignalSource::DstSweep,
+                    _ => SignalSource::SoftLimit,
+                }
+            } else {
+                SignalSource::DstCov
+            };
+            let ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: src,
+                stratum: if i % 2 == 0 { WorkStratum::L1 } else { WorkStratum::L2 },
+                status: ClaimStatus::Observed,
+                commit_oid: oid()?,
+                affected_crates: crates.clone(),
+                linked_tags: tags.clone(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: SignalSummary::try_new(String::from(if include_dst_witness {
+                        "recurring boundary check"
+                    } else {
+                        "recurring plateau note"
+                    }))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    target_layer: if i == 0 || !include_dst_witness {
+                        None
+                    } else {
+                        Some(PreventionLayer::TypeShape)
+                    },
+                    witness,
+                }),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let id = EventId::try_new(1, seq)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(id, ev).is_ok());
+            seq += 1;
+        }
+
+        if include_foreign {
+            let foreign = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::CrossReview,
+                stratum: WorkStratum::L4,
+                status: ClaimStatus::Observed,
+                commit_oid: oid()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: SignalSummary::try_new(String::from("foreign note"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    target_layer: Some(PreventionLayer::Guidance),
+                    witness: None,
+                }),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let id = EventId::try_new(1, seq)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(id, foreign).is_ok());
+            seq += 1;
+        }
+
+        let p1_id = RuleId::try_new(String::from("p:1"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let p2_id = RuleId::try_new(String::from("p:2"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+
+        let mut tension_id = None;
+        if include_tension {
+            let tid = EventId::try_new(1, seq)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let tension = PreferenceTension::try_new(
+                p1_id.clone(),
+                p2_id.clone(),
+                WorkStratum::L4,
+                RationaleText::try_new(String::from("ctx"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            )
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let t_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::CrossReview,
+                stratum: WorkStratum::L4,
+                status: ClaimStatus::Contested,
+                commit_oid: oid()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::PreferenceTension(tension),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(tid, t_ev).is_ok());
+            tension_id = Some(tid);
+        }
+
+        let mut prefs = vec![
+            PreferenceRule {
+                rule_id: p1_id.clone(),
+                title: SignalSummary::try_new(String::from("p1"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                stratum: WorkStratum::L2,
+                layer: PreventionLayer::Guidance,
+                status: if include_tension { PreferenceStatus::Contested } else { PreferenceStatus::Active },
+                topic: RuleId::try_new(String::from("boundary_invariant_violation"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                affected_crates: crates,
+                linked_tags: tags,
+                supersedes_rule: None,
+            },
+            PreferenceRule {
+                rule_id: p2_id.clone(),
+                title: SignalSummary::try_new(String::from("p2"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                stratum: WorkStratum::L4,
+                layer: PreventionLayer::DeterministicTool,
+                status: PreferenceStatus::Active,
+                topic: RuleId::try_new(String::from("other"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                supersedes_rule: None,
+            },
+            PreferenceRule {
+                rule_id: RuleId::try_new(String::from("p:weak-other"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                title: SignalSummary::try_new(String::from("weak"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                stratum: WorkStratum::L4,
+                layer: PreventionLayer::Evaluation,
+                status: PreferenceStatus::Active,
+                topic: RuleId::try_new(String::from("other"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                supersedes_rule: None,
+            },
+            PreferenceRule {
+                rule_id: RuleId::try_new(String::from("p:already-strong"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                title: SignalSummary::try_new(String::from("strong"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                stratum: WorkStratum::L2,
+                layer: PreventionLayer::TypeShape,
+                status: PreferenceStatus::Active,
+                topic: RuleId::try_new(String::from("boundary_invariant_violation"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                supersedes_rule: None,
+            },
+            PreferenceRule {
+                rule_id: RuleId::try_new(String::from("p:dt-g-strong"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                title: SignalSummary::try_new(String::from("dt g"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                stratum: WorkStratum::L2,
+                layer: PreventionLayer::DeterministicTool,
+                status: PreferenceStatus::Active,
+                topic: RuleId::try_new(String::from("dt-g"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                supersedes_rule: None,
+            },
+            PreferenceRule {
+                rule_id: RuleId::try_new(String::from("p:dt-g-weak"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                title: SignalSummary::try_new(String::from("g weak"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                stratum: WorkStratum::L2,
+                layer: PreventionLayer::Guidance,
+                status: PreferenceStatus::Active,
+                topic: RuleId::try_new(String::from("dt-g"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                supersedes_rule: None,
+            },
+        ];
+
+        let report = analyze_signal_log(&log, &prefs);
+        for cluster in &report.clusters {
+            prop_assert!(cluster.recommended_layer.can_supersede(cluster.current_layer));
+        }
+        if include_foreign {
+            prop_assert!(
+                report
+                    .orthogonal_challenges
+                    .iter()
+                    .any(|c| c.kind == OrthogonalChallengeKind::ForeignPackFinding)
+            );
+        }
+        if include_tension {
+            prop_assert!(
+                report
+                    .orthogonal_challenges
+                    .iter()
+                    .any(|c| c.kind == OrthogonalChallengeKind::ContestedPreferenceTension)
+            );
+        }
+
+        let plan = plan_promotions(&log, &prefs);
+        for pair in plan.proposals.windows(2) {
+            prop_assert!(pair[0].evidence.score >= pair[1].evidence.score);
+        }
+        prop_assert!(!plan.proposals.is_empty());
+
+        let prop_ev = plan.proposals[0]
+            .to_signal_event(oid()?)
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let _ = classify_observation_failure_class(&prop_ev);
+        let prop_id = EventId::try_new(2, 1)
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert!(log.admit(prop_id, prop_ev).is_ok());
+        prop_assert_eq!(effective_claim_status(&log, prop_id), Some(ClaimStatus::Proposed));
+        let unknown_id = EventId::try_new(77, 1)
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert_eq!(effective_claim_status(&log, unknown_id), None);
+
+        let gate = MutationExitCheck {
+            replacement_layer: PreventionLayer::TypeShape,
+            retired_layer: PreventionLayer::Guidance,
+            mutants_tested,
+            mutants_killed,
+            witness: None,
+        };
+        let ruling_res = apply_human_ruling(
+            &mut log,
+            &mut prefs,
+            RulingRequest {
+                event_id: EventId::try_new(3, 1)
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                target_event: prop_id,
+                verdict,
+                commit_oid: oid()?,
+                rationale: RationaleText::try_new(String::from("ruling"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                trade_off: None,
+                supersedes_rule: Some(p1_id.clone()),
+                retirement_gate: Some(gate.clone()),
+            },
+        );
+        if verdict == HumanVerdict::Deferred {
+            let is_invalid = matches!(ruling_res, Err(RulingError::InvalidClaimTransition { .. }));
+            prop_assert!(is_invalid);
+        } else if matches!(verdict, HumanVerdict::Accepted | HumanVerdict::Modified) && !gate.is_satisfied() {
+            let is_unsat = matches!(ruling_res, Err(RulingError::RetirementGateUnsatisfied { .. }));
+            prop_assert!(is_unsat);
+        } else {
+            prop_assert!(ruling_res.is_ok());
+        }
+
+        if let Some(tid) = tension_id {
+            let study = TradeOffCaseStudy::try_new(
+                p1_id,
+                p2_id.clone(),
+                WorkStratum::L4,
+                RationaleText::try_new(String::from("why"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                RationaleText::try_new(String::from("ctx"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            )
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            drop(apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: EventId::try_new(4, 1)
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    target_event: tid,
+                    verdict: HumanVerdict::Accepted,
+                    commit_oid: oid()?,
+                    rationale: RationaleText::try_new(String::from("resolved"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: Some(study),
+                    supersedes_rule: Some(p2_id),
+                    retirement_gate: None,
+                },
+            ));
+        }
+
+        drop(apply_human_ruling(
+            &mut log,
+            &mut prefs,
+            RulingRequest {
+                event_id: EventId::try_new(5, 1)
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                target_event: EventId::try_new(88, 1)
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                verdict: HumanVerdict::Accepted,
+                commit_oid: oid()?,
+                rationale: RationaleText::try_new(String::from("x"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                trade_off: None,
+                supersedes_rule: None,
+                retirement_gate: None,
+            },
+        ));
+        let prop_only = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: WorkStratum::L3,
+            status: ClaimStatus::Proposed,
+            commit_oid: oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Proposal(
+                ProposalPayload::try_new(
+                    RuleId::try_new(String::from("p:x"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    PreventionLayer::DeterministicTool,
+                    None,
+                    SignalSummary::try_new(String::from("s"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    RationaleText::try_new(String::from("r"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    None,
+                )
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            ),
+        })
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let _ = classify_observation_failure_class(&prop_only);
+        let t_class_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::CrossReview,
+            stratum: WorkStratum::L4,
+            status: ClaimStatus::Contested,
+            commit_oid: oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::PreferenceTension(
+                PreferenceTension::try_new(
+                    RuleId::try_new(String::from("c:1"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    RuleId::try_new(String::from("c:2"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    WorkStratum::L4,
+                    RationaleText::try_new(String::from("ctx"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                )
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            ),
+        })
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert_eq!(classify_observation_failure_class(&t_class_ev), FailureClass::ProcessGuidanceGap);
+
+        // Cover rejected observation exclusion, terminal preference rejection, and duplicate admission refusal.
+        let obs1_id = EventId::try_new(1, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        drop(apply_human_ruling(
+            &mut log,
+            &mut prefs,
+            RulingRequest {
+                event_id: EventId::try_new(6, 0).unwrap_or(obs1_id),
+                target_event: obs1_id,
+                verdict: HumanVerdict::Rejected,
+                commit_oid: oid()?,
+                rationale: RationaleText::try_new(String::from("dup id refusal"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                trade_off: None,
+                supersedes_rule: None,
+                retirement_gate: None,
+            },
+        ));
+        drop(apply_human_ruling(
+            &mut log,
+            &mut prefs,
+            RulingRequest {
+                event_id: EventId::try_new(7, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                target_event: obs1_id,
+                verdict: HumanVerdict::Rejected,
+                commit_oid: oid()?,
+                rationale: RationaleText::try_new(String::from("reject obs"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                trade_off: None,
+                supersedes_rule: None,
+                retirement_gate: None,
+            },
+        ));
+        let p_only_id = EventId::try_new(6, 1)
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert!(log.admit(p_only_id, prop_only).is_ok());
+        drop(apply_human_ruling(
+            &mut log,
+            &mut prefs,
+            RulingRequest {
+                event_id: EventId::try_new(6, 2)
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                target_event: p_only_id,
+                verdict: HumanVerdict::Contested,
+                commit_oid: oid()?,
+                rationale: RationaleText::try_new(String::from("disputed prop"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                trade_off: None,
+                supersedes_rule: None,
+                retirement_gate: None,
+            },
+        ));
+        // Also cover InvalidPreferenceTransition for both trade_off and supersedes_rule.
+        prefs[0].status = PreferenceStatus::Retired;
+        let bad_study = TradeOffCaseStudy::try_new(
+            RuleId::try_new(String::from("p:2")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            RuleId::try_new(String::from("p:1")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            WorkStratum::L4,
+            RationaleText::try_new(String::from("w")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            RationaleText::try_new(String::from("c")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+        )
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        drop(apply_human_ruling(
+            &mut log,
+            &mut prefs,
+            RulingRequest {
+                event_id: EventId::try_new(8, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                target_event: p_only_id,
+                verdict: HumanVerdict::Accepted,
+                commit_oid: oid()?,
+                rationale: RationaleText::try_new(String::from("bad study")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                trade_off: Some(bad_study),
+                supersedes_rule: None,
+                retirement_gate: None,
+            },
+        ));
+        drop(apply_human_ruling(
+            &mut log,
+            &mut prefs,
+            RulingRequest {
+                event_id: EventId::try_new(8, 2).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                target_event: p_only_id,
+                verdict: HumanVerdict::Accepted,
+                commit_oid: oid()?,
+                rationale: RationaleText::try_new(String::from("bad sup")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                trade_off: None,
+                supersedes_rule: Some(RuleId::try_new(String::from("p:1")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?),
+                retirement_gate: None,
+            },
+        ));
+        let final_plan = plan_promotions(&log, &prefs);
+        #[cfg(feature = "serde")]
+        {
+            let j_r = serde_json::to_string(&report)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let d_r: super::PromotionReport =
+                serde_json::from_str(&j_r).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert_eq!(d_r, report);
+            let j_p = serde_json::to_string(&final_plan)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let d_p: super::PromotionPlan =
+                serde_json::from_str(&j_p).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert_eq!(d_p, final_plan);
+        }
+    }
+}

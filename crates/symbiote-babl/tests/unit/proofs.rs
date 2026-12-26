@@ -1,10 +1,15 @@
 use super::{
-    check_body_status_compatible, check_claim_transition, check_clean_backtest_catch,
-    check_format_version_wire, check_human_verdict_status, check_layer_supersedes,
+    check_alignment_score, check_body_status_compatible, check_challenge_lane,
+    check_claim_transition, check_clean_backtest_catch, check_failure_class_target_layer,
+    check_format_version_wire, check_human_verdict_status, check_layer_gain,
+    check_layer_supersedes, check_orthogonal_challenge_kind, check_preference_transition,
+    check_promote_one_layer, check_retirement_gate, check_route_prevention_layer,
     check_source_allows_status,
 };
-use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource};
+use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource, WorkStratum};
+use crate::engine::{FailureClass, OrthogonalChallengeKind, SignalLane};
 use crate::event::SignalBodyKind;
+use crate::preference::{PreferenceStatus, RetirementGateStatus};
 
 mod check_format_version_wire {
     use super::*;
@@ -154,5 +159,216 @@ mod check_clean_backtest_catch {
         assert!(!check_clean_backtest_catch(true, 1));
         assert!(!check_clean_backtest_catch(false, 0));
         assert!(!check_clean_backtest_catch(false, 2));
+    }
+}
+
+mod check_failure_class_target_layer {
+    use super::*;
+
+    #[test]
+    fn maps_every_failure_class_to_expected_prevention_layer() {
+        assert_eq!(
+            check_failure_class_target_layer(FailureClass::InvalidStateRepresentation),
+            PreventionLayer::TypeShape
+        );
+        assert_eq!(
+            check_failure_class_target_layer(FailureClass::BoundaryInvariantViolation),
+            PreventionLayer::BoundaryProof
+        );
+        assert_eq!(
+            check_failure_class_target_layer(FailureClass::StaticPolicyViolation),
+            PreventionLayer::DeterministicTool
+        );
+        assert_eq!(
+            check_failure_class_target_layer(FailureClass::OracleOrCoverageGap),
+            PreventionLayer::Evaluation
+        );
+        assert_eq!(
+            check_failure_class_target_layer(FailureClass::ProcessGuidanceGap),
+            PreventionLayer::Guidance
+        );
+    }
+}
+
+mod check_route_prevention_layer {
+    use super::*;
+
+    #[test]
+    fn selects_stronger_layer_without_regressing() {
+        for &cur in PreventionLayer::members() {
+            for &rec in PreventionLayer::members() {
+                let routed = check_route_prevention_layer(cur, rec);
+                assert!(routed.can_supersede(cur));
+                assert!(routed.can_supersede(rec));
+                let expected = if rec.strength_rank() >= cur.strength_rank() { rec } else { cur };
+                assert_eq!(routed, expected);
+            }
+        }
+    }
+}
+
+mod check_promote_one_layer {
+    use super::*;
+
+    #[test]
+    fn promotes_one_step_and_saturates_at_type_shape() {
+        assert_eq!(check_promote_one_layer(PreventionLayer::Guidance), PreventionLayer::Evaluation);
+        assert_eq!(
+            check_promote_one_layer(PreventionLayer::Evaluation),
+            PreventionLayer::DeterministicTool
+        );
+        assert_eq!(
+            check_promote_one_layer(PreventionLayer::DeterministicTool),
+            PreventionLayer::BoundaryProof
+        );
+        assert_eq!(
+            check_promote_one_layer(PreventionLayer::BoundaryProof),
+            PreventionLayer::TypeShape
+        );
+        assert_eq!(check_promote_one_layer(PreventionLayer::TypeShape), PreventionLayer::TypeShape);
+    }
+}
+
+mod check_layer_gain {
+    use super::*;
+
+    #[test]
+    fn computes_non_negative_strength_delta() {
+        for &cur in PreventionLayer::members() {
+            for &tgt in PreventionLayer::members() {
+                let gain = check_layer_gain(cur, tgt);
+                let expected = tgt.strength_rank().saturating_sub(cur.strength_rank());
+                assert_eq!(gain, expected);
+            }
+        }
+    }
+}
+
+mod check_orthogonal_challenge_kind {
+    use super::*;
+
+    #[test]
+    fn classifies_contested_foreign_and_disconfirming_challenges() {
+        for &src in SignalSource::members() {
+            for &st in ClaimStatus::members() {
+                for &kind in SignalBodyKind::members() {
+                    for witness in [false, true] {
+                        let expected = if st == ClaimStatus::Contested
+                            || kind == SignalBodyKind::PreferenceTension
+                        {
+                            Some(OrthogonalChallengeKind::ContestedPreferenceTension)
+                        } else if src == SignalSource::CrossReview {
+                            Some(OrthogonalChallengeKind::ForeignPackFinding)
+                        } else if witness
+                            && matches!(
+                                src,
+                                SignalSource::DstSweep
+                                    | SignalSource::DstCov
+                                    | SignalSource::DstMutants
+                            )
+                        {
+                            Some(OrthogonalChallengeKind::DisconfirmingCounterexample)
+                        } else {
+                            None
+                        };
+                        assert_eq!(
+                            check_orthogonal_challenge_kind(src, st, kind, witness),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod check_challenge_lane {
+    use super::*;
+
+    #[test]
+    fn routes_challenges_independently_of_alignment_score() {
+        for score in [0u32, 1, 500, u32::MAX] {
+            assert_eq!(check_challenge_lane(None, score), SignalLane::AlignmentRanked);
+            for &kind in OrthogonalChallengeKind::members() {
+                assert_eq!(
+                    check_challenge_lane(Some(kind), score),
+                    SignalLane::OrthogonalChallenge
+                );
+            }
+        }
+    }
+}
+
+mod check_retirement_gate {
+    use super::*;
+
+    #[test]
+    fn enforces_strictly_stronger_replacement_and_full_mutant_kill() {
+        assert_eq!(
+            check_retirement_gate(PreventionLayer::Evaluation, PreventionLayer::Evaluation, 5, 5),
+            RetirementGateStatus::ReplacementNotStronger
+        );
+        assert_eq!(
+            check_retirement_gate(PreventionLayer::Guidance, PreventionLayer::TypeShape, 5, 5),
+            RetirementGateStatus::ReplacementNotStronger
+        );
+        assert_eq!(
+            check_retirement_gate(PreventionLayer::TypeShape, PreventionLayer::Evaluation, 3, 4),
+            RetirementGateStatus::InvalidMutationCounts
+        );
+        assert_eq!(
+            check_retirement_gate(PreventionLayer::TypeShape, PreventionLayer::Evaluation, 0, 0),
+            RetirementGateStatus::PendingMutationEvidence
+        );
+        assert_eq!(
+            check_retirement_gate(PreventionLayer::TypeShape, PreventionLayer::Evaluation, 5, 4),
+            RetirementGateStatus::SurvivingMutantsRemain
+        );
+        assert_eq!(
+            check_retirement_gate(PreventionLayer::TypeShape, PreventionLayer::Evaluation, 5, 5),
+            RetirementGateStatus::Satisfied
+        );
+    }
+}
+
+mod check_preference_transition {
+    use super::*;
+
+    #[test]
+    fn blocks_terminal_exits_and_self_transitions() {
+        for &cur in PreferenceStatus::members() {
+            for &next in PreferenceStatus::members() {
+                let expected = matches!(
+                    (cur, next),
+                    (
+                        PreferenceStatus::Active,
+                        PreferenceStatus::Contested
+                            | PreferenceStatus::Superseded
+                            | PreferenceStatus::Retired
+                    ) | (
+                        PreferenceStatus::Contested,
+                        PreferenceStatus::Active
+                            | PreferenceStatus::Superseded
+                            | PreferenceStatus::Retired
+                    )
+                );
+                assert_eq!(check_preference_transition(cur, next), expected);
+            }
+        }
+    }
+}
+
+mod check_alignment_score {
+    use super::*;
+
+    #[test]
+    fn computes_bounded_monotone_alignment_score() {
+        assert_eq!(check_alignment_score(0, 0, 0, WorkStratum::L1, false), 15);
+        assert_eq!(check_alignment_score(1, 0, 0, WorkStratum::L1, false), 25);
+        assert_eq!(check_alignment_score(0, 1, 0, WorkStratum::L1, false), 40);
+        assert_eq!(check_alignment_score(0, 0, 2, WorkStratum::L1, false), 95);
+        assert_eq!(check_alignment_score(0, 0, 99, WorkStratum::L1, false), 175);
+        assert_eq!(check_alignment_score(0, 0, 0, WorkStratum::L4, true), 110);
+        assert_eq!(check_alignment_score(u16::MAX, u16::MAX, 4, WorkStratum::L4, true), 2_293_995);
     }
 }

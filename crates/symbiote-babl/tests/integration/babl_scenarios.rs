@@ -1,14 +1,17 @@
 //! Integration scenarios binding `spec/features/babl.feature` `@BABL-*` tags.
 
 use symbiote_babl::{
-    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, GitOidError,
-    HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec, ObservationPayload,
-    PreferenceTension, PreferenceTensionError, PreventionLayer, ProposalPayload,
-    ProposalPayloadError, RationaleText, ReproWitness, RequirementTag, RequirementTagError, RuleId,
-    SignalAdmissionError, SignalBody, SignalBodyKind, SignalEvent, SignalEventError,
-    SignalEventParams, SignalLog, SignalSource, SignalSummary, TradeOffCaseStudy,
-    TradeOffCaseStudyError, UnsupportedFormatVersion, WorkStratum, check_claim_transition,
-    check_human_verdict_status, check_layer_supersedes, check_source_allows_status,
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FailureClass, FormatVersion, GitOid,
+    GitOidError, HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec, MutationExitCheck,
+    ObservationPayload, OrthogonalChallengeKind, PreferenceAlignmentKind, PreferenceRule,
+    PreferenceStatus, PreferenceTension, PreferenceTensionError, PreventionLayer, ProposalPayload,
+    ProposalPayloadError, RationaleText, ReproWitness, RequirementTag, RequirementTagError,
+    RetirementGateStatus, RuleId, RulingError, RulingRequest, SignalAdmissionError, SignalBody,
+    SignalBodyKind, SignalEvent, SignalEventError, SignalEventParams, SignalLane, SignalLog,
+    SignalSource, SignalSummary, TradeOffCaseStudy, TradeOffCaseStudyError,
+    UnsupportedFormatVersion, WorkStratum, analyze_signal_log, apply_human_ruling,
+    check_claim_transition, check_cross_preference_alignment, check_human_verdict_status,
+    check_layer_supersedes, check_source_allows_status, plan_promotions,
 };
 use symbiote_event_log::{CausalDepth, EventId, Refusal};
 use symbiote_kernel::ArtifactDigest;
@@ -481,4 +484,350 @@ fn babl_08_tampered_wire_payloads_fail_closed() {
             );
         }
     }
+}
+
+/// @BABL-13
+#[test]
+fn babl_13_deterministic_clustering_merges_twin_locations_and_routes_up_ladder()
+-> Result<(), String> {
+    let oid = GitOid::try_new("a".repeat(40)).map_err(|e| format!("{e:?}"))?;
+    let mut log = SignalLog::with_defaults();
+    let tag_13 = RequirementTag::parse("@BABL-13").map_err(|e| format!("{e:?}"))?;
+    let c_kernel =
+        CrateName::try_new(String::from("symbiote-kernel")).map_err(|e| format!("{e:?}"))?;
+    let c_runtime =
+        CrateName::try_new(String::from("symbiote-runtime")).map_err(|e| format!("{e:?}"))?;
+
+    let ev1 = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::SoftLimit,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Observed,
+        commit_oid: oid.clone(),
+        affected_crates: AffectedCrates::try_new(vec![c_kernel.clone()]).unwrap_or_default(),
+        linked_tags: LinkedTags::try_new(vec![tag_13.clone()]).unwrap_or_default(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Observation(ObservationPayload {
+            summary: SignalSummary::try_new(String::from("soft limit boundary hit"))
+                .map_err(|e| format!("{e:?}"))?,
+            target_layer: Some(PreventionLayer::BoundaryProof),
+            witness: None,
+        }),
+    })
+    .map_err(|e| format!("{e:?}"))?;
+    let ev2 = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::SoftLimit,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Observed,
+        commit_oid: oid,
+        affected_crates: AffectedCrates::try_new(vec![c_runtime.clone()]).unwrap_or_default(),
+        linked_tags: LinkedTags::try_new(vec![tag_13.clone()]).unwrap_or_default(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Observation(ObservationPayload {
+            summary: SignalSummary::try_new(String::from("twin soft limit boundary hit"))
+                .map_err(|e| format!("{e:?}"))?,
+            target_layer: Some(PreventionLayer::BoundaryProof),
+            witness: None,
+        }),
+    })
+    .map_err(|e| format!("{e:?}"))?;
+
+    let id1 = ev_id(10, 1)?;
+    let id2 = ev_id(10, 2)?;
+    assert!(log.admit(id1, ev1).is_ok());
+    assert!(log.admit(id2, ev2).is_ok());
+
+    let report = analyze_signal_log(&log, &[]);
+    assert_eq!(report.clusters.len(), 1);
+    let cluster = &report.clusters[0];
+    assert_eq!(cluster.failure_class, FailureClass::BoundaryInvariantViolation);
+    assert_eq!(cluster.recurrence_count, 2);
+    assert!(cluster.affected_crates.contains(&c_kernel));
+    assert!(cluster.affected_crates.contains(&c_runtime));
+    assert!(cluster.linked_tags.contains(&tag_13));
+    assert!(cluster.causal_parents.contains(&id1));
+    assert!(cluster.causal_parents.contains(&id2));
+    assert!(cluster.recommended_layer.can_supersede(cluster.current_layer));
+    assert_eq!(cluster.recommended_layer, PreventionLayer::BoundaryProof);
+    Ok(())
+}
+
+/// @BABL-14
+#[test]
+fn babl_14_alignment_ranking_stays_separated_from_orthogonal_challenges() -> Result<(), String> {
+    let oid = GitOid::try_new("b".repeat(40)).map_err(|e| format!("{e:?}"))?;
+    let mut log = SignalLog::with_defaults();
+    let tag_14 = RequirementTag::parse("@BABL-14").map_err(|e| format!("{e:?}"))?;
+    let c_babl = CrateName::try_new(String::from("symbiote-babl")).map_err(|e| format!("{e:?}"))?;
+
+    let obs_dst = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::DstSweep,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Observed,
+        commit_oid: oid.clone(),
+        affected_crates: AffectedCrates::try_new(vec![c_babl.clone()]).unwrap_or_default(),
+        linked_tags: LinkedTags::try_new(vec![tag_14.clone()]).unwrap_or_default(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Observation(ObservationPayload {
+            summary: SignalSummary::try_new(String::from("dst counterexample"))
+                .map_err(|e| format!("{e:?}"))?,
+            target_layer: Some(PreventionLayer::BoundaryProof),
+            witness: Some(ReproWitness::DstSeed {
+                seed: 7,
+                scenario: tag_14.clone(),
+                artifact_digest: None,
+            }),
+        }),
+    })
+    .map_err(|e| format!("{e:?}"))?;
+    let obs_foreign = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::CrossReview,
+        stratum: WorkStratum::L4,
+        status: ClaimStatus::Observed,
+        commit_oid: oid.clone(),
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Observation(ObservationPayload {
+            summary: SignalSummary::try_new(String::from("foreign pack dissent"))
+                .map_err(|e| format!("{e:?}"))?,
+            target_layer: Some(PreventionLayer::Guidance),
+            witness: None,
+        }),
+    })
+    .map_err(|e| format!("{e:?}"))?;
+    let tension = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::CrossReview,
+        stratum: WorkStratum::L4,
+        status: ClaimStatus::Contested,
+        commit_oid: oid,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::PreferenceTension(
+            PreferenceTension::try_new(
+                RuleId::try_new(String::from("local:a")).map_err(|e| format!("{e:?}"))?,
+                RuleId::try_new(String::from("pack:b")).map_err(|e| format!("{e:?}"))?,
+                WorkStratum::L4,
+                RationaleText::try_new(String::from("tension")).map_err(|e| format!("{e:?}"))?,
+            )
+            .map_err(|e| format!("{e:?}"))?,
+        ),
+    })
+    .map_err(|e| format!("{e:?}"))?;
+
+    assert!(log.admit(ev_id(1, 1)?, obs_dst).is_ok());
+    assert!(log.admit(ev_id(2, 1)?, obs_foreign).is_ok());
+    assert!(log.admit(ev_id(2, 2)?, tension).is_ok());
+
+    let prefs = vec![PreferenceRule {
+        rule_id: RuleId::try_new(String::from("local:a")).map_err(|e| format!("{e:?}"))?,
+        title: SignalSummary::try_new(String::from("local a")).map_err(|e| format!("{e:?}"))?,
+        stratum: WorkStratum::L2,
+        layer: PreventionLayer::BoundaryProof,
+        status: PreferenceStatus::Active,
+        topic: RuleId::try_new(String::from("oracle_or_coverage_gap"))
+            .map_err(|e| format!("{e:?}"))?,
+        affected_crates: AffectedCrates::try_new(vec![c_babl]).unwrap_or_default(),
+        linked_tags: LinkedTags::try_new(vec![tag_14]).unwrap_or_default(),
+        supersedes_rule: None,
+    }];
+
+    let plan = plan_promotions(&log, &prefs);
+    assert!(plan.proposals.iter().all(|p| p.lane == SignalLane::AlignmentRanked));
+    assert!(plan.orthogonal_challenges.iter().all(|c| c.lane == SignalLane::OrthogonalChallenge));
+    assert!(
+        plan.orthogonal_challenges
+            .iter()
+            .any(|c| c.kind == OrthogonalChallengeKind::ForeignPackFinding)
+    );
+    assert!(
+        plan.orthogonal_challenges
+            .iter()
+            .any(|c| c.kind == OrthogonalChallengeKind::ContestedPreferenceTension)
+    );
+    assert!(
+        plan.orthogonal_challenges
+            .iter()
+            .any(|c| c.kind == OrthogonalChallengeKind::DisconfirmingCounterexample)
+    );
+    Ok(())
+}
+
+/// @BABL-15
+#[test]
+fn babl_15_cross_preference_alignment_emits_mutation_gated_compactions() -> Result<(), String> {
+    let log = SignalLog::with_defaults();
+    let rules = vec![
+        PreferenceRule {
+            rule_id: RuleId::try_new(String::from("rule:type-guard"))
+                .map_err(|e| format!("{e:?}"))?,
+            title: SignalSummary::try_new(String::from("type guard"))
+                .map_err(|e| format!("{e:?}"))?,
+            stratum: WorkStratum::L2,
+            layer: PreventionLayer::TypeShape,
+            status: PreferenceStatus::Active,
+            topic: RuleId::try_new(String::from("topic:bounds")).map_err(|e| format!("{e:?}"))?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            supersedes_rule: None,
+        },
+        PreferenceRule {
+            rule_id: RuleId::try_new(String::from("rule:prose-guard"))
+                .map_err(|e| format!("{e:?}"))?,
+            title: SignalSummary::try_new(String::from("prose guard"))
+                .map_err(|e| format!("{e:?}"))?,
+            stratum: WorkStratum::L2,
+            layer: PreventionLayer::Guidance,
+            status: PreferenceStatus::Active,
+            topic: RuleId::try_new(String::from("topic:bounds")).map_err(|e| format!("{e:?}"))?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            supersedes_rule: None,
+        },
+        PreferenceRule {
+            rule_id: RuleId::try_new(String::from("rule:dup-1")).map_err(|e| format!("{e:?}"))?,
+            title: SignalSummary::try_new(String::from("dup 1")).map_err(|e| format!("{e:?}"))?,
+            stratum: WorkStratum::L1,
+            layer: PreventionLayer::Evaluation,
+            status: PreferenceStatus::Active,
+            topic: RuleId::try_new(String::from("topic:dup")).map_err(|e| format!("{e:?}"))?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            supersedes_rule: None,
+        },
+        PreferenceRule {
+            rule_id: RuleId::try_new(String::from("rule:dup-2")).map_err(|e| format!("{e:?}"))?,
+            title: SignalSummary::try_new(String::from("dup 2")).map_err(|e| format!("{e:?}"))?,
+            stratum: WorkStratum::L1,
+            layer: PreventionLayer::Evaluation,
+            status: PreferenceStatus::Active,
+            topic: RuleId::try_new(String::from("topic:dup")).map_err(|e| format!("{e:?}"))?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            supersedes_rule: None,
+        },
+    ];
+
+    let (findings, compactions) = check_cross_preference_alignment(&rules, &log);
+    assert!(findings.iter().any(|f| f.kind == PreferenceAlignmentKind::SupersededByStrongerLayer));
+    assert!(findings.iter().any(|f| f.kind == PreferenceAlignmentKind::DuplicateAtSameLayer));
+    assert_eq!(compactions.len(), 1);
+    assert_eq!(compactions[0].gate_status, RetirementGateStatus::PendingMutationEvidence);
+    assert!(!compactions[0].mutation_exit_check.is_satisfied());
+    Ok(())
+}
+
+/// @BABL-16
+#[test]
+fn babl_16_human_ruling_validates_gates_and_updates_active_preference_ranking() -> Result<(), String>
+{
+    let oid = GitOid::try_new("d".repeat(40)).map_err(|e| format!("{e:?}"))?;
+    let mut log = SignalLog::with_defaults();
+    let tag_16 = RequirementTag::parse("@BABL-16").map_err(|e| format!("{e:?}"))?;
+    let c_babl = CrateName::try_new(String::from("symbiote-babl")).map_err(|e| format!("{e:?}"))?;
+    let obs_id = ev_id(1, 1)?;
+    let obs = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::SoftLimit,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Observed,
+        commit_oid: oid.clone(),
+        affected_crates: AffectedCrates::try_new(vec![c_babl.clone()]).unwrap_or_default(),
+        linked_tags: LinkedTags::try_new(vec![tag_16.clone()]).unwrap_or_default(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Observation(ObservationPayload {
+            summary: SignalSummary::try_new(String::from("boundary soft limit"))
+                .map_err(|e| format!("{e:?}"))?,
+            target_layer: Some(PreventionLayer::TypeShape),
+            witness: None,
+        }),
+    })
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(obs_id, obs).is_ok());
+
+    let old_rule_id =
+        RuleId::try_new(String::from("pref:old-prose")).map_err(|e| format!("{e:?}"))?;
+    let mut prefs = vec![PreferenceRule {
+        rule_id: old_rule_id.clone(),
+        title: SignalSummary::try_new(String::from("old prose")).map_err(|e| format!("{e:?}"))?,
+        stratum: WorkStratum::L2,
+        layer: PreventionLayer::Guidance,
+        status: PreferenceStatus::Active,
+        topic: RuleId::try_new(String::from("boundary_invariant_violation"))
+            .map_err(|e| format!("{e:?}"))?,
+        affected_crates: AffectedCrates::try_new(vec![c_babl]).unwrap_or_default(),
+        linked_tags: LinkedTags::try_new(vec![tag_16]).unwrap_or_default(),
+        supersedes_rule: None,
+    }];
+
+    let before = plan_promotions(&log, &prefs);
+    let score_before = before.proposals[0].evidence.score;
+    let prop_id = ev_id(2, 1)?;
+    let prop_ev = before.proposals[0].to_signal_event(oid.clone()).map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(prop_id, prop_ev).is_ok());
+
+    // Unsatisfied mutation exit gate fails closed without mutating log or preferences.
+    let blocked = apply_human_ruling(
+        &mut log,
+        &mut prefs,
+        RulingRequest {
+            event_id: ev_id(3, 1)?,
+            target_event: prop_id,
+            verdict: HumanVerdict::Accepted,
+            commit_oid: oid.clone(),
+            rationale: RationaleText::try_new(String::from("premature retire"))
+                .map_err(|e| format!("{e:?}"))?,
+            trade_off: None,
+            supersedes_rule: Some(old_rule_id.clone()),
+            retirement_gate: Some(MutationExitCheck {
+                replacement_layer: PreventionLayer::TypeShape,
+                retired_layer: PreventionLayer::Guidance,
+                mutants_tested: 3,
+                mutants_killed: 2,
+                witness: None,
+            }),
+        },
+    );
+    assert_eq!(
+        blocked,
+        Err(RulingError::RetirementGateUnsatisfied {
+            status: RetirementGateStatus::SurvivingMutantsRemain,
+        })
+    );
+    assert_eq!(prefs[0].status, PreferenceStatus::Active);
+
+    // Verified mutation exit gate succeeds and retires the superseded preference.
+    let accepted = apply_human_ruling(
+        &mut log,
+        &mut prefs,
+        RulingRequest {
+            event_id: ev_id(3, 1)?,
+            target_event: prop_id,
+            verdict: HumanVerdict::Accepted,
+            commit_oid: oid,
+            rationale: RationaleText::try_new(String::from("all mutants killed"))
+                .map_err(|e| format!("{e:?}"))?,
+            trade_off: None,
+            supersedes_rule: Some(old_rule_id),
+            retirement_gate: Some(MutationExitCheck {
+                replacement_layer: PreventionLayer::TypeShape,
+                retired_layer: PreventionLayer::Guidance,
+                mutants_tested: 3,
+                mutants_killed: 3,
+                witness: None,
+            }),
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(accepted.resulting_status, ClaimStatus::Accepted);
+    assert_eq!(prefs[0].status, PreferenceStatus::Retired);
+
+    let after = plan_promotions(&log, &prefs);
+    assert!(after.proposals[0].evidence.score < score_before);
+    Ok(())
 }

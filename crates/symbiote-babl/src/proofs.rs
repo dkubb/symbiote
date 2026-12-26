@@ -1,9 +1,9 @@
 //! Verus-verified lifecycle, ladder-ordering, and authorization laws for `symbiote-babl`.
 
-#[cfg(verus_keep_ghost)]
-use crate::domain::WorkStratum;
-use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource};
+use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource, WorkStratum};
+use crate::engine::{FailureClass, OrthogonalChallengeKind, SignalLane};
 use crate::event::SignalBodyKind;
+use crate::preference::{PreferenceStatus, RetirementGateStatus};
 
 verin::verus! {
     /// Spec predicate for supported `symbiote-babl` wire format discriminators (`1`).
@@ -310,6 +310,603 @@ verin::verus! {
             (raw == 0u8 || raw > 1u8) ==> !spec_format_version_wire(raw),
             spec_format_version_wire(1u8),
     {}
+
+    /// Spec target `PreventionLayer` for each root `FailureClass`.
+    pub open spec fn spec_failure_class_target_layer(class: FailureClass) -> PreventionLayer {
+        match class {
+            FailureClass::InvalidStateRepresentation => PreventionLayer::TypeShape,
+            FailureClass::BoundaryInvariantViolation => PreventionLayer::BoundaryProof,
+            FailureClass::StaticPolicyViolation => PreventionLayer::DeterministicTool,
+            FailureClass::OracleOrCoverageGap => PreventionLayer::Evaluation,
+            FailureClass::ProcessGuidanceGap => PreventionLayer::Guidance,
+        }
+    }
+
+    /// Spec monotonic prevention-ladder routing selecting the stronger of `current` and `recommended`.
+    pub open spec fn spec_route_prevention_layer(
+        current: PreventionLayer,
+        recommended: PreventionLayer,
+    ) -> PreventionLayer {
+        if recommended.spec_strength_rank() >= current.spec_strength_rank() {
+            recommended
+        } else {
+            current
+        }
+    }
+
+    /// Spec one-step shift-left promotion along the `PreventionLayer` ladder.
+    pub open spec fn spec_promote_one_layer(layer: PreventionLayer) -> PreventionLayer {
+        match layer {
+            PreventionLayer::Guidance => PreventionLayer::Evaluation,
+            PreventionLayer::Evaluation => PreventionLayer::DeterministicTool,
+            PreventionLayer::DeterministicTool => PreventionLayer::BoundaryProof,
+            PreventionLayer::BoundaryProof | PreventionLayer::TypeShape => {
+                PreventionLayer::TypeShape
+            }
+        }
+    }
+
+    /// Spec non-negative prevention-ladder strength gain (`0..=4`) from `current` to `target`.
+    pub open spec fn spec_layer_gain(current: PreventionLayer, target: PreventionLayer) -> u8 {
+        if target.spec_strength_rank() > current.spec_strength_rank() {
+            (target.spec_strength_rank() - current.spec_strength_rank()) as u8
+        } else {
+            0u8
+        }
+    }
+
+    /// Spec classifier identifying signals that belong in the dedicated `OrthogonalChallenge` lane.
+    pub open spec fn spec_orthogonal_challenge_kind(
+        source: SignalSource,
+        status: ClaimStatus,
+        body_kind: SignalBodyKind,
+        has_disconfirming_witness: bool,
+    ) -> Option<OrthogonalChallengeKind> {
+        if status == ClaimStatus::Contested || body_kind == SignalBodyKind::PreferenceTension {
+            Some(OrthogonalChallengeKind::ContestedPreferenceTension)
+        } else if source == SignalSource::CrossReview {
+            Some(OrthogonalChallengeKind::ForeignPackFinding)
+        } else if has_disconfirming_witness
+            && matches!(
+                source,
+                SignalSource::DstSweep | SignalSource::DstCov | SignalSource::DstMutants
+            )
+        {
+            Some(OrthogonalChallengeKind::DisconfirmingCounterexample)
+        } else {
+            None
+        }
+    }
+
+    /// Spec lane router separating alignment-ranked proposals from non-suppressed challenges.
+    pub open spec fn spec_challenge_lane(
+        challenge_kind: Option<OrthogonalChallengeKind>,
+        _alignment_score: u32,
+    ) -> SignalLane {
+        match challenge_kind {
+            Some(_) => SignalLane::OrthogonalChallenge,
+            None => SignalLane::AlignmentRanked,
+        }
+    }
+
+    /// Spec fail-closed mutation-exit-check verdict gating compaction and retirement.
+    pub open spec fn spec_retirement_gate(
+        replacement: PreventionLayer,
+        retired: PreventionLayer,
+        mutants_tested: u32,
+        mutants_killed: u32,
+    ) -> RetirementGateStatus {
+        if !replacement.spec_is_stronger_than(retired) {
+            RetirementGateStatus::ReplacementNotStronger
+        } else if mutants_killed > mutants_tested {
+            RetirementGateStatus::InvalidMutationCounts
+        } else if mutants_tested == 0u32 {
+            RetirementGateStatus::PendingMutationEvidence
+        } else if mutants_killed < mutants_tested {
+            RetirementGateStatus::SurvivingMutantsRemain
+        } else {
+            RetirementGateStatus::Satisfied
+        }
+    }
+
+    /// Spec transition relation for `PreferenceStatus` lifecycle states.
+    pub open spec fn spec_preference_transition(
+        current: PreferenceStatus,
+        next: PreferenceStatus,
+    ) -> bool {
+        matches!(
+            (current, next),
+            (
+                PreferenceStatus::Active,
+                PreferenceStatus::Contested
+                    | PreferenceStatus::Superseded
+                    | PreferenceStatus::Retired,
+            ) | (
+                PreferenceStatus::Contested,
+                PreferenceStatus::Active
+                    | PreferenceStatus::Superseded
+                    | PreferenceStatus::Retired,
+            )
+        )
+    }
+
+    /// Spec deterministic, overflow-free event-linked alignment score.
+    pub open spec fn spec_alignment_score(
+        recurrence_count: u16,
+        matched_active_preferences: u16,
+        layer_gain: u8,
+        stratum: WorkStratum,
+        has_clean_backtest: bool,
+    ) -> u32 {
+        let clamped_gain: u32 = if layer_gain <= 4u8 { layer_gain as u32 } else { 4u32 };
+        let backtest_bonus: u32 = if has_clean_backtest { 50u32 } else { 0u32 };
+        ((recurrence_count as u32) * 10u32
+            + (matched_active_preferences as u32) * 25u32
+            + clamped_gain * 40u32
+            + (stratum.spec_rank() as u32) * 15u32
+            + backtest_bonus) as u32
+    }
+
+    /// Verus-verified implementation of [`check_failure_class_target_layer`].
+    #[must_use]
+    pub(crate) const fn verified_failure_class_target_layer(
+        class: FailureClass,
+    ) -> (res: PreventionLayer)
+        ensures
+            res == spec_failure_class_target_layer(class),
+    {
+        match class {
+            FailureClass::InvalidStateRepresentation => PreventionLayer::TypeShape,
+            FailureClass::BoundaryInvariantViolation => PreventionLayer::BoundaryProof,
+            FailureClass::StaticPolicyViolation => PreventionLayer::DeterministicTool,
+            FailureClass::OracleOrCoverageGap => PreventionLayer::Evaluation,
+            FailureClass::ProcessGuidanceGap => PreventionLayer::Guidance,
+        }
+    }
+
+    /// Verus-verified implementation of [`check_route_prevention_layer`].
+    #[must_use]
+    pub(crate) const fn verified_route_prevention_layer(
+        current: PreventionLayer,
+        recommended: PreventionLayer,
+    ) -> (res: PreventionLayer)
+        ensures
+            res == spec_route_prevention_layer(current, recommended),
+            res.spec_can_supersede(current),
+            res.spec_can_supersede(recommended),
+            res == current || res == recommended,
+    {
+        if recommended.strength_rank() >= current.strength_rank() {
+            recommended
+        } else {
+            current
+        }
+    }
+
+    /// Verus-verified implementation of [`check_promote_one_layer`].
+    #[must_use]
+    pub(crate) const fn verified_promote_one_layer(
+        layer: PreventionLayer,
+    ) -> (res: PreventionLayer)
+        ensures
+            res == spec_promote_one_layer(layer),
+            res.spec_can_supersede(layer),
+            (layer != PreventionLayer::TypeShape) ==> res.spec_is_stronger_than(layer),
+            (layer == PreventionLayer::TypeShape) ==> (res == PreventionLayer::TypeShape),
+    {
+        match layer {
+            PreventionLayer::Guidance => PreventionLayer::Evaluation,
+            PreventionLayer::Evaluation => PreventionLayer::DeterministicTool,
+            PreventionLayer::DeterministicTool => PreventionLayer::BoundaryProof,
+            PreventionLayer::BoundaryProof | PreventionLayer::TypeShape => {
+                PreventionLayer::TypeShape
+            }
+        }
+    }
+
+    /// Verus-verified implementation of [`check_layer_gain`].
+    #[must_use]
+    #[expect(
+        clippy::implicit_saturating_sub,
+        reason = "Verus proves subtraction directly without saturating_sub spec"
+    )]
+    pub(crate) const fn verified_layer_gain(
+        current: PreventionLayer,
+        target: PreventionLayer,
+    ) -> (res: u8)
+        ensures
+            res == spec_layer_gain(current, target),
+            res <= 4u8,
+            (res == 0u8) <==> !target.spec_is_stronger_than(current),
+            target.spec_is_stronger_than(current)
+                ==> res == target.spec_strength_rank() - current.spec_strength_rank(),
+    {
+        let cur = current.strength_rank();
+        let tgt = target.strength_rank();
+        if tgt > cur { tgt - cur } else { 0 }
+    }
+
+    /// Verus-verified implementation of [`check_orthogonal_challenge_kind`].
+    #[must_use]
+    pub(crate) const fn verified_orthogonal_challenge_kind(
+        source: SignalSource,
+        status: ClaimStatus,
+        body_kind: SignalBodyKind,
+        has_disconfirming_witness: bool,
+    ) -> (res: Option<OrthogonalChallengeKind>)
+        ensures
+            res == spec_orthogonal_challenge_kind(
+                source,
+                status,
+                body_kind,
+                has_disconfirming_witness,
+            ),
+            (status == ClaimStatus::Contested || body_kind == SignalBodyKind::PreferenceTension)
+                ==> res == Some(OrthogonalChallengeKind::ContestedPreferenceTension),
+            (source == SignalSource::CrossReview) ==> res is Some,
+    {
+        if matches!(status, ClaimStatus::Contested)
+            || matches!(body_kind, SignalBodyKind::PreferenceTension)
+        {
+            Some(OrthogonalChallengeKind::ContestedPreferenceTension)
+        } else if matches!(source, SignalSource::CrossReview) {
+            Some(OrthogonalChallengeKind::ForeignPackFinding)
+        } else if has_disconfirming_witness
+            && matches!(
+                source,
+                SignalSource::DstSweep | SignalSource::DstCov | SignalSource::DstMutants
+            )
+        {
+            Some(OrthogonalChallengeKind::DisconfirmingCounterexample)
+        } else {
+            None
+        }
+    }
+
+    /// Verus-verified implementation of [`check_challenge_lane`].
+    #[must_use]
+    pub(crate) const fn verified_challenge_lane(
+        challenge_kind: Option<OrthogonalChallengeKind>,
+        alignment_score: u32,
+    ) -> (res: SignalLane)
+        ensures
+            res == spec_challenge_lane(challenge_kind, alignment_score),
+            challenge_kind is Some <==> res == SignalLane::OrthogonalChallenge,
+            challenge_kind is None <==> res == SignalLane::AlignmentRanked,
+    {
+        let _ = alignment_score;
+        match challenge_kind {
+            Some(_) => SignalLane::OrthogonalChallenge,
+            None => SignalLane::AlignmentRanked,
+        }
+    }
+
+    /// Verus-verified implementation of [`check_retirement_gate`].
+    #[must_use]
+    pub(crate) const fn verified_retirement_gate(
+        replacement: PreventionLayer,
+        retired: PreventionLayer,
+        mutants_tested: u32,
+        mutants_killed: u32,
+    ) -> (res: RetirementGateStatus)
+        ensures
+            res == spec_retirement_gate(replacement, retired, mutants_tested, mutants_killed),
+            (res == RetirementGateStatus::Satisfied)
+                <==> (replacement.spec_is_stronger_than(retired)
+                    && mutants_tested > 0u32
+                    && mutants_killed == mutants_tested),
+    {
+        if !replacement.is_stronger_than(retired) {
+            RetirementGateStatus::ReplacementNotStronger
+        } else if mutants_killed > mutants_tested {
+            RetirementGateStatus::InvalidMutationCounts
+        } else if mutants_tested == 0 {
+            RetirementGateStatus::PendingMutationEvidence
+        } else if mutants_killed < mutants_tested {
+            RetirementGateStatus::SurvivingMutantsRemain
+        } else {
+            RetirementGateStatus::Satisfied
+        }
+    }
+
+    /// Verus-verified implementation of [`check_preference_transition`].
+    #[must_use]
+    pub(crate) const fn verified_preference_transition(
+        current: PreferenceStatus,
+        next: PreferenceStatus,
+    ) -> (res: bool)
+        ensures
+            res == spec_preference_transition(current, next),
+            current.spec_is_terminal() ==> !res,
+            (current == next) ==> !res,
+    {
+        matches!(
+            (current, next),
+            (
+                PreferenceStatus::Active,
+                PreferenceStatus::Contested
+                    | PreferenceStatus::Superseded
+                    | PreferenceStatus::Retired,
+            ) | (
+                PreferenceStatus::Contested,
+                PreferenceStatus::Active
+                    | PreferenceStatus::Superseded
+                    | PreferenceStatus::Retired,
+            )
+        )
+    }
+
+    /// Verus-verified implementation of [`check_alignment_score`].
+    #[must_use]
+    pub(crate) const fn verified_alignment_score(
+        recurrence_count: u16,
+        matched_active_preferences: u16,
+        layer_gain: u8,
+        stratum: WorkStratum,
+        has_clean_backtest: bool,
+    ) -> (res: u32)
+        ensures
+            res == spec_alignment_score(
+                recurrence_count,
+                matched_active_preferences,
+                layer_gain,
+                stratum,
+                has_clean_backtest,
+            ),
+            15u32 <= res && res <= 2_293_995u32,
+    {
+        let clamped_gain: u32 = if layer_gain <= 4 { layer_gain as u32 } else { 4 };
+        let backtest_bonus: u32 = if has_clean_backtest { 50 } else { 0 };
+        let rec: u32 = (recurrence_count as u32) * 10;
+        let prefs: u32 = (matched_active_preferences as u32) * 25;
+        let gain_pts: u32 = clamped_gain * 40;
+        let stratum_pts: u32 = (stratum.rank() as u32) * 15;
+        rec + prefs + gain_pts + stratum_pts + backtest_bonus
+    }
+
+    /// Proof that prevention-ladder routing never regresses, is idempotent, and
+    /// strictly strengthens whenever a stronger layer is recommended.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_route_prevention_layer_monotone(
+        current: PreventionLayer,
+        recommended: PreventionLayer,
+    )
+        ensures
+            spec_route_prevention_layer(current, recommended).spec_can_supersede(current),
+            spec_route_prevention_layer(current, recommended).spec_can_supersede(recommended),
+            spec_route_prevention_layer(
+                spec_route_prevention_layer(current, recommended),
+                recommended,
+            ) == spec_route_prevention_layer(current, recommended),
+            recommended.spec_is_stronger_than(current)
+                ==> spec_route_prevention_layer(current, recommended).spec_is_stronger_than(
+                    current,
+                ),
+    {}
+
+    /// Proof that Orthogonal Challenges (foreign cross-review findings, contested
+    /// preference tensions, and disconfirming DST counterexamples) are ALWAYS routed
+    /// to `SignalLane::OrthogonalChallenge` independently of alignment score and can
+    /// never be suppressed or folded into `SignalLane::AlignmentRanked`.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_orthogonal_challenges_never_suppressed(
+        source: SignalSource,
+        status: ClaimStatus,
+        body_kind: SignalBodyKind,
+        has_disconfirming_witness: bool,
+        score_a: u32,
+        score_b: u32,
+    )
+        ensures
+            spec_orthogonal_challenge_kind(
+                source,
+                status,
+                body_kind,
+                has_disconfirming_witness,
+            ) is Some ==> (
+                spec_challenge_lane(
+                    spec_orthogonal_challenge_kind(
+                        source,
+                        status,
+                        body_kind,
+                        has_disconfirming_witness,
+                    ),
+                    score_a,
+                ) == SignalLane::OrthogonalChallenge
+                && spec_challenge_lane(
+                    spec_orthogonal_challenge_kind(
+                        source,
+                        status,
+                        body_kind,
+                        has_disconfirming_witness,
+                    ),
+                    score_a,
+                ) == spec_challenge_lane(
+                    spec_orthogonal_challenge_kind(
+                        source,
+                        status,
+                        body_kind,
+                        has_disconfirming_witness,
+                    ),
+                    score_b,
+                )
+            ),
+            source == SignalSource::CrossReview
+                ==> spec_orthogonal_challenge_kind(
+                    source,
+                    status,
+                    body_kind,
+                    has_disconfirming_witness,
+                ) is Some,
+            (status == ClaimStatus::Contested || body_kind == SignalBodyKind::PreferenceTension)
+                ==> spec_orthogonal_challenge_kind(
+                    source,
+                    status,
+                    body_kind,
+                    has_disconfirming_witness,
+                ) == Some(OrthogonalChallengeKind::ContestedPreferenceTension),
+            (has_disconfirming_witness
+                && matches!(
+                    source,
+                    SignalSource::DstSweep | SignalSource::DstCov | SignalSource::DstMutants
+                ))
+                ==> spec_orthogonal_challenge_kind(
+                    source,
+                    status,
+                    body_kind,
+                    has_disconfirming_witness,
+                ) is Some,
+    {}
+
+    /// Proof that the retirement gate fails closed unless the replacement layer is
+    /// strictly stronger, at least one mutant was tested, and zero mutants survived.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_retirement_gate_sound(
+        replacement: PreventionLayer,
+        retired: PreventionLayer,
+        mutants_tested: u32,
+        mutants_killed: u32,
+    )
+        ensures
+            spec_retirement_gate(replacement, retired, mutants_tested, mutants_killed)
+                .spec_is_satisfied()
+                <==> (replacement.spec_is_stronger_than(retired)
+                    && mutants_tested > 0u32
+                    && mutants_killed == mutants_tested),
+            !replacement.spec_is_stronger_than(retired)
+                ==> !spec_retirement_gate(replacement, retired, mutants_tested, mutants_killed)
+                    .spec_is_satisfied(),
+            mutants_tested == 0u32
+                ==> !spec_retirement_gate(replacement, retired, mutants_tested, mutants_killed)
+                    .spec_is_satisfied(),
+            mutants_killed != mutants_tested
+                ==> !spec_retirement_gate(replacement, retired, mutants_tested, mutants_killed)
+                    .spec_is_satisfied(),
+    {}
+
+    /// Proof that terminal `PreferenceStatus` states (`Superseded`, `Retired`) are
+    /// absorbing and no preference state permits a self-transition.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_preference_terminal_states_absorbing(
+        current: PreferenceStatus,
+        next: PreferenceStatus,
+    )
+        ensures
+            current.spec_is_terminal() ==> !spec_preference_transition(current, next),
+            !spec_preference_transition(current, current),
+    {}
+
+    /// Proof that alignment scoring is strictly monotone in active preference matches
+    /// and recurrence counts so superseding a rule strictly lowers future scores.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_alignment_score_monotone(
+        rec1: u16,
+        rec2: u16,
+        prefs1: u16,
+        prefs2: u16,
+        gain: u8,
+        stratum: WorkStratum,
+        backtest: bool,
+    )
+        requires
+            rec1 <= rec2,
+            prefs1 <= prefs2,
+        ensures
+            spec_alignment_score(rec1, prefs1, gain, stratum, backtest)
+                <= spec_alignment_score(rec2, prefs2, gain, stratum, backtest),
+            (prefs1 < prefs2)
+                ==> spec_alignment_score(rec1, prefs1, gain, stratum, backtest)
+                    < spec_alignment_score(rec2, prefs2, gain, stratum, backtest),
+            (rec1 < rec2)
+                ==> spec_alignment_score(rec1, prefs1, gain, stratum, backtest)
+                    < spec_alignment_score(rec2, prefs2, gain, stratum, backtest),
+    {}
+}
+
+/// Map a root [`FailureClass`] to its target [`PreventionLayer`].
+#[must_use]
+pub const fn check_failure_class_target_layer(class: FailureClass) -> PreventionLayer {
+    verified_failure_class_target_layer(class)
+}
+
+/// Route a weakness monotonically along the [`PreventionLayer`] ladder without regressing.
+#[must_use]
+pub const fn check_route_prevention_layer(
+    current: PreventionLayer,
+    recommended: PreventionLayer,
+) -> PreventionLayer {
+    verified_route_prevention_layer(current, recommended)
+}
+
+/// Promote a [`PreventionLayer`] one rung stronger, saturating at [`PreventionLayer::TypeShape`].
+#[must_use]
+pub const fn check_promote_one_layer(layer: PreventionLayer) -> PreventionLayer {
+    verified_promote_one_layer(layer)
+}
+
+/// Compute the non-negative strength gain (`0..=4`) from `current` to `target`.
+#[must_use]
+pub const fn check_layer_gain(current: PreventionLayer, target: PreventionLayer) -> u8 {
+    verified_layer_gain(current, target)
+}
+
+/// Classify whether a signal enters the dedicated [`SignalLane::OrthogonalChallenge`] lane.
+#[must_use]
+pub const fn check_orthogonal_challenge_kind(
+    source: SignalSource,
+    status: ClaimStatus,
+    body_kind: SignalBodyKind,
+    has_disconfirming_witness: bool,
+) -> Option<OrthogonalChallengeKind> {
+    verified_orthogonal_challenge_kind(source, status, body_kind, has_disconfirming_witness)
+}
+
+/// Route a signal into [`SignalLane::OrthogonalChallenge`] whenever `challenge_kind` is `Some`,
+/// independently of `alignment_score`.
+#[must_use]
+pub const fn check_challenge_lane(
+    challenge_kind: Option<OrthogonalChallengeKind>,
+    alignment_score: u32,
+) -> SignalLane {
+    verified_challenge_lane(challenge_kind, alignment_score)
+}
+
+/// Evaluate the fail-closed [`RetirementGateStatus`] of a compaction mutation exit check.
+#[must_use]
+pub const fn check_retirement_gate(
+    replacement: PreventionLayer,
+    retired: PreventionLayer,
+    mutants_tested: u32,
+    mutants_killed: u32,
+) -> RetirementGateStatus {
+    verified_retirement_gate(replacement, retired, mutants_tested, mutants_killed)
+}
+
+/// Verify whether transitioning a preference rule from `current` to `next` is permitted.
+#[must_use]
+pub const fn check_preference_transition(
+    current: PreferenceStatus,
+    next: PreferenceStatus,
+) -> bool {
+    verified_preference_transition(current, next)
+}
+
+/// Compute the deterministic event-linked alignment score for a promotion proposal.
+#[must_use]
+pub const fn check_alignment_score(
+    recurrence_count: u16,
+    matched_active_preferences: u16,
+    layer_gain: u8,
+    stratum: WorkStratum,
+    has_clean_backtest: bool,
+) -> u32 {
+    verified_alignment_score(
+        recurrence_count,
+        matched_active_preferences,
+        layer_gain,
+        stratum,
+        has_clean_backtest,
+    )
 }
 
 /// Verify whether a raw numeric `format_version` wire discriminator is supported (`1`).

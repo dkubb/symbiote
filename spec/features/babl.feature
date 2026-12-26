@@ -113,3 +113,39 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       When an automated telemetry source attempts to emit ClaimStatus Accepted or a direct Observed to Accepted transition is proposed without HumanRuling
       Then SignalEvent construction rejects automated acceptance with UnauthorizedSourceStatus
       And SignalLog admission refuses direct Observed to Accepted transitions without mutating existing claims or specifications
+
+  Rule: Deterministic clustering routes recurring Observed weaknesses along the PreventionLayer ladder
+
+    @BABL-13
+    Scenario: Recurring Observed weaknesses cluster by FailureClass and twin locations and route to stronger PreventionLayers
+      Given recurring Observed signals across twin crates and linked requirement tags covering representation, boundary, static policy, and coverage weaknesses
+      When weakness clustering and prevention-ladder routing execute over the SignalLog
+      Then twin locations sharing a FailureClass merge into one WeaknessCluster preserving all affected crates, linked tags, and causal parent EventIds
+      And every cluster routes to a PreventionLayer at least as strong as its current detection layer without regressing
+
+  Rule: Alignment ranking stays separated from the non-suppressed OrthogonalChallenge lane
+
+    @BABL-14
+    Scenario: Alignment ranking scores proposals by active preferences while OrthogonalChallenge preserves dissenting evidence
+      Given a SignalLog containing recurring Observed weaknesses, a CrossReview foreign pack finding, a Contested PreferenceTension, and a disconfirming DstSeed counterexample alongside active preference rules
+      When promotion planning ranks proposals and extracts orthogonal challenges
+      Then promotion proposals carry inspectable event-linked alignment scores ordered deterministically by active preference matches, recurrence, layer gain, stratum, and backtest evidence
+      And every foreign pack finding, Contested PreferenceTension, and disconfirming counterexample appears in the separate OrthogonalChallenge lane regardless of alignment score
+
+  Rule: Cross-preference alignment emits mutation-gated compaction and retirement proposals
+
+    @BABL-15
+    Scenario: Cross-preference alignment detects stronger-layer supersession and gates retirement on verified mutation exit checks
+      Given active preference rules covering the same topic at stronger and weaker PreventionLayers alongside duplicate same-layer rules
+      When cross-preference alignment checks evaluate the preference union and SignalLog
+      Then duplicate same-layer rules and stronger-layer supersessions emit explicit alignment findings
+      And every paired compaction and retirement proposal carries a typed RetirementGateStatus failing closed unless replacement is strictly stronger with positive tested mutants and zero surviving mutants
+
+  Rule: Human rulings validate transitions, enforce retirement gates, and update active preference ranking
+
+    @BABL-16
+    Scenario: Applying a HumanRuling validates causal parents, ClaimStatus transitions, retirement gates, and preference supersession
+      Given a SignalLog with Observed, Proposed, and Contested claims and active preference rules
+      When human rulings apply Accepted, Modified, Rejected, Contested, and Deferred verdicts with rationale, optional TradeOffCaseStudy, supersession links, and mutation exit checks
+      Then missing target events, illegal ClaimStatus transitions, and unsatisfied retirement gates fail closed without mutating the SignalLog
+      And accepted superseding rulings transition superseded or retired preferences to absorbing terminal PreferenceStatus values that no longer boost future alignment scores

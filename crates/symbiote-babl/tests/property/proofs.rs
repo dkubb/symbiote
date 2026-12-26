@@ -1,12 +1,17 @@
 use proptest::prelude::*;
 
 use super::{
-    check_body_status_compatible, check_claim_transition, check_clean_backtest_catch,
-    check_format_version_wire, check_human_verdict_status, check_layer_supersedes,
+    check_alignment_score, check_body_status_compatible, check_challenge_lane,
+    check_claim_transition, check_clean_backtest_catch, check_failure_class_target_layer,
+    check_format_version_wire, check_human_verdict_status, check_layer_gain,
+    check_layer_supersedes, check_orthogonal_challenge_kind, check_preference_transition,
+    check_promote_one_layer, check_retirement_gate, check_route_prevention_layer,
     check_source_allows_status,
 };
-use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource};
+use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource, WorkStratum};
+use crate::engine::{FailureClass, OrthogonalChallengeKind, SignalLane};
 use crate::event::SignalBodyKind;
+use crate::preference::{PreferenceStatus, RetirementGateStatus};
 
 mod check_format_version_wire {
     use super::*;
@@ -176,6 +181,209 @@ mod check_clean_backtest_catch {
                 check_clean_backtest_catch(pre_fix_caught, post_fix_fps),
                 pre_fix_caught && post_fix_fps == 0
             );
+        }
+    }
+}
+
+mod check_failure_class_target_layer {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn maps_each_class_deterministically(
+            class in prop::sample::select(FailureClass::members()),
+        ) {
+            let expected = match class {
+                FailureClass::InvalidStateRepresentation => PreventionLayer::TypeShape,
+                FailureClass::BoundaryInvariantViolation => PreventionLayer::BoundaryProof,
+                FailureClass::StaticPolicyViolation => PreventionLayer::DeterministicTool,
+                FailureClass::OracleOrCoverageGap => PreventionLayer::Evaluation,
+                FailureClass::ProcessGuidanceGap => PreventionLayer::Guidance,
+            };
+            prop_assert_eq!(check_failure_class_target_layer(class), expected);
+        }
+    }
+}
+
+mod check_route_prevention_layer {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn is_monotone_and_idempotent(
+            cur in prop::sample::select(PreventionLayer::members()),
+            rec in prop::sample::select(PreventionLayer::members()),
+        ) {
+            let routed = check_route_prevention_layer(cur, rec);
+            prop_assert!(routed.can_supersede(cur));
+            prop_assert!(routed.can_supersede(rec));
+            prop_assert_eq!(check_route_prevention_layer(routed, rec), routed);
+        }
+    }
+}
+
+mod check_promote_one_layer {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn promotes_strictly_below_type_shape(
+            layer in prop::sample::select(PreventionLayer::members()),
+        ) {
+            let promoted = check_promote_one_layer(layer);
+            prop_assert!(promoted.can_supersede(layer));
+            if layer == PreventionLayer::TypeShape {
+                prop_assert_eq!(promoted, PreventionLayer::TypeShape);
+            } else {
+                prop_assert!(promoted.is_stronger_than(layer));
+            }
+        }
+    }
+}
+
+mod check_layer_gain {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn matches_positive_strength_delta(
+            cur in prop::sample::select(PreventionLayer::members()),
+            tgt in prop::sample::select(PreventionLayer::members()),
+        ) {
+            let gain = check_layer_gain(cur, tgt);
+            prop_assert!(gain <= 4);
+            prop_assert_eq!(gain == 0, !tgt.is_stronger_than(cur));
+            prop_assert_eq!(gain, tgt.strength_rank().saturating_sub(cur.strength_rank()));
+        }
+    }
+}
+
+mod check_orthogonal_challenge_kind {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn never_misses_foreign_contested_or_disconfirming_signals(
+            src in prop::sample::select(SignalSource::members()),
+            st in prop::sample::select(ClaimStatus::members()),
+            kind in prop::sample::select(SignalBodyKind::members()),
+            witness in any::<bool>(),
+        ) {
+            let out = check_orthogonal_challenge_kind(src, st, kind, witness);
+            if st == ClaimStatus::Contested || kind == SignalBodyKind::PreferenceTension {
+                prop_assert_eq!(out, Some(OrthogonalChallengeKind::ContestedPreferenceTension));
+            } else if src == SignalSource::CrossReview {
+                prop_assert_eq!(out, Some(OrthogonalChallengeKind::ForeignPackFinding));
+            } else if witness
+                && matches!(
+                    src,
+                    SignalSource::DstSweep | SignalSource::DstCov | SignalSource::DstMutants
+                )
+            {
+                prop_assert_eq!(out, Some(OrthogonalChallengeKind::DisconfirmingCounterexample));
+            } else {
+                prop_assert_eq!(out, None);
+            }
+        }
+    }
+}
+
+mod check_challenge_lane {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn is_score_invariant_for_challenges(
+            kind in prop::option::of(prop::sample::select(OrthogonalChallengeKind::members())),
+            score_a in any::<u32>(),
+            score_b in any::<u32>(),
+        ) {
+            let lane_a = check_challenge_lane(kind, score_a);
+            let lane_b = check_challenge_lane(kind, score_b);
+            prop_assert_eq!(lane_a, lane_b);
+            if kind.is_some() {
+                prop_assert_eq!(lane_a, SignalLane::OrthogonalChallenge);
+            } else {
+                prop_assert_eq!(lane_a, SignalLane::AlignmentRanked);
+            }
+        }
+    }
+}
+
+mod check_retirement_gate {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn fails_closed_unless_stronger_and_all_mutants_killed(
+            replacement in prop::sample::select(PreventionLayer::members()),
+            retired in prop::sample::select(PreventionLayer::members()),
+            tested in 0u32..8,
+            killed in 0u32..8,
+        ) {
+            let status = check_retirement_gate(replacement, retired, tested, killed);
+            let expected_satisfied = replacement.is_stronger_than(retired) && tested > 0 && killed == tested;
+            prop_assert_eq!(status.is_satisfied(), expected_satisfied);
+            let expected = if !replacement.is_stronger_than(retired) {
+                RetirementGateStatus::ReplacementNotStronger
+            } else if killed > tested {
+                RetirementGateStatus::InvalidMutationCounts
+            } else if tested == 0 {
+                RetirementGateStatus::PendingMutationEvidence
+            } else if killed < tested {
+                RetirementGateStatus::SurvivingMutantsRemain
+            } else {
+                RetirementGateStatus::Satisfied
+            };
+            prop_assert_eq!(status, expected);
+        }
+    }
+}
+
+mod check_preference_transition {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn enforces_terminal_absorption_and_anti_reflexivity(
+            cur in prop::sample::select(PreferenceStatus::members()),
+            next in prop::sample::select(PreferenceStatus::members()),
+        ) {
+            let allowed = check_preference_transition(cur, next);
+            if cur.is_terminal() || cur == next {
+                prop_assert!(!allowed);
+            }
+            let expected = !cur.is_terminal() && cur != next;
+            prop_assert_eq!(allowed, expected);
+        }
+    }
+}
+
+mod check_alignment_score {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn is_bounded_and_monotone_in_recurrence_and_preferences(
+            rec in 0u16..100,
+            prefs in 0u16..100,
+            gain in 0u8..8,
+            stratum in prop::sample::select(WorkStratum::members()),
+            backtest in any::<bool>(),
+        ) {
+            let base = check_alignment_score(rec, prefs, gain, stratum, backtest);
+            prop_assert!((15..=2_293_995).contains(&base));
+            let more_rec = check_alignment_score(rec + 1, prefs, gain, stratum, backtest);
+            let more_prefs = check_alignment_score(rec, prefs + 1, gain, stratum, backtest);
+            prop_assert!(more_rec > base);
+            prop_assert!(more_prefs > base);
+            let clamped = u32::from(gain.min(4));
+            let expected = u32::from(rec) * 10
+                + u32::from(prefs) * 25
+                + clamped * 40
+                + u32::from(stratum.rank()) * 15
+                + if backtest { 50 } else { 0 };
+            prop_assert_eq!(base, expected);
         }
     }
 }

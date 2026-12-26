@@ -791,6 +791,33 @@ impl SignalEvent {
         })
     }
 
+    /// Construct a valid `SignalSource::HumanRuling` [`SignalEvent`] directly from
+    /// a [`HumanRulingPayload`], deriving its authorized [`ClaimStatus`] via
+    /// [`crate::proofs::check_human_verdict_status`] and linking `target_event`
+    /// as its causal parent by construction.
+    #[must_use]
+    pub(crate) fn from_human_ruling(
+        stratum: WorkStratum,
+        commit_oid: GitOid,
+        affected_crates: AffectedCrates,
+        linked_tags: LinkedTags,
+        ruling: HumanRulingPayload,
+    ) -> Self {
+        let status = crate::proofs::check_human_verdict_status(ruling.verdict);
+        let causal_parents = CausalParents { elements: alloc::vec![ruling.target_event] };
+        Self {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum,
+            status,
+            commit_oid,
+            affected_crates,
+            linked_tags,
+            causal_parents,
+            body: SignalBody::HumanRuling(ruling),
+        }
+    }
+
     /// Return the explicit [`FormatVersion`] of this signal.
     #[must_use]
     pub const fn format_version(&self) -> FormatVersion {

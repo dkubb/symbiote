@@ -11,8 +11,10 @@
 extern crate alloc;
 
 mod domain;
+mod engine;
 mod event;
 mod log;
+mod preference;
 mod proofs;
 
 pub use crate::domain::{
@@ -22,6 +24,12 @@ pub use crate::domain::{
     RequirementTagDigits, RequirementTagError, RequirementTagPrefix, RuleId, SignalSource,
     SignalSummary, UnsupportedFormatVersion, WorkStratum,
 };
+pub use crate::engine::{
+    AlignmentEvidence, FailureClass, OrthogonalChallenge, OrthogonalChallengeKind, PromotionPlan,
+    PromotionProposal, PromotionReport, RulingError, RulingOutcome, RulingRequest, SignalLane,
+    WeaknessCluster, analyze_signal_log, apply_human_ruling, classify_observation_failure_class,
+    effective_claim_status, plan_promotions,
+};
 pub use crate::event::{
     AffectedCrates, BoundedListError, BoundedUniqueList, CausalParents, HumanRulingPayload,
     LinkedTags, ObservationPayload, PreferenceTension, PreferenceTensionError, ProposalPayload,
@@ -29,8 +37,16 @@ pub use crate::event::{
     SignalEventParams, TradeOffCaseStudy, TradeOffCaseStudyError,
 };
 pub use crate::log::{SignalAdmissionError, SignalLog};
+pub use crate::preference::{
+    CompactionProposal, MutationExitCheck, PreferenceAlignmentFinding, PreferenceAlignmentKind,
+    PreferenceRule, PreferenceStatus, RetirementGateStatus, check_cross_preference_alignment,
+    resolve_preference_states,
+};
 pub use crate::proofs::{
-    check_body_status_compatible, check_claim_transition, check_clean_backtest_catch,
-    check_format_version_wire, check_human_verdict_status, check_layer_supersedes,
+    check_alignment_score, check_body_status_compatible, check_challenge_lane,
+    check_claim_transition, check_clean_backtest_catch, check_failure_class_target_layer,
+    check_format_version_wire, check_human_verdict_status, check_layer_gain,
+    check_layer_supersedes, check_orthogonal_challenge_kind, check_preference_transition,
+    check_promote_one_layer, check_retirement_gate, check_route_prevention_layer,
     check_source_allows_status,
 };
