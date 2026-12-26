@@ -1051,3 +1051,19 @@ fn a_failed_sweep_records_the_failing_seed() {
     });
     assert!(recorded, "the signal log has no witness for failing seed 3");
 }
+
+/// Known flaw: `T-BUG-WATCH-SEED-TRIPLE-MISMATCH`. Remove `should_panic` with the fix.
+///
+/// The simulator derives its seeds with `SimulationSeedTriple::from_single_seed`, which
+/// never gives a fixed offset such as `10^12` for start seed 0.
+#[test]
+#[should_panic(expected = "the log states a schedule seed that the simulator does not use")]
+fn the_log_states_no_seed_that_the_simulator_does_not_use() {
+    let success = ProcessOutput::new(ProcessExit::SUCCESS, "", "");
+    let cycles = sweep_twice("triple", success);
+    assert!(cycles.is_some(), "the two watch cycles did not complete");
+    assert!(
+        cycles.is_some_and(|cycles| !cycles.log.contains("1000000000000")),
+        "the log states a schedule seed that the simulator does not use"
+    );
+}
