@@ -5700,8 +5700,8 @@ mod batch_c3_runner_core_contracts {
             #[cfg(target_os = "macos")]
             {
                 prop_assert_eq!(process_group_has_only_zombies(PosixPid::MAX).ok(), Some(false));
-                prop_assert!(probe_leader_is_zombie(PosixPid::MAX).is_err());
             }
+            prop_assert!(probe_leader_is_zombie(PosixPid::MAX).is_err());
         }
 
         #[test]
@@ -6448,6 +6448,8 @@ mod batch_c3_runner_core_contracts {
             let _ = detected.containment_tier();
 
             // with_containment_root / with_containment_root_and_probe (Some + probe true/false, None) + probe_full_containment!
+            let r_none = StdProcessRunner::with_containment_root(SystemClock::new(), None);
+            prop_assert_eq!(r_none.control().cgroup_v2_root(), None);
             if let Ok(fake_root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote-test".to_owned()) {
                 let ctrl_cg = OsProcessControl::with_cgroup_v2_root(fake_root.clone());
                 prop_assert_eq!(ctrl_cg.cgroup_v2_root(), Some(&fake_root));

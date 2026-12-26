@@ -392,7 +392,20 @@ proptest! {
                         prop_assert_eq!(policy.commands_for_task(&t2).len(), 1);
                     }
 
-                    // resolve_manifest_file_with failing digester path
+                    // resolve_manifest_file_with failing digester path + symlinked protected dir canonicalization
+                    #[cfg(unix)]
+                    {
+                        let prot_alias = canon_ext.join("protected-alias");
+                        drop(fs::remove_file(&prot_alias));
+                        if std::os::unix::fs::symlink(&canon_work, &prot_alias).is_ok()
+                            && let Ok(alias_wd) =
+                                WorkingDir::try_new(prot_alias.to_string_lossy().into_owned())
+                        {
+                            let alias_paths = canonical_protected_paths(&[alias_wd]);
+                            prop_assert_eq!(alias_paths.len(), 2);
+                            prop_assert!(alias_paths.contains(&canon_work));
+                        }
+                    }
                     let prot_paths = canonical_protected_paths(&protected);
                     prop_assert!(
                         resolve_manifest_file_with(
