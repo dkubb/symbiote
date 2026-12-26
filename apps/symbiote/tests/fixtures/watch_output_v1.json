@@ -1,0 +1,30 @@
+{
+  "cleaned_worktrees": 1,
+  "commits_evaluated": 1,
+  "cycles_executed": 1,
+  "format_version": 1,
+  "git_ref": "main",
+  "last_completed_commit": "0123456789abcdef0123456789abcdef01234567",
+  "passes": [
+    {
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "elapsed_ms": 120,
+      "event_id": "7:1",
+      "outcome": "passed",
+      "pass": "static_verify"
+    },
+    {
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "elapsed_ms": 340,
+      "event_id": "7:2",
+      "outcome": "passed",
+      "pass": "dst_sweep"
+    }
+  ],
+  "preemptions": 0,
+  "repo_path": ".",
+  "scratch_dir": "/tmp/symbiote-watch-golden",
+  "signal_log_path": "/tmp/symbiote-watch-golden/babl-f-signals.jsonl",
+  "signals_emitted": 2,
+  "stop_reason": "completed_once"
+}

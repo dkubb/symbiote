@@ -64,6 +64,7 @@ mod app_command {
                 AppCommand::RunPlan,
                 AppCommand::Status,
                 AppCommand::Reconcile,
+                AppCommand::Watch,
             ]
         );
         #[cfg(not(feature = "sim"))]
@@ -75,6 +76,7 @@ mod app_command {
                 AppCommand::RunPlan,
                 AppCommand::Status,
                 AppCommand::Reconcile,
+                AppCommand::Watch,
             ]
         );
         for (idx, &cmd) in AppCommand::members().iter().enumerate() {
@@ -249,6 +251,8 @@ mod usage_text {
         assert!(text.contains("run"));
         assert!(text.contains("run-plan"));
         assert!(text.contains("status"));
+        assert!(text.contains("reconcile"));
+        assert!(text.contains("watch"));
     }
 }
 
@@ -2052,5 +2056,112 @@ mod requested_output_format_os {
             CliCommand::RunPlan(ref opts)
                 if opts.gate_config.as_ref().map(|c| c.max_tries.as_u8()) == Some(4)
         ));
+    }
+
+    #[test]
+    fn parses_watch_flags_and_rejects_invalid_or_conflicting_combinations() {
+        let def = parse_cli_args(["watch"]);
+        assert!(matches!(
+            def,
+            Ok(CliCommand::Watch(ref opts))
+                if opts.git_ref.as_str() == "main"
+                    && opts.repo_path.as_str() == "."
+                    && opts.cycle_limit == crate::WatchCycleLimit::UntilInterrupted
+                    && opts.format == OutputFormat::Text
+        ));
+
+        let bounded = parse_cli_args([
+            "watch",
+            "--ref",
+            "refs/heads/main",
+            "--repo",
+            "/tmp/r",
+            "--scratch-dir",
+            "/tmp/s",
+            "--signal-log",
+            "/tmp/s.jsonl",
+            "--poll-ms",
+            "100",
+            "--pass-budget-secs",
+            "60",
+            "--dst-seeds",
+            "5",
+            "--max-passes",
+            "1",
+            "--max-cycles",
+            "3",
+            "--json",
+        ]);
+        assert!(matches!(
+            bounded,
+            Ok(CliCommand::Watch(ref opts))
+                if opts.git_ref.as_str() == "refs/heads/main"
+                    && opts.max_passes.as_u8() == 1
+                    && opts.cycle_limit
+                        == crate::WatchCycleLimit::Bounded(crate::WatchMaxCycles::const_new::<3>())
+                    && opts.format == OutputFormat::Json
+        ));
+
+        let once = parse_cli_args(["watch", "--once"]);
+        assert!(matches!(
+            once,
+            Ok(CliCommand::Watch(ref opts)) if opts.cycle_limit == crate::WatchCycleLimit::Once
+        ));
+
+        assert_eq!(
+            parse_cli_args(["watch", "--once", "--max-cycles", "2"]),
+            Err(CliParseError::ConflictingFlags { first: "--once", second: "--max-cycles" })
+        );
+        assert!(matches!(
+            parse_cli_args(["watch", "--ref", "a..b"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--ref", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["watch", "--repo", ""]),
+            Err(CliParseError::InvalidFlagValue { flag: "--repo", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["watch", "--scratch-dir", ""]),
+            Err(CliParseError::InvalidFlagValue { flag: "--scratch-dir", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["watch", "--signal-log", ""]),
+            Err(CliParseError::InvalidFlagValue { flag: "--signal-log", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["watch", "--pass-budget-secs", "0"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--pass-budget-secs", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["watch", "--dst-seeds", "0"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--dst-seeds", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["watch", "--max-passes", "3"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--max-passes", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["watch", "--max-cycles", "0"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--max-cycles", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["watch", "--max-passes", "0"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--max-passes", .. })
+        ));
+
+        for flag in [
+            "--ref",
+            "--repo",
+            "--scratch-dir",
+            "--signal-log",
+            "--pass-budget-secs",
+            "--dst-seeds",
+            "--max-passes",
+            "--once",
+            "--max-cycles",
+        ] {
+            assert_eq!(crate::cli::canonical_flag_name(flag), flag);
+            let _ = crate::cli::value_taking_flag_name(flag);
+        }
     }
 }

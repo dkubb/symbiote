@@ -755,6 +755,55 @@ mod complete_cli_surface {
             );
             prop_assert!(bad_ev);
 
+            // Watch subcommand parsing (defaults, bounded, once, conflict, invalid values)
+            let mut watch_args = vec![
+                "watch".to_owned(),
+                "--ref".to_owned(),
+                "main".to_owned(),
+                "--repo".to_owned(),
+                ".".to_owned(),
+                "--scratch-dir".to_owned(),
+                "/tmp/w".to_owned(),
+                "--signal-log".to_owned(),
+                "/tmp/w.jsonl".to_owned(),
+                "--poll-ms".to_owned(),
+                "100".to_owned(),
+                "--pass-budget-secs".to_owned(),
+                "60".to_owned(),
+                "--dst-seeds".to_owned(),
+                "5".to_owned(),
+                "--max-passes".to_owned(),
+                "2".to_owned(),
+            ];
+            if use_json {
+                watch_args.push("--once".to_owned());
+                watch_args.push("--json".to_owned());
+            } else {
+                watch_args.push("--max-cycles".to_owned());
+                watch_args.push("2".to_owned());
+            }
+            prop_assert!(matches!(
+                parse_cli_args(&watch_args),
+                Ok(CliCommand::Watch(ref o)) if o.format == expected_fmt
+            ));
+            prop_assert!(matches!(
+                parse_cli_args(["watch"]),
+                Ok(CliCommand::Watch(ref o))
+                    if o.cycle_limit == crate::WatchCycleLimit::UntilInterrupted
+            ));
+            prop_assert_eq!(
+                parse_cli_args(["watch", "--once", "--max-cycles", "1"]),
+                Err(CliParseError::ConflictingFlags { first: "--once", second: "--max-cycles" })
+            );
+            prop_assert!(parse_cli_args(["watch", "--ref", "a..b"]).is_err());
+            prop_assert!(parse_cli_args(["watch", "--repo", ""]).is_err());
+            prop_assert!(parse_cli_args(["watch", "--scratch-dir", ""]).is_err());
+            prop_assert!(parse_cli_args(["watch", "--signal-log", ""]).is_err());
+            prop_assert!(parse_cli_args(["watch", "--pass-budget-secs", "0"]).is_err());
+            prop_assert!(parse_cli_args(["watch", "--dst-seeds", "0"]).is_err());
+            prop_assert!(parse_cli_args(["watch", "--max-passes", "3"]).is_err());
+            prop_assert!(parse_cli_args(["watch", "--max-cycles", "0"]).is_err());
+
             // Non-UTF-8 OS args
             #[cfg(unix)]
             {
@@ -826,6 +875,15 @@ mod complete_cli_surface {
                 "--job",
                 "--all",
                 "--evidence",
+                "--ref",
+                "--repo",
+                "--scratch-dir",
+                "--signal-log",
+                "--pass-budget-secs",
+                "--dst-seeds",
+                "--max-passes",
+                "--once",
+                "--max-cycles",
                 "<plan.yaml>",
                 "<state-dir>",
             ];

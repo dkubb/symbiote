@@ -1062,3 +1062,71 @@ mod format_cli_error {
         assert_eq!(rendered_json, include_str!("../fixtures/cli_error_v1.json").trim_end());
     }
 }
+
+mod format_watch_report_tests {
+    use super::*;
+    use crate::watch::{
+        GitRefName, SignalLogPath, WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchRepoPath,
+        WatchReport, WatchScratchDir, WatchStopReason,
+    };
+
+    #[test]
+    fn renders_watch_report_in_json_and_text() {
+        let checked = (|| -> Option<()> {
+            let oid =
+                symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
+            let report = WatchReport {
+                git_ref: GitRefName::try_new("main".to_owned()).ok()?,
+                repo_path: WatchRepoPath::try_new(".".to_owned()).ok()?,
+                scratch_dir: WatchScratchDir::try_new("/tmp/symbiote-watch-golden".to_owned())
+                    .ok()?,
+                signal_log_path: SignalLogPath::try_new(
+                    "/tmp/symbiote-watch-golden/babl-f-signals.jsonl".to_owned(),
+                )
+                .ok()?,
+                stop_reason: WatchStopReason::CompletedOnce,
+                cycles_executed: 1,
+                commits_evaluated: 1,
+                preemptions: 0,
+                signals_emitted: 2,
+                cleaned_worktrees: 1,
+                last_completed_commit: Some(oid.clone()),
+                passes: vec![
+                    WatchPassRecord {
+                        commit_oid: oid.clone(),
+                        pass: WatchPassKind::StaticVerify,
+                        outcome: WatchPassOutcome::Passed,
+                        elapsed_ms: 120,
+                        event_id: Some(symbiote_event_log::EventId::try_new(7, 1).ok()?),
+                    },
+                    WatchPassRecord {
+                        commit_oid: oid.clone(),
+                        pass: WatchPassKind::DstSweep,
+                        outcome: WatchPassOutcome::Passed,
+                        elapsed_ms: 340,
+                        event_id: Some(symbiote_event_log::EventId::try_new(7, 2).ok()?),
+                    },
+                ],
+            };
+
+            let json_out = super::super::format_watch_report(&report, OutputFormat::Json);
+            assert_eq!(json_out, include_str!("../fixtures/watch_output_v1.json").trim_end());
+
+            let text_out = super::super::format_watch_report(&report, OutputFormat::Text);
+            assert!(text_out.contains("Symbiote Watch Report"));
+            assert!(text_out.contains("event_id=7:1"));
+
+            let mut preempted_report = report;
+            preempted_report.last_completed_commit = None;
+            preempted_report.passes[1].outcome = WatchPassOutcome::Preempted;
+            preempted_report.passes[1].event_id = None;
+            let text_none =
+                super::super::format_watch_report(&preempted_report, OutputFormat::Text);
+            assert!(text_none.contains("last_completed_commit: none"));
+            assert!(text_none.contains("event_id=none"));
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

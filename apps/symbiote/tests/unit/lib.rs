@@ -1239,6 +1239,7 @@ mod execute_command_with_ports_tests {
     #[test]
     fn execute_command_propagates_openresponses_session_and_reconcile_errors() -> Result<(), String>
     {
+        static WATCH_CMD_COUNTER: AtomicU64 = AtomicU64::new(0);
         let open_cmd = parse_cli_args([
             "run",
             "--provider",
@@ -1269,6 +1270,70 @@ mod execute_command_with_ports_tests {
         .map_err(|err| format!("parse reconcile cmd: {err}"))?;
         let rec_err = execute_command_with(&rec_cmd, FakeProcessRunner::new(), |_| None);
         assert!(matches!(rec_err, Err(AppError::InvalidConfig { field: "state_dir", .. })));
+
+        let help_cmd = parse_cli_args(["--help"]).map_err(|err| format!("parse help: {err}"))?;
+        let help_out = execute_command_with(&help_cmd, FakeProcessRunner::new(), |_| None)
+            .map_err(|err| format!("execute help: {err}"))?;
+        assert!(help_out.contains("watch"));
+
+        let missing_status_cmd =
+            parse_cli_args(["status", "/nonexistent/symbiote-unit-status-dir"])
+                .map_err(|err| format!("parse status: {err}"))?;
+        assert!(
+            execute_command_with(&missing_status_cmd, FakeProcessRunner::new(), |_| None).is_err()
+        );
+
+        // Watch command through execute_command_with_ports (Ok and Err paths)
+        let wdir = ExclusiveTempDir::create_in(
+            &std::env::temp_dir(),
+            "symbiote-lib-watch-cmd",
+            &WATCH_CMD_COUNTER,
+            MAX_EXCLUSIVE_TEMP_DIR_ATTEMPTS,
+        )
+        .map_err(|err| format!("watch temp dir: {err}"))?;
+        let scratch = wdir.path().join("scratch");
+        let scratch_str = scratch.to_str().ok_or("utf8 scratch")?;
+        let watch_cmd = parse_cli_args([
+            "watch",
+            "--scratch-dir",
+            scratch_str,
+            "--max-passes",
+            "1",
+            "--once",
+            "--json",
+        ])
+        .map_err(|err| format!("parse watch cmd: {err}"))?;
+        let mut watch_runner = FakeProcessRunner::new();
+        watch_runner.push_stdout("0123456789abcdef0123456789abcdef01234567\n");
+        watch_runner.push_stdout("");
+        watch_runner.push_stdout("verify ok");
+        watch_runner.push_stdout("");
+        watch_runner.push_stdout("");
+        let clock = Arc::new(ManualClock::new());
+        let temp_id = Arc::new(ManualTempIdPort::new(wdir.path(), NonZeroU32::MIN));
+        let drain_wait = Arc::new(ManualDrainWait::new(Arc::clone(&clock)));
+        let watch_out = execute_command_with_ports(
+            &watch_cmd,
+            watch_runner,
+            |_| None,
+            clock.as_ref(),
+            temp_id.as_ref(),
+            drain_wait.as_ref(),
+        )
+        .map_err(|err| format!("execute watch cmd: {err}"))?;
+        assert!(watch_out.contains("\"format_version\": 1"));
+
+        let mut bad_runner = FakeProcessRunner::new();
+        bad_runner.push_stdout("not-a-valid-oid");
+        let watch_err = execute_command_with_ports(
+            &watch_cmd,
+            bad_runner,
+            |_| None,
+            clock.as_ref(),
+            temp_id.as_ref(),
+            drain_wait.as_ref(),
+        );
+        assert!(watch_err.is_err());
         Ok(())
     }
 }

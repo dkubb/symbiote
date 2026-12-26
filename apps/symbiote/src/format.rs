@@ -1,4 +1,4 @@
-//! Human-readable and JSON formatters for `demo`, `dst`, `schema`, `run`, `run-plan`, `status`, and `reconcile` outputs.
+//! Human-readable and JSON formatters for `demo`, `dst`, `schema`, `run`, `run-plan`, `status`, `reconcile`, and `watch` outputs.
 
 use core::fmt::Write as _;
 use core::num::NonZeroU8;
@@ -17,6 +17,7 @@ use crate::provenance::{GitCommitOid, ReconcileRationaleProvenance, WorktreeComm
 use crate::reconcile::{ReconcileResolution, ReconcileSummary, ReconciledJobEntry};
 use crate::session::{AppError, SessionSummary};
 use crate::status::{JobProducerProvenance, JobStatusSummary, SessionStatusSummary};
+use crate::watch::{WatchPassRecord, WatchReport};
 
 /// Bounded machine-readable CLI output format version discriminator (`1..=1`).
 ///
@@ -811,6 +812,76 @@ pub fn format_reconcile_summary(summary: &ReconcileSummary, format: OutputFormat
     }
     let _ = writeln!(out, "remaining_in_doubt: {}", summary.remaining_in_doubt.as_usize());
     let _ = write!(out, "disposition: {}", summary.disposition.as_str());
+    out
+}
+
+fn watch_passes_json(passes: &[WatchPassRecord]) -> Vec<Value> {
+    passes
+        .iter()
+        .map(|rec| {
+            json!({
+                "commit_oid": rec.commit_oid.as_str(),
+                "pass": rec.pass.as_str(),
+                "outcome": rec.outcome.as_str(),
+                "elapsed_ms": rec.elapsed_ms,
+                "event_id": rec.event_id.map(|id| id.to_string()),
+            })
+        })
+        .collect()
+}
+
+/// Format a [`WatchReport`] according to [`OutputFormat`].
+#[must_use]
+pub fn format_watch_report(report: &WatchReport, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
+        let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+            "git_ref": report.git_ref.as_str(),
+            "repo_path": report.repo_path.as_str(),
+            "scratch_dir": report.scratch_dir.as_str(),
+            "signal_log_path": report.signal_log_path.as_str(),
+            "stop_reason": report.stop_reason.as_str(),
+            "cycles_executed": report.cycles_executed,
+            "commits_evaluated": report.commits_evaluated,
+            "preemptions": report.preemptions,
+            "signals_emitted": report.signals_emitted,
+            "cleaned_worktrees": report.cleaned_worktrees,
+            "last_completed_commit": report
+                .last_completed_commit
+                .as_ref()
+                .map(symbiote_babl::GitOid::as_str),
+            "passes": watch_passes_json(&report.passes),
+        });
+        return format!("{value:#}");
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Symbiote Watch Report");
+    let _ = writeln!(out, "git_ref: {}", report.git_ref.as_str());
+    let _ = writeln!(out, "repo_path: {}", report.repo_path.as_str());
+    let _ = writeln!(out, "scratch_dir: {}", report.scratch_dir.as_str());
+    let _ = writeln!(out, "signal_log_path: {}", report.signal_log_path.as_str());
+    let _ = writeln!(out, "stop_reason: {}", report.stop_reason.as_str());
+    let _ = writeln!(out, "cycles_executed: {}", report.cycles_executed);
+    let _ = writeln!(out, "commits_evaluated: {}", report.commits_evaluated);
+    let _ = writeln!(out, "preemptions: {}", report.preemptions);
+    let _ = writeln!(out, "signals_emitted: {}", report.signals_emitted);
+    let _ = writeln!(out, "cleaned_worktrees: {}", report.cleaned_worktrees);
+    let last_commit =
+        report.last_completed_commit.as_ref().map_or("none", symbiote_babl::GitOid::as_str);
+    let _ = writeln!(out, "last_completed_commit: {last_commit}");
+    let _ = write!(out, "passes: {}", report.passes.len());
+    for rec in &report.passes {
+        let event_label = rec.event_id.map_or_else(|| "none".to_owned(), |id| id.to_string());
+        let _ = write!(
+            out,
+            "\n  - commit={} pass={} outcome={} elapsed_ms={} event_id={event_label}",
+            rec.commit_oid.as_str(),
+            rec.pass.as_str(),
+            rec.outcome.as_str(),
+            rec.elapsed_ms,
+        );
+    }
     out
 }
 

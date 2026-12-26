@@ -600,3 +600,58 @@ fn plan_v1_golden_fixtures_match_canonical_formatter_outputs() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[test]
+fn watch_v1_golden_fixtures_match_canonical_formatter_and_signal_log_replay() {
+    let checked = (|| -> Option<()> {
+        let oid =
+            symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
+        let report = symbiote::WatchReport {
+            git_ref: symbiote::GitRefName::try_new("main".to_owned()).ok()?,
+            repo_path: symbiote::WatchRepoPath::try_new(".".to_owned()).ok()?,
+            scratch_dir: symbiote::WatchScratchDir::try_new(
+                "/tmp/symbiote-watch-golden".to_owned(),
+            )
+            .ok()?,
+            signal_log_path: symbiote::SignalLogPath::try_new(
+                "/tmp/symbiote-watch-golden/babl-f-signals.jsonl".to_owned(),
+            )
+            .ok()?,
+            stop_reason: symbiote::WatchStopReason::CompletedOnce,
+            cycles_executed: 1,
+            commits_evaluated: 1,
+            preemptions: 0,
+            signals_emitted: 2,
+            cleaned_worktrees: 1,
+            last_completed_commit: Some(oid.clone()),
+            passes: vec![
+                symbiote::WatchPassRecord {
+                    commit_oid: oid.clone(),
+                    pass: symbiote::WatchPassKind::StaticVerify,
+                    outcome: symbiote::WatchPassOutcome::Passed,
+                    elapsed_ms: 120,
+                    event_id: Some(EventId::try_new(7, 1).ok()?),
+                },
+                symbiote::WatchPassRecord {
+                    commit_oid: oid,
+                    pass: symbiote::WatchPassKind::DstSweep,
+                    outcome: symbiote::WatchPassOutcome::Passed,
+                    elapsed_ms: 340,
+                    event_id: Some(EventId::try_new(7, 2).ok()?),
+                },
+            ],
+        };
+        assert_eq!(
+            symbiote::format_watch_report(&report, OutputFormat::Json),
+            include_str!("../fixtures/watch_output_v1.json").trim_end()
+        );
+        let (records, log) = symbiote::parse_and_replay_signal_log(include_str!(
+            "../fixtures/watch_signal_log_v1.jsonl"
+        ))
+        .ok()?;
+        assert_eq!(records.len(), 2);
+        assert_eq!(log.len(), 2);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

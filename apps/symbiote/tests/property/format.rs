@@ -967,6 +967,54 @@ mod complete_text_and_json_formatters {
                 prop_assert!(text.contains("resolution=retried"));
                 prop_assert!(text.contains("resolution=cancelled"));
             }
+
+            // WatchReport in Json and Text modes (Some/None last_completed_commit & event_id)
+            if let (Ok(git_ref), Ok(repo_path), Ok(scratch_dir), Ok(signal_log_path), Ok(oid), Ok(ev1)) = (
+                crate::watch::GitRefName::try_new("main".to_owned()),
+                crate::watch::WatchRepoPath::try_new(".".to_owned()),
+                crate::watch::WatchScratchDir::try_new("/tmp/w".to_owned()),
+                crate::watch::SignalLogPath::try_new("/tmp/w/s.jsonl".to_owned()),
+                symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
+                EventId::try_new(7, 1),
+            ) {
+                let watch = crate::watch::WatchReport {
+                    git_ref,
+                    repo_path,
+                    scratch_dir,
+                    signal_log_path,
+                    stop_reason: crate::watch::WatchStopReason::CompletedOnce,
+                    cycles_executed: 1,
+                    commits_evaluated: 1,
+                    preemptions: 0,
+                    signals_emitted: 1,
+                    cleaned_worktrees: 1,
+                    last_completed_commit: if has_warning { Some(oid.clone()) } else { None },
+                    passes: vec![
+                        crate::watch::WatchPassRecord {
+                            commit_oid: oid.clone(),
+                            pass: crate::watch::WatchPassKind::StaticVerify,
+                            outcome: crate::watch::WatchPassOutcome::Passed,
+                            elapsed_ms: 50,
+                            event_id: Some(ev1),
+                        },
+                        crate::watch::WatchPassRecord {
+                            commit_oid: oid,
+                            pass: crate::watch::WatchPassKind::DstSweep,
+                            outcome: crate::watch::WatchPassOutcome::Preempted,
+                            elapsed_ms: 0,
+                            event_id: None,
+                        },
+                    ],
+                };
+                let w_json = crate::format_watch_report(&watch, OutputFormat::Json);
+                let parsed = serde_json::from_str::<Value>(&w_json);
+                prop_assert!(parsed.is_ok());
+                if let Ok(v) = parsed {
+                    prop_assert_eq!(v["format_version"].as_u64(), Some(1));
+                }
+                let w_text = crate::format_watch_report(&watch, OutputFormat::Text);
+                prop_assert!(w_text.contains("Symbiote Watch Report"));
+            }
         }
     }
 }

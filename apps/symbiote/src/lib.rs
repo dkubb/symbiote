@@ -16,6 +16,7 @@ mod provenance;
 mod reconcile;
 mod session;
 mod status;
+mod watch;
 
 pub use crate::entry::run_main;
 
@@ -236,6 +237,7 @@ fn execute_command_dyn(
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
     drain_wait: &dyn DrainWaitPort,
+    interrupt: &AtomicBool,
 ) -> Result<String, AppError> {
     match command {
         CliCommand::Help(text) | CliCommand::Version(text) => {
@@ -267,17 +269,20 @@ fn execute_command_dyn(
             .map(|summary| format_reconcile_summary(&summary, opts.format)),
         CliCommand::RunPlan(opts) => {
             let spawner = SyncRunnerSpawner(runner);
-            let interrupt = AtomicBool::new(false);
             let output = execute_plan_with_ports(
                 opts,
                 spawner,
                 clock,
                 temp_id,
                 drain_wait,
-                &interrupt,
+                interrupt,
                 noop_progress,
             )?;
             Ok(format_plan_execution_output(&output, opts.format))
+        }
+        CliCommand::Watch(opts) => {
+            crate::watch::execute_watch_dyn(opts, runner, clock, temp_id, drain_wait, interrupt)
+                .map(|report| format_watch_report(&report, opts.format))
         }
     }
 }
@@ -322,10 +327,26 @@ fn execute_cli_command_with_system(
     } else if matches!(command, CliCommand::Run(_)) {
         let mut runner = StdProcessRunner::with_detected_containment(clock);
         progress(&format_process_containment_ndjson(runner.containment_tier()));
-        execute_command_dyn(command, &mut runner, &system_env_var, &clock, &temp_id, &drain_wait)
+        execute_command_dyn(
+            command,
+            &mut runner,
+            &system_env_var,
+            &clock,
+            &temp_id,
+            &drain_wait,
+            interrupt,
+        )
     } else {
         let mut runner = StdProcessRunner::with_clock(clock);
-        execute_command_dyn(command, &mut runner, &system_env_var, &clock, &temp_id, &drain_wait)
+        execute_command_dyn(
+            command,
+            &mut runner,
+            &system_env_var,
+            &clock,
+            &temp_id,
+            &drain_wait,
+            interrupt,
+        )
     }
 }
 
@@ -344,7 +365,7 @@ pub use crate::cli::{DemoOptions, DstOptions};
 pub use crate::format::{
     CliOutputFormatVersion, format_cli_error, format_plan_dry_run, format_plan_execution_output,
     format_plan_run_summary, format_provider_schema, format_reconcile_summary,
-    format_session_status, format_session_summary,
+    format_session_status, format_session_summary, format_watch_report,
 };
 #[cfg(feature = "sim")]
 pub use crate::format::{format_demo_report, format_dst_reports};
@@ -388,6 +409,16 @@ pub use crate::status::{
     CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, JobProducerProvenance,
     JobStatusList, JobStatusSummary, MAX_STATUS_JOBS, ProvenanceLogTailHealth, SessionRecordList,
     SessionStatusSummary, StatusDiagnostic, StatusDisposition, inspect_session_status,
+};
+pub use crate::watch::{
+    DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
+    DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, GitRefName, MAX_WATCH_CYCLES,
+    MAX_WATCH_PASS_BUDGET_SECS, MAX_WATCH_PASSES, SafeGitRef, SafeGitRefError, SignalLogPath,
+    SignalLogRecord, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX,
+    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchMaxCycles, WatchMaxPasses, WatchOptions,
+    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchRepoPath,
+    WatchReport, WatchScratchDir, WatchStopReason, execute_watch_with_ports, load_signal_log,
+    parse_and_replay_signal_log,
 };
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
@@ -509,7 +540,8 @@ where
     T: TempIdPort + ?Sized,
     W: DrainWaitPort + ?Sized,
 {
-    execute_command_dyn(command, &mut runner, &env_get, &clock, &temp_id, &drain_wait)
+    let interrupt = AtomicBool::new(false);
+    execute_command_dyn(command, &mut runner, &env_get, &clock, &temp_id, &drain_wait, &interrupt)
 }
 
 /// Execute a parsed [`CliCommand`] using injectable [`ProcessRunner`],

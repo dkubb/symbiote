@@ -117,6 +117,7 @@ flowchart TB
   app --> elog
   app --> ctx
   app --> atlas
+  app --> babl
   app --> kernel
   app --> sched
   app --> plan
@@ -278,8 +279,9 @@ exceptions:
     `plan_bindings.json` persistence, budget/poll halting, and resumable
     concurrent execution (`plan_runner.rs`); lock-free read-only `Session`
     disposition inspection (`status.rs`); offline operator-attested `InDoubt`
-    reconciliation (`reconcile.rs`); and starter catalog/session orchestration
-    (`session.rs`).
+    reconciliation (`reconcile.rs`); detached-worktree background watch
+    verification emitting `symbiote-babl` `SignalEvent`s (`watch.rs`); and
+    starter catalog/session orchestration (`session.rs`).
 
 ## 4. Injectable Port and Domain Trait Inventory
 

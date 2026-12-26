@@ -27,6 +27,12 @@ use vstd::prelude::int;
 use crate::plan_runner::{
     GateCliConfig, GateCommandLine, GateSpecPath, GateSpecSource, MAX_GATE_COMMANDS,
 };
+use crate::watch::{
+    DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
+    DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, GitRefName, SignalLogPath,
+    WatchCycleLimit, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
+    WatchRepoPath, WatchScratchDir,
+};
 
 verin::verus! {
     /// Default initial seed for the `demo` and `dst` subcommands (`1`).
@@ -146,6 +152,9 @@ pub enum AppCommand {
     /// Reconcile stranded `InDoubt` `Job`s with explicit operator retry evidence.
     #[verin(wire = "reconcile")]
     Reconcile,
+    /// Watch a local Git ref and run budgeted verification passes over detached worktrees.
+    #[verin(wire = "watch")]
+    Watch,
 }
 
 /// Closed set of supported `symbiote` CLI subcommands (simulator feature disabled).
@@ -168,6 +177,9 @@ pub enum AppCommand {
     /// Reconcile stranded `InDoubt` `Job`s with explicit operator retry evidence.
     #[verin(wire = "reconcile")]
     Reconcile,
+    /// Watch a local Git ref and run budgeted verification passes over detached worktrees.
+    #[verin(wire = "watch")]
+    Watch,
 }
 
 /// Closed set of supported provider backends for the `run` subcommand.
@@ -831,6 +843,8 @@ pub enum CliCommand {
     Status(StatusOptions),
     /// Reconcile stranded `InDoubt` `Job`s with explicit operator retry evidence.
     Reconcile(ReconcileOptions),
+    /// Watch a local Git ref and run budgeted verification passes over detached worktrees.
+    Watch(WatchOptions),
 }
 
 /// Typed fail-closed error returned when CLI arguments violate grammar or bounds.
@@ -914,7 +928,8 @@ pub const fn usage_text() -> &'static str {
             "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
             "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
             "  status    <state-dir> [--json]\n",
-            "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
+            "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
+            "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=2>] [--once | --max-cycles <1..=100000>] [--json]",
         )
     }
     #[cfg(not(feature = "sim"))]
@@ -926,7 +941,8 @@ pub const fn usage_text() -> &'static str {
             "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
             "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
             "  status    <state-dir> [--json]\n",
-            "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
+            "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
+            "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=2>] [--once | --max-cycles <1..=100000>] [--json]",
         )
     }
 }
@@ -963,6 +979,8 @@ enum ClapCommand {
     Status(ClapStatusArgs),
     /// Reconcile stranded in-doubt jobs with explicit operator retry evidence.
     Reconcile(ClapReconcileArgs),
+    /// Watch a local Git ref and run budgeted verification passes over detached worktrees.
+    Watch(ClapWatchArgs),
 }
 
 #[cfg(feature = "sim")]
@@ -1148,12 +1166,48 @@ struct ClapReconcileArgs {
     json: bool,
 }
 
+#[derive(Args, Debug)]
+struct ClapWatchArgs {
+    /// Local Git ref watched for new commits (default: main).
+    #[arg(long = "ref", default_value = DEFAULT_WATCH_REF, value_parser = parse_git_ref_name_value)]
+    git_ref: GitRefName,
+    /// Path to the watched local Git repository (default: .).
+    #[arg(long = "repo", default_value = DEFAULT_WATCH_REPO, value_parser = parse_watch_repo_path_value)]
+    repo: WatchRepoPath,
+    /// Optional scratch directory holding detached worktrees and isolated Cargo target dirs.
+    #[arg(long = "scratch-dir", value_parser = parse_watch_scratch_dir_value)]
+    scratch_dir: Option<WatchScratchDir>,
+    /// Optional path to the append-only babl-f JSONL signal log.
+    #[arg(long = "signal-log", value_parser = parse_signal_log_path_value)]
+    signal_log: Option<SignalLogPath>,
+    /// Sleep duration in milliseconds between idle ref polls (1..=60000).
+    #[arg(long = "poll-ms", value_parser = parse_poll_ms_clap)]
+    poll_ms: Option<PollIntervalMs>,
+    /// Wall-clock budget in seconds per verification pass (1..=3600).
+    #[arg(long = "pass-budget-secs", value_parser = parse_watch_pass_budget_secs_clap)]
+    pass_budget_secs: Option<WatchPassBudgetSecs>,
+    /// Bounded DST seed count passed to cargo xtask dst --profile bounded (1..=100000).
+    #[arg(long = "dst-seeds", value_parser = parse_seed_count_value)]
+    dst_seeds: Option<SeedCount>,
+    /// Maximum verification passes per commit (1 = verify only, 2 = verify + dst).
+    #[arg(long = "max-passes", value_parser = parse_watch_max_passes_clap)]
+    max_passes: Option<WatchMaxPasses>,
+    /// Evaluate the current ref tip once and exit cleanly.
+    #[arg(long, action = ArgAction::SetTrue)]
+    once: bool,
+    /// Maximum poll cycles to execute before exiting cleanly (1..=100000).
+    #[arg(long = "max-cycles", value_parser = parse_watch_max_cycles_clap)]
+    max_cycles: Option<WatchMaxCycles>,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
 #[cfg(feature = "sim")]
 fn parse_sim_seed_value(raw: &str) -> Result<SimSeed, String> {
     raw.parse::<u64>().map(SimSeed::new).map_err(|err| err.to_string())
 }
 
-#[cfg(feature = "sim")]
 fn parse_seed_count_value(raw: &str) -> Result<SeedCount, String> {
     SeedCount::from_str(raw).map_err(|err| err.to_string())
 }
@@ -1263,6 +1317,34 @@ fn parse_reconcile_evidence_value(raw: &str) -> Result<ReconcileEvidence, String
     ReconcileEvidence::try_new(raw.to_owned()).map_err(|err| err.to_string())
 }
 
+fn parse_git_ref_name_value(raw: &str) -> Result<GitRefName, String> {
+    GitRefName::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_watch_repo_path_value(raw: &str) -> Result<WatchRepoPath, String> {
+    WatchRepoPath::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_watch_scratch_dir_value(raw: &str) -> Result<WatchScratchDir, String> {
+    WatchScratchDir::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_signal_log_path_value(raw: &str) -> Result<SignalLogPath, String> {
+    SignalLogPath::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_watch_pass_budget_secs_clap(raw: &str) -> Result<WatchPassBudgetSecs, String> {
+    WatchPassBudgetSecs::from_str(raw).map_err(|err| err.to_string())
+}
+
+fn parse_watch_max_passes_clap(raw: &str) -> Result<WatchMaxPasses, String> {
+    WatchMaxPasses::from_str(raw).map_err(|err| err.to_string())
+}
+
+fn parse_watch_max_cycles_clap(raw: &str) -> Result<WatchMaxCycles, String> {
+    WatchMaxCycles::from_str(raw).map_err(|err| err.to_string())
+}
+
 fn matched_secret_flag_bytes(arg: &[u8]) -> Option<&'static str> {
     const SECRET_FLAGS: [(&[u8], &str); 4] = [
         (b"--api-key", "--api-key"),
@@ -1316,6 +1398,15 @@ fn canonical_flag_name(raw: &str) -> &'static str {
         "--job" => "--job",
         "--all" => "--all",
         "--evidence" => "--evidence",
+        "--ref" => "--ref",
+        "--repo" => "--repo",
+        "--scratch-dir" => "--scratch-dir",
+        "--signal-log" => "--signal-log",
+        "--pass-budget-secs" => "--pass-budget-secs",
+        "--dst-seeds" => "--dst-seeds",
+        "--max-passes" => "--max-passes",
+        "--once" => "--once",
+        "--max-cycles" => "--max-cycles",
         "<plan.yaml>" => "<plan.yaml>",
         "<state-dir>" => "<state-dir>",
         _ => "<argument>",
@@ -1367,6 +1458,14 @@ fn value_taking_flag_name(token: &str) -> Option<&'static str> {
         "--max-task-tries" => Some("--max-task-tries"),
         "--job" => Some("--job"),
         "--evidence" => Some("--evidence"),
+        "--ref" => Some("--ref"),
+        "--repo" => Some("--repo"),
+        "--scratch-dir" => Some("--scratch-dir"),
+        "--signal-log" => Some("--signal-log"),
+        "--pass-budget-secs" => Some("--pass-budget-secs"),
+        "--dst-seeds" => Some("--dst-seeds"),
+        "--max-passes" => Some("--max-passes"),
+        "--max-cycles" => Some("--max-cycles"),
         _ => None,
     }
 }
@@ -1624,6 +1723,7 @@ fn parse_cli_args_os_vec(raw_args: Vec<OsString>) -> Result<CliCommand, CliParse
             format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
         })),
         ClapCommand::Reconcile(args) => build_reconcile_options(args).map(CliCommand::Reconcile),
+        ClapCommand::Watch(args) => build_watch_options(args).map(CliCommand::Watch),
     }
 }
 
@@ -1716,6 +1816,36 @@ fn build_reconcile_options(args: ClapReconcileArgs) -> Result<ReconcileOptions, 
         state_dir: args.state_dir,
         target,
         evidence: args.evidence,
+        format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
+    })
+}
+
+fn build_watch_options(args: ClapWatchArgs) -> Result<WatchOptions, CliParseError> {
+    let cycle_limit = match (args.once, args.max_cycles) {
+        (true, Some(_)) => {
+            return Err(CliParseError::ConflictingFlags {
+                first: "--once",
+                second: "--max-cycles",
+            });
+        }
+        (true, None) => WatchCycleLimit::Once,
+        (false, Some(limit)) => WatchCycleLimit::Bounded(limit),
+        (false, None) => WatchCycleLimit::UntilInterrupted,
+    };
+    Ok(WatchOptions {
+        git_ref: args.git_ref,
+        repo_path: args.repo,
+        scratch_dir: args.scratch_dir,
+        signal_log_path: args.signal_log,
+        poll_ms: args.poll_ms.unwrap_or(PollIntervalMs::const_new::<DEFAULT_WATCH_POLL_MS>()),
+        pass_budget_secs: args
+            .pass_budget_secs
+            .unwrap_or(WatchPassBudgetSecs::const_new::<DEFAULT_WATCH_PASS_BUDGET_SECS>()),
+        dst_seeds: args.dst_seeds.unwrap_or(SeedCount::const_new::<DEFAULT_WATCH_DST_SEEDS>()),
+        max_passes: args
+            .max_passes
+            .unwrap_or(WatchMaxPasses::const_new::<DEFAULT_WATCH_MAX_PASSES>()),
+        cycle_limit,
         format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
     })
 }

@@ -1,0 +1,664 @@
+use core::num::{NonZeroU8, NonZeroU32};
+use core::str::FromStr;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use proptest::prelude::*;
+use symbiote_adapter_cli::{
+    ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
+    ProcessFailure, ProcessOutput, ProcessRunner,
+};
+use symbiote_babl::{
+    AffectedCrates, CausalParents, ClaimStatus, FormatVersion, GitOid, LinkedTags,
+    ObservationPayload, PreventionLayer, SignalBody, SignalEventParams, SignalSource,
+    SignalSummary, WorkStratum,
+};
+use symbiote_event_log::EventId;
+use symbiote_runtime::{ManualClock, ManualDrainWait, ManualTempIdPort};
+use verin::Predicate as _;
+
+use super::{
+    DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
+    DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, GitRefName, MAX_WATCH_CYCLES, SafeGitRef,
+    SafeGitRefError, SignalLogPath, SignalLogRecord, WATCH_PRODUCER_ID, WATCH_TARGET_PREFIX,
+    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchMaxCycles, WatchMaxPasses, WatchOptions,
+    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchRepoPath, WatchScratchDir,
+    WatchStopReason, append_signal_line_with_io, build_causal_parents, build_watch_command_spec,
+    emit_signal_record_from_parts, encode_observation_record_json, execute_watch_dyn_with_cargo,
+    execute_watch_with_ports, load_signal_log, next_watch_event_id, parse_and_replay_signal_log,
+    parse_signal_event_params, parse_signal_log_path, parse_signal_summary,
+    parse_watch_scratch_dir, parse_watch_working_dir, run_git_command_with_program,
+    write_signal_line, write_signal_line_file,
+};
+use crate::cli::{OutputFormat, PollIntervalMs, SeedCount};
+
+const OID_1: &str = "0123456789abcdef0123456789abcdef01234567";
+const OID_2: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+struct PropWriter(bool);
+
+impl io::Write for PropWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0 { Err(io::Error::other("w")) } else { Ok(buf.len()) }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+enum PropStep {
+    Output { exit: ProcessExit, stdout: String, stderr: String, create_wt_dir: bool },
+    Cancelled,
+    TimedOut(CliTimeoutSecs),
+    UnconfirmedTimedOut(CliTimeoutSecs),
+    IoErr(&'static str),
+}
+
+struct PropWatchRunner {
+    steps: VecDeque<PropStep>,
+    clock: Arc<ManualClock>,
+    interrupt_after_cargo: Option<(usize, Arc<AtomicBool>)>,
+    cargo_count: usize,
+}
+
+impl PropWatchRunner {
+    fn new(clock: Arc<ManualClock>) -> Self {
+        Self { steps: VecDeque::new(), clock, interrupt_after_cargo: None, cargo_count: 0 }
+    }
+
+    fn push_ok(&mut self, stdout: &str) {
+        self.steps.push_back(PropStep::Output {
+            exit: ProcessExit::SUCCESS,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+            create_wt_dir: false,
+        });
+    }
+
+    fn push_wt_add(&mut self) {
+        self.steps.push_back(PropStep::Output {
+            exit: ProcessExit::SUCCESS,
+            stdout: String::new(),
+            stderr: String::new(),
+            create_wt_dir: true,
+        });
+    }
+
+    fn push_fail(&mut self, code: u8, stderr: &str) {
+        self.steps.push_back(PropStep::Output {
+            exit: ProcessExit::Exited(ExitCode::new(code)),
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            create_wt_dir: false,
+        });
+    }
+
+    fn pop_step(&mut self, spec: &CommandSpec) -> PropStep {
+        let step = self.steps.pop_front().unwrap_or(PropStep::Output {
+            exit: ProcessExit::SUCCESS,
+            stdout: String::new(),
+            stderr: String::new(),
+            create_wt_dir: false,
+        });
+        if let PropStep::Output { create_wt_dir: true, .. } = &step
+            && let Some(wt_arg) = spec.args.as_slice().get(5)
+        {
+            drop(fs::create_dir_all(wt_arg));
+        }
+        step
+    }
+}
+
+impl ProcessRunner for PropWatchRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        match self.pop_step(spec) {
+            PropStep::Output { exit, stdout, stderr, .. } => {
+                Ok(ProcessOutput::new(exit, stdout, stderr))
+            }
+            PropStep::TimedOut(timeout) | PropStep::UnconfirmedTimedOut(timeout) => {
+                Err(ProcessError::TimedOut { timeout })
+            }
+            PropStep::IoErr(msg) => Err(ProcessError::IoFailed(msg.to_owned())),
+            PropStep::Cancelled => Err(ProcessError::IoFailed("cancelled".to_owned())),
+        }
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        _env_policy: &ChildEnvPolicy,
+        _timeout: Option<CliTimeoutSecs>,
+        _budget_ms: Option<u64>,
+        _cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        self.cargo_count = self.cargo_count.saturating_add(1);
+        let _ = self.clock.advance_millis(10);
+        if let Some((at, ref flag)) = self.interrupt_after_cargo
+            && self.cargo_count == at
+        {
+            flag.store(true, Ordering::Release);
+        }
+        match self.pop_step(spec) {
+            PropStep::Output { exit, stdout, stderr, .. } => {
+                Ok(Some(ProcessOutput::new(exit, stdout, stderr)))
+            }
+            PropStep::Cancelled => Ok(None),
+            PropStep::TimedOut(timeout) => {
+                Err(ProcessFailure::from_error(ProcessError::TimedOut { timeout }))
+            }
+            PropStep::UnconfirmedTimedOut(timeout) => {
+                struct DummyHandle;
+                impl symbiote_adapter_cli::SpawnedProcess for DummyHandle {
+                    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                        Ok(None)
+                    }
+                    fn kill(&mut self) -> Result<(), ProcessError> {
+                        Ok(())
+                    }
+                }
+                Err(ProcessFailure::with_unconfirmed_stop(
+                    ProcessError::TimedOut { timeout },
+                    symbiote_adapter_cli::BoxedSpawnedProcess::new(Box::new(DummyHandle)),
+                ))
+            }
+            PropStep::IoErr(msg) => {
+                Err(ProcessFailure::from_error(ProcessError::IoFailed(msg.to_owned())))
+            }
+        }
+    }
+}
+
+fn prop_temp_dir(tag: &str, case: u32) -> PathBuf {
+    let dir = std::env::temp_dir()
+        .join(format!("symbiote-prop-watch-{tag}-{}-{case}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    drop(fs::create_dir_all(&dir));
+    dir
+}
+
+fn build_opts(
+    scratch: Option<WatchScratchDir>,
+    log: Option<SignalLogPath>,
+    max_passes: WatchMaxPasses,
+    cycle_limit: WatchCycleLimit,
+) -> Option<WatchOptions> {
+    Some(WatchOptions {
+        git_ref: GitRefName::try_new(DEFAULT_WATCH_REF.to_owned()).ok()?,
+        repo_path: WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?,
+        scratch_dir: scratch,
+        signal_log_path: log,
+        poll_ms: PollIntervalMs::const_new::<DEFAULT_WATCH_POLL_MS>(),
+        pass_budget_secs: WatchPassBudgetSecs::const_new::<DEFAULT_WATCH_PASS_BUDGET_SECS>(),
+        dst_seeds: SeedCount::const_new::<DEFAULT_WATCH_DST_SEEDS>(),
+        max_passes,
+        cycle_limit,
+        format: OutputFormat::Json,
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn domain_and_closed_set_invariants_hold(
+        raw_passes in 0u8..=4,
+        raw_cycles in 0u32..=100_005,
+        completed in 0u32..=4,
+        interrupted in any::<bool>(),
+        ref_kind in 0u8..7,
+        kind_idx in 0usize..2,
+        outcome_idx in 0usize..4,
+        stop_idx in 0usize..3,
+    ) {
+        let candidate_ref = match ref_kind {
+            0 => "main",
+            1 => "refs/heads/feat_1.0",
+            2 => "-bad",
+            3 => "/bad",
+            4 => "bad/",
+            5 => "a..b",
+            _ => "a//b",
+        };
+        let check = SafeGitRef::check(candidate_ref);
+        if ref_kind <= 1 {
+            prop_assert_eq!(check, Ok(()));
+            prop_assert!(GitRefName::try_new(candidate_ref.to_owned()).is_ok());
+        } else {
+            prop_assert_eq!(check, Err(SafeGitRefError));
+            prop_assert!(GitRefName::try_new(candidate_ref.to_owned()).is_err());
+        }
+
+        let mp_str = WatchMaxPasses::from_str(&raw_passes.to_string());
+        prop_assert_eq!(mp_str.is_ok(), (1..=2).contains(&raw_passes));
+        prop_assert!(WatchMaxPasses::from_str("abc").is_err());
+        if let Some(nz) = NonZeroU8::new(raw_passes) {
+            let parsed = WatchMaxPasses::try_new(nz);
+            if raw_passes <= 2 {
+                if let Ok(mp) = parsed {
+                    prop_assert_eq!(mp.as_u8(), raw_passes);
+                    prop_assert_eq!(mp.includes_dst(), raw_passes == 2);
+                } else {
+                    prop_assert!(false);
+                }
+            } else {
+                prop_assert!(parsed.is_err());
+            }
+        }
+
+        let mc_str = WatchMaxCycles::from_str(&raw_cycles.to_string());
+        prop_assert_eq!(mc_str.is_ok(), (1..=MAX_WATCH_CYCLES).contains(&raw_cycles));
+        prop_assert!(WatchMaxCycles::from_str("abc").is_err());
+        if let Some(nz) = NonZeroU32::new(raw_cycles) {
+            let parsed = WatchMaxCycles::try_new(nz);
+            if raw_cycles <= MAX_WATCH_CYCLES {
+                if let Ok(mc) = parsed {
+                    prop_assert_eq!(mc.as_u32(), raw_cycles);
+                } else {
+                    prop_assert!(false);
+                }
+            } else {
+                prop_assert!(parsed.is_err());
+            }
+        }
+
+        let kind = WatchPassKind::members()[kind_idx];
+        prop_assert_eq!(WatchPassKind::from_str(kind.as_str()), Ok(kind));
+        prop_assert!(kind.authorizes_observed());
+        let _ = (kind.signal_source(), kind.work_stratum(), kind.prevention_layer());
+
+        let outcome = WatchPassOutcome::members()[outcome_idx];
+        prop_assert_eq!(outcome.emits_signal(), outcome != WatchPassOutcome::Preempted);
+        prop_assert_eq!(outcome.is_passed(), outcome == WatchPassOutcome::Passed);
+
+        let stop = WatchStopReason::members()[stop_idx];
+        prop_assert_eq!(WatchStopReason::from_str(stop.as_str()), Ok(stop));
+
+        let _ = WatchCycleLimit::default();
+        let once_stop = WatchCycleLimit::Once.stop_reason_after_cycle(completed, interrupted);
+        if interrupted {
+            prop_assert_eq!(once_stop, Some(WatchStopReason::Interrupted));
+        } else if completed >= 1 {
+            prop_assert_eq!(once_stop, Some(WatchStopReason::CompletedOnce));
+        } else {
+            prop_assert_eq!(once_stop, None);
+        }
+
+        let bounded = WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<2>());
+        let b_stop = bounded.stop_reason_after_cycle(completed, interrupted);
+        if interrupted {
+            prop_assert_eq!(b_stop, Some(WatchStopReason::Interrupted));
+        } else if completed >= 2 {
+            prop_assert_eq!(b_stop, Some(WatchStopReason::MaxCyclesReached));
+        } else {
+            prop_assert_eq!(b_stop, None);
+        }
+
+        let cont = WatchCycleLimit::UntilInterrupted.stop_reason_after_cycle(completed, interrupted);
+        prop_assert_eq!(cont, interrupted.then_some(WatchStopReason::Interrupted));
+    }
+
+    #[test]
+    fn helpers_and_signal_log_replay_enforce_fail_closed_contracts(
+        valid in any::<bool>(),
+        err_kind in 0u8..4,
+        fail_write in any::<bool>(),
+        case_id in 0u32..500,
+    ) {
+        let dir = prop_temp_dir("helpers", case_id);
+        let clock = Arc::new(ManualClock::new());
+        let mut runner = PropWatchRunner::new(Arc::clone(&clock));
+        if let Ok(repo) = WatchRepoPath::try_new(".".to_owned()) {
+            prop_assert!(
+                run_git_command_with_program(
+                    &mut runner,
+                    "",
+                    &repo,
+                    vec![],
+                    CliTimeoutSecs::const_new::<5>(),
+                )
+                .is_err()
+            );
+        }
+
+        if valid {
+            prop_assert!(parse_watch_working_dir("/tmp/w".to_owned()).is_ok());
+            prop_assert!(build_watch_command_spec("git", vec!["status".to_owned()], Some("/tmp/w")).is_ok());
+            prop_assert!(build_watch_command_spec("git", vec![], None).is_ok());
+            prop_assert!(parse_signal_summary("ok summary".to_owned()).is_ok());
+            prop_assert!(parse_watch_scratch_dir("/tmp/s".to_owned()).is_ok());
+            prop_assert!(parse_signal_log_path("/tmp/l.jsonl".to_owned()).is_ok());
+            prop_assert!(next_watch_event_id(1).is_ok());
+        } else {
+            prop_assert!(parse_watch_working_dir(String::new()).is_err());
+            prop_assert!(build_watch_command_spec("", vec![], None).is_err());
+            prop_assert!(build_watch_command_spec("git", vec!["x".to_owned(); 200], None).is_err());
+            prop_assert!(build_watch_command_spec("git", vec![], Some("")).is_err());
+            prop_assert!(parse_signal_summary(String::new()).is_err());
+            prop_assert!(parse_watch_scratch_dir(String::new()).is_err());
+            prop_assert!(parse_signal_log_path(String::new()).is_err());
+            prop_assert!(next_watch_event_id(i64::MAX as u64).is_err());
+        }
+
+        if let (Ok(e1), Ok(oid), Ok(summary)) = (
+            EventId::try_new(WATCH_PRODUCER_ID, 1),
+            GitOid::try_new(OID_1),
+            SignalSummary::try_new("prop obs".to_owned()),
+        ) {
+            prop_assert!(build_causal_parents(vec![e1]).is_ok());
+            prop_assert!(build_causal_parents(vec![e1, e1]).is_err());
+
+            let emit_path = dir.join("emit.jsonl");
+            let mut max_seq = i64::MAX as u64;
+            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut max_seq, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, "ok".to_owned(), vec![]).is_err());
+            let mut s0 = 0u64;
+            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, String::new(), vec![]).is_err());
+            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, "ok".to_owned(), vec![e1, e1]).is_err());
+            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Accepted, "ok".to_owned(), vec![]).is_err());
+            prop_assert!(emit_signal_record_from_parts(Path::new(""), &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, "ok".to_owned(), vec![]).is_err());
+
+            let status = if valid { ClaimStatus::Observed } else { ClaimStatus::Accepted };
+            let ev = parse_signal_event_params(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L3,
+                status,
+                commit_oid: oid,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: summary.clone(),
+                    target_layer: Some(PreventionLayer::DeterministicTool),
+                    witness: None,
+                }),
+            });
+            prop_assert_eq!(ev.is_ok(), valid);
+            if let Ok(event) = ev {
+                let line = encode_observation_record_json(
+                    e1,
+                    &event,
+                    &summary,
+                    PreventionLayer::DeterministicTool,
+                );
+                let decoded: Result<SignalLogRecord, _> = serde_json::from_str(&line);
+                prop_assert!(decoded.is_ok());
+                let input = match err_kind {
+                    0 => format!("\n{line}\n"),
+                    1 => {
+                        let mut val = serde_json::from_str::<serde_json::Value>(&line)
+                            .unwrap_or(serde_json::Value::Null);
+                        val["format_version"] = serde_json::Value::from(2);
+                        val.to_string()
+                    }
+                    2 => format!("{line}\n{line}\n"),
+                    _ => "{invalid json".to_owned(),
+                };
+                let replayed = parse_and_replay_signal_log(&input);
+                prop_assert_eq!(replayed.is_ok(), err_kind == 0);
+            }
+        }
+
+        let mut w = PropWriter(fail_write);
+        let write_ok = write_signal_line(&mut w, "{}").is_ok();
+        prop_assert_eq!(write_ok, !fail_write);
+        let empty_path_err =
+            append_signal_line_with_io(Path::new(""), "{}", write_signal_line_file, |_| Ok(()))
+                .is_err();
+        prop_assert!(empty_path_err);
+        let sync_file = dir.join("sync.jsonl");
+        let write_fn_err = append_signal_line_with_io(
+            &sync_file,
+            "{}",
+            |_, _| {
+                Err(crate::session::AppError::Io {
+                    operation: "write",
+                    detail: "fail".to_owned(),
+                })
+            },
+            |_| Ok(()),
+        )
+        .is_err();
+        prop_assert!(write_fn_err);
+        let sync_err =
+            append_signal_line_with_io(&sync_file, "{}", write_signal_line_file, |_| {
+                Err(io::Error::other("s"))
+            })
+            .is_err();
+        prop_assert!(sync_err);
+        let sync_ok =
+            append_signal_line_with_io(&sync_file, "{}", write_signal_line_file, |_| Ok(()))
+                .is_ok();
+        prop_assert!(sync_ok);
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn execute_watch_lifecycle_and_preemption_properties_hold(
+        mode in 0u8..4,
+        case_id in 0u32..1000,
+    ) {
+        let dir = prop_temp_dir("life", case_id);
+        let scratch = dir.join("scratch");
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+        let interrupt = AtomicBool::new(false);
+
+        let scratch_opt = WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok();
+        let Some(mut opts) = build_opts(
+            scratch_opt,
+            None,
+            WatchMaxPasses::const_new::<2>(),
+            WatchCycleLimit::Once,
+        ) else {
+            prop_assert!(false);
+            return Ok(());
+        };
+        let mut runner = PropWatchRunner::new(Arc::clone(&clock));
+
+        match mode {
+            0 => {
+                // Startup cleanup + foreign producer record + 2 passes + resume with 1 pass
+                drop(fs::create_dir_all(scratch.join(format!("{WATCH_WORKTREE_PREFIX}stale"))));
+                drop(fs::create_dir_all(scratch.join(format!("{WATCH_TARGET_PREFIX}stale"))));
+                drop(fs::write(scratch.join("other.txt"), "ok"));
+                if let Some(first) = include_str!("../fixtures/watch_signal_log_v1.jsonl").lines().next() {
+                    let foreign = first.replacen("\"producer\":7", "\"producer\":1", 1);
+                    drop(fs::write(scratch.join("babl-f-signals.jsonl"), format!("{foreign}\n")));
+                }
+                runner.push_ok("");
+                runner.push_ok("");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_wt_add();
+                runner.push_ok("ok");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_ok("ok");
+                runner.push_ok("");
+                runner.push_ok("");
+                let rep = execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt);
+                prop_assert!(rep.is_ok());
+                let mut opts2 = opts.clone();
+                opts2.max_passes = WatchMaxPasses::const_new::<1>();
+                let mut r2 = PropWatchRunner::new(Arc::clone(&clock));
+                r2.push_ok(&format!("{OID_2}\n"));
+                r2.push_wt_add();
+                r2.push_ok("ok");
+                r2.push_ok("");
+                r2.push_ok("");
+                prop_assert!(execute_watch_with_ports(&opts2, &mut r2, &clock, &temp_id, &drain, &interrupt).is_ok());
+            }
+            1 => {
+                // Default scratch dir + nested log + control-only stderr + preemption + idle wait + timeout
+                opts.scratch_dir = None;
+                opts.signal_log_path = SignalLogPath::try_new(
+                    dir.join("sub").join("sig.jsonl").to_string_lossy().into_owned(),
+                )
+                .ok();
+                opts.cycle_limit = WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<4>());
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_wt_add();
+                runner.push_fail(1, "\x07");
+                runner.push_ok(&format!("{OID_2}\n"));
+                runner.push_ok("");
+                runner.push_ok("");
+                runner.push_wt_add();
+                runner.push_fail(2, " ");
+                runner.push_ok(&format!("{OID_2}\n"));
+                runner.steps.push_back(PropStep::TimedOut(CliTimeoutSecs::const_new::<5>()));
+                runner.push_ok("");
+                runner.push_ok("");
+                runner.push_ok(&format!("{OID_2}\n"));
+                runner.push_ok(&format!("{OID_2}\n"));
+                let rep = execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt);
+                prop_assert!(rep.is_ok());
+            }
+            2 => {
+                // UnconfirmedTimedOut + IoErr + stderr detail
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_wt_add();
+                runner.steps.push_back(PropStep::UnconfirmedTimedOut(CliTimeoutSecs::const_new::<5>()));
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.steps.push_back(PropStep::IoErr("io"));
+                runner.push_ok("");
+                runner.push_ok("");
+                prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_ok());
+            }
+            _ => {
+                // Pre-interrupt, mid-pass cancel, and post-pass-1 interrupt
+                interrupt.store(true, Ordering::Release);
+                prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_ok());
+
+                let mut r_c = PropWatchRunner::new(Arc::clone(&clock));
+                r_c.push_ok(&format!("{OID_1}\n"));
+                r_c.push_wt_add();
+                r_c.steps.push_back(PropStep::Cancelled);
+                r_c.push_ok("");
+                r_c.push_ok("");
+                let f0 = AtomicBool::new(false);
+                prop_assert!(execute_watch_with_ports(&opts, &mut r_c, &clock, &temp_id, &drain, &f0).is_ok());
+
+                let flag = Arc::new(AtomicBool::new(false));
+                let mut r_p1 = PropWatchRunner::new(Arc::clone(&clock));
+                r_p1.interrupt_after_cargo = Some((1, Arc::clone(&flag)));
+                r_p1.push_ok(&format!("{OID_1}\n"));
+                r_p1.push_wt_add();
+                r_p1.push_ok("ok");
+                r_p1.push_ok("");
+                r_p1.push_ok("");
+                prop_assert!(execute_watch_with_ports(&opts, &mut r_p1, &clock, &temp_id, &drain, &flag).is_ok());
+            }
+        }
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn execute_watch_error_paths_fail_closed(
+        err_mode in 0u8..4,
+        case_id in 0u32..1000,
+    ) {
+        let dir = prop_temp_dir("err", case_id);
+        let scratch = dir.join("scratch");
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+        let interrupt = AtomicBool::new(false);
+        let blocker = dir.join("blocker");
+        drop(fs::write(&blocker, "f"));
+
+        let scratch_opt = WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok();
+        let Some(opts) = build_opts(
+            scratch_opt,
+            None,
+            WatchMaxPasses::const_new::<2>(),
+            WatchCycleLimit::Once,
+        ) else {
+            prop_assert!(false);
+            return Ok(());
+        };
+        let mut runner = PropWatchRunner::new(Arc::clone(&clock));
+
+        match err_mode {
+            0 => {
+                // Invalid cargo_bin, bad temp_id scratch, oversized signal_log, and load_signal_log dir error
+                prop_assert!(execute_watch_dyn_with_cargo(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt, "").is_err());
+                let mut o_none = opts.clone();
+                o_none.scratch_dir = None;
+                let bad_temp = ManualTempIdPort::new(PathBuf::from("a\nb"), NonZeroU32::MIN);
+                prop_assert!(execute_watch_with_ports(&o_none, &mut runner, &clock, &bad_temp, &drain, &interrupt).is_err());
+                let mut o_long = opts.clone();
+                o_long.scratch_dir = WatchScratchDir::try_new("a".repeat(4090)).ok();
+                prop_assert!(execute_watch_with_ports(&o_long, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+                prop_assert!(load_signal_log(&dir).is_err());
+                let mut o_dir_log = opts;
+                o_dir_log.signal_log_path =
+                    SignalLogPath::try_new(dir.to_string_lossy().into_owned()).ok();
+                prop_assert!(
+                    execute_watch_with_ports(
+                        &o_dir_log, &mut runner, &clock, &temp_id, &drain, &interrupt
+                    )
+                    .is_err()
+                );
+            }
+            1 => {
+                // File scratch_dir (read_dir err) and sub-file scratch_dir (create_dir_all err)
+                let ok_log = SignalLogPath::try_new(dir.join("l.jsonl").to_string_lossy().into_owned()).ok();
+                let mut o1 = opts.clone();
+                o1.scratch_dir = WatchScratchDir::try_new(blocker.to_string_lossy().into_owned()).ok();
+                o1.signal_log_path = ok_log.clone();
+                prop_assert!(execute_watch_with_ports(&o1, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+                let mut o2 = opts;
+                o2.scratch_dir = WatchScratchDir::try_new(blocker.join("sub").to_string_lossy().into_owned()).ok();
+                o2.signal_log_path = ok_log;
+                prop_assert!(execute_watch_with_ports(&o2, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+            }
+            2 => {
+                // Git rev-parse io err, non-zero exit, bad oid, worktree add fail, mid-cycle rev-parse fail
+                runner.steps.push_back(PropStep::IoErr("git"));
+                prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+                runner.push_fail(128, "ref");
+                prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+                runner.push_ok("bad");
+                prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_fail(128, "wt");
+                runner.push_ok("");
+                runner.push_ok("");
+                prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_wt_add();
+                runner.push_ok("ok");
+                runner.push_fail(128, "mid");
+                runner.push_ok("");
+                runner.push_ok("");
+                prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+            }
+            _ => {
+                // pin_detached_worktree target file blocker + oversized paths + append_signal_record parent blocker
+                drop(fs::create_dir_all(&scratch));
+                if let (Ok(repo), Ok(oid)) = (WatchRepoPath::try_new(".".to_owned()), GitOid::try_new(OID_1)) {
+                    let pt = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+                    let target_file = scratch.join(format!("{WATCH_TARGET_PREFIX}{}-1-1", &OID_1[..12]));
+                    drop(fs::write(&target_file, "x"));
+                    prop_assert!(super::pin_detached_worktree(&mut runner, &repo, &scratch, &oid, &pt, CliTimeoutSecs::const_new::<5>()).is_err());
+                    drop(fs::remove_file(&target_file));
+                    prop_assert!(super::pin_detached_worktree(&mut runner, &repo, &PathBuf::from("a".repeat(4070)), &oid, &pt, CliTimeoutSecs::const_new::<5>()).is_err());
+                    prop_assert!(super::pin_detached_worktree(&mut runner, &repo, &PathBuf::from("a".repeat(4060)), &oid, &pt, CliTimeoutSecs::const_new::<5>()).is_err());
+                }
+                let mut o_log = opts;
+                o_log.signal_log_path = SignalLogPath::try_new(blocker.join("s.jsonl").to_string_lossy().into_owned()).ok();
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_wt_add();
+                runner.push_ok("ok");
+                runner.push_ok("");
+                runner.push_ok("");
+                prop_assert!(execute_watch_with_ports(&o_log, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+            }
+        }
+        drop(fs::remove_dir_all(&dir));
+    }
+}

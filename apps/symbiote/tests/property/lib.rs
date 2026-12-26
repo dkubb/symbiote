@@ -962,6 +962,53 @@ mod full_dispatch_and_adapters {
                 prop_assert!(parsed.is_ok());
             }
 
+            // Cover CliCommand::Watch dispatch via execute_command_with_ports (Ok and Err)
+            let w_scratch = tmp.join("watch-scratch");
+            let w_scratch_str = w_scratch.to_string_lossy().into_owned();
+            if let Ok(w_cmd) = parse_cli_args([
+                "watch",
+                "--scratch-dir",
+                &w_scratch_str,
+                "--max-passes",
+                "1",
+                "--once",
+                "--json",
+            ]) {
+                let w_clock = Arc::new(symbiote_runtime::ManualClock::new());
+                let w_temp = Arc::new(symbiote_runtime::ManualTempIdPort::new(
+                    tmp.clone(),
+                    core::num::NonZeroU32::MIN,
+                ));
+                let w_drain = Arc::new(symbiote_runtime::ManualDrainWait::new(Arc::clone(&w_clock)));
+                let mut w_ok_runner = symbiote_adapter_cli::FakeProcessRunner::new();
+                w_ok_runner.push_stdout("0123456789abcdef0123456789abcdef01234567\n");
+                w_ok_runner.push_stdout("");
+                w_ok_runner.push_stdout("ok");
+                w_ok_runner.push_stdout("");
+                w_ok_runner.push_stdout("");
+                let w_ok = execute_command_with_ports(
+                    &w_cmd,
+                    w_ok_runner,
+                    |_| None,
+                    w_clock.as_ref(),
+                    w_temp.as_ref(),
+                    w_drain.as_ref(),
+                );
+                prop_assert!(w_ok.is_ok());
+
+                let mut w_err_runner = symbiote_adapter_cli::FakeProcessRunner::new();
+                w_err_runner.push_stdout("invalid-oid");
+                let w_err = execute_command_with_ports(
+                    &w_cmd,
+                    w_err_runner,
+                    |_| None,
+                    w_clock.as_ref(),
+                    w_temp.as_ref(),
+                    w_drain.as_ref(),
+                );
+                prop_assert!(w_err.is_err());
+            }
+
             let _ = OutputFormat::Text;
             drop(fs::remove_dir_all(&tmp));
         }
