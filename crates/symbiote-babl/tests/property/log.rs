@@ -161,3 +161,141 @@ proptest! {
         }
     }
 }
+
+mod signal_log {
+    use super::*;
+
+    fn prop_ruling(
+        oid: GitOid,
+        target_event: EventId,
+        verdict: HumanVerdict,
+    ) -> Result<SignalEvent, TestCaseError> {
+        let rationale = RationaleText::try_new(String::from("ruling"))
+            .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+        let parents = CausalParents::try_new(vec![target_event])
+            .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+        SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L4,
+            status: verdict.resulting_claim_status(),
+            commit_oid: oid,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: parents,
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event,
+                verdict,
+                rationale,
+                trade_off: None,
+            }),
+        })
+        .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))
+    }
+
+    fn prop_obs(oid: GitOid) -> Result<SignalEvent, TestCaseError> {
+        let summary = SignalSummary::try_new(String::from("obs"))
+            .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+        SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::SoftLimit,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Observed,
+            commit_oid: oid,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Observation(ObservationPayload {
+                summary,
+                target_layer: None,
+                witness: None,
+            }),
+        })
+        .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))
+    }
+
+    mod effective_status {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn tracks_latest_ruling_and_isolates_unrelated_events(
+                follow_verdict in prop::sample::select(HumanVerdict::members()),
+            ) {
+                let mut log = SignalLog::default();
+                let oid = GitOid::try_new("0123456789abcdef".repeat(4))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let (e1, e2, e3, e4, missing) =
+                    (ev_id(1, 1)?, ev_id(1, 2)?, ev_id(1, 3)?, ev_id(2, 1)?, ev_id(9, 9)?);
+
+                prop_assert_eq!(log.effective_status(missing), None);
+                prop_assert!(log.admit(e1, prop_obs(oid.clone())?).is_ok());
+                prop_assert!(log.admit(e4, prop_obs(oid.clone())?).is_ok());
+                prop_assert_eq!(log.effective_status(e1), Some(ClaimStatus::Observed));
+
+                prop_assert!(log.admit(e2, prop_ruling(oid.clone(), e1, HumanVerdict::Contested)?).is_ok());
+                prop_assert_eq!(log.effective_status(e1), Some(ClaimStatus::Contested));
+                prop_assert_eq!(log.effective_status(e4), Some(ClaimStatus::Observed));
+
+                let next_status = follow_verdict.resulting_claim_status();
+                let res = log.admit(e3, prop_ruling(oid, e1, follow_verdict)?);
+                if next_status == ClaimStatus::Contested {
+                    prop_assert!(res.is_err());
+                    prop_assert_eq!(log.effective_status(e1), Some(ClaimStatus::Contested));
+                } else {
+                    prop_assert!(res.is_ok());
+                    prop_assert_eq!(log.effective_status(e1), Some(next_status));
+                }
+            }
+        }
+    }
+
+    mod admit {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn refuses_any_ruling_after_terminal_rejected_and_enforces_projected_chain(
+                resurrection in prop::sample::select(HumanVerdict::members()),
+            ) {
+                let mut log = SignalLog::default();
+                let oid = GitOid::try_new("0123456789abcdef".repeat(4))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let (e1, e2, e3, e4, e5, e6, e7) = (
+                    ev_id(1, 1)?,
+                    ev_id(1, 2)?,
+                    ev_id(1, 3)?,
+                    ev_id(1, 4)?,
+                    ev_id(2, 1)?,
+                    ev_id(2, 2)?,
+                    ev_id(2, 3)?,
+                );
+
+                // Multi-step chain: Observed -> Contested -> Accepted; Accepted -> Rejected fails.
+                prop_assert!(log.admit(e1, prop_obs(oid.clone())?).is_ok());
+                prop_assert!(log.admit(e2, prop_ruling(oid.clone(), e1, HumanVerdict::Contested)?).is_ok());
+                prop_assert!(log.admit(e3, prop_ruling(oid.clone(), e1, HumanVerdict::Accepted)?).is_ok());
+                prop_assert_eq!(
+                    log.admit(e4, prop_ruling(oid.clone(), e1, HumanVerdict::Rejected)?),
+                    Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+                        target: e1,
+                        from: ClaimStatus::Accepted,
+                        to: ClaimStatus::Rejected,
+                    }))
+                );
+
+                // Terminal Rejected blocks every HumanVerdict variant from resurrecting e5.
+                prop_assert!(log.admit(e5, prop_obs(oid.clone())?).is_ok());
+                prop_assert!(log.admit(e6, prop_ruling(oid.clone(), e5, HumanVerdict::Rejected)?).is_ok());
+                prop_assert_eq!(
+                    log.admit(e7, prop_ruling(oid, e5, resurrection)?),
+                    Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+                        target: e5,
+                        from: ClaimStatus::Rejected,
+                        to: resurrection.resulting_claim_status(),
+                    }))
+                );
+            }
+        }
+    }
+}

@@ -347,23 +347,7 @@ pub enum RulingError {
 /// admitted `HumanRuling` signals targeting it in `log`.
 #[must_use]
 pub fn effective_claim_status(log: &SignalLog, target_id: EventId) -> Option<ClaimStatus> {
-    let base = log.get(target_id)?.payload().status();
-    Some(effective_status_from_base(log, target_id, base))
-}
-
-fn effective_status_from_base(
-    log: &SignalLog,
-    target_id: EventId,
-    mut current: ClaimStatus,
-) -> ClaimStatus {
-    for accepted in log.accepted() {
-        if let SignalBody::HumanRuling(ruling) = accepted.payload().body()
-            && ruling.target_event == target_id
-        {
-            current = accepted.payload().status();
-        }
-    }
-    current
+    log.effective_status(target_id)
 }
 
 const REPR_KEYWORDS: &[&str] = &["unsafe", "unrepresentable", "parse rejection", "invalid state"];
@@ -948,14 +932,18 @@ pub fn apply_human_ruling(
     preferences: &mut [PreferenceRule],
     request: RulingRequest,
 ) -> Result<RulingOutcome, RulingError> {
-    let target = log
+    let (target_stratum, target_crates, target_tags, prior_status) = log
         .get(request.target_event)
+        .zip(log.effective_status(request.target_event))
+        .map(|(target, prior)| {
+            (
+                target.payload().stratum(),
+                target.payload().affected_crates().clone(),
+                target.payload().linked_tags().clone(),
+                prior,
+            )
+        })
         .ok_or(RulingError::UnknownTargetEvent { target: request.target_event })?;
-    let target_stratum = target.payload().stratum();
-    let target_crates = target.payload().affected_crates().clone();
-    let target_tags = target.payload().linked_tags().clone();
-    let prior_status =
-        effective_status_from_base(log, request.target_event, target.payload().status());
     let resulting_status = check_human_verdict_status(request.verdict);
     if !check_claim_transition(prior_status, resulting_status) {
         return Err(RulingError::InvalidClaimTransition {

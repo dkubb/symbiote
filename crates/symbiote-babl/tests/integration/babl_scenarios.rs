@@ -323,6 +323,45 @@ fn ruling_body(
     SignalBody::HumanRuling(HumanRulingPayload { target_event, verdict, rationale, trade_off })
 }
 
+fn assert_projected_terminal_refusal(
+    log: &mut SignalLog,
+    oid: &GitOid,
+    target: EventId,
+    rationale: &RationaleText,
+) -> Result<(), String> {
+    let (e6, e7) = (ev_id(1, 6)?, ev_id(1, 7)?);
+    let parents = CausalParents::try_new(vec![target]).ok().unwrap_or_default();
+    let reject = make_event(
+        oid.clone(),
+        SignalSource::HumanRuling,
+        WorkStratum::L4,
+        ClaimStatus::Rejected,
+        parents.clone(),
+        ruling_body(target, HumanVerdict::Rejected, rationale.clone(), None),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(e6, reject).is_ok());
+    assert_eq!(log.effective_status(target), Some(ClaimStatus::Rejected));
+    let resurrect = make_event(
+        oid.clone(),
+        SignalSource::HumanRuling,
+        WorkStratum::L4,
+        ClaimStatus::Contested,
+        parents,
+        ruling_body(target, HumanVerdict::Contested, rationale.clone(), None),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        log.admit(e7, resurrect),
+        Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+            target,
+            from: ClaimStatus::Rejected,
+            to: ClaimStatus::Contested,
+        }))
+    );
+    Ok(())
+}
+
 /// @BABL-06
 #[test]
 fn babl_06_signal_log_causal_admission_lifecycle_and_queries() -> Result<(), String> {
@@ -410,15 +449,17 @@ fn babl_06_signal_log_causal_admission_lifecycle_and_queries() -> Result<(), Str
 
     let missing = ev_id(9, 1)?;
     let orphan = make_event(
-        oid,
+        oid.clone(),
         SignalSource::HumanRuling,
         WorkStratum::L4,
         ClaimStatus::Rejected,
         CausalParents::try_new(vec![missing]).ok().unwrap_or_default(),
-        ruling_body(missing, HumanVerdict::Rejected, rationale, None),
+        ruling_body(missing, HumanVerdict::Rejected, rationale.clone(), None),
     )
     .map_err(|e| format!("{e:?}"))?;
     assert!(matches!(log.admit(e5, orphan), Err(Refusal::MissingCause { .. })));
+
+    assert_projected_terminal_refusal(&mut log, &oid, e1, &rationale)?;
 
     assert_eq!(log.events_for_crate(&krate).count(), 2);
     assert_eq!(log.events_for_tag(&tag).count(), 2);

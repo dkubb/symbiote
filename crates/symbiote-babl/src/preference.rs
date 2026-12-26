@@ -543,14 +543,11 @@ pub fn check_cross_preference_alignment(
     }
 
     for (tension_id, tension) in log.contested_tensions() {
-        let resolved_by_ruling = log.accepted().iter().any(|acc| {
-            matches!(
-                acc.payload().body(),
-                SignalBody::HumanRuling(r)
-                    if r.target_event == tension_id && r.verdict.is_decisive()
-            )
-        });
-        if !resolved_by_ruling {
+        let unresolved = matches!(
+            log.effective_status(tension_id),
+            Some(ClaimStatus::Contested | ClaimStatus::Proposed)
+        );
+        if unresolved {
             findings.extend(
                 bounded_summary(&format!(
                     "Unresolved contested tension between `{}` and `{}` at {}",

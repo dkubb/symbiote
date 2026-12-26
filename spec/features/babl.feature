@@ -60,7 +60,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       When causal admission and query filters execute
       Then valid causal chains advance CausalDepth deterministically and expose crate, RequirementTag, PreferenceTension, and TradeOffCaseStudy queries
       And missing causal parents fail closed with a missing-cause refusal
-      And HumanRuling transitions violating ClaimStatus lifecycle laws fail closed with a domain-rejected refusal
+      And HumanRuling transitions violating projected ClaimStatus lifecycle laws (including any ruling after terminal Rejected or Superseded) fail closed with a domain-rejected refusal
 
   Rule: Wire compatibility enforces explicit FormatVersion discrimination across golden V1 fixtures
 

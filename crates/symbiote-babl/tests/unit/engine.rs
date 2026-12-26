@@ -797,3 +797,29 @@ fn human_ruling_re_supersede_and_admission_refusal_guards() -> Result<(), String
     ));
     Ok(())
 }
+
+mod effective_claim_status {
+    use super::*;
+
+    #[test]
+    fn delegates_to_signal_log_projected_status() -> Result<(), String> {
+        let (log, _) = seed_engine_fixture()?;
+        assert_eq!(effective_claim_status(&log, ev_id(1, 1)?), Some(ClaimStatus::Observed));
+        assert_eq!(effective_claim_status(&log, ev_id(1, 9)?), Some(ClaimStatus::Contested));
+        assert_eq!(effective_claim_status(&log, ev_id(99, 1)?), None);
+        Ok(())
+    }
+}
+
+mod apply_human_ruling {
+    use super::*;
+
+    #[test]
+    fn enforces_lifecycle_gates_preferences_and_admission_atomically() -> Result<(), String> {
+        clustering_ranking_and_retirement_ruling_flow()?;
+        human_ruling_rejects_invalid_transitions_gates_and_duplicates()?;
+        human_ruling_tradeoff_and_contestation_paths()?;
+        human_ruling_re_supersede_and_admission_refusal_guards()?;
+        Ok(())
+    }
+}

@@ -528,7 +528,14 @@ fn check_cross_preference_alignment_emits_compactions_duplicates_and_tensions() 
 
     let (findings, compactions) = check_cross_preference_alignment(&rules, &log);
     assert!(findings.iter().any(|f| f.kind == PreferenceAlignmentKind::SupersededByStrongerLayer));
-    assert!(findings.iter().any(|f| f.kind == PreferenceAlignmentKind::DuplicateAtSameLayer));
+    let dups: alloc::vec::Vec<_> = findings
+        .iter()
+        .filter(|f| f.kind == PreferenceAlignmentKind::DuplicateAtSameLayer)
+        .collect();
+    assert_eq!(dups.len(), 2);
+    for dup in dups {
+        assert!(dup.primary_rule < dup.secondary_rule);
+    }
     assert!(findings.iter().any(|f| f.kind == PreferenceAlignmentKind::ActiveTension));
     assert_eq!(compactions.len(), 3);
 
@@ -552,4 +559,50 @@ fn check_cross_preference_alignment_emits_compactions_duplicates_and_tensions() 
         assert_eq!(f_dec, findings);
     }
     Ok(())
+}
+
+mod check_cross_preference_alignment {
+    use super::*;
+
+    #[test]
+    fn detects_compactions_duplicates_and_re_contested_tensions() -> Result<(), String> {
+        check_cross_preference_alignment_emits_compactions_duplicates_and_tensions()?;
+
+        // A tension resolved by Accepted and later re-contested must resurface as ActiveTension.
+        let mut log = SignalLog::with_defaults();
+        let (t_id, accept_id, recontest_id) = (ev_id(4, 1)?, ev_id(4, 2)?, ev_id(4, 3)?);
+        admit_tension_and_ruling(
+            &mut log,
+            t_id,
+            accept_id,
+            "rule:r1",
+            "rule:r2",
+            HumanVerdict::Accepted,
+        )?;
+        let (before_findings, _) = check_cross_preference_alignment(&[], &log);
+        assert!(!before_findings.iter().any(|f| f.kind == PreferenceAlignmentKind::ActiveTension));
+
+        let recontest = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L4,
+            status: ClaimStatus::Contested,
+            commit_oid: oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![t_id]).unwrap_or_default(),
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: t_id,
+                verdict: HumanVerdict::Contested,
+                rationale: rationale("re-contested by new evidence")?,
+                trade_off: None,
+            }),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(log.admit(recontest_id, recontest).is_ok());
+
+        let (after_findings, _) = check_cross_preference_alignment(&[], &log);
+        assert!(after_findings.iter().any(|f| f.kind == PreferenceAlignmentKind::ActiveTension));
+        Ok(())
+    }
 }

@@ -17,11 +17,23 @@ pub enum SignalAdmissionError {
     InvalidLifecycleTransition {
         /// Target parent `EventId` being transitioned.
         target: EventId,
-        /// Existing [`ClaimStatus`] recorded on `target`.
+        /// Effective [`ClaimStatus`] of `target` immediately before this ruling.
         from: ClaimStatus,
         /// Disallowed target [`ClaimStatus`].
         to: ClaimStatus,
     },
+}
+
+fn effective_status_in_event_log(log: &EventLog<SignalEvent>, id: EventId) -> Option<ClaimStatus> {
+    let mut current = log.get(id)?.payload().status();
+    for accepted in log.accepted() {
+        if let SignalBody::HumanRuling(ruling) = accepted.payload().body()
+            && ruling.target_event == id
+        {
+            current = accepted.payload().status();
+        }
+    }
+    Some(current)
 }
 
 /// Pure Sans-I/O append-only causal signal log enforcing causal closure and lifecycle laws.
@@ -57,22 +69,31 @@ impl SignalLog {
     ) -> Result<Accepted<SignalEvent>, Refusal<SignalAdmissionError>> {
         self.inner.admit(Proposal::new(id, event), |log, candidate| {
             if let SignalBody::HumanRuling(ruling) = candidate.body() {
-                return log.get(ruling.target_event).map_or(Ok(()), |target_accepted| {
-                    let prior = target_accepted.payload().status();
-                    let next = candidate.status();
-                    if check_claim_transition(prior, next) {
-                        Ok(())
-                    } else {
-                        Err(SignalAdmissionError::InvalidLifecycleTransition {
-                            target: ruling.target_event,
-                            from: prior,
-                            to: next,
-                        })
-                    }
-                });
+                return effective_status_in_event_log(log, ruling.target_event).map_or(
+                    Ok(()),
+                    |prior| {
+                        let next = candidate.status();
+                        if check_claim_transition(prior, next) {
+                            Ok(())
+                        } else {
+                            Err(SignalAdmissionError::InvalidLifecycleTransition {
+                                target: ruling.target_event,
+                                from: prior,
+                                to: next,
+                            })
+                        }
+                    },
+                );
             }
             Ok(())
         })
+    }
+
+    /// Compute the replay-projected [`ClaimStatus`] of `id` after applying all
+    /// admitted `HumanRuling` events targeting `id` in admission order.
+    #[must_use]
+    pub fn effective_status(&self, id: EventId) -> Option<ClaimStatus> {
+        effective_status_in_event_log(&self.inner, id)
     }
 
     /// Return the number of admitted signals.

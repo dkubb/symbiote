@@ -234,3 +234,111 @@ fn signal_log_admits_causal_chain_and_supports_queries() -> Result<(), String> {
     assert_eq!(log.trade_off_case_studies().collect::<Vec<_>>(), vec![(e4, &study)]);
     Ok(())
 }
+
+mod signal_log {
+    use super::*;
+
+    fn ruling_event(
+        target_event: EventId,
+        verdict: HumanVerdict,
+        rationale_text: &str,
+    ) -> Result<SignalEvent, String> {
+        build_event(
+            SignalSource::HumanRuling,
+            WorkStratum::L4,
+            verdict.resulting_claim_status(),
+            (
+                AffectedCrates::empty(),
+                LinkedTags::empty(),
+                CausalParents::try_new(vec![target_event]).map_err(|e| format!("{e:?}"))?,
+            ),
+            SignalBody::HumanRuling(HumanRulingPayload {
+                target_event,
+                verdict,
+                rationale: rat(rationale_text)?,
+                trade_off: None,
+            }),
+        )
+    }
+
+    mod effective_status {
+        use super::*;
+
+        #[test]
+        fn projects_birth_status_and_human_rulings_in_admission_order() -> Result<(), String> {
+            let mut log = SignalLog::default();
+            let (e1, e2, e3, e4, missing) =
+                (ev_id(1, 1)?, ev_id(1, 2)?, ev_id(1, 3)?, ev_id(2, 1)?, ev_id(9, 9)?);
+
+            assert_eq!(log.effective_status(missing), None);
+            assert!(
+                log.admit(e1, obs_event(AffectedCrates::empty(), LinkedTags::empty())?).is_ok()
+            );
+            assert_eq!(log.effective_status(e1), Some(ClaimStatus::Observed));
+
+            // Unrelated event does not alter e1's projected status.
+            assert!(
+                log.admit(e4, obs_event(AffectedCrates::empty(), LinkedTags::empty())?).is_ok()
+            );
+            assert_eq!(log.effective_status(e1), Some(ClaimStatus::Observed));
+
+            assert!(log.admit(e2, ruling_event(e1, HumanVerdict::Contested, "contest")?).is_ok());
+            assert_eq!(log.effective_status(e1), Some(ClaimStatus::Contested));
+            assert_eq!(log.effective_status(e4), Some(ClaimStatus::Observed));
+
+            assert!(log.admit(e3, ruling_event(e1, HumanVerdict::Accepted, "accept")?).is_ok());
+            assert_eq!(log.effective_status(e1), Some(ClaimStatus::Accepted));
+            Ok(())
+        }
+    }
+
+    mod admit {
+        use super::*;
+
+        #[test]
+        fn enforces_projected_status_and_blocks_post_terminal_resurrection() -> Result<(), String> {
+            let mut log = SignalLog::default();
+            let (e1, e2, e3, e4, e5, e6, e7) = (
+                ev_id(1, 1)?,
+                ev_id(1, 2)?,
+                ev_id(1, 3)?,
+                ev_id(1, 4)?,
+                ev_id(2, 1)?,
+                ev_id(2, 2)?,
+                ev_id(2, 3)?,
+            );
+
+            // Multi-step chain: Observed -> Contested -> Accepted, then Accepted -> Rejected fails
+            // even though birth status Observed -> Rejected would have been allowed.
+            assert!(
+                log.admit(e1, obs_event(AffectedCrates::empty(), LinkedTags::empty())?).is_ok()
+            );
+            assert!(log.admit(e2, ruling_event(e1, HumanVerdict::Contested, "contest")?).is_ok());
+            assert!(log.admit(e3, ruling_event(e1, HumanVerdict::Accepted, "accept")?).is_ok());
+            assert_eq!(
+                log.admit(e4, ruling_event(e1, HumanVerdict::Rejected, "cannot reject accepted")?),
+                Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+                    target: e1,
+                    from: ClaimStatus::Accepted,
+                    to: ClaimStatus::Rejected,
+                }))
+            );
+
+            // Terminal Rejected blocks any subsequent resurrection ruling.
+            assert!(
+                log.admit(e5, obs_event(AffectedCrates::empty(), LinkedTags::empty())?).is_ok()
+            );
+            assert!(log.admit(e6, ruling_event(e5, HumanVerdict::Rejected, "reject")?).is_ok());
+            assert_eq!(log.effective_status(e5), Some(ClaimStatus::Rejected));
+            assert_eq!(
+                log.admit(e7, ruling_event(e5, HumanVerdict::Contested, "resurrect")?),
+                Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+                    target: e5,
+                    from: ClaimStatus::Rejected,
+                    to: ClaimStatus::Contested,
+                }))
+            );
+            Ok(())
+        }
+    }
+}
