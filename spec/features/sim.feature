@@ -315,7 +315,8 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When the stream is split at any character and one fault can cut it, break an event, or report an error
       Then a whole stream gives the exact answer, tool calls, token counts, and cost in both worker ports
       And a stream that has a fault fails its Job with the FailureKind of that fault
-      And a failed Job adds no tokens and no cost to the totals
+      And a stream that is whole but has a wrong answer fails its Job, and its tokens and cost still count
+      And a Job that fails for another reason adds no tokens and no cost to the totals
 
   Rule: An inactivity limit stops a CLI worker process only for silence
 

@@ -10,9 +10,11 @@
 //! - a whole stream gives the answer exactly, however it was split, with the tool calls, the
 //!   tokens and the cost, each rounded up part by part;
 //! - a stream without its last event, or with an error or failure event, fails the job as
-//!   `CapabilityError`; a malformed event, a refusal, an unfinished item or impossible token
-//!   counts fail it as `ValidationRejected`;
-//! - a failed job adds no tokens and no cost, and the totals are the sums of the good jobs.
+//!   `CapabilityError`; a malformed event, a refusal, an unfinished item, impossible token
+//!   counts or a wrong answer fail it as `ValidationRejected`;
+//! - a wrong answer in a whole stream still counts with its tokens and cost, because the
+//!   provider did the work; any other failed job adds nothing;
+//! - each report names the job that was given to the port.
 
 use core::num::NonZeroU16;
 use std::collections::VecDeque;
@@ -130,11 +132,13 @@ enum Fault {
     Refusal,
     UnfinishedItem,
     ImpossibleTokens,
+    /// The stream is whole, but its answer is not one that the job may give.
+    WrongAnswer,
 }
 
 impl Fault {
     fn draw(rng: &mut SimRng) -> Self {
-        const FAULTS: [Fault; 11] = [
+        const FAULTS: [Fault; 12] = [
             Fault::Cut,
             Fault::Torn,
             Fault::ErrorEvent,
@@ -146,6 +150,7 @@ impl Fault {
             Fault::Refusal,
             Fault::UnfinishedItem,
             Fault::ImpossibleTokens,
+            Fault::WrongAnswer,
         ];
         if rng.chance_percent(40) {
             return Self::None;
@@ -153,8 +158,13 @@ impl Fault {
         FAULTS[rng.next_usize_below(FAULTS.len())]
     }
 
-    /// The reason that the job must fail with. A torn event can look like a malformed one, so both
-    /// reasons are right for it.
+    /// The provider ended its work, so its tokens and tool calls count.
+    const fn is_charged(self) -> bool {
+        matches!(self, Self::None | Self::WrongAnswer)
+    }
+
+    /// The reason that the job must fail with. A stream that is cut inside an event can also
+    /// look malformed, see [`Exchange::is_cut_inside`].
     const fn reason(self) -> Option<FailureKind> {
         match self {
             Self::None => None,
@@ -168,7 +178,8 @@ impl Fault {
             | Self::UnknownField
             | Self::Refusal
             | Self::UnfinishedItem
-            | Self::ImpossibleTokens => Some(FailureKind::ValidationRejected),
+            | Self::ImpossibleTokens
+            | Self::WrongAnswer => Some(FailureKind::ValidationRejected),
         }
     }
 }
@@ -183,6 +194,8 @@ struct Exchange {
     /// Id, name and arguments of each tool call.
     calls: Vec<(String, &'static str, Value)>,
     tokens: Option<Tokens>,
+    /// The stream ends inside an event, or before the first one.
+    is_cut_inside: bool,
 }
 
 /// Writes events with the freedom that the wire format leaves.
@@ -247,7 +260,13 @@ fn exchange(rng: &mut SimRng, id: u64) -> Exchange {
     let fault = Fault::draw(rng);
     let note = format!("réponse {id} 🦀 \"{}\"\n", rng.next_u64());
     let outcome = 1 + id % 3;
-    let answer = json!({"outcome": outcome, "context_delta": [note]}).to_string();
+    let answer = if fault == Fault::WrongAnswer {
+        json!({"context_delta": [note]})
+    } else {
+        json!({"outcome": outcome, "context_delta": [note]})
+    };
+    let arguments = answer.clone();
+    let answer = answer.to_string();
     let mut tokens = rng.chance_percent(80).then(|| draw_tokens(rng));
     let mut usage = tokens.map_or(Value::Null, Tokens::wire);
 
@@ -264,7 +283,6 @@ fn exchange(rng: &mut SimRng, id: u64) -> Exchange {
             "type": "function_call", "id": "fc_1", "call_id": call_id, "status": "completed",
             "name": PROVIDER_RESPONSE_SCHEMA_NAME, "arguments": answer,
         }));
-        let arguments = json!({"outcome": outcome, "context_delta": [note]});
         calls.push((call_id, PROVIDER_RESPONSE_SCHEMA_NAME, arguments));
     } else {
         items.push(message(&answer));
@@ -291,7 +309,8 @@ fn exchange(rng: &mut SimRng, id: u64) -> Exchange {
         | Fault::Failed
         | Fault::Incomplete
         | Fault::MalformedEvent
-        | Fault::UnknownField => {}
+        | Fault::UnknownField
+        | Fault::WrongAnswer => {}
     }
 
     // A fault in an item has to travel in an item.
@@ -354,7 +373,8 @@ fn exchange(rng: &mut SimRng, id: u64) -> Exchange {
         | Fault::ErrorAfterTheEnd
         | Fault::Refusal
         | Fault::UnfinishedItem
-        | Fault::ImpossibleTokens => {}
+        | Fault::ImpossibleTokens
+        | Fault::WrongAnswer => {}
     }
     if !whole_at_the_end && !deltas_only {
         for item in &items {
@@ -383,11 +403,15 @@ fn exchange(rng: &mut SimRng, id: u64) -> Exchange {
     if fault == Fault::Torn {
         body.truncate(body.floor_char_boundary(torn_at));
     }
-    if fault != Fault::None {
+    // Known flaw: `T-BUG-EMPTY-STREAM-BLAMED-ON-MODEL`. A stream without any event is called
+    // malformed. Remove the test for an empty body with the fix.
+    let is_whole_part = body.ends_with(&line_end.repeat(2));
+    let is_cut_inside = fault == Fault::Torn && (body.is_empty() || !is_whole_part);
+    if !fault.is_charged() {
         tokens = None;
         calls.clear();
     }
-    Exchange { fault, body, note, outcome, calls, tokens }
+    Exchange { fault, body, note, outcome, calls, tokens, is_cut_inside }
 }
 
 /// Answers each request with the next scripted body, on the second poll.
@@ -477,7 +501,7 @@ fn check_books(
 ) -> Result<(), SimError> {
     check(Tokens::of(books.total) == sums.tokens, "responses_stream_total_tokens")?;
     check(books.total_cost == sums.cost, "responses_stream_total_cost")?;
-    if exchange.fault != Fault::None {
+    if !exchange.fault.is_charged() {
         return Ok(());
     }
     check(books.last.map(Tokens::of) == exchange.tokens, "responses_stream_tokens")?;
@@ -494,7 +518,13 @@ fn check_books(
     )
 }
 
-fn check_end(reports: &[WorkerReport<String>], exchange: &Exchange) -> Result<(), SimError> {
+fn check_end(
+    reports: &[WorkerReport<String>],
+    id: u64,
+    exchange: &Exchange,
+) -> Result<(), SimError> {
+    let names_job = |report: &WorkerReport<String>| report.job_id().as_u64() == id;
+    check(reports.iter().all(names_job), "responses_stream_other_job")?;
     let [WorkerReport::Started { .. }, end] = reports else {
         return Err(fail("responses_stream_reports"));
     };
@@ -505,7 +535,7 @@ fn check_end(reports: &[WorkerReport<String>], exchange: &Exchange) -> Result<()
             check(*context_delta == [exchange.note.as_str()], "responses_stream_answer")
         }
         (Some(want), WorkerReport::Failed { reason, .. }) => {
-            let torn = exchange.fault == Fault::Torn && *reason == FailureKind::ValidationRejected;
+            let torn = exchange.is_cut_inside && *reason == FailureKind::ValidationRejected;
             check(torn || *reason == want, "responses_stream_reason")
         }
         (None, _) => Err(fail("responses_stream_lost_answer")),
@@ -571,7 +601,7 @@ pub fn run_responses_stream_chaos(seed: u64) -> Result<ResponsesStreamReport, Si
         one.transport_mut().push_response(response.clone());
         many.spawner_mut().bodies.push_back(response);
 
-        check_end(&drive(&mut one, id)?, &exchange)?;
+        check_end(&drive(&mut one, id)?, id, &exchange)?;
         let books = Books {
             last: one.last_usage(),
             total: one.total_usage(),
@@ -581,7 +611,7 @@ pub fn run_responses_stream_chaos(seed: u64) -> Result<ResponsesStreamReport, Si
         };
         check_books(&books, &exchange, sums, prices)?;
 
-        check_end(&drive(&mut many, id)?, &exchange)?;
+        check_end(&drive(&mut many, id)?, id, &exchange)?;
         let books = Books {
             last: many.last_usage(),
             total: many.total_usage(),

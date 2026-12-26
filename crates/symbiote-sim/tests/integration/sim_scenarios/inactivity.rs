@@ -12,7 +12,7 @@
 //!   `TimedOut`; without an inactivity limit only the hard one counts;
 //! - output that is ready before the hard limit is taken, also after a long silence;
 //! - while a kill is refused the job stays owned and unreported, keeps its reason, and is
-//!   killed again at each poll; nothing else is ever killed;
+//!   killed again one time at each poll; nothing else is ever killed;
 //! - a heartbeat is taken for a running process only, and telemetry gives the bytes and the
 //!   elapsed and idle time of the account, for a finished job those when its end was known.
 
@@ -373,7 +373,9 @@ impl World {
         }
         let kills: Vec<(bool, usize)> =
             self.jobs.values().map(|job| (job.must_stop(), job.process.script().kills)).collect();
+        let mut polls = 0;
         for _ in 0..=self.jobs.len() {
+            polls += 1;
             let Some(report) = self.port.poll_report() else { break };
             let id = report.job_id();
             let over = self.jobs.get(&id).is_some_and(Account::is_over);
@@ -382,8 +384,9 @@ impl World {
         }
         // The last poll above went through every job that is left.
         for (job, (must_stop, before)) in self.jobs.values_mut().zip(kills) {
-            let killed = job.process.script().kills > before;
-            check(killed == must_stop, "liveness_kill")?;
+            // A poll tries the kill once. A refused one is for the next poll to try again.
+            let kills = job.process.script().kills - before;
+            check((kills > 0) == must_stop && kills <= polls, "liveness_kill")?;
             if job.is_over() {
                 let _first = job.over_at.get_or_insert(self.now);
             }
@@ -464,8 +467,13 @@ fn run_world(
     let mut world = World::new(rng, temp)?;
     let jobs = 1 + rng.next_u64() % 3;
     for id in 1..=jobs {
-        // At most as many refusals as the port retries, so that each stop gets confirmed.
-        let refusals = if rng.chance_percent(40) { 1 + rng.next_usize_below(6) } else { 0 };
+        // The port kills 17 times at most. After that only a proof that the process is gone ends
+        // the job, and only the product itself can make one, so no script refuses more than 16.
+        let refusals = match rng.next_usize_below(10) {
+            0..=2 => 1 + rng.next_usize_below(6),
+            3 => 7 + rng.next_usize_below(10),
+            _ => 0,
+        };
         world.start(id, refusals)?;
     }
     // The hard limit ends each job: 9 s at most, in steps of 450 ms on average, then the kills.
