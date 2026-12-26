@@ -1067,3 +1067,36 @@ fn the_log_states_no_seed_that_the_simulator_does_not_use() {
         "the log states a schedule seed that the simulator does not use"
     );
 }
+
+/// Known flaw: `T-BUG-WATCH-SIGNAL-LOG-IN-TEMP-DIR`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the default signal log is in the system temporary directory")]
+fn the_default_signal_log_is_durable() {
+    let root = temp_test_dir("default-log");
+    let repo_dir = root.join("repo");
+    let system_temp = root.join("system-temp");
+    let in_temp = init_local_git_repo(&repo_dir).and_then(|_| {
+        let mut opts = make_continuous_options(
+            &repo_dir,
+            &root,
+            &root,
+            WatchMaxCycles::const_new::<1>(),
+            None,
+            None,
+            None,
+        )?;
+        opts.scratch_dir = None;
+        opts.signal_log_path = None;
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(system_temp.clone(), NonZeroU32::MIN);
+        let mut runner = RealGitStubCargoRunner::new(Arc::clone(&clock));
+        let interrupt = AtomicBool::new(false);
+        execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
+            .ok()
+            .map(|report| Path::new(report.signal_log_path.as_str()).starts_with(&system_temp))
+    });
+    drop(fs::remove_dir_all(&root));
+    assert!(in_temp.is_some(), "the watch cycle did not complete");
+    assert_eq!(in_temp, Some(false), "the default signal log is in the system temporary directory");
+}
