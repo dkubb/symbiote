@@ -95,6 +95,13 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-DST-SEED-WINDOW-IGNORED
+- id: T-BUG-WATCH-SEED-TRIPLE-MISMATCH
+  title: Fix sym watch logging workflow, schedule, and fault seeds that the simulator does not use
+  description: 'Maturity: publishable. SeedWindow derives schedule_seed and fault_seed as fixed offsets (10^12 and 2 * 10^12) from the start seed, but cargo xtask dst receives only the start seed, from which symbiote-sim derives a different SimulationSeedTriple with a salted SplitMix64 mix. The log therefore states seeds that no run used. Repro: the_log_states_no_seed_that_the_simulator_does_not_use in apps/symbiote/tests/integration/watch_scenarios.rs. Suggested fix: remove the three derived seeds from SeedWindow and the log, because the commit, start seed, seed count, and trials replay a window; this also removes the proofs about disjoint offsets. Change @WATCH-06 in spec/features/watch.feature, which promises three separate seed windows, bump the log format_version, and keep reading V1. Alternative: pass real triples through cargo xtask dst, which also lets one axis vary alone. Remove the should_panic marker in the fix commit. Coordinate with T-ARCH-WAVE-BC-SEAMS-AND-SIGNAL-STORE, which plans to move watch.rs. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-DST-SEED-WINDOW-IGNORED
 - id: T-CONTEXT
   title: Implement symbiote-context LCP Context join and EffectiveInput with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-context + spec/features/context.feature. Model ContextId, bounded Context<Item>, longest-common-prefix join in declared input-port order with bound enforcement, and content-addressed EffectiveInput key using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
