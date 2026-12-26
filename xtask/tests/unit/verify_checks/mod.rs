@@ -6,6 +6,7 @@ mod common;
 use common::{TempDir, sample_verin_lockfile, setup_composition_root_fixture};
 
 mod architecture;
+mod blackbox_imports;
 mod cfg_resolver;
 mod composition_root;
 mod doc_refs;
@@ -281,7 +282,27 @@ fn write_synthetic_workspace_crates(
     dir.write(
         "crates/symbiote-sim/src/oracle.rs",
         "pub struct StateFingerprint;\nimpl StateFingerprint { pub fn from_view() {} }\n",
-    )
+    )?;
+    for &rel_test in BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST {
+        let pkg_dir = rel_test
+            .split("/tests/")
+            .next()
+            .ok_or_else(|| format!("unexpected allowlist test path `{rel_test}`"))?;
+        if !dir.path.join(pkg_dir).join("Cargo.toml").is_file() {
+            let pkg_name = pkg_dir
+                .rsplit('/')
+                .next()
+                .ok_or_else(|| format!("unexpected pkg dir `{pkg_dir}`"))?;
+            dir.write(
+                &format!("{pkg_dir}/Cargo.toml"),
+                &format!(
+                    "[package]\nname = \"{pkg_name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n"
+                ),
+            )?;
+        }
+        dir.write(rel_test, "use super::legacy;\n")?;
+    }
+    Ok(())
 }
 
 fn populate_synthetic_trait_and_port_sources(

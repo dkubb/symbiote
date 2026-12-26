@@ -1,6 +1,7 @@
 //! Mechanical SDLC ratchet checks invoked by `cargo xtask verify`.
 
 mod architecture;
+mod blackbox_imports;
 mod cfg_resolver;
 mod composition_root;
 mod doc_refs;
@@ -30,6 +31,12 @@ use crate::domain::StaticCrateEdge;
 pub(crate) use architecture::{check_architecture_doc_parity, check_crate_tier_dependencies};
 #[cfg(test)]
 use architecture::{check_architecture_doc_parity_with, check_crate_tier_dependencies_with};
+pub(crate) use blackbox_imports::check_blackbox_unit_prop_imports;
+#[cfg(test)]
+use blackbox_imports::{
+    BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST, check_blackbox_unit_prop_imports_with,
+    find_whitebox_import,
+};
 #[cfg(test)]
 use cfg_resolver::{CfgExpr, Satisfiability, parse_cfg_expr_tokens};
 pub(crate) use cfg_resolver::{eval_static_str_tokens, extract_unconditional_mod_path_attrs};
@@ -190,6 +197,15 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         origin_task: "T-EFF-XTASK-PER-SUITE-COVERAGE",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/test_layout.rs::check_proptest_module_isolation) (active)",
         revisit_when: "cargo nextest natively distinguishes property tests via structured test metadata rather than module path",
+    },
+    VerifyCheckDescriptor {
+        name: "check_blackbox_unit_prop_imports",
+        stratum: WorkStratum::L1ConcreteExecutionAndTriage,
+        rule: "Require public-API-only `use <crate_name>::...;` imports in `tests/unit/` and `tests/property/`, forbidding new `super::`, `crate::`, and crate-private root imports outside the shrinking legacy allowlist.",
+        distinction: "Bridges #[path]-mounted unit and property tests toward external black-box [[test]] binaries so new tests cannot depend on private internals.",
+        origin_task: "T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/blackbox_imports.rs::check_blackbox_unit_prop_imports) (active)",
+        revisit_when: "rust-test-isolator supports external [[test]] unit and property binaries for TargetKind::Library and T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS migrates the workspace off #[path]",
     },
     VerifyCheckDescriptor {
         name: "check_verus_feature_forwarding",
@@ -437,16 +453,24 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
         enforcement_owner: "xtask verify (check_doc_repo_path_references) (active)",
         revisit_when: "docs/primitive-obsession-audit.md is retired or regenerated against current workspace paths",
     },
+    AllowlistProvenanceDescriptor {
+        name: "BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST",
+        source_file: "xtask/src/verify_checks/blackbox_imports.rs",
+        origin_task: "T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS",
+        enforcement_owner: "xtask verify (check_blackbox_unit_prop_imports) (active)",
+        revisit_when: "rust-test-isolator supports external [[test]] unit and property binaries for TargetKind::Library and T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS migrates the workspace off #[path]",
+    },
 ];
 
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
-    let checks: [&dyn Fn() -> Result<(), String>; 27] = [
+    let checks: [&dyn Fn() -> Result<(), String>; 28] = [
         &|| check_glossary_forbidden_synonyms(repo_root),
         &|| check_no_personal_paths(repo_root),
         &|| check_tests_before_proptests(repo_root),
         &|| check_external_test_layout(repo_root),
         &|| check_proptest_module_isolation(repo_root),
+        &|| check_blackbox_unit_prop_imports(repo_root),
         &|| check_verus_feature_forwarding(repo_root),
         &|| check_verin_crates_enable_verus(repo_root),
         &|| check_no_load_snapshot_unwrap_or_default(repo_root),
