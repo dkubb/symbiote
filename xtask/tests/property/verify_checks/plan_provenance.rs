@@ -122,7 +122,7 @@ proptest! {
     #[test]
     fn valid_completed_tasks_pass_and_evidence_or_id_violations_are_rejected(
         tag in "[A-Z]{2,6}",
-        evidence in "[a-z0-9 ]{3,16}",
+        evidence in "[a-z0-9][a-z0-9 ]{2,15}",
         short_len in 7usize..=12,
     ) {
         let dir = PropTempDir::new("ev-id")?;

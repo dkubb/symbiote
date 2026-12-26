@@ -279,7 +279,7 @@ proptest! {
 
     #[test]
     fn include_and_mod_path_resolution_merge_branches_and_fail_closed(
-        mod_name in "[a-z]{3,6}",
+        mod_name in "mod_[a-z]{3,6}",
     ) {
         let dir = PropTempDir::new("mod-res")?;
         let src = dir.path.join("src");

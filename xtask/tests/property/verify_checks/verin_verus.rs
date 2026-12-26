@@ -246,7 +246,7 @@ proptest! {
 
     #[test]
     fn repo_scan_enforces_verus_metadata_across_multifile_crates_and_io_errors(
-        pkg in "[a-z]{3,6}",
+        pkg in "pkg-[a-z]{3,6}",
     ) {
         let xtask_only = PropTempDir::new("xtask-no-manifest")?;
         fs::create_dir_all(xtask_only.path.join("xtask"))

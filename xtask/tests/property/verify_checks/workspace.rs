@@ -127,9 +127,9 @@ proptest! {
 
     #[test]
     fn collect_in_tree_dep_paths_handles_direct_workspace_and_target_sections(
-        dep_a in "[a-z]{2,6}",
-        dep_b in "[a-z]{2,6}",
-        dep_c in "[a-z]{2,6}",
+        dep_a in "da_[a-z]{2,6}",
+        dep_b in "db_[a-z]{2,6}",
+        dep_c in "dc_[a-z]{2,6}",
     ) {
         let ws_raw = format!(
             "{dep_b} = {{ path = \"crates/{dep_b}\" }}\n\

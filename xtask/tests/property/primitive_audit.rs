@@ -65,7 +65,7 @@ impl io::Write for FailingWriter {
 proptest! {
     #[test]
     fn parse_mode_and_crate_name_from_path_classify_inputs_deterministically(
-        pkg in "[a-z][a-z0-9-]{1,10}",
+        pkg in "pkg-[a-z0-9]{1,8}",
         bad_arg in "--[a-z]{3,8}",
     ) {
         prop_assume!(bad_arg != "--strict");

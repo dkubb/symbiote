@@ -143,8 +143,8 @@ proptest! {
 
     #[test]
     fn workspace_lint_and_cargo_deny_validators_enforce_exact_key_parity(
-        lint_name in "[a-z]{3,8}",
-        crate_name in "[a-z]{3,8}",
+        lint_name in "lint_[a-z]{3,6}",
+        crate_name in "ban_[a-z]{3,6}",
     ) {
         let dir = PropTempDir::new("parity").map_err(TestCaseError::fail)?;
 

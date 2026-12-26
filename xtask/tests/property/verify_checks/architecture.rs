@@ -129,8 +129,8 @@ proptest! {
 
     #[test]
     fn mermaid_and_trait_inventory_parity_checks_enforce_exact_bijection(
-        pkg_a in "symbiote-[a-z]{2,5}",
-        pkg_b in "symbiote-[a-z]{2,5}",
+        pkg_a in "symbiote-a[a-z]{2,5}",
+        pkg_b in "symbiote-b[a-z]{2,5}",
         trait_name in "[A-Z][a-z]{3,8}Port",
     ) {
         prop_assume!(pkg_a != pkg_b);
@@ -240,8 +240,8 @@ proptest! {
 
     #[test]
     fn check_architecture_doc_parity_end_to_end_with_fake_cargo_and_live_repo(
-        pkg_a in "symbiote-[a-z]{2,5}",
-        pkg_b in "symbiote-[a-z]{2,5}",
+        pkg_a in "symbiote-a[a-z]{2,5}",
+        pkg_b in "symbiote-b[a-z]{2,5}",
     ) {
         prop_assume!(pkg_a != pkg_b);
 

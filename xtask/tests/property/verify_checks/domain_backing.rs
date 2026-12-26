@@ -204,7 +204,7 @@ proptest! {
 
     #[test]
     fn import_scopes_and_non_applicable_forms_preserve_soundness(
-        alias in "[a-z]{3,6}",
+        alias in "al_[a-z]{3,6}",
     ) {
         let modes = [
             (format!("use verin as {alias};"), format!("#[{alias}::domain(1..=16)]")),

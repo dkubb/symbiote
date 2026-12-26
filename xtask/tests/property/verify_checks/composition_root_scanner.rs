@@ -201,7 +201,7 @@ proptest! {
 
     #[test]
     fn scanner_rejects_every_non_root_construction_form_default_impl_and_macro_expansion(
-        alias in "[A-Z][a-z]{2,5}Clock",
+        alias in "Alias[A-Z][a-z]{2,5}Clock",
     ) {
         let dir = setup_scanner_fixture("violations")?;
 

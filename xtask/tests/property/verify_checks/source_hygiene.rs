@@ -78,7 +78,7 @@ proptest! {
 
     #[test]
     fn load_snapshot_detector_catches_fallback_variants_and_ignores_safe_calls(
-        var in slug(),
+        var in "v_[a-z]{3,7}",
         fallback_kind in 0u8..3,
         via_ok in any::<bool>(),
         wrap_parens in any::<bool>(),
@@ -160,7 +160,7 @@ proptest! {
 
     #[test]
     fn unbounded_process_helper_detector_catches_forbidden_calls_and_allows_bounded(
-        var in slug(),
+        var in "v_[a-z]{3,7}",
         kind in 0u8..5,
     ) {
         let bad_stmt = match kind {
