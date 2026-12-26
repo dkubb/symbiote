@@ -12,15 +12,15 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use symbiote::{
-    CliCommand, CliOutputFormatVersion, CliParseError, DEFAULT_WATCH_DST_SEEDS,
-    DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
-    DEFAULT_WATCH_REF, FAULT_SEED_OFFSET, GitRefName, OutputFormat, PollIntervalMs,
-    SCHEDULE_SEED_OFFSET, SeedCount, SeedWindow, SignalLogPath, WATCH_TARGET_PREFIX,
-    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchExplorationMode, WatchMaxCycles, WatchMaxPasses,
-    WatchOptions, WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchPassRecord,
-    WatchProbeCadence, WatchRepoPath, WatchReport, WatchScratchDir, WatchStopReason,
-    WatchWindowBudgetMs, execute_command_with_ports, execute_watch_with_ports, format_watch_report,
-    load_signal_log, parse_and_replay_signal_log, parse_cli_args, watch_artifacts_dir,
+    CliCommand, CliParseError, DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES,
+    DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, GitRefName,
+    OutputFormat, PollIntervalMs, SeedCount, SeedWindow, SignalLogPath, WATCH_TARGET_PREFIX,
+    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchExplorationMode, WatchLogFormatVersion,
+    WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind,
+    WatchPassOutcome, WatchPassRecord, WatchProbeCadence, WatchRepoPath, WatchReport,
+    WatchScratchDir, WatchStopReason, WatchWindowBudgetMs, execute_command_with_ports,
+    execute_watch_with_ports, format_watch_report, load_signal_log, parse_and_replay_signal_log,
+    parse_cli_args, watch_artifacts_dir,
 };
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
@@ -319,7 +319,7 @@ fn watch_03_budgeted_passes_emit_format_version_1_observed_signals_admitted_by_s
         assert_eq!(records.len(), 2);
         assert_eq!(signal_log.len(), 2);
         for rec in &records {
-            assert_eq!(rec.format_version, FormatVersion::V1);
+            assert_eq!(rec.format_version, WatchLogFormatVersion::CURRENT);
             assert_eq!(rec.event.format_version(), FormatVersion::V1);
             assert_eq!(rec.event.status(), ClaimStatus::Observed);
             assert_eq!(rec.event.commit_oid(), &tip_oid);
@@ -461,9 +461,47 @@ fn watch_04_mid_cycle_preemption_checkpoints_prior_signal_and_evaluates_newer_co
     assert_eq!(checked, Some(()));
 }
 
+fn assert_watch_05_cli_json_wiring() -> Option<()> {
+    let root = temp_test_dir("watch05-cli");
+    let scratch = root.join("scratch");
+    let scratch_str = scratch.to_string_lossy().into_owned();
+    let cli_cmd = parse_cli_args([
+        "watch",
+        "--scratch-dir",
+        &scratch_str,
+        "--max-passes",
+        "1",
+        "--once",
+        "--json",
+    ])
+    .ok()?;
+    let clock = Arc::new(ManualClock::new());
+    let drain = ManualDrainWait::new(Arc::clone(&clock));
+    let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::new(505)?);
+    let ok = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
+    let runner = PreemptRunner {
+        clock: Arc::clone(&clock),
+        queue: VecDeque::from([
+            ok(&format!("{}\n", root.join("common-git").to_string_lossy())),
+            ok(&format!("{OID_S1}\n")),
+            ok(""),
+            ok("verify ok"),
+            ok(""),
+            ok(""),
+        ]),
+    };
+    let cli_json =
+        execute_command_with_ports(&cli_cmd, runner, |_| None, &clock, &temp_id, &drain).ok()?;
+    let parsed_cli: Value = serde_json::from_str(&cli_json).ok()?;
+    assert_eq!(parsed_cli["format_version"].as_u64(), Some(2));
+    assert_eq!(parsed_cli["stop_reason"].as_str(), Some("completed_once"));
+    drop(fs::remove_dir_all(&root));
+    Some(())
+}
+
 // @WATCH-05
 #[test]
-fn watch_05_golden_v1_json_report_and_jsonl_signal_log_match_and_fail_closed_on_tampering() {
+fn watch_05_golden_v2_and_legacy_v1_signal_log_match_and_fail_closed_on_tampering() {
     let checked = (|| -> Option<()> {
         let oid = GitOid::try_new(OID_S1).ok()?;
         let report = WatchReport {
@@ -505,61 +543,48 @@ fn watch_05_golden_v1_json_report_and_jsonl_signal_log_match_and_fail_closed_on_
         let rendered: Value =
             serde_json::from_str(&format_watch_report(&report, OutputFormat::Json)).ok()?;
         let golden: Value =
-            serde_json::from_str(include_str!("../fixtures/watch_output_v1.json")).ok()?;
+            serde_json::from_str(include_str!("../fixtures/watch_output_v2.json")).ok()?;
         assert_eq!(rendered, golden);
         assert_eq!(
             rendered["format_version"].as_u64(),
-            Some(u64::from(CliOutputFormatVersion::CURRENT.as_u8()))
+            Some(u64::from(WatchLogFormatVersion::CURRENT.as_u8()))
         );
 
-        let golden_jsonl = include_str!("../fixtures/watch_signal_log_v1.jsonl");
-        let (records, log) = parse_and_replay_signal_log(golden_jsonl).ok()?;
-        assert_eq!(records.len(), 2);
-        assert_eq!(log.len(), 2);
+        let golden_v2_jsonl = include_str!("../fixtures/watch_signal_log_v2.jsonl");
+        let (records_v2, log_v2) = parse_and_replay_signal_log(golden_v2_jsonl).ok()?;
+        assert_eq!((records_v2.len(), log_v2.len()), (2, 2));
+        assert!(records_v2.iter().all(|rec| rec.format_version == WatchLogFormatVersion::CURRENT));
 
-        let bad_v0 = golden_jsonl.replacen("\"format_version\":1", "\"format_version\":0", 1);
+        let golden_v1_jsonl = include_str!("../fixtures/watch_signal_log_v1.jsonl");
+        let (records_v1, log_v1) = parse_and_replay_signal_log(golden_v1_jsonl).ok()?;
+        assert_eq!((records_v1.len(), log_v1.len()), (2, 2));
+        assert!(records_v1.iter().all(|rec| rec.format_version == WatchLogFormatVersion::V1));
+
+        let bad_v0 = golden_v2_jsonl.replacen("\"format_version\":2", "\"format_version\":0", 1);
         assert!(parse_and_replay_signal_log(&bad_v0).is_err());
+        let bad_v3 = golden_v2_jsonl.replacen("\"format_version\":2", "\"format_version\":3", 1);
+        assert!(parse_and_replay_signal_log(&bad_v3).is_err());
 
-        let bad_v2 = golden_jsonl.replacen("\"format_version\":1", "\"format_version\":2", 1);
-        assert!(parse_and_replay_signal_log(&bad_v2).is_err());
+        let cont_v1 = include_str!("../fixtures/watch_continuous_signal_log_v1.jsonl");
+        let cont_v2 = include_str!("../fixtures/watch_continuous_signal_log_v2.jsonl");
+        assert!(
+            parse_and_replay_signal_log(&cont_v1.replacen(
+                "\"format_version\":1,\"seed_window\"",
+                "\"format_version\":2,\"seed_window\"",
+                1,
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_and_replay_signal_log(&cont_v2.replacen(
+                "\"format_version\":2,\"seed_window\"",
+                "\"format_version\":1,\"seed_window\"",
+                1,
+            ))
+            .is_err()
+        );
 
-        // Exercise full CLI parse -> execute_command_with_ports -> JSON report wiring.
-        let root = temp_test_dir("watch05-cli");
-        let scratch = root.join("scratch");
-        let scratch_str = scratch.to_string_lossy().into_owned();
-        let cli_cmd = parse_cli_args([
-            "watch",
-            "--scratch-dir",
-            &scratch_str,
-            "--max-passes",
-            "1",
-            "--once",
-            "--json",
-        ])
-        .ok()?;
-        let clock = Arc::new(ManualClock::new());
-        let drain = ManualDrainWait::new(Arc::clone(&clock));
-        let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::new(505)?);
-        let ok = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
-        let runner = PreemptRunner {
-            clock: Arc::clone(&clock),
-            queue: VecDeque::from([
-                ok(&format!("{}\n", root.join("common-git").to_string_lossy())),
-                ok(&format!("{OID_S1}\n")),
-                ok(""),
-                ok("verify ok"),
-                ok(""),
-                ok(""),
-            ]),
-        };
-        let cli_json =
-            execute_command_with_ports(&cli_cmd, runner, |_| None, &clock, &temp_id, &drain)
-                .ok()?;
-        let parsed_cli: Value = serde_json::from_str(&cli_json).ok()?;
-        assert_eq!(parsed_cli["format_version"].as_u64(), Some(1));
-        assert_eq!(parsed_cli["stop_reason"].as_str(), Some("completed_once"));
-        drop(fs::remove_dir_all(&root));
-
+        assert_watch_05_cli_json_wiring()?;
         Some(())
     })();
     assert_eq!(checked, Some(()));
@@ -690,15 +715,15 @@ fn watch_06_continuous_idle_exploration_persists_non_overlapping_seed_cursors_ac
         let w1 = rep1.passes[2].seed_window?;
         assert_eq!(w0, SeedWindow::try_new(0, SeedCount::const_new::<10>())?);
         assert_eq!(w1, SeedWindow::try_new(10, SeedCount::const_new::<10>())?);
-        assert_eq!(w0.workflow_seed(), 0);
-        assert_eq!(w0.schedule_seed(), SCHEDULE_SEED_OFFSET);
-        assert_eq!(w0.fault_seed(), FAULT_SEED_OFFSET);
-        assert_eq!(w1.workflow_seed(), 10);
-        assert_eq!(w1.schedule_seed(), SCHEDULE_SEED_OFFSET + 10);
-        assert_eq!(w1.fault_seed(), FAULT_SEED_OFFSET + 10);
+        assert_eq!((w0.start_seed(), w0.seed_count().as_u32(), w0.next_seed()), (0, 10, 10));
+        assert_eq!((w1.start_seed(), w1.seed_count().as_u32(), w1.next_seed()), (10, 10, 20));
         assert!(runner1.cargo_specs[1].0.args.as_slice().contains(&"--start-seed".to_owned()));
         assert!(runner1.cargo_specs[1].0.args.as_slice().contains(&"0".to_owned()));
         assert!(runner1.cargo_specs[2].0.args.as_slice().contains(&"10".to_owned()));
+        let raw_log_after_p1 = fs::read_to_string(&log_file).ok()?;
+        assert!(!raw_log_after_p1.contains("workflow_seed"));
+        assert!(!raw_log_after_p1.contains("schedule_seed"));
+        assert!(!raw_log_after_p1.contains("fault_seed"));
 
         // Process 2 (restart against the same signal log): Cycle 1 on S1 resumes at [20..30),
         // Cycle 2 sees new commit S2 and starts S2 cleanly at [0..10).
@@ -740,6 +765,15 @@ fn watch_06_continuous_idle_exploration_persists_non_overlapping_seed_cursors_ac
         let (records, log) = load_signal_log(&log_file).ok()?;
         assert_eq!(records.len(), 6);
         assert_eq!(log.len(), 6);
+        assert!(records.iter().all(|rec| rec.format_version == WatchLogFormatVersion::CURRENT));
+
+        // Legacy V1 continuous signal log also restores S1's seed cursor to 20.
+        let (v1_records, v1_log) = parse_and_replay_signal_log(include_str!(
+            "../fixtures/watch_continuous_signal_log_v1.jsonl"
+        ))
+        .ok()?;
+        assert_eq!((v1_records.len(), v1_log.len()), (6, 6));
+        assert_eq!(v1_records[3].seed_window.map(SeedWindow::next_seed), Some(20));
 
         drop(fs::remove_dir_all(&root));
         Some(())
@@ -1138,14 +1172,15 @@ fn watch_10_failed_dst_sweep_emits_seed_and_window_witnesses_persists_bounded_ar
         }
 
         let log_text = fs::read_to_string(&log_file).ok()?;
-        let golden = include_str!("../fixtures/watch_dst_failure_witness_v1.jsonl");
+        let golden_v2 = include_str!("../fixtures/watch_dst_failure_witness_v2.jsonl");
         let parse_lines = |s: &str| {
             s.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>().ok()
         };
-        assert_eq!(parse_lines(&log_text)?, parse_lines(golden)?);
+        assert_eq!(parse_lines(&log_text)?, parse_lines(golden_v2)?);
 
         let (records, log) = parse_and_replay_signal_log(&log_text).ok()?;
         assert_eq!((records.len(), log.len()), (3, 3));
+        assert!(records.iter().all(|rec| rec.format_version == WatchLogFormatVersion::CURRENT));
         let d1 = assert_dst_seed_witness(&records[1], 3)?;
         let d2 = assert_dst_seed_witness(&records[2], 0)?;
         assert_eq!(d1, d2);
@@ -1158,9 +1193,12 @@ fn watch_10_failed_dst_sweep_emits_seed_and_window_witnesses_persists_bounded_ar
         assert!(persisted.contains("DST-FAILURE track=power_loss seed=3"));
         assert!(persisted.contains("DST-FAILURE track=continuous_sweep start_seed=0 seeds=10"));
 
-        let (golden_records, golden_log) = parse_and_replay_signal_log(golden).ok()?;
-        assert_eq!((golden_records.len(), golden_log.len()), (3, 3));
-        let tampered = golden.replacen("\"format_version\":1", "\"format_version\":2", 1);
+        let (golden_v2_records, golden_v2_log) = parse_and_replay_signal_log(golden_v2).ok()?;
+        assert_eq!((golden_v2_records.len(), golden_v2_log.len()), (3, 3));
+        let golden_v1 = include_str!("../fixtures/watch_dst_failure_witness_v1.jsonl");
+        let (golden_v1_records, golden_v1_log) = parse_and_replay_signal_log(golden_v1).ok()?;
+        assert_eq!((golden_v1_records.len(), golden_v1_log.len()), (3, 3));
+        let tampered = golden_v2.replacen("\"format_version\":2", "\"format_version\":3", 1);
         assert!(parse_and_replay_signal_log(&tampered).is_err());
 
         drop(fs::remove_dir_all(&root));
@@ -1169,12 +1207,11 @@ fn watch_10_failed_dst_sweep_emits_seed_and_window_witnesses_persists_bounded_ar
     assert_eq!(checked, Some(()));
 }
 
-/// Known flaw: `T-BUG-WATCH-SEED-TRIPLE-MISMATCH`. Remove `should_panic` with the fix.
+/// Regression test for `T-BUG-WATCH-SEED-TRIPLE-MISMATCH`.
 ///
 /// The simulator derives its seeds with `SimulationSeedTriple::from_single_seed`, which
 /// never gives a fixed offset such as `10^12` for start seed 0.
 #[test]
-#[should_panic(expected = "the log states a schedule seed that the simulator does not use")]
 fn the_log_states_no_seed_that_the_simulator_does_not_use() {
     let success = ProcessOutput::new(ProcessExit::SUCCESS, "", "");
     let cycles = sweep_twice("triple", success);

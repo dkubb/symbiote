@@ -1115,7 +1115,7 @@ mod format_watch_report_tests {
             };
 
             let json_out = super::super::format_watch_report(&report, OutputFormat::Json);
-            assert_eq!(json_out, include_str!("../fixtures/watch_output_v1.json").trim_end());
+            assert_eq!(json_out, include_str!("../fixtures/watch_output_v2.json").trim_end());
 
             let text_out = super::super::format_watch_report(&report, OutputFormat::Text);
             assert!(text_out.contains("Symbiote Watch Report"));

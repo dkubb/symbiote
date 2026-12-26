@@ -29,8 +29,7 @@ use symbiote_adapter_cli::{
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, LinkedTags,
     MutantSpec, ObservationPayload, PreventionLayer, ReproWitness, RequirementTag, SignalBody,
-    SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary,
-    UnsupportedFormatVersion, WorkStratum,
+    SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_event_log::EventId;
 use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
@@ -104,12 +103,6 @@ verin::verus! {
     /// Maximum persisted starting seed cursor per commit (`1_000_000_000`).
     pub const MAX_SEED_CURSOR: u64 = 1_000_000_000;
 
-    /// Deterministic disjoint offset deriving `schedule_seed` from a commit's seed cursor (`10^12`).
-    pub const SCHEDULE_SEED_OFFSET: u64 = 1_000_000_000_000;
-
-    /// Deterministic disjoint offset deriving `fault_seed` from a commit's seed cursor (`2 * 10^12`).
-    pub const FAULT_SEED_OFFSET: u64 = 2_000_000_000_000;
-
     /// Dedicated `EventLog` producer identifier for local `sym watch` signals (`7`).
     pub const WATCH_PRODUCER_ID: u16 = 7;
 
@@ -149,8 +142,8 @@ verin::verus! {
     }
 
     /// Formal proof that every `sym watch` default constant lies strictly within
-    /// its corresponding `verin` domain bound and that derived workflow, schedule,
-    /// and fault seed spaces are mutually disjoint without `u64` wraparound.
+    /// its corresponding `verin` domain bound and that `MAX_SEED_CURSOR + 100_000`
+    /// never overflows `u64`.
     pub(crate) proof fn lemma_watch_defaults_in_bounds()
         ensures
             1 <= DEFAULT_WATCH_POLL_MS && DEFAULT_WATCH_POLL_MS <= 60_000,
@@ -167,9 +160,7 @@ verin::verus! {
             1 <= MAX_WATCH_PASS_OUTPUT_BYTES && MAX_WATCH_PASS_OUTPUT_BYTES <= 262_144,
             1 <= MAX_PARSED_DST_FAILURES && MAX_PARSED_DST_FAILURES <= 64,
             1 <= MAX_SIGNAL_SUMMARY_BYTES && MAX_SIGNAL_SUMMARY_BYTES <= 512,
-            MAX_SEED_CURSOR + 100_000 < SCHEDULE_SEED_OFFSET,
-            SCHEDULE_SEED_OFFSET + MAX_SEED_CURSOR + 100_000 < FAULT_SEED_OFFSET,
-            FAULT_SEED_OFFSET + MAX_SEED_CURSOR + 100_000 <= u64::MAX,
+            MAX_SEED_CURSOR + 100_000 <= u64::MAX,
     {
     }
 }
@@ -355,6 +346,61 @@ pub enum WatchStopReason {
     Interrupted,
 }
 
+/// Bounded format version discriminator for persisted `sym watch` JSONL signal
+/// log records and `sym watch --json` reports (`1..=2`).
+///
+/// - `1` ([`Self::V1`]): legacy watch signal log format whose optional
+///   `seed_window` object carried derived `workflow_seed`, `schedule_seed`,
+///   and `fault_seed` fields (retained strictly for read compatibility).
+/// - `2` ([`Self::CURRENT`]): current watch format whose optional `seed_window`
+///   object records only `(start_seed, seed_count, next_seed)`.
+///
+/// Backed by [`NonZeroU8`] so `0` is unrepresentable in layout and
+/// `Option<WatchLogFormatVersion>` carries zero size overhead.
+#[verin::domain(1..=2)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WatchLogFormatVersion(NonZeroU8);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<WatchLogFormatVersion>>() == core::mem::size_of::<u8>());
+
+impl WatchLogFormatVersion {
+    /// Legacy watch signal log format (`1`), retained strictly for read compatibility.
+    pub const V1: Self = Self::const_new::<1>();
+
+    /// Current watch signal log and JSON report format (`2`) emitted on write.
+    pub const CURRENT: Self = Self::const_new::<2>();
+
+    /// Decode a raw numeric watch log `format_version` discriminator fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WatchSignalLogDecodeError::UnsupportedFormatVersion`] when `raw` is not `1` or `2`.
+    pub fn decode_wire(raw: u8) -> Result<Self, WatchSignalLogDecodeError> {
+        Self::try_from_u8(raw)
+            .ok_or(WatchSignalLogDecodeError::UnsupportedFormatVersion { found: raw })
+    }
+}
+
+/// Fail-closed error returned when decoding a persisted `sym watch` JSONL signal log record.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WatchSignalLogDecodeError {
+    /// Wire `format_version` discriminator was neither `1` nor `2`.
+    #[error("unsupported watch signal log format_version `{found}`; expected `1` or `2`")]
+    UnsupportedFormatVersion {
+        /// Unsupported numeric discriminator supplied on the wire.
+        found: u8,
+    },
+    /// Wire `seed_window` object failed schema or invariant validation for its `format_version`.
+    #[error("invalid watch signal log seed_window for format_version `{version}`: {detail}")]
+    InvalidSeedWindow {
+        /// Declared numeric format version (`1` or `2`).
+        version: u8,
+        /// Exact schema or invariant validation failure.
+        detail: String,
+    },
+}
+
 /// Validation error returned when decoding or constructing a [`SeedWindow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum SeedWindowError {
@@ -364,9 +410,9 @@ pub enum SeedWindowError {
         /// Rejected starting seed.
         start_seed: u64,
     },
-    /// Derived seed coordinates on the wire did not match `(start_seed, seed_count)`.
-    #[error("seed window derived seeds do not match start_seed and seed_count")]
-    InconsistentDerivedSeeds,
+    /// Persisted `next_seed` did not equal `start_seed + seed_count`.
+    #[error("seed window next_seed does not match start_seed + seed_count")]
+    InconsistentNextSeed,
 }
 
 /// Validation error returned when decoding or constructing a [`DstCovReading`].
@@ -403,6 +449,45 @@ verin::verus! {
     pub struct DstCovReading {
         covered_lines: u64,
         total_lines: u64,
+    }
+
+    impl WatchLogFormatVersion {
+        /// Return the underlying positive format version number (`1` or `2`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self@,
+                1 <= out && out <= 2,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return `true` iff this discriminator denotes the legacy V1 watch log format (`1`).
+        #[inline]
+        #[must_use]
+        pub const fn is_legacy_v1(self) -> (out: bool)
+            ensures
+                out <==> self@ == 1,
+        {
+            self.as_u8() == 1
+        }
+
+        /// Decode a raw `u8` wire discriminator into [`WatchLogFormatVersion`],
+        /// returning `None` on `0` and every future version `>= 3`.
+        #[inline]
+        #[must_use]
+        pub const fn try_from_u8(raw: u8) -> (out: Option<Self>)
+            ensures
+                (raw == 1 || raw == 2) <==> out is Some,
+                out matches Some(v) ==> v@ == raw,
+        {
+            match raw {
+                1 => Some(Self::const_new::<1>()),
+                2 => Some(Self::const_new::<2>()),
+                _ => None,
+            }
+        }
     }
 
     impl WatchMaxPasses {
@@ -633,37 +718,6 @@ verin::verus! {
             self.seed_count
         }
 
-        /// Return the deterministic workflow seed starting this window.
-        #[inline]
-        #[must_use]
-        pub const fn workflow_seed(self) -> (out: u64)
-            ensures
-                out == self.spec_start_seed(),
-                out <= MAX_SEED_CURSOR,
-        {
-            self.start_seed()
-        }
-
-        /// Return the deterministic schedule seed starting this window.
-        #[inline]
-        #[must_use]
-        pub const fn schedule_seed(self) -> (out: u64)
-            ensures
-                out == self.spec_start_seed() + SCHEDULE_SEED_OFFSET,
-        {
-            self.start_seed() + SCHEDULE_SEED_OFFSET
-        }
-
-        /// Return the deterministic fault seed starting this window.
-        #[inline]
-        #[must_use]
-        pub const fn fault_seed(self) -> (out: u64)
-            ensures
-                out == self.spec_start_seed() + FAULT_SEED_OFFSET,
-        {
-            self.start_seed() + FAULT_SEED_OFFSET
-        }
-
         /// Return the exclusive end seed (`start_seed + seed_count`), persisted as the next cursor.
         #[inline]
         #[must_use]
@@ -677,7 +731,7 @@ verin::verus! {
     }
 
     /// Formal proof that consecutive seed windows (`w1.next_seed <= w2.start_seed`)
-    /// have strictly disjoint workflow, schedule, and fault seed coordinates.
+    /// cover strictly disjoint `[start_seed, start_seed + seed_count)` seed intervals.
     pub(crate) proof fn lemma_consecutive_seed_windows_disjoint(
         w1: SeedWindow,
         w2: SeedWindow,
@@ -692,10 +746,6 @@ verin::verus! {
             j < (w2.spec_seed_count()@ as u64),
         ensures
             w1.spec_start_seed() + i < w2.spec_start_seed() + j,
-            (w1.spec_start_seed() + SCHEDULE_SEED_OFFSET) + i
-                < (w2.spec_start_seed() + SCHEDULE_SEED_OFFSET) + j,
-            (w1.spec_start_seed() + FAULT_SEED_OFFSET) + i
-                < (w2.spec_start_seed() + FAULT_SEED_OFFSET) + j,
     {
     }
 
@@ -939,9 +989,20 @@ impl Default for WatchCycleLimit {
 struct SeedWindowWireDto {
     start_seed: u64,
     seed_count: SeedCount,
-    workflow_seed: u64,
-    schedule_seed: u64,
-    fault_seed: u64,
+    next_seed: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyV1SeedWindowWireDto {
+    start_seed: u64,
+    seed_count: SeedCount,
+    #[serde(rename = "workflow_seed")]
+    _workflow_seed: u64,
+    #[serde(rename = "schedule_seed")]
+    _schedule_seed: u64,
+    #[serde(rename = "fault_seed")]
+    _fault_seed: u64,
     next_seed: u64,
 }
 
@@ -950,9 +1011,6 @@ impl From<SeedWindow> for SeedWindowWireDto {
         Self {
             start_seed: window.start_seed(),
             seed_count: window.seed_count(),
-            workflow_seed: window.workflow_seed(),
-            schedule_seed: window.schedule_seed(),
-            fault_seed: window.fault_seed(),
             next_seed: window.next_seed(),
         }
     }
@@ -965,15 +1023,8 @@ impl TryFrom<SeedWindowWireDto> for SeedWindow {
         let Some(window) = Self::try_new(dto.start_seed, dto.seed_count) else {
             return Err(SeedWindowError::StartOutOfBounds { start_seed: dto.start_seed });
         };
-        let expected = (
-            window.workflow_seed(),
-            window.schedule_seed(),
-            window.fault_seed(),
-            window.next_seed(),
-        );
-        let actual = (dto.workflow_seed, dto.schedule_seed, dto.fault_seed, dto.next_seed);
-        if actual != expected {
-            return Err(SeedWindowError::InconsistentDerivedSeeds);
+        if dto.next_seed != window.next_seed() {
+            return Err(SeedWindowError::InconsistentNextSeed);
         }
         Ok(window)
     }
@@ -1061,21 +1112,44 @@ pub struct WatchOptions {
 }
 
 /// One versioned append-only line persisted in the local `babl-f` JSONL signal log.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(try_from = "SignalLogRecordWireDto")]
 pub struct SignalLogRecord {
-    /// Explicit wire format discriminator (`FormatVersion::V1`).
-    pub format_version: FormatVersion,
+    /// Explicit wire format discriminator (`WatchLogFormatVersion::V1` on legacy read,
+    /// `WatchLogFormatVersion::CURRENT` (`2`) on newly emitted records).
+    pub format_version: WatchLogFormatVersion,
     /// Causal [`EventId`] admitting `event` into [`SignalLog`].
     pub event_id: EventId,
     /// Validated `symbiote-babl` [`SignalEvent`] payload (`format_version: 1`).
     pub event: SignalEvent,
     /// Optional persisted DST seed window advancing this commit's exploration cursor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_window: Option<SeedWindow>,
     /// Optional persisted `dst-cov` production line coverage reading for plateau detection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_reading: Option<DstCovReading>,
+}
+
+#[derive(serde::Serialize)]
+struct SignalLogRecordWireOut<'a> {
+    format_version: WatchLogFormatVersion,
+    event_id: EventId,
+    event: &'a SignalEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed_window: Option<SeedWindow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage_reading: Option<DstCovReading>,
+}
+
+impl serde::Serialize for SignalLogRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SignalLogRecordWireOut {
+            format_version: WatchLogFormatVersion::CURRENT,
+            event_id: self.event_id,
+            event: &self.event,
+            seed_window: self.seed_window,
+            coverage_reading: self.coverage_reading,
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -1085,21 +1159,53 @@ struct SignalLogRecordWireDto {
     event_id: EventId,
     event: SignalEvent,
     #[serde(default)]
-    seed_window: Option<SeedWindow>,
+    seed_window: Option<serde_json::Value>,
     #[serde(default)]
     coverage_reading: Option<DstCovReading>,
 }
 
+fn decode_seed_window_for_version(
+    format_version: WatchLogFormatVersion,
+    raw: serde_json::Value,
+) -> Result<SeedWindow, WatchSignalLogDecodeError> {
+    if format_version.is_legacy_v1() {
+        let legacy: LegacyV1SeedWindowWireDto = serde_json::from_value(raw).map_err(|err| {
+            WatchSignalLogDecodeError::InvalidSeedWindow {
+                version: format_version.as_u8(),
+                detail: err.to_string(),
+            }
+        })?;
+        SeedWindow::try_from(SeedWindowWireDto {
+            start_seed: legacy.start_seed,
+            seed_count: legacy.seed_count,
+            next_seed: legacy.next_seed,
+        })
+        .map_err(|err| WatchSignalLogDecodeError::InvalidSeedWindow {
+            version: format_version.as_u8(),
+            detail: err.to_string(),
+        })
+    } else {
+        serde_json::from_value(raw).map_err(|err| WatchSignalLogDecodeError::InvalidSeedWindow {
+            version: format_version.as_u8(),
+            detail: err.to_string(),
+        })
+    }
+}
+
 impl TryFrom<SignalLogRecordWireDto> for SignalLogRecord {
-    type Error = UnsupportedFormatVersion;
+    type Error = WatchSignalLogDecodeError;
 
     fn try_from(dto: SignalLogRecordWireDto) -> Result<Self, Self::Error> {
-        let format_version = FormatVersion::decode_wire(dto.format_version)?;
+        let format_version = WatchLogFormatVersion::decode_wire(dto.format_version)?;
+        let seed_window = match dto.seed_window {
+            Some(raw) => Some(decode_seed_window_for_version(format_version, raw)?),
+            None => None,
+        };
         Ok(Self {
             format_version,
             event_id: dto.event_id,
             event: dto.event,
-            seed_window: dto.seed_window,
+            seed_window,
             coverage_reading: dto.coverage_reading,
         })
     }
@@ -1438,7 +1544,10 @@ pub(crate) fn encode_observation_record_json(
         drop(body.insert("witness".to_owned(), encode_repro_witness_json(repro)));
     }
     let mut root = serde_json::Map::from_iter([
-        ("format_version".to_owned(), serde_json::Value::from(FormatVersion::V1.as_inner().get())),
+        (
+            "format_version".to_owned(),
+            serde_json::Value::from(WatchLogFormatVersion::CURRENT.as_u8()),
+        ),
         (
             "event_id".to_owned(),
             json!({
@@ -1467,9 +1576,6 @@ pub(crate) fn encode_observation_record_json(
             json!({
                 "start_seed": window.start_seed(),
                 "seed_count": window.seed_count().as_u32(),
-                "workflow_seed": window.workflow_seed(),
-                "schedule_seed": window.schedule_seed(),
-                "fault_seed": window.fault_seed(),
                 "next_seed": window.next_seed(),
             }),
         ));
@@ -2287,7 +2393,7 @@ fn run_verification_pass(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single internal helper assembling and appending one FormatVersion::V1 SignalLogRecord"
+    reason = "single internal helper assembling and appending one WatchLogFormatVersion::CURRENT SignalLogRecord"
 )]
 pub(crate) fn emit_signal_record_from_parts(
     signal_log_path: &Path,

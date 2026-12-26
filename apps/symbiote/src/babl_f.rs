@@ -558,7 +558,7 @@ pub(crate) fn decode_signal_line(
     Err(babl_f_err(
         "signal_log",
         format!(
-            "line {line_no} failed FormatVersion::V1 signal log decoding (unsupported version, unknown field, or invariant violation)"
+            "line {line_no} failed babl-f/watch signal log decoding (unsupported version, unknown field, or invariant violation)"
         ),
     ))
 }

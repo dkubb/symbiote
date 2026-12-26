@@ -34,7 +34,7 @@ use crate::cli::OutputFormat;
 use crate::review::{PreferencesPath, SignalLogPath};
 use crate::watch::{
     DEFAULT_WATCH_REPO, SignalLogRecord as WatchSignalLogRecord, WATCH_SIGNAL_LOG_DIR_NAME,
-    WATCH_SIGNAL_LOG_FILE_NAME, WatchRepoPath, WatchScratchDir,
+    WATCH_SIGNAL_LOG_FILE_NAME, WatchLogFormatVersion, WatchRepoPath, WatchScratchDir,
 };
 
 static PROP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -260,7 +260,7 @@ mod babl_f_props {
                 RationaleText::try_new("Preference tension.".to_owned()),
             ) && let Some(line1) = prop_jsonl_line(id10, ev1)
                 && let Ok(line2) = serde_json::to_string(&WatchSignalLogRecord {
-                    format_version: FormatVersion::V1,
+                    format_version: WatchLogFormatVersion::CURRENT,
                     event_id: id7,
                     event: ev2,
                     seed_window: None,

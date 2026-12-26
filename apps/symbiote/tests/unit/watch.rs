@@ -28,19 +28,19 @@ use super::{
     CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
     DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading,
-    DstCovReadingError, DstFailureScope, DstFailureWitness, FAULT_SEED_OFFSET, GitRefName,
-    MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR, MAX_SIGNAL_SUMMARY_BYTES, MAX_WATCH_CYCLES,
-    MAX_WATCH_PASS_OUTPUT_BYTES, MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE,
-    MAX_WATCH_WINDOW_BUDGET_MS, SCHEDULE_SEED_OFFSET, SafeGitRef, SafeGitRefError, SeedWindow,
-    SeedWindowError, SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME,
-    WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME,
+    DstCovReadingError, DstFailureScope, DstFailureWitness, GitRefName, MAX_PARSED_DST_FAILURES,
+    MAX_SEED_CURSOR, MAX_SIGNAL_SUMMARY_BYTES, MAX_WATCH_CYCLES, MAX_WATCH_PASS_OUTPUT_BYTES,
+    MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef,
+    SafeGitRefError, SeedWindow, SeedWindowError, SignalLogPath, SignalLogRecord,
+    WATCH_ARTIFACTS_DIR_NAME, WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME,
     WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
-    WatchExplorationMode, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
-    WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchScratchDir,
-    WatchStopReason, WatchWindowBudgetMs, append_signal_line_with_io, bounded_output_split_budgets,
-    build_causal_parents, build_linked_tags, build_watch_command_spec,
-    collect_pass_artifacts_with_tag, emit_signal_record_from_parts, encode_observation_record_json,
-    encode_repro_witness_json, execute_watch_dyn_with_cargo, execute_watch_with_ports,
+    WatchExplorationMode, WatchLogFormatVersion, WatchMaxCycles, WatchMaxPasses, WatchOptions,
+    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath,
+    WatchScratchDir, WatchSignalLogDecodeError, WatchStopReason, WatchWindowBudgetMs,
+    append_signal_line_with_io, bounded_output_split_budgets, build_causal_parents,
+    build_linked_tags, build_watch_command_spec, collect_pass_artifacts_with_tag,
+    emit_signal_record_from_parts, encode_observation_record_json, encode_repro_witness_json,
+    execute_watch_dyn_with_cargo, execute_watch_with_ports,
     extract_mutant_crate_name_with_fallback, format_bounded_pass_output, format_pass_summary,
     load_signal_log, next_watch_event_id, parse_and_replay_signal_log, parse_common_git_dir,
     parse_dst_cov_reading, parse_dst_failure_line, parse_dst_failure_records,
@@ -298,6 +298,41 @@ fn domain_types_closed_sets_and_cycle_limit_laws_hold() {
         assert!(WatchRepoPath::try_new(String::new()).is_err());
         assert!(WatchScratchDir::try_new("/tmp/x".to_owned()).is_ok());
         assert!(SignalLogPath::try_new("/tmp/x.jsonl".to_owned()).is_ok());
+
+        assert_eq!(WatchLogFormatVersion::V1.as_u8(), 1);
+        assert!(WatchLogFormatVersion::V1.is_legacy_v1());
+        assert_eq!(WatchLogFormatVersion::CURRENT.as_u8(), 2);
+        assert!(!WatchLogFormatVersion::CURRENT.is_legacy_v1());
+        assert_eq!(WatchLogFormatVersion::try_from_u8(1), Some(WatchLogFormatVersion::V1));
+        assert_eq!(WatchLogFormatVersion::try_from_u8(2), Some(WatchLogFormatVersion::CURRENT));
+        assert_eq!(WatchLogFormatVersion::try_from_u8(0), None);
+        assert_eq!(WatchLogFormatVersion::try_from_u8(3), None);
+        assert_eq!(WatchLogFormatVersion::decode_wire(1), Ok(WatchLogFormatVersion::V1));
+        assert_eq!(WatchLogFormatVersion::decode_wire(2), Ok(WatchLogFormatVersion::CURRENT));
+        assert_eq!(
+            WatchLogFormatVersion::decode_wire(0),
+            Err(WatchSignalLogDecodeError::UnsupportedFormatVersion { found: 0 })
+        );
+        assert_eq!(
+            WatchLogFormatVersion::decode_wire(3),
+            Err(WatchSignalLogDecodeError::UnsupportedFormatVersion { found: 3 })
+        );
+        assert_eq!(WatchLogFormatVersion::from_str("1"), Ok(WatchLogFormatVersion::V1));
+        assert_eq!(WatchLogFormatVersion::from_str("2"), Ok(WatchLogFormatVersion::CURRENT));
+        assert!(WatchLogFormatVersion::from_str("0").is_err());
+        assert!(WatchLogFormatVersion::from_str("3").is_err());
+        assert!(WatchLogFormatVersion::from_str("abc").is_err());
+        assert!(WatchLogFormatVersion::try_new(NonZeroU8::new(3)?).is_err());
+        assert!(
+            WatchSignalLogDecodeError::UnsupportedFormatVersion { found: 9 }
+                .to_string()
+                .contains("expected `1` or `2`")
+        );
+        assert!(
+            WatchSignalLogDecodeError::InvalidSeedWindow { version: 2, detail: "bad".to_owned() }
+                .to_string()
+                .contains("format_version `2`")
+        );
 
         let p1 = WatchMaxPasses::try_new(NonZeroU8::new(1)?).ok()?;
         let p2 = WatchMaxPasses::try_new(NonZeroU8::new(2)?).ok()?;
@@ -698,18 +733,46 @@ fn signal_writer_sync_and_replay_enforce_fail_closed_contracts() {
                 .is_ok()
         );
 
-        let valid_jsonl = include_str!("../fixtures/watch_signal_log_v1.jsonl");
-        let (records, log) = parse_and_replay_signal_log(&format!("\n{valid_jsonl}\n")).ok()?;
+        let valid_v2_jsonl = include_str!("../fixtures/watch_signal_log_v2.jsonl");
+        let (records, log) = parse_and_replay_signal_log(&format!("\n{valid_v2_jsonl}\n")).ok()?;
         assert_eq!(records.len(), 2);
         assert_eq!(log.len(), 2);
+        assert!(records.iter().all(|rec| rec.format_version == WatchLogFormatVersion::CURRENT));
 
-        let bad_version = valid_jsonl.replacen("\"format_version\":1", "\"format_version\":2", 1);
+        let valid_v1_jsonl = include_str!("../fixtures/watch_signal_log_v1.jsonl");
+        let (v1_records, v1_log) = parse_and_replay_signal_log(valid_v1_jsonl).ok()?;
+        assert_eq!(v1_records.len(), 2);
+        assert_eq!(v1_log.len(), 2);
+        assert!(v1_records.iter().all(|rec| rec.format_version == WatchLogFormatVersion::V1));
+
+        let bad_version =
+            valid_v2_jsonl.replacen("\"format_version\":2", "\"format_version\":3", 1);
         assert!(parse_and_replay_signal_log(&bad_version).is_err());
-        let zero_version = valid_jsonl.replacen("\"format_version\":1", "\"format_version\":0", 1);
+        let zero_version =
+            valid_v2_jsonl.replacen("\"format_version\":2", "\"format_version\":0", 1);
         assert!(parse_and_replay_signal_log(&zero_version).is_err());
-        let first_line = valid_jsonl.lines().next()?;
+        let first_line = valid_v2_jsonl.lines().next()?;
         assert!(parse_and_replay_signal_log(&format!("{first_line}\n{first_line}\n")).is_err());
         assert!(load_signal_log(&dir).is_err());
+
+        // Strict version-keyed seed_window validation (V1 rejects V2 shape & OOB/bad next_seed;
+        // V2 rejects legacy V1 derived fields).
+        let cont_v1 = include_str!("../fixtures/watch_continuous_signal_log_v1.jsonl");
+        let cont_v2 = include_str!("../fixtures/watch_continuous_signal_log_v2.jsonl");
+        let v1_bad_bounds = cont_v1.replacen("\"next_seed\":10", "\"next_seed\":11", 1);
+        assert!(parse_and_replay_signal_log(&v1_bad_bounds).is_err());
+        let v1_v2_shape = cont_v2.replacen(
+            "\"format_version\":2,\"seed_window\"",
+            "\"format_version\":1,\"seed_window\"",
+            1,
+        );
+        assert!(parse_and_replay_signal_log(&v1_v2_shape).is_err());
+        let v2_v1_shape = cont_v1.replacen(
+            "\"format_version\":1,\"seed_window\"",
+            "\"format_version\":2,\"seed_window\"",
+            1,
+        );
+        assert!(parse_and_replay_signal_log(&v2_v1_shape).is_err());
 
         drop(fs::remove_dir_all(&dir));
         Some(())
@@ -1201,25 +1264,25 @@ fn seed_window_cov_reading_mutant_parsers_and_rehydration_enforce_invariants() {
         let w0 = SeedWindow::try_new(0, count10)?;
         assert_eq!(w0.start_seed(), 0);
         assert_eq!(w0.seed_count(), count10);
-        assert_eq!(w0.workflow_seed(), 0);
-        assert_eq!(w0.schedule_seed(), SCHEDULE_SEED_OFFSET);
-        assert_eq!(w0.fault_seed(), FAULT_SEED_OFFSET);
         assert_eq!(w0.next_seed(), 10);
         assert!(SeedWindow::try_new(MAX_SEED_CURSOR + 1, count10).is_none());
 
         let w_json = serde_json::to_string(&w0).ok()?;
+        assert!(!w_json.contains("workflow_seed"));
+        assert!(!w_json.contains("schedule_seed"));
+        assert!(!w_json.contains("fault_seed"));
         assert_eq!(serde_json::from_str::<SeedWindow>(&w_json).ok(), Some(w0));
         assert!(serde_json::from_str::<SeedWindow>("{}").is_err());
         let bad_oob = w_json.replacen("\"start_seed\":0", "\"start_seed\":1000000001", 1);
         assert!(serde_json::from_str::<SeedWindow>(&bad_oob).is_err());
-        let bad_derived = w_json.replacen("\"next_seed\":10", "\"next_seed\":11", 1);
-        assert!(serde_json::from_str::<SeedWindow>(&bad_derived).is_err());
+        let bad_next = w_json.replacen("\"next_seed\":10", "\"next_seed\":11", 1);
+        assert!(serde_json::from_str::<SeedWindow>(&bad_next).is_err());
         assert!(
             SeedWindowError::StartOutOfBounds { start_seed: MAX_SEED_CURSOR + 1 }
                 .to_string()
                 .contains("exceeds maximum")
         );
-        assert!(SeedWindowError::InconsistentDerivedSeeds.to_string().contains("do not match"));
+        assert!(SeedWindowError::InconsistentNextSeed.to_string().contains("does not match"));
 
         let r0 = DstCovReading::try_new(150, 200)?;
         let r1 = DstCovReading::try_new(160, 200)?;
@@ -1312,20 +1375,26 @@ fn plan_cycle_passes_and_rehydration_handle_continuous_states() {
         opts.max_passes = WatchMaxPasses::const_new::<1>();
         assert_eq!(plan_cycle_passes(&opts, &verified_state), []);
 
-        let (cont_records, _) = parse_and_replay_signal_log(include_str!(
+        let (cont_records_v1, _) = parse_and_replay_signal_log(include_str!(
             "../fixtures/watch_continuous_signal_log_v1.jsonl"
         ))
         .ok()?;
-        let states = rehydrate_commit_states(&cont_records);
+        let (cont_records_v2, _) = parse_and_replay_signal_log(include_str!(
+            "../fixtures/watch_continuous_signal_log_v2.jsonl"
+        ))
+        .ok()?;
         let oid = GitOid::try_new(OID_A).ok()?;
-        let s = states.get(&oid)?;
-        assert_eq!(s.next_seed, 20);
-        assert_eq!(s.completed_windows, 2);
-        assert!(s.static_verified);
-        assert_eq!(s.last_cov_reading, Some(r0));
-        let reversed: Vec<SignalLogRecord> = cont_records.into_iter().rev().collect();
-        let rev_states = rehydrate_commit_states(&reversed);
-        assert_eq!(rev_states.get(&oid)?.next_seed, 20);
+        for cont_records in [cont_records_v1, cont_records_v2] {
+            let states = rehydrate_commit_states(&cont_records);
+            let s = states.get(&oid)?;
+            assert_eq!(s.next_seed, 20);
+            assert_eq!(s.completed_windows, 2);
+            assert!(s.static_verified);
+            assert_eq!(s.last_cov_reading, Some(r0));
+            let reversed: Vec<SignalLogRecord> = cont_records.into_iter().rev().collect();
+            let rev_states = rehydrate_commit_states(&reversed);
+            assert_eq!(rev_states.get(&oid)?.next_seed, 20);
+        }
 
         Some(())
     })();
@@ -1596,7 +1665,7 @@ fn exhaustive_witness_encoding_round_trips_every_variant_and_metadata_list() {
                 None,
             );
             let expected_record = SignalLogRecord {
-                format_version: FormatVersion::V1,
+                format_version: WatchLogFormatVersion::CURRENT,
                 event_id: e1,
                 event: event.clone(),
                 seed_window: None,

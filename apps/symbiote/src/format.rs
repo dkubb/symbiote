@@ -23,7 +23,7 @@ use crate::reconcile::{ReconcileResolution, ReconcileSummary, ReconciledJobEntry
 use crate::review::ReviewSummary;
 use crate::session::{AppError, SessionSummary};
 use crate::status::{JobProducerProvenance, JobStatusSummary, SessionStatusSummary};
-use crate::watch::{WatchPassRecord, WatchReport};
+use crate::watch::{WatchLogFormatVersion, WatchPassRecord, WatchReport};
 
 /// Bounded machine-readable CLI output format version discriminator (`1..=1`).
 ///
@@ -838,9 +838,6 @@ fn watch_passes_json(passes: &[WatchPassRecord]) -> Vec<Value> {
                     json!({
                         "start_seed": window.start_seed(),
                         "seed_count": window.seed_count().as_u32(),
-                        "workflow_seed": window.workflow_seed(),
-                        "schedule_seed": window.schedule_seed(),
-                        "fault_seed": window.fault_seed(),
                         "next_seed": window.next_seed(),
                     }),
                 ));
@@ -855,7 +852,7 @@ fn watch_passes_json(passes: &[WatchPassRecord]) -> Vec<Value> {
 pub fn format_watch_report(report: &WatchReport, format: OutputFormat) -> String {
     if format == OutputFormat::Json {
         let mut obj = Map::from_iter([
-            ("format_version".to_owned(), Value::from(CliOutputFormatVersion::CURRENT.as_u8())),
+            ("format_version".to_owned(), Value::from(WatchLogFormatVersion::CURRENT.as_u8())),
             ("git_ref".to_owned(), Value::from(report.git_ref.as_str())),
             ("repo_path".to_owned(), Value::from(report.repo_path.as_str())),
             ("scratch_dir".to_owned(), Value::from(report.scratch_dir.as_str())),
