@@ -1,5 +1,10 @@
 //! A real child process of a test, which is ended also when the test fails.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
+
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

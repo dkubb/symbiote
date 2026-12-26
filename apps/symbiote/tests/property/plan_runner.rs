@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
+
 #[path = "../support/worker_wait.rs"]
 mod worker_wait;
 

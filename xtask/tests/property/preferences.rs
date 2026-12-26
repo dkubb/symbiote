@@ -8,10 +8,11 @@ use proptest::prelude::*;
 use crate::domain::WorkStratum;
 
 use super::{
-    CARGO_DENY_RULE_DESCRIPTORS, PreferenceUnionEntry, ToolRuleDescriptor,
-    WORKSPACE_LINT_DESCRIPTORS, check_preferences_union_provenance, collect_preferences_union,
-    format_preferences_union, parse_args, parse_ast_grep_rule_preferences,
-    parse_residual_preferences, run, validate_cargo_deny_descriptors,
+    CARGO_DENY_RULE_DESCRIPTORS, CLIPPY_DISALLOWED_METHOD_DESCRIPTORS, PreferenceUnionEntry,
+    ToolRuleDescriptor, WORKSPACE_LINT_DESCRIPTORS, check_preferences_union_provenance,
+    collect_preferences_union, format_preferences_union, parse_args,
+    parse_ast_grep_rule_preferences, parse_residual_preferences, run,
+    validate_cargo_deny_descriptors, validate_clippy_disallowed_method_descriptors,
     validate_tool_descriptor_fields, validate_workspace_lint_descriptors,
 };
 
@@ -152,11 +153,21 @@ proptest! {
         let mut empty_desc = sample_descriptor("rust::a");
         empty_desc.key = "";
         prop_assert!(validate_workspace_lint_descriptors(&dir.path, &[empty_desc]).is_err());
+        prop_assert!(
+            validate_clippy_disallowed_method_descriptors(&dir.path, &[empty_desc]).is_err()
+        );
         prop_assert!(validate_cargo_deny_descriptors(&dir.path, &[empty_desc]).is_err());
 
-        // Missing Cargo.toml / deny.toml fail.
+        // Missing Cargo.toml / clippy.toml / deny.toml fail.
         let lint_descs = [sample_descriptor("rust::warnings"), sample_descriptor("clippy::all")];
         prop_assert!(validate_workspace_lint_descriptors(&dir.path, &lint_descs).is_err());
+        let clippy_descs = [
+            sample_descriptor("std::thread::sleep"),
+            sample_descriptor("std::time::Instant::now"),
+        ];
+        prop_assert!(
+            validate_clippy_disallowed_method_descriptors(&dir.path, &clippy_descs).is_err()
+        );
         let deny_descs = [
             sample_descriptor("licenses.allow"),
             sample_descriptor("bans.wildcards"),
@@ -202,6 +213,32 @@ proptest! {
         )
         .map_err(TestCaseError::fail)?;
         prop_assert!(validate_workspace_lint_descriptors(&dir.path, &lint_descs).is_err());
+
+        // clippy.toml disallowed-methods: invalid TOML, empty, string + inline table entries, parity.
+        dir.write(".cargo/clippy.toml", b"bad = [toml\n").map_err(TestCaseError::fail)?;
+        prop_assert!(
+            validate_clippy_disallowed_method_descriptors(&dir.path, &clippy_descs).is_err()
+        );
+
+        dir.write(".cargo/clippy.toml", b"allow-unwrap-in-tests = true\n")
+            .map_err(TestCaseError::fail)?;
+        prop_assert!(validate_clippy_disallowed_method_descriptors(&dir.path, &[]).is_ok());
+
+        let clippy_cfg = concat!(
+            "disallowed-methods = [\n",
+            "    \"std::thread::sleep\",\n",
+            "    { path = \"std::time::Instant::now\", reason = \"inject ClockPort\" },\n",
+            "    { path = \" \" },\n",
+            "    42,\n",
+            "]\n",
+        );
+        dir.write(".cargo/clippy.toml", clippy_cfg.as_bytes()).map_err(TestCaseError::fail)?;
+        prop_assert!(
+            validate_clippy_disallowed_method_descriptors(&dir.path, &clippy_descs).is_ok()
+        );
+        prop_assert!(
+            validate_clippy_disallowed_method_descriptors(&dir.path, &clippy_descs[..1]).is_err()
+        );
 
         // cargo-deny: invalid TOML, completely empty, bans without deny list, wildcards != deny, exact match.
         dir.write(".cargo/deny.toml", b"bad = [toml\n").map_err(TestCaseError::fail)?;
@@ -367,7 +404,9 @@ proptest! {
 
         prop_assert!(check_preferences_union_provenance(repo_root).is_ok());
         let union = collect_preferences_union(repo_root).map_err(TestCaseError::fail)?;
-        let min_expected = WORKSPACE_LINT_DESCRIPTORS.len() + CARGO_DENY_RULE_DESCRIPTORS.len();
+        let min_expected = WORKSPACE_LINT_DESCRIPTORS.len()
+            + CLIPPY_DISALLOWED_METHOD_DESCRIPTORS.len()
+            + CARGO_DENY_RULE_DESCRIPTORS.len();
         prop_assert!(union.len() >= min_expected);
 
         // `run` succeeds with valid stratum filter and fails on invalid args or empty repo.
@@ -385,6 +424,12 @@ proptest! {
         let real_cargo = fs::read(repo_root.join("Cargo.toml"))
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
         tmp.write("Cargo.toml", &real_cargo).map_err(TestCaseError::fail)?;
+        prop_assert!(check_preferences_union_provenance(&tmp.path).is_err());
+        prop_assert!(collect_preferences_union(&tmp.path).is_err());
+
+        let real_clippy = fs::read(repo_root.join(".cargo/clippy.toml"))
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        tmp.write(".cargo/clippy.toml", &real_clippy).map_err(TestCaseError::fail)?;
         prop_assert!(check_preferences_union_provenance(&tmp.path).is_err());
         prop_assert!(collect_preferences_union(&tmp.path).is_err());
 

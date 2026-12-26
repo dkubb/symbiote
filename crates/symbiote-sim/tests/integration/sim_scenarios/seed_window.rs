@@ -7,6 +7,11 @@
 //! passed or failed, and `cargo xtask dst` refuses a run that cannot prove
 //! every required track ran.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
+
 use std::env;
 use std::fmt::Debug;
 use std::path::Path;

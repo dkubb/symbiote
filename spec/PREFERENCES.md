@@ -4,8 +4,9 @@ This file records Dan's **residual prose** engineering preferences for
 `symbiote` — rules that still carry human judgment, review rubrics, or
 `planned (<TASK-ID>)` gates. Preferences whose enforcement is 100% mechanized
 graduate out of this file into their enforcing tool descriptors (`xtask verify`,
-`Cargo.toml` workspace lints, `.cargo/deny.toml`, and
-`rules/ast-grep/primitive-obsession.yml`) to keep fresh worker context lean.
+`Cargo.toml` workspace lints, `.cargo/clippy.toml` `disallowed-methods`,
+`.cargo/deny.toml`, and `rules/ast-grep/primitive-obsession.yml`) to keep fresh
+worker context lean.
 Run `cargo xtask preferences [--stratum <L4|L3|L2|L1>]` to inspect the complete
 prose union (`Deterministic Tools U Residual Prose`) grouped by Work Stratum.
 Every residual entry below carries structured provenance (`stratum`,

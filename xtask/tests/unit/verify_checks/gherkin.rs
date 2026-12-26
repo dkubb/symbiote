@@ -161,6 +161,12 @@ fn gherkin_implementation_leakage_check_extracts_steps_and_rejects_symbols_and_t
         ),
         None
     );
+    assert_eq!(
+        find_gherkin_implementation_leakage_in_step(
+            "JSON UTF-8 CLI DST HTTP API NDJSON SSE ID PID GID UUID SHA-1 SHA-256 EOF POSIX ENOSPC TCB OK FIFO V1 V2 L1 L2 L3 L4 @BABL-01 format_version",
+        ),
+        None
+    );
 
     let dir = TempDir::new("gherkin-leakage")?;
     dir.write(
@@ -190,6 +196,15 @@ fn gherkin_implementation_leakage_check_extracts_steps_and_rejects_symbols_and_t
         ("InMemory prefix", "      Given an InMemoryEventLogStore\n", "InMemoryEventLogStore"),
         ("Scripted prefix", "      Given a ScriptedWorker with two responses\n", "ScriptedWorker"),
         ("Deterministic prefix", "      And DeterministicEnv advances\n", "DeterministicEnv"),
+        ("SCREAMING_SNAKE constant", "      Then CAP_PLAN_FORK equals 1\n", "CAP_PLAN_FORK"),
+        (
+            "SCREAMING_SNAKE capacity constant",
+            "      Given tasks exceed PETRI_MAX_TRANSITIONS\n",
+            "PETRI_MAX_TRANSITIONS",
+        ),
+        ("SCREAMING_SNAKE guard constant", "      And WORK_DONE_GUARD fires\n", "WORK_DONE_GUARD"),
+        ("serde_json crate", "      When serde_json decodes the payload\n", "serde_json"),
+        ("proptest crate", "      Then proptest shrinks the seed\n", "proptest"),
     ] {
         dir.write(
             "spec/features/leak.feature",

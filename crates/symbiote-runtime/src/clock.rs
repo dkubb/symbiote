@@ -224,6 +224,10 @@ impl SystemClock {
 
 impl ClockPort for SystemClock {
     #[inline]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "SystemClock is the sole production OS monotonic clock composition root"
+    )]
     fn now(&self) -> MonotonicInstant {
         let origin = PROCESS_CLOCK_ORIGIN.get_or_init(Instant::now);
         let elapsed_ms = u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -231,6 +235,10 @@ impl ClockPort for SystemClock {
     }
 
     #[inline]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "SystemClock is the sole production OS wall clock composition root"
+    )]
     fn now_epoch_millis(&self) -> EpochMillis {
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -239,6 +247,10 @@ impl ClockPort for SystemClock {
     }
 
     #[inline]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "SystemClock is the sole production OS thread sleep composition root"
+    )]
     fn sleep(&self, duration: Duration) {
         thread::sleep(duration);
     }

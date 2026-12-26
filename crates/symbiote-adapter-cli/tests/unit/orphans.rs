@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
+
 use core::num::NonZeroU16;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};

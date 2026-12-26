@@ -10,7 +10,6 @@ mod gherkin;
 mod glossary;
 mod import_resolver;
 mod json_schema;
-mod os_clock;
 mod plan_provenance;
 mod port_parity;
 mod provenance;
@@ -70,9 +69,6 @@ use import_resolver::{ImportTarget, push_unique_resolved_bounded, push_unique_ta
 pub(crate) use json_schema::check_generic_json_schema_id;
 #[cfg(test)]
 use json_schema::find_generic_json_schema_impl_missing_schema_id;
-pub(crate) use os_clock::check_no_direct_os_clock_or_sleep;
-#[cfg(test)]
-use os_clock::find_direct_os_clock_or_sleep;
 pub(crate) use plan_provenance::check_plan_yaml_provenance;
 pub(crate) use port_parity::check_port_parity;
 #[cfg(test)]
@@ -87,12 +83,12 @@ pub(crate) use skills::check_skills_artifacts;
 use skills::{extract_relative_markdown_links, parse_skill_frontmatter};
 pub(crate) use source_hygiene::{
     check_no_load_snapshot_unwrap_or_default, check_no_oracle_fingerprint_sort,
-    check_no_personal_paths, check_no_unbounded_process_helpers,
+    check_no_personal_paths,
 };
 #[cfg(test)]
 use source_hygiene::{
     check_no_oracle_fingerprint_sort_in_source, find_load_snapshot_unwrap_or_default,
-    find_personal_path_in_line, find_unbounded_process_helper,
+    find_personal_path_in_line,
 };
 pub(crate) use syn_helpers::{module_search_dirs, unraw_ident};
 #[cfg(test)]
@@ -232,7 +228,7 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         distinction: "Prevents silent fallback to empty state that masks corrupt persistence or bypasses clippy::unwrap_used.",
         origin_task: "T-SDLC-RATCHET-W2",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/source_hygiene.rs::check_no_load_snapshot_unwrap_or_default) (active)",
-        revisit_when: "a workspace-wide Clippy lint rejects all fallible Result unwrap_or_default swallowing",
+        revisit_when: "a typed Clippy lint or workspace-wide Result fallback ban rejects load_snapshot().unwrap_or* and .ok().unwrap_or* chains without false positives on Option defaults",
     },
     VerifyCheckDescriptor {
         name: "check_no_oracle_fingerprint_sort",
@@ -264,11 +260,11 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
     VerifyCheckDescriptor {
         name: "check_gherkin_no_implementation_leakage",
         stratum: WorkStratum::L2ContractsAndDataModels,
-        rule: "Express Gherkin steps strictly in observable boundary language with zero Rust Type::path symbols, internal helper names, or test-double names.",
+        rule: "Express Gherkin steps strictly in observable boundary language with zero Rust Type::path symbols, SCREAMING_SNAKE_CASE constants, crate names, or test-double names.",
         distinction: "Keeps .feature specs clean-room rebuildable and decoupled from internal Rust implementation names.",
-        origin_task: "T-REFACTOR-GHERKIN-CONTRACT-DECOUPLING",
+        origin_task: "T-REFACTOR-GHERKIN-CONTRACT-DECOUPLING (hardened in T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/gherkin.rs::check_gherkin_no_implementation_leakage) (active)",
-        revisit_when: "Gherkin steps are parsed against a closed domain DSL grammar that rejects Rust symbols and test-double names",
+        revisit_when: "Gherkin steps are parsed against a closed domain DSL grammar that rejects Rust symbols, constants, crate names, and test-double names",
     },
     VerifyCheckDescriptor {
         name: "check_generic_json_schema_id",
@@ -354,9 +350,9 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
     VerifyCheckDescriptor {
         name: "check_constraint_provenance",
         stratum: WorkStratum::L4Governance,
-        rule: "Require structured provenance (origin_task, enforcement_owner with active/planned status, and Revisit when:) on all preferences, verify descriptors, and allowlists.",
+        rule: "Require structured provenance (origin_task, enforcement_owner with active/planned status, and live Revisit when: triggers with zero completed task IDs) on all preferences, verify descriptors, and allowlists.",
         distinction: "Prevents undocumented policy rules and fossilized allowlists whose motivating assumption has expired.",
-        origin_task: "T-VERIFY-CONSTRAINT-PROVENANCE-SWEEP",
+        origin_task: "T-VERIFY-CONSTRAINT-PROVENANCE-SWEEP (completed revisit_when task ratchet added in T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/provenance.rs::check_constraint_provenance) (active)",
         revisit_when: "all preferences, checks, and allowlists are stored in a single schema-validated constraint manifest",
     },
@@ -379,15 +375,6 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         revisit_when: "documentation path citations are generated mechanically or validated by a workspace-wide link and symbol checker",
     },
     VerifyCheckDescriptor {
-        name: "check_no_direct_os_clock_or_sleep",
-        stratum: WorkStratum::L3ArchitectureAndBoundaries,
-        rule: "Forbid direct std::time::Instant::now, SystemTime::now, and std::thread::sleep calls in production library crates outside symbiote-runtime/src/clock.rs.",
-        distinction: "Ensures timeouts and scheduling remain deterministic under DST via injected ClockPort and DrainWaitPort.",
-        origin_task: "T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks/os_clock.rs::check_no_direct_os_clock_or_sleep) (active)",
-        revisit_when: "a workspace-wide Clippy disallowed-methods rule replaces the AST scan for Instant::now, SystemTime::now, and thread::sleep across crates/",
-    },
-    VerifyCheckDescriptor {
         name: "check_verin_domain_backing",
         stratum: WorkStratum::L2ContractsAndDataModels,
         rule: "Use the smallest fixed-width integer and matching NonZero* inner type on every #[verin::domain] whose bounds exclude 0.",
@@ -395,15 +382,6 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         origin_task: "T-MODEL-NONZERO-DOMAINS",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/domain_backing.rs::check_verin_domain_backing) (active)",
         revisit_when: "verin automatically infers minimal fixed-width and NonZero* integer backing types directly from declared #[verin::domain] bounds",
-    },
-    VerifyCheckDescriptor {
-        name: "check_no_unbounded_process_helpers",
-        stratum: WorkStratum::L3ArchitectureAndBoundaries,
-        rule: "Forbid unbounded std::process::Command::output, Command::status, and Child::wait_with_output calls in production crates and apps.",
-        distinction: "Prevents hung external helper processes or unbounded stdout/stderr reads from wedging the harness.",
-        origin_task: "T-BUG-BOUNDED-CLI-PROCESS-HELPERS",
-        enforcement_owner: "xtask verify (xtask/src/verify_checks/source_hygiene.rs::check_no_unbounded_process_helpers) (active)",
-        revisit_when: "a workspace-wide Clippy disallowed-methods rule bans std::process::Command::output, Command::status, and Child::wait_with_output across crates/ and apps/",
     },
 ];
 
@@ -444,7 +422,7 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
         source_file: "xtask/src/verify_checks/architecture.rs",
         origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC, T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE",
         enforcement_owner: "xtask verify (check_crate_tier_dependencies) (active)",
-        revisit_when: "T-EFF-NATIVE-PROVIDERS replaces CurlHttpTransport with native HTTP so symbiote-adapter-llm drops its remaining ProcessRunner dependency on symbiote-adapter-cli",
+        revisit_when: "T-Q-UNWIRED-ROUTING-AND-GEMINI decides whether to replace CurlHttpTransport with native HTTP or prune it so symbiote-adapter-llm drops its remaining ProcessRunner dependency on symbiote-adapter-cli",
     },
     AllowlistProvenanceDescriptor {
         name: "DOC_REF_HISTORICAL_SNAPSHOT_ALLOWLIST",
@@ -464,7 +442,7 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
 
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
-    let checks: [&dyn Fn() -> Result<(), String>; 28] = [
+    let checks: [&dyn Fn() -> Result<(), String>; 26] = [
         &|| check_glossary_forbidden_synonyms(repo_root),
         &|| check_no_personal_paths(repo_root),
         &|| check_tests_before_proptests(repo_root),
@@ -490,9 +468,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
         &|| check_constraint_provenance(repo_root),
         &|| crate::preferences::check_preferences_union_provenance(repo_root),
         &|| check_doc_repo_path_references(repo_root),
-        &|| check_no_direct_os_clock_or_sleep(repo_root),
         &|| check_verin_domain_backing(repo_root),
-        &|| check_no_unbounded_process_helpers(repo_root),
     ];
     for check in checks {
         check()?;

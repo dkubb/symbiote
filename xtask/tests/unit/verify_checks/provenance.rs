@@ -500,6 +500,89 @@ fn repository_constraint_provenance_passes_end_to_end() -> Result<(), String> {
 }
 
 #[test]
+fn allowlist_revisit_when_rejects_completed_task_ids_and_accepts_pending_or_non_boundary_tokens()
+-> Result<(), String> {
+    let dir = TempDir::new("allowlist-revisit-completed")?;
+    write_valid_constraint_provenance_fixture(&dir)?;
+    dir.write(
+        "plan.yaml",
+        concat!(
+            "tasks:\n",
+            "  - id: T-DONE-1\n",
+            "    status: completed\n",
+            "  - id: T-LIVE-2\n",
+            "    status: pending\n",
+        ),
+    )?;
+    dir.write(
+        "spec/PREFERENCES.md",
+        concat!(
+            "## 1. Rules\n\n",
+            "- **Active rule:** Keep checks tight.\n",
+            "    - `origin_task`: `T-DONE-1`.\n",
+            "    - `enforcement_owner`: `xtask verify` (`active`).\n",
+            "    - `Revisit when:` compiler enforces it.\n",
+        ),
+    )?;
+
+    // Pending task ID and non-boundary tokens (`NOT-T-DONE-1`, `T-DONE-1_EXTRA`) pass.
+    let ok_allow = [AllowlistProvenanceDescriptor {
+        revisit_when: "T-LIVE-2 resolves debt (ignoring NOT-T-DONE-1 and T-DONE-1_EXTRA)",
+        ..SAMPLE_ALLOWLIST_DESCRIPTORS[0]
+    }];
+    assert_eq!(
+        super::check_constraint_provenance_with(
+            &dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            &ok_allow,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        ),
+        Ok(())
+    );
+
+    // Completed task ID cited in `ALLOWLIST_PROVENANCE_DESCRIPTORS::revisit_when` fails closed.
+    let stale_allow = [AllowlistProvenanceDescriptor {
+        revisit_when: "T-DONE-1 replaces the legacy shim",
+        ..SAMPLE_ALLOWLIST_DESCRIPTORS[0]
+    }];
+    let err = super::check_constraint_provenance_with(
+        &dir.path,
+        SAMPLE_VERIFY_DESCRIPTORS,
+        SAMPLE_TOP_DESCRIPTORS,
+        &stale_allow,
+        SAMPLE_PRIMITIVE_DESCRIPTORS,
+    )
+    .err()
+    .ok_or("expected completed revisit_when task ID in allowlist to fail")?;
+    assert!(
+        err.contains("T-DONE-1") && err.contains("status: completed"),
+        "unexpected error: {err}"
+    );
+
+    // Completed task ID cited in `PRIMITIVE_AUDIT_EXEMPTION_DESCRIPTORS::revisit_when` also fails closed.
+    let stale_prim = [AllowlistProvenanceDescriptor {
+        revisit_when: "wait until T-DONE-1 completes",
+        ..SAMPLE_PRIMITIVE_DESCRIPTORS[0]
+    }];
+    let prim_err = super::check_constraint_provenance_with(
+        &dir.path,
+        SAMPLE_VERIFY_DESCRIPTORS,
+        SAMPLE_TOP_DESCRIPTORS,
+        &ok_allow,
+        &stale_prim,
+    )
+    .err()
+    .ok_or("expected completed revisit_when task ID in primitive exemption to fail")?;
+    assert!(
+        prim_err.contains("T-DONE-1") && prim_err.contains("status: completed"),
+        "unexpected error: {prim_err}"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn regex_edge_cases_enforce_ascii_bounds_and_delimiters_across_verify_checks() -> Result<(), String>
 {
     // Gherkin scenario tags: exact length bounds (32 prefix, 16 digits), ASCII-only digits,

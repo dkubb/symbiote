@@ -375,6 +375,24 @@ proptest! {
             source_file: "xtask/src/does_not_exist.rs",
             ..SAMPLE_ALLOWLIST[0]
         }];
+        let completed_revisit = [AllowlistProvenanceDescriptor {
+            revisit_when: "after T-EXAMPLE-1 finishes",
+            ..SAMPLE_ALLOWLIST[0]
+        }];
+
+        // Pending task ID and non-boundary tokens in `revisit_when` pass cleanly.
+        let pending_revisit = [AllowlistProvenanceDescriptor {
+            revisit_when: "after T-EXAMPLE-2 finishes (ignoring X-T-EXAMPLE-1 and T-EXAMPLE-1_X)",
+            ..SAMPLE_ALLOWLIST[0]
+        }];
+        let ok_pending = check_constraint_provenance_with(
+            &dir.path,
+            SAMPLE_VERIFY,
+            SAMPLE_TOP,
+            &pending_revisit,
+            SAMPLE_PRIMITIVE,
+        );
+        prop_assert_eq!(ok_pending, Ok(()));
 
         for bad_allow in [
             &[][..],
@@ -386,6 +404,7 @@ proptest! {
             &empty_a_owner,
             &empty_a_rev,
             &missing_a_src,
+            &completed_revisit,
         ] {
             let res = check_constraint_provenance_with(
                 &dir.path,

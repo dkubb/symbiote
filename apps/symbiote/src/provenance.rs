@@ -86,49 +86,12 @@ const _: () = assert!(
     "MAX_RECONCILE_PROVENANCE_PER_JOB must equal MAX_RETRY_EVIDENCE_PER_JOB + 1"
 );
 
-/// Validated lowercase hexadecimal Git commit object ID (40-byte SHA-1 to 64-byte SHA-256).
+/// Validated lowercase hexadecimal Git commit object ID (exact 40-byte SHA-1 or 64-byte SHA-256).
 ///
-/// Leading and trailing ASCII whitespace is trimmed on construction. Valid values
-/// contain `40..=64` lowercase ASCII hexadecimal bytes (`0-9`, `a-f`).
-#[verin::domain(normalize(trim_ascii), bytes(40..=64), each_char(ascii_hexdigit_lower))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GitCommitOid(String);
-
-verin::verus! {
-    impl GitCommitOid {
-        /// Return the leading ASCII hexadecimal byte of this validated [`GitCommitOid`].
-        #[inline]
-        #[must_use]
-        pub fn first_byte(&self) -> (out: u8)
-            ensures
-                out == self@[0],
-                40 <= self@.len() && self@.len() <= 64,
-                (b'0' <= out && out <= b'9') || (b'a' <= out && out <= b'f'),
-        {
-            self.as_str().as_bytes()[0]
-        }
-
-        /// Return `true` when this commit OID uses the 40-byte SHA-1 format.
-        #[inline]
-        #[must_use]
-        pub fn is_sha1(&self) -> (out: bool)
-            ensures
-                out <==> self@.len() == 40,
-        {
-            self.as_str().len() == 40
-        }
-
-        /// Return `true` when this commit OID uses the 64-byte SHA-256 format.
-        #[inline]
-        #[must_use]
-        pub fn is_sha256(&self) -> (out: bool)
-            ensures
-                out <==> self@.len() == 64,
-        {
-            self.as_str().len() == 64
-        }
-    }
-}
+/// Unified with [`symbiote_babl::GitOid`] so invalid intermediate lengths (`41..=63`)
+/// are unrepresentable by construction. Leading and trailing ASCII whitespace is trimmed
+/// and uppercase ASCII hex digits are normalized to lowercase on construction.
+pub use symbiote_babl::GitOid as GitCommitOid;
 
 /// Closed three-state classification of whether a Git worktree commit span advanced.
 #[verin::closed_set]
@@ -368,7 +331,7 @@ fn lookup_packed_ref(packed_refs_path: &Path, target_ref: &str) -> Option<GitCom
         if let Some((oid_part, ref_part)) = trimmed.split_once(' ')
             && ref_part.trim() == target_ref
         {
-            return GitCommitOid::try_new(oid_part.to_owned()).ok();
+            return GitCommitOid::try_new(oid_part).ok();
         }
     }
     None
@@ -383,7 +346,7 @@ fn resolve_ref_target(
     for _ in 0..MAX_GIT_SYMREF_DEPTH {
         let trimmed = current.trim();
         let Some(rest) = trimmed.strip_prefix("ref:") else {
-            return GitCommitOid::try_new(trimmed.to_owned()).ok();
+            return GitCommitOid::try_new(trimmed).ok();
         };
         let ref_name = rest.trim();
         if !is_safe_git_ref_name(ref_name) {

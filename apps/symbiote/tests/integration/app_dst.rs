@@ -9,6 +9,10 @@
 
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
 
 use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;

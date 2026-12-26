@@ -123,6 +123,10 @@ impl<Clk: ClockPort> Helpers<Clk> {
                 Reads::Stderr => (Stdio::null(), Stdio::from(writer)),
             };
             // `command` drops here along with our write end of the pipe.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "bounded helper runner is the designated OS Command::new composition root for timeout- and byte-capped helpers"
+            )]
             let mut command = Command::new(program);
             let _ = command.env_clear().args(args).stdin(Stdio::null());
             command.stdout(stdout).stderr(stderr).spawn().map(|child| (pipe, child))

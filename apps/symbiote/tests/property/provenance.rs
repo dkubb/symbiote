@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
+
 use proptest::prelude::*;
 use serde_json::json;
 use symbiote_kernel::{JobId, SessionId};
@@ -15,8 +20,9 @@ mod git_commit_oid {
 
     proptest! {
         #[test]
-        fn accepts_valid_lowercase_hex_oids_and_classifies_sha1_and_sha256(
-            raw in "[0-9a-f]{40,64}",
+        fn accepts_exact_sha1_or_sha256_and_rejects_intermediate_lengths(
+            raw in prop_oneof!["[0-9a-f]{40}", "[0-9a-f]{64}"],
+            bad_len in prop_oneof![0usize..40, 41usize..64, 65usize..80],
         ) {
             let oid = GitCommitOid::try_new(raw.clone());
             prop_assert!(oid.is_ok());
@@ -24,8 +30,8 @@ mod git_commit_oid {
                 prop_assert_eq!(valid.as_str(), raw.as_str());
                 prop_assert_eq!(valid.is_sha1(), raw.len() == 40);
                 prop_assert_eq!(valid.is_sha256(), raw.len() == 64);
-                prop_assert_eq!(valid.first_byte(), raw.as_bytes()[0]);
             }
+            prop_assert!(GitCommitOid::try_new("a".repeat(bad_len)).is_err());
         }
     }
 }

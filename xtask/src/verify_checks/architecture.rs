@@ -490,8 +490,9 @@ pub(super) const ALLOWED_INTRA_TIER_DESIGN_EDGES: &[StaticCrateEdge] = &[
 /// `T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE` strictly to `CurlHttpTransport`'s
 /// `ProcessRunner`/`ChildEnvPolicy` seam after shared wire DTOs, `PromptText`,
 /// strict schemas, and ACL validation moved into `symbiote-provider-contract`.
-/// `Revisit when:` `T-EFF-NATIVE-PROVIDERS` replaces `CurlHttpTransport` with
-/// native HTTP and removes the remaining `symbiote-adapter-cli` dependency.
+/// `Revisit when:` `T-Q-UNWIRED-ROUTING-AND-GEMINI` decides whether to replace
+/// `CurlHttpTransport` with native HTTP or prune it so `symbiote-adapter-llm`
+/// drops its remaining `symbiote-adapter-cli` dependency.
 /// This list is a shrinking ratchet: any new lateral edge fails `cargo xtask verify`,
 /// and any resolved entry fails until pruned here.
 pub(super) const LATERAL_TIER_DEBT_ALLOWLIST: &[StaticCrateEdge] =

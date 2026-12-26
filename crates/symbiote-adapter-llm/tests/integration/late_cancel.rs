@@ -1,6 +1,10 @@
 //! A threaded HTTP call that has ended keeps its response when its cancel comes later.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
 
 use core::str::FromStr as _;
 use core::sync::atomic::AtomicBool;

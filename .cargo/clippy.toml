@@ -1,2 +1,12 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "inject ClockPort instead; only crates/symbiote-runtime/src/clock.rs may read the OS monotonic clock" },
+    { path = "std::time::SystemTime::now", reason = "inject ClockPort instead; only crates/symbiote-runtime/src/clock.rs may read the OS wall clock" },
+    { path = "std::thread::sleep", reason = "inject ClockPort or DrainWaitPort instead; only crates/symbiote-runtime/src/clock.rs may sleep OS threads" },
+    { path = "std::process::Command::new", reason = "route OS process execution through ProcessRunner or symbiote-adapter-cli bounded helper runner; direct Command::new is confined to symbiote-adapter-cli/src/runner/{helper,ports}.rs" },
+    { path = "std::process::Command::output", reason = "unbounded process output read can hang or OOM; use symbiote-adapter-cli bounded helper runner or ProcessRunner" },
+    { path = "std::process::Command::status", reason = "unbounded process wait can hang; use symbiote-adapter-cli bounded helper runner or ProcessRunner" },
+    { path = "std::process::Child::wait_with_output", reason = "unbounded child output read can hang or OOM; use symbiote-adapter-cli bounded helper runner or ProcessRunner" },
+]

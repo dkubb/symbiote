@@ -153,8 +153,10 @@ fn git_oid_normalizes_sha1_and_sha256_and_rejects_invalid_inputs() {
     assert!(sha1.is_ok());
     if let Ok(oid) = sha1 {
         assert_eq!(oid.as_str(), "a1b2c3d4e5".repeat(4));
+        assert!(oid.is_sha1());
         assert!(!oid.is_sha256());
         assert_eq!(format!("{oid}"), oid.as_str());
+        assert_eq!(GitOid::from_str(oid.as_str()), Ok(oid.clone()));
         assert_eq!(GitOid::try_from(String::from(oid.as_str())), Ok(oid.clone()));
         #[cfg(feature = "serde")]
         {
@@ -171,13 +173,18 @@ fn git_oid_normalizes_sha1_and_sha256_and_rejects_invalid_inputs() {
     assert!(sha256.is_ok());
     if let Ok(oid) = sha256 {
         assert_eq!(oid.as_str(), "0123456789abcdef".repeat(4));
+        assert!(!oid.is_sha1());
         assert!(oid.is_sha256());
+        assert_eq!(GitOid::from_str(oid.as_str()), Ok(oid.clone()));
+        assert_eq!(oid.clone(), oid);
     }
 
     assert_eq!(GitOid::try_new("abc"), Err(GitOidError::InvalidLength { len: 3 }));
+    assert_eq!(GitOid::try_new("a".repeat(39)), Err(GitOidError::InvalidLength { len: 39 }));
     assert_eq!(GitOid::try_new("a".repeat(41)), Err(GitOidError::InvalidLength { len: 41 }));
     assert_eq!(GitOid::try_new("a".repeat(63)), Err(GitOidError::InvalidLength { len: 63 }));
     assert_eq!(GitOid::try_new("a".repeat(65)), Err(GitOidError::InvalidLength { len: 65 }));
+    assert_eq!(GitOid::from_str(&"a".repeat(41)), Err(GitOidError::InvalidLength { len: 41 }));
     assert_eq!(GitOid::try_new("g".repeat(40)), Err(GitOidError::InvalidHex));
     assert_eq!(GitOid::try_new("z".repeat(64)), Err(GitOidError::InvalidHex));
     assert!(GitSha1::try_new("a".repeat(40)).is_ok());
@@ -186,6 +193,116 @@ fn git_oid_normalizes_sha1_and_sha256_and_rejects_invalid_inputs() {
     {
         assert!(serde_json::from_str::<GitOid>("\"not-a-sha\"").is_err());
         assert!(serde_json::from_str::<GitOid>("123").is_err());
+    }
+}
+
+mod git_oid {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn normalizes_valid_sha1_and_sha256_and_rejects_invalid_lengths_and_hex() {
+            let s1 = "a1b2c3d4e5".repeat(4);
+            let s2 = "0123456789abcdef".repeat(4);
+            assert_eq!(
+                GitOid::try_new(format!("  {}  ", s1.to_ascii_uppercase()))
+                    .map(|o| String::from(o.as_str())),
+                Ok(s1)
+            );
+            assert_eq!(
+                GitOid::try_new(format!(" {} ", s2.to_ascii_uppercase()))
+                    .map(|o| String::from(o.as_str())),
+                Ok(s2)
+            );
+            for len in [0usize, 39, 41, 63, 65] {
+                assert_eq!(
+                    GitOid::try_new("a".repeat(len)),
+                    Err(GitOidError::InvalidLength { len })
+                );
+            }
+            assert_eq!(GitOid::try_new("g".repeat(40)), Err(GitOidError::InvalidHex));
+            assert_eq!(GitOid::try_new("z".repeat(64)), Err(GitOidError::InvalidHex));
+        }
+    }
+
+    mod as_str {
+        use super::*;
+
+        #[test]
+        fn returns_canonical_lowercase_hex_for_sha1_and_sha256() {
+            let s1 = "a".repeat(40);
+            let s2 = "b".repeat(64);
+            assert_eq!(GitOid::try_new(&s1).map(|o| String::from(o.as_str())), Ok(s1));
+            assert_eq!(GitOid::try_new(&s2).map(|o| String::from(o.as_str())), Ok(s2));
+        }
+    }
+
+    mod is_sha1 {
+        use super::*;
+
+        #[test]
+        fn classifies_sha1_vs_sha256() {
+            assert_eq!(GitOid::try_new("a".repeat(40)).map(|o| o.is_sha1()), Ok(true));
+            assert_eq!(GitOid::try_new("a".repeat(64)).map(|o| o.is_sha1()), Ok(false));
+        }
+    }
+
+    mod is_sha256 {
+        use super::*;
+
+        #[test]
+        fn classifies_sha256_vs_sha1() {
+            assert_eq!(GitOid::try_new("a".repeat(40)).map(|o| o.is_sha256()), Ok(false));
+            assert_eq!(GitOid::try_new("a".repeat(64)).map(|o| o.is_sha256()), Ok(true));
+        }
+    }
+
+    mod from_str {
+        use super::*;
+
+        #[test]
+        fn parses_valid_and_rejects_invalid_lengths() {
+            assert_eq!(
+                GitOid::from_str(&"a".repeat(40)).map(|o| String::from(o.as_str())),
+                Ok("a".repeat(40))
+            );
+            assert_eq!(
+                GitOid::from_str(&"b".repeat(64)).map(|o| String::from(o.as_str())),
+                Ok("b".repeat(64))
+            );
+            assert_eq!(
+                GitOid::from_str(&"a".repeat(39)),
+                Err(GitOidError::InvalidLength { len: 39 })
+            );
+            assert_eq!(
+                GitOid::from_str(&"a".repeat(41)),
+                Err(GitOidError::InvalidLength { len: 41 })
+            );
+            assert_eq!(
+                GitOid::from_str(&"a".repeat(63)),
+                Err(GitOidError::InvalidLength { len: 63 })
+            );
+            assert_eq!(
+                GitOid::from_str(&"a".repeat(65)),
+                Err(GitOidError::InvalidLength { len: 65 })
+            );
+        }
+    }
+
+    mod clone {
+        use super::*;
+
+        #[test]
+        fn clones_both_sha1_and_sha256_variants() {
+            if let Ok(s1) = GitOid::try_new("a".repeat(40)) {
+                assert_eq!(s1.clone(), s1);
+            }
+            if let Ok(s2) = GitOid::try_new("b".repeat(64)) {
+                assert_eq!(s2.clone(), s2);
+            }
+        }
     }
 }
 

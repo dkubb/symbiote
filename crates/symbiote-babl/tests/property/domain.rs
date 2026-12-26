@@ -123,8 +123,11 @@ proptest! {
         prop_assert!(parsed.is_ok());
         if let Ok(oid) = parsed {
             let canonical = oid.as_str();
+            prop_assert_eq!(oid.is_sha1(), canonical.len() == 40);
             prop_assert_eq!(oid.is_sha256(), canonical.len() == 64);
             prop_assert_eq!(format!("{oid}"), canonical);
+            prop_assert_eq!(GitOid::from_str(canonical), Ok(oid.clone()));
+            prop_assert_eq!(&oid.clone(), &oid);
 
             let padded_upper = format!("  {}  ", canonical.to_ascii_uppercase());
             prop_assert_eq!(GitOid::try_new(&padded_upper), Ok(oid.clone()));
@@ -144,9 +147,116 @@ proptest! {
 
         let wrong_len = "a".repeat(bad_len);
         prop_assert_eq!(GitOid::try_new(&wrong_len), Err(GitOidError::InvalidLength { len: bad_len }));
+        prop_assert_eq!(GitOid::from_str(&wrong_len), Err(GitOidError::InvalidLength { len: bad_len }));
         let bad_hex = if bad_is_sha256 { "g".repeat(64) } else { "g".repeat(40) };
         prop_assert_eq!(GitOid::try_new(&bad_hex), Err(GitOidError::InvalidHex));
     }
+}
+
+mod git_oid {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn normalizes_sha1_or_sha256_and_rejects_bad_lengths_and_hex(
+                raw in arb_git_oid_str(),
+                bad_len in prop_oneof![0usize..40, 41usize..64, 65usize..80],
+                bad_is_sha256 in any::<bool>(),
+            ) {
+                let padded_upper = format!("  {}  ", raw.to_ascii_uppercase());
+                let parsed = GitOid::try_new(&padded_upper);
+                prop_assert!(parsed.is_ok());
+                if let Ok(oid) = parsed {
+                    prop_assert_eq!(oid.as_str(), raw.as_str());
+                    prop_assert_eq!(oid.is_sha1(), raw.len() == 40);
+                    prop_assert_eq!(oid.is_sha256(), raw.len() == 64);
+                }
+                let wrong = "a".repeat(bad_len);
+                prop_assert_eq!(
+                    GitOid::try_new(&wrong),
+                    Err(GitOidError::InvalidLength { len: bad_len })
+                );
+                let bad_hex = if bad_is_sha256 { "g".repeat(64) } else { "g".repeat(40) };
+                prop_assert_eq!(GitOid::try_new(&bad_hex), Err(GitOidError::InvalidHex));
+            }
+        }
+    }
+
+    mod as_str {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_exact_canonical_hex(raw in arb_git_oid_str()) {
+                let parsed = GitOid::try_new(&raw);
+                prop_assert!(parsed.is_ok());
+                if let Ok(oid) = parsed {
+                    prop_assert_eq!(oid.as_str(), raw.as_str());
+                }
+            }
+        }
+    }
+
+    mod is_sha1 {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_40_byte_length(raw in arb_git_oid_str()) {
+                if let Ok(oid) = GitOid::try_new(&raw) {
+                    prop_assert_eq!(oid.is_sha1(), raw.len() == 40);
+                }
+            }
+        }
+    }
+
+    mod is_sha256 {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_64_byte_length(raw in arb_git_oid_str()) {
+                if let Ok(oid) = GitOid::try_new(&raw) {
+                    prop_assert_eq!(oid.is_sha256(), raw.len() == 64);
+                }
+            }
+        }
+    }
+
+    mod from_str {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_try_new_for_valid_and_invalid(
+                valid in arb_git_oid_str(),
+                bad_len in prop_oneof![0usize..40, 41usize..64, 65usize..80],
+            ) {
+                prop_assert_eq!(GitOid::from_str(&valid), GitOid::try_new(&valid));
+                let bad = "a".repeat(bad_len);
+                prop_assert_eq!(GitOid::from_str(&bad), Err(GitOidError::InvalidLength { len: bad_len }));
+            }
+        }
+    }
+
+    mod clone {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_value_and_variant(raw in arb_git_oid_str()) {
+                if let Ok(oid) = GitOid::try_new(&raw) {
+                    prop_assert_eq!(oid.clone(), oid);
+                }
+            }
+        }
+    }
+}
+
+proptest! {
 
     #[test]
     fn requirement_tag_and_crate_name_round_trip_and_reject_malformed(

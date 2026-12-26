@@ -1,6 +1,10 @@
 //! Behavioral scenario tests bound 1:1 to `spec/features/runtime.feature`.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
 
 use std::collections::VecDeque;
 

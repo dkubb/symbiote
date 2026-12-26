@@ -3,6 +3,11 @@
 //! Spawns both group members as direct children so the test controls when each
 //! zombie is reaped, even on failure.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
+
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};

@@ -85,6 +85,36 @@ proptest! {
             Just("Deterministic"),
         ],
         suffix in "[A-Z][a-z]{2,8}",
+        const_head in "[A-Z][A-Z0-9]{1,6}",
+        const_tail in "[A-Z0-9]{1,6}",
+        crate_name in prop_oneof![
+            Just("serde_json"),
+            Just("serde"),
+            Just("yaml_rust2"),
+            Just("thiserror"),
+            Just("proptest"),
+            Just("schemars"),
+            Just("clap"),
+            Just("ctrlc"),
+            Just("verin"),
+            Just("vstd"),
+            Just("regex_lite"),
+        ],
+        acronym in prop_oneof![
+            Just("JSON"),
+            Just("UTF-8"),
+            Just("CLI"),
+            Just("DST"),
+            Just("HTTP"),
+            Just("API"),
+            Just("NDJSON"),
+            Just("SSE"),
+            Just("SHA-256"),
+            Just("POSIX"),
+            Just("ENOSPC"),
+            Just("V1"),
+            Just("L4"),
+        ],
     ) {
         let kw = GherkinStepKeyword::members()[kw_idx].as_str();
         let line = format!("  {kw}{sep}{body}");
@@ -95,12 +125,19 @@ proptest! {
         prop_assert_eq!(extract_gherkin_step_text(&glued), None);
         prop_assert_eq!(extract_gherkin_step_text("Scenario: clean"), None);
 
-        // Clean step has no leakage; `::` and forbidden test-double prefixes are rejected.
+        // Clean step and ordinary acronyms/tags have no leakage; `::`, test-double prefixes,
+        // SCREAMING_SNAKE_CASE constants, and Rust crate names are rejected.
         prop_assert_eq!(find_gherkin_implementation_leakage_in_step(&body), None);
+        let with_acronym = format!("valid {acronym} payload for @BABL-01");
+        prop_assert_eq!(find_gherkin_implementation_leakage_in_step(&with_acronym), None);
         let with_path = format!("the runtime invokes Foo::{suffix}");
         prop_assert!(find_gherkin_implementation_leakage_in_step(&with_path).is_some());
         let with_double = format!("a {bad_prefix}{suffix} responds");
         prop_assert!(find_gherkin_implementation_leakage_in_step(&with_double).is_some());
+        let with_const = format!("limit equals {const_head}_{const_tail}");
+        prop_assert!(find_gherkin_implementation_leakage_in_step(&with_const).is_some());
+        let with_crate = format!("{crate_name} decodes the fixture");
+        prop_assert!(find_gherkin_implementation_leakage_in_step(&with_crate).is_some());
     }
 
     #[test]

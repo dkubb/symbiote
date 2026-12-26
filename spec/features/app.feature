@@ -56,7 +56,7 @@ Feature: Symbiote composition root and CLI/session policy binary
 
     @APP-06
     Scenario: Injectable HTTP and curl transports execute openresponses Sessions without exposing secrets
-      Given a run invocation for openresponses with OPENRESPONSES_BASE_URL, OPENRESPONSES_MODEL, and OPENRESPONSES_API_KEY
+      Given a run invocation for openresponses with its base URL, model, and API key environment variables
       When the CLI drives Coordinator over an ordered HTTP WorkerPort backed by an injectable HTTP transport and curl HTTP transport
       Then the Session enforces monotonic per-job report ordering and completes with the accumulated Context and Returned, Drained root scope rollup
       And the bearer credential never appears in CLI flags, curl argv, or rendered output

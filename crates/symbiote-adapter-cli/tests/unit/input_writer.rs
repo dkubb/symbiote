@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
+
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io;

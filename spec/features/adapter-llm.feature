@@ -117,7 +117,7 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
       Given a shared standard process runner with proxy, CA, and provider secrets
       When the curl HTTP transport and a codex worker share the runner
       Then curl receives proxy and CA bundle environment variables
-      And curl does not receive CODEX_HOME or declared provider secrets
+      And curl does not receive the codex home directory variable or declared provider secrets
       And transport errors never leak proxy credentials or bearer tokens
 
   Rule: OpenResponses WorkerPort decodes SSE streams with prompt caching and fine-grained token/cost accounting
