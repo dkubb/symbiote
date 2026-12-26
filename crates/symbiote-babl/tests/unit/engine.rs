@@ -1020,4 +1020,70 @@ mod preference_changes {
             "the text of a rationale changes no rule"
         );
     }
+
+    /// The gate for the weak rule when a mutant survived and a backtest was clean.
+    fn gate(mutant_seq: u64, backtest_seq: u64) -> Result<RetirementGateStatus, String> {
+        let mut log = SignalLog::with_defaults();
+        for seq in 1..=2 {
+            if seq == mutant_seq {
+                let mutant = MutantSpec::try_new(String::from("replace + with -"));
+                let mutant = mutant.map_err(|e| format!("{e:?}"))?;
+                let target_crate = krate("symbiote-babl")?;
+                let artifact_digest = None;
+                let witness =
+                    ReproWitness::SurvivingMutant { mutant, target_crate, artifact_digest };
+                observe(&mut log, seq, Some(witness))?;
+            }
+            if seq == backtest_seq {
+                let payload = ProposalPayload::try_new(
+                    rule_id(STRONG)?,
+                    PreventionLayer::TypeShape,
+                    None,
+                    summary("strong")?,
+                    rationale("strong")?,
+                    Some(ReproWitness::HistoricalBacktest {
+                        fix_commit: oid()?,
+                        pre_fix_caught: true,
+                        post_fix_false_positives: 0,
+                        detector_rule: rule_id(STRONG)?,
+                    }),
+                );
+                let event = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::CrossReview,
+                    stratum: WorkStratum::L2,
+                    status: ClaimStatus::Proposed,
+                    commit_oid: oid()?,
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: SignalBody::Proposal(payload.map_err(|e| format!("{e:?}"))?),
+                });
+                let event = event.map_err(|e| format!("{e:?}"))?;
+                log.admit(ev_id(1, seq)?, event).map(drop).map_err(|e| format!("{e:?}"))?;
+            }
+        }
+        let report = analyze_signal_log(&log, &rules()?);
+        let proposal = report.compaction_proposals.first().ok_or("no compaction proposal")?;
+        Ok(proposal.gate_status)
+    }
+
+    #[test]
+    fn a_mutant_that_survives_after_a_clean_backtest_blocks_retirement() {
+        assert_eq!(gate(0, 1), Ok(RetirementGateStatus::Satisfied));
+        assert_eq!(gate(2, 1), Ok(RetirementGateStatus::SurvivingMutantsRemain));
+    }
+
+    /// Known flaw: `T-BUG-BABL-BACKTEST-HIDES-MUTANTS`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "a surviving mutant blocks retirement in any order")]
+    fn a_mutant_that_survived_before_a_clean_backtest_blocks_retirement() {
+        let status = gate(1, 2);
+        assert!(status.is_ok(), "there must be a proposal: {status:?}");
+        assert_eq!(
+            status,
+            Ok(RetirementGateStatus::SurvivingMutantsRemain),
+            "a surviving mutant blocks retirement in any order"
+        );
+    }
 }
