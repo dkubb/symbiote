@@ -4898,9 +4898,24 @@ mod batch_c2_runner_leaf_contracts {
             let dbg_ok = format!("{cs_ok:?}");
             let dbg_err = format!("{cs_err:?}");
             prop_assert!(dbg_p.contains("Pending") && dbg_ok.contains("Ready(Ok)") && dbg_err.contains("Ready(Err)"));
-            prop_assert!(ChildStdinStream::from_writer(Vec::new(), b"hi".to_vec()).is_ok());
-            if let Ok((_pr, pw)) = io::pipe() {
-                prop_assert!(ChildStdinStream::from_pipe(pw, b"hi".to_vec()).is_ok());
+            let writer_done = matches!(
+                ChildStdinStream::from_writer(Vec::new(), b"hi".to_vec())
+                    .map(ChildStdinStream::into_slot),
+                Ok(crate::runner::streams::StreamSlot::Pending { rx, .. })
+                    if matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok(())))
+            );
+            prop_assert!(writer_done);
+            if let Ok((mut pr, pw)) = io::pipe() {
+                let pipe_stream = ChildStdinStream::from_pipe(pw, b"hi".to_vec());
+                let pipe_done = matches!(
+                    pipe_stream.map(ChildStdinStream::into_slot),
+                    Ok(crate::runner::streams::StreamSlot::Pending { rx, .. })
+                        if matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok(())))
+                );
+                prop_assert!(pipe_done);
+                let mut received = Vec::new();
+                prop_assert_eq!(pr.read_to_end(&mut received).ok(), Some(2));
+                prop_assert_eq!(received, b"hi");
             }
 
             let (sender, _ostream) = ChildOutputStream::paired();
