@@ -290,6 +290,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Given a requested window with a start seed, a seed count, and a confluence trial count
       When every seeded simulation track runs over the window
       Then each track sweeps each seed in the window one time and no seed outside it
+      And no seed waits for a real disk sync, unless its track puts its own sync in place
       And a defect that only some seeds reach fails the track when the window contains those seeds, and passes when it does not
       And a failed track states the number of failed seeds and, for the first eight, the command that replays the seed and whether the seed fails again when it runs alone
       And a window of ten or more seeds in which the sweep fires too few faults fails with the command that replays the whole window

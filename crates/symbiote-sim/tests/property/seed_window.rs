@@ -315,3 +315,30 @@ proptest! {
         drop(fs::remove_dir_all(&dir));
     }
 }
+
+#[cfg(all(unix, feature = "file-store"))]
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// A pipe can't be synced, so the result of a sync tells whether it was a real one.
+    #[test]
+    fn no_seed_of_any_window_waits_for_a_real_disk_sync(
+        start in 0u64..1_000_000,
+        count in 1u32..=8,
+        syncs in 1usize..=4,
+    ) {
+        let (_reader, writer) = std::io::pipe().map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let pipe = fs::File::from(std::os::fd::OwnedFd::from(writer));
+        let count = NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN);
+        let window = RequestedSeedWindow::try_new(start, count, NonZeroU8::MIN);
+        let window = window.map_err(TestCaseError::fail)?;
+        let failures = window.run_seeds("syncs", &ManualClock::new(), |_seed, _trials| {
+            for _ in 0..syncs {
+                symbiote_runtime::sync_probe::sync_all(&pipe).map_err(|err| err.to_string())?;
+            }
+            Ok(())
+        });
+        prop_assert_eq!((failures.executed, failures.failed_seeds), (count.get(), 0));
+        prop_assert!(symbiote_runtime::sync_probe::sync_all(&pipe).is_err());
+    }
+}

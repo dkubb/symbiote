@@ -230,7 +230,8 @@ impl RequestedSeedWindow {
         let next = AtomicU32::new(0);
         let workers = self.count.get().min(MAX_WINDOW_WORKERS);
         let run_seed = |seed: u64| {
-            catch_unwind(AssertUnwindSafe(|| check(seed, usize::from(self.trials.get()))))
+            let check_seed = || check(seed, usize::from(self.trials.get()));
+            catch_unwind(AssertUnwindSafe(|| without_disk_syncs(check_seed)))
                 .unwrap_or_else(|_| Err("panicked; the message is above".to_owned()))
         };
         let work = || {
@@ -278,6 +279,22 @@ impl RequestedSeedWindow {
         failures.elapsed_ms = clock.now().saturating_duration_since(started);
         failures
     }
+}
+
+/// Run `body` without real disk syncs on this thread.
+///
+/// The machine that runs a seed does not lose its power, so a real sync proves nothing here. But
+/// it waits for the disk, together with every other track. A track that checks syncs puts its own
+/// stand-in over this one.
+#[cfg(feature = "file-store")]
+fn without_disk_syncs<R>(body: impl FnOnce() -> R) -> R {
+    symbiote_runtime::sync_probe::with_sync(std::rc::Rc::new(|_: &fs::File| Ok(())), body)
+}
+
+/// Without the file store there is nothing that syncs.
+#[cfg(not(feature = "file-store"))]
+fn without_disk_syncs<R>(body: impl FnOnce() -> R) -> R {
+    body()
 }
 
 /// Outcome summary observed by one track across a [`RequestedSeedWindow`].

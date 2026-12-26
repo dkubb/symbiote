@@ -348,3 +348,33 @@ fn track_runner_surfaces_env_and_receipt_io_errors() -> Result<(), String> {
     drop(fs::remove_dir_all(&dir));
     Ok(())
 }
+
+/// A pipe can't be synced, so the result tells whether a real sync ran.
+#[cfg(all(unix, feature = "file-store"))]
+#[test]
+fn seeds_run_without_real_disk_syncs_and_a_track_can_put_its_own_in_place() -> Result<(), String> {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::OwnedFd;
+    use std::rc::Rc;
+    use symbiote_runtime::sync_probe::{sync_all, sync_data, with_sync};
+
+    let (_reader, writer) = io::pipe().map_err(|err| err.to_string())?;
+    let pipe = File::from(OwnedFd::from(writer));
+    assert!(sync_all(&pipe).is_err(), "a real sync of a pipe fails");
+
+    let failures =
+        RequestedSeedWindow::DEFAULT.run_seeds("syncs", &ManualClock::new(), |_seed, _trials| {
+            sync_all(&pipe).and_then(|()| sync_data(&pipe)).map_err(|err| err.to_string())?;
+            let own = with_sync(Rc::new(|_| Err(io::Error::other("own"))), || sync_all(&pipe));
+            if own.is_err_and(|err| err.to_string() == "own") {
+                Ok(())
+            } else {
+                Err("the stand-in of the track did not run".to_owned())
+            }
+        });
+
+    assert_eq!((failures.executed, failures.lines), (2, Vec::new()));
+    assert!(sync_all(&pipe).is_err(), "the real sync is back after the window");
+    Ok(())
+}
