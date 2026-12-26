@@ -194,8 +194,10 @@ in chat history:
 - Carry the same **constraint provenance** (`stratum`, `origin_task`,
   `enforcement_owner`, and `Revisit when:`) on every residual entry in
   `spec/PREFERENCES.md`, every mechanical check in `xtask`, every workspace
-  lint and `.cargo/deny.toml` descriptor, and every shrinking allowlist entry
-  so rules never fossilize after their founding assumption changes.
+  lint, `.cargo/clippy.toml` `disallowed-methods` descriptor, and
+  `.cargo/deny.toml` descriptor, and every shrinking allowlist entry (failing
+  closed whenever a `revisit_when` task ID is already `status: completed` in
+  `plan.yaml`) so rules never fossilize after their founding assumption changes.
 - **Per-iteration preference capture and shift-left graduation**: capture newly
   exposed engineering preferences on every iteration in task handoffs, evaluate
   each preference for shift-left enforcement (compiler type -> Clippy ->
