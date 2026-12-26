@@ -2214,11 +2214,10 @@ fn sim_babl_telemetry_observer_and_observed_only_boundary() {
     assert!(report.durable_replay_matched);
 }
 
-/// Known flaw: `T-BUG-SIM-ORACLE-RETRY-EVIDENCE-COUNT-CLAMP`. Remove `should_panic` with the fix.
+/// Verify that `check_step_invariants` accepts a replayed doubt whose
+/// `RetryEvidenceRecorded` count exceeds `MAX_RETRY_EVIDENCE_PER_JOB` and
+/// saturates `ExecutionView::retry_evidence_count`.
 #[test]
-#[should_panic(
-    expected = "replayed doubt exceeding the live evidence limit should pass oracle invariants"
-)]
 fn accepts_a_replayed_doubt_with_more_evidence_than_the_limit() {
     use symbiote_atlas::sequence;
     use symbiote_context::ContextId;
@@ -2305,5 +2304,114 @@ fn accepts_a_replayed_doubt_with_more_evidence_than_the_limit() {
         result,
         Some(Ok(())),
         "replayed doubt exceeding the live evidence limit should pass oracle invariants"
+    );
+}
+
+fn build_saturated_session_late_notification_state()
+-> Option<(symbiote_kernel::ExecutionState, JobId, symbiote_event_log::EventId, u64)> {
+    use symbiote_event_log::{EventId, Proposal};
+    use symbiote_kernel::{
+        CapabilityId, Command, ExecutionState, MAX_LATE_NOTIFICATIONS_PER_JOB,
+        MAX_LATE_NOTIFICATIONS_PER_SESSION, RetrySafetyEvidence, RetryWitnessId,
+    };
+    use symbiote_petri::TransitionId;
+
+    let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<7>());
+    let mut state = ExecutionState::new();
+    let mut seq = 1u64;
+    let mut apply = |cmd: Command| -> Option<EventId> {
+        let id = EventId::try_new(1, seq).ok()?;
+        seq += 1;
+        drop(state.apply(Proposal::new(id, cmd)).ok()?);
+        Some(id)
+    };
+    let _ = apply(Command::StartSession {
+        session: SessionId::const_new::<1>(),
+        workflow: sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+        initial_context_id: symbiote_context::ContextId::const_new::<1>(),
+        entry_outcome: GuardTag::const_new::<1>(),
+        run_salt: None,
+    })?;
+    let _ = apply(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: JobId::const_new::<1>(),
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    let full_jobs = MAX_LATE_NOTIFICATIONS_PER_SESSION / MAX_LATE_NOTIFICATIONS_PER_JOB;
+    let mut retired_jobs = Vec::with_capacity(full_jobs);
+    for idx in 1..=full_jobs {
+        let superseded = JobId::try_from_u64(u64::try_from(idx).ok()?)?;
+        let replacement = JobId::try_from_u64(u64::try_from(idx + 1).ok()?)?;
+        let _ = apply(Command::SubmitJob {
+            job: superseded,
+            deadline_epoch_ms: None,
+            producer_descriptor_id: None,
+        })?;
+        let _ = apply(Command::MarkInDoubt { job: superseded })?;
+        let ev_id = apply(Command::RecordRetryEvidence { job: superseded, evidence })?;
+        let _ = apply(Command::RetryJob { superseded, replacement, evidence_event: ev_id })?;
+        retired_jobs.push(superseded);
+    }
+    let extra_job = JobId::try_from_u64(u64::try_from(full_jobs + 1).ok()?)?;
+    let extra_fail_id =
+        apply(Command::ReportFailure { job: extra_job, reason: FailureKind::CapabilityError })?;
+    for job in retired_jobs {
+        for n in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+            let _ =
+                apply(Command::RecordLateNotification { job, detail: format!("late-{job}-{n}") })?;
+        }
+    }
+    Some((state, extra_job, extra_fail_id, seq))
+}
+
+/// Verify that `check_step_invariants` accepts a replayed session whose
+/// `LateNotificationRecorded` count exceeds `MAX_LATE_NOTIFICATIONS_PER_SESSION`
+/// while staying within `MAX_LATE_NOTIFICATIONS_PER_JOB` per job and saturating
+/// `ExecutionView::session_late_notification_count`.
+#[test]
+fn accepts_a_replayed_session_with_more_late_notifications_than_the_limit() {
+    use symbiote_event_log::{EventId, EventLog, Proposal};
+    use symbiote_kernel::{ExecutionState, SessionLateNotificationCount};
+    use symbiote_sim::{OracleError, check_step_invariants};
+
+    let result = (|| -> Option<Result<(), OracleError>> {
+        let (state, extra_job, extra_fail_id, seq) =
+            build_saturated_session_late_notification_state()?;
+        let mut log = EventLog::<Fact>::new();
+        for event in state.view().event_log().accepted() {
+            drop(
+                log.admit(Proposal::new(event.id(), event.payload().clone()), |_, _| {
+                    Ok::<(), ()>(())
+                })
+                .ok()?,
+            );
+        }
+        drop(
+            log.admit(
+                Proposal::new(
+                    EventId::try_new(1, seq).ok()?,
+                    Fact::LateNotificationRecorded {
+                        job: extra_job,
+                        detail: "late-overflow".to_owned(),
+                        causes: vec![extra_fail_id],
+                    },
+                ),
+                |_, _| Ok::<(), ()>(()),
+            )
+            .ok()?,
+        );
+
+        let replayed = ExecutionState::replay(log.accepted()).ok()?;
+        let view = replayed.view();
+        assert_eq!(view.session_late_notification_count(), SessionLateNotificationCount::MAX);
+        assert_eq!(view.late_notifications(extra_job).len(), 1);
+        Some(check_step_invariants(&view, Capacity::const_new::<2>()))
+    })();
+    assert!(result.is_some(), "replayed session late-notification fixture setup failed");
+    assert_eq!(
+        result,
+        Some(Ok(())),
+        "replayed session exceeding live late-notification limit should pass oracle invariants"
     );
 }

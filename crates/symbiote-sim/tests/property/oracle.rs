@@ -2944,3 +2944,402 @@ mod comprehensive_oracle_invariants {
         }
     }
 }
+
+mod check_step_invariants {
+    use symbiote_atlas::sequence;
+    use symbiote_context::ContextId;
+    use symbiote_event_log::{EventId, EventLog, Proposal};
+    use symbiote_kernel::{
+        CapabilityId, Command, ExecutionState, Fact, FailureKind, JobId,
+        MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_LATE_NOTIFICATIONS_PER_SESSION,
+        MAX_RETRY_EVIDENCE_PER_JOB, ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence,
+        RetryWitnessId, SessionId, SessionLateNotificationCount,
+    };
+    use symbiote_petri::{GuardTag, TransitionId};
+    use symbiote_scheduler::Capacity;
+
+    use super::super::{OracleError, check_step_invariants};
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn enforces_capacity_bounds_across_exact_and_exceeded_admissions(
+            extra_cap in 0u16..=4,
+        ) {
+            if let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) {
+                let mut state = ExecutionState::new();
+                let s1 = SessionId::const_new::<1>();
+                let s2 = SessionId::const_new::<2>();
+                let c1 = ContextId::const_new::<1>();
+                let c2 = ContextId::const_new::<2>();
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                let cmds = [
+                    (
+                        1u64,
+                        Command::StartSession {
+                            session: s1,
+                            workflow: wf.clone(),
+                            initial_context_id: c1,
+                            entry_outcome: tag,
+                            run_salt: None,
+                        },
+                    ),
+                    (
+                        2,
+                        Command::StartSession {
+                            session: s2,
+                            workflow: wf,
+                            initial_context_id: c2,
+                            entry_outcome: tag,
+                            run_salt: None,
+                        },
+                    ),
+                    (
+                        3,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                    (
+                        4,
+                        Command::SubmitJob {
+                            job: j1,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
+                ];
+                let mut ok = true;
+                for (seq, cmd) in cmds {
+                    if let Ok(id) = EventId::try_new(1, seq) {
+                        ok &= state.apply(Proposal::new(id, cmd)).is_ok();
+                    }
+                }
+                prop_assert!(ok);
+                prop_assert_eq!(
+                    check_step_invariants(&state.view(), Capacity::const_new::<1>()),
+                    Ok(())
+                );
+                if let (Ok(e5), Ok(e6)) = (EventId::try_new(1, 5), EventId::try_new(1, 6)) {
+                    let create_ok = state
+                        .apply(Proposal::new(
+                            e5,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j2,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok();
+                    let submit_ok = state
+                        .apply(Proposal::new(
+                            e6,
+                            Command::SubmitJob {
+                                job: j2,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .is_ok();
+                    prop_assert!(create_ok && submit_ok);
+                    let cap1 = Capacity::const_new::<1>();
+                    prop_assert_eq!(
+                        check_step_invariants(&state.view(), cap1),
+                        Err(OracleError::CapacityExceeded { admitted: 2, capacity: cap1 })
+                    );
+                    if let Some(cap) = core::num::NonZeroU16::new(2u16 + extra_cap)
+                        .and_then(|n| Capacity::try_new(n).ok())
+                    {
+                        prop_assert_eq!(check_step_invariants(&state.view(), cap), Ok(()));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn replayed_retry_evidence_and_session_late_counts_saturate_in_oracle(
+            extra_evidence in 1usize..=4,
+            extra_session_late in 1usize..=3,
+        ) {
+            let j1 = JobId::const_new::<1>();
+            let s1 = SessionId::const_new::<1>();
+            let c1 = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<7>());
+
+            // 1. Retry evidence count: 0, below limit, at limit (16), and above limit (>16) on replay.
+            if let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) {
+                for evidence_count in [
+                    0usize,
+                    extra_evidence,
+                    MAX_RETRY_EVIDENCE_PER_JOB,
+                    MAX_RETRY_EVIDENCE_PER_JOB + extra_evidence,
+                ] {
+                    let mut state = ExecutionState::new();
+                    let mut seq = 1u64;
+                    let mut ok = true;
+                    let mut next_id = || -> Option<EventId> {
+                        let id = EventId::try_new(1, seq).ok()?;
+                        seq += 1;
+                        Some(id)
+                    };
+                    if let (Some(e1), Some(e2), Some(e3), Some(e4)) =
+                        (next_id(), next_id(), next_id(), next_id())
+                    {
+                        ok &= state
+                            .apply(Proposal::new(
+                                e1,
+                                Command::StartSession {
+                                    session: s1,
+                                    workflow: wf.clone(),
+                                    initial_context_id: c1,
+                                    entry_outcome: tag,
+                                    run_salt: None,
+                                },
+                            ))
+                            .is_ok();
+                        ok &= state
+                            .apply(Proposal::new(
+                                e2,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: j1,
+                                    transition: TransitionId::const_new::<1>(),
+                                    selected_indices: vec![0],
+                                },
+                            ))
+                            .is_ok();
+                        ok &= state
+                            .apply(Proposal::new(
+                                e3,
+                                Command::SubmitJob {
+                                    job: j1,
+                                    deadline_epoch_ms: None,
+                                    producer_descriptor_id: None,
+                                },
+                            ))
+                            .is_ok();
+                        ok &= state
+                            .apply(Proposal::new(e4, Command::MarkInDoubt { job: j1 }))
+                            .is_ok();
+                        let live_count = evidence_count.min(MAX_RETRY_EVIDENCE_PER_JOB);
+                        for _ in 0..live_count {
+                            if let Some(id) = next_id() {
+                                ok &= state
+                                    .apply(Proposal::new(
+                                        id,
+                                        Command::RecordRetryEvidence { job: j1, evidence },
+                                    ))
+                                    .is_ok();
+                            }
+                        }
+                        let mut log = EventLog::<Fact>::new();
+                        for ev in state.view().event_log().accepted() {
+                            ok &= log
+                                .admit(Proposal::new(ev.id(), ev.payload().clone()), |_, _| {
+                                    Ok::<(), ()>(())
+                                })
+                                .is_ok();
+                        }
+                        if let Some(mut prev) =
+                            log.accepted().last().map(symbiote_event_log::Accepted::id)
+                        {
+                            for _ in live_count..evidence_count {
+                                if let Some(id) = next_id() {
+                                    ok &= log
+                                        .admit(
+                                            Proposal::new(
+                                                id,
+                                                Fact::RetryEvidenceRecorded {
+                                                    job: j1,
+                                                    evidence,
+                                                    causes: vec![e4, prev],
+                                                },
+                                            ),
+                                            |_, _| Ok::<(), ()>(()),
+                                        )
+                                        .is_ok();
+                                    prev = id;
+                                }
+                            }
+                        }
+                        prop_assert!(ok);
+                        if let Ok(replayed) = ExecutionState::replay(log.accepted()) {
+                            let view = replayed.view();
+                            let expected_count =
+                                u8::try_from(evidence_count.min(MAX_RETRY_EVIDENCE_PER_JOB))
+                                    .ok()
+                                    .and_then(|n| RetryEvidenceCount::try_new(n).ok());
+                            prop_assert_eq!(view.current_retry_evidence(j1).len(), evidence_count);
+                            prop_assert_eq!(view.retry_evidence_count(j1), expected_count);
+                            prop_assert_eq!(
+                                check_step_invariants(&view, Capacity::const_new::<2>()),
+                                Ok(())
+                            );
+                        }
+                    }
+                }
+
+                // 2. Session late notification count: above-limit (512 + extra) on replay.
+                let mut late_state = ExecutionState::new();
+                let mut lseq = 1u64;
+                let mut late_ok = true;
+                let mut next_lid = || -> Option<EventId> {
+                    let id = EventId::try_new(1, lseq).ok()?;
+                    lseq += 1;
+                    Some(id)
+                };
+                if let (Some(e1), Some(e2)) = (next_lid(), next_lid()) {
+                    late_ok &= late_state
+                        .apply(Proposal::new(
+                            e1,
+                            Command::StartSession {
+                                session: s1,
+                                workflow: wf,
+                                initial_context_id: c1,
+                                entry_outcome: tag,
+                                run_salt: None,
+                            },
+                        ))
+                        .is_ok();
+                    late_ok &= late_state
+                        .apply(Proposal::new(
+                            e2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job: j1,
+                                transition: TransitionId::const_new::<1>(),
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .is_ok();
+                    let full_jobs =
+                        MAX_LATE_NOTIFICATIONS_PER_SESSION / MAX_LATE_NOTIFICATIONS_PER_JOB;
+                    let mut retired = Vec::with_capacity(full_jobs);
+                    for idx in 1..=full_jobs {
+                        if let (
+                            Some(sup),
+                            Some(rep),
+                            Some(s_id),
+                            Some(d_id),
+                            Some(ev_id),
+                            Some(r_id),
+                        ) = (
+                            u64::try_from(idx).ok().and_then(JobId::try_from_u64),
+                            u64::try_from(idx + 1).ok().and_then(JobId::try_from_u64),
+                            next_lid(),
+                            next_lid(),
+                            next_lid(),
+                            next_lid(),
+                        ) {
+                            late_ok &= late_state
+                                .apply(Proposal::new(
+                                    s_id,
+                                    Command::SubmitJob {
+                                        job: sup,
+                                        deadline_epoch_ms: None,
+                                        producer_descriptor_id: None,
+                                    },
+                                ))
+                                .is_ok();
+                            late_ok &= late_state
+                                .apply(Proposal::new(d_id, Command::MarkInDoubt { job: sup }))
+                                .is_ok();
+                            late_ok &= late_state
+                                .apply(Proposal::new(
+                                    ev_id,
+                                    Command::RecordRetryEvidence { job: sup, evidence },
+                                ))
+                                .is_ok();
+                            late_ok &= late_state
+                                .apply(Proposal::new(
+                                    r_id,
+                                    Command::RetryJob {
+                                        superseded: sup,
+                                        replacement: rep,
+                                        evidence_event: ev_id,
+                                    },
+                                ))
+                                .is_ok();
+                            retired.push(sup);
+                        }
+                    }
+                    if let (Some(extra_job), Some(fail_id)) = (
+                        u64::try_from(full_jobs + 1).ok().and_then(JobId::try_from_u64),
+                        next_lid(),
+                    ) {
+                        late_ok &= late_state
+                            .apply(Proposal::new(
+                                fail_id,
+                                Command::ReportFailure {
+                                    job: extra_job,
+                                    reason: FailureKind::CapabilityError,
+                                },
+                            ))
+                            .is_ok();
+                        for job in retired {
+                            for n in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                                if let Some(id) = next_lid() {
+                                    late_ok &= late_state
+                                        .apply(Proposal::new(
+                                            id,
+                                            Command::RecordLateNotification {
+                                                job,
+                                                detail: format!("p-{job}-{n}"),
+                                            },
+                                        ))
+                                        .is_ok();
+                                }
+                            }
+                        }
+                        let mut log = EventLog::<Fact>::new();
+                        for ev in late_state.view().event_log().accepted() {
+                            late_ok &= log
+                                .admit(Proposal::new(ev.id(), ev.payload().clone()), |_, _| {
+                                    Ok::<(), ()>(())
+                                })
+                                .is_ok();
+                        }
+                        for n in 0..extra_session_late {
+                            if let Some(id) = next_lid() {
+                                late_ok &= log
+                                    .admit(
+                                        Proposal::new(
+                                            id,
+                                            Fact::LateNotificationRecorded {
+                                                job: extra_job,
+                                                detail: format!("ov-{n}"),
+                                                causes: vec![fail_id],
+                                            },
+                                        ),
+                                        |_, _| Ok::<(), ()>(()),
+                                    )
+                                    .is_ok();
+                            }
+                        }
+                        prop_assert!(late_ok);
+                        if let Ok(replayed) = ExecutionState::replay(log.accepted()) {
+                            let view = replayed.view();
+                            prop_assert_eq!(
+                                view.session_late_notification_count(),
+                                SessionLateNotificationCount::MAX
+                            );
+                            prop_assert_eq!(
+                                check_step_invariants(&view, Capacity::const_new::<2>()),
+                                Ok(())
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
