@@ -5753,10 +5753,13 @@ fn run_git_checked(dir: &std::path::Path, args: &[&str]) -> Option<String> {
 #[derive(Clone)]
 struct GitCommittingWorkerRunner {
     commit_repo: PathBuf,
+    /// How long each run takes, in addition to its `git` commands.
+    delay: std::time::Duration,
 }
 
 impl ProcessRunner for GitCommittingWorkerRunner {
     fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        std::thread::sleep(self.delay);
         let prompt = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
         let note = if prompt.contains("`T-COMMIT`") {
             fs::write(self.commit_repo.join("worker.txt"), "worker change\n")
@@ -5795,9 +5798,8 @@ struct App36Fixture {
     linked_start_oid: String,
 }
 
-fn setup_app_36_fixture() -> Option<App36Fixture> {
-    let dir = std::env::temp_dir()
-        .join(format!("symbiote-app-36-worktree-commits-{}", std::process::id()));
+fn setup_app_36_fixture(name: &str) -> Option<App36Fixture> {
+    let dir = std::env::temp_dir().join(format!("symbiote-app-36-{name}-{}", std::process::id()));
     drop(fs::remove_dir_all(&dir));
     let repo = dir.join("repo");
     let linked_wt = dir.join("linked-wt");
@@ -5836,40 +5838,77 @@ fn setup_app_36_fixture() -> Option<App36Fixture> {
     Some(App36Fixture { dir, repo, linked_wt, state_path, plan_file, start_oid, linked_start_oid })
 }
 
+fn app_36_options(fx: &App36Fixture) -> Option<RunPlanOptions> {
+    let state_dir = StateDirPath::try_new(fx.state_path.to_str()?.to_owned()).ok()?;
+    Some(RunPlanOptions {
+        plan_path: PlanPath::try_new(fx.plan_file.to_str()?.to_owned()).ok()?,
+        provider: CliProviderChoice::Codex,
+        model: None,
+        worker_mode: CliExecutionMode::WorkspaceWrite,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
+        catalog: CatalogMode::None,
+        filter: PlanFilterMode::Runnable,
+        capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
+        max_ticks: MaxTicks::const_new::<64>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<500>(),
+        execution_mode: ExecutionMode::Execute,
+        state_dir: Some(state_dir),
+        resume: ResumeMode::Fresh,
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
+        format: OutputFormat::Json,
+    })
+}
+
+/// Run the plan with a worker whose runs take `delay` in addition to their `git` commands.
+fn run_app_36_plan(
+    fx: &App36Fixture,
+    opts: &RunPlanOptions,
+    delay: std::time::Duration,
+) -> Result<PlanExecutionOutput, AppError> {
+    execute_plan_with_spawner_and_clock(
+        opts,
+        ThreadedProcessSpawner::new(GitCommittingWorkerRunner {
+            commit_repo: fx.repo.clone(),
+            delay,
+        }),
+        Arc::new(ManualClock::new()),
+        std::thread::sleep,
+        |_| {},
+    )
+}
+
+/// Known flaw: `T-BUG-APP-36-WORKER-WAIT`. Remove `should_panic` with the fix.
+///
+/// On a busy machine the `git` commands of the worker of `app_36` are this slow.
+#[test]
+#[should_panic(expected = "the run stopped while its worker was running")]
+fn app_36_run_waits_for_a_slow_worker() {
+    let result = setup_app_36_fixture("slow-worker").and_then(|fx| {
+        let opts = app_36_options(&fx)?;
+        let result = run_app_36_plan(&fx, &opts, std::time::Duration::from_secs(2));
+        // The worker thread can still use the directory, so ignore a failed removal.
+        drop(fs::remove_dir_all(&fx.dir));
+        Some(result)
+    });
+    assert!(result.is_some(), "the fixture was not set up");
+    assert!(
+        !matches!(result, Some(Err(AppError::JobsInDoubt(_)))),
+        "the run stopped while its worker was running"
+    );
+    assert!(matches!(result, Some(Ok(PlanExecutionOutput::Executed(_)))), "the run failed");
+}
+
 /// Bound to `spec/features/app.feature` (`@APP-36`).
 #[test]
 fn app_36_run_plan_records_git_worktree_start_and_end_commits_and_status_detects_tampering() {
     let checked = (|| -> Option<()> {
-        let fx = setup_app_36_fixture()?;
+        let fx = setup_app_36_fixture("worktree-commits")?;
         let state_dir = StateDirPath::try_new(fx.state_path.to_str()?.to_owned()).ok()?;
-        let opts = RunPlanOptions {
-            plan_path: PlanPath::try_new(fx.plan_file.to_str()?.to_owned()).ok()?,
-            provider: CliProviderChoice::Codex,
-            model: None,
-            worker_mode: CliExecutionMode::WorkspaceWrite,
-            env_passthrough: symbiote::CliEnvPassthrough::empty(),
-            catalog: CatalogMode::None,
-            filter: PlanFilterMode::Runnable,
-            capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
-            max_ticks: MaxTicks::const_new::<64>(),
-            poll_ms: PollIntervalMs::const_new::<1>(),
-            max_blocked_polls: MaxBlockedPolls::const_new::<500>(),
-            execution_mode: ExecutionMode::Execute,
-            state_dir: Some(state_dir.clone()),
-            resume: ResumeMode::Fresh,
-            liveness_timeout_secs: None,
-            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
-            gate_config: None,
-            format: OutputFormat::Json,
-        };
-        let out = execute_plan_with_spawner_and_clock(
-            &opts,
-            ThreadedProcessSpawner::new(GitCommittingWorkerRunner { commit_repo: fx.repo.clone() }),
-            Arc::new(ManualClock::new()),
-            std::thread::sleep,
-            |_| {},
-        )
-        .ok()?;
+        let opts = app_36_options(&fx)?;
+        let out = run_app_36_plan(&fx, &opts, std::time::Duration::ZERO).ok()?;
         assert!(matches!(out, PlanExecutionOutput::Executed(_)));
 
         let end_oid = run_git_checked(&fx.repo, &["rev-parse", "HEAD"])?;
