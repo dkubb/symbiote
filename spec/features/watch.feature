@@ -81,3 +81,13 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       When sym watch evaluates a commit with no explicit signal log path and sym babl-f report runs without an explicit signal log path
       Then the default watch signal log is written below the repository common Git directory outside the system temporary directory while scratch worktrees stay temporary
       And evaluating from the linked worktree and running babl-f report from either checkout resolve the same durable signal log
+
+  Rule: Failed DST sweeps emit typed seed witnesses for every reported failure and persist bounded content-addressed pass output next to the signal log
+
+    @WATCH-10
+    Scenario: Failed DST sweeps emit per-failure seed witnesses and persist bounded SHA-256 output artifacts
+      Given a watched local repository where a bounded DST sweep fails after verbose build output and reports both single-seed and whole-window failures
+      When sym watch executes the sweep, emits the failure signals, and cleans up the detached scratch worktree
+      Then the signal log appends one FormatVersion 1 Observed SignalEvent carrying a DstSeed ReproWitness linked to the DST seed-window requirement tag for each reported failure with track, trial, repeatability or window size, replay command, and SHA-256 ArtifactDigest details
+      And the bounded pass output containing the failing lines remains persisted in the content-addressed artifacts directory next to the signal log after scratch worktree cleanup
+      And replaying the signal log and checked-in V1 golden fixture admits every SignalEvent cleanly into SignalLog with intact witnesses and causal parent links

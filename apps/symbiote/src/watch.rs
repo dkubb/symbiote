@@ -28,11 +28,12 @@ use symbiote_adapter_cli::{
 };
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, LinkedTags,
-    MutantSpec, ObservationPayload, PreventionLayer, ReproWitness, SignalBody, SignalEvent,
-    SignalEventParams, SignalLog, SignalSource, SignalSummary, UnsupportedFormatVersion,
-    WorkStratum,
+    MutantSpec, ObservationPayload, PreventionLayer, ReproWitness, RequirementTag, SignalBody,
+    SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary,
+    UnsupportedFormatVersion, WorkStratum,
 };
 use symbiote_event_log::EventId;
+use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
 use symbiote_runtime::sync_probe::sync_data;
 use symbiote_runtime::{ClockPort, DrainWaitKind, DrainWaitPort, TempIdPort};
 
@@ -50,6 +51,15 @@ pub const WATCH_SIGNAL_LOG_DIR_NAME: &str = "symbiote";
 
 /// Default file name of the append-only `babl-f` JSONL signal log inside `<git-common-dir>/symbiote/`.
 pub const WATCH_SIGNAL_LOG_FILE_NAME: &str = "babl-f-signals.jsonl";
+
+/// Directory name next to the signal log storing bounded content-addressed pass outputs.
+pub const WATCH_ARTIFACTS_DIR_NAME: &str = "artifacts";
+
+/// Canonical Gherkin requirement tag attached to [`ReproWitness::DstSeed`] witnesses.
+pub const WATCH_DST_FAILURE_TAG: &str = "@SIM-30";
+
+/// Truncation marker inserted between preserved head and tail segments of oversized pass outputs.
+const WATCH_OUTPUT_TRUNCATION_MARKER: &str = "\n...[truncated]...\n";
 
 /// Bounded per-pass wall-clock budget in seconds (`1..=3_600`), aliasing [`CliTimeoutSecs`].
 pub type WatchPassBudgetSecs = CliTimeoutSecs;
@@ -103,6 +113,41 @@ verin::verus! {
     /// Dedicated `EventLog` producer identifier for local `sym watch` signals (`7`).
     pub const WATCH_PRODUCER_ID: u16 = 7;
 
+    /// Maximum byte length of one persisted `sym watch` pass output artifact (`256 KiB`).
+    pub const MAX_WATCH_PASS_OUTPUT_BYTES: usize = 256 * 1024;
+
+    /// Maximum distinct `DST-FAILURE` diagnostics parsed from one failed sweep (`64`).
+    pub const MAX_PARSED_DST_FAILURES: usize = 64;
+
+    /// Maximum byte length of one formatted `SignalSummary` emitted by `sym watch` (`512`).
+    pub const MAX_SIGNAL_SUMMARY_BYTES: usize = 512;
+
+    /// Compute bounded `(head_budget, tail_budget)` byte budgets around a truncation
+    /// marker of `marker_len` bytes inside `max_bytes`, returning `None` when
+    /// `max_bytes <= marker_len`. Prioritizes the tail so trailing `DST-FAILURE`
+    /// lines survive verbose build logs.
+    #[inline]
+    #[must_use]
+    pub const fn bounded_output_split_budgets(
+        max_bytes: usize,
+        marker_len: usize,
+    ) -> (out: Option<(usize, usize)>)
+        ensures
+            (max_bytes <= marker_len) <==> out is None,
+            out matches Some((head, tail)) ==> (
+                head + marker_len + tail == max_bytes
+                && tail >= head
+            ),
+    {
+        if max_bytes <= marker_len {
+            return None;
+        }
+        let avail = max_bytes - marker_len;
+        let head = avail / 4;
+        let tail = avail - head;
+        Some((head, tail))
+    }
+
     /// Formal proof that every `sym watch` default constant lies strictly within
     /// its corresponding `verin` domain bound and that derived workflow, schedule,
     /// and fault seed spaces are mutually disjoint without `u64` wraparound.
@@ -119,6 +164,9 @@ verin::verus! {
             1 <= MAX_WATCH_PROBE_CADENCE && MAX_WATCH_PROBE_CADENCE <= 10_000,
             1 <= MAX_WATCH_WINDOW_BUDGET_MS && MAX_WATCH_WINDOW_BUDGET_MS <= 86_400_000,
             1 <= WATCH_PRODUCER_ID && WATCH_PRODUCER_ID <= 65_535,
+            1 <= MAX_WATCH_PASS_OUTPUT_BYTES && MAX_WATCH_PASS_OUTPUT_BYTES <= 262_144,
+            1 <= MAX_PARSED_DST_FAILURES && MAX_PARSED_DST_FAILURES <= 64,
+            1 <= MAX_SIGNAL_SUMMARY_BYTES && MAX_SIGNAL_SUMMARY_BYTES <= 512,
             MAX_SEED_CURSOR + 100_000 < SCHEDULE_SEED_OFFSET,
             SCHEDULE_SEED_OFFSET + MAX_SEED_CURSOR + 100_000 < FAULT_SEED_OFFSET,
             FAULT_SEED_OFFSET + MAX_SEED_CURSOR + 100_000 <= u64::MAX,
@@ -1180,9 +1228,110 @@ pub(crate) fn parse_signal_summary(raw: String) -> Result<SignalSummary, AppErro
     })
 }
 
+/// Closed scope of a parsed `DST-FAILURE` diagnostic line emitted by `cargo xtask dst`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DstFailureScope {
+    /// Failure isolated to one simulation seed with its standalone repeatability check outcome.
+    SingleSeed {
+        /// Failing simulation seed.
+        seed: u64,
+        /// Whether the failing seed reproduced when executed alone.
+        repeats: bool,
+    },
+    /// Failure affecting a whole seed window such as a window-level fault floor.
+    WholeWindow {
+        /// Inclusive starting seed of the failing window.
+        start_seed: u64,
+        /// Number of seeds covered by the failing window (`>= 1`).
+        seeds: NonZeroU32,
+    },
+}
+
+/// Structured diagnostic metadata parsed from one `DST-FAILURE` line emitted by `cargo xtask dst`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DstFailureWitness {
+    /// Failing simulation track name (for example `power_loss` or `continuous_sweep`).
+    pub track: String,
+    /// Single-seed or whole-window failure scope.
+    pub scope: DstFailureScope,
+    /// Confluence trial count executed for the failing track (`>= 1`).
+    pub trials: NonZeroU8,
+    /// Exact replay command emitted by `cargo xtask dst`.
+    pub replay: String,
+    /// Error summary emitted after `error=` on the failure line.
+    pub error: String,
+}
+
+impl DstFailureWitness {
+    /// Return the primary seed (`seed` for single-seed failures, `start_seed` for whole-window failures).
+    #[inline]
+    #[must_use]
+    pub const fn seed(&self) -> u64 {
+        match self.scope {
+            DstFailureScope::SingleSeed { seed, .. } => seed,
+            DstFailureScope::WholeWindow { start_seed, .. } => start_seed,
+        }
+    }
+
+    /// Format a single-line observation detail carrying track, seed scope, trials,
+    /// optional SHA-256 artifact digest, replay command, and error text.
+    #[must_use]
+    pub fn format_summary_detail(&self, artifact_digest: Option<&ArtifactDigest>) -> String {
+        let mut detail = match self.scope {
+            DstFailureScope::SingleSeed { seed, repeats } => format!(
+                "track={} seed={} trials={} repeats={}",
+                self.track,
+                seed,
+                self.trials.get(),
+                repeats,
+            ),
+            DstFailureScope::WholeWindow { start_seed, seeds } => format!(
+                "track={} start_seed={} seeds={} trials={}",
+                self.track,
+                start_seed,
+                seeds.get(),
+                self.trials.get(),
+            ),
+        };
+        if let Some(digest) = artifact_digest {
+            let _ = write!(detail, " artifact={}", digest.as_str());
+        }
+        let _ = write!(detail, " replay=\"{}\" error={}", self.replay, self.error);
+        detail
+    }
+
+    pub(crate) fn to_repro_witness_with_tag(
+        &self,
+        scenario_tag: &str,
+        artifact_digest: Option<ArtifactDigest>,
+    ) -> Option<ReproWitness> {
+        RequirementTag::parse(scenario_tag).ok().map(|scenario| ReproWitness::DstSeed {
+            seed: self.seed(),
+            scenario,
+            artifact_digest,
+        })
+    }
+
+    /// Convert this failure diagnostic into a [`ReproWitness::DstSeed`] linked to `@SIM-30`.
+    #[must_use]
+    pub fn to_repro_witness(
+        &self,
+        artifact_digest: Option<ArtifactDigest>,
+    ) -> Option<ReproWitness> {
+        self.to_repro_witness_with_tag(WATCH_DST_FAILURE_TAG, artifact_digest)
+    }
+}
+
 pub(crate) fn build_causal_parents(ids: Vec<EventId>) -> Result<CausalParents, AppError> {
     CausalParents::try_new(ids).map_err(|err| AppError::InvalidConfig {
         field: "watch_causal_parents",
+        detail: err.to_string(),
+    })
+}
+
+pub(crate) fn build_linked_tags(tags: Vec<RequirementTag>) -> Result<LinkedTags, AppError> {
+    LinkedTags::try_new(tags).map_err(|err| AppError::InvalidConfig {
+        field: "watch_linked_tags",
         detail: err.to_string(),
     })
 }
@@ -1202,6 +1351,57 @@ pub(crate) fn next_watch_event_id(last_seq: u64) -> Result<EventId, AppError> {
         .map_err(|err| AppError::InvalidConfig { field: "watch_event_id", detail: err.to_string() })
 }
 
+/// Exhaustively encode every [`ReproWitness`] variant and field into canonical
+/// `symbiote-babl` wire JSON so adding a witness variant or field fails at compile time.
+pub(crate) fn encode_repro_witness_json(witness: &ReproWitness) -> serde_json::Value {
+    match witness {
+        ReproWitness::DstSeed { seed, scenario, artifact_digest } => {
+            let mut obj = serde_json::Map::from_iter([
+                ("witness_kind".to_owned(), serde_json::Value::from("dst_seed")),
+                ("seed".to_owned(), serde_json::Value::from(*seed)),
+                ("scenario".to_owned(), serde_json::Value::from(scenario.to_string())),
+            ]);
+            if let Some(digest) = artifact_digest {
+                drop(obj.insert(
+                    "artifact_digest".to_owned(),
+                    serde_json::Value::from(digest.as_str()),
+                ));
+            }
+            serde_json::Value::Object(obj)
+        }
+        ReproWitness::SurvivingMutant { mutant, target_crate, artifact_digest } => {
+            let mut obj = serde_json::Map::from_iter([
+                ("witness_kind".to_owned(), serde_json::Value::from("surviving_mutant")),
+                ("mutant".to_owned(), serde_json::Value::from(mutant.as_str())),
+                ("target_crate".to_owned(), serde_json::Value::from(target_crate.as_str())),
+            ]);
+            if let Some(digest) = artifact_digest {
+                drop(obj.insert(
+                    "artifact_digest".to_owned(),
+                    serde_json::Value::from(digest.as_str()),
+                ));
+            }
+            serde_json::Value::Object(obj)
+        }
+        ReproWitness::HistoricalBacktest {
+            fix_commit,
+            pre_fix_caught,
+            post_fix_false_positives,
+            detector_rule,
+        } => json!({
+            "witness_kind": "historical_backtest",
+            "fix_commit": fix_commit.as_str(),
+            "pre_fix_caught": *pre_fix_caught,
+            "post_fix_false_positives": *post_fix_false_positives,
+            "detector_rule": detector_rule.as_str(),
+        }),
+        ReproWitness::ArtifactEvidence { digest } => json!({
+            "witness_kind": "artifact_evidence",
+            "digest": digest.as_str(),
+        }),
+    }
+}
+
 pub(crate) fn encode_observation_record_json(
     event_id: EventId,
     event: &SignalEvent,
@@ -1211,6 +1411,18 @@ pub(crate) fn encode_observation_record_json(
     seed_window: Option<SeedWindow>,
     coverage_reading: Option<DstCovReading>,
 ) -> String {
+    let affected_crates: Vec<serde_json::Value> = event
+        .affected_crates()
+        .as_slice()
+        .iter()
+        .map(|crate_name| serde_json::Value::from(crate_name.as_str()))
+        .collect();
+    let linked_tags: Vec<serde_json::Value> = event
+        .linked_tags()
+        .as_slice()
+        .iter()
+        .map(|tag| serde_json::Value::from(tag.to_string()))
+        .collect();
     let parents: Vec<serde_json::Value> = event
         .causal_parents()
         .as_slice()
@@ -1222,15 +1434,8 @@ pub(crate) fn encode_observation_record_json(
         ("summary".to_owned(), serde_json::Value::from(summary.as_str())),
         ("target_layer".to_owned(), serde_json::Value::from(target_layer.as_str())),
     ]);
-    if let Some(ReproWitness::SurvivingMutant { mutant, target_crate, .. }) = witness {
-        drop(body.insert(
-            "witness".to_owned(),
-            json!({
-                "witness_kind": "surviving_mutant",
-                "mutant": mutant.as_str(),
-                "target_crate": target_crate.as_str(),
-            }),
-        ));
+    if let Some(repro) = witness {
+        drop(body.insert("witness".to_owned(), encode_repro_witness_json(repro)));
     }
     let mut root = serde_json::Map::from_iter([
         ("format_version".to_owned(), serde_json::Value::from(FormatVersion::V1.as_inner().get())),
@@ -1249,8 +1454,8 @@ pub(crate) fn encode_observation_record_json(
                 "stratum": event.stratum().as_str(),
                 "status": event.status().as_str(),
                 "commit_oid": event.commit_oid().as_str(),
-                "affected_crates": [],
-                "linked_tags": [],
+                "affected_crates": affected_crates,
+                "linked_tags": linked_tags,
                 "causal_parents": parents,
                 "body": serde_json::Value::Object(body),
             }),
@@ -1318,6 +1523,7 @@ pub(crate) fn parse_surviving_mutant_witness_with_fallback(
     stdout: &str,
     stderr: &str,
     fallback_crate: &str,
+    artifact_digest: Option<ArtifactDigest>,
 ) -> Option<ReproWitness> {
     for line in stdout.lines().chain(stderr.lines()) {
         let trimmed = line.trim_ascii();
@@ -1331,11 +1537,7 @@ pub(crate) fn parse_surviving_mutant_witness_with_fallback(
         let target_crate = extract_mutant_crate_name_with_fallback(descriptor, fallback_crate)?;
         let clean: String = descriptor.chars().filter(|ch| !ch.is_control()).take(256).collect();
         if let Ok(mutant) = MutantSpec::try_new(clean) {
-            return Some(ReproWitness::SurvivingMutant {
-                mutant,
-                target_crate,
-                artifact_digest: None,
-            });
+            return Some(ReproWitness::SurvivingMutant { mutant, target_crate, artifact_digest });
         }
     }
     None
@@ -1345,7 +1547,252 @@ pub(crate) fn parse_surviving_mutant_witness_with_fallback(
 /// `cargo xtask dst-mutants` into a validated [`ReproWitness::SurvivingMutant`].
 #[must_use]
 pub fn parse_surviving_mutant_witness(stdout: &str, stderr: &str) -> Option<ReproWitness> {
-    parse_surviving_mutant_witness_with_fallback(stdout, stderr, "symbiote")
+    parse_surviving_mutant_witness_with_fallback(stdout, stderr, "symbiote", None)
+}
+
+/// Parse one `DST-FAILURE` diagnostic line emitted by `cargo xtask dst`
+/// (either single-seed `seed=<S> trials=<T> repeats=<BOOL>` or whole-window
+/// `start_seed=<S> seeds=<N> trials=<T>`) into a structured [`DstFailureWitness`].
+#[must_use]
+pub fn parse_dst_failure_line(line: &str) -> Option<DstFailureWitness> {
+    let rest = line.trim_ascii().strip_prefix("DST-FAILURE ")?;
+    let (header, after_replay) = rest.split_once(" replay=\"")?;
+    let (replay_raw, after_quote) = after_replay.split_once('"')?;
+    let replay = replay_raw.trim_ascii();
+    if replay.is_empty() || replay.chars().any(char::is_control) {
+        return None;
+    }
+    let error_raw = after_quote.trim_ascii_start().strip_prefix("error=")?;
+    let error: String = error_raw.chars().filter(|ch| !ch.is_control()).collect();
+    let error = error.trim_ascii().to_owned();
+    if error.is_empty() {
+        return None;
+    }
+
+    let mut track: Option<&str> = None;
+    let mut seed: Option<u64> = None;
+    let mut start_seed: Option<u64> = None;
+    let mut seeds: Option<NonZeroU32> = None;
+    let mut trials: Option<NonZeroU8> = None;
+    let mut repeats: Option<bool> = None;
+
+    for token in header.split_ascii_whitespace() {
+        let (key, val) = token.split_once('=')?;
+        match key {
+            "track" => {
+                if val.is_empty() || val.chars().any(char::is_control) {
+                    return None;
+                }
+                track = Some(val);
+            }
+            "seed" => seed = Some(val.parse::<u64>().ok()?),
+            "start_seed" => start_seed = Some(val.parse::<u64>().ok()?),
+            "seeds" => seeds = Some(val.parse::<NonZeroU32>().ok()?),
+            "trials" => trials = Some(val.parse::<NonZeroU8>().ok()?),
+            "repeats" => repeats = Some(val.parse::<bool>().ok()?),
+            _ => return None,
+        }
+    }
+
+    let scope = match (seed, start_seed, seeds, repeats) {
+        (Some(seed), None, None, Some(repeats)) => DstFailureScope::SingleSeed { seed, repeats },
+        (None, Some(start_seed), Some(seeds), None) => {
+            DstFailureScope::WholeWindow { start_seed, seeds }
+        }
+        _ => return None,
+    };
+
+    Some(DstFailureWitness {
+        track: track?.to_owned(),
+        scope,
+        trials: trials?,
+        replay: replay.to_owned(),
+        error,
+    })
+}
+
+/// Parse all distinct `DST-FAILURE` diagnostic lines from `stdout` and `stderr`
+/// (preserving encounter order, bounded by [`MAX_PARSED_DST_FAILURES`]).
+#[must_use]
+pub fn parse_dst_failure_records(stdout: &str, stderr: &str) -> Vec<DstFailureWitness> {
+    let mut parsed = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        if let Some(failure) = parse_dst_failure_line(line)
+            && !parsed.contains(&failure)
+        {
+            parsed.push(failure);
+            if parsed.len() == MAX_PARSED_DST_FAILURES {
+                break;
+            }
+        }
+    }
+    parsed
+}
+
+pub(crate) fn parse_dst_failure_witnesses_with_tag(
+    stdout: &str,
+    stderr: &str,
+    scenario_tag: &str,
+    artifact_digest: Option<&ArtifactDigest>,
+) -> Vec<ReproWitness> {
+    parse_dst_failure_records(stdout, stderr)
+        .into_iter()
+        .filter_map(|failure| {
+            failure.to_repro_witness_with_tag(scenario_tag, artifact_digest.cloned())
+        })
+        .collect()
+}
+
+/// Parse all distinct `DST-FAILURE` lines emitted by `cargo xtask dst` into
+/// validated [`ReproWitness::DstSeed`] witnesses linked to `@SIM-30`.
+#[must_use]
+pub fn parse_dst_failure_witnesses(stdout: &str, stderr: &str) -> Vec<ReproWitness> {
+    parse_dst_failure_witnesses_with_tag(stdout, stderr, WATCH_DST_FAILURE_TAG, None)
+}
+
+/// Resolve the content-addressed artifacts directory adjacent to `signal_log_path`.
+#[must_use]
+pub fn watch_artifacts_dir(signal_log_path: &Path) -> PathBuf {
+    let parent = signal_log_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join(WATCH_ARTIFACTS_DIR_NAME)
+}
+
+/// Format and bound combined pass output (`stdout` and `stderr`, falling back to
+/// `detail` when both streams are empty) to at most `max_bytes` valid UTF-8 bytes,
+/// preserving header metadata and trailing failure diagnostics.
+#[must_use]
+pub fn format_bounded_pass_output(
+    pass: WatchPassKind,
+    commit_oid: &GitOid,
+    stdout: &str,
+    stderr: &str,
+    detail: Option<&str>,
+    max_bytes: usize,
+) -> Vec<u8> {
+    let mut full = format!(
+        "=== sym watch pass output ===\npass: {}\ncommit: {}\n",
+        pass.as_str(),
+        commit_oid.as_str(),
+    );
+    if !stdout.is_empty() {
+        let _ = write!(full, "=== stdout ===\n{stdout}\n");
+    }
+    if !stderr.is_empty() {
+        let _ = write!(full, "=== stderr ===\n{stderr}\n");
+    }
+    if stdout.is_empty()
+        && stderr.is_empty()
+        && let Some(extra) = detail
+    {
+        let _ = write!(full, "=== detail ===\n{extra}\n");
+    }
+    if full.len() <= max_bytes {
+        return full.into_bytes();
+    }
+    let Some((head_budget, tail_budget)) =
+        bounded_output_split_budgets(max_bytes, WATCH_OUTPUT_TRUNCATION_MARKER.len())
+    else {
+        let tail_start = full.ceil_char_boundary(full.len() - max_bytes);
+        return full.as_bytes()[tail_start..].to_vec();
+    };
+    let head_end = full.floor_char_boundary(head_budget);
+    let tail_start = full.ceil_char_boundary(full.len() - tail_budget);
+    let mut bounded = String::with_capacity(
+        head_end + WATCH_OUTPUT_TRUNCATION_MARKER.len() + (full.len() - tail_start),
+    );
+    bounded.push_str(&full[..head_end]);
+    bounded.push_str(WATCH_OUTPUT_TRUNCATION_MARKER);
+    bounded.push_str(&full[tail_start..]);
+    bounded.into_bytes()
+}
+
+pub(crate) fn write_artifact_bytes(
+    writer: &mut dyn io::Write,
+    bytes: &[u8],
+) -> Result<(), AppError> {
+    writer.write_all(bytes).map_err(|err| AppError::Io {
+        operation: "write watch artifact temp file",
+        detail: err.to_string(),
+    })
+}
+
+pub(crate) fn write_artifact_bytes_file(file: &mut File, bytes: &[u8]) -> Result<(), AppError> {
+    write_artifact_bytes(file, bytes)
+}
+
+pub(crate) fn persist_pass_output_artifact_with_io(
+    signal_log_path: &Path,
+    temp_id: &dyn TempIdPort,
+    bytes: &[u8],
+    max_bytes: usize,
+    digester: fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
+    write_fn: fn(&mut File, &[u8]) -> Result<(), AppError>,
+    sync_fn: fn(&File) -> io::Result<()>,
+) -> Result<ArtifactDigest, AppError> {
+    if bytes.len() > max_bytes {
+        return Err(AppError::Io {
+            operation: "persist watch pass output artifact",
+            detail: format!("pass output size {} exceeds maximum {max_bytes} bytes", bytes.len()),
+        });
+    }
+    let digest = digester(bytes).map_err(|err| AppError::InvalidConfig {
+        field: "watch_artifact_digest",
+        detail: err.to_string(),
+    })?;
+    let artifacts_dir = watch_artifacts_dir(signal_log_path);
+    create_dir_checked(&artifacts_dir, "create watch artifacts directory")?;
+    let file_name = digest.storage_file_name();
+    let final_path = artifacts_dir.join(&file_name);
+    if final_path.is_file() {
+        return Ok(digest);
+    }
+    let tmp_name = format!(".{file_name}-{}-{}.tmp", temp_id.owner_id().get(), temp_id.next_seq());
+    let tmp_path = artifacts_dir.join(tmp_name);
+    let write_res = (|| -> Result<(), AppError> {
+        let mut file =
+            OpenOptions::new().create_new(true).write(true).open(&tmp_path).map_err(|err| {
+                AppError::Io {
+                    operation: "create watch artifact temp file",
+                    detail: err.to_string(),
+                }
+            })?;
+        write_fn(&mut file, bytes)?;
+        sync_fn(&file).map_err(|err| AppError::Io {
+            operation: "sync watch artifact temp file",
+            detail: err.to_string(),
+        })
+    })();
+    if let Err(err) = write_res {
+        drop(fs::remove_file(&tmp_path));
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        drop(fs::remove_file(&tmp_path));
+        return Err(AppError::Io {
+            operation: "publish watch artifact file",
+            detail: err.to_string(),
+        });
+    }
+    Ok(digest)
+}
+
+pub(crate) fn persist_pass_output_artifact(
+    signal_log_path: &Path,
+    temp_id: &dyn TempIdPort,
+    bytes: &[u8],
+) -> Result<ArtifactDigest, AppError> {
+    persist_pass_output_artifact_with_io(
+        signal_log_path,
+        temp_id,
+        bytes,
+        MAX_WATCH_PASS_OUTPUT_BYTES,
+        ArtifactDigest::sha256_from_bytes,
+        write_artifact_bytes_file,
+        sync_data,
+    )
 }
 
 pub(crate) fn rehydrate_commit_states(
@@ -1744,7 +2191,7 @@ fn pass_command_args(
     }
 }
 
-fn format_pass_summary(
+pub(crate) fn format_pass_summary(
     pass: WatchPassKind,
     outcome: WatchPassOutcome,
     commit_oid: &GitOid,
@@ -1754,13 +2201,24 @@ fn format_pass_summary(
     let mut summary =
         format!("sym watch {} {} on commit {}", pass.as_str(), outcome.as_str(), short_oid);
     if let Some(extra) = detail {
-        let single_line: String = extra.chars().filter(|ch| !ch.is_control()).take(200).collect();
+        let single_line: String = extra.chars().filter(|ch| !ch.is_control()).collect();
         let trimmed = single_line.trim_ascii();
         if !trimmed.is_empty() {
-            let _ = write!(summary, ": {trimmed}");
+            let max_detail_bytes = MAX_SIGNAL_SUMMARY_BYTES.saturating_sub(summary.len() + 2);
+            let cut = trimmed.floor_char_boundary(max_detail_bytes.min(trimmed.len()));
+            let bounded = trimmed[..cut].trim_ascii_end();
+            let _ = write!(summary, ": {bounded}");
         }
     }
     summary
+}
+
+struct PassRunOutput {
+    outcome: WatchPassOutcome,
+    elapsed_ms: u64,
+    stdout: String,
+    stderr: String,
+    detail: Option<String>,
 }
 
 #[expect(
@@ -1778,7 +2236,7 @@ fn run_verification_pass(
     options: &WatchOptions,
     effective_budget_ms: u64,
     interrupt: &AtomicBool,
-) -> (WatchPassOutcome, u64, String, Option<String>) {
+) -> PassRunOutput {
     let spec = CommandSpec {
         program: cargo_program.clone(),
         args: pass_command_args(pass, commit_oid, start_seed, options.dst_seeds),
@@ -1798,32 +2256,33 @@ fn run_verification_pass(
     );
     let elapsed_ms = clock.now().saturating_duration_since(started);
 
-    let (outcome, stdout, detail) = match run_result {
-        Ok(None) => (WatchPassOutcome::Preempted, String::new(), None),
+    let (outcome, stdout, stderr, detail) = match run_result {
+        Ok(None) => (WatchPassOutcome::Preempted, String::new(), String::new(), None),
         Ok(Some(output)) if output.exit.is_success() => {
-            (WatchPassOutcome::Passed, output.stdout, None)
+            (WatchPassOutcome::Passed, output.stdout, output.stderr, None)
         }
         Ok(Some(output)) => {
             let excerpt = if output.stderr.trim_ascii().is_empty() {
                 format!("exited with {}", output.exit)
             } else {
-                output.stderr
+                output.stderr.clone()
             };
-            (WatchPassOutcome::Failed, output.stdout, Some(excerpt))
+            (WatchPassOutcome::Failed, output.stdout, output.stderr, Some(excerpt))
         }
         Err(failure) => match failure {
             ProcessFailure::Terminal(ProcessError::TimedOut { timeout })
             | ProcessFailure::Unconfirmed { error: ProcessError::TimedOut { timeout }, .. } => (
                 WatchPassOutcome::TimedOut,
                 String::new(),
+                String::new(),
                 Some(format!("exceeded pass budget of {}s", timeout.as_u16())),
             ),
             ProcessFailure::Terminal(err) | ProcessFailure::Unconfirmed { error: err, .. } => {
-                (WatchPassOutcome::Failed, String::new(), Some(err.to_string()))
+                (WatchPassOutcome::Failed, String::new(), String::new(), Some(err.to_string()))
             }
         },
     };
-    (outcome, elapsed_ms, stdout, detail)
+    PassRunOutput { outcome, elapsed_ms, stdout, stderr, detail }
 }
 
 #[expect(
@@ -1838,6 +2297,7 @@ pub(crate) fn emit_signal_record_from_parts(
     status: ClaimStatus,
     summary_raw: String,
     parent_ids: Vec<EventId>,
+    linked_tag_ids: Vec<RequirementTag>,
     witness: Option<&ReproWitness>,
     seed_window: Option<SeedWindow>,
     coverage_reading: Option<DstCovReading>,
@@ -1845,6 +2305,7 @@ pub(crate) fn emit_signal_record_from_parts(
     let event_id = next_watch_event_id(*last_seq)?;
     let summary = parse_signal_summary(summary_raw)?;
     let causal_parents = build_causal_parents(parent_ids)?;
+    let linked_tags = build_linked_tags(linked_tag_ids)?;
     let target_layer = pass.prevention_layer();
     let event = parse_signal_event_params(SignalEventParams {
         format_version: FormatVersion::V1,
@@ -1853,7 +2314,7 @@ pub(crate) fn emit_signal_record_from_parts(
         status,
         commit_oid: commit_oid.clone(),
         affected_crates: AffectedCrates::empty(),
-        linked_tags: LinkedTags::empty(),
+        linked_tags,
         causal_parents,
         body: SignalBody::Observation(ObservationPayload {
             summary: summary.clone(),
@@ -1877,7 +2338,7 @@ pub(crate) fn emit_signal_record_from_parts(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single internal helper emitting one watch pass signal with optional witness, seed window, and coverage reading"
+    reason = "single internal helper emitting one watch pass signal with optional witness, linked tags, seed window, and coverage reading"
 )]
 fn emit_pass_signal(
     signal_log_path: &Path,
@@ -1887,6 +2348,7 @@ fn emit_pass_signal(
     outcome: WatchPassOutcome,
     detail: Option<&str>,
     causal_parent: Option<EventId>,
+    linked_tags: Vec<RequirementTag>,
     witness: Option<&ReproWitness>,
     seed_window: Option<SeedWindow>,
     coverage_reading: Option<DstCovReading>,
@@ -1900,6 +2362,7 @@ fn emit_pass_signal(
         ClaimStatus::Observed,
         summary_raw,
         causal_parent.into_iter().collect(),
+        linked_tags,
         witness,
         seed_window,
         coverage_reading,
@@ -1942,21 +2405,44 @@ pub(crate) fn plan_cycle_passes(
     planned
 }
 
-struct PassArtifacts {
-    detail: Option<String>,
-    persisted_window: Option<SeedWindow>,
-    persisted_cov_reading: Option<DstCovReading>,
-    witness: Option<ReproWitness>,
-    plateau_detected: bool,
-    surviving_mutant_detected: bool,
+pub(crate) struct PlannedPassSignal {
+    pub(crate) detail: Option<String>,
+    pub(crate) witness: Option<ReproWitness>,
+    pub(crate) linked_tags: Vec<RequirementTag>,
 }
 
-fn collect_pass_artifacts(
+pub(crate) struct PassArtifacts {
+    pub(crate) signals: Vec<PlannedPassSignal>,
+    pub(crate) persisted_window: Option<SeedWindow>,
+    pub(crate) persisted_cov_reading: Option<DstCovReading>,
+    pub(crate) plateau_detected: bool,
+    pub(crate) surviving_mutant_detected: bool,
+}
+
+fn format_failure_detail_with_artifact(
+    detail: Option<String>,
+    artifact_digest: Option<&ArtifactDigest>,
+) -> Option<String> {
+    match (artifact_digest, detail) {
+        (Some(digest), Some(extra)) => Some(format!("artifact={} {extra}", digest.as_str())),
+        (Some(digest), None) => Some(format!("artifact={}", digest.as_str())),
+        (None, extra) => extra,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure internal helper assembling pass signals, witnesses, and cursor updates without performing filesystem I/O"
+)]
+pub(crate) fn collect_pass_artifacts_with_tag(
     pass: WatchPassKind,
     outcome: WatchPassOutcome,
     active_window: Option<SeedWindow>,
     stdout: &str,
+    stderr: &str,
     mut detail: Option<String>,
+    artifact_digest: Option<&ArtifactDigest>,
+    dst_failure_tag: &str,
     commit_state: &mut CommitExplorationState,
 ) -> PassArtifacts {
     let persisted_window = if pass == WatchPassKind::DstSweep && outcome.advances_seed_cursor() {
@@ -1992,17 +2478,67 @@ fn collect_pass_artifacts(
         commit_state.last_cov_reading = Some(reading);
         persisted_cov_reading = Some(reading);
     }
+
+    if pass == WatchPassKind::DstSweep && outcome == WatchPassOutcome::Failed {
+        let failures = parse_dst_failure_records(stdout, stderr);
+        if !failures.is_empty()
+            && let Ok(tag) = RequirementTag::parse(dst_failure_tag)
+        {
+            let signals = failures
+                .into_iter()
+                .map(|failure| PlannedPassSignal {
+                    detail: Some(failure.format_summary_detail(artifact_digest)),
+                    witness: Some(ReproWitness::DstSeed {
+                        seed: failure.seed(),
+                        scenario: tag.clone(),
+                        artifact_digest: artifact_digest.cloned(),
+                    }),
+                    linked_tags: vec![tag.clone()],
+                })
+                .collect();
+            return PassArtifacts {
+                signals,
+                persisted_window,
+                persisted_cov_reading,
+                plateau_detected,
+                surviving_mutant_detected: false,
+            };
+        }
+    }
+
+    let mut surviving_mutant_detected = false;
     let witness = if pass == WatchPassKind::DstMutantsProbe && outcome == WatchPassOutcome::Failed {
-        parse_surviving_mutant_witness(stdout, detail.as_deref().unwrap_or(""))
+        if let Some(mutant) = parse_surviving_mutant_witness_with_fallback(
+            stdout,
+            stderr,
+            "symbiote",
+            artifact_digest.cloned(),
+        ) {
+            surviving_mutant_detected = true;
+            Some(mutant)
+        } else {
+            artifact_digest.cloned().map(|digest| ReproWitness::ArtifactEvidence { digest })
+        }
+    } else if outcome == WatchPassOutcome::Failed {
+        artifact_digest.cloned().map(|digest| ReproWitness::ArtifactEvidence { digest })
     } else {
         None
     };
-    let surviving_mutant_detected = witness.is_some();
+
+    let formatted_detail = if outcome == WatchPassOutcome::Failed {
+        format_failure_detail_with_artifact(detail, artifact_digest)
+    } else {
+        detail
+    };
+
     PassArtifacts {
-        detail,
+        signals: vec![PlannedPassSignal {
+            detail: formatted_detail,
+            witness,
+            linked_tags: Vec::new(),
+        }],
         persisted_window,
         persisted_cov_reading,
-        witness,
         plateau_detected,
         surviving_mutant_detected,
     }
@@ -2031,6 +2567,7 @@ fn record_cycle_budget_timeout(
         WatchPassOutcome::TimedOut,
         Some(&detail),
         prior_pass_event,
+        Vec::new(),
         None,
         None,
         None,
@@ -2055,43 +2592,71 @@ fn record_cycle_budget_timeout(
 )]
 fn finalize_executed_pass(
     log_path: &Path,
+    temp_id: &dyn TempIdPort,
     last_seq: &mut u64,
     commit_oid: &GitOid,
     pass: WatchPassKind,
-    outcome: WatchPassOutcome,
-    elapsed_ms: u64,
+    run_output: PassRunOutput,
     active_window: Option<SeedWindow>,
-    stdout: &str,
-    detail: Option<String>,
     prior_pass_event: &mut Option<EventId>,
     commit_state: &mut CommitExplorationState,
     out: &mut CommitPassesOutcome,
 ) -> Result<(), AppError> {
+    let outcome = run_output.outcome;
     let mut persisted_window = None;
     let event_id = if outcome.emits_signal() {
-        let artifacts =
-            collect_pass_artifacts(pass, outcome, active_window, stdout, detail, commit_state);
+        let artifact_digest = if outcome == WatchPassOutcome::Failed {
+            let bounded = format_bounded_pass_output(
+                pass,
+                commit_oid,
+                &run_output.stdout,
+                &run_output.stderr,
+                run_output.detail.as_deref(),
+                MAX_WATCH_PASS_OUTPUT_BYTES,
+            );
+            Some(persist_pass_output_artifact(log_path, temp_id, &bounded)?)
+        } else {
+            None
+        };
+        let artifacts = collect_pass_artifacts_with_tag(
+            pass,
+            outcome,
+            active_window,
+            &run_output.stdout,
+            &run_output.stderr,
+            run_output.detail,
+            artifact_digest.as_ref(),
+            WATCH_DST_FAILURE_TAG,
+            commit_state,
+        );
         persisted_window = artifacts.persisted_window;
         out.coverage_plateaus_detected =
             out.coverage_plateaus_detected.saturating_add(u32::from(artifacts.plateau_detected));
         out.surviving_mutants_detected = out
             .surviving_mutants_detected
             .saturating_add(u32::from(artifacts.surviving_mutant_detected));
-        let id = emit_pass_signal(
-            log_path,
-            last_seq,
-            commit_oid,
-            pass,
-            outcome,
-            artifacts.detail.as_deref(),
-            *prior_pass_event,
-            artifacts.witness.as_ref(),
-            persisted_window,
-            artifacts.persisted_cov_reading,
-        )?;
-        out.emitted = out.emitted.saturating_add(1);
-        *prior_pass_event = Some(id);
-        commit_state.last_event_id = Some(id);
+        let mut last_emitted_id = None;
+        for (sig_idx, sig) in artifacts.signals.into_iter().enumerate() {
+            let window_for_sig = if sig_idx == 0 { persisted_window } else { None };
+            let cov_for_sig = if sig_idx == 0 { artifacts.persisted_cov_reading } else { None };
+            let id = emit_pass_signal(
+                log_path,
+                last_seq,
+                commit_oid,
+                pass,
+                outcome,
+                sig.detail.as_deref(),
+                *prior_pass_event,
+                sig.linked_tags,
+                sig.witness.as_ref(),
+                window_for_sig,
+                cov_for_sig,
+            )?;
+            out.emitted = out.emitted.saturating_add(1);
+            *prior_pass_event = Some(id);
+            commit_state.last_event_id = Some(id);
+            last_emitted_id = Some(id);
+        }
         if pass == WatchPassKind::StaticVerify {
             commit_state.static_verified = true;
         }
@@ -2100,7 +2665,7 @@ fn finalize_executed_pass(
             commit_state.completed_windows = commit_state.completed_windows.saturating_add(1);
             out.seed_windows_executed = out.seed_windows_executed.saturating_add(1);
         }
-        Some(id)
+        last_emitted_id
     } else {
         out.completed = false;
         None
@@ -2110,7 +2675,7 @@ fn finalize_executed_pass(
         commit_oid: commit_oid.clone(),
         pass,
         outcome,
-        elapsed_ms,
+        elapsed_ms: run_output.elapsed_ms,
         event_id,
         seed_window: persisted_window,
     });
@@ -2124,6 +2689,7 @@ fn finalize_executed_pass(
 fn run_commit_passes(
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
     cargo_program: &ProgramName,
     active: &ActiveScratchWorktree,
     commit_oid: &GitOid,
@@ -2197,7 +2763,7 @@ fn run_commit_passes(
         let active_window = (pass == WatchPassKind::DstSweep)
             .then(|| SeedWindow::try_new(commit_state.next_seed, options.dst_seeds))
             .flatten();
-        let (outcome, elapsed_ms, stdout, detail) = run_verification_pass(
+        let run_output = run_verification_pass(
             runner,
             clock,
             cargo_program,
@@ -2209,22 +2775,21 @@ fn run_commit_passes(
             effective_budget_ms,
             interrupt,
         );
+        let emits_signal = run_output.outcome.emits_signal();
 
         finalize_executed_pass(
             log_path,
+            temp_id,
             last_seq,
             commit_oid,
             pass,
-            outcome,
-            elapsed_ms,
+            run_output,
             active_window,
-            &stdout,
-            detail,
             &mut prior_pass_event,
             commit_state,
             &mut out,
         )?;
-        if !outcome.emits_signal() {
+        if !emits_signal {
             break;
         }
     }
@@ -2286,6 +2851,7 @@ fn evaluate_pinned_commit(
     let eval_result = run_commit_passes(
         runner,
         clock,
+        temp_id,
         cargo_program,
         &active,
         commit_oid,

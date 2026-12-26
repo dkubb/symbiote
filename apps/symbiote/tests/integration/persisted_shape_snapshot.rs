@@ -777,6 +777,12 @@ fn watch_continuous_v1_golden_fixtures_match_canonical_formatter_and_signal_log_
         .ok()?;
         assert_eq!(cont_records.len(), 6);
         assert_eq!(cont_log.len(), 6);
+        let (dst_fail_records, dst_fail_log) = symbiote::parse_and_replay_signal_log(include_str!(
+            "../fixtures/watch_dst_failure_witness_v1.jsonl"
+        ))
+        .ok()?;
+        assert_eq!(dst_fail_records.len(), 3);
+        assert_eq!(dst_fail_log.len(), 3);
         Some(())
     })();
     assert_eq!(checked, Some(()));
