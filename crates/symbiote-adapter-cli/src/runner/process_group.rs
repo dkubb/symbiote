@@ -68,6 +68,29 @@ pub enum GroupProbeStatus {
     RestrictedVisibility,
 }
 
+/// Closed outcome of inspecting a Linux `/proc/<pid>/status` file for waitable
+/// zombie state.
+///
+/// Separates a process reaped between `open` and `read` (where Linux
+/// `fs/proc/array.c` prints `Threads: 0`) from live processes, waitable
+/// single-thread zombies, and malformed `/proc` text.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProcStatusZombieProbe {
+    /// Process still has at least one live thread or is not in a zombie/dead state.
+    #[verin(wire = "alive")]
+    Alive,
+    /// Process is a single-thread `Z` (zombie) or `X` (dead) process ready to be reaped.
+    #[verin(wire = "waitable_zombie")]
+    WaitableZombie,
+    /// Process was reaped between `open` and `read` (`Threads: 0`).
+    #[verin(wire = "gone")]
+    Gone,
+    /// `/proc/<pid>/status` text was missing required fields or malformed.
+    #[verin(wire = "malformed")]
+    Malformed,
+}
+
 /// Non-destructive leader process poll state reported by [`super::ManagedChildPort::poll_leader_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LeaderPollStatus {
@@ -196,6 +219,170 @@ verin::verus! {
                 && status.spec_requires_post_reap_absence_probe()),
     {
     }
+
+    /// Closed outcome of reading a process group identifier from Linux `/proc/<pid>/stat`.
+    ///
+    /// Separates a process reaped between `open` and `read` (where Linux
+    /// `fs/proc/array.c` prints `pgid = -1`) from malformed `/proc` text so group
+    /// scans pass over ended processes while still failing closed on corrupt files.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ProcStatPgid {
+        /// Parsed non-negative process group identifier (`0` for kernel threads,
+        /// positive for user processes).
+        Group(u32),
+        /// Process was reaped between `open` and `read` (`pgid == -1`).
+        Gone,
+        /// `/proc/<pid>/stat` text was malformed or truncated.
+        Malformed,
+    }
+
+    impl ProcStatPgid {
+        /// Spec predicate for [`Self::belongs_to_group`].
+        pub open spec fn spec_belongs_to_group(self, pgid: PosixPid) -> bool {
+            match self {
+                ProcStatPgid::Group(raw) => raw == pgid@,
+                ProcStatPgid::Gone | ProcStatPgid::Malformed => false,
+            }
+        }
+
+        /// Spec predicate for [`Self::can_skip_in_group_scan`].
+        pub open spec fn spec_can_skip_in_group_scan(self, pgid: PosixPid) -> bool {
+            match self {
+                ProcStatPgid::Group(raw) => raw != pgid@,
+                ProcStatPgid::Gone => true,
+                ProcStatPgid::Malformed => false,
+            }
+        }
+
+        /// Spec predicate for [`Self::is_malformed`].
+        pub open spec fn spec_is_malformed(self) -> bool {
+            self is Malformed
+        }
+
+        /// Return `true` if and only if the parsed process belongs to `pgid`.
+        #[inline]
+        #[must_use]
+        pub const fn belongs_to_group(self, pgid: PosixPid) -> (out: bool)
+            ensures
+                out == self.spec_belongs_to_group(pgid),
+        {
+            match self {
+                Self::Group(raw) => raw == pgid.as_u32(),
+                Self::Gone | Self::Malformed => false,
+            }
+        }
+
+        /// Return `true` when a process-group scan for `pgid` can pass over
+        /// this entry (another group, kernel thread `0`, or a reaped `-1`
+        /// process).
+        #[inline]
+        #[must_use]
+        pub const fn can_skip_in_group_scan(self, pgid: PosixPid) -> (out: bool)
+            ensures
+                out == self.spec_can_skip_in_group_scan(pgid),
+        {
+            match self {
+                Self::Group(raw) => raw != pgid.as_u32(),
+                Self::Gone => true,
+                Self::Malformed => false,
+            }
+        }
+
+        /// Return `true` if and only if `/proc/<pid>/stat` text was malformed.
+        #[inline]
+        #[must_use]
+        pub const fn is_malformed(self) -> (out: bool)
+            ensures
+                out == self.spec_is_malformed(),
+        {
+            matches!(self, Self::Malformed)
+        }
+    }
+
+    /// Formal proof that every [`ProcStatPgid`] outcome for a valid [`PosixPid`]
+    /// falls into exactly one group-scan disposition, that reaped (`Gone`) and
+    /// kernel-thread (`Group(0)`) entries are safely skipped, and that `Gone`
+    /// is never classified as malformed.
+    pub proof fn lemma_proc_stat_pgid_partition(outcome: ProcStatPgid, tracked pgid: PosixPid)
+        ensures
+            (outcome.spec_belongs_to_group(pgid)
+                || outcome.spec_can_skip_in_group_scan(pgid)
+                || outcome.spec_is_malformed()),
+            !(outcome.spec_belongs_to_group(pgid) && outcome.spec_can_skip_in_group_scan(pgid)),
+            !(outcome.spec_belongs_to_group(pgid) && outcome.spec_is_malformed()),
+            !(outcome.spec_can_skip_in_group_scan(pgid) && outcome.spec_is_malformed()),
+            ProcStatPgid::Gone.spec_can_skip_in_group_scan(pgid),
+            !ProcStatPgid::Gone.spec_is_malformed(),
+            !ProcStatPgid::Group(0).spec_belongs_to_group(pgid),
+            ProcStatPgid::Group(0).spec_can_skip_in_group_scan(pgid),
+    {
+        vstd::prelude::use_type_invariant(&pgid);
+    }
+
+    impl ProcStatusZombieProbe {
+        /// Spec predicate for [`Self::allows_group_scan_continue`].
+        pub open spec fn spec_allows_group_scan_continue(self) -> bool {
+            self == ProcStatusZombieProbe::WaitableZombie || self == ProcStatusZombieProbe::Gone
+        }
+
+        /// Spec predicate for [`Self::has_live_member`].
+        pub open spec fn spec_has_live_member(self) -> bool {
+            self == ProcStatusZombieProbe::Alive
+        }
+
+        /// Spec predicate for [`Self::is_malformed`].
+        pub open spec fn spec_is_malformed(self) -> bool {
+            self == ProcStatusZombieProbe::Malformed
+        }
+
+        /// Return `true` when a process-group stop scan can pass over this
+        /// entry (a waitable single-thread zombie or a process reaped with
+        /// `Threads: 0`).
+        #[inline]
+        #[must_use]
+        pub const fn allows_group_scan_continue(self) -> (out: bool)
+            ensures
+                out == self.spec_allows_group_scan_continue(),
+        {
+            matches!(self, Self::WaitableZombie | Self::Gone)
+        }
+
+        /// Return `true` if and only if the status indicates a live process.
+        #[inline]
+        #[must_use]
+        pub const fn has_live_member(self) -> (out: bool)
+            ensures
+                out == self.spec_has_live_member(),
+        {
+            matches!(self, Self::Alive)
+        }
+
+        /// Return `true` if and only if `/proc/<pid>/status` text was malformed.
+        #[inline]
+        #[must_use]
+        pub const fn is_malformed(self) -> (out: bool)
+            ensures
+                out == self.spec_is_malformed(),
+        {
+            matches!(self, Self::Malformed)
+        }
+    }
+
+    /// Formal proof that every [`ProcStatusZombieProbe`] outcome falls into
+    /// exactly one group-scan disposition: continue (`WaitableZombie` or
+    /// `Gone`), report a live member (`Alive`), or fail closed (`Malformed`).
+    pub proof fn lemma_proc_status_zombie_probe_partition(probe: ProcStatusZombieProbe)
+        ensures
+            (probe.spec_allows_group_scan_continue()
+                || probe.spec_has_live_member()
+                || probe.spec_is_malformed()),
+            !(probe.spec_allows_group_scan_continue() && probe.spec_has_live_member()),
+            !(probe.spec_allows_group_scan_continue() && probe.spec_is_malformed()),
+            !(probe.spec_has_live_member() && probe.spec_is_malformed()),
+            ProcStatusZombieProbe::Gone.spec_allows_group_scan_continue(),
+            !ProcStatusZombieProbe::Gone.spec_is_malformed(),
+    {
+    }
 }
 
 #[cfg(unix)]
@@ -301,14 +488,31 @@ pub(super) fn process_group_has_only_zombies(leader_pid: PosixPid) -> io::Result
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn parse_proc_stat_pgid(stat: &[u8]) -> Option<u32> {
-    let close_paren = stat.iter().rposition(|&byte| byte == b')')?;
+pub(super) fn parse_proc_stat_pgid(stat: &[u8]) -> ProcStatPgid {
+    let Some(close_paren) = stat.iter().rposition(|&byte| byte == b')') else {
+        return ProcStatPgid::Malformed;
+    };
     let (_, after_comm_bytes) = stat.split_at(close_paren + 1);
-    let after_comm = core::str::from_utf8(after_comm_bytes).ok()?;
+    let Ok(after_comm) = core::str::from_utf8(after_comm_bytes) else {
+        return ProcStatPgid::Malformed;
+    };
     let mut fields = after_comm.split_whitespace();
-    let _state = fields.next()?;
-    let _ppid = fields.next()?;
-    fields.next()?.parse::<u32>().ok()
+    let Some(_state) = fields.next() else {
+        return ProcStatPgid::Malformed;
+    };
+    let Some(_ppid) = fields.next() else {
+        return ProcStatPgid::Malformed;
+    };
+    let Some(raw_pgid) = fields.next() else {
+        return ProcStatPgid::Malformed;
+    };
+    if raw_pgid == "-1" {
+        return ProcStatPgid::Gone;
+    }
+    match raw_pgid.parse::<u32>() {
+        Ok(pgid) => ProcStatPgid::Group(pgid),
+        Err(_) => ProcStatPgid::Malformed,
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -433,7 +637,6 @@ pub(super) fn probe_linux_process_group_stopped_in(
         &std::path::Path,
     ) -> io::Result<Vec<io::Result<std::ffi::OsString>>>,
 ) -> io::Result<GroupProbeStatus> {
-    let raw_pgid = pgid.as_u32();
     if is_absent()? {
         return Ok(GroupProbeStatus::NoLiveMembers);
     }
@@ -455,10 +658,11 @@ pub(super) fn probe_linux_process_group_stopped_in(
             Err(err) if is_proc_vanished_error(&err) => continue,
             Err(err) => return Err(err),
         };
-        let Some(group_id) = parse_proc_stat_pgid(&stat) else {
+        let stat_pgid = parse_proc_stat_pgid(&stat);
+        if stat_pgid.is_malformed() {
             return Err(io::Error::other("malformed /proc stat during group inspection"));
-        };
-        if group_id != raw_pgid {
+        }
+        if stat_pgid.can_skip_in_group_scan(pgid) {
             continue;
         }
         let status_bytes = match std::fs::read(pid_dir.join("status")) {
@@ -467,13 +671,14 @@ pub(super) fn probe_linux_process_group_stopped_in(
             Err(err) => return Err(err),
         };
         let status = String::from_utf8_lossy(&status_bytes);
-        match parse_proc_status_is_waitable_zombie(&status) {
-            Some(true) => {}
-            Some(false) => return Ok(GroupProbeStatus::LiveMembersRemain),
-            None => {
-                return Err(io::Error::other("malformed /proc status during group inspection"));
-            }
+        let probe = parse_proc_status_is_waitable_zombie(&status);
+        if probe.allows_group_scan_continue() {
+            continue;
         }
+        if probe.has_live_member() {
+            return Ok(GroupProbeStatus::LiveMembersRemain);
+        }
+        return Err(io::Error::other("malformed /proc status during group inspection"));
     }
     Ok(GroupProbeStatus::NoLiveMembers)
 }
@@ -522,19 +727,27 @@ pub(super) fn parse_ps_leader_is_zombie(stdout: &str) -> Option<bool> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn parse_proc_status_is_waitable_zombie(status: &str) -> Option<bool> {
+pub(super) fn parse_proc_status_is_waitable_zombie(status: &str) -> ProcStatusZombieProbe {
     let mut state_char: Option<char> = None;
     let mut thread_count: Option<u32> = None;
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("State:") {
             state_char = rest.trim().chars().next();
         } else if let Some(rest) = line.strip_prefix("Threads:") {
-            thread_count = rest.trim().parse::<u32>().ok().filter(|&count| count > 0);
+            thread_count = rest.trim().parse::<u32>().ok();
         }
     }
-    let state = state_char?;
-    let threads = thread_count?;
-    Some((state == 'Z' || state == 'X') && threads == 1)
+    let (Some(state), Some(threads)) = (state_char, thread_count) else {
+        return ProcStatusZombieProbe::Malformed;
+    };
+    if threads == 0 {
+        return ProcStatusZombieProbe::Gone;
+    }
+    if (state == 'Z' || state == 'X') && threads == 1 {
+        ProcStatusZombieProbe::WaitableZombie
+    } else {
+        ProcStatusZombieProbe::Alive
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -564,8 +777,17 @@ pub(super) fn probe_linux_leader_is_zombie_in(
     let raw_pid = pid.as_u32();
     if let Ok(status_bytes) = std::fs::read(proc_root.join(raw_pid.to_string()).join("status")) {
         let status = String::from_utf8_lossy(&status_bytes);
-        return parse_proc_status_is_waitable_zombie(&status)
-            .ok_or_else(|| io::Error::other("failed to parse /proc child process status"));
+        return match parse_proc_status_is_waitable_zombie(&status) {
+            ProcStatusZombieProbe::WaitableZombie => Ok(true),
+            ProcStatusZombieProbe::Alive => Ok(false),
+            ProcStatusZombieProbe::Gone => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "child process vanished while reading /proc status",
+            )),
+            ProcStatusZombieProbe::Malformed => {
+                Err(io::Error::other("failed to parse /proc child process status"))
+            }
+        };
     }
     let pid_arg = raw_pid.to_string();
     let output = ask_ps(&pid_arg)?;

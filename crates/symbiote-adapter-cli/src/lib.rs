@@ -33,6 +33,13 @@
 //!   `UnverifiedProcessGroupOnly`, or `EscapeDetected`) recording whether a
 //!   child's `setsid()` descendants were contained, unverified under
 //!   process-group isolation, or observed escaping.
+//! - [`ProcStatPgid`]: Closed Linux `/proc/<pid>/stat` process-group read
+//!   outcome (`Group(u32)`, `Gone`, or `Malformed`) separating reaped processes
+//!   (`pgid == -1`) from corrupt `/proc` files.
+//! - [`ProcStatusZombieProbe`]: Closed Linux `/proc/<pid>/status` probe
+//!   outcome (`Alive`, `WaitableZombie`, `Gone`, or `Malformed`) separating
+//!   reaped processes (`Threads: 0`) from live processes, waitable zombies,
+//!   and corrupt `/proc` files.
 
 #![forbid(unsafe_code)]
 
@@ -94,11 +101,11 @@ pub use crate::runner::{
     LeaderPollStatus, LivenessPolicy, LivenessState, LivenessTimeoutSecs, MAX_CLI_TIMEOUT_SECS,
     MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_LIVENESS_TIMEOUT_SECS, MAX_POSIX_PID,
     MAX_PROCESS_OUTPUT_BYTES, ManagedChildPort, NonZeroExitCode, OsManagedChild, OsProcessControl,
-    PosixPid, PosixPidError, ProcessControlPort, ProcessError, ProcessExit, ProcessFailure,
-    ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, ProgramNameError,
-    SessionEscapeStatus, SharedProcessRunner, SpawnedProcess, StdProcessRunner, StdSpawnedProcess,
-    StdinDeliveryState, TerminationProofBasis, ThreadedProcessHandle, ThreadedProcessSpawner,
-    WorkingDir, ZeroExitCodeError,
+    PosixPid, PosixPidError, ProcStatPgid, ProcStatusZombieProbe, ProcessControlPort, ProcessError,
+    ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus,
+    ProgramName, ProgramNameError, SessionEscapeStatus, SharedProcessRunner, SpawnedProcess,
+    StdProcessRunner, StdSpawnedProcess, StdinDeliveryState, TerminationProofBasis,
+    ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir, ZeroExitCodeError,
 };
 pub use crate::unwinding::without_unwinding;
 pub use crate::worker::{
