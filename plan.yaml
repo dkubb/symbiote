@@ -55,6 +55,25 @@ tasks:
   evidence: 4913e243266ed8f2a78d85c1313624d5233a77cc
   git_base_revision: ecb6f1dc5eb05d8a751ec32b49909c72d3b669f4
   git_head_revision: 4913e243266ed8f2a78d85c1313624d5233a77cc
+- id: T-BUG-DST-SEED-WINDOW-IGNORED
+  title: Fix cargo xtask dst seed windows never reaching the simulator
+  description: 'Maturity: publishable. cargo xtask dst passes --start-seed, --seeds, --trials and --profile to symbiote-sim only as SYMBIOTE_DST_* environment variables, and no code in crates/ or apps/ reads them, so every sweep runs the same hard-coded seeds and sym watch --continuous records seed windows as covered that were never run. Evidence on c6fe0255b: with an assertion planted in DemoScenario that fails on seeds 5000..5025, sym dst --start-seed 5000 --seeds 1 panics, while cargo xtask dst --profile bounded --start-seed 5000 --seeds 25 reports 496 passed. (1) Parse the four variables once into a typed, bounded seed window in symbiote-sim test code, failing closed on a missing partner, malformed, or out-of-range value; (2) add a seed-window sweep test that runs in every profile, including bounded, and drives run_continuous_sweep plus the seeded tracks it does not call over exactly the requested window and trials; (3) name the failing seed, track, and an exact replay command in the failure message; (4) make cargo xtask dst fail closed unless the run proves which window it executed, so an ignored window can never pass again; (5) prove detection with a negative control that fails when a defect is reachable only inside the requested window. Keep cargo xtask test and ci bounded. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+- id: T-ADD-DST-APP-SEED-WINDOWS
+  title: Add app crash, resume, and power-loss tracks to DST seed windows
+  description: 'Maturity: publishable. cargo xtask dst runs only symbiote-sim, while the app tracks in apps/symbiote/tests/integration/app_dst.rs use hard-coded seeds 1..=4 and an ignored 1..=24 sweep, so no command explores new seeds of run-plan, status, reconcile, and resume. (1) Drive run_app_crash_and_resume_seed and run_app_power_loss_seed from the shared seed window; (2) include the app tracks in cargo xtask dst with the same window receipt and replay command; (3) report throughput per track so slow tracks do not starve fast ones. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-DST-SEED-WINDOW-IGNORED
+- id: T-ADD-DST-HUNT-BRANCH-TRACKS
+  title: Add the remaining DST hunt tracks and oracles to symbiote-sim
+  description: 'Maturity: publishable. Reference-only source: local branch dkubb/add/dst-hunt-claude at 49154cf93. Compare its simulator tracks with main by behavior, not by name (about 30 public track functions exist only there, including real OS processes, log creation, liveness, mixed and noisy reports, runner contract, responses stream, ENOSPC, extra arguments, cgroup teardown, and app damage), then: (1) record for each track whether main already covers it, with the DST coverage or mutation evidence; (2) reimplement each missing track on main in its own atomic commit with an independent oracle and a negative control; (3) register it with the shared seed window. Split into follow-up tasks per subsystem when the comparison shows more than one session of work. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-DST-SEED-WINDOW-IGNORED
 - id: T-BUG-LINUX-CI-PROCESS-GROUP-ID-AND-DRAIN-TIMING
   title: Bound POSIX PID/PGID domain and replace yield-only drain spin to restore green Linux CI
   description: 'Fix two Linux CI failures on main (run 49706469104): (1) introduce a Verus-verified bounded PosixPid domain (1..=i32::MAX, NonZeroU32) in symbiote-adapter-cli so out-of-range PIDs/PGIDs cannot wrap to signed pid_t values under Linux procps kill, parse Child::id() and schema-dir PIDs at the boundary, extract pure kill output classifiers, and update runner unit tests to avoid OS-dependent u32::MAX kill probes; (2) replace the 1,000-iteration yield_now spin loop in apps/symbiote/tests/unit/plan_runner.rs::drain_spawned_handle with a bounded deadline wait; (3) update skills/symbiote-sdlc/references/gates.md to require checking remote Linux CI status and recording platform/CI run in completion evidence before starting the next wave.'
@@ -62,6 +81,13 @@ tasks:
   assignee: antigravity:coordinator
   git_head_revision: 72859f996b1fb32895feb4c824511e84c4ec3c0c
   evidence: 'macOS arm64 pre-push verification PASS on 47be0528..72859f99: cargo xtask ci (2,617 default + all-features + doctests + verify + 14-crate verus), cargo xtask coverage --floor (workspace 97.99%R/99.37%F/99.19%L/98.60%B, missed 718/27/292/60; xtask 76.74%R/74.87%F/81.35%L/67.80%B, missed 3368/305/2472/1202), cargo xtask deny PASS.'
+- id: T-BUG-WATCH-DST-FAILURE-WITNESS
+  title: Fix sym watch losing the evidence of a failed DST sweep
+  description: 'Maturity: publishable. When a sweep fails, sym watch logs only the first 200 characters of stderr (Cargo build output on a fresh target), attaches no ReproWitness, advances the seed cursor, and deletes the worktree, so a found bug cannot be reproduced from the log. (1) Emit ReproWitness::DstSeed with the failing seed and requirement tag, plus the replay command, from the structured failure output of T-BUG-DST-SEED-WINDOW-IGNORED; (2) keep the full pass output as a bounded, content-addressed artifact next to the signal log; (3) separate a build or harness failure from an oracle failure, and never advance the seed cursor for a window that did not run; (4) default the signal log to a durable location instead of the system temporary directory; (5) add lockstep @WATCH scenarios and golden fixtures. Coordinate with T-ARCH-WAVE-BC-SEAMS-AND-SIGNAL-STORE, which plans to move watch.rs. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-DST-SEED-WINDOW-IGNORED
 - id: T-CONTEXT
   title: Implement symbiote-context LCP Context join and EffectiveInput with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-context + spec/features/context.feature. Model ContextId, bounded Context<Item>, longest-common-prefix join in declared input-port order with bound enforcement, and content-addressed EffectiveInput key using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
@@ -90,6 +116,13 @@ tasks:
   git_base_revision: d15085464b9bc3c672afd726d9055ce29401e3cb
   git_head_revision: 462e84880c8807e6be01541b2b590322831d3e00
   evidence: 'Applied dfa1e45cf (single unified workspace test/doctest pass + unified-feature-off guard) and bb18d5bbc (skip duplicate cargo check in ci, keeping isolated single-feature checks) with Task trailers; enabled opt-level = 1 on xtask dev profile (cargo xtask verify 155s -> 26.8s, xtask nextest 14.5s -> 4.7s locally); audited all 14 Verus crates (zero not(feature) gates on serde/schemars/routing) and changed cargo xtask verus to run only the largest declared feature set per crate (30 runs -> 14 runs, 4708 verified / 0 errors / 0 triggers in 2m20s cold). Verified: plan_08, app_11, mado check, cargo clippy xtask, xtask tests 380/380, xtask 4-axis llvm-cov 100.00% (17991/1508/16521/4438 0 missed), cargo xtask verify, cargo xtask verus, and cargo xtask commit-msg PASS.'
+- id: T-EFF-WATCH-REUSE-COMMIT-BUILD
+  title: Change sym watch to reuse one worktree and build per commit
+  description: 'Maturity: publishable. sym watch creates a new worktree and an empty Cargo target directory on every cycle, then deletes both, so each 25-seed window pays for full xtask and release simulator builds. (1) Keep one pinned worktree and target directory per commit while exploration stays on that commit, and remove them on preemption, exit, and startup cleanup; (2) report build time and seed time separately; (3) record measured seeds per hour before and after with the same window size; (4) retain at most the current commit target so disk use stays bounded. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-WATCH-DST-FAILURE-WITNESS
 - id: T-EVENT-LOG
   title: Implement symbiote-event-log causal EventLog with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-event-log + spec/features/event-log.feature. Model ProducerId, LocalSeq, EventId, CausalRecord trait, Proposal, sealed Accepted<E>, Refusal, and EventLog enforcing fresh IDs, causal closure, same-producer causal monotonicity, permanent rejected-ID consumption, and view-independent causal_depth using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
@@ -1729,6 +1762,26 @@ tasks:
   evidence: 74cacd495
   git_base_revision: a7019d7c3a13e5f2beb8ca1db78fd7de361d7df5
   git_head_revision: 52b75c67f359059dc6e8ea075b9c2e20171cb6ab
+- id: T-VERIFY-DST-HUNT-REPROS-ON-MAIN
+  title: Verify every DST hunt bug repro against main
+  description: 'Maturity: publishable. The hunt handed off 37 product bugs, each with a repro test that failed on a7ae9467f. Main has since changed most of that code. (1) Run or port each repro from local branch dkubb/add/dst-hunt-claude against current main; (2) record per bug: fixed with the main test that guards it, still failing, or not applicable with the reason; (3) add a pending plan task for each bug that still fails; (4) add a regression test for each fixed bug that has no guard on main. Pass cargo xtask ci, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+- id: T-VERIFY-DST-HUNTER-CANARY
+  title: Add an end-to-end planted-defect check for the DST hunter
+  description: 'Maturity: publishable. A bug hunter that reports only passes looks the same as one that tests nothing. Add an opt-in check, never wired into cargo xtask ci, that builds a disposable worktree with a defect reachable only at chosen seeds, runs sym watch in continuous mode through the shared seed window, and requires that it finds the defect in the correct window, logs a DstSeed witness, replays to the same failure from the logged command, and appears in sym babl-f report. Include defects in at least one kernel, file store, and app track. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-WATCH-DST-FAILURE-WITNESS
+  - T-ADD-DST-APP-SEED-WINDOWS
+- id: T-SDLC-DST-HUNT-OPERATING-LOOP
+  title: Add the DST hunt operating loop to symbiote-sdlc
+  description: 'Maturity: publishable. SDLC-only change. Document how to start, observe, and stop the hunter, and what happens to a finding: deduplicate by failure signature, replay on current main, add a plan task through dag-chart, then fix it with the bug-to-class rules. State the coverage reading to compare each round, the limits on CPU and disk, and that a hunt starts or restarts only on an explicit instruction from Dan. Pass cargo xtask docs and cargo xtask verify.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-VERIFY-DST-HUNTER-CANARY
 - id: T-VERIFY-GATE-AND-DOC-HONESTY
   title: Enforce xtask command-doc parity, executable @TAG bindings, plan OID/evidence checks, and honest gate labels
   description: 'Maturity: publishable. Gate-honesty and provenance audit findings: (1) AGENTS.md:29-30 and skills/symbiote-sdlc/references/gates.md:11-15,257-260 cite unimplemented cargo xtask commands (dst, mutants, dst-mutants, fuzz); (2) check_tcb_manifest (xtask/src/main.rs:1185-1191) is a file-existence check while verify prints TCB manifest (lines 929-931), contradicting recursive-ratchet.md:242-245; (3) check_gherkin_scenario_tag_parity (xtask/src/verify_checks.rs:4389-4483) matches bare text/comment mentions of @TAG without verifying an executable #[test] or proptest! binding; (4) .github/workflows/ci.yml:108,139-141 names a --report-only coverage job Coverage Gate; (5) plan.yaml has two unresolvable zero-padded git_head_revision hashes (T-STORE-DURABLE actual 0ff7b1d2, T-BUG-PLAN-RUNNER-SCOPE-LOOKUP actual 2487a6d9), 69 of 119 completed tasks lack evidence: blocks, and plan.yaml cites untracked external references (DST Ledger, resolved.md, BUG-NNN); (6) spec/PREFERENCES.md states pending rules (@DST, wildcard_enum_match_arm, thiserror/anyhow, primitive-audit --strict) in present tense without pending task IDs, and xtask/src/verify_checks.rs:257 cites outdated gates.md section 3 (now section 4). Fix: add fast xtask verify checks ensuring every cargo xtask <cmd> in AGENTS.md, docs/, spec/, and skills/ parses as a valid TaskCommand, completed plan.yaml task revisions resolve in Git and carry evidence: or an explicit waiver (shrinking allowlist), and @TAG bindings reference executable tests rather than comments; repair the two broken OIDs in plan.yaml; align AGENTS.md, spec/PREFERENCES.md (marking planned rules with task IDs), docs/verification.md (add symbiote-plan and symbiote-adapter-cli plus a Bound to executable by column), and check_tcb_manifest output; rename CI job to Coverage Report. Keep product/xtask commits separate from SDLC/SOP commits. Pass cargo xtask ci, cargo xtask docs, and cargo xtask verify.'
