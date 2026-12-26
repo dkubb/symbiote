@@ -83,11 +83,11 @@ impl io::Read for FailingReader {
 }
 
 fn sha1_oid(ch: char) -> Option<GitCommitOid> {
-    GitCommitOid::try_new(std::iter::repeat_n(ch, 40).collect()).ok()
+    GitCommitOid::try_new(std::iter::repeat_n(ch, 40).collect::<String>()).ok()
 }
 
 fn sha256_oid(ch: char) -> Option<GitCommitOid> {
-    GitCommitOid::try_new(std::iter::repeat_n(ch, 64).collect()).ok()
+    GitCommitOid::try_new(std::iter::repeat_n(ch, 64).collect::<String>()).ok()
 }
 
 mod domain_types {
@@ -121,19 +121,19 @@ mod domain_types {
             let sha1 = GitCommitOid::try_new(format!("  {}  ", "a".repeat(40))).ok()?;
             assert_eq!(sha1.to_string(), sha1.as_str());
             assert_eq!(GitCommitOid::from_str(sha1.as_str()), Ok(sha1.clone()));
-            assert_eq!(sha1.first_byte(), b'a');
+            assert_eq!(GitCommitOid::try_new("A".repeat(40)), Ok(sha1.clone()));
             assert!(sha1.is_sha1());
             assert!(!sha1.is_sha256());
 
             let sha256 = sha256_oid('9')?;
-            assert_eq!(sha256.first_byte(), b'9');
             assert!(!sha256.is_sha1());
             assert!(sha256.is_sha256());
 
-            assert!(GitCommitOid::try_new("a".repeat(39)).is_err());
-            assert!(GitCommitOid::try_new("a".repeat(65)).is_err());
-            assert!(GitCommitOid::try_new("A".repeat(40)).is_err());
+            for invalid_len in [39usize, 41, 63, 65] {
+                assert!(GitCommitOid::try_new("a".repeat(invalid_len)).is_err());
+            }
             assert!(GitCommitOid::try_new("g".repeat(40)).is_err());
+            assert!(GitCommitOid::try_new("g".repeat(64)).is_err());
 
             let in_progress = WorktreeCommitSpan::started(sha1.clone());
             assert!(!in_progress.is_complete());

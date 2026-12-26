@@ -189,17 +189,68 @@ pub struct GitSha1(String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GitSha256(String);
 
-/// Validated immutable Git object identifier (exact 40-hex SHA-1 or 64-hex SHA-256).
-///
-/// Intermediate lengths (`41..=63`) and non-hex characters are unrepresentable by
-/// construction. Leading/trailing ASCII whitespace is trimmed and uppercase ASCII
-/// hex digits are normalized to lowercase during [`Self::try_new`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum GitOid {
-    /// 40-character lowercase hexadecimal SHA-1 Git OID.
-    Sha1(GitSha1),
-    /// 64-character lowercase hexadecimal SHA-256 Git OID.
-    Sha256(GitSha256),
+verin::verus! {
+    /// Validated immutable Git object identifier (exact 40-hex SHA-1 or 64-hex SHA-256).
+    ///
+    /// Intermediate lengths (`41..=63`) and non-hex characters are unrepresentable by
+    /// construction. Leading/trailing ASCII whitespace is trimmed and uppercase ASCII
+    /// hex digits are normalized to lowercase during [`Self::try_new`].
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum GitOid {
+        /// 40-character lowercase hexadecimal SHA-1 Git OID.
+        Sha1(GitSha1),
+        /// 64-character lowercase hexadecimal SHA-256 Git OID.
+        Sha256(GitSha256),
+    }
+
+    impl GitOid {
+        /// Borrow the canonical lowercase hexadecimal OID string.
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                match self {
+                    GitOid::Sha1(s) => vstd::utf8::encode_utf8(out@) == s@
+                        && vstd::utf8::encode_utf8(out@).len() == 40,
+                    GitOid::Sha256(s) => vstd::utf8::encode_utf8(out@) == s@
+                        && vstd::utf8::encode_utf8(out@).len() == 64,
+                },
+                vstd::utf8::encode_utf8(out@).len() == 40
+                    || vstd::utf8::encode_utf8(out@).len() == 64,
+        {
+            match self {
+                Self::Sha1(s) => s.as_str(),
+                Self::Sha256(s) => s.as_str(),
+            }
+        }
+
+        /// Return `true` when this OID is a 40-hex SHA-1 commit hash.
+        #[must_use]
+        pub const fn is_sha1(&self) -> (out: bool)
+            ensures
+                out <==> (*self is Sha1),
+        {
+            matches!(self, Self::Sha1(_))
+        }
+
+        /// Return `true` when this OID is a 64-hex SHA-256 commit hash.
+        #[must_use]
+        pub const fn is_sha256(&self) -> (out: bool)
+            ensures
+                out <==> (*self is Sha256),
+        {
+            matches!(self, Self::Sha256(_))
+        }
+    }
+}
+
+impl Clone for GitOid {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Sha1(s) => Self::Sha1(s.clone()),
+            Self::Sha256(s) => Self::Sha256(s.clone()),
+        }
+    }
 }
 
 /// Validation error returned when parsing a [`GitOid`].
@@ -237,20 +288,13 @@ impl GitOid {
             GitSha256::try_new(lower).map(Self::Sha256).map_err(|_| GitOidError::InvalidHex)
         }
     }
+}
 
-    /// Borrow the canonical lowercase hexadecimal OID string.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Sha1(s) => s.as_str(),
-            Self::Sha256(s) => s.as_str(),
-        }
-    }
+impl core::str::FromStr for GitOid {
+    type Err = GitOidError;
 
-    /// Return `true` when this OID is a 64-hex SHA-256 commit hash.
-    #[must_use]
-    pub const fn is_sha256(&self) -> bool {
-        matches!(self, Self::Sha256(_))
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s)
     }
 }
 
