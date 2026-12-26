@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use crate::artifact_damage::run_artifact_damage_chaos;
+use crate::extra_args::run_extra_args_chaos;
 use crate::log_creation::run_log_creation_chaos;
 use crate::noisy_reports::run_noisy_report_chaos;
 use crate::preference_rulings::run_preference_ruling_chaos;
@@ -132,6 +133,7 @@ seed_tracks! {
     atlas_worlds => |seed, _| check(crate::atlas_contracts::check_world_seed(seed));
     cli_stop_contract => |seed, _| check(crate::cli_stop_contract::check_seed(seed));
     durable_worlds => |seed, _| check(crate::durable_world::check_seed(seed));
+    extra_args => |seed, _| check(run_extra_args_chaos(seed));
     full_disk => |seed, _| check(crate::enospc::check_seed(seed));
     gemini_wire => |seed, _| check(crate::gemini_chaos::check_seed(seed));
     http_transport => |seed, _| check(crate::transport_contract::check_seed(seed));

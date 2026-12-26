@@ -67,6 +67,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "durable_artifact",
     "durable_worlds",
     "env_policy",
+    "extra_args",
     "full_disk",
     "gemini_wire",
     "http_transport",

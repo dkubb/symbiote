@@ -19,6 +19,9 @@ mod durable_world;
 #[path = "sim_scenarios/enospc.rs"]
 mod enospc;
 #[cfg(all(feature = "file-store", unix))]
+#[cfg(feature = "adapters")]
+#[path = "sim_scenarios/extra_args.rs"]
+mod extra_args;
 #[path = "sim_scenarios/fs_hostile.rs"]
 mod fs_hostile;
 #[cfg(feature = "adapters")]

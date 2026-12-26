@@ -385,3 +385,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And each open observation is in one cluster with its evidence, and proposals are scored by active rules only
       And each contested, foreign, or disconfirming signal is told as a challenge, also after it is decided
       And a rule may retire only for a stronger replacement that was tested and let no mutant survive
+
+  Rule: Extra arguments of a provider command never set what Symbiote sets itself
+
+    @SIM-39 @DST
+    Scenario: Lists of extra arguments are refused if one is hostile, and reach the command unchanged if not
+      Given lists of extra arguments in many spellings, of which it is known if they set the mode, model, directory, prompt or output
+      When each list is given in code and in a JSON configuration, and a job runs with it
+      Then a list with one hostile argument is refused by both, and no error shows its value
+      And a harmless list of at most 64 arguments comes last in the command, complete and in order
+      And the rest of the command and the recorded model are those of the configuration
