@@ -74,6 +74,8 @@ fn command_wire_round_trip() {
     }
     assert_eq!(TaskCommand::parse("dst"), Ok(TaskCommand::Dst));
     assert!(super::is_valid_xtask_command("dst"));
+    assert_eq!(TaskCommand::parse("dst-canary"), Ok(TaskCommand::DstCanary));
+    assert!(super::is_valid_xtask_command("dst-canary"));
     assert_eq!(TaskCommand::parse("dst-mutants"), Ok(TaskCommand::DstMutants));
     assert!(super::is_valid_xtask_command("dst-mutants"));
     assert_eq!(TaskCommand::parse("merge-pr"), Ok(TaskCommand::MergePr));
@@ -2128,6 +2130,7 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
         verus: ok_path,
         coverage: ok_args,
         dst: ok_args,
+        dst_canary: ok_args,
         dst_cov: ok_args,
         dst_mutants: ok_args,
         deny: ok_path,

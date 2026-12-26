@@ -354,5 +354,70 @@ proptest! {
             prop_assert!(!filtered_sel.requires_all_seed_tracks());
             prop_assert!(!filtered_sel.is_seed_tracks_only());
         }
+
+        // DstCanaryTarget, DstCanarySelection, CanaryWindowSize, and CanaryPassBudgetSecs
+        for &target in super::DstCanaryTarget::members() {
+            prop_assert_eq!(super::DstCanaryTarget::parse(target.as_str()), Ok(target));
+        }
+        prop_assert!(super::DstCanaryTarget::parse(&bad_stratum).is_err());
+        for &sel in super::DstCanarySelection::members() {
+            prop_assert_eq!(super::DstCanarySelection::parse(sel.as_str()), Ok(sel));
+            let targets = sel.targets();
+            prop_assert!(!targets.is_empty());
+            for &target in super::DstCanaryTarget::members() {
+                prop_assert_eq!(sel.includes(target), targets.contains(&target));
+            }
+        }
+        prop_assert!(super::DstCanarySelection::parse(&bad_stratum).is_err());
+
+        let def_win = super::CanaryWindowSize::default_window();
+        prop_assert_eq!(def_win.as_u8(), super::DEFAULT_CANARY_WINDOW_SIZE);
+        for raw in 1u8..=super::MAX_CANARY_WINDOW_SIZE {
+            let win = super::CanaryWindowSize::from_u8(raw);
+            prop_assert!(win.is_some());
+            if let Some(w) = win {
+                prop_assert_eq!(w.as_u8(), raw);
+                prop_assert_eq!(w.as_inner().get(), raw);
+                prop_assert_eq!(w.into_inner().get(), raw);
+                prop_assert_eq!(format!("{w}"), raw.to_string());
+                prop_assert_eq!(raw.to_string().parse::<super::CanaryWindowSize>(), Ok(w));
+                prop_assert_eq!(super::CanaryWindowSize::try_from(w.into_inner()), Ok(w));
+                prop_assert_eq!(w.second_window_start(), u64::from(raw));
+                prop_assert_eq!(w.second_window_next(), u64::from(raw) * 2);
+                prop_assert!(w.target_seed() >= w.second_window_start());
+                prop_assert!(w.target_seed() < w.second_window_next());
+            }
+        }
+        prop_assert_eq!(super::CanaryWindowSize::from_u8(0), None);
+        prop_assert_eq!(super::CanaryWindowSize::from_u8(super::MAX_CANARY_WINDOW_SIZE + 1), None);
+        prop_assert!("0".parse::<super::CanaryWindowSize>().is_err());
+
+        let def_budget = super::CanaryPassBudgetSecs::default_budget();
+        prop_assert_eq!(def_budget.as_u16(), super::DEFAULT_CANARY_PASS_BUDGET_SECS);
+        prop_assert_eq!(super::CanaryPassBudgetSecs::from_u16(0), None);
+        prop_assert_eq!(
+            super::CanaryPassBudgetSecs::from_u16(super::MIN_CANARY_PASS_BUDGET_SECS - 1),
+            None
+        );
+        prop_assert_eq!(
+            super::CanaryPassBudgetSecs::from_u16(super::MAX_CANARY_PASS_BUDGET_SECS + 1),
+            None
+        );
+        let min_b = super::CanaryPassBudgetSecs::from_u16(super::MIN_CANARY_PASS_BUDGET_SECS);
+        let max_b = super::CanaryPassBudgetSecs::from_u16(super::MAX_CANARY_PASS_BUDGET_SECS);
+        prop_assert_eq!(min_b.map(super::CanaryPassBudgetSecs::as_u16), Some(super::MIN_CANARY_PASS_BUDGET_SECS));
+        prop_assert_eq!(max_b.map(super::CanaryPassBudgetSecs::as_u16), Some(super::MAX_CANARY_PASS_BUDGET_SECS));
+        if let Some(mb) = min_b {
+            prop_assert_eq!(mb.as_inner().get(), super::MIN_CANARY_PASS_BUDGET_SECS);
+            prop_assert_eq!(mb.into_inner().get(), super::MIN_CANARY_PASS_BUDGET_SECS);
+            prop_assert_eq!(super::CanaryPassBudgetSecs::try_from(mb.into_inner()), Ok(mb));
+            prop_assert_eq!(format!("{mb}"), super::MIN_CANARY_PASS_BUDGET_SECS.to_string());
+            prop_assert_eq!(
+                super::MIN_CANARY_PASS_BUDGET_SECS.to_string().parse::<super::CanaryPassBudgetSecs>(),
+                Ok(mb)
+            );
+        }
+        prop_assert!("0".parse::<super::CanaryPassBudgetSecs>().is_err());
+        prop_assert!("10".parse::<super::CanaryPassBudgetSecs>().is_err());
     }
 }
