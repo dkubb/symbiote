@@ -457,18 +457,20 @@ pub use crate::telemetry::{
     operational_signal_target_layer, resolve_telemetry_commit_oid, sanitize_signal_summary,
 };
 pub use crate::watch::{
-    DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
-    DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading,
-    DstCovReadingError, FAULT_SEED_OFFSET, GitRefName, MAX_SEED_CURSOR, MAX_WATCH_CYCLES,
-    MAX_WATCH_PASS_BUDGET_SECS, MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE,
-    MAX_WATCH_WINDOW_BUDGET_MS, SCHEDULE_SEED_OFFSET, SafeGitRef, SafeGitRefError, SeedWindow,
-    SeedWindowError, SignalLogPath, SignalLogRecord, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_FILE_NAME,
-    WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchExplorationMode,
-    WatchExplorationSummary, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
-    WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchProbeCadence, WatchRepoPath,
-    WatchReport, WatchScratchDir, WatchStopReason, WatchWindowBudgetMs, execute_watch_with_ports,
+    CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS, DEFAULT_WATCH_DST_SEEDS,
+    DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
+    DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading, DstCovReadingError, FAULT_SEED_OFFSET,
+    GitRefName, MAX_SEED_CURSOR, MAX_WATCH_CYCLES, MAX_WATCH_PASS_BUDGET_SECS, MAX_WATCH_PASSES,
+    MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SCHEDULE_SEED_OFFSET, SafeGitRef,
+    SafeGitRefError, SeedWindow, SeedWindowError, SignalLogPath, SignalLogRecord,
+    WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME, WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX,
+    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchExplorationMode, WatchExplorationSummary,
+    WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind,
+    WatchPassOutcome, WatchPassRecord, WatchProbeCadence, WatchRepoPath, WatchReport,
+    WatchScratchDir, WatchStopReason, WatchWindowBudgetMs, execute_watch_with_ports,
     load_signal_log, parse_and_replay_signal_log, parse_dst_cov_reading,
-    parse_surviving_mutant_witness,
+    parse_surviving_mutant_witness, resolve_common_git_dir, resolve_default_signal_log_path,
+    resolve_signal_log_path,
 };
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through

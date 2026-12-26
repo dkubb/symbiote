@@ -45,7 +45,10 @@ pub const WATCH_WORKTREE_PREFIX: &str = "symbiote-watch-wt-";
 /// Prefix for isolated `CARGO_TARGET_DIR` directories created under `scratch_dir`.
 pub const WATCH_TARGET_PREFIX: &str = "symbiote-watch-target-";
 
-/// Default file name of the append-only `babl-f` JSONL signal log inside `scratch_dir`.
+/// Subdirectory name under the repository's common Git directory holding Symbiote durable files.
+pub const WATCH_SIGNAL_LOG_DIR_NAME: &str = "symbiote";
+
+/// Default file name of the append-only `babl-f` JSONL signal log inside `<git-common-dir>/symbiote/`.
 pub const WATCH_SIGNAL_LOG_FILE_NAME: &str = "babl-f-signals.jsonl";
 
 /// Bounded per-pass wall-clock budget in seconds (`1..=3_600`), aliasing [`CliTimeoutSecs`].
@@ -63,6 +66,9 @@ verin::verus! {
 
     /// Default per-pass wall-clock budget in seconds (`300`).
     pub const DEFAULT_WATCH_PASS_BUDGET_SECS: u16 = 300;
+
+    /// Default timeout in seconds for common Git directory discovery (`30`).
+    pub const DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS: u16 = 30;
 
     /// Maximum per-pass wall-clock budget in seconds (`3_600`).
     pub const MAX_WATCH_PASS_BUDGET_SECS: u16 = 3_600;
@@ -105,6 +111,8 @@ verin::verus! {
             1 <= DEFAULT_WATCH_POLL_MS && DEFAULT_WATCH_POLL_MS <= 60_000,
             1 <= DEFAULT_WATCH_PASS_BUDGET_SECS
                 && DEFAULT_WATCH_PASS_BUDGET_SECS <= MAX_WATCH_PASS_BUDGET_SECS,
+            1 <= DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS
+                && DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS <= MAX_WATCH_PASS_BUDGET_SECS,
             1 <= DEFAULT_WATCH_DST_SEEDS && DEFAULT_WATCH_DST_SEEDS <= 100_000,
             1 <= DEFAULT_WATCH_MAX_PASSES && DEFAULT_WATCH_MAX_PASSES <= MAX_WATCH_PASSES,
             1 <= MAX_WATCH_CYCLES && MAX_WATCH_CYCLES <= 100_000,
@@ -164,6 +172,28 @@ pub struct WatchRepoPath(String);
 #[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WatchScratchDir(String);
+
+/// Validated non-empty path to the watched repository's durable common Git directory (`1..=4096` printable bytes).
+///
+/// Resolved strictly via `git rev-parse --git-common-dir` against a [`WatchRepoPath`],
+/// making temporary scratch directories unrepresentable as the default signal-log anchor.
+#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommonGitDir(String);
+
+impl CommonGitDir {
+    /// Derive the durable default `babl-f` signal log path under this common Git directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::InvalidConfig`] if the resulting path violates [`SignalLogPath`] bounds.
+    pub fn default_signal_log_path(&self) -> Result<SignalLogPath, AppError> {
+        let default_path = Path::new(self.as_str())
+            .join(WATCH_SIGNAL_LOG_DIR_NAME)
+            .join(WATCH_SIGNAL_LOG_FILE_NAME);
+        parse_signal_log_path(default_path.to_string_lossy().into_owned())
+    }
+}
 
 /// Validated non-empty path to the append-only `babl-f` JSONL signal log (`1..=4096` printable bytes).
 #[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
@@ -1439,6 +1469,11 @@ pub(crate) fn parse_signal_log_path(raw: String) -> Result<SignalLogPath, AppErr
         .map_err(|err| AppError::InvalidConfig { field: "signal_log", detail: err.to_string() })
 }
 
+pub(crate) fn parse_common_git_dir(raw: String) -> Result<CommonGitDir, AppError> {
+    CommonGitDir::try_new(raw)
+        .map_err(|err| AppError::InvalidConfig { field: "signal_log", detail: err.to_string() })
+}
+
 fn resolve_scratch_dir(
     options: &WatchOptions,
     temp_id: &dyn TempIdPort,
@@ -1450,15 +1485,67 @@ fn resolve_scratch_dir(
     parse_watch_scratch_dir(default_path.to_string_lossy().into_owned())
 }
 
-fn resolve_signal_log_path(
-    options: &WatchOptions,
-    scratch_dir: &WatchScratchDir,
+/// Resolve the durable common Git directory (`git rev-parse --git-common-dir`)
+/// for `repo_path` through an injectable [`ProcessRunner`].
+///
+/// Relative paths returned by Git (such as `.git` or `../../.git`) are
+/// resolved against `repo_path`, while absolute paths (such as those returned
+/// inside linked Git worktrees) are preserved verbatim. Fails closed when Git
+/// fails or returns an empty or invalid path.
+///
+/// # Errors
+///
+/// Returns [`AppError::Io`] if Git fails to execute or exits non-zero, or
+/// [`AppError::InvalidConfig`] if the returned path is empty or violates
+/// [`CommonGitDir`] bounds.
+pub fn resolve_common_git_dir(
+    runner: &mut dyn ProcessRunner,
+    repo_path: &WatchRepoPath,
+    timeout: CliTimeoutSecs,
+) -> Result<CommonGitDir, AppError> {
+    let stdout = run_git_command(
+        runner,
+        repo_path,
+        vec!["rev-parse".to_owned(), "--git-common-dir".to_owned()],
+        timeout,
+    )?;
+    let raw_common = parse_common_git_dir(stdout)?;
+    let resolved = Path::new(repo_path.as_str()).join(raw_common.as_str());
+    parse_common_git_dir(resolved.to_string_lossy().into_owned())
+}
+
+/// Resolve the durable default `babl-f` signal log path under the common Git
+/// directory of `repo_path` through an injectable [`ProcessRunner`].
+///
+/// # Errors
+///
+/// Propagates [`AppError`] if common Git directory discovery fails or the
+/// resulting path violates [`SignalLogPath`] bounds.
+pub fn resolve_default_signal_log_path(
+    runner: &mut dyn ProcessRunner,
+    repo_path: &WatchRepoPath,
+    timeout: CliTimeoutSecs,
 ) -> Result<SignalLogPath, AppError> {
-    if let Some(path) = &options.signal_log_path {
+    resolve_common_git_dir(runner, repo_path, timeout)?.default_signal_log_path()
+}
+
+/// Resolve an explicit `--signal-log` path or fall back to the durable
+/// common-Git-directory default for `repo_path`.
+///
+/// # Errors
+///
+/// Propagates [`AppError`] when `explicit` is `None` and durable default
+/// resolution fails.
+pub fn resolve_signal_log_path(
+    explicit: Option<&SignalLogPath>,
+    runner: &mut dyn ProcessRunner,
+    repo_path: &WatchRepoPath,
+    timeout: CliTimeoutSecs,
+) -> Result<SignalLogPath, AppError> {
+    if let Some(path) = explicit {
         return Ok(path.clone());
     }
-    let default_path = Path::new(scratch_dir.as_str()).join(WATCH_SIGNAL_LOG_FILE_NAME);
-    parse_signal_log_path(default_path.to_string_lossy().into_owned())
+    resolve_default_signal_log_path(runner, repo_path, timeout)
 }
 
 pub(crate) fn run_git_command_with_program(
@@ -2315,7 +2402,12 @@ pub(crate) fn execute_watch_dyn_with_cargo(
         AppError::InvalidConfig { field: "watch_command", detail: err.to_string() }
     })?;
     let scratch_dir = resolve_scratch_dir(options, temp_id)?;
-    let signal_log_path = resolve_signal_log_path(options, &scratch_dir)?;
+    let signal_log_path = resolve_signal_log_path(
+        options.signal_log_path.as_ref(),
+        runner,
+        &options.repo_path,
+        options.pass_budget_secs,
+    )?;
     let scratch_path = Path::new(scratch_dir.as_str());
     let log_path = Path::new(signal_log_path.as_str());
 

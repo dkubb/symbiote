@@ -32,7 +32,10 @@ use super::{
 use crate::backtest::{BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS};
 use crate::cli::OutputFormat;
 use crate::review::{PreferencesPath, SignalLogPath};
-use crate::watch::{SignalLogRecord as WatchSignalLogRecord, WatchRepoPath, WatchScratchDir};
+use crate::watch::{
+    DEFAULT_WATCH_REPO, SignalLogRecord as WatchSignalLogRecord, WATCH_SIGNAL_LOG_DIR_NAME,
+    WATCH_SIGNAL_LOG_FILE_NAME, WatchRepoPath, WatchScratchDir,
+};
 
 static PROP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -348,8 +351,14 @@ mod babl_f_props {
                     let clock = ManualClock::new();
                     let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
                     let mut runner = FakeProcessRunner::new();
+                    let Ok(default_repo) = WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned())
+                    else {
+                        prop_assert!(false);
+                        return Ok(());
+                    };
                     let rep_cmd = BablFCommand::Report(BablFReportOptions {
-                        signal_log: log_path.clone(),
+                        repo_path: default_repo.clone(),
+                        signal_log: Some(log_path.clone()),
                         preferences: Some(pref_path.clone()),
                         format,
                     });
@@ -360,8 +369,76 @@ mod babl_f_props {
                     );
                     prop_assert!(rep_ok);
 
+                    // Default signal-log resolution via common Git dir (ok + fail-closed)
+                    let common_git = dir.join("common-git");
+                    let durable_log = common_git
+                        .join(WATCH_SIGNAL_LOG_DIR_NAME)
+                        .join(WATCH_SIGNAL_LOG_FILE_NAME);
+                    if let Some(p) = durable_log.parent() {
+                        drop(fs::create_dir_all(p));
+                    }
+                    drop(fs::copy(&log_file, &durable_log));
+                    let mut def_runner = FakeProcessRunner::new();
+                    def_runner.push_stdout(format!("{}\n", common_git.display()));
+                    let def_rep_ok = execute_babl_f_report(
+                        &BablFReportOptions {
+                            repo_path: default_repo.clone(),
+                            signal_log: None,
+                            preferences: None,
+                            format,
+                        },
+                        &mut def_runner,
+                    )
+                    .is_ok();
+                    prop_assert!(def_rep_ok);
+                    let def_rep_err = execute_babl_f_report(
+                        &BablFReportOptions {
+                            repo_path: default_repo.clone(),
+                            signal_log: None,
+                            preferences: None,
+                            format,
+                        },
+                        &mut runner,
+                    )
+                    .is_err();
+                    prop_assert!(def_rep_err);
+                    let def_prop_err = execute_babl_f_propose(
+                        &BablFProposeOptions {
+                            repo_path: default_repo.clone(),
+                            signal_log: None,
+                            preferences: None,
+                            commit_oid: None,
+                            record_mode: BablFRecordMode::DryRun,
+                            format,
+                        },
+                        &mut runner,
+                    )
+                    .is_err();
+                    prop_assert!(def_prop_err);
+                    if let Ok(d_rat) = RationaleText::try_new("def rat".to_owned()) {
+                        let def_dec_err = execute_babl_f_decide(
+                            &BablFDecideOptions {
+                                repo_path: default_repo.clone(),
+                                signal_log: None,
+                                target_event: id10,
+                                verdict: HumanVerdict::Deferred,
+                                rationale: d_rat,
+                                preferences: None,
+                                commit_oid: None,
+                                supersedes_rule: None,
+                                trade_off: None,
+                                retirement_gate: None,
+                                format,
+                            },
+                            &mut runner,
+                        )
+                        .is_err();
+                        prop_assert!(def_dec_err);
+                    }
+
                     let dry_cmd = BablFCommand::Propose(BablFProposeOptions {
-                        signal_log: log_path.clone(),
+                        repo_path: default_repo.clone(),
+                        signal_log: Some(log_path.clone()),
                         preferences: Some(pref_path.clone()),
                         commit_oid: None,
                         record_mode: BablFRecordMode::DryRun,
@@ -375,7 +452,8 @@ mod babl_f_props {
                     prop_assert!(dry_ok);
 
                     let rec_cmd = BablFCommand::Propose(BablFProposeOptions {
-                        signal_log: log_path.clone(),
+                        repo_path: default_repo.clone(),
+                        signal_log: Some(log_path.clone()),
                         preferences: Some(pref_path.clone()),
                         commit_oid: Some(oid.clone()),
                         record_mode: BablFRecordMode::AppendToLog,
@@ -400,7 +478,7 @@ mod babl_f_props {
                             rule_id: None,
                             repo_path: bt_repo,
                             scratch_dir: Some(bt_sc),
-                            signal_log: bt_sig,
+                            signal_log: Some(bt_sig),
                             timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
                             stratum: WorkStratum::L2,
                             affected_crates: AffectedCrates::empty(),
@@ -437,7 +515,8 @@ mod babl_f_props {
                         )
                     {
                         let dec_cmd = BablFCommand::Decide(Box::new(BablFDecideOptions {
-                            signal_log: log_path.clone(),
+                            repo_path: default_repo.clone(),
+                            signal_log: Some(log_path.clone()),
                             target_event: target_id,
                             verdict: HumanVerdict::Accepted,
                             rationale: rat.clone(),
@@ -469,58 +548,70 @@ mod babl_f_props {
 
                         // Error paths for decide
                         if let Ok(bad_target) = EventId::try_new(99, 99) {
-                            let bad_target_err = execute_babl_f_decide(&BablFDecideOptions {
-                                signal_log: log_path.clone(),
-                                target_event: bad_target,
+                            let bad_target_err = execute_babl_f_decide(
+                                &BablFDecideOptions {
+                                    repo_path: default_repo.clone(),
+                                    signal_log: Some(log_path.clone()),
+                                    target_event: bad_target,
+                                    verdict: HumanVerdict::Accepted,
+                                    rationale: rat.clone(),
+                                    preferences: None,
+                                    commit_oid: None,
+                                    supersedes_rule: None,
+                                    trade_off: None,
+                                    retirement_gate: None,
+                                    format,
+                                },
+                                &mut runner,
+                            )
+                            .is_err();
+                            prop_assert!(bad_target_err);
+                        }
+                        let same_rule_err = execute_babl_f_decide(
+                            &BablFDecideOptions {
+                                repo_path: default_repo.clone(),
+                                signal_log: Some(log_path.clone()),
+                                target_event: id10,
                                 verdict: HumanVerdict::Accepted,
                                 rationale: rat.clone(),
                                 preferences: None,
                                 commit_oid: None,
                                 supersedes_rule: None,
-                                trade_off: None,
+                                trade_off: Some(BablFTradeOffInput {
+                                    winning_rule: r_new.clone(),
+                                    yielding_rule: r_new,
+                                    why,
+                                    context: ctx,
+                                }),
                                 retirement_gate: None,
                                 format,
-                            })
-                            .is_err();
-                            prop_assert!(bad_target_err);
-                        }
-                        let same_rule_err = execute_babl_f_decide(&BablFDecideOptions {
-                            signal_log: log_path.clone(),
-                            target_event: id10,
-                            verdict: HumanVerdict::Accepted,
-                            rationale: rat.clone(),
-                            preferences: None,
-                            commit_oid: None,
-                            supersedes_rule: None,
-                            trade_off: Some(BablFTradeOffInput {
-                                winning_rule: r_new.clone(),
-                                yielding_rule: r_new,
-                                why,
-                                context: ctx,
-                            }),
-                            retirement_gate: None,
-                            format,
-                        })
+                            },
+                            &mut runner,
+                        )
                         .is_err();
                         prop_assert!(same_rule_err);
-                        let weak_gate_err = execute_babl_f_decide(&BablFDecideOptions {
-                            signal_log: log_path.clone(),
-                            target_event: id10,
-                            verdict: HumanVerdict::Accepted,
-                            rationale: rat,
-                            preferences: None,
-                            commit_oid: None,
-                            supersedes_rule: None,
-                            trade_off: None,
-                            retirement_gate: Some(MutationExitCheck {
-                                replacement_layer: PreventionLayer::BoundaryProof,
-                                retired_layer: PreventionLayer::Guidance,
-                                mutants_tested: 3,
-                                mutants_killed: 1,
-                                witness: None,
-                            }),
-                            format,
-                        })
+                        let weak_gate_err = execute_babl_f_decide(
+                            &BablFDecideOptions {
+                                repo_path: default_repo.clone(),
+                                signal_log: Some(log_path.clone()),
+                                target_event: id10,
+                                verdict: HumanVerdict::Accepted,
+                                rationale: rat,
+                                preferences: None,
+                                commit_oid: None,
+                                supersedes_rule: None,
+                                trade_off: None,
+                                retirement_gate: Some(MutationExitCheck {
+                                    replacement_layer: PreventionLayer::BoundaryProof,
+                                    retired_layer: PreventionLayer::Guidance,
+                                    mutants_tested: 3,
+                                    mutants_killed: 1,
+                                    witness: None,
+                                }),
+                                format,
+                            },
+                            &mut runner,
+                        )
                         .is_err();
                         prop_assert!(weak_gate_err);
                     }
@@ -530,36 +621,52 @@ mod babl_f_props {
                         SignalLogPath::try_new(dir.join("absent.jsonl").to_string_lossy().into_owned()),
                         PreferencesPath::try_new(dir.join("absent.md").to_string_lossy().into_owned()),
                     ) {
-                        let abs_log_err = execute_babl_f_report(&BablFReportOptions {
-                            signal_log: abs_log.clone(),
-                            preferences: None,
-                            format,
-                        })
+                        let abs_log_err = execute_babl_f_report(
+                            &BablFReportOptions {
+                                repo_path: default_repo.clone(),
+                                signal_log: Some(abs_log.clone()),
+                                preferences: None,
+                                format,
+                            },
+                            &mut runner,
+                        )
                         .is_err();
                         prop_assert!(abs_log_err);
-                        let abs_pref_err = execute_babl_f_report(&BablFReportOptions {
-                            signal_log: log_path.clone(),
-                            preferences: Some(abs_pref.clone()),
-                            format,
-                        })
+                        let abs_pref_err = execute_babl_f_report(
+                            &BablFReportOptions {
+                                repo_path: default_repo.clone(),
+                                signal_log: Some(log_path.clone()),
+                                preferences: Some(abs_pref.clone()),
+                                format,
+                            },
+                            &mut runner,
+                        )
                         .is_err();
                         prop_assert!(abs_pref_err);
-                        let abs_prop_err = execute_babl_f_propose(&BablFProposeOptions {
-                            signal_log: abs_log.clone(),
-                            preferences: None,
-                            commit_oid: None,
-                            record_mode: BablFRecordMode::DryRun,
-                            format,
-                        })
+                        let abs_prop_err = execute_babl_f_propose(
+                            &BablFProposeOptions {
+                                repo_path: default_repo.clone(),
+                                signal_log: Some(abs_log.clone()),
+                                preferences: None,
+                                commit_oid: None,
+                                record_mode: BablFRecordMode::DryRun,
+                                format,
+                            },
+                            &mut runner,
+                        )
                         .is_err();
                         prop_assert!(abs_prop_err);
-                        let abs_prop_pref_err = execute_babl_f_propose(&BablFProposeOptions {
-                            signal_log: log_path.clone(),
-                            preferences: Some(abs_pref.clone()),
-                            commit_oid: None,
-                            record_mode: BablFRecordMode::DryRun,
-                            format,
-                        })
+                        let abs_prop_pref_err = execute_babl_f_propose(
+                            &BablFProposeOptions {
+                                repo_path: default_repo.clone(),
+                                signal_log: Some(log_path.clone()),
+                                preferences: Some(abs_pref.clone()),
+                                commit_oid: None,
+                                record_mode: BablFRecordMode::DryRun,
+                                format,
+                            },
+                            &mut runner,
+                        )
                         .is_err();
                         prop_assert!(abs_prop_pref_err);
                         let empty_file = dir.join("empty.jsonl");
@@ -569,44 +676,54 @@ mod babl_f_props {
                         ) {
                             let no_fb_err = execute_babl_f_propose_with_fallback(
                                 &BablFProposeOptions {
-                                    signal_log: empty_path,
+                                    repo_path: default_repo.clone(),
+                                    signal_log: Some(empty_path),
                                     preferences: None,
                                     commit_oid: None,
                                     record_mode: BablFRecordMode::DryRun,
                                     format,
                                 },
+                                &mut runner,
                                 None,
                             )
                             .is_err();
                             prop_assert!(no_fb_err);
                         }
                         if let Ok(p_rat) = RationaleText::try_new("prop rat".to_owned()) {
-                            let abs_dec_log_err = execute_babl_f_decide(&BablFDecideOptions {
-                                signal_log: abs_log,
-                                target_event: id10,
-                                verdict: HumanVerdict::Deferred,
-                                rationale: p_rat.clone(),
-                                preferences: None,
-                                commit_oid: None,
-                                supersedes_rule: None,
-                                trade_off: None,
-                                retirement_gate: None,
-                                format,
-                            })
+                            let abs_dec_log_err = execute_babl_f_decide(
+                                &BablFDecideOptions {
+                                    repo_path: default_repo.clone(),
+                                    signal_log: Some(abs_log),
+                                    target_event: id10,
+                                    verdict: HumanVerdict::Deferred,
+                                    rationale: p_rat.clone(),
+                                    preferences: None,
+                                    commit_oid: None,
+                                    supersedes_rule: None,
+                                    trade_off: None,
+                                    retirement_gate: None,
+                                    format,
+                                },
+                                &mut runner,
+                            )
                             .is_err();
                             prop_assert!(abs_dec_log_err);
-                            let abs_dec_pref_err = execute_babl_f_decide(&BablFDecideOptions {
-                                signal_log: log_path.clone(),
-                                target_event: id10,
-                                verdict: HumanVerdict::Deferred,
-                                rationale: p_rat.clone(),
-                                preferences: Some(abs_pref),
-                                commit_oid: None,
-                                supersedes_rule: None,
-                                trade_off: None,
-                                retirement_gate: None,
-                                format,
-                            })
+                            let abs_dec_pref_err = execute_babl_f_decide(
+                                &BablFDecideOptions {
+                                    repo_path: default_repo.clone(),
+                                    signal_log: Some(log_path.clone()),
+                                    target_event: id10,
+                                    verdict: HumanVerdict::Deferred,
+                                    rationale: p_rat.clone(),
+                                    preferences: Some(abs_pref),
+                                    commit_oid: None,
+                                    supersedes_rule: None,
+                                    trade_off: None,
+                                    retirement_gate: None,
+                                    format,
+                                },
+                                &mut runner,
+                            )
                             .is_err();
                             prop_assert!(abs_dec_pref_err);
                             let dec_sync_err = symbiote_runtime::sync_probe::with_sync(
@@ -614,18 +731,22 @@ mod babl_f_props {
                                     Err(std::io::Error::other("injected decide sync fail"))
                                 }),
                                 || {
-                                    execute_babl_f_decide(&BablFDecideOptions {
-                                        signal_log: log_path.clone(),
-                                        target_event: id10,
-                                        verdict: HumanVerdict::Deferred,
-                                        rationale: p_rat.clone(),
-                                        preferences: None,
-                                        commit_oid: None,
-                                        supersedes_rule: None,
-                                        trade_off: None,
-                                        retirement_gate: None,
-                                        format,
-                                    })
+                                    execute_babl_f_decide(
+                                        &BablFDecideOptions {
+                                            repo_path: default_repo.clone(),
+                                            signal_log: Some(log_path.clone()),
+                                            target_event: id10,
+                                            verdict: HumanVerdict::Deferred,
+                                            rationale: p_rat.clone(),
+                                            preferences: None,
+                                            commit_oid: None,
+                                            supersedes_rule: None,
+                                            trade_off: None,
+                                            retirement_gate: None,
+                                            format,
+                                        },
+                                        &mut runner,
+                                    )
                                 },
                             )
                             .is_err();
@@ -655,27 +776,35 @@ mod babl_f_props {
                                     ov_file.to_string_lossy().into_owned(),
                                 )
                             {
-                                let ov_prop_err = execute_babl_f_propose(&BablFProposeOptions {
-                                    signal_log: ov_path.clone(),
-                                    preferences: None,
-                                    commit_oid: None,
-                                    record_mode: BablFRecordMode::AppendToLog,
-                                    format,
-                                })
+                                let ov_prop_err = execute_babl_f_propose(
+                                    &BablFProposeOptions {
+                                        repo_path: default_repo.clone(),
+                                        signal_log: Some(ov_path.clone()),
+                                        preferences: None,
+                                        commit_oid: None,
+                                        record_mode: BablFRecordMode::AppendToLog,
+                                        format,
+                                    },
+                                    &mut runner,
+                                )
                                 .is_err();
                                 prop_assert!(ov_prop_err);
-                                let ov_dec_err = execute_babl_f_decide(&BablFDecideOptions {
-                                    signal_log: ov_path,
-                                    target_event: id13m,
-                                    verdict: HumanVerdict::Deferred,
-                                    rationale: p_rat,
-                                    preferences: None,
-                                    commit_oid: None,
-                                    supersedes_rule: None,
-                                    trade_off: None,
-                                    retirement_gate: None,
-                                    format,
-                                })
+                                let ov_dec_err = execute_babl_f_decide(
+                                    &BablFDecideOptions {
+                                        repo_path: default_repo.clone(),
+                                        signal_log: Some(ov_path),
+                                        target_event: id13m,
+                                        verdict: HumanVerdict::Deferred,
+                                        rationale: p_rat,
+                                        preferences: None,
+                                        commit_oid: None,
+                                        supersedes_rule: None,
+                                        trade_off: None,
+                                        retirement_gate: None,
+                                        format,
+                                    },
+                                    &mut runner,
+                                )
                                 .is_err();
                                 prop_assert!(ov_dec_err);
                             }
@@ -690,19 +819,29 @@ mod babl_f_props {
                                     Err(std::io::Error::other("injected propose sync fail"))
                                 }),
                                 || {
-                                    execute_babl_f_propose(&BablFProposeOptions {
-                                        signal_log: fresh_rec_path,
-                                        preferences: None,
-                                        commit_oid: None,
-                                        record_mode: BablFRecordMode::AppendToLog,
-                                        format,
-                                    })
+                                    execute_babl_f_propose(
+                                        &BablFProposeOptions {
+                                            repo_path: default_repo.clone(),
+                                            signal_log: Some(fresh_rec_path),
+                                            preferences: None,
+                                            commit_oid: None,
+                                            record_mode: BablFRecordMode::AppendToLog,
+                                            format,
+                                        },
+                                        &mut runner,
+                                    )
                                 },
                             )
                             .is_err();
                             prop_assert!(prop_sync_err);
                         }
                     }
+                    let empty_append_err = append_line_durably(std::path::Path::new(""), "{}").is_err();
+                    prop_assert!(empty_append_err);
+                    let blocker = dir.join("blocker");
+                    drop(fs::write(&blocker, "x"));
+                    let child_append_err = append_line_durably(&blocker.join("child.jsonl"), "{}").is_err();
+                    prop_assert!(child_append_err);
                     let dir_append_err = append_line_durably(&dir, "{}").is_err();
                     prop_assert!(dir_append_err);
                     let fail_sync = symbiote_runtime::sync_probe::with_sync(

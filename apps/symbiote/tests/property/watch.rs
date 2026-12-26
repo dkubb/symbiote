@@ -22,23 +22,25 @@ use symbiote_runtime::{ManualClock, ManualDrainWait, ManualTempIdPort};
 use verin::Predicate as _;
 
 use super::{
-    CommitExplorationState, DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_PASS_BUDGET_SECS,
-    DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading,
-    DstCovReadingError, FAULT_SEED_OFFSET, GitRefName, MAX_SEED_CURSOR, MAX_WATCH_CYCLES,
-    MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SCHEDULE_SEED_OFFSET,
-    SafeGitRef, SafeGitRefError, SeedWindow, SeedWindowError, SignalLogPath, SignalLogRecord,
-    WATCH_PRODUCER_ID, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
+    CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
+    DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
+    DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading, DstCovReadingError, FAULT_SEED_OFFSET,
+    GitRefName, MAX_SEED_CURSOR, MAX_WATCH_CYCLES, MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE,
+    MAX_WATCH_WINDOW_BUDGET_MS, SCHEDULE_SEED_OFFSET, SafeGitRef, SafeGitRefError, SeedWindow,
+    SeedWindowError, SignalLogPath, SignalLogRecord, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME,
+    WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
     WatchExplorationMode, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
     WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchScratchDir,
     WatchStopReason, WatchWindowBudgetMs, append_signal_line_with_io, build_causal_parents,
     build_watch_command_spec, emit_signal_record_from_parts, encode_observation_record_json,
     execute_watch_dyn_with_cargo, execute_watch_with_ports,
     extract_mutant_crate_name_with_fallback, load_signal_log, next_watch_event_id,
-    parse_and_replay_signal_log, parse_dst_cov_reading, parse_signal_event_params,
-    parse_signal_log_path, parse_signal_summary, parse_surviving_mutant_witness,
-    parse_surviving_mutant_witness_with_fallback, parse_watch_scratch_dir, parse_watch_working_dir,
-    plan_cycle_passes, rehydrate_commit_states, run_git_command_with_program, write_signal_line,
-    write_signal_line_file,
+    parse_and_replay_signal_log, parse_common_git_dir, parse_dst_cov_reading,
+    parse_signal_event_params, parse_signal_log_path, parse_signal_summary,
+    parse_surviving_mutant_witness, parse_surviving_mutant_witness_with_fallback,
+    parse_watch_scratch_dir, parse_watch_working_dir, plan_cycle_passes, rehydrate_commit_states,
+    resolve_common_git_dir, resolve_default_signal_log_path, resolve_signal_log_path,
+    run_git_command_with_program, write_signal_line, write_signal_line_file,
 };
 use crate::cli::{OutputFormat, PollIntervalMs, SeedCount};
 
@@ -435,8 +437,25 @@ proptest! {
             prop_assert!(build_watch_command_spec("git", vec![], None).is_ok());
             prop_assert!(parse_signal_summary("ok summary".to_owned()).is_ok());
             prop_assert!(parse_watch_scratch_dir("/tmp/s".to_owned()).is_ok());
+            prop_assert!(parse_common_git_dir("/tmp/repo/.git".to_owned()).is_ok());
             prop_assert!(parse_signal_log_path("/tmp/l.jsonl".to_owned()).is_ok());
             prop_assert!(next_watch_event_id(1).is_ok());
+            if let (Ok(repo), Ok(explicit)) = (
+                WatchRepoPath::try_new("/tmp/repo".to_owned()),
+                SignalLogPath::try_new("/tmp/explicit.jsonl".to_owned()),
+            ) {
+                let t30 = CliTimeoutSecs::const_new::<DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS>();
+                runner.push_ok(".git\n");
+                prop_assert!(resolve_common_git_dir(&mut runner, &repo, t30).is_ok());
+                runner.push_ok("/shared/.git\n");
+                prop_assert!(resolve_default_signal_log_path(&mut runner, &repo, t30).is_ok());
+                prop_assert_eq!(
+                    resolve_signal_log_path(Some(&explicit), &mut runner, &repo, t30).ok(),
+                    Some(explicit)
+                );
+                runner.push_ok(".git\n");
+                prop_assert!(resolve_signal_log_path(None, &mut runner, &repo, t30).is_ok());
+            }
         } else {
             prop_assert!(parse_watch_working_dir(String::new()).is_err());
             prop_assert!(build_watch_command_spec("", vec![], None).is_err());
@@ -444,8 +463,26 @@ proptest! {
             prop_assert!(build_watch_command_spec("git", vec![], Some("")).is_err());
             prop_assert!(parse_signal_summary(String::new()).is_err());
             prop_assert!(parse_watch_scratch_dir(String::new()).is_err());
+            prop_assert!(parse_common_git_dir(String::new()).is_err());
             prop_assert!(parse_signal_log_path(String::new()).is_err());
             prop_assert!(next_watch_event_id(i64::MAX as u64).is_err());
+            if let Ok(repo) = WatchRepoPath::try_new("/tmp/repo".to_owned()) {
+                let t30 = CliTimeoutSecs::const_new::<DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS>();
+                runner.push_ok("  \n");
+                prop_assert!(resolve_common_git_dir(&mut runner, &repo, t30).is_err());
+                runner.push_fail(128, "not a repo");
+                prop_assert!(resolve_default_signal_log_path(&mut runner, &repo, t30).is_err());
+                runner.push_fail(128, "not a repo");
+                prop_assert!(resolve_signal_log_path(None, &mut runner, &repo, t30).is_err());
+            }
+            if let Ok(long_repo) = WatchRepoPath::try_new("r".repeat(4095)) {
+                let t30 = CliTimeoutSecs::const_new::<DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS>();
+                runner.push_ok(".git\n");
+                prop_assert!(resolve_common_git_dir(&mut runner, &long_repo, t30).is_err());
+            }
+            if let Ok(long_common) = CommonGitDir::try_new("g".repeat(4090)) {
+                prop_assert!(long_common.default_signal_log_path().is_err());
+            }
         }
 
         if let (Ok(e1), Ok(oid), Ok(summary)) = (
@@ -638,6 +675,8 @@ proptest! {
         let interrupt = AtomicBool::new(false);
 
         let scratch_opt = WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok();
+        let common_git = dir.join("common-git");
+        let common_out = format!("{}\n", common_git.to_string_lossy());
         let Some(mut opts) = build_opts(
             scratch_opt,
             None,
@@ -655,10 +694,16 @@ proptest! {
                 drop(fs::create_dir_all(scratch.join(format!("{WATCH_WORKTREE_PREFIX}stale"))));
                 drop(fs::create_dir_all(scratch.join(format!("{WATCH_TARGET_PREFIX}stale"))));
                 drop(fs::write(scratch.join("other.txt"), "ok"));
+                let durable_dir = common_git.join(WATCH_SIGNAL_LOG_DIR_NAME);
+                drop(fs::create_dir_all(&durable_dir));
                 if let Some(first) = include_str!("../fixtures/watch_signal_log_v1.jsonl").lines().next() {
                     let foreign = first.replacen("\"producer\":7", "\"producer\":1", 1);
-                    drop(fs::write(scratch.join("babl-f-signals.jsonl"), format!("{foreign}\n")));
+                    drop(fs::write(
+                        durable_dir.join(WATCH_SIGNAL_LOG_FILE_NAME),
+                        format!("{foreign}\n"),
+                    ));
                 }
+                runner.push_ok(&common_out);
                 runner.push_ok("");
                 runner.push_ok("");
                 runner.push_ok(&format!("{OID_1}\n"));
@@ -673,6 +718,7 @@ proptest! {
                 let mut opts2 = opts.clone();
                 opts2.max_passes = WatchMaxPasses::const_new::<1>();
                 let mut r2 = PropWatchRunner::new(Arc::clone(&clock));
+                r2.push_ok(&common_out);
                 r2.push_ok(&format!("{OID_2}\n"));
                 r2.push_wt_add();
                 r2.push_ok("ok");
@@ -707,6 +753,7 @@ proptest! {
             }
             2 => {
                 // UnconfirmedTimedOut + IoErr + stderr detail
+                runner.push_ok(&common_out);
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_wt_add();
                 runner.steps.push_back(PropStep::UnconfirmedTimedOut(CliTimeoutSecs::const_new::<5>()));
@@ -719,9 +766,11 @@ proptest! {
             3 => {
                 // Pre-interrupt, mid-pass cancel, and post-pass-1 interrupt
                 interrupt.store(true, Ordering::Release);
+                runner.push_ok(&common_out);
                 prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_ok());
 
                 let mut r_c = PropWatchRunner::new(Arc::clone(&clock));
+                r_c.push_ok(&common_out);
                 r_c.push_ok(&format!("{OID_1}\n"));
                 r_c.push_wt_add();
                 r_c.steps.push_back(PropStep::Cancelled);
@@ -733,6 +782,7 @@ proptest! {
                 let flag = Arc::new(AtomicBool::new(false));
                 let mut r_p1 = PropWatchRunner::new(Arc::clone(&clock));
                 r_p1.interrupt_after_cargo = Some((1, Arc::clone(&flag)));
+                r_p1.push_ok(&common_out);
                 r_p1.push_ok(&format!("{OID_1}\n"));
                 r_p1.push_wt_add();
                 r_p1.push_ok("ok");
@@ -759,7 +809,8 @@ proptest! {
                 o_cont.mutants_probe_every = Some(WatchProbeCadence::const_new::<1>());
                 o_cont.max_window_budget_ms = Some(WatchWindowBudgetMs::const_new::<500>());
                 o_cont.cycle_limit = WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<4>());
-                // Cycle 1: verify + dst + cov unparseable + mutants fail (no MISSED)
+                // Common Git directory discovery + Cycle 1: verify + dst + cov unparseable + mutants fail (no MISSED)
+                runner.push_ok(&common_out);
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_wt_add();
                 runner.push_ok("verify");
@@ -830,6 +881,7 @@ proptest! {
                 // Cycle budget exhaustion (both Ok and log write Err on pass 2) + single-pass max_passes=4
                 let mut o_b = opts.clone();
                 o_b.max_window_budget_ms = Some(WatchWindowBudgetMs::const_new::<5>());
+                runner.push_ok(&common_out);
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_wt_add();
                 runner.push_ok("verify");
@@ -871,6 +923,8 @@ proptest! {
         drop(fs::write(&blocker, "f"));
 
         let scratch_opt = WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok();
+        let common_git = dir.join("common-git");
+        let common_out = format!("{}\n", common_git.to_string_lossy());
         let Some(opts) = build_opts(
             scratch_opt,
             None,
@@ -884,15 +938,14 @@ proptest! {
 
         match err_mode {
             0 => {
-                // Invalid cargo_bin, bad temp_id scratch, oversized signal_log, and load_signal_log dir error
+                // Invalid cargo_bin, bad temp_id scratch, bad common git dir, and load_signal_log dir error
                 prop_assert!(execute_watch_dyn_with_cargo(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt, "").is_err());
                 let mut o_none = opts.clone();
                 o_none.scratch_dir = None;
                 let bad_temp = ManualTempIdPort::new(PathBuf::from("a\nb"), NonZeroU32::MIN);
                 prop_assert!(execute_watch_with_ports(&o_none, &mut runner, &clock, &bad_temp, &drain, &interrupt).is_err());
-                let mut o_long = opts.clone();
-                o_long.scratch_dir = WatchScratchDir::try_new("a".repeat(4090)).ok();
-                prop_assert!(execute_watch_with_ports(&o_long, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+                runner.push_ok("  \n");
+                prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
                 prop_assert!(load_signal_log(&dir).is_err());
                 let mut o_dir_log = opts;
                 o_dir_log.signal_log_path =
@@ -918,17 +971,22 @@ proptest! {
             }
             2 => {
                 // Git rev-parse io err, non-zero exit, bad oid, worktree add fail, mid-cycle rev-parse fail
+                runner.push_ok(&common_out);
                 runner.steps.push_back(PropStep::IoErr("git"));
                 prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+                runner.push_ok(&common_out);
                 runner.push_fail(128, "ref");
                 prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+                runner.push_ok(&common_out);
                 runner.push_ok("bad");
                 prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+                runner.push_ok(&common_out);
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_fail(128, "wt");
                 runner.push_ok("");
                 runner.push_ok("");
                 prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
+                runner.push_ok(&common_out);
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_wt_add();
                 runner.push_ok("ok");

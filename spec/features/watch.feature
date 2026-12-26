@@ -72,3 +72,12 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       When one cycle exhausts its millisecond budget before the next pass and a later cycle observes a newer commit OID mid-exploration
       Then no pass spawns after the cycle budget is exhausted and the timed-out boundary is logged without advancing the uncovered seed cursor
       And mid-exploration preemption removes the superseded detached scratch worktree and switches cleanly to the newer commit OID
+
+  Rule: Default signal logs live below the repository common Git directory and stay shared across worktrees
+
+    @WATCH-09
+    Scenario: Watch and babl-f report share one durable default signal log below the common Git directory
+      Given a local Git repository with a linked worktree and a separate system temporary directory
+      When sym watch evaluates a commit with no explicit signal log path and sym babl-f report runs without an explicit signal log path
+      Then the default watch signal log is written below the repository common Git directory outside the system temporary directory while scratch worktrees stay temporary
+      And evaluating from the linked worktree and running babl-f report from either checkout resolve the same durable signal log

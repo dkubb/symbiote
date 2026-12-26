@@ -31,7 +31,10 @@ use super::{
 use crate::backtest::{BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS};
 use crate::cli::OutputFormat;
 use crate::review::{PreferencesPath, SignalLogPath};
-use crate::watch::{SignalLogRecord as WatchSignalLogRecord, WatchRepoPath, WatchScratchDir};
+use crate::watch::{
+    DEFAULT_WATCH_REPO, SignalLogRecord as WatchSignalLogRecord, WATCH_SIGNAL_LOG_DIR_NAME,
+    WATCH_SIGNAL_LOG_FILE_NAME, WatchRepoPath, WatchScratchDir,
+};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -434,18 +437,104 @@ mod command_execution {
         Some((log_path, pref_path))
     }
 
+    fn report_opts(
+        repo: &WatchRepoPath,
+        signal_log: Option<SignalLogPath>,
+        preferences: Option<PreferencesPath>,
+        format: OutputFormat,
+    ) -> BablFReportOptions {
+        BablFReportOptions { repo_path: repo.clone(), signal_log, preferences, format }
+    }
+
+    fn propose_opts(
+        repo: &WatchRepoPath,
+        signal_log: Option<SignalLogPath>,
+        preferences: Option<PreferencesPath>,
+        commit_oid: Option<GitOid>,
+        record_mode: BablFRecordMode,
+        format: OutputFormat,
+    ) -> BablFProposeOptions {
+        BablFProposeOptions {
+            repo_path: repo.clone(),
+            signal_log,
+            preferences,
+            commit_oid,
+            record_mode,
+            format,
+        }
+    }
+
+    fn decide_opts(
+        repo: &WatchRepoPath,
+        signal_log: Option<SignalLogPath>,
+        target_event: EventId,
+        verdict: HumanVerdict,
+        rationale: RationaleText,
+        preferences: Option<PreferencesPath>,
+    ) -> BablFDecideOptions {
+        BablFDecideOptions {
+            repo_path: repo.clone(),
+            signal_log,
+            target_event,
+            verdict,
+            rationale,
+            preferences,
+            commit_oid: None,
+            supersedes_rule: None,
+            trade_off: None,
+            retirement_gate: None,
+            format: OutputFormat::Text,
+        }
+    }
+
+    fn build_accept_decide_cmd(
+        repo: &WatchRepoPath,
+        log_path: SignalLogPath,
+        target: EventId,
+        pref_path: PreferencesPath,
+    ) -> Option<BablFCommand> {
+        let mut dec = decide_opts(
+            repo,
+            Some(log_path),
+            target,
+            HumanVerdict::Accepted,
+            RationaleText::try_new("Promote and retire old guidance.".to_owned()).ok()?,
+            Some(pref_path),
+        );
+        dec.commit_oid = sample_oid();
+        dec.supersedes_rule = Some(RuleId::try_new("local:old-rule".to_owned()).ok()?);
+        dec.trade_off = Some(BablFTradeOffInput {
+            winning_rule: RuleId::try_new("local:new-rule".to_owned()).ok()?,
+            yielding_rule: RuleId::try_new("local:old-rule".to_owned()).ok()?,
+            why: RationaleText::try_new("Proof beats prose.".to_owned()).ok()?,
+            context: RationaleText::try_new("L2 invariant check.".to_owned()).ok()?,
+        });
+        dec.retirement_gate = Some(MutationExitCheck {
+            replacement_layer: PreventionLayer::BoundaryProof,
+            retired_layer: PreventionLayer::Guidance,
+            mutants_tested: 4,
+            mutants_killed: 4,
+            witness: None,
+        });
+        dec.format = OutputFormat::Json;
+        Some(BablFCommand::Decide(Box::new(dec)))
+    }
+
     #[test]
     fn executes_report_propose_and_decide_happy_paths() {
         let checked = (|| -> Option<()> {
             let dir = fresh_temp_dir("symbiote-unit-babl-f-ok");
             let (log_path, pref_path) = write_sample_fixture(&dir)?;
             let log_file = std::path::PathBuf::from(log_path.as_str());
+            let r = WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?;
+            let (log_opt, pref_opt) = (Some(log_path.clone()), Some(pref_path.clone()));
 
-            let rep_cmd = BablFCommand::Report(BablFReportOptions {
-                signal_log: log_path.clone(),
-                preferences: Some(pref_path.clone()),
-                format: OutputFormat::Json,
-            });
+            let rep_cmd = BablFCommand::Report(report_opts(
+                &r,
+                log_opt.clone(),
+                pref_opt.clone(),
+                OutputFormat::Json,
+            ));
             assert_eq!(rep_cmd.format(), OutputFormat::Json);
             let clock = ManualClock::new();
             let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(1)?);
@@ -454,20 +543,21 @@ mod command_execution {
                 execute_babl_f_with_ports(&rep_cmd, &mut runner, &clock, &temp_id).ok()?;
             assert!(matches!(
                 rep_out,
-                BablFOutput::Report(ref r)
-                    if r.report.total_events == 3
-                        && !r.report.clusters.is_empty()
-                        && !r.report.orthogonal_challenges.is_empty()
+                BablFOutput::Report(ref rep)
+                    if rep.report.total_events == 3
+                        && !rep.report.clusters.is_empty()
+                        && !rep.report.orthogonal_challenges.is_empty()
             ));
 
             let before_bytes = fs::read(&log_file).ok()?;
-            let prop_dry = BablFCommand::Propose(BablFProposeOptions {
-                signal_log: log_path.clone(),
-                preferences: Some(pref_path.clone()),
-                commit_oid: None,
-                record_mode: BablFRecordMode::DryRun,
-                format: OutputFormat::Text,
-            });
+            let prop_dry = BablFCommand::Propose(propose_opts(
+                &r,
+                log_opt.clone(),
+                pref_opt.clone(),
+                None,
+                BablFRecordMode::DryRun,
+                OutputFormat::Text,
+            ));
             assert_eq!(prop_dry.format(), OutputFormat::Text);
             let dry_out =
                 execute_babl_f_with_ports(&prop_dry, &mut runner, &clock, &temp_id).ok()?;
@@ -478,13 +568,14 @@ mod command_execution {
             ));
             assert_eq!(fs::read(&log_file).ok()?, before_bytes);
 
-            let prop_rec = BablFCommand::Propose(BablFProposeOptions {
-                signal_log: log_path.clone(),
-                preferences: Some(pref_path.clone()),
-                commit_oid: sample_oid(),
-                record_mode: BablFRecordMode::AppendToLog,
-                format: OutputFormat::Json,
-            });
+            let prop_rec = BablFCommand::Propose(propose_opts(
+                &r,
+                log_opt,
+                pref_opt,
+                sample_oid(),
+                BablFRecordMode::AppendToLog,
+                OutputFormat::Json,
+            ));
             let recorded_out =
                 execute_babl_f_with_ports(&prop_rec, &mut runner, &clock, &temp_id).ok()?;
             let recorded_target = match recorded_out {
@@ -501,30 +592,7 @@ mod command_execution {
                 BablFOutput::Propose(ref p) if p.recorded_event_ids.is_empty()
             ));
 
-            let decide_cmd = BablFCommand::Decide(Box::new(BablFDecideOptions {
-                signal_log: log_path,
-                target_event: recorded_target,
-                verdict: HumanVerdict::Accepted,
-                rationale: RationaleText::try_new("Promote and retire old guidance.".to_owned())
-                    .ok()?,
-                preferences: Some(pref_path),
-                commit_oid: sample_oid(),
-                supersedes_rule: Some(RuleId::try_new("local:old-rule".to_owned()).ok()?),
-                trade_off: Some(BablFTradeOffInput {
-                    winning_rule: RuleId::try_new("local:new-rule".to_owned()).ok()?,
-                    yielding_rule: RuleId::try_new("local:old-rule".to_owned()).ok()?,
-                    why: RationaleText::try_new("Proof beats prose.".to_owned()).ok()?,
-                    context: RationaleText::try_new("L2 invariant check.".to_owned()).ok()?,
-                }),
-                retirement_gate: Some(MutationExitCheck {
-                    replacement_layer: PreventionLayer::BoundaryProof,
-                    retired_layer: PreventionLayer::Guidance,
-                    mutants_tested: 4,
-                    mutants_killed: 4,
-                    witness: None,
-                }),
-                format: OutputFormat::Json,
-            }));
+            let decide_cmd = build_accept_decide_cmd(&r, log_path, recorded_target, pref_path)?;
             assert_eq!(decide_cmd.format(), OutputFormat::Json);
             let dec_out =
                 execute_babl_f_with_ports(&decide_cmd, &mut runner, &clock, &temp_id).ok()?;
@@ -557,7 +625,7 @@ mod command_execution {
                 scratch_dir: Some(
                     WatchScratchDir::try_new(dir.join("sc").to_string_lossy().into_owned()).ok()?,
                 ),
-                signal_log: bt_log,
+                signal_log: Some(bt_log),
                 timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
                 stratum: WorkStratum::L2,
                 affected_crates: AffectedCrates::empty(),
@@ -592,61 +660,75 @@ mod command_execution {
         let checked = (|| -> Option<()> {
             let dir = fresh_temp_dir("symbiote-unit-babl-f-err");
             let (log_path, _) = write_sample_fixture(&dir)?;
+            let default_repo = WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?;
+            let mut runner = FakeProcessRunner::new();
 
             assert!(
-                execute_babl_f_decide(&BablFDecideOptions {
-                    signal_log: log_path.clone(),
-                    target_event: EventId::try_new(99, 99).ok()?,
-                    verdict: HumanVerdict::Accepted,
-                    rationale: RationaleText::try_new("bad".to_owned()).ok()?,
-                    preferences: None,
-                    commit_oid: None,
-                    supersedes_rule: None,
-                    trade_off: None,
-                    retirement_gate: None,
-                    format: OutputFormat::Text,
-                })
+                execute_babl_f_decide(
+                    &BablFDecideOptions {
+                        repo_path: default_repo.clone(),
+                        signal_log: Some(log_path.clone()),
+                        target_event: EventId::try_new(99, 99).ok()?,
+                        verdict: HumanVerdict::Accepted,
+                        rationale: RationaleText::try_new("bad".to_owned()).ok()?,
+                        preferences: None,
+                        commit_oid: None,
+                        supersedes_rule: None,
+                        trade_off: None,
+                        retirement_gate: None,
+                        format: OutputFormat::Text,
+                    },
+                    &mut runner,
+                )
                 .is_err()
             );
             assert!(
-                execute_babl_f_decide(&BablFDecideOptions {
-                    signal_log: log_path.clone(),
-                    target_event: EventId::try_new(10, 1).ok()?,
-                    verdict: HumanVerdict::Accepted,
-                    rationale: RationaleText::try_new("same rule".to_owned()).ok()?,
-                    preferences: None,
-                    commit_oid: None,
-                    supersedes_rule: None,
-                    trade_off: Some(BablFTradeOffInput {
-                        winning_rule: RuleId::try_new("local:same".to_owned()).ok()?,
-                        yielding_rule: RuleId::try_new("local:same".to_owned()).ok()?,
-                        why: RationaleText::try_new("why".to_owned()).ok()?,
-                        context: RationaleText::try_new("ctx".to_owned()).ok()?,
-                    }),
-                    retirement_gate: None,
-                    format: OutputFormat::Text,
-                })
+                execute_babl_f_decide(
+                    &BablFDecideOptions {
+                        repo_path: default_repo.clone(),
+                        signal_log: Some(log_path.clone()),
+                        target_event: EventId::try_new(10, 1).ok()?,
+                        verdict: HumanVerdict::Accepted,
+                        rationale: RationaleText::try_new("same rule".to_owned()).ok()?,
+                        preferences: None,
+                        commit_oid: None,
+                        supersedes_rule: None,
+                        trade_off: Some(BablFTradeOffInput {
+                            winning_rule: RuleId::try_new("local:same".to_owned()).ok()?,
+                            yielding_rule: RuleId::try_new("local:same".to_owned()).ok()?,
+                            why: RationaleText::try_new("why".to_owned()).ok()?,
+                            context: RationaleText::try_new("ctx".to_owned()).ok()?,
+                        }),
+                        retirement_gate: None,
+                        format: OutputFormat::Text,
+                    },
+                    &mut runner,
+                )
                 .is_err()
             );
             assert!(
-                execute_babl_f_decide(&BablFDecideOptions {
-                    signal_log: log_path.clone(),
-                    target_event: EventId::try_new(10, 1).ok()?,
-                    verdict: HumanVerdict::Accepted,
-                    rationale: RationaleText::try_new("weak gate".to_owned()).ok()?,
-                    preferences: None,
-                    commit_oid: None,
-                    supersedes_rule: None,
-                    trade_off: None,
-                    retirement_gate: Some(MutationExitCheck {
-                        replacement_layer: PreventionLayer::BoundaryProof,
-                        retired_layer: PreventionLayer::Guidance,
-                        mutants_tested: 4,
-                        mutants_killed: 3,
-                        witness: None,
-                    }),
-                    format: OutputFormat::Text,
-                })
+                execute_babl_f_decide(
+                    &BablFDecideOptions {
+                        repo_path: default_repo,
+                        signal_log: Some(log_path.clone()),
+                        target_event: EventId::try_new(10, 1).ok()?,
+                        verdict: HumanVerdict::Accepted,
+                        rationale: RationaleText::try_new("weak gate".to_owned()).ok()?,
+                        preferences: None,
+                        commit_oid: None,
+                        supersedes_rule: None,
+                        trade_off: None,
+                        retirement_gate: Some(MutationExitCheck {
+                            replacement_layer: PreventionLayer::BoundaryProof,
+                            retired_layer: PreventionLayer::Guidance,
+                            mutants_tested: 4,
+                            mutants_killed: 3,
+                            witness: None,
+                        }),
+                        format: OutputFormat::Text,
+                    },
+                    &mut runner,
+                )
                 .is_err()
             );
 
@@ -661,46 +743,54 @@ mod command_execution {
         let checked = (|| -> Option<()> {
             let dir = fresh_temp_dir("symbiote-unit-babl-f-io");
             let (log_path, _) = write_sample_fixture(&dir)?;
+            let default_repo = WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?;
+            let mut runner = FakeProcessRunner::new();
             let absent_log =
                 SignalLogPath::try_new(dir.join("absent.jsonl").to_string_lossy().into_owned())
                     .ok()?;
             let absent_pref =
                 PreferencesPath::try_new(dir.join("absent.md").to_string_lossy().into_owned())
                     .ok()?;
+            let txt = OutputFormat::Text;
+            let dry = BablFRecordMode::DryRun;
             assert!(
-                execute_babl_f_report(&BablFReportOptions {
-                    signal_log: absent_log.clone(),
-                    preferences: None,
-                    format: OutputFormat::Text,
-                })
+                execute_babl_f_report(
+                    &report_opts(&default_repo, Some(absent_log.clone()), None, txt),
+                    &mut runner,
+                )
                 .is_err()
             );
             assert!(
-                execute_babl_f_report(&BablFReportOptions {
-                    signal_log: log_path.clone(),
-                    preferences: Some(absent_pref.clone()),
-                    format: OutputFormat::Text,
-                })
+                execute_babl_f_report(
+                    &report_opts(
+                        &default_repo,
+                        Some(log_path.clone()),
+                        Some(absent_pref.clone()),
+                        txt,
+                    ),
+                    &mut runner,
+                )
                 .is_err()
             );
             assert!(
-                execute_babl_f_propose(&BablFProposeOptions {
-                    signal_log: absent_log.clone(),
-                    preferences: None,
-                    commit_oid: None,
-                    record_mode: BablFRecordMode::DryRun,
-                    format: OutputFormat::Text,
-                })
+                execute_babl_f_propose(
+                    &propose_opts(&default_repo, Some(absent_log.clone()), None, None, dry, txt),
+                    &mut runner,
+                )
                 .is_err()
             );
             assert!(
-                execute_babl_f_propose(&BablFProposeOptions {
-                    signal_log: log_path.clone(),
-                    preferences: Some(absent_pref.clone()),
-                    commit_oid: None,
-                    record_mode: BablFRecordMode::DryRun,
-                    format: OutputFormat::Text,
-                })
+                execute_babl_f_propose(
+                    &propose_opts(
+                        &default_repo,
+                        Some(log_path.clone()),
+                        Some(absent_pref.clone()),
+                        None,
+                        dry,
+                        txt,
+                    ),
+                    &mut runner,
+                )
                 .is_err()
             );
             let empty_file = dir.join("empty.jsonl");
@@ -709,13 +799,8 @@ mod command_execution {
                 SignalLogPath::try_new(empty_file.to_string_lossy().into_owned()).ok()?;
             assert!(
                 execute_babl_f_propose_with_fallback(
-                    &BablFProposeOptions {
-                        signal_log: empty_path,
-                        preferences: None,
-                        commit_oid: None,
-                        record_mode: BablFRecordMode::DryRun,
-                        format: OutputFormat::Text,
-                    },
+                    &propose_opts(&default_repo, Some(empty_path), None, None, dry, txt),
+                    &mut runner,
                     None,
                 )
                 .is_err()
@@ -725,13 +810,17 @@ mod command_execution {
             let sync_fail_prop = symbiote_runtime::sync_probe::with_sync(
                 std::rc::Rc::new(|_| Err(std::io::Error::other("injected propose sync fail"))),
                 || {
-                    execute_babl_f_propose(&BablFProposeOptions {
-                        signal_log: log_path.clone(),
-                        preferences: None,
-                        commit_oid: None,
-                        record_mode: BablFRecordMode::AppendToLog,
-                        format: OutputFormat::Text,
-                    })
+                    execute_babl_f_propose(
+                        &propose_opts(
+                            &default_repo,
+                            Some(log_path.clone()),
+                            None,
+                            None,
+                            BablFRecordMode::AppendToLog,
+                            txt,
+                        ),
+                        &mut runner,
+                    )
                 },
             );
             assert!(sync_fail_prop.is_err());
@@ -739,21 +828,15 @@ mod command_execution {
             let rat = RationaleText::try_new("test rationale".to_owned()).ok()?;
             let target_10 = EventId::try_new(10, 1).ok()?;
             for (sig, pref) in [(absent_log, None), (log_path, Some(absent_pref))] {
-                assert!(
-                    execute_babl_f_decide(&BablFDecideOptions {
-                        signal_log: sig,
-                        target_event: target_10,
-                        verdict: HumanVerdict::Deferred,
-                        rationale: rat.clone(),
-                        preferences: pref,
-                        commit_oid: None,
-                        supersedes_rule: None,
-                        trade_off: None,
-                        retirement_gate: None,
-                        format: OutputFormat::Text,
-                    })
-                    .is_err()
+                let d_opts = decide_opts(
+                    &default_repo,
+                    Some(sig),
+                    target_10,
+                    HumanVerdict::Deferred,
+                    rat.clone(),
+                    pref,
                 );
+                assert!(execute_babl_f_decide(&d_opts, &mut runner).is_err());
             }
             drop(fs::remove_dir_all(&dir));
             Some(())
@@ -766,23 +849,29 @@ mod command_execution {
         let checked = (|| -> Option<()> {
             let dir = fresh_temp_dir("symbiote-unit-babl-f-ov");
             let (log_path, _) = write_sample_fixture(&dir)?;
+            let default_repo = WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?;
+            let mut runner = FakeProcessRunner::new();
             let rat = RationaleText::try_new("test rationale".to_owned()).ok()?;
             let target_10_1 = EventId::try_new(10, 1).ok()?;
             let sync_fail_dec = symbiote_runtime::sync_probe::with_sync(
                 std::rc::Rc::new(|_| Err(std::io::Error::other("injected decide sync fail"))),
                 || {
-                    execute_babl_f_decide(&BablFDecideOptions {
-                        signal_log: log_path.clone(),
-                        target_event: target_10_1,
-                        verdict: HumanVerdict::Deferred,
-                        rationale: rat.clone(),
-                        preferences: None,
-                        commit_oid: None,
-                        supersedes_rule: None,
-                        trade_off: None,
-                        retirement_gate: None,
-                        format: OutputFormat::Text,
-                    })
+                    execute_babl_f_decide(
+                        &BablFDecideOptions {
+                            repo_path: default_repo.clone(),
+                            signal_log: Some(log_path.clone()),
+                            target_event: target_10_1,
+                            verdict: HumanVerdict::Deferred,
+                            rationale: rat.clone(),
+                            preferences: None,
+                            commit_oid: None,
+                            supersedes_rule: None,
+                            trade_off: None,
+                            retirement_gate: None,
+                            format: OutputFormat::Text,
+                        },
+                        &mut runner,
+                    )
                 },
             );
             assert!(sync_fail_dec.is_err());
@@ -812,29 +901,37 @@ mod command_execution {
             fs::write(&ov_file, format!("{max_obs_13}\n{max_obs_14}\n")).ok()?;
             let ov_path = SignalLogPath::try_new(ov_file.to_string_lossy().into_owned()).ok()?;
             assert!(
-                execute_babl_f_propose(&BablFProposeOptions {
-                    signal_log: ov_path.clone(),
-                    preferences: None,
-                    commit_oid: None,
-                    record_mode: BablFRecordMode::AppendToLog,
-                    format: OutputFormat::Text,
-                })
+                execute_babl_f_propose(
+                    &BablFProposeOptions {
+                        repo_path: default_repo.clone(),
+                        signal_log: Some(ov_path.clone()),
+                        preferences: None,
+                        commit_oid: None,
+                        record_mode: BablFRecordMode::AppendToLog,
+                        format: OutputFormat::Text,
+                    },
+                    &mut runner,
+                )
                 .is_err()
             );
             assert!(
-                execute_babl_f_decide(&BablFDecideOptions {
-                    signal_log: ov_path,
-                    target_event: EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, i64::MAX as u64)
-                        .ok()?,
-                    verdict: HumanVerdict::Deferred,
-                    rationale: rat,
-                    preferences: None,
-                    commit_oid: None,
-                    supersedes_rule: None,
-                    trade_off: None,
-                    retirement_gate: None,
-                    format: OutputFormat::Text,
-                })
+                execute_babl_f_decide(
+                    &BablFDecideOptions {
+                        repo_path: default_repo,
+                        signal_log: Some(ov_path),
+                        target_event: EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, i64::MAX as u64)
+                            .ok()?,
+                        verdict: HumanVerdict::Deferred,
+                        rationale: rat,
+                        preferences: None,
+                        commit_oid: None,
+                        supersedes_rule: None,
+                        trade_off: None,
+                        retirement_gate: None,
+                        format: OutputFormat::Text,
+                    },
+                    &mut runner,
+                )
                 .is_err()
             );
             assert!(append_line_durably(&dir, "{}").is_err());
@@ -844,6 +941,91 @@ mod command_execution {
                 || append_line_durably(&fail_log, "{}"),
             );
             assert!(fail_res.is_err());
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn resolves_default_signal_log_and_fails_closed_on_discovery_and_parent_errors() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("symbiote-unit-babl-f-default");
+            let (log_path, pref_path) = write_sample_fixture(&dir)?;
+            let default_repo = WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?;
+
+            let common_git = dir.join("common-git");
+            let durable_log =
+                common_git.join(WATCH_SIGNAL_LOG_DIR_NAME).join(WATCH_SIGNAL_LOG_FILE_NAME);
+            fs::create_dir_all(durable_log.parent()?).ok()?;
+            fs::copy(log_path.as_str(), &durable_log).ok()?;
+
+            let mut ok_runner = FakeProcessRunner::new();
+            ok_runner.push_stdout(format!("{}\n", common_git.display()));
+            let rep = execute_babl_f_report(
+                &BablFReportOptions {
+                    repo_path: default_repo.clone(),
+                    signal_log: None,
+                    preferences: Some(pref_path),
+                    format: OutputFormat::Json,
+                },
+                &mut ok_runner,
+            )
+            .ok()?;
+            assert_eq!(rep.signal_log.as_str(), durable_log.to_string_lossy().as_ref());
+            assert_eq!(rep.report.total_events, 3);
+
+            let mut fail_runner = FakeProcessRunner::new();
+            assert!(
+                execute_babl_f_report(
+                    &BablFReportOptions {
+                        repo_path: default_repo.clone(),
+                        signal_log: None,
+                        preferences: None,
+                        format: OutputFormat::Text,
+                    },
+                    &mut fail_runner,
+                )
+                .is_err()
+            );
+            assert!(
+                execute_babl_f_propose(
+                    &BablFProposeOptions {
+                        repo_path: default_repo.clone(),
+                        signal_log: None,
+                        preferences: None,
+                        commit_oid: None,
+                        record_mode: BablFRecordMode::DryRun,
+                        format: OutputFormat::Text,
+                    },
+                    &mut fail_runner,
+                )
+                .is_err()
+            );
+            assert!(
+                execute_babl_f_decide(
+                    &BablFDecideOptions {
+                        repo_path: default_repo,
+                        signal_log: None,
+                        target_event: EventId::try_new(10, 1).ok()?,
+                        verdict: HumanVerdict::Deferred,
+                        rationale: RationaleText::try_new("test rationale".to_owned()).ok()?,
+                        preferences: None,
+                        commit_oid: None,
+                        supersedes_rule: None,
+                        trade_off: None,
+                        retirement_gate: None,
+                        format: OutputFormat::Text,
+                    },
+                    &mut fail_runner,
+                )
+                .is_err()
+            );
+            assert!(append_line_durably(std::path::Path::new(""), "{}").is_err());
+            let blocker = dir.join("blocker");
+            fs::write(&blocker, "x").ok()?;
+            assert!(append_line_durably(&blocker.join("child.jsonl"), "{}").is_err());
+
             drop(fs::remove_dir_all(&dir));
             Some(())
         })();
