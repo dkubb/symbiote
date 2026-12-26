@@ -703,3 +703,15 @@ fn kernel_targeted_precondition_fuzz_exercises_broad_refusal_and_recovery_matrix
         all_refusals.len()
     );
 }
+
+/// Check one kernel command fuzz seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_command_seed(seed: u64) -> Result<(), SimError> {
+    run_kernel_command_fuzz_stats(seed, &mut KernelFuzzStats::default()).map(drop)
+}
+
+/// Check one targeted kernel fuzz seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_targeted_seed(seed: u64) -> Result<(), SimError> {
+    run_kernel_targeted_fuzz(seed).map(drop)
+}

@@ -352,7 +352,7 @@ fn a_run_passes_only_with_proof_of_the_requested_window() -> Result<(), String> 
         (
             &window,
             &[("RAN", &every)],
-            "dst: all 18 seed-window tracks ran start_seed=5000 seeds=25 trials=8\n",
+            "dst: all 32 seed-window tracks ran start_seed=5000 seeds=25 trials=8\n",
         ),
         (
             &filtered,

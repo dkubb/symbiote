@@ -35,12 +35,21 @@ pub(crate) const DST_TEST_PACKAGE: &str = "symbiote-sim";
 /// each, so a track that is added or removed on one side only fails the run.
 pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "atlas_routing",
+    "atlas_routing_contract",
+    "atlas_worlds",
+    "cli_stop_contract",
     "clock_deadline",
     "continuous_sweep",
     "coordinator_misuse",
     "durable_artifact",
+    "durable_worlds",
     "env_policy",
+    "full_disk",
+    "gemini_wire",
+    "http_transport",
+    "kernel_commands",
     "kernel_targeted_fuzz",
+    "kernel_targeted_model",
     "log_creation",
     "multi_session",
     "ordered_reports",
@@ -51,7 +60,12 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "power_loss",
     "process_control",
     "provider_json",
+    "runner_contract",
     "setsid_containment",
+    "tier0_context",
+    "tier0_event_log",
+    "tier0_petri",
+    "tier0_scheduler",
 ];
 
 /// Default starting seed for `cargo xtask dst`.

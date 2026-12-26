@@ -48,3 +48,15 @@ fn atlas_combinator_catalog_pattern_json_and_splice_world_chaos() {
     assert!(proposed > 5, "expected >5 proposed atlas splices, got {proposed}");
     assert!(admitted > 5, "expected >5 admitted atlas splices, got {admitted}");
 }
+
+/// Check one Atlas routing contract seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_routing_seed(seed: u64) -> Result<(), symbiote_sim::SimError> {
+    routing::run_atlas_routing_chaos(seed).map(drop)
+}
+
+/// Check one generated Atlas world for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_world_seed(seed: u64) -> Result<(), symbiote_sim::SimError> {
+    chaos::run_atlas_chaos(seed).map(drop)
+}

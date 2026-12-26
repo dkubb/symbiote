@@ -530,3 +530,14 @@ fn durable_generated_worlds_preserve_memory_parity_crash_prefixes_and_caps() {
     assert!(ctx_cut_refused > 0, "expected fail-closed truncated context refusals");
     assert_eq!(cap_refusals, 4, "expected all 4 cap and rename refusal probes");
 }
+
+/// Check one durable generated world for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_seed(seed: u64) -> Result<(), SimError> {
+    let report = run_durable_generated_world(seed, FaultProfile::chaos())?;
+    if report.orphan_accepted == 0 {
+        Ok(())
+    } else {
+        Err(SimError::Oracle(OracleError::StateMismatch { field: "durable_world_orphan_accepted" }))
+    }
+}

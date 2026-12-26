@@ -79,3 +79,27 @@ fn tier0_scheduler_disposition_ranker_and_batch_reference_model() {
     }
     assert!(cases > 200);
 }
+
+/// Check one `PetriNet` model seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_petri_seed(seed: u64) -> Result<(), symbiote_sim::SimError> {
+    petri::run_tier0_petri_model(seed).map(drop)
+}
+
+/// Check one `EventLog` model seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_event_log_seed(seed: u64) -> Result<(), symbiote_sim::SimError> {
+    eventlog::run_tier0_event_log_model(seed).map(drop)
+}
+
+/// Check one `Context` model seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_context_seed(seed: u64) -> Result<(), symbiote_sim::SimError> {
+    context::run_tier0_context_model(seed).map(drop)
+}
+
+/// Check one `Scheduler` model seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_scheduler_seed(seed: u64) -> Result<(), symbiote_sim::SimError> {
+    sched::run_tier0_sched_model(seed).map(drop)
+}

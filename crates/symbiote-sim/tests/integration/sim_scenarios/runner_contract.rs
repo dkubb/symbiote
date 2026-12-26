@@ -750,3 +750,9 @@ fn runner_contract_stop_exhaustion_and_zombie_group_confirmation() {
     let res = stop::run();
     assert!(res.is_ok(), "runner_contract::stop failed: {res:?}");
 }
+
+/// Check one process runner contract seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_seed(seed: u64) -> Result<(), SimError> {
+    run_runner_contract_chaos(seed).map(drop)
+}
