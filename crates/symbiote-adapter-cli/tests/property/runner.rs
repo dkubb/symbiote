@@ -27,6 +27,21 @@ fn reap_real_child(child: &mut crate::runner::OsManagedChild) -> bool {
     false
 }
 
+fn drain_output_stream(
+    stream: super::ChildOutputStream,
+    stream_name: &str,
+) -> Result<Vec<u8>, ProcessError> {
+    let mut slot = stream.into_slot();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !slot.poll(stream_name)? {
+        if Instant::now() >= deadline {
+            return Err(ProcessError::IoFailed(format!("timed out draining {stream_name} stream")));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(slot.into_bytes())
+}
+
 mod command_stdin {
     use super::*;
 
@@ -1072,9 +1087,15 @@ mod os_process_control {
                     if let Some(spec) = true_spec()
                         && let Ok(mut child) = control.spawn_child(&spec, &ChildEnvPolicy::minimal())
                     {
-                        prop_assert!(control.start_stdout(&mut child).ok().flatten().is_some());
+                        let stdout_stream = control.start_stdout(&mut child).ok().flatten();
+                        prop_assert!(stdout_stream.is_some());
                         prop_assert!(control.start_stdout(&mut child).ok().flatten().is_none());
                         prop_assert!(super::super::super::reap_real_child(&mut child));
+                        if let Some(stream) = stdout_stream {
+                            prop_assert!(
+                                super::super::super::drain_output_stream(stream, "stdout").is_ok()
+                            );
+                        }
                     }
                 }
             }
@@ -1092,9 +1113,16 @@ mod os_process_control {
                     if let Some(spec) = true_spec()
                         && let Ok(mut child) = control.spawn_child(&spec, &ChildEnvPolicy::minimal())
                     {
-                        prop_assert!(control.start_stderr(&mut child).ok().flatten().is_some());
+                        let stderr_stream = control.start_stderr(&mut child).ok().flatten();
+                        prop_assert!(stderr_stream.is_some());
                         prop_assert!(control.start_stderr(&mut child).ok().flatten().is_none());
                         prop_assert!(super::super::super::reap_real_child(&mut child));
+                        if let Some(stream) = stderr_stream {
+                            prop_assert_eq!(
+                                super::super::super::drain_output_stream(stream, "stderr"),
+                                Ok(Vec::new())
+                            );
+                        }
                     }
                 }
             }
@@ -6557,15 +6585,24 @@ mod batch_c3_runner_core_contracts {
                 prop_assert!(mdbg.contains("OsManagedChild"));
                 prop_assert!(os_ctrl.start_stdin(&mut mc, &CommandStdin::empty()).ok().flatten().is_none());
                 prop_assert!(os_ctrl.start_stdin(&mut mc, &cat_spec.stdin).ok().flatten().is_none());
-                prop_assert!(os_ctrl.start_stdout(&mut mc).ok().flatten().is_some());
+                let stdout_stream = os_ctrl.start_stdout(&mut mc).ok().flatten();
+                prop_assert!(stdout_stream.is_some());
                 prop_assert!(os_ctrl.start_stdout(&mut mc).ok().flatten().is_none());
-                prop_assert!(os_ctrl.start_stderr(&mut mc).ok().flatten().is_some());
+                let stderr_stream = os_ctrl.start_stderr(&mut mc).ok().flatten();
+                prop_assert!(stderr_stream.is_some());
                 prop_assert!(os_ctrl.start_stderr(&mut mc).ok().flatten().is_none());
                 drop(mc.probe_group_has_only_zombies());
                 drop(mc.kill_process_group());
                 drop(mc.try_wait_exit());
                 drop(mc.probe_reaped_group_absent());
                 drop(mc.finalize_containment());
+                prop_assert!(super::reap_real_child(&mut mc));
+                if let Some(stream) = stdout_stream {
+                    prop_assert!(super::drain_output_stream(stream, "stdout").is_ok());
+                }
+                if let Some(stream) = stderr_stream {
+                    prop_assert!(super::drain_output_stream(stream, "stderr").is_ok());
+                }
             }
 
             // 2. StdProcessRunner with ScriptedControl: spawn_child Err, start_stdin/stdout/stderr Err (confirmed & unconfirmed init abort),
