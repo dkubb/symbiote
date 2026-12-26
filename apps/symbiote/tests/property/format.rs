@@ -1029,7 +1029,7 @@ mod complete_text_and_json_formatters {
                 let parsed = serde_json::from_str::<Value>(&w_json);
                 prop_assert!(parsed.is_ok());
                 if let Ok(v) = parsed {
-                    prop_assert_eq!(v["format_version"].as_u64(), Some(1));
+                    prop_assert_eq!(v["format_version"].as_u64(), Some(2));
                 }
                 let w_text = crate::format_watch_report(&watch, OutputFormat::Text);
                 prop_assert!(w_text.contains("Symbiote Watch Report"));

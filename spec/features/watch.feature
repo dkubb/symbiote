@@ -19,13 +19,13 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       And every verification command executes inside the detached worktree with an isolated CARGO_TARGET_DIR outside the active repository
       And the active repository working tree remains unmodified and the detached scratch worktree is removed on exit
 
-  Rule: Budgeted verification passes append FormatVersion 1 Observed SignalEvent lines that replay into SignalLog
+  Rule: Budgeted verification passes append FormatVersion 2 watch records carrying FormatVersion 1 Observed SignalEvent payloads that replay into SignalLog
 
     @WATCH-03
     Scenario: Static verify and bounded DST passes emit valid Observed SignalEvent lines to the append-only signal log
       Given a watched commit evaluated through static verify and bounded DST passes under pass budget bounds
       When both passes finish across passing, failing, and timed-out outcomes
-      Then each pass appends one FormatVersion 1 Observed SignalEvent line linked to the commit OID in the append-only JSONL signal log
+      Then each pass appends one watch signal log record with FormatVersion 2 carrying a FormatVersion 1 Observed SignalEvent linked to the commit OID in the append-only JSONL signal log
       And replaying the signal log admits every emitted SignalEvent cleanly into SignalLog with intact causal parent links
 
   Rule: Mid-cycle preemption checkpoints completed signals, cleans up the superseded worktree, and switches to the newer commit
@@ -37,14 +37,14 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       Then the completed pass observation for S remains checkpointed in the append-only signal log
       And the remaining pass for S is marked preempted, the detached scratch worktree for S is cleaned up, and S2 is evaluated next
 
-  Rule: Watch JSON reports and append-only signal logs preserve FormatVersion 1 compatibility against checked-in golden fixtures
+  Rule: Watch JSON reports and append-only signal logs emit FormatVersion 2, preserve legacy FormatVersion 1 signal log read compatibility, and fail closed on unsupported discriminators
 
     @WATCH-05
-    Scenario: Watch JSON output and JSONL signal log match checked-in V1 golden fixtures and reject unsupported discriminators
-      Given checked-in V1 golden fixtures for the sym watch JSON report and append-only JSONL signal log plus tampered payloads with unsupported format discriminators
-      When format_watch_report renders the report and parse_and_replay_signal_log decodes valid and tampered logs
-      Then the rendered watch JSON matches the checked-in V1 golden fixture with explicit format_version 1
-      And the golden JSONL signal log replays cleanly into SignalLog while zero or future format_version discriminators fail closed
+    Scenario: Watch JSON output and JSONL signal log match checked-in V2 golden fixtures, read legacy V1 logs, and reject unsupported discriminators
+      Given checked-in V2 golden fixtures for the sym watch JSON report and append-only JSONL signal log, checked-in legacy V1 signal log fixtures, and tampered payloads with unsupported format discriminators
+      When the watch report formatter renders the report and the signal log replay parser decodes valid V2, legacy V1, and tampered logs
+      Then the rendered watch JSON matches the checked-in V2 golden fixture with explicit FormatVersion 2
+      And the golden V2 and legacy V1 JSONL signal logs replay cleanly into SignalLog while zero, future, or mismatched FormatVersion seed window payloads fail closed
 
   Rule: Continuous idle exploration persists per-commit seed cursors in the signal log and resumes non-overlapping seed windows across restarts
 
@@ -52,8 +52,8 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
     Scenario: Consecutive idle cycles and process restart advance non-overlapping seed windows per commit
       Given a watched local repository in continuous mode with a persistent JSONL signal log
       When consecutive idle cycles evaluate commit S, the listener restarts against the same signal log, and a newer commit S2 later arrives
-      Then consecutive sweeps on S execute strictly non-overlapping workflow, schedule, and fault seed windows across restarts
-      And S2 begins cleanly from its own seed cursor without repeating covered windows for S
+      Then consecutive sweeps on S execute strictly non-overlapping start-seed and seed-count windows across restarts and persist only those executed window coordinates without derived axis offsets in FormatVersion 2 records
+      And replaying legacy FormatVersion 1 continuous signal logs still restores the commit seed cursor while S2 begins cleanly from its own seed cursor without repeating covered windows for S
 
   Rule: Periodic coverage plateau probes and diff-scoped mutation audits emit Observed signals with reproducible witnesses
 
@@ -88,6 +88,6 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
     Scenario: Failed DST sweeps emit per-failure seed witnesses and persist bounded SHA-256 output artifacts
       Given a watched local repository where a bounded DST sweep fails after verbose build output and reports both single-seed and whole-window failures
       When sym watch executes the sweep, emits the failure signals, and cleans up the detached scratch worktree
-      Then the signal log appends one FormatVersion 1 Observed SignalEvent carrying a DstSeed ReproWitness linked to the DST seed-window requirement tag for each reported failure with track, trial, repeatability or window size, replay command, and SHA-256 ArtifactDigest details
+      Then the signal log appends one FormatVersion 2 watch record carrying a FormatVersion 1 Observed SignalEvent with a DstSeed ReproWitness linked to the DST seed-window requirement tag for each reported failure with track, trial, repeatability or window size, replay command, and SHA-256 ArtifactDigest details
       And the bounded pass output containing the failing lines remains persisted in the content-addressed artifacts directory next to the signal log after scratch worktree cleanup
-      And replaying the signal log and checked-in V1 golden fixture admits every SignalEvent cleanly into SignalLog with intact witnesses and causal parent links
+      And replaying the signal log, the checked-in V2 golden fixture, and the legacy V1 golden fixture admits every SignalEvent cleanly into SignalLog with intact witnesses and causal parent links
