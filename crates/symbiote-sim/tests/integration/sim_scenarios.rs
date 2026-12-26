@@ -2210,3 +2210,97 @@ fn sim_babl_telemetry_observer_and_observed_only_boundary() {
     assert!(report.direct_transition_refused);
     assert!(report.durable_replay_matched);
 }
+
+/// Known flaw: `T-BUG-SIM-ORACLE-RETRY-EVIDENCE-COUNT-CLAMP`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(
+    expected = "replayed doubt exceeding the live evidence limit should pass oracle invariants"
+)]
+fn accepts_a_replayed_doubt_with_more_evidence_than_the_limit() {
+    use symbiote_atlas::sequence;
+    use symbiote_context::ContextId;
+    use symbiote_event_log::{EventId, EventLog, Proposal};
+    use symbiote_kernel::{
+        CapabilityId, Command, ExecutionState, Fact, JobId, MAX_RETRY_EVIDENCE_PER_JOB,
+        ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence, RetryWitnessId, SessionId,
+    };
+    use symbiote_petri::{GuardTag, TransitionId};
+    use symbiote_scheduler::Capacity;
+    use symbiote_sim::{OracleError, check_step_invariants};
+
+    let result = (|| -> Option<Result<(), OracleError>> {
+        let job = JobId::const_new::<1>();
+        let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<7>());
+        let mut state = ExecutionState::new();
+        let mut commands = vec![
+            (
+                1u64,
+                Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+                    initial_context_id: ContextId::const_new::<1>(),
+                    entry_outcome: GuardTag::const_new::<1>(),
+                    run_salt: None,
+                },
+            ),
+            (
+                2,
+                Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job,
+                    transition: TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                },
+            ),
+            (3, Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None }),
+            (4, Command::MarkInDoubt { job }),
+        ];
+        commands.extend(
+            (5u64..)
+                .take(MAX_RETRY_EVIDENCE_PER_JOB)
+                .map(|seq| (seq, Command::RecordRetryEvidence { job, evidence })),
+        );
+        for (seq, cmd) in commands {
+            let id = EventId::try_new(1, seq).ok()?;
+            drop(state.apply(Proposal::new(id, cmd)).ok()?);
+        }
+
+        let mut log = EventLog::<Fact>::new();
+        for event in state.view().event_log().accepted() {
+            drop(
+                log.admit(Proposal::new(event.id(), event.payload().clone()), |_, _| {
+                    Ok::<(), ()>(())
+                })
+                .ok()?,
+            );
+        }
+        let last = state.view().event_log().accepted().last()?.id();
+        let doubt = EventId::try_new(1, 4).ok()?;
+        let next = EventId::try_new(1, *last.seq() + 1).ok()?;
+        drop(
+            log.admit(
+                Proposal::new(
+                    next,
+                    Fact::RetryEvidenceRecorded { job, evidence, causes: vec![doubt, last] },
+                ),
+                |_, _| Ok::<(), ()>(()),
+            )
+            .ok()?,
+        );
+
+        let replayed = ExecutionState::replay(log.accepted()).ok()?;
+        let view = replayed.view();
+        assert_eq!(view.current_retry_evidence(job).len(), MAX_RETRY_EVIDENCE_PER_JOB + 1);
+        assert_eq!(
+            view.retry_evidence_count(job).map(RetryEvidenceCount::as_usize),
+            Some(MAX_RETRY_EVIDENCE_PER_JOB)
+        );
+        Some(check_step_invariants(&view, Capacity::const_new::<2>()))
+    })();
+    assert!(result.is_some(), "replayed doubt fixture setup failed");
+    assert_eq!(
+        result,
+        Some(Ok(())),
+        "replayed doubt exceeding the live evidence limit should pass oracle invariants"
+    );
+}
