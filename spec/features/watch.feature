@@ -24,7 +24,7 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
     @WATCH-03
     Scenario: Static verify and bounded DST passes emit valid Observed SignalEvent lines to the append-only signal log
       Given a watched commit evaluated through static verify and bounded DST passes under pass budget bounds
-      When both passes finish across passing, failing, and timed-out outcomes
+      When both passes finish across passing, oracle-failing, harness-failing, and timed-out outcomes
       Then each pass appends one watch signal log record with FormatVersion 2 carrying a FormatVersion 1 Observed SignalEvent linked to the commit OID in the append-only JSONL signal log
       And replaying the signal log admits every emitted SignalEvent cleanly into SignalLog with intact causal parent links
 
@@ -52,7 +52,7 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
     Scenario: Consecutive idle cycles and process restart advance non-overlapping seed windows per commit
       Given a watched local repository in continuous mode with a persistent JSONL signal log
       When consecutive idle cycles evaluate commit S, the listener restarts against the same signal log, and a newer commit S2 later arrives
-      Then consecutive sweeps on S execute strictly non-overlapping start-seed and seed-count windows across restarts and persist only those executed window coordinates without derived axis offsets in FormatVersion 2 records
+      Then consecutive sweeps on S execute strictly non-overlapping start-seed and seed-count windows across restarts whenever every track finishes the requested window and persist only those executed window coordinates without derived axis offsets in FormatVersion 2 records
       And replaying legacy FormatVersion 1 continuous signal logs still restores the commit seed cursor while S2 begins cleanly from its own seed cursor without repeating covered windows for S
 
   Rule: Periodic coverage plateau probes and diff-scoped mutation audits emit Observed signals with reproducible witnesses
@@ -86,8 +86,17 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
 
     @WATCH-10
     Scenario: Failed DST sweeps emit per-failure seed witnesses and persist bounded SHA-256 output artifacts
-      Given a watched local repository where a bounded DST sweep fails after verbose build output and reports both single-seed and whole-window failures
+      Given a watched local repository where a bounded DST sweep finishes every seed-window track with verbose build output and reports both single-seed and whole-window oracle failures
       When sym watch executes the sweep, emits the failure signals, and cleans up the detached scratch worktree
-      Then the signal log appends one FormatVersion 2 watch record carrying a FormatVersion 1 Observed SignalEvent with a DstSeed ReproWitness linked to the DST seed-window requirement tag for each reported failure with track, trial, repeatability or window size, replay command, and SHA-256 ArtifactDigest details
+      Then the signal log appends one FormatVersion 2 watch record carrying a FormatVersion 1 Observed SignalEvent with a DstSeed ReproWitness linked to the DST seed-window requirement tag for each reported failure with track, trial, repeatability or window size, replay command, and SHA-256 ArtifactDigest details and advances the commit seed cursor
       And the bounded pass output containing the failing lines remains persisted in the content-addressed artifacts directory next to the signal log after scratch worktree cleanup
       And replaying the signal log, the checked-in V2 golden fixture, and the legacy V1 golden fixture admits every SignalEvent cleanly into SignalLog with intact witnesses and causal parent links
+
+  Rule: Harness failures preserve the uncovered seed window and bound consecutive retries per commit
+
+    @WATCH-11
+    Scenario: Build errors, partial sweeps without complete track receipts, and repeated harness failures preserve the seed cursor and bound retries
+      Given a watched local repository in continuous mode where a commit fails to build or fails with incomplete seed-window track receipts
+      When consecutive watch cycles attempt the commit until the consecutive harness retry ceiling is reached and a newer commit later arrives
+      Then no harness-failed sweep advances the persisted commit seed cursor while any reported seed failure witness still persists cleanly
+      And once the consecutive harness retry ceiling is reached the broken commit stops spawning further sweeps while the newer commit evaluates from its own seed cursor

@@ -54,7 +54,7 @@
       "commit_oid": "0123456789abcdef0123456789abcdef01234567",
       "elapsed_ms": 180,
       "event_id": "7:5",
-      "outcome": "failed",
+      "outcome": "oracle_failed",
       "pass": "dst_mutants_probe"
     }
   ],

@@ -1,5 +1,5 @@
 //! Lockstep Gherkin scenario integration tests for `spec/features/watch.feature`
-//! (`@WATCH-01`..`@WATCH-08`, `@WATCH-10`).
+//! (`@WATCH-01`..`@WATCH-11`).
 
 #![forbid(unsafe_code)]
 
@@ -14,13 +14,13 @@ use serde_json::Value;
 use symbiote::{
     CliCommand, CliParseError, DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES,
     DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, GitRefName,
-    OutputFormat, PollIntervalMs, SeedCount, SeedWindow, SignalLogPath, WATCH_TARGET_PREFIX,
-    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchExplorationMode, WatchLogFormatVersion,
-    WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind,
-    WatchPassOutcome, WatchPassRecord, WatchProbeCadence, WatchRepoPath, WatchReport,
-    WatchScratchDir, WatchStopReason, WatchWindowBudgetMs, execute_command_with_ports,
-    execute_watch_with_ports, format_watch_report, load_signal_log, parse_and_replay_signal_log,
-    parse_cli_args, watch_artifacts_dir,
+    MAX_CONSECUTIVE_HARNESS_FAILURES, OutputFormat, PollIntervalMs, SeedCount, SeedWindow,
+    SignalLogPath, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
+    WatchExplorationMode, WatchLogFormatVersion, WatchMaxCycles, WatchMaxPasses, WatchOptions,
+    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchProbeCadence,
+    WatchRepoPath, WatchReport, WatchScratchDir, WatchStopReason, WatchWindowBudgetMs,
+    execute_command_with_ports, execute_watch_with_ports, format_watch_report, load_signal_log,
+    parse_and_replay_signal_log, parse_cli_args, watch_artifacts_dir,
 };
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
@@ -311,7 +311,7 @@ fn watch_03_budgeted_passes_emit_format_version_1_observed_signals_admitted_by_s
                 .ok()?;
 
         assert_eq!(report.signals_emitted, 2);
-        assert_eq!(report.passes[0].outcome, WatchPassOutcome::Failed);
+        assert_eq!(report.passes[0].outcome, WatchPassOutcome::HarnessFailed);
         assert_eq!(report.passes[1].outcome, WatchPassOutcome::TimedOut);
 
         let (records, signal_log) =
@@ -1050,9 +1050,8 @@ fn sweep_twice(name: &str, first_sweep: ProcessOutput) -> Option<TwoCycles> {
     (sweeps.len() == 2).then_some(TwoCycles { sweeps, log: log? })
 }
 
-/// Known flaw: `T-BUG-WATCH-CURSOR-SKIPS-UNRUN-SEEDS`. Remove `should_panic` with the fix.
+/// Regression test for `T-BUG-WATCH-CURSOR-SKIPS-UNRUN-SEEDS`.
 #[test]
-#[should_panic(expected = "seeds 0..10 never ran, but the next sweep does not start at 0")]
 fn a_sweep_that_does_not_build_keeps_its_seed_window() {
     let failure = ProcessOutput::new(
         ProcessExit::Exited(ExitCode::new(1)),
@@ -1137,6 +1136,7 @@ fn watch_10_failed_dst_sweep_emits_seed_and_window_witnesses_persists_bounded_ar
         let interrupt = AtomicBool::new(false);
         let ok = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
 
+        let dst_stdout = "dst: all 32 seed-window tracks finished start_seed=0 seeds=10 trials=8 (failed: continuous_sweep, power_loss)\n";
         let dst_stderr = concat!(
             "   Compiling symbiote-sim v0.0.0\n",
             "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true ",
@@ -1146,7 +1146,8 @@ fn watch_10_failed_dst_sweep_emits_seed_and_window_witnesses_persists_bounded_ar
             "replay=\"cargo xtask dst --profile bounded --start-seed 0 --seeds 10 ",
             "--trials 8 --filter 'test(=seed_window::continuous_sweep)'\" error=MinFaults",
         );
-        let dst_fail = ProcessOutput::new(ProcessExit::Exited(ExitCode::new(1)), "", dst_stderr);
+        let dst_fail =
+            ProcessOutput::new(ProcessExit::Exited(ExitCode::new(1)), dst_stdout, dst_stderr);
         let mut runner = RecordingPreemptRunner::new(
             Arc::clone(&clock),
             20,
@@ -1165,6 +1166,11 @@ fn watch_10_failed_dst_sweep_emits_seed_and_window_witnesses_persists_bounded_ar
             execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
                 .ok()?;
         assert_eq!((report.signals_emitted, report.cleaned_worktrees), (3, 1));
+        assert_eq!(report.passes[1].outcome, WatchPassOutcome::OracleFailed);
+        assert_eq!(
+            report.passes[1].seed_window,
+            SeedWindow::try_new(0, SeedCount::const_new::<10>())
+        );
         for entry in fs::read_dir(&scratch).ok()?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             assert!(!name.starts_with(WATCH_WORKTREE_PREFIX));
@@ -1200,6 +1206,121 @@ fn watch_10_failed_dst_sweep_emits_seed_and_window_witnesses_persists_bounded_ar
         assert_eq!((golden_v1_records.len(), golden_v1_log.len()), (3, 3));
         let tampered = golden_v2.replacen("\"format_version\":2", "\"format_version\":3", 1);
         assert!(parse_and_replay_signal_log(&tampered).is_err());
+
+        drop(fs::remove_dir_all(&root));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+// @WATCH-11
+#[test]
+fn watch_11_harness_failures_preserve_seed_cursor_and_bound_retries_until_newer_commit() {
+    let checked = (|| -> Option<()> {
+        let root = temp_test_dir("watch11");
+        let scratch = root.join("scratch");
+        let log_file = root.join("signals.jsonl");
+        let opts = make_continuous_options(
+            &root,
+            &scratch,
+            &log_file,
+            WatchMaxCycles::const_new::<5>(),
+            None,
+            None,
+            None,
+        )?;
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::new(1111)?);
+        let interrupt = AtomicBool::new(false);
+        let ok = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
+
+        let partial_dst_fail = ProcessOutput::new(
+            ProcessExit::Exited(ExitCode::new(1)),
+            "dst: incomplete start_seed=0 seeds=10 trials=8: 1/32 seed-window tracks finished (missing: env_policy)\n",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cargo xtask dst --profile bounded --start-seed 3 --seeds 1 --trials 8\" error=Oracle\n",
+        );
+        let build_fail = ProcessOutput::new(
+            ProcessExit::Exited(ExitCode::new(1)),
+            "",
+            "error: could not compile `symbiote-sim` due to 1 previous error\n",
+        );
+
+        let mut runner = RecordingPreemptRunner::new(
+            Arc::clone(&clock),
+            20,
+            vec![
+                // Cycle 1 on S1: StaticVerify passes, DstSweep fails with partial receipt -> HarnessFailed (1/3)
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                ok("verify ok"),
+                ok(&format!("{OID_S1}\n")),
+                partial_dst_fail,
+                ok(""),
+                ok(""),
+                // Cycle 2 on S1: retries window [0..10), build error -> HarnessFailed (2/3)
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                build_fail.clone(),
+                ok(""),
+                ok(""),
+                // Cycle 3 on S1: retries window [0..10), build error -> HarnessFailed (3/3, limit reached)
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                build_fail,
+                ok(""),
+                ok(""),
+                // Cycle 4 on S1: rev-parse returns S1, retry ceiling reached -> NO worktree pin, NO cargo call!
+                ok(&format!("{OID_S1}\n")),
+                // Cycle 5 on S2: newer commit arrives -> evaluates StaticVerify + DstSweep[0..10) cleanly!
+                ok(&format!("{OID_S2}\n")),
+                ok(""),
+                ok("verify s2 ok"),
+                ok(&format!("{OID_S2}\n")),
+                ok("dst s2 0..10 ok"),
+                ok(""),
+                ok(""),
+            ],
+        );
+
+        let report =
+            execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+        assert_eq!(report.cycles_executed, 5);
+        assert_eq!(report.commits_evaluated, 4);
+        assert_eq!(report.cleaned_worktrees, 4);
+        assert_eq!(report.last_completed_commit.as_ref().map(GitOid::as_str), Some(OID_S2));
+        assert_eq!(report.exploration.as_ref().map(|e| e.seed_windows_executed), Some(1));
+
+        let s1_dst_passes: Vec<&WatchPassRecord> = report
+            .passes
+            .iter()
+            .filter(|p| p.commit_oid.as_str() == OID_S1 && p.pass == WatchPassKind::DstSweep)
+            .collect();
+        assert_eq!(s1_dst_passes.len(), usize::from(MAX_CONSECUTIVE_HARNESS_FAILURES));
+        assert!(
+            s1_dst_passes.iter().all(|p| {
+                p.outcome == WatchPassOutcome::HarnessFailed && p.seed_window.is_none()
+            })
+        );
+
+        let s1_start_seeds: Vec<&str> = runner
+            .cargo_specs
+            .iter()
+            .filter_map(|(spec, _)| {
+                let args = spec.args.as_slice();
+                let flag = args.iter().position(|arg| arg == "--start-seed")?;
+                args.get(flag + 1).map(String::as_str)
+            })
+            .collect();
+        // 3 retried sweeps on S1 (all at 0) + 1 passing sweep on S2 (at 0)
+        assert_eq!(s1_start_seeds, vec!["0", "0", "0", "0"]);
+
+        let (records, log) = load_signal_log(&log_file).ok()?;
+        assert_eq!((records.len(), log.len()), (6, 6));
+        assert!(records[1].seed_window.is_none());
+        drop(assert_dst_seed_witness(&records[1], 3)?);
+        assert_eq!(records[5].seed_window.map(SeedWindow::next_seed), Some(10));
 
         drop(fs::remove_dir_all(&root));
         Some(())

@@ -115,6 +115,11 @@ verin::verus! {
     /// Maximum byte length of one formatted `SignalSummary` emitted by `sym watch` (`512`).
     pub const MAX_SIGNAL_SUMMARY_BYTES: usize = 512;
 
+    /// Maximum consecutive `HarnessFailed` attempts permitted on one commit's
+    /// seed window before `sym watch` stops retrying that commit until a newer
+    /// commit arrives (`3`).
+    pub const MAX_CONSECUTIVE_HARNESS_FAILURES: u8 = 3;
+
     /// Compute bounded `(head_budget, tail_budget)` byte budgets around a truncation
     /// marker of `marker_len` bytes inside `max_bytes`, returning `None` when
     /// `max_bytes <= marker_len`. Prioritizes the tail so trailing `DST-FAILURE`
@@ -160,6 +165,7 @@ verin::verus! {
             1 <= MAX_WATCH_PASS_OUTPUT_BYTES && MAX_WATCH_PASS_OUTPUT_BYTES <= 262_144,
             1 <= MAX_PARSED_DST_FAILURES && MAX_PARSED_DST_FAILURES <= 64,
             1 <= MAX_SIGNAL_SUMMARY_BYTES && MAX_SIGNAL_SUMMARY_BYTES <= 512,
+            1 <= MAX_CONSECUTIVE_HARNESS_FAILURES && MAX_CONSECUTIVE_HARNESS_FAILURES <= 10,
             MAX_SEED_CURSOR + 100_000 <= u64::MAX,
     {
     }
@@ -313,17 +319,20 @@ pub enum WatchPassKind {
     DstMutantsProbe,
 }
 
-/// Closed four-state outcome of one `sym watch` verification pass.
+/// Closed five-state outcome of one `sym watch` verification pass.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WatchPassOutcome {
     /// Verification command exited with status `0`.
     #[verin(wire = "passed")]
     Passed,
-    /// Verification command exited with non-zero status or process error.
-    #[verin(wire = "failed")]
-    Failed,
-    /// Verification command exceeded its configured [`WatchPassBudgetSecs`].
+    /// Every required oracle scope finished cleanly and reported at least one failure.
+    #[verin(wire = "oracle_failed")]
+    OracleFailed,
+    /// Build error, failed start, missing or incomplete receipts, or non-oracle command failure.
+    #[verin(wire = "harness_failed")]
+    HarnessFailed,
+    /// Verification command exceeded its configured [`WatchPassBudgetSecs`] or cycle window budget.
     #[verin(wire = "timed_out")]
     TimedOut,
     /// Pass was preempted before completion by a newer commit OID or interrupt.
@@ -895,6 +904,17 @@ verin::verus! {
     }
 
     impl WatchPassOutcome {
+        /// Ghost specification predicate for whether this outcome advances a commit seed cursor.
+        pub open spec fn spec_advances_seed_cursor(self) -> bool {
+            self == Self::Passed || self == Self::OracleFailed
+        }
+
+        /// Ghost specification predicate for whether this outcome represents a failure
+        /// (`OracleFailed` or `HarnessFailed`) that persists bounded pass output artifacts.
+        pub open spec fn spec_is_failure(self) -> bool {
+            self == Self::OracleFailed || self == Self::HarnessFailed
+        }
+
         /// Return `true` iff this outcome emits a [`ClaimStatus::Observed`] `SignalEvent`.
         #[inline]
         #[must_use]
@@ -915,14 +935,76 @@ verin::verus! {
             matches!(self, Self::Passed)
         }
 
+        /// Return `true` iff this outcome is either [`Self::OracleFailed`] or
+        /// [`Self::HarnessFailed`].
+        #[inline]
+        #[must_use]
+        pub const fn is_failure(self) -> (out: bool)
+            ensures
+                out <==> self.spec_is_failure(),
+                out <==> (self == Self::OracleFailed || self == Self::HarnessFailed),
+        {
+            matches!(self, Self::OracleFailed | Self::HarnessFailed)
+        }
+
         /// Return `true` iff a completed `DstSweep` outcome advances the commit seed cursor.
+        ///
+        /// Only [`Self::Passed`] and [`Self::OracleFailed`] prove that every required
+        /// simulation track finished the requested window; [`Self::HarnessFailed`],
+        /// [`Self::TimedOut`], and [`Self::Preempted`] never advance the cursor.
         #[inline]
         #[must_use]
         pub const fn advances_seed_cursor(self) -> (out: bool)
             ensures
-                out <==> (self == Self::Passed || self == Self::Failed),
+                out <==> self.spec_advances_seed_cursor(),
+                out <==> (self == Self::Passed || self == Self::OracleFailed),
+                self == Self::HarnessFailed ==> !out,
+                self == Self::TimedOut ==> !out,
+                self == Self::Preempted ==> !out,
         {
-            matches!(self, Self::Passed | Self::Failed)
+            matches!(self, Self::Passed | Self::OracleFailed)
+        }
+    }
+
+    /// Return `true` iff a commit window with `consecutive_harness_failures`
+    /// consecutive [`WatchPassOutcome::HarnessFailed`] attempts may still be retried.
+    #[inline]
+    #[must_use]
+    pub const fn allows_harness_retry(consecutive_harness_failures: u8) -> (out: bool)
+        ensures
+            out <==> consecutive_harness_failures < MAX_CONSECUTIVE_HARNESS_FAILURES,
+    {
+        consecutive_harness_failures < MAX_CONSECUTIVE_HARNESS_FAILURES
+    }
+
+    /// Update a commit window's consecutive harness-failure counter after one
+    /// `DstSweep` pass finishes with `outcome`.
+    #[inline]
+    #[must_use]
+    pub const fn next_harness_failure_streak(
+        current: u8,
+        outcome: WatchPassOutcome,
+    ) -> (out: u8)
+        ensures
+            outcome.spec_advances_seed_cursor() ==> out == 0,
+            outcome == WatchPassOutcome::HarnessFailed ==> (
+                (current < MAX_CONSECUTIVE_HARNESS_FAILURES ==> out == current + 1)
+                && (current >= MAX_CONSECUTIVE_HARNESS_FAILURES
+                    ==> out == MAX_CONSECUTIVE_HARNESS_FAILURES)
+            ),
+            (!outcome.spec_advances_seed_cursor() && outcome != WatchPassOutcome::HarnessFailed)
+                ==> out == current,
+    {
+        match outcome {
+            WatchPassOutcome::Passed | WatchPassOutcome::OracleFailed => 0,
+            WatchPassOutcome::HarnessFailed => {
+                if current < MAX_CONSECUTIVE_HARNESS_FAILURES {
+                    current + 1
+                } else {
+                    MAX_CONSECUTIVE_HARNESS_FAILURES
+                }
+            }
+            WatchPassOutcome::TimedOut | WatchPassOutcome::Preempted => current,
         }
     }
 
@@ -1218,7 +1300,7 @@ pub struct WatchPassRecord {
     pub commit_oid: GitOid,
     /// Verification pass kind (`StaticVerify`, `DstSweep`, `DstCovProbe`, or `DstMutantsProbe`).
     pub pass: WatchPassKind,
-    /// Outcome of this verification pass (`Passed`, `Failed`, `TimedOut`, or `Preempted`).
+    /// Outcome of this verification pass (`Passed`, `OracleFailed`, `HarnessFailed`, `TimedOut`, or `Preempted`).
     pub outcome: WatchPassOutcome,
     /// Elapsed monotonic milliseconds measured through `ClockPort`.
     pub elapsed_ms: u64,
@@ -1285,6 +1367,7 @@ struct ActiveScratchWorktree {
 pub(crate) struct CommitExplorationState {
     pub(crate) next_seed: u64,
     pub(crate) completed_windows: u32,
+    pub(crate) consecutive_harness_failures: u8,
     pub(crate) last_cov_reading: Option<DstCovReading>,
     pub(crate) static_verified: bool,
     pub(crate) last_event_id: Option<EventId>,
@@ -1754,6 +1837,82 @@ pub(crate) fn parse_dst_failure_witnesses_with_tag(
 #[must_use]
 pub fn parse_dst_failure_witnesses(stdout: &str, stderr: &str) -> Vec<ReproWitness> {
     parse_dst_failure_witnesses_with_tag(stdout, stderr, WATCH_DST_FAILURE_TAG, None)
+}
+
+/// Structured proof parsed from a `cargo xtask dst` finished-window receipt summary line
+/// emitted when every seed-window track ran the requested window and at least one failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DstFinishedWindowReceipt {
+    /// Total number of seed-window tracks that finished (`>= 1`).
+    pub track_count: NonZeroU32,
+    /// Inclusive starting seed proven by every track receipt.
+    pub start_seed: u64,
+    /// Seed count proven by every track receipt (`>= 1`).
+    pub seeds: NonZeroU32,
+    /// Confluence trial count proven by every track receipt (`>= 1`).
+    pub trials: NonZeroU8,
+}
+
+/// Parse one `cargo xtask dst` finished-window receipt summary line
+/// (`dst: all <N> seed-window tracks finished start_seed=<S> seeds=<C> trials=<T> (failed: <tracks>)`).
+#[must_use]
+pub fn parse_dst_finished_window_receipt_line(line: &str) -> Option<DstFinishedWindowReceipt> {
+    let rest = line.trim_ascii().strip_prefix("dst: all ")?;
+    let (count_raw, after_count) = rest.split_once(" seed-window tracks finished ")?;
+    let track_count = count_raw.parse::<NonZeroU32>().ok()?;
+    let (window_part, failed_part) = after_count.split_once(" (failed: ")?;
+    let failed_tracks = failed_part.strip_suffix(')')?.trim_ascii();
+    if failed_tracks.is_empty() || failed_tracks.chars().any(char::is_control) {
+        return None;
+    }
+    let mut parts = window_part.split_ascii_whitespace();
+    let start_seed = parts.next()?.strip_prefix("start_seed=")?.parse::<u64>().ok()?;
+    let seeds = parts.next()?.strip_prefix("seeds=")?.parse::<NonZeroU32>().ok()?;
+    let trials = parts.next()?.strip_prefix("trials=")?.parse::<NonZeroU8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(DstFinishedWindowReceipt { track_count, start_seed, seeds, trials })
+}
+
+/// Return `true` iff `stdout` or `stderr` contains a valid `cargo xtask dst`
+/// finished-window receipt summary proving every required track ran `window`.
+#[must_use]
+pub fn has_dst_finished_window_receipt(stdout: &str, stderr: &str, window: SeedWindow) -> bool {
+    stdout.lines().chain(stderr.lines()).any(|line| {
+        parse_dst_finished_window_receipt_line(line).is_some_and(|receipt| {
+            receipt.start_seed == window.start_seed()
+                && receipt.seeds.get() == window.seed_count().as_u32()
+        })
+    })
+}
+
+pub(crate) fn classify_nonzero_pass_outcome(
+    pass: WatchPassKind,
+    active_window: Option<SeedWindow>,
+    stdout: &str,
+    stderr: &str,
+) -> WatchPassOutcome {
+    match pass {
+        WatchPassKind::DstSweep => {
+            let has_receipt =
+                active_window.is_some_and(|w| has_dst_finished_window_receipt(stdout, stderr, w));
+            let has_failure_witness = !parse_dst_failure_records(stdout, stderr).is_empty();
+            if has_receipt && has_failure_witness {
+                WatchPassOutcome::OracleFailed
+            } else {
+                WatchPassOutcome::HarnessFailed
+            }
+        }
+        WatchPassKind::DstMutantsProbe => {
+            if parse_surviving_mutant_witness(stdout, stderr).is_some() {
+                WatchPassOutcome::OracleFailed
+            } else {
+                WatchPassOutcome::HarnessFailed
+            }
+        }
+        WatchPassKind::StaticVerify | WatchPassKind::DstCovProbe => WatchPassOutcome::HarnessFailed,
+    }
 }
 
 /// Resolve the content-addressed artifacts directory adjacent to `signal_log_path`.
@@ -2339,6 +2498,7 @@ fn run_verification_pass(
     pass: WatchPassKind,
     commit_oid: &GitOid,
     start_seed: u64,
+    active_window: Option<SeedWindow>,
     options: &WatchOptions,
     effective_budget_ms: u64,
     interrupt: &AtomicBool,
@@ -2368,12 +2528,14 @@ fn run_verification_pass(
             (WatchPassOutcome::Passed, output.stdout, output.stderr, None)
         }
         Ok(Some(output)) => {
+            let outcome =
+                classify_nonzero_pass_outcome(pass, active_window, &output.stdout, &output.stderr);
             let excerpt = if output.stderr.trim_ascii().is_empty() {
                 format!("exited with {}", output.exit)
             } else {
                 output.stderr.clone()
             };
-            (WatchPassOutcome::Failed, output.stdout, output.stderr, Some(excerpt))
+            (outcome, output.stdout, output.stderr, Some(excerpt))
         }
         Err(failure) => match failure {
             ProcessFailure::Terminal(ProcessError::TimedOut { timeout })
@@ -2383,9 +2545,12 @@ fn run_verification_pass(
                 String::new(),
                 Some(format!("exceeded pass budget of {}s", timeout.as_u16())),
             ),
-            ProcessFailure::Terminal(err) | ProcessFailure::Unconfirmed { error: err, .. } => {
-                (WatchPassOutcome::Failed, String::new(), String::new(), Some(err.to_string()))
-            }
+            ProcessFailure::Terminal(err) | ProcessFailure::Unconfirmed { error: err, .. } => (
+                WatchPassOutcome::HarnessFailed,
+                String::new(),
+                String::new(),
+                Some(err.to_string()),
+            ),
         },
     };
     PassRunOutput { outcome, elapsed_ms, stdout, stderr, detail }
@@ -2479,6 +2644,9 @@ pub(crate) fn plan_cycle_passes(
     options: &WatchOptions,
     state: &CommitExplorationState,
 ) -> Vec<WatchPassKind> {
+    if !allows_harness_retry(state.consecutive_harness_failures) {
+        return Vec::new();
+    }
     let mut planned = Vec::with_capacity(4);
     let window_idx = state.completed_windows.saturating_add(1);
     let is_initial = !options.exploration_mode.is_continuous() || !state.static_verified;
@@ -2585,7 +2753,7 @@ pub(crate) fn collect_pass_artifacts_with_tag(
         persisted_cov_reading = Some(reading);
     }
 
-    if pass == WatchPassKind::DstSweep && outcome == WatchPassOutcome::Failed {
+    if pass == WatchPassKind::DstSweep && outcome.is_failure() {
         let failures = parse_dst_failure_records(stdout, stderr);
         if !failures.is_empty()
             && let Ok(tag) = RequirementTag::parse(dst_failure_tag)
@@ -2613,7 +2781,7 @@ pub(crate) fn collect_pass_artifacts_with_tag(
     }
 
     let mut surviving_mutant_detected = false;
-    let witness = if pass == WatchPassKind::DstMutantsProbe && outcome == WatchPassOutcome::Failed {
+    let witness = if pass == WatchPassKind::DstMutantsProbe && outcome.is_failure() {
         if let Some(mutant) = parse_surviving_mutant_witness_with_fallback(
             stdout,
             stderr,
@@ -2625,13 +2793,13 @@ pub(crate) fn collect_pass_artifacts_with_tag(
         } else {
             artifact_digest.cloned().map(|digest| ReproWitness::ArtifactEvidence { digest })
         }
-    } else if outcome == WatchPassOutcome::Failed {
+    } else if outcome.is_failure() {
         artifact_digest.cloned().map(|digest| ReproWitness::ArtifactEvidence { digest })
     } else {
         None
     };
 
-    let formatted_detail = if outcome == WatchPassOutcome::Failed {
+    let formatted_detail = if outcome.is_failure() {
         format_failure_detail_with_artifact(detail, artifact_digest)
     } else {
         detail
@@ -2711,7 +2879,7 @@ fn finalize_executed_pass(
     let outcome = run_output.outcome;
     let mut persisted_window = None;
     let event_id = if outcome.emits_signal() {
-        let artifact_digest = if outcome == WatchPassOutcome::Failed {
+        let artifact_digest = if outcome.is_failure() {
             let bounded = format_bounded_pass_output(
                 pass,
                 commit_oid,
@@ -2776,6 +2944,11 @@ fn finalize_executed_pass(
         out.completed = false;
         None
     };
+
+    if pass == WatchPassKind::DstSweep {
+        commit_state.consecutive_harness_failures =
+            next_harness_failure_streak(commit_state.consecutive_harness_failures, outcome);
+    }
 
     out.records.push(WatchPassRecord {
         commit_oid: commit_oid.clone(),
@@ -2877,6 +3050,7 @@ fn run_commit_passes(
             pass,
             commit_oid,
             commit_state.next_seed,
+            active_window,
             options,
             effective_budget_ms,
             interrupt,
