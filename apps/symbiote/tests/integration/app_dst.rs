@@ -1593,3 +1593,18 @@ fn stress_app_dst_deep_sweep() {
         assert!(run_app_power_loss_seed(seed).is_ok(), "power deep seed {seed} failed");
     }
 }
+
+/// Known flaw: `T-BUG-APP-POWER-TRACK-SKIPS-RECONCILE`. Remove `should_panic` with the fix.
+///
+/// A resume that finds a job of a lost worker stops and asks for `sym reconcile`. That is
+/// correct, but the track counts it as a failure and does not try to reconcile and resume.
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "the track did not reconcile a session that asked for it")]
+fn app_power_loss_track_reconciles_a_session_that_asks_for_it() {
+    let halted = (5u64..=20).filter_map(|seed| run_app_power_loss_seed(seed).err()).find(|error| {
+        error.contains("resume failed")
+            && error.contains("in-doubt job(s) requiring operator reconciliation")
+    });
+    assert_eq!(halted, None, "the track did not reconcile a session that asked for it");
+}
