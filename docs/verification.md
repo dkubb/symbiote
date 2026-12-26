@@ -95,9 +95,10 @@ or specialized mirror, bridged to runtime code via tests and DST).
     isolated single-feature checks from `cargo xtask check`.
 - **One Verus pass per crate:** `cargo xtask verus` verifies each Verus-enabled
     package once under its largest declared feature combination (`verus` plus
-    any declared `serde`, `schemars`, and `routing` features), reducing 30
-    repeated invocations to 14 while checking an equal or strictly larger set
-    of proof obligations per crate (`serde`, `schemars`, and `routing` are
+    any declared `serde`, `schemars`, and `routing` features), running one pass
+    per verified package across all 15 verified packages instead of repeating
+    every feature subset while checking an equal or strictly larger set of
+    proof obligations per crate (`serde`, `schemars`, and `routing` are
     strictly additive under `verus`, and isolated single-feature checks still
     run in `cargo xtask ci`).
 - **Coverage suites:** `cargo xtask coverage` runs
@@ -166,19 +167,21 @@ suite (`crates/symbiote-provider-contract/tests/`).
     downstream `symbiote-adapter-cli` tests passed 439 of 440 tests, exposing
     one undocumented error-summary substring dependency.
 - **Specification and test-boundary gaps discovered:**
-    - **No dedicated Gherkin feature file:** `spec/features/` contains no
-        feature file for `symbiote-provider-contract`; its observable contracts
-        are currently split across `spec/features/adapter-cli.feature` and
+    - **No dedicated Gherkin feature file:** At the time of the drill,
+        `spec/features/` contained no feature file for
+        `symbiote-provider-contract`; its observable contracts were split
+        across `spec/features/adapter-cli.feature` and
         `spec/features/adapter-llm.feature`.
-    - **Glossary and constant omissions:** `PromptText`,
-        `ResponseSchemaProfile`, `ProviderResponseDto`, `ExpansionDto`,
-        `ParsedProviderOutput`, and `ParseError` are absent from
-        `spec/GLOSSARY.md`, and neither `MAX_PROMPT_BYTES` (`131_072`) nor the
-        canonical wire names of `ResponseSchemaProfile` are stated in normative
-        architecture or glossary docs.
-    - **White-box unit-test coupling:** `crates/symbiote-provider-contract/tests/`
-        has no black-box integration suite and directly imports internal
-        helpers (`StrictJsonValue`, `strip_null_inline_workflow_guards`,
+    - **Glossary and constant omissions:** At the time of the drill,
+        `PromptText`, `ResponseSchemaProfile`, `ProviderResponseDto`,
+        `ExpansionDto`, `ParsedProviderOutput`, and `ParseError` were absent
+        from `spec/GLOSSARY.md`, and neither `MAX_PROMPT_BYTES` (`131_072`) nor
+        the canonical wire names of `ResponseSchemaProfile` were stated in
+        normative architecture or glossary docs.
+    - **White-box unit-test coupling:** At the time of the drill,
+        `crates/symbiote-provider-contract/tests/` had no black-box integration
+        suite and directly imported internal helpers (`StrictJsonValue`,
+        `strip_null_inline_workflow_guards`,
         `validate_workflow_net_object_shapes`, `normalize_openai_strict_node`,
         `schema_allows_null`, `json_error_category_label`) via `super::` and
         `crate::envelope::`.
@@ -194,6 +197,14 @@ suite (`crates/symbiote-provider-contract/tests/`).
         downstream `symbiote-adapter-cli` assertion expecting
         `"invalid pattern identifier"` were only discoverable from unit tests
         rather than external specs.
+- **Gaps closed after Wave 1:** `spec/features/provider-contract.feature`
+    (`@PC-01`–`@PC-06`) and the black-box integration suite
+    `crates/symbiote-provider-contract/tests/integration/provider_contract_scenarios.rs`
+    now specify and verify the wire, schema, `$ref` rewriting, rendering, ACL,
+    and redaction contracts, and `spec/GLOSSARY.md` now defines `PromptText`
+    (`MAX_PROMPT_BYTES` `131_072`), `ResponseSchemaProfile` (`standard`,
+    `openai-strict`), `ProviderResponseDto`, `ExpansionDto`,
+    `ParsedProviderOutput`, and `ParseError` under `runtime` scope.
 
 ### Wave 2: Stateful Mid-Tier Clean-Room Drill (`crates/symbiote-plan`)
 

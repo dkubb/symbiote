@@ -66,7 +66,7 @@ pub(crate) struct VerusObligationFloor {
 }
 
 /// Checked-in per-package Verus verified-obligation minimum floors across all
-/// 14 verified packages (`crates/*`, `apps/symbiote`, and `xtask`).
+/// 15 verified packages (`crates/*`, `apps/symbiote`, and `xtask`).
 ///
 /// Enforced as `verified >= floor` so parallel additions pass cleanly while
 /// proof deletions or regressions fail `cargo xtask verus` closed.
@@ -513,7 +513,7 @@ pub(crate) struct VerusPackage {
 /// behind `not(feature = ...)`), and `cargo xtask ci` already type-checks each
 /// optional feature individually via isolated library checks. Running only the
 /// largest declared combination verifies an equal or strictly larger set of
-/// obligations per crate in one pass (reducing CI from 30 Verus runs to 14).
+/// obligations per crate in one pass (15 Verus packages, one pass each).
 pub(crate) fn plan_verus_feature_sets(pkg: &VerusPackage) -> Vec<&'static str> {
     let features = match (pkg.has_serde, pkg.has_schemars, pkg.has_routing) {
         (false, false, false) => "verus",
