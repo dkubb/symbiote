@@ -361,3 +361,14 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then each report is settled one time and in order, and no good report is dropped
       And a refusal is stored while there is room for it, and the last one of a Job says that later ones are not stored
       And each dropped report is told with its Job, its reason, and the limit that it met
+
+  Rule: Opt-in planted-defect canaries verify end-to-end DST hunting, witness logging, standalone replay, and babl-f reporting
+
+    @SIM-37 @DST
+    Scenario: Planted defects reachable only at a chosen seed fail in the target window, log a DstSeed witness, replay identically, and surface in babl-f report
+      Given a disposable worktree with a planted defect reachable only at a chosen seed in a kernel, file store, or application track
+      When continuous watch sweeps consecutive shared seed windows and executes the logged replay command and babl-f report
+      Then the first seed window passes without triggering the planted defect
+      And the target seed window fails with a DstSeed ReproWitness naming the track, failing seed, and replay command
+      And executing the logged replay command reproduces the same track and seed failure
+      And babl-f report surfaces the recorded DstSeed finding while disposable worktrees and temporary branches are removed on exit

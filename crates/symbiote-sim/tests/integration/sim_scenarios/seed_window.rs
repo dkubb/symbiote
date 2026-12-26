@@ -395,4 +395,56 @@ mod requested_window {
 
         assert!(fs::remove_dir_all(&dir).is_ok());
     }
+
+    /// Canary contract check: planted defects reachable only at seed 3 in kernel
+    /// (`kernel_commands`) and file-store (`durable_worlds`) tracks pass window 1
+    /// `[0..2)`, fail window 2 `[2..4)` with exact replay commands, and reproduce
+    /// identically under standalone replay `[3..4)`.
+    ///
+    /// Bound to `spec/features/sim.feature` (`@SIM-37`).
+    #[test]
+    fn planted_seed_canary_passes_first_window_and_reproduces_in_target_window() {
+        let clock = ManualClock::new();
+        for (track, marker) in [
+            ("kernel_commands", "canary_kernel_defect"),
+            ("durable_worlds", "canary_file_store_defect"),
+        ] {
+            let defect = |seed: u64, _: usize| {
+                if seed == 3 { Err(marker.to_owned()) } else { Ok(()) }
+            };
+            let first = window(0, 2, 8).map(|w| w.run_seeds(track, &clock, defect));
+            assert_eq!(
+                first,
+                Some(SeedWindowFailures { executed: 2, ..SeedWindowFailures::default() }),
+                "track {track}: window 1 [0..2) must pass before target seed 3"
+            );
+
+            let second = window(2, 2, 8).map(|w| w.run_seeds(track, &clock, defect));
+            assert!(
+                second.as_ref().is_some_and(|f| f.executed == 2 && f.failed_seeds == 1),
+                "track {track}: window 2 [2..4) must fail on target seed 3"
+            );
+            let line = second.and_then(|f| f.lines.into_iter().next()).unwrap_or_default();
+            let expected_replay = format!(
+                "cargo xtask dst --profile bounded --start-seed 3 --seeds 1 --trials 8 --filter 'test(=seed_window::{track})'"
+            );
+            assert!(
+                line.starts_with(&format!(
+                    "DST-FAILURE track={track} seed=3 trials=8 repeats=true "
+                )) && line.contains(&format!("replay=\"{expected_replay}\""))
+                    && line.ends_with(&format!("error={marker}")),
+                "track {track}: unexpected DST-FAILURE diagnostic: {line}"
+            );
+
+            let replay = window(3, 1, 8).map(|w| w.run_seeds(track, &clock, defect));
+            assert!(
+                replay.as_ref().is_some_and(|f| {
+                    f.executed == 1
+                        && f.failed_seeds == 1
+                        && f.lines.first().is_some_and(|r| r == &line)
+                }),
+                "track {track}: standalone replay [3..4) must reproduce the exact DST-FAILURE line"
+            );
+        }
+    }
 }
