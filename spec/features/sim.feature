@@ -306,3 +306,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And every earlier file keeps its bytes, except that the torn end of a line can be gone
       And no new log or temporary file stays, and a file of another process is not changed
       And after a fault without a replacement, the same directory opens with exactly its complete lines
+
+  Rule: An OpenResponses answer that arrives as an event stream is accepted only whole
+
+    @SIM-32 @DST
+    Scenario: A stream gives the exact answer or the failure of its fault
+      Given a provider that streams an answer as whole output, finished items, text deltas, or a tool call
+      When the stream is split at any character and one fault can cut it, break an event, or report an error
+      Then a whole stream gives the exact answer, tool calls, token counts, and cost in both worker ports
+      And a stream that has a fault fails its Job with the FailureKind of that fault
+      And a failed Job adds no tokens and no cost to the totals

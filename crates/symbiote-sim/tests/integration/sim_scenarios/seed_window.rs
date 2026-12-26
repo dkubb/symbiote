@@ -117,6 +117,7 @@ seed_tracks! {
             FaultProfile::chaos(),
         ))
     };
+    response_stream => |seed, _| check(crate::response_stream::run_responses_stream_chaos(seed));
     log_creation => |seed, _| check(run_log_creation_chaos(seed));
     atlas_routing_contract => |seed, _| check(crate::atlas_contracts::check_routing_seed(seed));
     atlas_worlds => |seed, _| check(crate::atlas_contracts::check_world_seed(seed));
