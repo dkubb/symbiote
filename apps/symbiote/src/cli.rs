@@ -1349,7 +1349,7 @@ struct ClapBablFDecideArgs {
     /// Causal parent event identifier to rule on (producer:seq).
     #[arg(long, required = true, value_parser = parse_event_id_arg)]
     target: EventId,
-    /// Explicit human verdict (accept, modify, reject, contest, defer).
+    /// Explicit human verdict (accept, modify, supersede, reject, contest, defer).
     #[arg(long, required = true, value_parser = parse_human_verdict_arg)]
     verdict: HumanVerdict,
     /// Bounded human rationale explaining the ruling.

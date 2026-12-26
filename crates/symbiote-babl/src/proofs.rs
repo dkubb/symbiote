@@ -66,6 +66,7 @@ verin::verus! {
     pub open spec fn spec_human_verdict_status(verdict: HumanVerdict) -> ClaimStatus {
         match verdict {
             HumanVerdict::Accepted | HumanVerdict::Modified => ClaimStatus::Accepted,
+            HumanVerdict::Superseded => ClaimStatus::Superseded,
             HumanVerdict::Rejected => ClaimStatus::Rejected,
             HumanVerdict::Contested => ClaimStatus::Contested,
             HumanVerdict::Deferred => ClaimStatus::Proposed,
@@ -159,12 +160,14 @@ verin::verus! {
             res == spec_human_verdict_status(verdict),
             (verdict == HumanVerdict::Accepted) ==> (res == ClaimStatus::Accepted),
             (verdict == HumanVerdict::Modified) ==> (res == ClaimStatus::Accepted),
+            (verdict == HumanVerdict::Superseded) ==> (res == ClaimStatus::Superseded),
             (verdict == HumanVerdict::Rejected) ==> (res == ClaimStatus::Rejected),
             (verdict == HumanVerdict::Contested) ==> (res == ClaimStatus::Contested),
             (verdict == HumanVerdict::Deferred) ==> (res == ClaimStatus::Proposed),
     {
         match verdict {
             HumanVerdict::Accepted | HumanVerdict::Modified => ClaimStatus::Accepted,
+            HumanVerdict::Superseded => ClaimStatus::Superseded,
             HumanVerdict::Rejected => ClaimStatus::Rejected,
             HumanVerdict::Contested => ClaimStatus::Contested,
             HumanVerdict::Deferred => ClaimStatus::Proposed,

@@ -304,7 +304,10 @@ pub fn resolve_preference_states(rules: &[PreferenceRule], log: &SignalLog) -> V
                         );
                     }
                 }
-                if accepted.payload().status() == ClaimStatus::Accepted {
+                if matches!(
+                    accepted.payload().status(),
+                    ClaimStatus::Accepted | ClaimStatus::Superseded
+                ) {
                     for (rule_id, target_status) in
                         extract_ruling_rule_markers(ruling.rationale.as_str())
                     {
@@ -543,14 +546,11 @@ pub fn check_cross_preference_alignment(
     }
 
     for (tension_id, tension) in log.contested_tensions() {
-        let resolved_by_ruling = log.accepted().iter().any(|acc| {
-            matches!(
-                acc.payload().body(),
-                SignalBody::HumanRuling(r)
-                    if r.target_event == tension_id && r.verdict.is_decisive()
-            )
-        });
-        if !resolved_by_ruling {
+        let unresolved = matches!(
+            log.effective_status(tension_id),
+            Some(ClaimStatus::Contested | ClaimStatus::Proposed)
+        );
+        if unresolved {
             findings.extend(
                 bounded_summary(&format!(
                     "Unresolved contested tension between `{}` and `{}` at {}",

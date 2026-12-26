@@ -376,7 +376,11 @@ proptest! {
         if verdict == HumanVerdict::Deferred {
             let is_invalid = matches!(ruling_res, Err(RulingError::InvalidClaimTransition { .. }));
             prop_assert!(is_invalid);
-        } else if matches!(verdict, HumanVerdict::Accepted | HumanVerdict::Modified) && !gate.is_satisfied() {
+        } else if matches!(
+            verdict,
+            HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+        ) && !gate.is_satisfied()
+        {
             let is_unsat = matches!(ruling_res, Err(RulingError::RetirementGateUnsatisfied { .. }));
             prop_assert!(is_unsat);
         } else {
@@ -582,6 +586,335 @@ proptest! {
             let d_p: super::PromotionPlan =
                 serde_json::from_str(&j_p).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             prop_assert_eq!(d_p, final_plan);
+        }
+    }
+}
+
+mod effective_claim_status {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn matches_signal_log_effective_status(
+            verdict in prop::sample::select(HumanVerdict::members()),
+        ) {
+            let mut log = SignalLog::with_defaults();
+            let id1 = EventId::try_new(1, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let id2 = EventId::try_new(1, 2).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let missing = EventId::try_new(99, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert_eq!(effective_claim_status(&log, missing), None);
+
+            let prop_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Proposed,
+                commit_oid: oid()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Proposal(
+                    ProposalPayload::try_new(
+                        RuleId::try_new(String::from("p:e"))
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        PreventionLayer::TypeShape,
+                        None,
+                        SignalSummary::try_new(String::from("s"))
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        RationaleText::try_new(String::from("r"))
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        None,
+                    )
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                ),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(id1, prop_ev).is_ok());
+            prop_assert_eq!(effective_claim_status(&log, id1), log.effective_status(id1));
+
+            let mut prefs = alloc::vec::Vec::new();
+            let res = apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: id2,
+                    target_event: id1,
+                    verdict,
+                    commit_oid: oid()?,
+                    rationale: RationaleText::try_new(String::from("r"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: None,
+                    supersedes_rule: None,
+                    retirement_gate: None,
+                },
+            );
+            if verdict == HumanVerdict::Deferred {
+                prop_assert!(res.is_err());
+            } else {
+                prop_assert!(res.is_ok());
+            }
+            prop_assert_eq!(effective_claim_status(&log, id1), log.effective_status(id1));
+        }
+    }
+}
+
+mod apply_human_ruling {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn enforces_projected_lifecycle_gates_and_preferences(
+            verdict in prop::sample::select(HumanVerdict::members()),
+            mutants_tested in 0u32..3,
+            mutants_killed in 0u32..3,
+            include_trade_off in any::<bool>(),
+        ) {
+            let mut log = SignalLog::with_defaults();
+            let p1 = RuleId::try_new(String::from("p:1")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let p2 = RuleId::try_new(String::from("p:2")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let prop_id = EventId::try_new(1, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let obs_id = EventId::try_new(1, 2).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+
+            let prop_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Proposed,
+                commit_oid: oid()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Proposal(
+                    ProposalPayload::try_new(
+                        p1.clone(),
+                        PreventionLayer::TypeShape,
+                        None,
+                        SignalSummary::try_new(String::from("s")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        RationaleText::try_new(String::from("r")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        None,
+                    )
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                ),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(prop_id, prop_ev).is_ok());
+
+            let obs_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::SoftLimit,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Observed,
+                commit_oid: oid()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: SignalSummary::try_new(String::from("obs")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    target_layer: None,
+                    witness: None,
+                }),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(obs_id, obs_ev).is_ok());
+
+            let mut prefs = vec![
+                PreferenceRule {
+                    rule_id: p1.clone(),
+                    title: SignalSummary::try_new(String::from("p1")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    stratum: WorkStratum::L2,
+                    layer: PreventionLayer::TypeShape,
+                    status: PreferenceStatus::Contested,
+                    topic: p1.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    supersedes_rule: None,
+                },
+                PreferenceRule {
+                    rule_id: p2.clone(),
+                    title: SignalSummary::try_new(String::from("p2")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    stratum: WorkStratum::L2,
+                    layer: PreventionLayer::Guidance,
+                    status: PreferenceStatus::Contested,
+                    topic: p1.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    supersedes_rule: None,
+                },
+            ];
+
+            // Unknown target fails closed.
+            let missing_id = EventId::try_new(99, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert_eq!(
+                apply_human_ruling(
+                    &mut log,
+                    &mut prefs,
+                    RulingRequest {
+                        event_id: EventId::try_new(2, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        target_event: missing_id,
+                        verdict: HumanVerdict::Accepted,
+                        commit_oid: oid()?,
+                        rationale: RationaleText::try_new(String::from("missing")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        trade_off: None,
+                        supersedes_rule: None,
+                        retirement_gate: None,
+                    },
+                ),
+                Err(RulingError::UnknownTargetEvent { target: missing_id })
+            );
+
+            // Duplicate event id causes AdmissionRefused.
+            let dup_res = apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: prop_id,
+                    target_event: obs_id,
+                    verdict: HumanVerdict::Rejected,
+                    commit_oid: oid()?,
+                    rationale: RationaleText::try_new(String::from("dup")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: None,
+                    supersedes_rule: None,
+                    retirement_gate: None,
+                },
+            );
+            let is_dup = matches!(dup_res, Err(RulingError::AdmissionRefused { .. }));
+            prop_assert!(is_dup);
+
+            let trade_off = if include_trade_off {
+                Some(
+                    TradeOffCaseStudy::try_new(
+                        p1.clone(),
+                        p2.clone(),
+                        WorkStratum::L2,
+                        RationaleText::try_new(String::from("why")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        RationaleText::try_new(String::from("ctx")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    )
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                )
+            } else {
+                None
+            };
+            let gate = MutationExitCheck {
+                replacement_layer: PreventionLayer::TypeShape,
+                retired_layer: PreventionLayer::Guidance,
+                mutants_tested,
+                mutants_killed,
+                witness: None,
+            };
+            let res = apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: EventId::try_new(3, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    target_event: prop_id,
+                    verdict,
+                    commit_oid: oid()?,
+                    rationale: RationaleText::try_new(String::from("decide")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: trade_off.clone(),
+                    supersedes_rule: Some(p2.clone()),
+                    retirement_gate: Some(gate.clone()),
+                },
+            );
+            if verdict == HumanVerdict::Deferred {
+                let is_invalid = matches!(res, Err(RulingError::InvalidClaimTransition { .. }));
+                prop_assert!(is_invalid);
+            } else if matches!(
+                verdict,
+                HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+            ) && !gate.is_satisfied()
+            {
+                let is_unsat = matches!(res, Err(RulingError::RetirementGateUnsatisfied { .. }));
+                prop_assert!(is_unsat);
+            } else {
+                prop_assert!(res.is_ok());
+                if let Ok(outcome) = res {
+                    prop_assert_eq!(outcome.prior_status, ClaimStatus::Proposed);
+                    prop_assert_eq!(outcome.resulting_status, verdict.resulting_claim_status());
+                    prop_assert_eq!(log.effective_status(prop_id), Some(outcome.resulting_status));
+                    if matches!(
+                        verdict,
+                        HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+                    ) {
+                        let expected_p2 = if include_trade_off {
+                            PreferenceStatus::Superseded
+                        } else {
+                            PreferenceStatus::Retired
+                        };
+                        prop_assert_eq!(prefs[1].status, expected_p2);
+                        prop_assert!(outcome.event.body().human_verdict() == Some(verdict));
+                    } else if include_trade_off {
+                        prop_assert_eq!(prefs[0].status, PreferenceStatus::Active);
+                        prop_assert_eq!(prefs[1].status, PreferenceStatus::Superseded);
+                    }
+                }
+            }
+
+            // Re-superseding terminal preference fails closed for both trade_off and supersedes_rule.
+            prefs[1].status = PreferenceStatus::Retired;
+            let bad_trade = TradeOffCaseStudy::try_new(
+                p1,
+                p2.clone(),
+                WorkStratum::L2,
+                RationaleText::try_new(String::from("why")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                RationaleText::try_new(String::from("ctx")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            )
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let bad_trade_res = apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: EventId::try_new(4, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    target_event: obs_id,
+                    verdict: HumanVerdict::Contested,
+                    commit_oid: oid()?,
+                    rationale: RationaleText::try_new(String::from("bad trade")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: Some(bad_trade),
+                    supersedes_rule: None,
+                    retirement_gate: None,
+                },
+            );
+            let is_bad_trade = matches!(bad_trade_res, Err(RulingError::InvalidPreferenceTransition { .. }));
+            prop_assert!(is_bad_trade);
+            let p_id2 = EventId::try_new(5, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let prop_ev2 = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Proposed,
+                commit_oid: oid()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Proposal(
+                    ProposalPayload::try_new(
+                        RuleId::try_new(String::from("p:3")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        PreventionLayer::TypeShape,
+                        None,
+                        SignalSummary::try_new(String::from("s2")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        RationaleText::try_new(String::from("r2")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        None,
+                    )
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                ),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(p_id2, prop_ev2).is_ok());
+            let bad_sup_res = apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: EventId::try_new(5, 2).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    target_event: p_id2,
+                    verdict: HumanVerdict::Accepted,
+                    commit_oid: oid()?,
+                    rationale: RationaleText::try_new(String::from("bad sup")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: None,
+                    supersedes_rule: Some(p2),
+                    retirement_gate: None,
+                },
+            );
+            let is_bad_sup = matches!(bad_sup_res, Err(RulingError::InvalidPreferenceTransition { .. }));
+            prop_assert!(is_bad_sup);
         }
     }
 }

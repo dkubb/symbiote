@@ -273,7 +273,7 @@ pub struct RulingRequest {
     pub rationale: RationaleText,
     /// Optional resolved [`TradeOffCaseStudy`] recorded alongside the ruling.
     pub trade_off: Option<TradeOffCaseStudy>,
-    /// Optional older [`RuleId`] transitioned to `Superseded` or `Retired` by an accepted ruling.
+    /// Optional older [`RuleId`] transitioned to `Superseded` or `Retired` by an `Accepted`, `Modified`, or `Superseded` ruling.
     pub supersedes_rule: Option<RuleId>,
     /// Optional [`MutationExitCheck`] gating retirement acceptance fail-closed.
     pub retirement_gate: Option<MutationExitCheck>,
@@ -347,23 +347,7 @@ pub enum RulingError {
 /// admitted `HumanRuling` signals targeting it in `log`.
 #[must_use]
 pub fn effective_claim_status(log: &SignalLog, target_id: EventId) -> Option<ClaimStatus> {
-    let base = log.get(target_id)?.payload().status();
-    Some(effective_status_from_base(log, target_id, base))
-}
-
-fn effective_status_from_base(
-    log: &SignalLog,
-    target_id: EventId,
-    mut current: ClaimStatus,
-) -> ClaimStatus {
-    for accepted in log.accepted() {
-        if let SignalBody::HumanRuling(ruling) = accepted.payload().body()
-            && ruling.target_event == target_id
-        {
-            current = accepted.payload().status();
-        }
-    }
-    current
+    log.effective_status(target_id)
 }
 
 const REPR_KEYWORDS: &[&str] = &["unsafe", "unrepresentable", "parse rejection", "invalid state"];
@@ -902,7 +886,10 @@ fn plan_preference_transitions(
 
     let mut rationale_text = String::from(request.rationale.as_str());
     if let Some(ref sup_rule) = request.supersedes_rule
-        && matches!(request.verdict, HumanVerdict::Accepted | HumanVerdict::Modified)
+        && matches!(
+            request.verdict,
+            HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+        )
     {
         let next_pref_status =
             if retirement_gate_status.is_some_and(RetirementGateStatus::is_satisfied) {
@@ -948,14 +935,18 @@ pub fn apply_human_ruling(
     preferences: &mut [PreferenceRule],
     request: RulingRequest,
 ) -> Result<RulingOutcome, RulingError> {
-    let target = log
+    let (target_stratum, target_crates, target_tags, prior_status) = log
         .get(request.target_event)
+        .zip(log.effective_status(request.target_event))
+        .map(|(target, prior)| {
+            (
+                target.payload().stratum(),
+                target.payload().affected_crates().clone(),
+                target.payload().linked_tags().clone(),
+                prior,
+            )
+        })
         .ok_or(RulingError::UnknownTargetEvent { target: request.target_event })?;
-    let target_stratum = target.payload().stratum();
-    let target_crates = target.payload().affected_crates().clone();
-    let target_tags = target.payload().linked_tags().clone();
-    let prior_status =
-        effective_status_from_base(log, request.target_event, target.payload().status());
     let resulting_status = check_human_verdict_status(request.verdict);
     if !check_claim_transition(prior_status, resulting_status) {
         return Err(RulingError::InvalidClaimTransition {
@@ -967,8 +958,10 @@ pub fn apply_human_ruling(
 
     let retirement_gate_status =
         request.retirement_gate.as_ref().map(MutationExitCheck::gate_status);
-    if matches!(request.verdict, HumanVerdict::Accepted | HumanVerdict::Modified)
-        && let Some(gate_status) = retirement_gate_status
+    if matches!(
+        request.verdict,
+        HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+    ) && let Some(gate_status) = retirement_gate_status
         && !gate_status.is_satisfied()
     {
         return Err(RulingError::RetirementGateUnsatisfied { status: gate_status });

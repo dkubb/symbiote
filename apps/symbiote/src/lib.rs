@@ -445,9 +445,10 @@ pub use symbiote_plan::{MaxTaskTries, TaskAttempt, TaskTryNumber};
 pub use symbiote_runtime::LogTailHealth;
 
 pub use crate::status::{
-    CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, JobProducerProvenance,
-    JobStatusList, JobStatusSummary, MAX_STATUS_JOBS, ProvenanceLogTailHealth, SessionRecordList,
-    SessionStatusSummary, StatusDiagnostic, StatusDisposition, inspect_session_status,
+    CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, EventLogTailHealth,
+    JobProducerProvenance, JobStatusList, JobStatusSummary, MAX_STATUS_JOBS,
+    ProvenanceLogTailHealth, SessionRecordList, SessionStatusSummary, StatusDiagnostic,
+    StatusDisposition, inspect_session_status,
 };
 pub use crate::telemetry::{
     CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,

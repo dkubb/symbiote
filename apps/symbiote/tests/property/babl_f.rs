@@ -94,7 +94,7 @@ mod babl_f_props {
             producer in 1u16..=64,
             seq in 1u64..=64,
             use_json in any::<bool>(),
-            verdict_idx in 0usize..10,
+            verdict_idx in 0usize..12,
         ) {
             let format = if use_json { OutputFormat::Json } else { OutputFormat::Text };
 
@@ -145,6 +145,8 @@ mod babl_f_props {
                 ("accepted", HumanVerdict::Accepted),
                 ("modify", HumanVerdict::Modified),
                 ("modified", HumanVerdict::Modified),
+                ("supersede", HumanVerdict::Superseded),
+                ("superseded", HumanVerdict::Superseded),
                 ("reject", HumanVerdict::Rejected),
                 ("rejected", HumanVerdict::Rejected),
                 ("contest", HumanVerdict::Contested),
@@ -851,6 +853,45 @@ mod babl_f_props {
                     prop_assert!(fail_sync.is_err());
                 }
                 drop(fs::remove_dir_all(&dir));
+            }
+        }
+    }
+}
+
+mod parse_human_verdict_arg {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn parses_trimmed_verdicts_and_rejects_unknown(
+            verdict_idx in 0usize..12,
+            pad_whitespace in any::<bool>(),
+            invalid in "[a-z]{1,12}",
+        ) {
+            let pairs = [
+                ("accept", HumanVerdict::Accepted),
+                ("accepted", HumanVerdict::Accepted),
+                ("modify", HumanVerdict::Modified),
+                ("modified", HumanVerdict::Modified),
+                ("supersede", HumanVerdict::Superseded),
+                ("superseded", HumanVerdict::Superseded),
+                ("reject", HumanVerdict::Rejected),
+                ("rejected", HumanVerdict::Rejected),
+                ("contest", HumanVerdict::Contested),
+                ("contested", HumanVerdict::Contested),
+                ("defer", HumanVerdict::Deferred),
+                ("deferred", HumanVerdict::Deferred),
+            ];
+            let (raw, expected) = pairs[verdict_idx];
+            let formatted = if pad_whitespace {
+                format!("  {raw}  ")
+            } else {
+                raw.to_owned()
+            };
+            prop_assert_eq!(parse_human_verdict_arg(&formatted), Ok(expected));
+            prop_assert!(parse_human_verdict_arg(&raw.to_ascii_uppercase()).is_err());
+            if !pairs.iter().any(|&(k, _)| k == invalid) {
+                prop_assert!(parse_human_verdict_arg(&invalid).is_err());
             }
         }
     }

@@ -102,6 +102,7 @@ fn closed_sets_wire_round_trip_and_classifications_hold() {
     let verdicts = [
         (HumanVerdict::Accepted, ClaimStatus::Accepted, true),
         (HumanVerdict::Modified, ClaimStatus::Accepted, true),
+        (HumanVerdict::Superseded, ClaimStatus::Superseded, true),
         (HumanVerdict::Rejected, ClaimStatus::Rejected, true),
         (HumanVerdict::Contested, ClaimStatus::Contested, false),
         (HumanVerdict::Deferred, ClaimStatus::Proposed, false),
@@ -110,6 +111,38 @@ fn closed_sets_wire_round_trip_and_classifications_hold() {
         assert_eq!(HumanVerdict::parse(v.as_str()), Ok(v));
         assert_eq!(v.resulting_claim_status(), expected_st);
         assert_eq!(v.is_decisive(), decisive);
+    }
+}
+
+mod human_verdict {
+    use super::*;
+
+    mod resulting_claim_status {
+        use super::*;
+
+        #[test]
+        fn maps_all_six_verdicts_to_expected_claim_statuses() {
+            assert_eq!(HumanVerdict::Accepted.resulting_claim_status(), ClaimStatus::Accepted);
+            assert_eq!(HumanVerdict::Modified.resulting_claim_status(), ClaimStatus::Accepted);
+            assert_eq!(HumanVerdict::Superseded.resulting_claim_status(), ClaimStatus::Superseded);
+            assert_eq!(HumanVerdict::Rejected.resulting_claim_status(), ClaimStatus::Rejected);
+            assert_eq!(HumanVerdict::Contested.resulting_claim_status(), ClaimStatus::Contested);
+            assert_eq!(HumanVerdict::Deferred.resulting_claim_status(), ClaimStatus::Proposed);
+        }
+    }
+
+    mod is_decisive {
+        use super::*;
+
+        #[test]
+        fn classifies_decisive_and_non_decisive_verdicts() {
+            assert!(HumanVerdict::Accepted.is_decisive());
+            assert!(HumanVerdict::Modified.is_decisive());
+            assert!(HumanVerdict::Superseded.is_decisive());
+            assert!(HumanVerdict::Rejected.is_decisive());
+            assert!(!HumanVerdict::Contested.is_decisive());
+            assert!(!HumanVerdict::Deferred.is_decisive());
+        }
     }
 }
 

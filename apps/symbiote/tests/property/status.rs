@@ -1,8 +1,8 @@
 use proptest::prelude::*;
 
 use super::{
-    CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, ProvenanceLogTailHealth,
-    StatusDisposition,
+    CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, EventLogTailHealth,
+    ProvenanceLogTailHealth, StatusDisposition,
 };
 
 mod status_closed_sets {
@@ -14,8 +14,10 @@ mod status_closed_sets {
             disp_idx in 0usize..7,
             cancel_idx in 0usize..2,
             ctx_idx in 0usize..2,
+            ev_tail_idx in 0usize..3,
             tail_idx in 0usize..4,
             prov_tail_idx in 0usize..3,
+            torn in any::<bool>(),
         ) {
             let disp = StatusDisposition::members()[disp_idx];
             prop_assert_eq!(StatusDisposition::parse(disp.as_str()), Ok(disp));
@@ -23,6 +25,18 @@ mod status_closed_sets {
             prop_assert_eq!(CancelRequestState::parse(cancel.as_str()), Ok(cancel));
             let ctx = ContextRecoveryStatus::members()[ctx_idx];
             prop_assert_eq!(ContextRecoveryStatus::parse(ctx.as_str()), Ok(ctx));
+            let ev_tail = EventLogTailHealth::members()[ev_tail_idx];
+            prop_assert_eq!(EventLogTailHealth::parse(ev_tail.as_str()), Ok(ev_tail));
+            let raw_tail = if torn {
+                symbiote_runtime::LogTailHealth::TornTrailingLine
+            } else {
+                symbiote_runtime::LogTailHealth::Clean
+            };
+            let mapped = EventLogTailHealth::from(raw_tail);
+            prop_assert_eq!(
+                mapped,
+                if torn { EventLogTailHealth::TornTrailingLine } else { EventLogTailHealth::Clean }
+            );
             let tail = ContextLogTailHealth::members()[tail_idx];
             prop_assert_eq!(ContextLogTailHealth::parse(tail.as_str()), Ok(tail));
             let prov_tail = ProvenanceLogTailHealth::members()[prov_tail_idx];
@@ -836,6 +850,49 @@ mod complete_status_surface {
             // inspect_session_status & require_intact_job_artifacts error paths + worktree_commits & synthetic recovery
             let unstarted = base.join("unstarted");
             prop_assert!(fs::create_dir_all(&unstarted).is_ok());
+            if let Ok(sd) = StateDirPath::try_new(unstarted.to_string_lossy().into_owned()) {
+                // Empty dir (no event_log.jsonl) -> NotStarted + EventLogTailHealth::Missing
+                let empty_ok = inspect_session_status(&sd).is_ok_and(|s| {
+                    s.disposition == StatusDisposition::NotStarted
+                        && s.event_log_tail_health == crate::status::EventLogTailHealth::Missing
+                        && s.context_log_tail_health == crate::status::ContextLogTailHealth::Missing
+                });
+                prop_assert!(empty_ok);
+                // Only empty contexts.jsonl -> NotStarted + EventLogTailHealth::Missing + Clean contexts
+                prop_assert!(fs::write(unstarted.join("contexts.jsonl"), b"").is_ok());
+                let empty_ctx_ok = inspect_session_status(&sd).is_ok_and(|s| {
+                    s.disposition == StatusDisposition::NotStarted
+                        && s.event_log_tail_health == crate::status::EventLogTailHealth::Missing
+                        && s.context_log_tail_health == crate::status::ContextLogTailHealth::Clean
+                });
+                prop_assert!(empty_ctx_ok);
+                // Non-empty contexts.jsonl without event_log.jsonl -> damage!
+                prop_assert!(fs::write(unstarted.join("contexts.jsonl"), b"x").is_ok());
+                prop_assert!(inspect_session_status(&sd).is_err());
+                drop(fs::remove_file(unstarted.join("contexts.jsonl")));
+                // Directory at contexts.jsonl without event_log.jsonl -> damage!
+                prop_assert!(fs::create_dir(unstarted.join("contexts.jsonl")).is_ok());
+                prop_assert!(inspect_session_status(&sd).is_err());
+                drop(fs::remove_dir(unstarted.join("contexts.jsonl")));
+                // plan_bindings.json without event_log.jsonl -> damage!
+                let empty_json = "{}";
+                prop_assert!(fs::write(unstarted.join("plan_bindings.json"), empty_json).is_ok());
+                prop_assert!(inspect_session_status(&sd).is_err());
+                drop(fs::remove_file(unstarted.join("plan_bindings.json")));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let exec_only = base.join("unstarted_exec_only");
+                    prop_assert!(fs::create_dir_all(&exec_only).is_ok());
+                    if let Ok(esd) = StateDirPath::try_new(exec_only.to_string_lossy().into_owned())
+                    {
+                        drop(fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o111)));
+                        let r = inspect_session_status(&esd);
+                        drop(fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o700)));
+                        prop_assert!(r.is_err());
+                    }
+                }
+            }
             if let Ok(persist) = SessionPersistence::open(&unstarted)
                 && let Ok((store, ctx_log, _ctxs)) = persist.open_session_logs::<String>()
             {

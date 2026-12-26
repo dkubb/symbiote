@@ -136,6 +136,7 @@ mod check_human_verdict_status {
             prop_assert!(check_source_allows_status(SignalSource::HumanRuling, mapped));
             let expected = match verdict {
                 HumanVerdict::Accepted | HumanVerdict::Modified => ClaimStatus::Accepted,
+                HumanVerdict::Superseded => ClaimStatus::Superseded,
                 HumanVerdict::Rejected => ClaimStatus::Rejected,
                 HumanVerdict::Contested => ClaimStatus::Contested,
                 HumanVerdict::Deferred => ClaimStatus::Proposed,

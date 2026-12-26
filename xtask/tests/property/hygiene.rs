@@ -193,6 +193,7 @@ proptest! {
             #[verifier::ok]\n\
             #[verifier(ok)]\n\
             fn clean_attrs() {}\n\
+            mod admit { fn ok() {} }\n\
             verus! {\n\
                 trait MyTr<A: Fn() -> bool> { spec fn abstract_spec(&self) -> bool; }\n\
                 trait GenDash<T: Fn() -> bool> { fn ok(&self); }\n\
@@ -287,6 +288,9 @@ proptest! {
         // Malformed angle bracket before `::admit()` in token stream (`>::admit()` without `<`)
         let bad_angle = find_rust_hygiene_violations("verus! { >::admit(); }");
         prop_assert!(bad_angle.is_ok_and(|v| !v.is_empty()));
+        // `mod admit` inside `verus!` remains rejected while top-level `mod admit` is allowed
+        let bad_macro_mod_admit = find_rust_hygiene_violations("verus! { mod admit {} }");
+        prop_assert!(bad_macro_mod_admit.is_ok_and(|v| !v.is_empty()));
         // Lowercase module path `foo::admit()` is rejected, while `Foo::admit()` is allowed
         let lower_admit = find_rust_hygiene_violations("fn f() { foo::admit(); }");
         prop_assert!(lower_admit.is_ok_and(|v| !v.is_empty()));

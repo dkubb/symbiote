@@ -1008,10 +1008,15 @@ fn ends_with_double_colon(tokens: &[TokenTree]) -> bool {
     )
 }
 
-fn is_allowed_admit_position(before: &[TokenTree], verus_namespaces: &BTreeSet<String>) -> bool {
+fn is_allowed_admit_position(
+    before: &[TokenTree],
+    verus_namespaces: &BTreeSet<String>,
+    in_macro_arg: bool,
+) -> bool {
     match before.last() {
         Some(TokenTree::Punct(p)) if p.as_char() == '.' => return true,
         Some(TokenTree::Ident(prev)) if prev == "fn" => return true,
+        Some(TokenTree::Ident(prev)) if prev == "mod" && !in_macro_arg => return true,
         _ => {}
     }
 
@@ -1281,7 +1286,7 @@ fn check_forbidden_ident_token(
         "verifier" if scope == TokenScope::Attribute || in_macro_arg => {
             check_verifier_directive(id, before, after, scope == TokenScope::Attribute, violations)
         }
-        "admit" if !is_allowed_admit_position(before, verus_namespaces) => {
+        "admit" if !is_allowed_admit_position(before, verus_namespaces, in_macro_arg) => {
             violations.push(format!("line {line}: forbidden Verus soundness escape `admit`"));
             0
         }

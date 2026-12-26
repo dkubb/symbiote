@@ -28,7 +28,7 @@ use symbiote_runtime::{
 };
 
 use crate::cli::{ReconcileEvidence, ReconcileOptions, ReconcileTarget, StateDirPath};
-use crate::plan_runner::BoundedListError;
+use crate::plan_runner::{BoundedListError, EmptyStateAction, require_non_empty_event_snapshot};
 use crate::provenance::{
     DurableProvenanceIndex, load_provenance_index_readonly, record_reconcile_rationale_provenance,
     store_reconcile_rationale_artifact,
@@ -494,15 +494,7 @@ fn validate_reconcile_event_snapshot(
     options: &ReconcileOptions,
     snapshot: &symbiote_runtime::EventLogSnapshot,
 ) -> Result<(ExecutionState, SessionId), AppError> {
-    if snapshot.is_empty() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "cannot reconcile empty state directory `{}` with zero persisted events",
-                options.state_dir.as_str()
-            ),
-        });
-    }
+    require_non_empty_event_snapshot(EmptyStateAction::Reconcile, &options.state_dir, snapshot)?;
     let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
     crate::plan_runner::restore_rejected_ids(&mut state, &snapshot.rejected)?;
     let session_id = require_reconcile_session_id(state.view())?;
@@ -555,26 +547,13 @@ fn validate_reconcile_readonly(
         });
     }
     SessionPersistence::open_readonly(dir).map_err(store_err_to_app).and_then(|readonly| {
-        if !readonly.event_log_path().is_file() {
-            return Err(AppError::InvalidConfig {
-                field: "state_dir",
-                detail: format!(
-                    "cannot reconcile empty state directory `{}` with zero persisted events",
-                    options.state_dir.as_str()
-                ),
-            });
-        }
         let validated =
             crate::plan_runner::validate_session_state_readonly(&options.state_dir, readonly)?;
-        if validated.snapshot().is_empty() {
-            return Err(AppError::InvalidConfig {
-                field: "state_dir",
-                detail: format!(
-                    "cannot reconcile empty state directory `{}` with zero persisted events",
-                    options.state_dir.as_str()
-                ),
-            });
-        }
+        require_non_empty_event_snapshot(
+            EmptyStateAction::Reconcile,
+            &options.state_dir,
+            validated.snapshot(),
+        )?;
         let view = validated.state().view();
         let session_id = require_reconcile_session_id(view)?;
         validated.require_verified_contexts()?;

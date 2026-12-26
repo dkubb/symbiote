@@ -1061,6 +1061,52 @@ mod reconcile_session_jobs {
     }
 
     #[test]
+    fn reconcile_rejects_unstarted_and_damaged_missing_event_log_dirs() {
+        let checked = (|| -> Option<()> {
+            let ev = ReconcileEvidence::from_str("confirmed worker dead").ok()?;
+            let tmp_empty = TempReconcileDir::new("missing-ev-log").ok()?;
+            let empty_dir = tmp_empty.state_dir()?;
+            let opts = ReconcileOptions {
+                state_dir: empty_dir,
+                target: ReconcileTarget::All,
+                evidence: ev,
+                format: OutputFormat::Text,
+            };
+
+            // Missing event_log.jsonl beside plan_bindings.json fails closed as store damage.
+            assert!(matches!(
+                reconcile_session_jobs(&opts),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                    symbiote_runtime::StoreError::Io {
+                        op: symbiote_runtime::StoreIoOp::OpenFile,
+                        kind: symbiote_runtime::StoreIoErrorKind::NotFound,
+                    }
+                )))
+            ));
+
+            // Removing plan_bindings.json leaves a truly empty unstarted directory.
+            fs::remove_file(tmp_empty.path.join("plan_bindings.json")).ok()?;
+            assert!(matches!(
+                reconcile_session_jobs(&opts),
+                Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                    if detail.contains("cannot reconcile empty state directory")
+                        && detail.contains("zero persisted events")
+            ));
+
+            // Empty contexts.jsonl alone also stays classified as an unstarted directory.
+            fs::write(tmp_empty.path.join("contexts.jsonl"), b"").ok()?;
+            assert!(matches!(
+                reconcile_session_jobs(&opts),
+                Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                    if detail.contains("cannot reconcile empty state directory")
+                        && detail.contains("zero persisted events")
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn covers_missing_empty_unstarted_and_conflicting_reconcile_state_dirs() {
         use symbiote_event_log::EventId;
         use symbiote_runtime::{EventLogSnapshot, EventLogStore as _, RuntimeError};
@@ -1085,16 +1131,6 @@ mod reconcile_session_jobs {
 
             let tmp_empty = TempReconcileDir::new("empty-dir").ok()?;
             let empty_dir = tmp_empty.state_dir()?;
-            assert!(matches!(
-                reconcile_session_jobs(&ReconcileOptions {
-                    state_dir: empty_dir.clone(),
-                    target: ReconcileTarget::All,
-                    evidence: ev.clone(),
-                    format: OutputFormat::Text,
-                }),
-                Err(AppError::InvalidConfig { field: "state_dir", .. })
-            ));
-
             let p_empty = SessionPersistence::open(empty_dir.as_str()).ok()?;
             fs::write(p_empty.event_log_path(), b"").ok()?;
             assert!(matches!(
@@ -1104,7 +1140,9 @@ mod reconcile_session_jobs {
                     evidence: ev.clone(),
                     format: OutputFormat::Text,
                 }),
-                Err(AppError::InvalidConfig { field: "state_dir", .. })
+                Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                    if detail.contains("cannot reconcile empty state directory")
+                        && detail.contains("zero persisted events")
             ));
 
             {

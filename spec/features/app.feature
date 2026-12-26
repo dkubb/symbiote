@@ -425,3 +425,14 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then run-plan halts cleanly without running gates after not done and without starting the dependent PlanTask
       And tampering with a persisted external gate manifest fails closed on --resume while restoring it resumes cleanly with persisted gate feedback
       And an interrupted external gate Job surfaces as InDoubt under status inspection, requires explicit operator reconciliation, and completes cleanly on --resume without re-running completed work
+
+  Rule: sym status, run-plan --resume, and sym reconcile share one unstarted-directory classification when event_log.jsonl is absent
+
+    @APP-43
+    Scenario: An unstarted state directory without event_log.jsonl reports not_started in sym status while a missing event log beside other state fails closed as damage across all readers
+      Given an existing durable Session state directory without event_log.jsonl
+      When the state directory is empty or holds only an empty contexts.jsonl file
+      Then sym status reports disposition "not_started" with "event_log_tail_health" "missing", zero accepted events, and no raw file error
+      And run-plan --resume and sym reconcile both refuse the unstarted directory as an empty state directory with zero persisted events
+      When event_log.jsonl is absent beside plan_bindings.json, an artifacts directory, provenance.jsonl, or a non-empty contexts.jsonl file
+      Then sym status, run-plan --resume, and sym reconcile all fail closed as storage damage without mutating the state directory

@@ -234,3 +234,184 @@ fn signal_log_admits_causal_chain_and_supports_queries() -> Result<(), String> {
     assert_eq!(log.trade_off_case_studies().collect::<Vec<_>>(), vec![(e4, &study)]);
     Ok(())
 }
+
+mod signal_log {
+    use super::*;
+
+    fn ruling_event(
+        target_event: EventId,
+        verdict: HumanVerdict,
+        rationale_text: &str,
+    ) -> Result<SignalEvent, String> {
+        build_event(
+            SignalSource::HumanRuling,
+            WorkStratum::L4,
+            verdict.resulting_claim_status(),
+            (
+                AffectedCrates::empty(),
+                LinkedTags::empty(),
+                CausalParents::try_new(vec![target_event]).map_err(|e| format!("{e:?}"))?,
+            ),
+            SignalBody::HumanRuling(HumanRulingPayload {
+                target_event,
+                verdict,
+                rationale: rat(rationale_text)?,
+                trade_off: None,
+            }),
+        )
+    }
+
+    mod effective_status {
+        use super::*;
+
+        #[test]
+        fn projects_birth_status_and_human_rulings_in_admission_order() -> Result<(), String> {
+            let mut log = SignalLog::default();
+            let (e1, e2, e3, e4, missing) =
+                (ev_id(1, 1)?, ev_id(1, 2)?, ev_id(1, 3)?, ev_id(2, 1)?, ev_id(9, 9)?);
+
+            assert_eq!(log.effective_status(missing), None);
+            assert!(
+                log.admit(e1, obs_event(AffectedCrates::empty(), LinkedTags::empty())?).is_ok()
+            );
+            assert_eq!(log.effective_status(e1), Some(ClaimStatus::Observed));
+
+            // Unrelated event does not alter e1's projected status.
+            assert!(
+                log.admit(e4, obs_event(AffectedCrates::empty(), LinkedTags::empty())?).is_ok()
+            );
+            assert_eq!(log.effective_status(e1), Some(ClaimStatus::Observed));
+
+            assert!(log.admit(e2, ruling_event(e1, HumanVerdict::Contested, "contest")?).is_ok());
+            assert_eq!(log.effective_status(e1), Some(ClaimStatus::Contested));
+            assert_eq!(log.effective_status(e4), Some(ClaimStatus::Observed));
+
+            assert!(log.admit(e3, ruling_event(e1, HumanVerdict::Accepted, "accept")?).is_ok());
+            assert_eq!(log.effective_status(e1), Some(ClaimStatus::Accepted));
+            Ok(())
+        }
+    }
+
+    mod admit {
+        use super::*;
+
+        #[test]
+        fn enforces_projected_status_and_blocks_post_terminal_resurrection() -> Result<(), String> {
+            let mut log = SignalLog::default();
+            let (e1, e2, e3, e4, e5, e6, e7) = (
+                ev_id(1, 1)?,
+                ev_id(1, 2)?,
+                ev_id(1, 3)?,
+                ev_id(1, 4)?,
+                ev_id(2, 1)?,
+                ev_id(2, 2)?,
+                ev_id(2, 3)?,
+            );
+
+            // Multi-step chain: Observed -> Contested -> Accepted, then Accepted -> Rejected fails
+            // even though birth status Observed -> Rejected would have been allowed.
+            assert!(
+                log.admit(e1, obs_event(AffectedCrates::empty(), LinkedTags::empty())?).is_ok()
+            );
+            assert!(log.admit(e2, ruling_event(e1, HumanVerdict::Contested, "contest")?).is_ok());
+            assert!(log.admit(e3, ruling_event(e1, HumanVerdict::Accepted, "accept")?).is_ok());
+            assert_eq!(
+                log.admit(e4, ruling_event(e1, HumanVerdict::Rejected, "cannot reject accepted")?),
+                Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+                    target: e1,
+                    from: ClaimStatus::Accepted,
+                    to: ClaimStatus::Rejected,
+                }))
+            );
+
+            // Accepted -> Superseded succeeds and terminal Superseded blocks any subsequent ruling.
+            let (e8, e9) = (ev_id(3, 1)?, ev_id(3, 2)?);
+            assert!(
+                log.admit(e8, ruling_event(e1, HumanVerdict::Superseded, "supersede")?).is_ok()
+            );
+            assert_eq!(log.effective_status(e1), Some(ClaimStatus::Superseded));
+            assert_eq!(
+                log.admit(e9, ruling_event(e1, HumanVerdict::Contested, "reopen superseded")?),
+                Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+                    target: e1,
+                    from: ClaimStatus::Superseded,
+                    to: ClaimStatus::Contested,
+                }))
+            );
+
+            // Terminal Rejected blocks any subsequent resurrection ruling.
+            assert!(
+                log.admit(e5, obs_event(AffectedCrates::empty(), LinkedTags::empty())?).is_ok()
+            );
+            assert!(log.admit(e6, ruling_event(e5, HumanVerdict::Rejected, "reject")?).is_ok());
+            assert_eq!(log.effective_status(e5), Some(ClaimStatus::Rejected));
+            assert_eq!(
+                log.admit(e7, ruling_event(e5, HumanVerdict::Contested, "resurrect")?),
+                Err(Refusal::DomainRejected(SignalAdmissionError::InvalidLifecycleTransition {
+                    target: e5,
+                    from: ClaimStatus::Rejected,
+                    to: ClaimStatus::Contested,
+                }))
+            );
+            Ok(())
+        }
+    }
+
+    mod active_contested_tensions {
+        use super::*;
+
+        fn tension_event(
+            first: &str,
+            second: &str,
+        ) -> Result<(PreferenceTension, SignalEvent), String> {
+            let tension = PreferenceTension::try_new(
+                rule(first)?,
+                rule(second)?,
+                WorkStratum::L4,
+                rat("competing rules")?,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let ev = build_event(
+                SignalSource::CrossReview,
+                WorkStratum::L4,
+                ClaimStatus::Contested,
+                (AffectedCrates::empty(), LinkedTags::empty(), CausalParents::empty()),
+                SignalBody::PreferenceTension(tension.clone()),
+            )?;
+            Ok((tension, ev))
+        }
+
+        #[test]
+        fn excludes_resolved_tensions_and_restores_recontested_tensions() -> Result<(), String> {
+            let mut log = SignalLog::default();
+            let (t1_id, t2_id, r1_id, r2_id) =
+                (ev_id(1, 1)?, ev_id(1, 2)?, ev_id(2, 1)?, ev_id(2, 2)?);
+            let (t1, t1_ev) = tension_event("pref:a", "pref:b")?;
+            let (t2, t2_ev) = tension_event("pref:c", "pref:d")?;
+
+            assert!(log.admit(t1_id, t1_ev).is_ok());
+            assert!(log.admit(t2_id, t2_ev).is_ok());
+            assert_eq!(
+                log.active_contested_tensions().collect::<Vec<_>>(),
+                vec![(t1_id, &t1), (t2_id, &t2)]
+            );
+
+            // Resolving t1 via Accepted removes it from active_contested_tensions while keeping t2.
+            assert!(
+                log.admit(r1_id, ruling_event(t1_id, HumanVerdict::Accepted, "resolved")?).is_ok()
+            );
+            assert_eq!(log.contested_tensions().count(), 2);
+            assert_eq!(log.active_contested_tensions().collect::<Vec<_>>(), vec![(t2_id, &t2)]);
+
+            // Re-contesting t1 restores it to active_contested_tensions.
+            assert!(
+                log.admit(r2_id, ruling_event(t1_id, HumanVerdict::Contested, "reopened")?).is_ok()
+            );
+            assert_eq!(
+                log.active_contested_tensions().collect::<Vec<_>>(),
+                vec![(t1_id, &t1), (t2_id, &t2)]
+            );
+            Ok(())
+        }
+    }
+}

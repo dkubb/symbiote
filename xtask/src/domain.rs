@@ -309,6 +309,9 @@ pub enum GlossaryScope {
     /// Pattern atlas terms.
     #[verin(wire = "atlas")]
     Atlas,
+    /// BABL feedback-loop and governance signal terms.
+    #[verin(wire = "babl")]
+    Babl,
 }
 
 /// Classification of a `pub trait` declared in `crates/`.
