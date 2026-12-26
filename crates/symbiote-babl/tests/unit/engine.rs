@@ -1021,6 +1021,63 @@ mod preference_changes {
         );
     }
 
+    /// Known flaw: `T-BUG-BABL-WINNER-SUPERSEDED-ON-REPLAY`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "a rule that wins and is superseded has one state")]
+    fn a_ruling_that_supersedes_its_winner_is_refused_or_replays_the_same() {
+        let states = rule_on_contested_winner();
+        assert!(states.is_ok(), "the tension must be logged: {states:?}");
+        // The fix may also refuse such a ruling.
+        let is_same = states.is_ok_and(|states| states.is_none_or(|[now, later]| now == later));
+        assert!(is_same, "a rule that wins and is superseded has one state");
+    }
+
+    /// The states of the contested rule that a ruling lets win and supersedes: at once, and after a
+    /// replay. `None` if the ruling is refused.
+    fn rule_on_contested_winner() -> Result<Option<[PreferenceStatus; 2]>, String> {
+        let mut log = SignalLog::with_defaults();
+        let tension = PreferenceTension::try_new(
+            rule_id(STRONG)?,
+            rule_id(WEAK)?,
+            WorkStratum::L2,
+            rationale("both can't hold")?,
+        );
+        let event = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::CrossReview,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Contested,
+            commit_oid: oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::PreferenceTension(tension.map_err(|e| format!("{e:?}"))?),
+        });
+        let event = event.map_err(|e| format!("{e:?}"))?;
+        log.admit(ev_id(1, 1)?, event).map(drop).map_err(|e| format!("{e:?}"))?;
+        let study = TradeOffCaseStudy::try_new(
+            rule_id(WEAK)?,
+            rule_id(STRONG)?,
+            WorkStratum::L2,
+            rationale("why")?,
+            rationale("context")?,
+        );
+        let request = RulingRequest {
+            event_id: ev_id(9, 1)?,
+            target_event: ev_id(1, 1)?,
+            verdict: HumanVerdict::Accepted,
+            commit_oid: oid()?,
+            rationale: rationale("weak wins")?,
+            trade_off: Some(study.map_err(|e| format!("{e:?}"))?),
+            supersedes_rule: Some(rule_id(WEAK)?),
+            retirement_gate: None,
+        };
+        let mut live = resolve_preference_states(&rules()?, &log);
+        let is_recorded = apply_human_ruling(&mut log, &mut live, request).is_ok();
+        let replayed = resolve_preference_states(&rules()?, &log);
+        Ok(is_recorded.then_some([live[1].status, replayed[1].status]))
+    }
+
     /// The gate for the weak rule when a mutant survived and a backtest was clean.
     fn gate(mutant_seq: u64, backtest_seq: u64) -> Result<RetirementGateStatus, String> {
         let mut log = SignalLog::with_defaults();
