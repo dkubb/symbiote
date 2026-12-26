@@ -21,6 +21,9 @@ mod fs_hostile;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/gemini_chaos.rs"]
 mod gemini_chaos;
+#[cfg(feature = "adapters")]
+#[path = "sim_scenarios/inactivity.rs"]
+mod inactivity;
 #[path = "sim_scenarios/kernel_fuzz.rs"]
 mod kernel_fuzz;
 #[cfg(all(feature = "file-store", unix))]
