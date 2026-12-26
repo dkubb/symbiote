@@ -282,3 +282,16 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When the second Session pauses with per-Session SteeringGuidance and resumes, the third Session cancels mid-flight, and the first Session performs a monotonic head Context update before completion
       Then every tick preserves total reverse ContextId ownership and Session head invariants with zero cross-Session SteeringGuidance leakage
       And both capacities converge to identical completed Session head Contexts, cancelled third Session state, and randomized causal replay confluence
+
+  Rule: A requested seed window reaches every seeded simulation track, and a failure names the seed that reproduces it
+
+    @SIM-30 @DST
+    Scenario: Seeded tracks run exactly the requested seed window and report each failing seed
+      Given a requested window with a start seed, a seed count, and a confluence trial count
+      When every seeded simulation track runs over the window
+      Then each track sweeps each seed in the window one time and no seed outside it
+      And a defect that only some seeds reach fails the track when the window contains those seeds, and passes when it does not
+      And a failed track states the number of failed seeds and, for the first eight, the command that replays the seed and whether the seed fails again when it runs alone
+      And a window of ten or more seeds in which the sweep fires too few faults fails with the command that replays the whole window
+      And a partial, malformed, or out-of-range window stops the run before any seed runs
+      And each track that passes records the window that it ran
