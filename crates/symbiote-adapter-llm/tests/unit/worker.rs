@@ -111,6 +111,45 @@ fn completed_envelope(output_text: &str) -> String {
 mod open_responses_worker_port {
     use super::*;
 
+    fn failure_of(port: &mut impl WorkerPort<String>) -> Option<FailureKind> {
+        let job = JobId::const_new::<1>();
+        port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])).ok()?;
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+        match port.poll_report()? {
+            WorkerReport::Failed { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn body_answer(raw: &str) -> FakeHttpTransport {
+        let mut transport = FakeHttpTransport::new();
+        push_ok_body(&mut transport, raw);
+        transport
+    }
+
+    #[test]
+    fn open_responses_stream_without_events_is_a_provider_failure() {
+        for raw in ["", ": keep-alive\n\n", "data: [DONE]\n\n"] {
+            let reason = sample_config(false).and_then(|config| {
+                let config = config.with_streaming(true);
+                failure_of(&mut OpenResponsesWorkerPort::new(config, body_answer(raw), Vec::new()))
+            });
+            assert_eq!(
+                reason,
+                Some(FailureKind::CapabilityError),
+                "an OpenResponses stream without events (`{raw:?}`) is a provider failure"
+            );
+        }
+    }
+
+    #[test]
+    fn open_responses_non_streaming_empty_http_200_body_remains_validation_rejected() {
+        let reason = sample_config(false).and_then(|config| {
+            failure_of(&mut OpenResponsesWorkerPort::new(config, body_answer(""), Vec::new()))
+        });
+        assert_eq!(reason, Some(FailureKind::ValidationRejected));
+    }
+
     #[test]
     fn exposes_accessors_and_updates_catalog_ids() {
         let checked = sample_config(false)
@@ -4209,6 +4248,53 @@ mod gemini_worker_port {
         JobId::try_from_u64(core::num::NonZeroU64::new(raw)?.into())
     }
 
+    fn failure_of(port: &mut impl WorkerPort<String>) -> Option<FailureKind> {
+        let job = JobId::const_new::<1>();
+        port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])).ok()?;
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+        match port.poll_report()? {
+            WorkerReport::Failed { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn body_answer(raw: &str) -> FakeHttpTransport {
+        let mut transport = FakeHttpTransport::new();
+        push_ok_body(&mut transport, raw);
+        transport
+    }
+
+    fn gemini_test_config() -> Option<GeminiConfig> {
+        EndpointUrl::from_str("https://generativelanguage.googleapis.com/v1beta")
+            .ok()
+            .zip(ModelName::from_str("gemini-2.5-pro").ok())
+            .zip(GeminiApiKey::from_str("test-key").ok())
+            .and_then(|((url, model), key)| GeminiConfig::new(url, model).with_api_key(key).ok())
+    }
+
+    #[test]
+    fn gemini_stream_without_events_is_a_provider_failure() {
+        for raw in ["", ": keep-alive\n\n", "data: [DONE]\n\n"] {
+            let reason = gemini_test_config().and_then(|config| {
+                let config = config.with_streaming(true);
+                failure_of(&mut GeminiWorkerPort::new(config, body_answer(raw), Vec::new()))
+            });
+            assert_eq!(
+                reason,
+                Some(FailureKind::CapabilityError),
+                "a Gemini stream without events (`{raw:?}`) is a provider failure"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_non_streaming_empty_http_200_body_remains_validation_rejected() {
+        let reason = gemini_test_config().and_then(|config| {
+            failure_of(&mut GeminiWorkerPort::new(config, body_answer(""), Vec::new()))
+        });
+        assert_eq!(reason, Some(FailureKind::ValidationRejected));
+    }
+
     #[test]
     fn executes_json_tracks_accounting_and_session_lifecycle() {
         let pricing = TokenPricing::new(
@@ -4726,66 +4812,5 @@ mod concurrent_gemini_worker_port {
             assert_eq!(g_conc.inner_mut().poll_sequenced_report(), None);
             assert_eq!(g_conc.inner().unacknowledged_report_seq(), None);
         }
-    }
-}
-
-/// An answer with status 200 and an event stream that ends before its first event.
-mod stream_without_events {
-    use super::*;
-    use crate::config::{GeminiApiKey, GeminiConfig};
-    use crate::worker::GeminiWorkerPort;
-
-    /// How the one job of `port` failed.
-    fn failure_of(port: &mut impl WorkerPort<String>) -> Option<FailureKind> {
-        let job = JobId::const_new::<1>();
-        port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])).ok()?;
-        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
-        match port.poll_report()? {
-            WorkerReport::Failed { reason, .. } => Some(reason),
-            _ => None,
-        }
-    }
-
-    fn empty_answer() -> FakeHttpTransport {
-        let mut transport = FakeHttpTransport::new();
-        push_ok_body(&mut transport, "");
-        transport
-    }
-
-    /// Known flaw: `T-BUG-EMPTY-STREAM-BLAMED-ON-MODEL`. Remove `should_panic` with the fix.
-    #[test]
-    #[should_panic(expected = "an OpenResponses stream without events is a provider failure")]
-    fn open_responses_stream_without_events_is_a_provider_failure() {
-        let reason = sample_config(false).and_then(|config| {
-            let config = config.with_streaming(true);
-            failure_of(&mut OpenResponsesWorkerPort::new(config, empty_answer(), Vec::new()))
-        });
-        assert!(reason.is_some(), "the job must fail");
-        assert_eq!(
-            reason,
-            Some(FailureKind::CapabilityError),
-            "an OpenResponses stream without events is a provider failure"
-        );
-    }
-
-    /// Known flaw: `T-BUG-EMPTY-STREAM-BLAMED-ON-MODEL`. Remove `should_panic` with the fix.
-    #[test]
-    #[should_panic(expected = "a Gemini stream without events is a provider failure")]
-    fn gemini_stream_without_events_is_a_provider_failure() {
-        let config = EndpointUrl::from_str("https://generativelanguage.googleapis.com/v1beta")
-            .ok()
-            .zip(ModelName::from_str("gemini-2.5-pro").ok())
-            .zip(GeminiApiKey::from_str("test-key").ok())
-            .and_then(|((url, model), key)| GeminiConfig::new(url, model).with_api_key(key).ok());
-        let reason = config.and_then(|config| {
-            let config = config.with_streaming(true);
-            failure_of(&mut GeminiWorkerPort::new(config, empty_answer(), Vec::new()))
-        });
-        assert!(reason.is_some(), "the job must fail");
-        assert_eq!(
-            reason,
-            Some(FailureKind::CapabilityError),
-            "a Gemini stream without events is a provider failure"
-        );
     }
 }

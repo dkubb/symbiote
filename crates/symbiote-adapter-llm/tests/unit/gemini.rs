@@ -573,8 +573,16 @@ mod decode_gemini_sse {
             assert!(extract_gemini_token_usage(&resp).ok().flatten().is_some());
         }
 
-        // Empty/malformed SSE fails closed.
-        assert!(matches!(decode_gemini_sse(""), Err(GeminiGatewayError::MalformedStreamEvent(_))));
+        // Zero-event streams (empty body, comments only, or [DONE] only) fail closed as incomplete.
+        for empty in ["", ": keep-alive\n\n", "data: [DONE]\n\n"] {
+            assert_eq!(decode_gemini_sse(empty), Err(GeminiGatewayError::IncompleteStream));
+        }
+
+        // Malformed SSE framing and malformed JSON chunk fail closed.
+        assert!(matches!(
+            decode_gemini_sse("not-an-sse-line\n"),
+            Err(GeminiGatewayError::MalformedStreamEvent(_))
+        ));
         assert!(matches!(
             decode_gemini_sse("data: {not json\n\n"),
             Err(GeminiGatewayError::MalformedStreamEvent(_))

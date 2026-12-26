@@ -1,16 +1,18 @@
-use super::{MAX_SSE_EVENTS, SseEvent, SseParseError, parse_sse_events};
+use super::{MAX_SSE_EVENTS, SseEvent, SseFailureClass, SseParseError, parse_sse_events};
 
 mod sse_parse_error {
     use super::*;
 
     #[test]
-    fn displays_all_variants() {
+    fn displays_and_classifies_all_variants() {
         let variants = [
-            SseParseError::EmptyStream,
-            SseParseError::MalformedLine("bad".to_owned()),
-            SseParseError::TooManyEvents { max: MAX_SSE_EVENTS },
+            (SseParseError::EmptyStream, SseFailureClass::Incomplete),
+            (SseParseError::MalformedLine("bad".to_owned()), SseFailureClass::Malformed),
+            (SseParseError::TooManyEvents { max: MAX_SSE_EVENTS }, SseFailureClass::Malformed),
         ];
-        for err in variants {
+        for (err, expected_class) in variants {
+            assert_eq!(err.failure_class(), expected_class);
+            assert_ne!(format!("{expected_class:?}"), "");
             assert_ne!(err.to_string(), "");
             let dyn_err: &dyn core::error::Error = &err;
             assert_eq!(dyn_err.to_string(), err.to_string());

@@ -1069,9 +1069,14 @@ mod decode_open_responses_sse {
         let truncated = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n";
         assert_eq!(decode_open_responses_sse(truncated), Err(GatewayError::IncompleteStream));
 
+        // Zero-event streams (empty body, comments only, or [DONE] only) fail closed as incomplete.
+        for empty in ["", ": keep-alive\n\n", "data: [DONE]\n\n"] {
+            assert_eq!(decode_open_responses_sse(empty), Err(GatewayError::IncompleteStream));
+        }
+
         // Malformed SSE framing and malformed JSON event fail closed.
         assert!(matches!(
-            decode_open_responses_sse(""),
+            decode_open_responses_sse("not-an-sse-line\n"),
             Err(GatewayError::MalformedStreamEvent(_))
         ));
         assert!(matches!(
