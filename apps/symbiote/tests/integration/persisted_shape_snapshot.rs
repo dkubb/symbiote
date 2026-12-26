@@ -520,6 +520,40 @@ fn core_cli_v1_golden_fixtures_match_canonical_formatter_outputs() {
             ),
             include_str!("../fixtures/cli_error_v1.json").trim_end()
         );
+
+        let review_val: Value =
+            serde_json::from_str(include_str!("../fixtures/review_output_v1.json")).ok()?;
+        assert_eq!(
+            review_val["format_version"],
+            Value::from(CliOutputFormatVersion::CURRENT.as_u8())
+        );
+        assert_eq!(
+            sorted_object_keys(&review_val),
+            vec![
+                "active_detector_count",
+                "affected_crates",
+                "changed_files",
+                "format_version",
+                "hard_constraint_count",
+                "head_commit_oid",
+                "isolation",
+                "loaded_rubrics",
+                "mode",
+                "output_log",
+                "pack_id",
+                "pack_schema_version",
+                "pack_version",
+                "rev_range",
+                "signal_counts",
+                "signals",
+                "skipped_strata",
+                "stratum",
+            ]
+        );
+        for line in include_str!("../fixtures/review_signals_v1.jsonl").lines() {
+            let decoded: symbiote_babl::SignalEvent = serde_json::from_str(line).ok()?;
+            assert_eq!(decoded.format_version(), symbiote_babl::FormatVersion::V1);
+        }
         Some(())
     })();
     assert_eq!(checked, Some(()));

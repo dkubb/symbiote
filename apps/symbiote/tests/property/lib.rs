@@ -962,6 +962,56 @@ mod full_dispatch_and_adapters {
                 prop_assert!(parsed.is_ok());
             }
 
+            // Cover CliCommand::Review dispatch through execute_command_with (Ok and Err)
+            let pack_dir = tmp.join("prop-pack");
+            let rubrics_dir = pack_dir.join("rubrics");
+            drop(fs::create_dir_all(&rubrics_dir));
+            drop(fs::write(rubrics_dir.join("l1.md"), "# L1\n"));
+            let pack_file = pack_dir.join("babl-f.pack.yaml");
+            drop(fs::write(
+                &pack_file,
+                concat!(
+                    "schema_version: 1\n",
+                    "pack_id: prop-pack\n",
+                    "version: \"1.0.0\"\n",
+                    "authority_order: [owner]\n",
+                    "hard_constraints:\n",
+                    "  - id: no-unsafe\n",
+                    "    rule: \"Forbid `unsafe`.\"\n",
+                    "    detector: rust-hygiene\n",
+                    "stratified_rubrics:\n",
+                    "  L1:\n",
+                    "    label: \"L1\"\n",
+                    "    files: [rubrics/l1.md]\n",
+                    "detectors: []\n",
+                    "cross_review:\n",
+                    "  mode: read-only\n",
+                    "  isolation: revision-pinned-range\n",
+                    "  disallowed_actions: [edit-files]\n",
+                ),
+            ));
+            if let Ok(rev_cmd) = parse_cli_args([
+                "review",
+                "--pack",
+                &pack_file.to_string_lossy(),
+                "--rev",
+                "main..HEAD",
+                "--stratum",
+                "L1",
+                "--json",
+            ]) {
+                let mut rev_runner = UnifiedPropRunner::new(None, 0);
+                rev_runner.push_stdout("0123456789abcdef0123456789abcdef01234567\n".to_owned());
+                rev_runner.push_stdout(String::new());
+                rev_runner.push_stdout(String::new());
+                let ok_out = execute_command_with(&rev_cmd, rev_runner, |_| None);
+                prop_assert!(ok_out.is_ok());
+                let mut bad_runner = UnifiedPropRunner::new(None, 0);
+                bad_runner.push_stdout("invalid-oid\n".to_owned());
+                let err_out = execute_command_with(&rev_cmd, bad_runner, |_| None);
+                prop_assert!(err_out.is_err());
+            }
+
             let _ = OutputFormat::Text;
             drop(fs::remove_dir_all(&tmp));
         }

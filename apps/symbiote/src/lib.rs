@@ -14,6 +14,7 @@ mod format;
 mod plan_runner;
 mod provenance;
 mod reconcile;
+mod review;
 mod session;
 mod status;
 
@@ -265,6 +266,8 @@ fn execute_command_dyn(
         }
         CliCommand::Reconcile(opts) => reconcile_session_jobs(opts)
             .map(|summary| format_reconcile_summary(&summary, opts.format)),
+        CliCommand::Review(opts) => execute_review_with_runner(opts, runner)
+            .map(|summary| format_review_summary(&summary, opts.format)),
         CliCommand::RunPlan(opts) => {
             let spawner = SyncRunnerSpawner(runner);
             let interrupt = AtomicBool::new(false);
@@ -344,7 +347,7 @@ pub use crate::cli::{DemoOptions, DstOptions};
 pub use crate::format::{
     CliOutputFormatVersion, format_cli_error, format_plan_dry_run, format_plan_execution_output,
     format_plan_run_summary, format_provider_schema, format_reconcile_summary,
-    format_session_status, format_session_summary,
+    format_review_summary, format_session_status, format_session_summary,
 };
 #[cfg(feature = "sim")]
 pub use crate::format::{format_demo_report, format_dst_reports};
@@ -371,6 +374,19 @@ pub use crate::provenance::{
 pub use crate::reconcile::{
     ReconcileResolution, ReconcileSummary, ReconciledJobEntry, ReconciledJobList,
     reconcile_session_jobs,
+};
+pub use crate::review::{
+    ActiveStratumContext, CrossReviewProfile, CrossReviewReviewer, DEFAULT_PREFERENCES_REL_PATH,
+    DetectorTier, ExitSemantics, FindingDisposition, GitRefSpec, GitRefSpecShapeError,
+    HardConstraint, LoadedRubric, LocalPreference, MAX_AUTHORITY_ORDER_ENTRIES, MAX_PACK_DETECTORS,
+    MAX_PACK_HARD_CONSTRAINTS, MAX_PACK_MANIFEST_BYTES, MAX_PACK_REVIEWERS, MAX_PACK_RUBRIC_FILES,
+    MAX_PREFERENCES_BYTES, MAX_RUBRIC_FILE_BYTES, PACK_MANIFEST_FILE_NAME, PackDetector, PackId,
+    PackManifest, PackManifestPath, PackSchemaVersion, PackValidationError, PackVersion,
+    PackVersionShape, PackVersionShapeError, PreferencesPath, ReviewIsolation, ReviewMode,
+    ReviewOptions, ReviewSummary, RevisionRange, RevisionRangeError, RubricFileRef, SafeGitRefSpec,
+    SignalLogPath, StratumRubric, append_signals_jsonl, execute_review_with_runner,
+    execute_review_with_runner_and_default_preferences, load_active_stratum_rubrics,
+    parse_pack_manifest, parse_preferences_markdown, resolve_pack_paths,
 };
 pub use crate::session::{
     AppError, BudgetStopResumability, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE,

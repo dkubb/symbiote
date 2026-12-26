@@ -967,6 +967,48 @@ mod complete_text_and_json_formatters {
                 prop_assert!(text.contains("resolution=retried"));
                 prop_assert!(text.contains("resolution=cancelled"));
             }
+
+            if let (Ok(pack_id), Ok(pack_version), Ok(rev_range), Ok(oid), Ok(krate), Ok(log_p)) = (
+                crate::review::PackId::try_new("foreign-pack".to_owned()),
+                crate::review::PackVersion::try_new("1.0.0".to_owned()),
+                crate::review::RevisionRange::parse("main..HEAD"),
+                symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
+                symbiote_babl::CrateName::try_new("symbiote-babl".to_owned()),
+                crate::review::SignalLogPath::try_new("signals.jsonl".to_owned()),
+            ) && let Ok(affected_crates) = symbiote_babl::AffectedCrates::try_new(vec![krate])
+            {
+                let mut rev = crate::review::ReviewSummary {
+                    pack_id,
+                    pack_version,
+                    pack_schema_version: crate::review::PackSchemaVersion::V1,
+                    mode: crate::review::ReviewMode::ReadOnly,
+                    isolation: crate::review::ReviewIsolation::RevisionPinnedRange,
+                    rev_range,
+                    head_commit_oid: oid,
+                    stratum: symbiote_babl::WorkStratum::L4,
+                    loaded_rubrics: vec!["rubrics/l4.md".to_owned()],
+                    skipped_strata: vec![
+                        symbiote_babl::WorkStratum::L3,
+                        symbiote_babl::WorkStratum::L2,
+                        symbiote_babl::WorkStratum::L1,
+                    ],
+                    hard_constraint_count: 1,
+                    active_detector_count: 1,
+                    changed_files: vec!["crates/symbiote-babl/src/lib.rs".to_owned()],
+                    affected_crates,
+                    output_log: None,
+                    signals: Vec::new(),
+                };
+                let text_none = super::super::format_review_summary(&rev, OutputFormat::Text);
+                prop_assert!(text_none.contains("output_log: none"));
+                let json_none = super::super::format_review_summary(&rev, OutputFormat::Json);
+                prop_assert!(json_none.contains("\"format_version\": 1"));
+                rev.output_log = Some(log_p);
+                let text_some = super::super::format_review_summary(&rev, OutputFormat::Text);
+                prop_assert!(text_some.contains("output_log: signals.jsonl"));
+                let json_some = super::super::format_review_summary(&rev, OutputFormat::Json);
+                prop_assert!(json_some.contains("\"output_log\": \"signals.jsonl\""));
+            }
         }
     }
 }

@@ -1,0 +1,148 @@
+{
+  "active_detector_count": 1,
+  "affected_crates": [
+    "symbiote-babl"
+  ],
+  "changed_files": [
+    "crates/symbiote-babl/src/lib.rs",
+    "skills/symbiote-sdlc/SKILL.md"
+  ],
+  "format_version": 1,
+  "hard_constraint_count": 2,
+  "head_commit_oid": "0123456789abcdef0123456789abcdef01234567",
+  "isolation": "revision-pinned-range",
+  "loaded_rubrics": [
+    "rubrics/l4-governance.md"
+  ],
+  "mode": "read-only",
+  "output_log": ".symbiote/review-signals.jsonl",
+  "pack_id": "foreign-lint-pack",
+  "pack_schema_version": 1,
+  "pack_version": "2026-12-v1",
+  "rev_range": "main..HEAD",
+  "signal_counts": {
+    "contested": 2,
+    "inferred": 2,
+    "observed": 1,
+    "total": 5
+  },
+  "signals": [
+    {
+      "affected_crates": [
+        "symbiote-babl"
+      ],
+      "body": {
+        "kind": "observation",
+        "summary": "[source_pack=foreign-lint-pack@2026-12-v1 rule=no-unsafe] added unsafe Rust construct in `crates/symbiote-babl/src/lib.rs`",
+        "target_layer": "type_shape",
+        "witness": {
+          "digest": "sha256:16b78c2830111a8185e79b7e14851cc6dbc76f1ad5d69f2ee16d592e7517b15a",
+          "witness_kind": "artifact_evidence"
+        }
+      },
+      "causal_parents": [],
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "format_version": 1,
+      "linked_tags": [
+        "@REVIEW-05"
+      ],
+      "source": "cross_review",
+      "status": "observed",
+      "stratum": "L4"
+    },
+    {
+      "affected_crates": [
+        "symbiote-babl"
+      ],
+      "body": {
+        "kind": "observation",
+        "summary": "[source_pack=foreign-lint-pack@2026-12-v1 rule=no-self-grading] revision range mixes product crates with SDLC or preference artifacts",
+        "target_layer": "guidance",
+        "witness": {
+          "digest": "sha256:56581b4f542723ed85338f01af86fc3a0512c25fb394cdb78910b6f2719684ca",
+          "witness_kind": "artifact_evidence"
+        }
+      },
+      "causal_parents": [],
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "format_version": 1,
+      "linked_tags": [
+        "@REVIEW-05"
+      ],
+      "source": "cross_review",
+      "status": "inferred",
+      "stratum": "L4"
+    },
+    {
+      "affected_crates": [
+        "symbiote-babl"
+      ],
+      "body": {
+        "kind": "observation",
+        "summary": "[source_pack=foreign-lint-pack@2026-12-v1 rule=foreign-dylint] modified governance skills or preferences requiring read-back review",
+        "target_layer": "guidance",
+        "witness": {
+          "digest": "sha256:f2cec47313e5266dc2629d21c5cd734f5833fcf7b4426c88cd08b80cf04b5dbd",
+          "witness_kind": "artifact_evidence"
+        }
+      },
+      "causal_parents": [],
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "format_version": 1,
+      "linked_tags": [
+        "@REVIEW-05"
+      ],
+      "source": "cross_review",
+      "status": "inferred",
+      "stratum": "L4"
+    },
+    {
+      "affected_crates": [
+        "symbiote-babl"
+      ],
+      "body": {
+        "context": "source_pack=foreign-lint-pack@2026-12-v1: foreign rule `foreign-dylint` requires `dylint` while local preference `Native Rust lints (`dylint` retired)` forbids `dylint`.",
+        "first_rule": "local:native-rust-lints-dylint-retired",
+        "kind": "preference_tension",
+        "second_rule": "pack:foreign-lint-pack/2026-12-v1/foreign-dylint",
+        "stratum": "L4"
+      },
+      "causal_parents": [],
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "format_version": 1,
+      "linked_tags": [
+        "@REVIEW-05"
+      ],
+      "source": "cross_review",
+      "status": "contested",
+      "stratum": "L4"
+    },
+    {
+      "affected_crates": [
+        "symbiote-babl"
+      ],
+      "body": {
+        "context": "source_pack=foreign-lint-pack@2026-12-v1: foreign rule `rubric/rubrics-l4-governance-md` requires `dylint` while local preference `Native Rust lints (`dylint` retired)` forbids `dylint`.",
+        "first_rule": "local:native-rust-lints-dylint-retired",
+        "kind": "preference_tension",
+        "second_rule": "pack:foreign-lint-pack/2026-12-v1/rubric/rubrics-l4-governance-md",
+        "stratum": "L4"
+      },
+      "causal_parents": [],
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "format_version": 1,
+      "linked_tags": [
+        "@REVIEW-05"
+      ],
+      "source": "cross_review",
+      "status": "contested",
+      "stratum": "L4"
+    }
+  ],
+  "skipped_strata": [
+    "L3",
+    "L2",
+    "L1"
+  ],
+  "stratum": "L4"
+}

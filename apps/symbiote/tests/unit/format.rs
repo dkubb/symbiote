@@ -1062,3 +1062,64 @@ mod format_cli_error {
         assert_eq!(rendered_json, include_str!("../fixtures/cli_error_v1.json").trim_end());
     }
 }
+
+mod format_review_summary {
+    use symbiote_babl::{AffectedCrates, CrateName, GitOid, WorkStratum};
+
+    use super::*;
+    use crate::review::{
+        PackId, PackSchemaVersion, PackVersion, ReviewIsolation, ReviewMode, ReviewSummary,
+        RevisionRange, SignalLogPath,
+    };
+
+    #[test]
+    fn renders_text_and_versioned_json_with_and_without_output_log() {
+        let checked = (|| -> Option<()> {
+            let mut summary = ReviewSummary {
+                pack_id: PackId::try_new("foreign-pack".to_owned()).ok()?,
+                pack_version: PackVersion::try_new("1.0.0".to_owned()).ok()?,
+                pack_schema_version: PackSchemaVersion::V1,
+                mode: ReviewMode::ReadOnly,
+                isolation: ReviewIsolation::RevisionPinnedRange,
+                rev_range: RevisionRange::parse("main..HEAD").ok()?,
+                head_commit_oid: GitOid::try_new("0123456789abcdef0123456789abcdef01234567")
+                    .ok()?,
+                stratum: WorkStratum::L4,
+                loaded_rubrics: vec!["rubrics/l4.md".to_owned()],
+                skipped_strata: vec![WorkStratum::L3, WorkStratum::L2, WorkStratum::L1],
+                hard_constraint_count: 2,
+                active_detector_count: 1,
+                changed_files: vec!["crates/symbiote-babl/src/lib.rs".to_owned()],
+                affected_crates: AffectedCrates::try_new(vec![
+                    CrateName::try_new("symbiote-babl".to_owned()).ok()?,
+                ])
+                .ok()?,
+                output_log: None,
+                signals: Vec::new(),
+            };
+            let text_none = super::super::format_review_summary(&summary, OutputFormat::Text);
+            assert!(text_none.contains("Symbiote Cross-Review Summary"));
+            assert!(text_none.contains("  - rubrics/l4.md"));
+            assert!(text_none.contains("output_log: none"));
+            let json_none: Value = serde_json::from_str(&super::super::format_review_summary(
+                &summary,
+                OutputFormat::Json,
+            ))
+            .ok()?;
+            assert_eq!(json_none["format_version"], 1);
+            assert!(json_none["output_log"].is_null());
+
+            summary.output_log = SignalLogPath::try_new("signals.jsonl".to_owned()).ok();
+            let text_some = super::super::format_review_summary(&summary, OutputFormat::Text);
+            assert!(text_some.contains("output_log: signals.jsonl"));
+            let json_some: Value = serde_json::from_str(&super::super::format_review_summary(
+                &summary,
+                OutputFormat::Json,
+            ))
+            .ok()?;
+            assert_eq!(json_some["output_log"], "signals.jsonl");
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

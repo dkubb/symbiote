@@ -750,7 +750,8 @@ fn parse_run_plan_opts(args: &[&str]) -> Result<RunPlanOptions, String> {
         | CliCommand::Schema
         | CliCommand::Run(_)
         | CliCommand::Status(_)
-        | CliCommand::Reconcile(_) => Err(format!("expected RunPlan, got {cmd:?}")),
+        | CliCommand::Reconcile(_)
+        | CliCommand::Review(_) => Err(format!("expected RunPlan, got {cmd:?}")),
     }
 }
 

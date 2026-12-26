@@ -16,6 +16,7 @@ use symbiote_adapter_cli::{
     OperationalEnvProfile, OperationalEnvVarName, SecretEnvVarName, SharedBuildCacheMode,
 };
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
+use symbiote_babl::WorkStratum;
 use symbiote_kernel::JobId;
 use symbiote_plan::{MaxTaskTries, PlanFilter};
 use symbiote_scheduler::Capacity;
@@ -26,6 +27,9 @@ use vstd::prelude::int;
 
 use crate::plan_runner::{
     GateCliConfig, GateCommandLine, GateSpecPath, GateSpecSource, MAX_GATE_COMMANDS,
+};
+use crate::review::{
+    PackManifestPath, PreferencesPath, ReviewOptions, RevisionRange, SignalLogPath,
 };
 
 verin::verus! {
@@ -146,6 +150,9 @@ pub enum AppCommand {
     /// Reconcile stranded `InDoubt` `Job`s with explicit operator retry evidence.
     #[verin(wire = "reconcile")]
     Reconcile,
+    /// Run a read-only foreign `babl-f` cross-review against a pinned Git revision range.
+    #[verin(wire = "review")]
+    Review,
 }
 
 /// Closed set of supported `symbiote` CLI subcommands (simulator feature disabled).
@@ -168,6 +175,9 @@ pub enum AppCommand {
     /// Reconcile stranded `InDoubt` `Job`s with explicit operator retry evidence.
     #[verin(wire = "reconcile")]
     Reconcile,
+    /// Run a read-only foreign `babl-f` cross-review against a pinned Git revision range.
+    #[verin(wire = "review")]
+    Review,
 }
 
 /// Closed set of supported provider backends for the `run` subcommand.
@@ -831,6 +841,8 @@ pub enum CliCommand {
     Status(StatusOptions),
     /// Reconcile stranded `InDoubt` `Job`s with explicit operator retry evidence.
     Reconcile(ReconcileOptions),
+    /// Run a read-only foreign `babl-f` cross-review against a pinned Git revision range.
+    Review(ReviewOptions),
 }
 
 /// Typed fail-closed error returned when CLI arguments violate grammar or bounds.
@@ -914,7 +926,8 @@ pub const fn usage_text() -> &'static str {
             "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
             "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
             "  status    <state-dir> [--json]\n",
-            "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
+            "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
+            "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]",
         )
     }
     #[cfg(not(feature = "sim"))]
@@ -926,7 +939,8 @@ pub const fn usage_text() -> &'static str {
             "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
             "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
             "  status    <state-dir> [--json]\n",
-            "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
+            "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
+            "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]",
         )
     }
 }
@@ -963,6 +977,8 @@ enum ClapCommand {
     Status(ClapStatusArgs),
     /// Reconcile stranded in-doubt jobs with explicit operator retry evidence.
     Reconcile(ClapReconcileArgs),
+    /// Run a read-only foreign babl-f cross-review against a pinned Git revision range.
+    Review(ClapReviewArgs),
 }
 
 #[cfg(feature = "sim")]
@@ -1148,6 +1164,28 @@ struct ClapReconcileArgs {
     json: bool,
 }
 
+#[derive(Args, Debug)]
+struct ClapReviewArgs {
+    /// Path to a babl-f.pack.yaml manifest or pack directory.
+    #[arg(long, required = true, value_parser = parse_pack_manifest_path_value)]
+    pack: PackManifestPath,
+    /// Pinned two-dot Git revision range (BASE..HEAD).
+    #[arg(long, required = true, value_parser = parse_revision_range_value)]
+    rev: RevisionRange,
+    /// Active `WorkStratum` to load and review (L1, L2, L3, L4).
+    #[arg(long, required = true, value_parser = parse_work_stratum_value)]
+    stratum: WorkStratum,
+    /// Optional append-only babl-f JSONL signal log output path.
+    #[arg(long = "output-log", value_parser = parse_signal_log_path_value)]
+    output_log: Option<SignalLogPath>,
+    /// Optional local engineering preferences Markdown file path.
+    #[arg(long, value_parser = parse_preferences_path_value)]
+    preferences: Option<PreferencesPath>,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
 #[cfg(feature = "sim")]
 fn parse_sim_seed_value(raw: &str) -> Result<SimSeed, String> {
     raw.parse::<u64>().map(SimSeed::new).map_err(|err| err.to_string())
@@ -1263,6 +1301,26 @@ fn parse_reconcile_evidence_value(raw: &str) -> Result<ReconcileEvidence, String
     ReconcileEvidence::try_new(raw.to_owned()).map_err(|err| err.to_string())
 }
 
+fn parse_pack_manifest_path_value(raw: &str) -> Result<PackManifestPath, String> {
+    PackManifestPath::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_revision_range_value(raw: &str) -> Result<RevisionRange, String> {
+    RevisionRange::parse(raw).map_err(|err| err.to_string())
+}
+
+fn parse_work_stratum_value(raw: &str) -> Result<WorkStratum, String> {
+    WorkStratum::parse(raw).map_err(|_| "expected one of: L1, L2, L3, L4".to_owned())
+}
+
+fn parse_signal_log_path_value(raw: &str) -> Result<SignalLogPath, String> {
+    SignalLogPath::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_preferences_path_value(raw: &str) -> Result<PreferencesPath, String> {
+    PreferencesPath::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
 fn matched_secret_flag_bytes(arg: &[u8]) -> Option<&'static str> {
     const SECRET_FLAGS: [(&[u8], &str); 4] = [
         (b"--api-key", "--api-key"),
@@ -1316,6 +1374,11 @@ fn canonical_flag_name(raw: &str) -> &'static str {
         "--job" => "--job",
         "--all" => "--all",
         "--evidence" => "--evidence",
+        "--pack" => "--pack",
+        "--rev" => "--rev",
+        "--stratum" => "--stratum",
+        "--output-log" => "--output-log",
+        "--preferences" => "--preferences",
         "<plan.yaml>" => "<plan.yaml>",
         "<state-dir>" => "<state-dir>",
         _ => "<argument>",
@@ -1367,6 +1430,11 @@ fn value_taking_flag_name(token: &str) -> Option<&'static str> {
         "--max-task-tries" => Some("--max-task-tries"),
         "--job" => Some("--job"),
         "--evidence" => Some("--evidence"),
+        "--pack" => Some("--pack"),
+        "--rev" => Some("--rev"),
+        "--stratum" => Some("--stratum"),
+        "--output-log" => Some("--output-log"),
+        "--preferences" => Some("--preferences"),
         _ => None,
     }
 }
@@ -1624,6 +1692,14 @@ fn parse_cli_args_os_vec(raw_args: Vec<OsString>) -> Result<CliCommand, CliParse
             format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
         })),
         ClapCommand::Reconcile(args) => build_reconcile_options(args).map(CliCommand::Reconcile),
+        ClapCommand::Review(args) => Ok(CliCommand::Review(ReviewOptions {
+            pack: args.pack,
+            rev: args.rev,
+            stratum: args.stratum,
+            output_log: args.output_log,
+            preferences: args.preferences,
+            format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
+        })),
     }
 }
 
