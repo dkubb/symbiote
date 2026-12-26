@@ -129,6 +129,46 @@ pub enum ContextRecoveryStatus {
     Unavailable,
 }
 
+/// Closed three-state tail-health classification for `event_log.jsonl` in `sym status`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EventLogTailHealth {
+    /// Every byte in the event log belongs to a complete newline-terminated record.
+    #[verin(wire = "clean")]
+    Clean,
+    /// One incomplete unacknowledged trailing line without `\n` is present at EOF.
+    #[verin(wire = "torn_trailing_line")]
+    TornTrailingLine,
+    /// `event_log.jsonl` is absent on disk in an unstarted state directory.
+    #[verin(wire = "missing")]
+    Missing,
+}
+
+verin::verus! {
+    impl EventLogTailHealth {
+        #[inline]
+        #[must_use]
+        const fn from_log_tail_health(health: LogTailHealth) -> (out: Self)
+            ensures
+                health == LogTailHealth::Clean <==> out == Self::Clean,
+                health == LogTailHealth::TornTrailingLine <==> out == Self::TornTrailingLine,
+                out != Self::Missing,
+        {
+            match health {
+                LogTailHealth::Clean => Self::Clean,
+                LogTailHealth::TornTrailingLine => Self::TornTrailingLine,
+            }
+        }
+    }
+}
+
+impl From<LogTailHealth> for EventLogTailHealth {
+    #[inline]
+    fn from(health: LogTailHealth) -> Self {
+        Self::from_log_tail_health(health)
+    }
+}
+
 /// Closed four-state tail-health classification for `contexts.jsonl` in `sym status`.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -360,8 +400,8 @@ pub struct SessionStatusSummary {
     pub context_status: ContextRecoveryStatus,
     /// Optional diagnostic note when `context_status` is [`ContextRecoveryStatus::Unavailable`].
     pub context_warning: Option<StatusDiagnostic>,
-    /// Tail health of `event_log.jsonl` (`Clean` or `TornTrailingLine`).
-    pub event_log_tail_health: LogTailHealth,
+    /// Tail health of `event_log.jsonl` (`Clean`, `TornTrailingLine`, or `Missing`).
+    pub event_log_tail_health: EventLogTailHealth,
     /// Tail health of `contexts.jsonl` (`Clean`, `TornTrailingLine`, `Missing`, or `Unknown`).
     pub context_log_tail_health: ContextLogTailHealth,
     /// Tail health of `provenance.jsonl` (`Clean`, `TornTrailingLine`, or `Missing`).
@@ -917,8 +957,9 @@ pub(crate) fn require_intact_job_artifacts(
 /// # Errors
 ///
 /// Returns [`AppError`] if `state_dir` does not exist, `event_log.jsonl` is
-/// missing or corrupt, replaying accepted/rejected events fails kernel checks, or
-/// `plan_bindings.json` is invalid, or missing after `SessionStarted`.
+/// corrupt or missing beside other persisted session state, replaying
+/// accepted/rejected events fails kernel checks, or `plan_bindings.json` is
+/// invalid, or missing after `SessionStarted`.
 pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusSummary, AppError> {
     let persistence =
         SessionPersistence::open_readonly(state_dir.as_str()).map_err(RuntimeError::Store)?;

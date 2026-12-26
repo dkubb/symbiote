@@ -2164,7 +2164,7 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
         assert_eq!(before_reconcile.disposition, StatusDisposition::InDoubt);
         assert_eq!(
             before_reconcile.event_log_tail_health,
-            symbiote::LogTailHealth::TornTrailingLine
+            symbiote::EventLogTailHealth::TornTrailingLine
         );
 
         // 4. `symbiote reconcile --state-dir <DIR> --all --evidence "..." --json` via live binary
@@ -2187,7 +2187,7 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
 
         let after_reconcile = inspect_session_status(&state_dir).ok()?;
         assert_eq!(after_reconcile.disposition, StatusDisposition::Active);
-        assert_eq!(after_reconcile.event_log_tail_health, symbiote::LogTailHealth::Clean);
+        assert_eq!(after_reconcile.event_log_tail_health, symbiote::EventLogTailHealth::Clean);
 
         // 5. Resuming the reconciled state directory completes the Session to Completed!
         let mut ok_runner = FakeProcessRunner::new();
@@ -3981,7 +3981,7 @@ fn build_app_26_canonical_status() -> Option<symbiote::SessionStatusSummary> {
         disposition: StatusDisposition::Completed,
         context_status: ContextRecoveryStatus::Verified,
         context_warning: None,
-        event_log_tail_health: symbiote::LogTailHealth::Clean,
+        event_log_tail_health: symbiote::EventLogTailHealth::Clean,
         context_log_tail_health: symbiote::ContextLogTailHealth::Clean,
         provenance_log_tail_health: symbiote::ProvenanceLogTailHealth::Clean,
         accepted_events: symbiote::EventCount::const_new::<6>(),
@@ -7087,12 +7087,11 @@ mod proptests {
     }
 }
 
-/// Known flaw: `T-BUG-STATUS-OF-UNSTARTED-SESSION`. Remove `should_panic` with the fix.
+/// Regression test for `T-BUG-STATUS-OF-UNSTARTED-SESSION`.
 ///
 /// A power loss before the first event leaves a state directory that is empty, or that has
 /// only an empty context log.
 #[test]
-#[should_panic(expected = "status gives a raw file error for a session that never started")]
 fn status_explains_a_session_that_never_started() {
     let dir =
         std::env::temp_dir().join(format!("symbiote-app-unstarted-session-{}", std::process::id()));
@@ -7108,4 +7107,164 @@ fn status_explains_a_session_that_never_started() {
         !matches!(&status, Some(Err(err)) if err.to_string().contains("open_file failed")),
         "status gives a raw file error for a session that never started"
     );
+    assert!(matches!(
+        &status,
+        Some(Ok(summary))
+            if summary.disposition == StatusDisposition::NotStarted
+                && summary.event_log_tail_health == symbiote::EventLogTailHealth::Missing
+                && summary.context_log_tail_health == symbiote::ContextLogTailHealth::Clean
+                && summary.accepted_events.as_usize() == 0
+                && summary.session_id.is_none()
+    ));
+}
+
+fn app_43_resume_and_reconcile(
+    plan_path: &PlanPath,
+    state_dir: &StateDirPath,
+    evidence: &symbiote::ReconcileEvidence,
+) -> (Result<symbiote::PlanExecutionOutput, AppError>, Result<symbiote::ReconcileSummary, AppError>)
+{
+    let opts = RunPlanOptions {
+        plan_path: plan_path.clone(),
+        provider: CliProviderChoice::Agy,
+        worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
+        model: None,
+        capacity: PlanCapacity::Default,
+        filter: PlanFilterMode::Runnable,
+        catalog: CatalogMode::None,
+        state_dir: Some(state_dir.clone()),
+        resume: ResumeMode::Resume,
+        execution_mode: ExecutionMode::Execute,
+        max_ticks: MaxTicks::const_new::<8>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<10>(),
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
+        format: OutputFormat::Json,
+    };
+    let resume_res = execute_plan_with_spawner(
+        &opts,
+        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+        |_| {},
+        |_| {},
+    );
+    let reconcile_res = symbiote::reconcile_session_jobs(&symbiote::ReconcileOptions {
+        state_dir: state_dir.clone(),
+        target: symbiote::ReconcileTarget::All,
+        evidence: evidence.clone(),
+        format: OutputFormat::Json,
+    });
+    (resume_res, reconcile_res)
+}
+
+fn is_missing_event_log_store_damage<T>(res: &Result<T, AppError>) -> bool {
+    matches!(
+        res,
+        Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+            symbiote_runtime::StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::OpenFile,
+                kind: symbiote_runtime::StoreIoErrorKind::NotFound,
+            }
+        )))
+    )
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-43`).
+#[test]
+fn app_43_unstarted_state_dir_without_event_log_reports_not_started_and_fails_closed_on_damage() {
+    type DamageSetup = fn(&std::path::Path) -> std::io::Result<()>;
+
+    let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("app43-unstarted-status").ok()?;
+        let plan_file = tmp.0.join("single.yaml");
+        fs::write(&plan_file, "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n").ok()?;
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let evidence = symbiote::ReconcileEvidence::from_str("operator verified no worker").ok()?;
+
+        // 1. Clean unstarted directories: empty dir and dir with only empty contexts.jsonl.
+        for (label, create_empty_ctx, expected_ctx_health) in [
+            ("empty-dir", false, symbiote::ContextLogTailHealth::Missing),
+            ("empty-ctx-only", true, symbiote::ContextLogTailHealth::Clean),
+        ] {
+            let dir_path = tmp.0.join(label);
+            fs::create_dir(&dir_path).ok()?;
+            if create_empty_ctx {
+                fs::write(dir_path.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME), b"").ok()?;
+            }
+            let state_dir = StateDirPath::from_str(dir_path.to_str()?).ok()?;
+            let status = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(status.disposition, StatusDisposition::NotStarted);
+            assert_eq!(status.session_id, None);
+            assert_eq!(status.accepted_events.as_usize(), 0);
+            assert_eq!(status.rejected_events.as_usize(), 0);
+            assert_eq!(status.event_log_tail_health, symbiote::EventLogTailHealth::Missing);
+            assert_eq!(status.context_log_tail_health, expected_ctx_health);
+            assert_eq!(
+                status.provenance_log_tail_health,
+                symbiote::ProvenanceLogTailHealth::Missing
+            );
+
+            let rendered = symbiote::format_session_status(&status, OutputFormat::Json);
+            let parsed: Value = serde_json::from_str(&rendered).ok()?;
+            assert_eq!(parsed["disposition"], "not_started");
+            assert_eq!(parsed["event_log_tail_health"], "missing");
+
+            let (resume_res, reconcile_res) =
+                app_43_resume_and_reconcile(&plan_path, &state_dir, &evidence);
+            assert!(matches!(
+                resume_res,
+                Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                    if detail.contains("cannot resume empty state directory")
+                        && detail.contains("zero persisted events")
+            ));
+            assert!(matches!(
+                reconcile_res,
+                Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                    if detail.contains("cannot reconcile empty state directory")
+                        && detail.contains("zero persisted events")
+            ));
+            assert!(!dir_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME).exists());
+        }
+
+        // 2. Missing event_log.jsonl beside any persisted session state fails closed as damage.
+        let damage_cases: [(&str, DamageSetup); 4] = [
+            ("missing-beside-bindings", |d| {
+                fs::write(
+                    d.join("plan_bindings.json"),
+                    r#"{"format_version":2,"filter":"runnable","capacity":1,"bindings":[]}"#,
+                )
+            }),
+            ("missing-beside-artifacts", |d| {
+                fs::create_dir(d.join(symbiote_runtime::ARTIFACTS_DIR_NAME))
+            }),
+            ("missing-beside-provenance", |d| {
+                fs::write(d.join(symbiote::PROVENANCE_LOG_FILE_NAME), b"")
+            }),
+            ("missing-beside-nonempty-contexts", |d| {
+                fs::write(
+                    d.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME),
+                    b"{\"format_version\":1,\"id\":1,\"items\":[\"goal\"]}\n",
+                )
+            }),
+        ];
+        for (label, setup) in damage_cases {
+            let dir_path = tmp.0.join(label);
+            fs::create_dir(&dir_path).ok()?;
+            setup(&dir_path).ok()?;
+            let state_dir = StateDirPath::from_str(dir_path.to_str()?).ok()?;
+            let (resume_res, reconcile_res) =
+                app_43_resume_and_reconcile(&plan_path, &state_dir, &evidence);
+            assert!(
+                is_missing_event_log_store_damage(&inspect_session_status(&state_dir)),
+                "{label}: status"
+            );
+            assert!(is_missing_event_log_store_damage(&resume_res), "{label}: resume");
+            assert!(is_missing_event_log_store_damage(&reconcile_res), "{label}: reconcile");
+            assert!(!dir_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME).exists());
+        }
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }

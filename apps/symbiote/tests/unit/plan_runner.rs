@@ -7900,7 +7900,7 @@ tasks:
 
     #[test]
     fn shared_validated_resume_state_witness_matches_status_and_resume_on_context_damage() {
-        use symbiote_runtime::{CONTEXT_LOG_FILE_NAME, LogTailHealth};
+        use symbiote_runtime::CONTEXT_LOG_FILE_NAME;
 
         let checked = (|| -> Option<()> {
             let tmp = TempPlanDir::new("shared-validated-resume").ok()?;
@@ -7936,7 +7936,7 @@ tasks:
             let intact = super::super::load_validated_resume_state_readonly(&state_dir).ok()?;
             assert_eq!(intact.context_status(), crate::status::ContextRecoveryStatus::Verified);
             assert_eq!(intact.context_warning(), None);
-            assert_eq!(intact.event_log_tail_health(), LogTailHealth::Clean);
+            assert_eq!(intact.event_log_tail_health(), crate::status::EventLogTailHealth::Clean);
             assert_eq!(
                 intact.context_log_tail_health(),
                 crate::status::ContextLogTailHealth::Clean
@@ -9617,7 +9617,24 @@ mod streaming_telemetry_and_interrupt {
             assert!(matches!(
                 missing_log,
                 Err(AppError::InvalidConfig { field: "state_dir", ref detail })
-                    if detail.contains("zero persisted events")
+                    if detail.contains("cannot resume empty state directory")
+                        && detail.contains("zero persisted events")
+            ));
+
+            // Directory with only empty contexts.jsonl also reports zero persisted events.
+            fs::write(empty_dir.join("contexts.jsonl"), b"").ok()?;
+            let empty_ctx_log = super::super::validate_resume_state_readonly(
+                &empty_state_dir,
+                &compiled,
+                &steps,
+                &bindings,
+                opts.capacity,
+            );
+            assert!(matches!(
+                empty_ctx_log,
+                Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                    if detail.contains("cannot resume empty state directory")
+                        && detail.contains("zero persisted events")
             ));
 
             // Directory with zero-byte event_log.jsonl also hits empty_resume_state_error.
@@ -9632,8 +9649,78 @@ mod streaming_telemetry_and_interrupt {
             assert!(matches!(
                 zero_log,
                 Err(AppError::InvalidConfig { field: "state_dir", ref detail })
-                    if detail.contains("zero persisted events")
+                    if detail.contains("cannot resume empty state directory")
+                        && detail.contains("zero persisted events")
             ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn validate_resume_state_readonly_rejects_missing_event_log_beside_state_as_damage() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("resume-missing-log-damage").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let opts = base_options(plan_path.clone());
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+            let dir = tmp.path.join("damaged-state");
+            fs::create_dir(&dir).ok()?;
+            let state_dir = tmp.state_dir("damaged-state")?;
+            let check = || {
+                super::super::validate_resume_state_readonly(
+                    &state_dir,
+                    &compiled,
+                    &steps,
+                    &bindings,
+                    opts.capacity,
+                )
+            };
+
+            fs::write(dir.join("contexts.jsonl"), b"{\"id\":1}\n").ok()?;
+            assert!(matches!(
+                check(),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
+                    symbiote_runtime::StoreError::Io {
+                        op: symbiote_runtime::StoreIoOp::OpenFile,
+                        kind: symbiote_runtime::StoreIoErrorKind::NotFound,
+                    }
+                )))
+            ));
+            fs::remove_file(dir.join("contexts.jsonl")).ok()?;
+
+            fs::create_dir(dir.join("contexts.jsonl")).ok()?;
+            assert!(matches!(check(), Err(AppError::Runtime(_))));
+            fs::remove_dir(dir.join("contexts.jsonl")).ok()?;
+
+            fs::write(dir.join("plan_bindings.json"), b"{}").ok()?;
+            assert!(matches!(check(), Err(AppError::Runtime(_))));
+            fs::remove_file(dir.join("plan_bindings.json")).ok()?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o111)).ok()?;
+                let unread_res = check();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).ok()?;
+                assert!(matches!(unread_res, Err(AppError::Runtime(_))));
+            }
             Some(())
         })();
         assert_eq!(checked, Some(()));

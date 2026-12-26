@@ -34,7 +34,9 @@ use crate::cli::{
 };
 use crate::provenance::DurableProvenanceIndex;
 use crate::session::{AppError, build_cli_provider_config, checked_event_count, store_err_to_app};
-use crate::status::{ContextLogTailHealth, OpenReadOnlyRegularError, open_readonly_regular_file};
+use crate::status::{
+    ContextLogTailHealth, EventLogTailHealth, OpenReadOnlyRegularError, open_readonly_regular_file,
+};
 
 pub use self::gates::{
     GateCliConfig, GateCommandLine, GateCommandSpec, GateSpecFormatVersion, GateSpecPath,
@@ -62,7 +64,9 @@ pub(crate) use self::bindings::{
 };
 #[cfg(test)]
 pub(crate) use self::resume::replay_with_context_fallback;
-pub(crate) use self::resume::restore_rejected_ids;
+pub(crate) use self::resume::{
+    EmptyStateAction, require_non_empty_event_snapshot, restore_rejected_ids,
+};
 
 #[cfg(test)]
 use self::bindings::build_persisted_plan_bindings;
@@ -236,19 +240,62 @@ fn load_readonly_context_log(
     }
 }
 
+fn is_unstarted_dir_without_event_log(persistence: &SessionPersistence) -> bool {
+    let Ok(entries) = fs::read_dir(persistence.dir()).and_then(|iter| {
+        iter.map(|entry| entry.map(|item| item.file_name())).collect::<std::io::Result<Vec<_>>>()
+    }) else {
+        return false;
+    };
+    let mut saw_context_log = false;
+    for name in entries {
+        if name == symbiote_runtime::CONTEXT_LOG_FILE_NAME {
+            saw_context_log = true;
+        } else {
+            return false;
+        }
+    }
+    if !saw_context_log {
+        return true;
+    }
+    open_readonly_regular_file(&persistence.context_log_path())
+        .and_then(|file| file.metadata().map_err(OpenReadOnlyRegularError::Io))
+        .is_ok_and(|meta| meta.len() == 0)
+}
+
+fn load_readonly_event_log(
+    persistence: &SessionPersistence,
+) -> Result<(symbiote_runtime::EventLogSnapshot, EventLogTailHealth), AppError> {
+    match open_readonly_regular_file(&persistence.event_log_path()) {
+        Err(OpenReadOnlyRegularError::NotFound) => {
+            if is_unstarted_dir_without_event_log(persistence) {
+                Ok((symbiote_runtime::EventLogSnapshot::new(), EventLogTailHealth::Missing))
+            } else {
+                Err(AppError::Runtime(RuntimeError::Store(StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::OpenFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::NotFound,
+                })))
+            }
+        }
+        _ => persistence
+            .load_readonly_event_log_snapshot_with_health()
+            .map(|(snapshot, health)| (snapshot, EventLogTailHealth::from(health)))
+            .map_err(|err| AppError::Runtime(RuntimeError::Store(err))),
+    }
+}
+
 /// Perform the single shared read-only pre-validation pass over an already
 /// opened read-only [`SessionPersistence`] without acquiring writer locks or
 /// opening writable files.
 ///
 /// Consumed by `run-plan --resume`, `sym status`, and `sym reconcile` so
+/// unstarted-directory classification when `event_log.jsonl` is absent,
 /// event-log replay, rejected-ID restoration, and missing/truncated/corrupt
 /// `contexts.jsonl` detection share one code path.
 pub(crate) fn validate_session_state_readonly(
     state_dir: &StateDirPath,
     persistence: SessionPersistence,
 ) -> Result<ValidatedResumeState, AppError> {
-    let (snapshot, event_log_tail_health) =
-        persistence.load_readonly_event_log_snapshot_with_health().map_err(RuntimeError::Store)?;
+    let (snapshot, event_log_tail_health) = load_readonly_event_log(&persistence)?;
     let loaded_contexts = load_readonly_context_log(state_dir, &persistence);
     build_validated_resume_state(persistence, snapshot, event_log_tail_health, loaded_contexts)
 }
@@ -260,16 +307,6 @@ pub(crate) fn load_validated_resume_state_readonly(
     SessionPersistence::open_readonly(state_dir.as_str())
         .map_err(store_err_to_app)
         .and_then(|persistence| validate_session_state_readonly(state_dir, persistence))
-}
-
-fn empty_resume_state_error(state_dir: &StateDirPath) -> AppError {
-    AppError::InvalidConfig {
-        field: "state_dir",
-        detail: format!(
-            "cannot resume empty state directory `{}` with zero persisted events",
-            state_dir.as_str()
-        ),
-    }
 }
 
 fn validate_resume_state_readonly(
@@ -287,13 +324,12 @@ fn validate_resume_state_readonly(
         });
     }
     SessionPersistence::open_readonly(dir).map_err(store_err_to_app).and_then(|persistence| {
-        if !persistence.event_log_path().is_file() {
-            return Err(empty_resume_state_error(state_dir));
-        }
         validate_session_state_readonly(state_dir, persistence).and_then(|validated| {
-            if validated.snapshot().is_empty() {
-                return Err(empty_resume_state_error(state_dir));
-            }
+            require_non_empty_event_snapshot(
+                EmptyStateAction::Resume,
+                state_dir,
+                validated.snapshot(),
+            )?;
             drop(verify_resumed_plan(
                 dir,
                 validated.state().view(),

@@ -20,9 +20,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use symbiote::{
-    AppError, CliCommand, PROVENANCE_LOG_FILE_NAME, PlanExecutionOutput, RunPlanOptions,
-    StatusDisposition, execute_command_with_ports, execute_plan_with_ports, inspect_session_status,
-    parse_cli_args,
+    AppError, CliCommand, EventLogTailHealth, PROVENANCE_LOG_FILE_NAME, PlanExecutionOutput,
+    RunPlanOptions, StatusDisposition, execute_command_with_ports, execute_plan_with_ports,
+    inspect_session_status, parse_cli_args,
 };
 use symbiote_adapter_cli::{
     CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner,
@@ -1447,6 +1447,24 @@ fn verify_app_power_crash_snapshot(
         return Err(format!("crash {idx}: legal post-power-loss disk reported Corrupt"));
     }
     if crash.acknowledged() == 0 && logged_ids.is_empty() {
+        if status.disposition != StatusDisposition::NotStarted
+            || status.session_id.is_some()
+            || status.accepted_events.as_usize() != 0
+        {
+            return Err(format!(
+                "crash {idx}: crash with zero logged events reported disposition={:?} session_id={:?} accepted={}; expected NotStarted",
+                status.disposition,
+                status.session_id,
+                status.accepted_events.as_usize(),
+            ));
+        }
+        let has_event_log = crash_state.join(symbiote_runtime::EVENT_LOG_FILE_NAME).exists();
+        if has_event_log == (status.event_log_tail_health == EventLogTailHealth::Missing) {
+            return Err(format!(
+                "crash {idx}: event_log_tail_health {:?} disagreed with event_log.jsonl presence ({has_event_log})",
+                status.event_log_tail_health,
+            ));
+        }
         return Ok(());
     }
     let _prov_exists = crash_state.join(PROVENANCE_LOG_FILE_NAME).exists();
@@ -1580,6 +1598,19 @@ fn app_power_loss_bindings_provenance_artifacts_and_logs_track() {
     for seed in 1u64..=4 {
         let res = run_app_power_loss_seed(seed);
         assert!(res.is_ok(), "app power-loss seed {seed} failed: {res:?}");
+    }
+}
+
+/// Regression seeds (`14`, `26`, `32`) where power loss before the first persisted
+/// event leaves an empty state directory or only an empty `contexts.jsonl`.
+///
+/// Bound to `spec/features/app.feature` (`@APP-43`).
+#[cfg(unix)]
+#[test]
+fn app_power_loss_unstarted_session_seeds_report_not_started() {
+    for seed in [14u64, 26, 32] {
+        let res = run_app_power_loss_seed(seed);
+        assert!(res.is_ok(), "app power-loss unstarted regression seed {seed} failed: {res:?}");
     }
 }
 
