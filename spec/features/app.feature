@@ -436,3 +436,13 @@ Feature: Symbiote composition root and CLI/session policy binary
       And run-plan --resume and sym reconcile both refuse the unstarted directory as an empty state directory with zero persisted events
       When event_log.jsonl is absent beside plan_bindings.json, an artifacts directory, provenance.jsonl, or a non-empty contexts.jsonl file
       Then sym status, run-plan --resume, and sym reconcile all fail closed as storage damage without mutating the state directory
+
+  Rule: Application crash-resume and power-loss simulation tracks run over the requested seed window
+
+    @APP-44
+    Scenario: Application simulation tracks execute the requested seed window, report failing seeds with replay commands, and record window receipts
+      Given a requested seed window with a start seed, a seed count, and a confluence trial count
+      When the application crash-and-resume and power-loss simulation tracks execute over the requested window
+      Then each track executes every seed in the requested window and records a receipt with the window and elapsed duration when a receipt directory is configured
+      And a seed-specific application defect fails the track only when the requested window includes that seed and reports the failing seed, track name, and replay command
+      And without a requested window each track executes a bounded default window so ordinary test suites stay fast

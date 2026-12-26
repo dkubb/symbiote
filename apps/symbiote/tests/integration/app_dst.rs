@@ -1198,19 +1198,12 @@ fn run_app_crash_and_resume_seed(seed: u64) -> Result<(), String> {
     verify_corrupt_bindings_rejected(seed, &state_dir, &resume_opts, model, world, &ports)
 }
 
-/// In-process app execution track exercising `execute_plan_with_ports`,
-/// `execute_command_with_ports`, mid-flight simulated crashes, `sym status`,
-/// `sym reconcile`, `run-plan --resume`, outcome-1 re-ask/stop rules, damage
-/// probes, and scoped path-leak isolation.
+/// In-process app execution track exercising outcome-1 re-ask/stop rules,
+/// capability failure classification, and independent plan trace validation.
 ///
 /// Bound to `spec/features/app.feature` (`@APP-22`, `@APP-40`).
 #[test]
 fn app_in_process_execution_crashes_damage_and_reconcile_track() {
-    for seed in 1u64..=6 {
-        let res = run_app_crash_and_resume_seed(seed);
-        assert!(res.is_ok(), "app execution seed {seed} failed: {res:?}");
-    }
-
     for (label, expected_kind, should_succeed) in [
         ("reask-ok", ExpectedTaskOutcome::AskAgainThenSucceed, true),
         ("reask-fail", ExpectedTaskOutcome::AskAgainThenFail, false),
@@ -1693,21 +1686,6 @@ fn run_app_power_loss_seed(seed: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// App power-loss crash-recovery track over `plan_bindings.json`,
-/// `provenance.jsonl`, `artifacts/`, `event_log.jsonl`, and `context_log.jsonl`
-/// using `PowerRecorder` (`sync_probe`), `SimClock`, `SimTempIdPort`, and
-/// `SimDrainWaitPort`.
-///
-/// Bound to `spec/features/app.feature` (`@APP-36`).
-#[cfg(unix)]
-#[test]
-fn app_power_loss_bindings_provenance_artifacts_and_logs_track() {
-    for seed in 1u64..=4 {
-        let res = run_app_power_loss_seed(seed);
-        assert!(res.is_ok(), "app power-loss seed {seed} failed: {res:?}");
-    }
-}
-
 /// Regression seeds (`14`, `26`, `32`) where power loss before the first persisted
 /// event leaves an empty state directory or only an empty `contexts.jsonl`.
 ///
@@ -1721,21 +1699,143 @@ fn app_power_loss_unstarted_session_seeds_report_not_started() {
     }
 }
 
-/// Deep multi-seed opt-in sweep for in-process app execution and power-loss tracks.
-#[cfg(unix)]
-#[test]
-#[ignore = "deep opt-in app DST sweep; invoke with --ignored"]
-fn stress_app_dst_deep_sweep() {
-    let mut failures = Vec::new();
-    for seed in 1u64..=24 {
-        if let Err(err) = run_app_crash_and_resume_seed(seed) {
-            failures.push(format!("exec deep seed {seed} failed: {err}"));
-        }
-        if let Err(err) = run_app_power_loss_seed(seed) {
-            failures.push(format!("power deep seed {seed} failed: {err}"));
+mod seed_window {
+    use std::num::{NonZeroU8, NonZeroU32};
+    use std::path::Path;
+    use std::process::Command;
+    use std::{env, fs};
+
+    use symbiote_runtime::{ManualClock, SystemClock};
+    use symbiote_sim::{
+        DST_CONFLUENCE_TRIALS_ENV, DST_RECEIPT_DIR_ENV, DST_SEED_COUNT_ENV, DST_START_SEED_ENV,
+        RequestedSeedWindow, SeedWindowFailures, run_seed_window_track_with_env,
+    };
+
+    use super::{run_app_crash_and_resume_seed, run_app_power_loss_seed};
+
+    /// Print a failure on its own lines because `assert_eq!` escapes line breaks.
+    fn report(failure: String) -> String {
+        eprintln!("{failure}");
+        failure
+    }
+
+    fn run_track(
+        track: &str,
+        check: impl Fn(u64, usize) -> Result<(), String> + Sync,
+    ) -> Result<(), String> {
+        let clock = SystemClock::new();
+        let receipt_dir = env::var_os(DST_RECEIPT_DIR_ENV);
+        run_seed_window_track_with_env(
+            |name| env::var(name),
+            receipt_dir.as_deref().map(Path::new),
+            track,
+            &clock,
+            check,
+            |_| Ok(()),
+        )
+    }
+
+    /// Seed-window in-process application crash, `sym status`, `sym reconcile`,
+    /// and `run-plan --resume` track driven by the shared DST seed window.
+    ///
+    /// Bound to `spec/features/app.feature` (`@APP-22`, `@APP-44`).
+    #[test]
+    fn app_crash_and_resume() {
+        let result =
+            run_track("app_crash_and_resume", |seed, _| run_app_crash_and_resume_seed(seed));
+        assert_eq!(result.map_err(report), Ok(()));
+    }
+
+    /// Seed-window application power-loss crash-recovery track over
+    /// `plan_bindings.json`, `provenance.jsonl`, `artifacts/`, `event_log.jsonl`,
+    /// and `context_log.jsonl` using `PowerRecorder` (`sync_probe`), `SimClock`,
+    /// `SimTempIdPort`, and `SimDrainWaitPort`.
+    ///
+    /// Bound to `spec/features/app.feature` (`@APP-36`, `@APP-44`).
+    #[cfg(unix)]
+    #[test]
+    fn app_power_loss() {
+        let result = run_track("app_power_loss", |seed, _| run_app_power_loss_seed(seed));
+        assert_eq!(result.map_err(report), Ok(()));
+    }
+
+    /// Negative control: an app-track defect reachable only inside the requested
+    /// seed window fails with the exact failing seed, track name, and replay
+    /// command, and passes when the window excludes that seed.
+    ///
+    /// Bound to `spec/features/app.feature` (`@APP-44`).
+    #[test]
+    fn app_seed_window_negative_control_catches_in_window_defect() {
+        let clock = ManualClock::new();
+        let window = RequestedSeedWindow::try_new(
+            5000,
+            NonZeroU32::MIN.saturating_add(4),
+            NonZeroU8::MIN.saturating_add(1),
+        );
+        assert!(window.is_ok());
+        let Ok(in_window) = window else {
+            return;
+        };
+        let defect = |seed: u64, _: usize| {
+            if seed == 5003 { Err("planted app defect".to_owned()) } else { Ok(()) }
+        };
+        let failed = in_window.run_seeds("app_crash_and_resume", &clock, defect);
+        assert_eq!(failed.executed, 5);
+        assert_eq!(failed.failed_seeds, 1);
+        assert!(failed.lines.first().is_some_and(|line| {
+            line.starts_with(
+                "DST-FAILURE track=app_crash_and_resume seed=5003 trials=2 repeats=true ",
+            ) && line.contains(
+                "replay=\"cargo xtask dst --profile bounded --start-seed 5003 --seeds 1 --trials 2 --filter 'test(=seed_window::app_crash_and_resume)'\"",
+            ) && line.ends_with("error=planted app defect")
+        }));
+
+        let outside_window = RequestedSeedWindow::try_new(
+            5005,
+            NonZeroU32::MIN.saturating_add(4),
+            NonZeroU8::MIN.saturating_add(1),
+        );
+        assert!(outside_window.is_ok());
+        if let Ok(outside) = outside_window {
+            let clean = outside.run_seeds("app_crash_and_resume", &clock, defect);
+            assert_eq!(clean, SeedWindowFailures { executed: 5, ..SeedWindowFailures::default() });
         }
     }
-    assert!(failures.is_empty(), "app DST deep sweep failures:\n{}", failures.join("\n"));
+
+    /// End-to-end child-process check proving `seed_window::app_crash_and_resume`
+    /// reads `SYMBIOTE_DST_*` from the environment, rejects invalid windows before
+    /// running, and writes a receipt for the executed window.
+    ///
+    /// Bound to `spec/features/app.feature` (`@APP-44`).
+    #[test]
+    fn app_track_takes_its_window_from_the_environment() {
+        let dir = env::temp_dir().join(format!("symbiote-app-dst-env-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let run = |count: &str| {
+            env::current_exe().and_then(|exe| {
+                Command::new(exe)
+                    .args(["--exact", "seed_window::app_crash_and_resume"])
+                    .env(DST_START_SEED_ENV, "5000")
+                    .env(DST_SEED_COUNT_ENV, count)
+                    .env(DST_CONFLUENCE_TRIALS_ENV, "2")
+                    .env(DST_RECEIPT_DIR_ENV, &dir)
+                    .output()
+            })
+        };
+        let rejected = run("0").map(|output| output.status.success());
+        let unwritten = fs::read_dir(&dir).map(Iterator::count);
+        let accepted = run("2").map(|output| output.status.success());
+        let receipt = fs::read_to_string(dir.join("app_crash_and_resume.receipt"));
+        assert!(fs::remove_dir_all(&dir).is_ok());
+        assert_eq!((rejected.ok(), unwritten.ok()), (Some(false), Some(0)));
+        assert_eq!(accepted.ok(), Some(true));
+        assert!(receipt.as_ref().is_ok_and(|raw| {
+            raw.trim_end()
+                .strip_prefix("start_seed=5000 seeds=2 trials=2 elapsed_ms=")
+                .is_some_and(|ms| ms.parse::<u64>().is_ok())
+        }));
+    }
 }
 
 /// Regression check for `T-BUG-APP-POWER-TRACK-SKIPS-RECONCILE`:
