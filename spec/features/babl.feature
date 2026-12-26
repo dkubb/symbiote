@@ -68,7 +68,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
     @BABL-07
     Scenario: Golden V1 JSON fixtures decode cleanly and round-trip with identical SignalEvent values
       Given checked-in V1 golden JSON fixtures for observation, proposal, preference_tension, and human_ruling payloads
-      When serde_json decodes and re-encodes each golden fixture
+      When the JSON codec decodes and re-encodes each golden fixture
       Then every fixture decodes with FormatVersion V1 and round-trips to an identical SignalEvent
 
   Rule: Tampered wire payloads fail closed without bypassing FormatVersion or domain invariants
@@ -76,7 +76,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
     @BABL-08
     Scenario: Tampered JSON payloads with unsupported FormatVersion or invariant violations fail closed
       Given JSON payloads with omitted format_version, format_version 0, format_version 2, duplicate affected_crates, identical PreferenceTension rules, unparented HumanRuling targets, or unknown fields
-      When serde_json decodes each tampered payload into SignalEvent
+      When the JSON codec decodes each tampered payload into SignalEvent
       Then every tampered payload fails closed without constructing a SignalEvent
 
   Rule: EventLogSoftLimitObserver persists 1x soft-limit crossings as subgraph-bound Observed signals

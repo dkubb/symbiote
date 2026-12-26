@@ -44,6 +44,34 @@ static FORBIDDEN_TEST_DOUBLE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("FORBIDDEN_TEST_DOUBLE_PREFIX_RE must compile")
 });
 
+// Anchored matcher for leaked Rust `SCREAMING_SNAKE_CASE` constants requiring
+// at least one underscore so ordinary uppercase acronyms (`JSON`, `UTF-8`, `CLI`,
+// `DST`, `HTTP`, `API`, `NDJSON`, `SSE`, `ID`, `PID`, `GID`, `UUID`, `SHA-1`,
+// `SHA-256`, `EOF`, `POSIX`, `ENOSPC`, `TCB`, `OK`, `FIFO`, `V1`, `V2`, `L1`..`L4`)
+// and `@TAG` IDs are never flagged.
+static FORBIDDEN_SCREAMING_SNAKE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^[A-Z][A-Z0-9]*_[A-Z0-9_]+$").expect("FORBIDDEN_SCREAMING_SNAKE_RE must compile")
+});
+
+/// Rust crate names forbidden from leaking into clean-room Gherkin step prose.
+const FORBIDDEN_RUST_CRATE_NAMES: &[&str] = &[
+    "serde_json",
+    "serde",
+    "yaml_rust2",
+    "thiserror",
+    "proptest",
+    "schemars",
+    "clap",
+    "ctrlc",
+    "verin",
+    "vstd",
+    "regex_lite",
+];
+
 type ScenarioTagLocations = BTreeMap<ScenarioTag, String>;
 
 fn line_has_dst_tag(line: &str) -> bool {
@@ -410,8 +438,9 @@ pub(super) fn extract_scenario_tags(line: &str) -> Vec<String> {
 }
 
 /// Enforce contract-level Gherkin steps across `spec/features/*.feature` by
-/// rejecting Rust `Type::path` separators (`::`) and test-double prefixes
-/// (`Fake`, `InMemory`, `Scripted`, `Deterministic`) on step lines
+/// rejecting Rust `Type::path` separators (`::`), test-double prefixes
+/// (`Fake`, `InMemory`, `Scripted`, `Deterministic`), Rust `SCREAMING_SNAKE_CASE`
+/// constants, and Rust crate names (such as `serde_json`) on step lines
 /// (`Given`, `When`, `Then`, `And`, `But`).
 pub(crate) fn check_gherkin_no_implementation_leakage(repo_root: &Path) -> Result<(), String> {
     let features_dir = repo_root.join("spec/features");
@@ -457,8 +486,9 @@ pub(super) fn extract_gherkin_step_text(line: &str) -> Option<&str> {
     None
 }
 
-/// Detect Rust path separators (`::`) or forbidden test-double prefixes in one
-/// Gherkin step line.
+/// Detect Rust path separators (`::`), forbidden test-double prefixes,
+/// `SCREAMING_SNAKE_CASE` constants, or Rust crate names in one Gherkin step
+/// line.
 pub(super) fn find_gherkin_implementation_leakage_in_step(step_text: &str) -> Option<String> {
     if step_text.contains("::") {
         return Some("Rust path separator `::`".to_owned());
@@ -471,6 +501,12 @@ pub(super) fn find_gherkin_implementation_leakage_in_step(step_text: &str) -> Op
                 "test-double identifier `{token}` with forbidden prefix `{}`",
                 prefix.as_str()
             ));
+        }
+        if FORBIDDEN_SCREAMING_SNAKE_RE.is_match(token) {
+            return Some(format!("Rust SCREAMING_SNAKE_CASE constant `{token}`"));
+        }
+        if FORBIDDEN_RUST_CRATE_NAMES.contains(&token) {
+            return Some(format!("Rust crate name `{token}`"));
         }
     }
 

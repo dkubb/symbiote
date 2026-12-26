@@ -52,13 +52,13 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
     Scenario: Multi-root multi-leaf TaskGraph inserts PlanFork and PlanJoin with deterministic bindings
       Given a TaskGraph with multiple roots and multiple leaves
       When TaskGraph compilation runs with PlanFilter All
-      Then CompiledPlan records its PlanFilter and inserts synthetic PlanFork (CAP_PLAN_FORK = 1) and PlanJoin (CAP_PLAN_JOIN = 2)
+      Then CompiledPlan records its PlanFilter and inserts synthetic PlanFork (capability 1) and PlanJoin (capability 2)
       And every atomic Transition CapabilityId and TransitionId maps 1:1 to a role-discriminated TaskBindingBody (PlanFork, Task(BoundTask), Gate(BoundGate), GatePass(BoundGatePass), PlanJoin(JoinedLeaves)) in canonical Kahn lexicographical TaskId topological order
       And each TaskBinding PlanStepKind distinguishes synthetic PlanFork and PlanJoin transitions from Task transitions
 
     @PLAN-07
     Scenario: Compilation rejects empty subgraphs and Petri capacity overflows fail-closed
-      Given a TaskGraph with zero matching tasks under PlanFilter Runnable and oversized task inputs exceeding PetriNet capacity bounds (MAX_PLAN_TASKS = 1024, PETRI_MAX_TRANSITIONS = 1024, MAX_COMPILED_PLAN_TICKS = 4097)
+      Given a TaskGraph with zero matching tasks under PlanFilter Runnable and oversized task inputs exceeding PetriNet capacity bounds (1024 plan tasks, 1024 transitions, and 4097 compiled plan ticks)
       When TaskGraph compilation runs on each case
       Then empty subgraphs fail with an empty-subgraph rejection
       And oversized inputs fail closed across the closed 8-variant CompileError with port limits validated in topological emission order (PlanFork, then tasks, then PlanJoin)
@@ -111,6 +111,6 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
       When TaskGraph compilation runs with GateLoop CompileMode carrying MaxTaskTries
       Then each PlanTask compiles into 3 * MaxTaskTries transitions and 2 * MaxTaskTries internal places across strictly acyclic statically unrolled tries from 1 up to MaxTaskTries
       And each try assigns disjoint CapabilityIds across work (1001..=2024), external gate (2025..=3048), and synthetic gate-pass (3049..=4072) bindings carrying TaskAttempt metadata distinguishing the first try from retries
-      And each work Transition routes WORK_DONE_GUARD (1) to its try's external gate Transition while unmatched outcomes never enable the gate or dependent PlanTasks
-      And each external gate Transition writes to a shared per-try gate-output Place feeding both its synthetic gate-pass Transition (GATE_PASS_GUARD = 1) to the task exit Place and the next try's work Transition (GATE_FAIL_GUARD = 2) when tries remain
+      And each work Transition routes guard 1 (work done) to its try's external gate Transition while unmatched outcomes never enable the gate or dependent PlanTasks
+      And each external gate Transition writes to a shared per-try gate-output Place feeding both its synthetic gate-pass Transition (guard 1) to the task exit Place and the next try's work Transition (guard 2) when tries remain
       And exhausting MaxTaskTries without a gate pass leaves no retry arc so execution halts without unblocking dependent PlanTasks

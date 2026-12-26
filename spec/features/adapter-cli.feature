@@ -168,9 +168,9 @@ Feature: Local CLI provider adapter for agy and codex
     @ACLI-18 @DST
     Scenario: Declared provider secrets stay isolated across providers
       Given a shared standard process runner with proxy, CA, and provider secrets
-      When codex declares OPENAI_API_KEY and agy declares zero secrets
-      Then codex receives proxy, CA, CODEX_HOME, and OPENAI_API_KEY only
-      And agy receives proxy and CA without CODEX_HOME or OPENAI_API_KEY
+      When codex declares an OpenAI API key secret and agy declares zero secrets
+      Then codex receives proxy, CA, its codex home directory variable, and its declared OpenAI API key only
+      And agy receives proxy and CA without the codex home directory variable or OpenAI API key
       And failure diagnostics never leak secret or proxy values
 
   Rule: Process outcomes carry StdinDeliveryState and ConfirmedTermination witnesses
@@ -225,4 +225,4 @@ Feature: Local CLI provider adapter for agy and codex
       Then the active worker completes cleanly and records non-zero observed telemetry
       When a second worker remains silent past the liveness threshold before the hard timeout
       Then the stalled worker is terminated cleanly and reports Failed with TimedOut and CliFailureClass LivenessTimedOut
-      And child commands constructed with SharedTargetDir or Sccache inject only CARGO_TARGET_DIR or RUSTC_WRAPPER without weakening secret isolation
+      And child commands constructed with SharedTargetDir or Sccache inject only the shared target-directory or compiler-wrapper environment variable without weakening secret isolation

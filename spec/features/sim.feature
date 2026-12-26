@@ -215,7 +215,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Given seeded environment variable names across baseline, operational profile, secret-shaped, near-miss, and invalid classes
       When the child environment isolation oracle validates generated ChildEnvPolicy configurations, JSON round trips, provider defaults, worker policy hand-offs, and child process environments against an independent specification model
       Then every secret-shaped variable reaches a child only when declared in explicit opt-in secrets
-      And sibling providers stay isolated for both secret-shaped and custom declared secret names while codex isolates CODEX_HOME from agy
+      And sibling providers stay isolated for both secret-shaped and custom declared secret names while codex isolates its home directory variable from agy
       And collection bounds fail closed during construction and streaming JSON deserialization while real child environments match the model with zero secret leaks
 
   Rule: Independent three-seed separation isolates workflow, schedule, and fault streams with per-dimension shrinking

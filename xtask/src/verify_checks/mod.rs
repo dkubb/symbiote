@@ -260,11 +260,11 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
     VerifyCheckDescriptor {
         name: "check_gherkin_no_implementation_leakage",
         stratum: WorkStratum::L2ContractsAndDataModels,
-        rule: "Express Gherkin steps strictly in observable boundary language with zero Rust Type::path symbols, internal helper names, or test-double names.",
+        rule: "Express Gherkin steps strictly in observable boundary language with zero Rust Type::path symbols, SCREAMING_SNAKE_CASE constants, crate names, or test-double names.",
         distinction: "Keeps .feature specs clean-room rebuildable and decoupled from internal Rust implementation names.",
-        origin_task: "T-REFACTOR-GHERKIN-CONTRACT-DECOUPLING",
+        origin_task: "T-REFACTOR-GHERKIN-CONTRACT-DECOUPLING (hardened in T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/gherkin.rs::check_gherkin_no_implementation_leakage) (active)",
-        revisit_when: "Gherkin steps are parsed against a closed domain DSL grammar that rejects Rust symbols and test-double names",
+        revisit_when: "Gherkin steps are parsed against a closed domain DSL grammar that rejects Rust symbols, constants, crate names, and test-double names",
     },
     VerifyCheckDescriptor {
         name: "check_generic_json_schema_id",
