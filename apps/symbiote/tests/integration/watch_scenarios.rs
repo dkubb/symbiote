@@ -1100,3 +1100,23 @@ fn the_default_signal_log_is_durable() {
     assert!(in_temp.is_some(), "the watch cycle did not complete");
     assert_eq!(in_temp, Some(false), "the default signal log is in the system temporary directory");
 }
+
+/// Known flaw: `T-EFF-WATCH-REUSE-COMMIT-BUILD`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "each cycle on one commit builds in new directories")]
+fn cycles_on_one_commit_reuse_the_build() {
+    let success = ProcessOutput::new(ProcessExit::SUCCESS, "", "");
+    let cycles = sweep_twice("rebuild", success);
+    assert!(cycles.is_some(), "the two watch cycles did not complete");
+    // `cargo xtask dst` builds the simulator below its working directory.
+    let builds = cycles.map(|cycles| {
+        let build = |(spec, env): &(CommandSpec, ChildEnvPolicy)| {
+            (spec.working_dir.clone(), env.build_cache().clone())
+        };
+        cycles.sweeps.iter().map(build).collect::<Vec<_>>()
+    });
+    assert!(
+        builds.is_some_and(|builds| builds[0] == builds[1]),
+        "each cycle on one commit builds in new directories"
+    );
+}
