@@ -108,6 +108,7 @@ flowchart TB
   sim --> elog
   sim --> ctx
   sim --> atlas
+  sim --> babl
   sim --> kernel
   sim --> sched
   sim --> plan

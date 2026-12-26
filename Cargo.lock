@@ -632,6 +632,7 @@ dependencies = [
  "symbiote-adapter-cli",
  "symbiote-adapter-llm",
  "symbiote-atlas",
+ "symbiote-babl",
  "symbiote-context",
  "symbiote-event-log",
  "symbiote-kernel",

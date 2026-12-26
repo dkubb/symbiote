@@ -482,6 +482,11 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
         rel_file: "crates/symbiote-runtime/src/file_store/snapshot.rs",
         allowed_ports: &["OsTempIdPort"],
     },
+    // Dedicated `symbiote-babl` soft-limit and telemetry observation simulator harness.
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-sim/src/babl_telemetry.rs",
+        allowed_ports: &["EventLogSoftLimitObserver"],
+    },
     // Dedicated real-adapter lifecycle and threaded-spawner parity harness in `symbiote-sim`.
     CompositionRootAllowance {
         rel_file: "crates/symbiote-sim/src/concurrent_adapter_chaos.rs",

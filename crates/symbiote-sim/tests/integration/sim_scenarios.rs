@@ -2195,3 +2195,15 @@ fn rt_39_plan_gate_loop_runtime_chaos_recovery_and_causal_replay() {
     let b = run_plan_gate_loop_chaos(42, PlanGateLoopMode::RetryThenPass, tries, fault_profile);
     assert_eq!(a, b);
 }
+
+/// Simulator coverage exercising `EventLogSoftLimitObserver` and `symbiote-babl`
+/// `Observed` operational telemetry recording (`@BABL-12`).
+#[test]
+fn sim_babl_telemetry_observer_and_observed_only_boundary() {
+    let report = symbiote_sim::run_babl_telemetry_observation_scenario(7);
+    assert!(report.soft_limit_events >= 1);
+    assert!(report.operational_events >= 2);
+    assert_eq!(report.auto_accept_refusals, 2);
+    assert!(report.direct_transition_refused);
+    assert!(report.durable_replay_matched);
+}
