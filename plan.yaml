@@ -102,6 +102,11 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-DST-SEED-WINDOW-IGNORED
+- id: T-BUG-WATCH-SIGNAL-LOG-IN-TEMP-DIR
+  title: Fix sym watch keeping its default signal log in the system temporary directory
+  description: 'Maturity: publishable. resolve_signal_log_path puts the default babl-f signal log below the scratch directory, which defaults to the system temporary directory, so a cleanup of that directory loses the findings and the seed cursors. Repro: the_default_signal_log_is_durable in apps/symbiote/tests/integration/watch_scenarios.rs. Suggested fix: default to a path below the common Git directory of the watched repository (git rev-parse --git-common-dir, resolved against the repository path because it can be relative), which is durable, shared by all worktrees, and never committed; keep the scratch directory temporary. Make sym babl-f report use the same default. Remove the should_panic marker in the fix commit. Coordinate with T-ARCH-WAVE-BC-SEAMS-AND-SIGNAL-STORE, which plans to move watch.rs. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
 - id: T-CONTEXT
   title: Implement symbiote-context LCP Context join and EffectiveInput with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-context + spec/features/context.feature. Model ContextId, bounded Context<Item>, longest-common-prefix join in declared input-port order with bound enforcement, and content-addressed EffectiveInput key using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
