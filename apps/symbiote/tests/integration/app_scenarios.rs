@@ -7086,3 +7086,26 @@ mod proptests {
         }
     }
 }
+
+/// Known flaw: `T-BUG-STATUS-OF-UNSTARTED-SESSION`. Remove `should_panic` with the fix.
+///
+/// A power loss before the first event leaves a state directory that is empty, or that has
+/// only an empty context log.
+#[test]
+#[should_panic(expected = "status gives a raw file error for a session that never started")]
+fn status_explains_a_session_that_never_started() {
+    let dir =
+        std::env::temp_dir().join(format!("symbiote-app-unstarted-session-{}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    let status = fs::create_dir_all(&dir)
+        .and_then(|()| fs::write(dir.join("contexts.jsonl"), ""))
+        .ok()
+        .and_then(|()| StateDirPath::try_new(dir.to_str()?.to_owned()).ok())
+        .map(|state_dir| inspect_session_status(&state_dir));
+    drop(fs::remove_dir_all(&dir));
+    assert!(status.is_some(), "the state directory was not set up");
+    assert!(
+        !matches!(&status, Some(Err(err)) if err.to_string().contains("open_file failed")),
+        "status gives a raw file error for a session that never started"
+    );
+}
