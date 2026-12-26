@@ -1,5 +1,8 @@
 //! Verus-verified lifecycle, ladder-ordering, and authorization laws for `symbiote-babl`.
 
+use crate::backtest::{
+    BacktestVerdict, BurndownGateStatus, BurndownMode, CandidateDetectorKind, DraftBranchSafety,
+};
 use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource, WorkStratum};
 use crate::engine::{FailureClass, OrthogonalChallengeKind, SignalLane};
 use crate::event::SignalBodyKind;
@@ -821,6 +824,248 @@ verin::verus! {
                 ==> spec_alignment_score(rec1, prefs1, gain, stratum, backtest)
                     < spec_alignment_score(rec2, prefs2, gain, stratum, backtest),
     {}
+
+    /// Spec classifier mapping `(pre_fix_caught, post_fix_false_positives)` to [`BacktestVerdict`].
+    pub open spec fn spec_backtest_verdict(
+        pre_fix_caught: bool,
+        post_fix_false_positives: u32,
+    ) -> BacktestVerdict {
+        if !pre_fix_caught {
+            BacktestVerdict::MissedPreFix
+        } else if post_fix_false_positives == 0u32 {
+            BacktestVerdict::CleanCatch
+        } else {
+            BacktestVerdict::PostFixFalsePositive
+        }
+    }
+
+    /// Spec target [`PreventionLayer`] for each [`CandidateDetectorKind`].
+    pub open spec fn spec_candidate_target_layer(kind: CandidateDetectorKind) -> PreventionLayer {
+        match kind {
+            CandidateDetectorKind::ClippyConfig
+            | CandidateDetectorKind::AstGrepRule
+            | CandidateDetectorKind::XtaskVerifyCheck => PreventionLayer::DeterministicTool,
+            CandidateDetectorKind::GeneratorImprovement => PreventionLayer::Evaluation,
+        }
+    }
+
+    /// Spec automated [`SignalSource`] for each [`CandidateDetectorKind`].
+    pub open spec fn spec_candidate_signal_source(kind: CandidateDetectorKind) -> SignalSource {
+        match kind {
+            CandidateDetectorKind::ClippyConfig
+            | CandidateDetectorKind::AstGrepRule
+            | CandidateDetectorKind::XtaskVerifyCheck => SignalSource::StaticVerify,
+            CandidateDetectorKind::GeneratorImprovement => SignalSource::DstSweep,
+        }
+    }
+
+    /// Spec fail-closed sandboxed burn-down authorization gate.
+    ///
+    /// Execution is permitted iff:
+    /// 1. `mode` is not `BurndownMode::Disabled`,
+    /// 2. `rule_status` is `Some(ClaimStatus::Accepted)` (ratified in the causal log), and
+    /// 3. when `mode == BurndownMode::DraftBranch`, `branch_safety` is `DraftBranchSafety::SafeDraft`.
+    pub open spec fn spec_burndown_gate(
+        mode: BurndownMode,
+        rule_status: Option<ClaimStatus>,
+        branch_safety: DraftBranchSafety,
+    ) -> BurndownGateStatus {
+        match mode {
+            BurndownMode::Disabled => BurndownGateStatus::Disabled,
+            BurndownMode::QueuePlanTask => {
+                if rule_status == Some(ClaimStatus::Accepted) {
+                    BurndownGateStatus::Permitted
+                } else {
+                    BurndownGateStatus::UnratifiedRule
+                }
+            }
+            BurndownMode::DraftBranch => {
+                if rule_status != Some(ClaimStatus::Accepted) {
+                    BurndownGateStatus::UnratifiedRule
+                } else if branch_safety != DraftBranchSafety::SafeDraft {
+                    BurndownGateStatus::ProtectedBranchForbidden
+                } else {
+                    BurndownGateStatus::Permitted
+                }
+            }
+        }
+    }
+
+    /// Verus-verified implementation of [`check_backtest_verdict`].
+    #[must_use]
+    pub(crate) const fn verified_backtest_verdict(
+        pre_fix_caught: bool,
+        post_fix_false_positives: u32,
+    ) -> (res: BacktestVerdict)
+        ensures
+            res == spec_backtest_verdict(pre_fix_caught, post_fix_false_positives),
+            res.spec_is_clean_catch()
+                <==> spec_clean_backtest_catch(pre_fix_caught, post_fix_false_positives),
+    {
+        if !pre_fix_caught {
+            BacktestVerdict::MissedPreFix
+        } else if post_fix_false_positives == 0 {
+            BacktestVerdict::CleanCatch
+        } else {
+            BacktestVerdict::PostFixFalsePositive
+        }
+    }
+
+    /// Verus-verified implementation of [`check_candidate_target_layer`].
+    #[must_use]
+    pub(crate) const fn verified_candidate_target_layer(
+        kind: CandidateDetectorKind,
+    ) -> (res: PreventionLayer)
+        ensures
+            res == spec_candidate_target_layer(kind),
+    {
+        match kind {
+            CandidateDetectorKind::ClippyConfig
+            | CandidateDetectorKind::AstGrepRule
+            | CandidateDetectorKind::XtaskVerifyCheck => PreventionLayer::DeterministicTool,
+            CandidateDetectorKind::GeneratorImprovement => PreventionLayer::Evaluation,
+        }
+    }
+
+    /// Verus-verified implementation of [`check_candidate_signal_source`].
+    #[must_use]
+    pub(crate) const fn verified_candidate_signal_source(
+        kind: CandidateDetectorKind,
+    ) -> (res: SignalSource)
+        ensures
+            res == spec_candidate_signal_source(kind),
+            res.spec_is_automated(),
+            spec_source_allows_status(res, ClaimStatus::Observed),
+    {
+        match kind {
+            CandidateDetectorKind::ClippyConfig
+            | CandidateDetectorKind::AstGrepRule
+            | CandidateDetectorKind::XtaskVerifyCheck => SignalSource::StaticVerify,
+            CandidateDetectorKind::GeneratorImprovement => SignalSource::DstSweep,
+        }
+    }
+
+    /// Verus-verified implementation of [`check_burndown_gate`].
+    #[must_use]
+    pub(crate) const fn verified_burndown_gate(
+        mode: BurndownMode,
+        rule_status: Option<ClaimStatus>,
+        branch_safety: DraftBranchSafety,
+    ) -> (res: BurndownGateStatus)
+        ensures
+            res == spec_burndown_gate(mode, rule_status, branch_safety),
+            (mode == BurndownMode::Disabled) ==> (res == BurndownGateStatus::Disabled && !res.spec_permits_execution()),
+            (rule_status != Some(ClaimStatus::Accepted)) ==> !res.spec_permits_execution(),
+            (mode == BurndownMode::DraftBranch && branch_safety != DraftBranchSafety::SafeDraft)
+                ==> !res.spec_permits_execution(),
+            res.spec_permits_execution()
+                <==> (mode != BurndownMode::Disabled
+                    && rule_status == Some(ClaimStatus::Accepted)
+                    && (mode == BurndownMode::QueuePlanTask
+                        || branch_safety == DraftBranchSafety::SafeDraft)),
+    {
+        let ratified = matches!(rule_status, Some(ClaimStatus::Accepted));
+        match mode {
+            BurndownMode::Disabled => BurndownGateStatus::Disabled,
+            BurndownMode::QueuePlanTask => {
+                if ratified {
+                    BurndownGateStatus::Permitted
+                } else {
+                    BurndownGateStatus::UnratifiedRule
+                }
+            }
+            BurndownMode::DraftBranch => {
+                if !ratified {
+                    BurndownGateStatus::UnratifiedRule
+                } else if !branch_safety.is_safe_draft() {
+                    BurndownGateStatus::ProtectedBranchForbidden
+                } else {
+                    BurndownGateStatus::Permitted
+                }
+            }
+        }
+    }
+
+    /// Proof that `BacktestVerdict::CleanCatch` coincides identically with
+    /// `spec_clean_backtest_catch`.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_backtest_verdict_matches_clean_catch(
+        pre_fix_caught: bool,
+        post_fix_false_positives: u32,
+    )
+        ensures
+            spec_backtest_verdict(pre_fix_caught, post_fix_false_positives).spec_is_clean_catch()
+                <==> spec_clean_backtest_catch(pre_fix_caught, post_fix_false_positives),
+    {}
+
+    /// Proof that every `CandidateDetectorKind` maps to an automated `SignalSource`
+    /// authorized to emit `ClaimStatus::Observed` `Observation` payloads.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_candidate_signal_source_allows_observed(kind: CandidateDetectorKind)
+        ensures
+            spec_candidate_signal_source(kind).spec_is_automated(),
+            spec_source_allows_status(spec_candidate_signal_source(kind), ClaimStatus::Observed),
+            spec_body_status_compatible(SignalBodyKind::Observation, ClaimStatus::Observed, None),
+    {}
+
+    /// Proof that sandboxed burn-down never executes when `Disabled`, never executes
+    /// on unratified rules, and never executes `DraftBranch` on protected or invalid
+    /// Git branch names.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_burndown_gate_sound(
+        mode: BurndownMode,
+        rule_status: Option<ClaimStatus>,
+        branch_safety: DraftBranchSafety,
+    )
+        ensures
+            (mode == BurndownMode::Disabled)
+                ==> (spec_burndown_gate(mode, rule_status, branch_safety)
+                    == BurndownGateStatus::Disabled
+                    && !spec_burndown_gate(mode, rule_status, branch_safety)
+                        .spec_permits_execution()),
+            (rule_status != Some(ClaimStatus::Accepted))
+                ==> !spec_burndown_gate(mode, rule_status, branch_safety)
+                    .spec_permits_execution(),
+            (mode == BurndownMode::DraftBranch && branch_safety != DraftBranchSafety::SafeDraft)
+                ==> !spec_burndown_gate(mode, rule_status, branch_safety)
+                    .spec_permits_execution(),
+            spec_burndown_gate(mode, rule_status, branch_safety).spec_permits_execution()
+                <==> (mode.spec_mutates_workspace_or_plan()
+                    && rule_status == Some(ClaimStatus::Accepted)
+                    && (mode == BurndownMode::QueuePlanTask
+                        || branch_safety.spec_is_safe_draft())),
+    {}
+}
+
+/// Classify a historical backtest evaluation into its [`BacktestVerdict`].
+#[must_use]
+pub const fn check_backtest_verdict(
+    pre_fix_caught: bool,
+    post_fix_false_positives: u32,
+) -> BacktestVerdict {
+    verified_backtest_verdict(pre_fix_caught, post_fix_false_positives)
+}
+
+/// Map a [`CandidateDetectorKind`] to its target [`PreventionLayer`].
+#[must_use]
+pub const fn check_candidate_target_layer(kind: CandidateDetectorKind) -> PreventionLayer {
+    verified_candidate_target_layer(kind)
+}
+
+/// Map a [`CandidateDetectorKind`] to its automated [`SignalSource`].
+#[must_use]
+pub const fn check_candidate_signal_source(kind: CandidateDetectorKind) -> SignalSource {
+    verified_candidate_signal_source(kind)
+}
+
+/// Evaluate the Verus-verified sandboxed burn-down authorization gate.
+#[must_use]
+pub const fn check_burndown_gate(
+    mode: BurndownMode,
+    rule_status: Option<ClaimStatus>,
+    branch_safety: DraftBranchSafety,
+) -> BurndownGateStatus {
+    verified_burndown_gate(mode, rule_status, branch_safety)
 }
 
 /// Map a root [`FailureClass`] to its target [`PreventionLayer`].

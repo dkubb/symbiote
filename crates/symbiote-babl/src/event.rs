@@ -791,6 +791,31 @@ impl SignalEvent {
         })
     }
 
+    /// Construct a valid `ClaimStatus::Observed` [`SignalEvent`] directly from an
+    /// automated [`SignalSource`] proven to authorize `Observed` and an [`ObservationPayload`].
+    #[must_use]
+    pub(crate) fn from_verified_observation(
+        source: SignalSource,
+        stratum: WorkStratum,
+        commit_oid: GitOid,
+        affected_crates: AffectedCrates,
+        linked_tags: LinkedTags,
+        causal_parents: CausalParents,
+        observation: ObservationPayload,
+    ) -> Self {
+        Self {
+            format_version: FormatVersion::V1,
+            source,
+            stratum,
+            status: ClaimStatus::Observed,
+            commit_oid,
+            affected_crates,
+            linked_tags,
+            causal_parents,
+            body: SignalBody::Observation(observation),
+        }
+    }
+
     /// Construct a valid `SignalSource::HumanRuling` [`SignalEvent`] directly from
     /// a [`HumanRulingPayload`], deriving its authorized [`ClaimStatus`] via
     /// [`crate::proofs::check_human_verdict_status`] and linking `target_event`

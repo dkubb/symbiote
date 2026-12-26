@@ -1,10 +1,14 @@
 use super::{
-    check_alignment_score, check_body_status_compatible, check_challenge_lane,
-    check_claim_transition, check_clean_backtest_catch, check_failure_class_target_layer,
-    check_format_version_wire, check_human_verdict_status, check_layer_gain,
-    check_layer_supersedes, check_orthogonal_challenge_kind, check_preference_transition,
-    check_promote_one_layer, check_retirement_gate, check_route_prevention_layer,
-    check_source_allows_status,
+    check_alignment_score, check_backtest_verdict, check_body_status_compatible,
+    check_burndown_gate, check_candidate_signal_source, check_candidate_target_layer,
+    check_challenge_lane, check_claim_transition, check_clean_backtest_catch,
+    check_failure_class_target_layer, check_format_version_wire, check_human_verdict_status,
+    check_layer_gain, check_layer_supersedes, check_orthogonal_challenge_kind,
+    check_preference_transition, check_promote_one_layer, check_retirement_gate,
+    check_route_prevention_layer, check_source_allows_status,
+};
+use crate::backtest::{
+    BacktestVerdict, BurndownGateStatus, BurndownMode, CandidateDetectorKind, DraftBranchSafety,
 };
 use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource, WorkStratum};
 use crate::engine::{FailureClass, OrthogonalChallengeKind, SignalLane};
@@ -370,5 +374,111 @@ mod check_alignment_score {
         assert_eq!(check_alignment_score(0, 0, 99, WorkStratum::L1, false), 175);
         assert_eq!(check_alignment_score(0, 0, 0, WorkStratum::L4, true), 110);
         assert_eq!(check_alignment_score(u16::MAX, u16::MAX, 4, WorkStratum::L4, true), 2_293_995);
+    }
+}
+
+mod check_backtest_verdict {
+    use super::*;
+
+    #[test]
+    fn matches_clean_catch_equivalence() {
+        assert_eq!(check_backtest_verdict(false, 0), BacktestVerdict::MissedPreFix);
+        assert_eq!(check_backtest_verdict(false, 3), BacktestVerdict::MissedPreFix);
+        assert_eq!(check_backtest_verdict(true, 0), BacktestVerdict::CleanCatch);
+        assert_eq!(check_backtest_verdict(true, 1), BacktestVerdict::PostFixFalsePositive);
+        assert_eq!(check_backtest_verdict(true, u32::MAX), BacktestVerdict::PostFixFalsePositive);
+    }
+}
+
+mod check_candidate_target_layer {
+    use super::*;
+
+    #[test]
+    fn maps_all_four_detector_kinds() {
+        assert_eq!(
+            check_candidate_target_layer(CandidateDetectorKind::ClippyConfig),
+            PreventionLayer::DeterministicTool
+        );
+        assert_eq!(
+            check_candidate_target_layer(CandidateDetectorKind::AstGrepRule),
+            PreventionLayer::DeterministicTool
+        );
+        assert_eq!(
+            check_candidate_target_layer(CandidateDetectorKind::XtaskVerifyCheck),
+            PreventionLayer::DeterministicTool
+        );
+        assert_eq!(
+            check_candidate_target_layer(CandidateDetectorKind::GeneratorImprovement),
+            PreventionLayer::Evaluation
+        );
+    }
+}
+
+mod check_candidate_signal_source {
+    use super::*;
+
+    #[test]
+    fn maps_every_kind_to_automated_observed_source() {
+        assert_eq!(
+            check_candidate_signal_source(CandidateDetectorKind::ClippyConfig),
+            SignalSource::StaticVerify
+        );
+        assert_eq!(
+            check_candidate_signal_source(CandidateDetectorKind::AstGrepRule),
+            SignalSource::StaticVerify
+        );
+        assert_eq!(
+            check_candidate_signal_source(CandidateDetectorKind::XtaskVerifyCheck),
+            SignalSource::StaticVerify
+        );
+        assert_eq!(
+            check_candidate_signal_source(CandidateDetectorKind::GeneratorImprovement),
+            SignalSource::DstSweep
+        );
+    }
+}
+
+mod check_burndown_gate {
+    use super::*;
+
+    #[test]
+    fn enforces_disabled_ratification_and_branch_safety() {
+        let statuses: [Option<ClaimStatus>; 8] = [
+            None,
+            Some(ClaimStatus::Observed),
+            Some(ClaimStatus::Inferred),
+            Some(ClaimStatus::Proposed),
+            Some(ClaimStatus::Accepted),
+            Some(ClaimStatus::Contested),
+            Some(ClaimStatus::Superseded),
+            Some(ClaimStatus::Rejected),
+        ];
+        for &mode in BurndownMode::members() {
+            for &status in &statuses {
+                for &branch in DraftBranchSafety::members() {
+                    let ratified = status == Some(ClaimStatus::Accepted);
+                    let expected = match mode {
+                        BurndownMode::Disabled => BurndownGateStatus::Disabled,
+                        BurndownMode::QueuePlanTask => {
+                            if ratified {
+                                BurndownGateStatus::Permitted
+                            } else {
+                                BurndownGateStatus::UnratifiedRule
+                            }
+                        }
+                        BurndownMode::DraftBranch => {
+                            if !ratified {
+                                BurndownGateStatus::UnratifiedRule
+                            } else if branch != DraftBranchSafety::SafeDraft {
+                                BurndownGateStatus::ProtectedBranchForbidden
+                            } else {
+                                BurndownGateStatus::Permitted
+                            }
+                        }
+                    };
+                    assert_eq!(check_burndown_gate(mode, status, branch), expected);
+                }
+            }
+        }
     }
 }

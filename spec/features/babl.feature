@@ -176,3 +176,13 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       When the operator invokes babl-f decide with valid verdicts, rationale, optional trade-off studies, rule supersession, and satisfied mutation exit checks
       Then each valid ruling appends a format_version 1 HumanRuling SignalEvent durably, transitions superseded preferences, and matches the checked-in V1 decide golden fixture
       And unknown parent EventIds, illegal ClaimStatus transitions, empty rationale, or unsatisfied retirement gates fail closed without mutating the signal log file
+
+  Rule: Historical backtest verdicts, maintenance footprint, and sandboxed burn-down gates fail closed
+
+    @BABL-20
+    Scenario: Historical backtest closed sets, MaintenanceFootprint, and burn-down authorization enforce safety bounds
+      Given CandidateDetectorKind (clippy_config, ast_grep_rule, xtask_verify_check, generator_improvement), AutofixToolKind (clippy_fix, ast_grep_rewrite), BurndownMode (disabled, queue_plan_task, draft_branch), BacktestVerdict, DraftBranchSafety, BurndownGateStatus, and bounded MaintenanceFootprint metrics
+      When backtest verdict classification, draft branch safety checks, SignalEvent construction, and burn-down authorization execute over a SignalLog
+      Then BacktestVerdict reports CleanCatch iff pre_fix_caught is true and post_fix_false_positives is zero
+      And BurndownMode Disabled never permits mutation, unratified rules fail closed with UnratifiedRule, and DraftBranch targeting main, master, HEAD, or invalid Git refs fails closed with ProtectedBranchForbidden
+      And ratified rules in ClaimStatus Accepted permit QueuePlanTask and SafeDraft DraftBranch execution while ToolCandidateBacktested observations emit explicit format_version 1 signals

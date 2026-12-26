@@ -1,12 +1,16 @@
 use proptest::prelude::*;
 
 use super::{
-    check_alignment_score, check_body_status_compatible, check_challenge_lane,
-    check_claim_transition, check_clean_backtest_catch, check_failure_class_target_layer,
-    check_format_version_wire, check_human_verdict_status, check_layer_gain,
-    check_layer_supersedes, check_orthogonal_challenge_kind, check_preference_transition,
-    check_promote_one_layer, check_retirement_gate, check_route_prevention_layer,
-    check_source_allows_status,
+    check_alignment_score, check_backtest_verdict, check_body_status_compatible,
+    check_burndown_gate, check_candidate_signal_source, check_candidate_target_layer,
+    check_challenge_lane, check_claim_transition, check_clean_backtest_catch,
+    check_failure_class_target_layer, check_format_version_wire, check_human_verdict_status,
+    check_layer_gain, check_layer_supersedes, check_orthogonal_challenge_kind,
+    check_preference_transition, check_promote_one_layer, check_retirement_gate,
+    check_route_prevention_layer, check_source_allows_status,
+};
+use crate::backtest::{
+    BacktestVerdict, BurndownGateStatus, BurndownMode, CandidateDetectorKind, DraftBranchSafety,
 };
 use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource, WorkStratum};
 use crate::engine::{FailureClass, OrthogonalChallengeKind, SignalLane};
@@ -384,6 +388,104 @@ mod check_alignment_score {
                 + u32::from(stratum.rank()) * 15
                 + if backtest { 50 } else { 0 };
             prop_assert_eq!(base, expected);
+        }
+    }
+}
+
+mod check_backtest_verdict {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn coincides_with_clean_backtest_catch(
+            pre_caught in any::<bool>(),
+            post_fp in 0u32..8,
+        ) {
+            let verdict = check_backtest_verdict(pre_caught, post_fp);
+            prop_assert_eq!(
+                verdict.is_clean_catch(),
+                check_clean_backtest_catch(pre_caught, post_fp)
+            );
+            let expected = if !pre_caught {
+                BacktestVerdict::MissedPreFix
+            } else if post_fp == 0 {
+                BacktestVerdict::CleanCatch
+            } else {
+                BacktestVerdict::PostFixFalsePositive
+            };
+            prop_assert_eq!(verdict, expected);
+        }
+    }
+}
+
+mod check_candidate_target_layer {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn maps_detector_kinds_to_valid_layers(
+            kind in prop::sample::select(CandidateDetectorKind::members()),
+        ) {
+            let layer = check_candidate_target_layer(kind);
+            let expected = match kind {
+                CandidateDetectorKind::GeneratorImprovement => PreventionLayer::Evaluation,
+                CandidateDetectorKind::ClippyConfig
+                | CandidateDetectorKind::AstGrepRule
+                | CandidateDetectorKind::XtaskVerifyCheck => PreventionLayer::DeterministicTool,
+            };
+            prop_assert_eq!(layer, expected);
+        }
+    }
+}
+
+mod check_candidate_signal_source {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn maps_detector_kinds_to_authorized_automated_sources(
+            kind in prop::sample::select(CandidateDetectorKind::members()),
+        ) {
+            let src = check_candidate_signal_source(kind);
+            prop_assert!(src.is_automated());
+            prop_assert!(check_source_allows_status(src, ClaimStatus::Observed));
+            let expected = match kind {
+                CandidateDetectorKind::GeneratorImprovement => SignalSource::DstSweep,
+                CandidateDetectorKind::ClippyConfig
+                | CandidateDetectorKind::AstGrepRule
+                | CandidateDetectorKind::XtaskVerifyCheck => SignalSource::StaticVerify,
+            };
+            prop_assert_eq!(src, expected);
+        }
+    }
+}
+
+mod check_burndown_gate {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn fails_closed_unless_enabled_ratified_and_branch_safe(
+            mode in prop::sample::select(BurndownMode::members()),
+            has_status in any::<bool>(),
+            status in prop::sample::select(ClaimStatus::members()),
+            branch in prop::sample::select(DraftBranchSafety::members()),
+        ) {
+            let rule_status = if has_status { Some(status) } else { None };
+            let gate = check_burndown_gate(mode, rule_status, branch);
+            if mode == BurndownMode::Disabled {
+                prop_assert_eq!(gate, BurndownGateStatus::Disabled);
+                prop_assert!(!gate.permits_execution());
+            } else if rule_status != Some(ClaimStatus::Accepted) {
+                prop_assert_eq!(gate, BurndownGateStatus::UnratifiedRule);
+                prop_assert!(!gate.permits_execution());
+            } else if mode == BurndownMode::DraftBranch && branch != DraftBranchSafety::SafeDraft {
+                prop_assert_eq!(gate, BurndownGateStatus::ProtectedBranchForbidden);
+                prop_assert!(!gate.permits_execution());
+            } else {
+                prop_assert_eq!(gate, BurndownGateStatus::Permitted);
+                prop_assert!(gate.permits_execution());
+            }
         }
     }
 }

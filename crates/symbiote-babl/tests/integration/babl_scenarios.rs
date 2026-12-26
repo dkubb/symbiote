@@ -1,17 +1,22 @@
 //! Integration scenarios binding `spec/features/babl.feature` `@BABL-*` tags.
 
 use symbiote_babl::{
-    AffectedCrates, CausalParents, ClaimStatus, CrateName, FailureClass, FormatVersion, GitOid,
-    GitOidError, HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec, MutationExitCheck,
-    ObservationPayload, OrthogonalChallengeKind, PreferenceAlignmentKind, PreferenceRule,
-    PreferenceStatus, PreferenceTension, PreferenceTensionError, PreventionLayer, ProposalPayload,
-    ProposalPayloadError, RationaleText, ReproWitness, RequirementTag, RequirementTagError,
-    RetirementGateStatus, RuleId, RulingError, RulingRequest, SignalAdmissionError, SignalBody,
-    SignalBodyKind, SignalEvent, SignalEventError, SignalEventParams, SignalLane, SignalLog,
-    SignalSource, SignalSummary, TradeOffCaseStudy, TradeOffCaseStudyError,
-    UnsupportedFormatVersion, WorkStratum, analyze_signal_log, apply_human_ruling,
-    check_claim_transition, check_cross_preference_alignment, check_human_verdict_status,
-    check_layer_supersedes, check_source_allows_status, plan_promotions,
+    AffectedCrates, AutofixToolKind, BacktestEventParams, BacktestVerdict, BurndownGateStatus,
+    BurndownMode, CandidateDetectorKind, CausalParents, ClaimStatus, CrateName, DraftBranchSafety,
+    FailureClass, FootprintBytes, FootprintLines, FootprintRuntimeMs, FormatVersion, GitOid,
+    GitOidError, HumanRulingPayload, HumanVerdict, LinkedTags, MaintenanceFootprint, MutantSpec,
+    MutationExitCheck, ObservationPayload, OrthogonalChallengeKind, PreferenceAlignmentKind,
+    PreferenceRule, PreferenceStatus, PreferenceTension, PreferenceTensionError, PreventionLayer,
+    ProposalPayload, ProposalPayloadError, RationaleText, ReproWitness, RequirementTag,
+    RequirementTagError, RetirementGateStatus, RuleId, RulingError, RulingRequest,
+    SignalAdmissionError, SignalBody, SignalBodyKind, SignalEvent, SignalEventError,
+    SignalEventParams, SignalLane, SignalLog, SignalSource, SignalSummary, TradeOffCaseStudy,
+    TradeOffCaseStudyError, UnsupportedFormatVersion, WorkStratum, analyze_signal_log,
+    apply_human_ruling, build_backtest_signal_event, check_backtest_verdict, check_burndown_gate,
+    check_claim_transition, check_clean_backtest_catch, check_cross_preference_alignment,
+    check_human_verdict_status, check_layer_supersedes, check_source_allows_status,
+    classify_draft_branch_name, evaluate_burndown_gate, format_backtest_summary_text,
+    plan_promotions,
 };
 use symbiote_event_log::{CausalDepth, EventId, Refusal};
 use symbiote_kernel::ArtifactDigest;
@@ -829,5 +834,144 @@ fn babl_16_human_ruling_validates_gates_and_updates_active_preference_ranking() 
 
     let after = plan_promotions(&log, &prefs);
     assert!(after.proposals[0].evidence.score < score_before);
+    Ok(())
+}
+
+fn seed_proposed_rule_log(
+    commit: &GitOid,
+    rule_id: &RuleId,
+) -> Result<(SignalLog, EventId), String> {
+    let mut log = SignalLog::with_defaults();
+    let prop_payload = ProposalPayload::try_new(
+        rule_id.clone(),
+        PreventionLayer::DeterministicTool,
+        None,
+        SignalSummary::try_new(String::from("deny unwrap")).map_err(|e| format!("{e:?}"))?,
+        RationaleText::try_new(String::from("prevent panics")).map_err(|e| format!("{e:?}"))?,
+        None,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let prop_id = ev_id(13, 1)?;
+    let prop_ev = make_event(
+        commit.clone(),
+        SignalSource::StaticVerify,
+        WorkStratum::L2,
+        ClaimStatus::Proposed,
+        CausalParents::empty(),
+        SignalBody::Proposal(prop_payload),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(prop_id, prop_ev).is_ok());
+    Ok((log, prop_id))
+}
+
+/// @BABL-20
+#[test]
+fn babl_20_backtest_verdict_footprint_and_burndown_gate_enforce_safety_bounds() -> Result<(), String>
+{
+    for &kind in CandidateDetectorKind::members() {
+        assert_eq!(CandidateDetectorKind::parse(kind.as_str()), Ok(kind));
+    }
+    for &tool in AutofixToolKind::members() {
+        assert_eq!(AutofixToolKind::parse(tool.as_str()), Ok(tool));
+    }
+    for &mode in BurndownMode::members() {
+        assert_eq!(BurndownMode::parse(mode.as_str()), Ok(mode));
+    }
+    for pre_caught in [false, true] {
+        for post_fp in [0u32, 1, 5] {
+            let verdict = check_backtest_verdict(pre_caught, post_fp);
+            assert_eq!(verdict.is_clean_catch(), check_clean_backtest_catch(pre_caught, post_fp));
+            assert_eq!(BacktestVerdict::classify(pre_caught, post_fp), verdict);
+        }
+    }
+
+    let footprint = MaintenanceFootprint {
+        spec_lines: FootprintLines::const_new::<8>(),
+        spec_bytes: FootprintBytes::const_new::<256>(),
+        pre_fix_runtime_ms: FootprintRuntimeMs::const_new::<120>(),
+        post_fix_runtime_ms: FootprintRuntimeMs::const_new::<80>(),
+        external_dependencies: CandidateDetectorKind::ClippyConfig.default_external_dependencies(),
+    };
+    assert_eq!(footprint.total_runtime_ms(), 200);
+
+    let commit = GitOid::try_new("e".repeat(40)).map_err(|e| format!("{e:?}"))?;
+    let rule_id =
+        RuleId::try_new(String::from("clippy:unwrap-used")).map_err(|e| format!("{e:?}"))?;
+    let (mut log, prop_id) = seed_proposed_rule_log(&commit, &rule_id)?;
+
+    assert_eq!(
+        evaluate_burndown_gate(&log, &rule_id, BurndownMode::Disabled, None),
+        BurndownGateStatus::Disabled
+    );
+    assert_eq!(
+        evaluate_burndown_gate(&log, &rule_id, BurndownMode::DraftBranch, Some("draft/unwrap")),
+        BurndownGateStatus::UnratifiedRule
+    );
+
+    let ruling_ev = make_event(
+        commit.clone(),
+        SignalSource::HumanRuling,
+        WorkStratum::L2,
+        ClaimStatus::Accepted,
+        CausalParents::try_new(vec![prop_id]).map_err(|e| format!("{e:?}"))?,
+        SignalBody::HumanRuling(HumanRulingPayload {
+            target_event: prop_id,
+            verdict: HumanVerdict::Accepted,
+            rationale: RationaleText::try_new(String::from("ratified"))
+                .map_err(|e| format!("{e:?}"))?,
+            trade_off: None,
+        }),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(ev_id(14, 1)?, ruling_ev).is_ok());
+
+    assert_eq!(
+        evaluate_burndown_gate(&log, &rule_id, BurndownMode::QueuePlanTask, None),
+        BurndownGateStatus::Permitted
+    );
+    for forbidden in ["main", "master", "HEAD", "refs/heads/main", "origin/main", "-bad", "a..b"] {
+        assert_ne!(classify_draft_branch_name(forbidden), DraftBranchSafety::SafeDraft);
+        assert_eq!(
+            evaluate_burndown_gate(&log, &rule_id, BurndownMode::DraftBranch, Some(forbidden)),
+            BurndownGateStatus::ProtectedBranchForbidden
+        );
+    }
+    assert_eq!(
+        evaluate_burndown_gate(&log, &rule_id, BurndownMode::DraftBranch, Some("draft/burndown")),
+        BurndownGateStatus::Permitted
+    );
+    assert_eq!(
+        check_burndown_gate(
+            BurndownMode::DraftBranch,
+            Some(ClaimStatus::Accepted),
+            DraftBranchSafety::SafeDraft,
+        ),
+        BurndownGateStatus::Permitted
+    );
+
+    let summary_text = format_backtest_summary_text(
+        CandidateDetectorKind::ClippyConfig,
+        &rule_id,
+        &commit,
+        true,
+        0,
+        footprint,
+    );
+    let backtest_ev = build_backtest_signal_event(BacktestEventParams {
+        fix_commit: commit,
+        detector_kind: CandidateDetectorKind::ClippyConfig,
+        rule_id,
+        stratum: WorkStratum::L2,
+        pre_fix_caught: true,
+        post_fix_false_positives: 0,
+        summary: SignalSummary::try_new(summary_text).map_err(|e| format!("{e:?}"))?,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::empty(),
+    });
+    assert_eq!(backtest_ev.format_version(), FormatVersion::V1);
+    assert_eq!(backtest_ev.status(), ClaimStatus::Observed);
+    assert!(log.admit(ev_id(15, 1)?, backtest_ev).is_ok());
     Ok(())
 }
