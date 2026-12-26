@@ -3,6 +3,10 @@
 //! In a file of its own, because the pool of orphans is one per process.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
 
 use core::str::FromStr as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

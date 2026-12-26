@@ -1,6 +1,10 @@
 //! The only stop handle of a threaded run isn't lost when nobody waits for the run any more.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
 
 use core::str::FromStr as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

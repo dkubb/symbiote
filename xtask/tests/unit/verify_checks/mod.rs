@@ -15,7 +15,6 @@ mod gherkin;
 mod glossary;
 mod import_resolver;
 mod json_schema;
-mod os_clock;
 mod plan_provenance;
 mod port_parity;
 mod provenance;
@@ -60,6 +59,9 @@ fn write_synthetic_docs_and_provenance(
             "  - `Revisit when:` replaced by compiler checks\n",
         ),
     )?;
+    let real_clippy = fs::read_to_string(real_repo.join(".cargo/clippy.toml"))
+        .map_err(|err| format!("read .cargo/clippy.toml: {err}"))?;
+    dir.write(".cargo/clippy.toml", &real_clippy)?;
     let real_deny = fs::read_to_string(real_repo.join(".cargo/deny.toml"))
         .map_err(|err| format!("read .cargo/deny.toml: {err}"))?;
     dir.write(".cargo/deny.toml", &real_deny)?;

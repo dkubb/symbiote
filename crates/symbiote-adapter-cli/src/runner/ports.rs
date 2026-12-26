@@ -659,7 +659,12 @@ pub(super) fn build_std_command_with_env<I>(
 where
     I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 {
-    configure_std_command(Command::new(spec.program.as_str()), spec, policy, parent_env)
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "StdProcessRunner is the designated OS Command::new composition root"
+    )]
+    let command = Command::new(spec.program.as_str());
+    configure_std_command(command, spec, policy, parent_env)
 }
 
 fn configure_std_command<I>(
@@ -741,6 +746,10 @@ pub(super) fn spawn_in_cgroup_leaf_with_env<F: CgroupV2Fs>(
     mut leaf: CgroupV2Leaf<F>,
     parent_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> io::Result<(Child, CgroupV2Leaf<F>)> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "cgroup v2 pre-exec launcher is the designated OS Command::new composition root"
+    )]
     let mut launcher = Command::new("/bin/sh");
     let _ = launcher
         .args(["-c", CGROUP_LAUNCH_SCRIPT, "symbiote-cgroup-launch"])

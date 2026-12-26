@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::domain::WorkStratum;
 
 use super::{
-    CARGO_DENY_RULE_DESCRIPTORS, ToolRuleDescriptor, WORKSPACE_LINT_DESCRIPTORS,
-    check_preferences_union_provenance, collect_preferences_union, format_preferences_union,
-    parse_args, parse_ast_grep_rule_preferences, parse_residual_preferences,
-    validate_cargo_deny_descriptors, validate_workspace_lint_descriptors,
+    CARGO_DENY_RULE_DESCRIPTORS, CLIPPY_DISALLOWED_METHOD_DESCRIPTORS, ToolRuleDescriptor,
+    WORKSPACE_LINT_DESCRIPTORS, check_preferences_union_provenance, collect_preferences_union,
+    format_preferences_union, parse_args, parse_ast_grep_rule_preferences,
+    parse_residual_preferences, validate_cargo_deny_descriptors,
+    validate_clippy_disallowed_method_descriptors, validate_workspace_lint_descriptors,
 };
 
 static PREF_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -156,6 +157,43 @@ fn rejects_invalid_or_mismatched_workspace_lint_and_deny_descriptors() -> Result
     let empty_rule = [ToolRuleDescriptor { rule: " ", ..one_lint[0] }];
     assert!(validate_workspace_lint_descriptors(&repo.path, &empty_rule).is_err());
 
+    // Clippy disallowed-methods missing / invalid / empty / string & table forms / parity.
+    assert!(validate_clippy_disallowed_method_descriptors(&repo.path, &empty_key).is_err());
+    assert!(
+        validate_clippy_disallowed_method_descriptors(
+            &repo.path,
+            CLIPPY_DISALLOWED_METHOD_DESCRIPTORS
+        )
+        .is_err()
+    );
+    repo.write(".cargo/clippy.toml", "bad = [toml\n")?;
+    assert!(
+        validate_clippy_disallowed_method_descriptors(
+            &repo.path,
+            CLIPPY_DISALLOWED_METHOD_DESCRIPTORS
+        )
+        .is_err()
+    );
+    repo.write(".cargo/clippy.toml", "allow-unwrap-in-tests = true\n")?;
+    validate_clippy_disallowed_method_descriptors(&repo.path, &[])?;
+    repo.write(
+        ".cargo/clippy.toml",
+        "disallowed-methods = [\"std::thread::sleep\", { path = \"std::time::Instant::now\", reason = \"use ClockPort\" }, { path = \"  \" }, 123]\n",
+    )?;
+    let clippy_pair = [
+        ToolRuleDescriptor { key: "std::thread::sleep", tool: "clippy", ..one_lint[0] },
+        ToolRuleDescriptor { key: "std::time::Instant::now", tool: "clippy", ..one_lint[0] },
+    ];
+    validate_clippy_disallowed_method_descriptors(&repo.path, &clippy_pair)?;
+    assert!(validate_clippy_disallowed_method_descriptors(&repo.path, &clippy_pair[..1]).is_err());
+    assert!(
+        validate_clippy_disallowed_method_descriptors(
+            &repo.path,
+            CLIPPY_DISALLOWED_METHOD_DESCRIPTORS
+        )
+        .is_err()
+    );
+
     // Cargo deny missing / invalid / stale / missing parity / empty-descriptor / partial-table branches.
     assert!(validate_cargo_deny_descriptors(&repo.path, &empty_key).is_err());
     assert!(validate_cargo_deny_descriptors(&repo.path, CARGO_DENY_RULE_DESCRIPTORS).is_err());
@@ -241,6 +279,12 @@ fn rejects_malformed_ast_grep_rules_and_residual_preferences() -> Result<(), Str
     repo.write(
         "Cargo.toml",
         &fs::read_to_string(live.join("Cargo.toml")).map_err(|e| e.to_string())?,
+    )?;
+    assert!(check_preferences_union_provenance(&repo.path).is_err());
+    assert!(collect_preferences_union(&repo.path).is_err());
+    repo.write(
+        ".cargo/clippy.toml",
+        &fs::read_to_string(live.join(".cargo/clippy.toml")).map_err(|e| e.to_string())?,
     )?;
     assert!(check_preferences_union_provenance(&repo.path).is_err());
     assert!(collect_preferences_union(&repo.path).is_err());

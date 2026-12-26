@@ -1,6 +1,10 @@
 //! An HTTP `Job` whose transport can't prove that its exchange stopped keeps its capacity.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
 
 use core::str::FromStr as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

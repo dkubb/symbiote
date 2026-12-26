@@ -1,6 +1,10 @@
 //! A threaded CLI run that has finished keeps its result when its cancel comes later.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
 
 use core::sync::atomic::AtomicBool;
 use std::sync::Arc;

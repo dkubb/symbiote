@@ -5,6 +5,11 @@
 //! With `SYMBIOTE_DST_RECEIPT_DIR` set, each passing track writes a receipt that
 //! states the window it ran, and `cargo xtask dst` refuses a run without them.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
+
 use crate::log_creation::run_log_creation_chaos;
 use std::fmt::Debug;
 use std::num::{NonZeroU8, NonZeroU32};

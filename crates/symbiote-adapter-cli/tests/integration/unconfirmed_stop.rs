@@ -1,6 +1,10 @@
 //! A CLI `Job` whose runner can't prove that its process stopped keeps its capacity.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
 
 use core::sync::atomic::AtomicBool;
 use std::path::PathBuf;

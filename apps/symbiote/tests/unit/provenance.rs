@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
+
 use core::str::FromStr as _;
 use std::collections::BTreeMap;
 use std::fs;

@@ -3,9 +3,10 @@
 //!
 //! Operationalizes `True Preferences = Union(Deterministic Tools U Residual Prose)`:
 //! every deterministic rule (`xtask verify`, workspace `rustc`/Clippy lints,
-//! `.cargo/deny.toml`, and `rules/ast-grep/primitive-obsession.yml`) carries
-//! plain-language prose metadata alongside residual prose in `spec/PREFERENCES.md`,
-//! grouped by [`WorkStratum`].
+//! `.cargo/clippy.toml` `disallowed-methods`, `.cargo/deny.toml`, and
+//! `rules/ast-grep/primitive-obsession.yml`) carries plain-language prose
+//! metadata alongside residual prose in `spec/PREFERENCES.md`, grouped by
+//! [`WorkStratum`].
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -179,6 +180,16 @@ pub(crate) const WORKSPACE_LINT_DESCRIPTORS: &[ToolRuleDescriptor] = &[
         revisit_when: "clippy::allow_attributes is denied workspace-wide with zero exemptions",
     },
     ToolRuleDescriptor {
+        key: "clippy::disallowed_methods",
+        tool: "clippy",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Deny every method listed under `disallowed-methods` in `.cargo/clippy.toml` across all workspace crates.",
+        distinction: "Enforces type-resolved OS clock, thread sleep, and process-execution bans at compile time instead of bespoke AST scanners.",
+        origin_task: "T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID",
+        enforcement_owner: "Cargo.toml [workspace.lints.clippy] disallowed_methods = deny + .cargo/clippy.toml (active)",
+        revisit_when: "Clippy replaces disallowed-methods configuration with a different mechanism",
+    },
+    ToolRuleDescriptor {
         key: "clippy::unwrap_used",
         tool: "clippy",
         stratum: WorkStratum::L1ConcreteExecutionAndTriage,
@@ -237,6 +248,80 @@ pub(crate) const WORKSPACE_LINT_DESCRIPTORS: &[ToolRuleDescriptor] = &[
         origin_task: "T-PETRI (vs-next baseline)",
         enforcement_owner: "Cargo.toml [workspace.lints.clippy] unreachable = deny (active)",
         revisit_when: "never — impossible branches must be eliminated by representation",
+    },
+];
+
+/// 1:1 prose descriptors for `disallowed-methods` in `.cargo/clippy.toml`.
+pub(crate) const CLIPPY_DISALLOWED_METHOD_DESCRIPTORS: &[ToolRuleDescriptor] = &[
+    ToolRuleDescriptor {
+        key: "std::time::Instant::now",
+        tool: "clippy",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Forbid direct `std::time::Instant::now` calls outside the `SystemClock` composition root in `crates/symbiote-runtime/src/clock.rs`.",
+        distinction: "Ensures monotonic timeouts and elapsed-time measurements remain deterministic under DST via injected `ClockPort`.",
+        origin_task: "T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT (migrated to clippy.toml in T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID)",
+        enforcement_owner: ".cargo/clippy.toml disallowed-methods via cargo xtask lint (active)",
+        revisit_when: "Rust or WASI capability sandboxing prevents ambient monotonic clock access at compile time",
+    },
+    ToolRuleDescriptor {
+        key: "std::time::SystemTime::now",
+        tool: "clippy",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Forbid direct `std::time::SystemTime::now` calls outside the `SystemClock` composition root in `crates/symbiote-runtime/src/clock.rs`.",
+        distinction: "Prevents non-deterministic wall-clock reads from bypassing injected `ClockPort` under DST.",
+        origin_task: "T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT (migrated to clippy.toml in T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID)",
+        enforcement_owner: ".cargo/clippy.toml disallowed-methods via cargo xtask lint (active)",
+        revisit_when: "Rust or WASI capability sandboxing prevents ambient wall-clock access at compile time",
+    },
+    ToolRuleDescriptor {
+        key: "std::thread::sleep",
+        tool: "clippy",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Forbid direct `std::thread::sleep` calls outside the `SystemClock` composition root in `crates/symbiote-runtime/src/clock.rs`.",
+        distinction: "Prevents hidden real-time thread sleeps from stalling tests or breaking virtual-time progression under DST.",
+        origin_task: "T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT (migrated to clippy.toml in T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID)",
+        enforcement_owner: ".cargo/clippy.toml disallowed-methods via cargo xtask lint (active)",
+        revisit_when: "Rust or WASI capability sandboxing prevents ambient thread sleeps at compile time",
+    },
+    ToolRuleDescriptor {
+        key: "std::process::Command::new",
+        tool: "clippy",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Forbid direct `std::process::Command::new` outside the `symbiote-adapter-cli` bounded helper runner and `StdProcessRunner` composition roots.",
+        distinction: "Prevents ad-hoc OS subprocess spawning (such as raw `/bin/kill` or `/bin/ps` calls) from bypassing environment isolation, timeouts, and containment.",
+        origin_task: "T-BUG-BOUNDED-CLI-PROCESS-HELPERS (migrated to clippy.toml in T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID)",
+        enforcement_owner: ".cargo/clippy.toml disallowed-methods via cargo xtask lint (active)",
+        revisit_when: "Rust or WASI capability sandboxing prevents ambient process creation at compile time",
+    },
+    ToolRuleDescriptor {
+        key: "std::process::Command::output",
+        tool: "clippy",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Forbid unbounded `std::process::Command::output` calls in production crates and apps.",
+        distinction: "Prevents hung child processes or unbounded stdout/stderr reads from wedging or OOM-ing the harness.",
+        origin_task: "T-BUG-BOUNDED-CLI-PROCESS-HELPERS (migrated to clippy.toml in T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID)",
+        enforcement_owner: ".cargo/clippy.toml disallowed-methods via cargo xtask lint (active)",
+        revisit_when: "Rust std::process adds mandatory bounded timeout and output-cap APIs",
+    },
+    ToolRuleDescriptor {
+        key: "std::process::Command::status",
+        tool: "clippy",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Forbid unbounded `std::process::Command::status` calls in production crates and apps.",
+        distinction: "Prevents hung external helper processes from blocking the harness indefinitely without a `ClockPort` deadline.",
+        origin_task: "T-BUG-BOUNDED-CLI-PROCESS-HELPERS (migrated to clippy.toml in T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID)",
+        enforcement_owner: ".cargo/clippy.toml disallowed-methods via cargo xtask lint (active)",
+        revisit_when: "Rust std::process adds mandatory bounded timeout APIs",
+    },
+    ToolRuleDescriptor {
+        key: "std::process::Child::wait_with_output",
+        tool: "clippy",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Forbid unbounded `std::process::Child::wait_with_output` calls in production crates and apps.",
+        distinction: "Prevents hung child processes or unbounded pipe reads from wedging or exhausting memory.",
+        origin_task: "T-BUG-BOUNDED-CLI-PROCESS-HELPERS (migrated to clippy.toml in T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID)",
+        enforcement_owner: ".cargo/clippy.toml disallowed-methods via cargo xtask lint (active)",
+        revisit_when: "Rust std::process adds mandatory bounded timeout and output-cap APIs",
     },
 ];
 
@@ -332,10 +417,11 @@ pub(crate) fn parse_args(extra_args: &[String]) -> Result<Option<WorkStratum>, S
 }
 
 /// Mechanical `cargo xtask verify` check verifying 1:1 readable prose metadata
-/// across workspace lints, `.cargo/deny.toml`, `ast-grep` rules, and
-/// `spec/PREFERENCES.md` strata.
+/// across workspace lints, `.cargo/clippy.toml` `disallowed-methods`,
+/// `.cargo/deny.toml`, `ast-grep` rules, and `spec/PREFERENCES.md` strata.
 pub(crate) fn check_preferences_union_provenance(repo_root: &Path) -> Result<(), String> {
     validate_workspace_lint_descriptors(repo_root, WORKSPACE_LINT_DESCRIPTORS)?;
+    validate_clippy_disallowed_method_descriptors(repo_root, CLIPPY_DISALLOWED_METHOD_DESCRIPTORS)?;
     validate_cargo_deny_descriptors(repo_root, CARGO_DENY_RULE_DESCRIPTORS)?;
     drop(parse_ast_grep_rule_preferences(repo_root)?);
     drop(parse_residual_preferences(repo_root)?);
@@ -347,6 +433,7 @@ pub(crate) fn collect_preferences_union(
     repo_root: &Path,
 ) -> Result<Vec<PreferenceUnionEntry>, String> {
     validate_workspace_lint_descriptors(repo_root, WORKSPACE_LINT_DESCRIPTORS)?;
+    validate_clippy_disallowed_method_descriptors(repo_root, CLIPPY_DISALLOWED_METHOD_DESCRIPTORS)?;
     validate_cargo_deny_descriptors(repo_root, CARGO_DENY_RULE_DESCRIPTORS)?;
     let ast_grep_entries = parse_ast_grep_rule_preferences(repo_root)?;
     let residual_entries = parse_residual_preferences(repo_root)?;
@@ -355,7 +442,11 @@ pub(crate) fn collect_preferences_union(
     for desc in crate::TOP_LEVEL_VERIFY_CHECK_DESCRIPTORS.iter().chain(VERIFY_CHECK_DESCRIPTORS) {
         entries.push(from_verify_descriptor(desc));
     }
-    for desc in WORKSPACE_LINT_DESCRIPTORS.iter().chain(CARGO_DENY_RULE_DESCRIPTORS) {
+    for desc in WORKSPACE_LINT_DESCRIPTORS
+        .iter()
+        .chain(CLIPPY_DISALLOWED_METHOD_DESCRIPTORS)
+        .chain(CARGO_DENY_RULE_DESCRIPTORS)
+    {
         entries.push(from_tool_descriptor(desc));
     }
     entries.extend(ast_grep_entries);
@@ -444,6 +535,40 @@ pub(crate) fn validate_workspace_lint_descriptors(
     }
 
     ensure_exact_key_parity("WORKSPACE_LINT_DESCRIPTORS", &manifest_path, &declared, &actual)
+}
+
+pub(crate) fn validate_clippy_disallowed_method_descriptors(
+    repo_root: &Path,
+    descriptors: &[ToolRuleDescriptor],
+) -> Result<(), String> {
+    let declared =
+        validate_tool_descriptor_fields("CLIPPY_DISALLOWED_METHOD_DESCRIPTORS", descriptors)?;
+    let clippy_path = repo_root.join(".cargo/clippy.toml");
+    let raw = fs::read_to_string(&clippy_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", clippy_path.display()))?;
+    let parsed: toml::Value = toml::from_str(&raw)
+        .map_err(|err| format!("failed to parse `{}`: {err}", clippy_path.display()))?;
+
+    let mut actual = BTreeSet::new();
+    if let Some(entries) = parsed.get("disallowed-methods").and_then(toml::Value::as_array) {
+        for item in entries {
+            let path = item
+                .as_str()
+                .or_else(|| item.get("path").and_then(toml::Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(path) = path {
+                actual.insert(path.to_owned());
+            }
+        }
+    }
+
+    ensure_exact_key_parity(
+        "CLIPPY_DISALLOWED_METHOD_DESCRIPTORS",
+        &clippy_path,
+        &declared,
+        &actual,
+    )
 }
 
 pub(crate) fn validate_cargo_deny_descriptors(

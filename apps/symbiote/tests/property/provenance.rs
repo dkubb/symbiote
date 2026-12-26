@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
+)]
+
 use proptest::prelude::*;
 use serde_json::json;
 use symbiote_kernel::{JobId, SessionId};

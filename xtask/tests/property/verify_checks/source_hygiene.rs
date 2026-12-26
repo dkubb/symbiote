@@ -7,8 +7,7 @@ use proptest::prelude::*;
 use super::{
     check_no_load_snapshot_unwrap_or_default, check_no_oracle_fingerprint_sort,
     check_no_oracle_fingerprint_sort_in_source, check_no_personal_paths,
-    check_no_unbounded_process_helpers, find_load_snapshot_unwrap_or_default,
-    find_personal_path_in_line, find_unbounded_process_helper,
+    find_load_snapshot_unwrap_or_default, find_personal_path_in_line,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -157,47 +156,6 @@ proptest! {
         let syntax_err = check_no_oracle_fingerprint_sort_in_source("impl StateFingerprint {").is_err();
         prop_assert!(syntax_err);
     }
-
-    #[test]
-    fn unbounded_process_helper_detector_catches_forbidden_calls_and_allows_bounded(
-        var in "v_[a-z]{3,7}",
-        kind in 0u8..5,
-    ) {
-        let bad_stmt = match kind {
-            0 => "std::process::Command::new(\"/bin/kill\").spawn()",
-            1 => "Command::new(\"/bin/ps\").spawn()",
-            2 => "cmd.output()",
-            3 => "child.wait_with_output()",
-            _ => "Command::new(\"/bin/sh\").arg(\"-c\").status()",
-        };
-        let bad_src = format!("fn {var}() {{ let _ = {bad_stmt}; other(); x.y(); }}\n");
-        let found = find_unbounded_process_helper(&bad_src);
-        let is_some = matches!(found, Ok(Some((_, 1))));
-        prop_assert!(is_some);
-
-        let safe_src = format!(
-            "fn {var}(program: &str, task: &T, cb: fn(), fns: &[fn()]) {{\n\
-                cb();\n\
-                (cb)();\n\
-                fns[0]();\n\
-                let _ = single_call();\n\
-                let _ = Other::new(\"/bin/kill\");\n\
-                let _ = Command::other(\"/bin/kill\");\n\
-                let _ = Command::new();\n\
-                let _ = Command::new(123);\n\
-                let _ = task.status();\n\
-                let _ = task.status(1);\n\
-                let _ = task.output(1);\n\
-                let _ = task.wait_with_output(1);\n\
-                let _ = Command::new(\"/bin/echo\").spawn();\n\
-                let _ = Command::new(program).env_clear().spawn();\n\
-            }}\n"
-        );
-        prop_assert_eq!(find_unbounded_process_helper(&safe_src), Ok(None));
-
-        let syntax_err = find_unbounded_process_helper(&format!("fn {var}(")).is_err();
-        prop_assert!(syntax_err);
-    }
 }
 
 proptest! {
@@ -212,11 +170,7 @@ proptest! {
         dir.write(&format!("crates/{name}/src/lib.rs"), "pub fn ok() {}\n")?;
         dir.write(
             &format!("crates/{name}/src/README.md"),
-            "Command::new(\"/bin/kill\").output()\n",
-        )?;
-        dir.write(
-            &format!("crates/{name}/tests/t.rs"),
-            "fn t() { let _ = Command::new(\"/bin/sh\").output(); }\n",
+            "s.load_snapshot().unwrap_or_default()\n",
         )?;
         dir.write("apps/cli/src/main.rs", "fn main() {}\n")?;
         dir.write("spec/demo.feature", "Feature: Demo\n")?;
@@ -229,7 +183,6 @@ proptest! {
         prop_assert_eq!(check_no_personal_paths(&dir.path), Ok(()));
         prop_assert_eq!(check_no_load_snapshot_unwrap_or_default(&dir.path), Ok(()));
         prop_assert_eq!(check_no_oracle_fingerprint_sort(&dir.path), Ok(()));
-        prop_assert_eq!(check_no_unbounded_process_helpers(&dir.path), Ok(()));
 
         let targets = [
             format!("crates/{name}/src/lib.rs"),
@@ -245,11 +198,10 @@ proptest! {
 
         dir.write(
             "apps/cli/src/main.rs",
-            "fn bad(s: &S) { let _ = s.load_snapshot().unwrap_or_default(); let _ = Command::new(\"/bin/ps\").spawn(); }\n",
+            "fn bad(s: &S) { let _ = s.load_snapshot().unwrap_or_default(); }\n",
         )?;
         let snap_err = check_no_load_snapshot_unwrap_or_default(&dir.path).is_err();
-        let proc_err = check_no_unbounded_process_helpers(&dir.path).is_err();
-        prop_assert!(snap_err && proc_err);
+        prop_assert!(snap_err);
 
         dir.write(
             "crates/symbiote-sim/src/oracle.rs",
@@ -261,21 +213,18 @@ proptest! {
         let broken = PropTempDir::new("broken")?;
         broken.write(&format!("crates/{name}/src/lib.rs"), "fn broken(\n")?;
         let snap_parse = check_no_load_snapshot_unwrap_or_default(&broken.path).is_err();
-        let proc_parse = check_no_unbounded_process_helpers(&broken.path).is_err();
         let oracle_missing = check_no_oracle_fingerprint_sort(&broken.path).is_err();
-        prop_assert!(snap_parse && proc_parse && oracle_missing);
+        prop_assert!(snap_parse && oracle_missing);
 
         broken.write_bytes(&format!("crates/{name}/src/lib.rs"), &[0xff])?;
         let p_utf8 = check_no_personal_paths(&broken.path).is_err();
         let s_utf8 = check_no_load_snapshot_unwrap_or_default(&broken.path).is_err();
-        let u_utf8 = check_no_unbounded_process_helpers(&broken.path).is_err();
-        prop_assert!(p_utf8 && s_utf8 && u_utf8);
+        prop_assert!(p_utf8 && s_utf8);
 
         let file_root = PropTempDir::new("file-root")?;
         file_root.write("crates", "not a dir")?;
         let p_io = check_no_personal_paths(&file_root.path).is_err();
         let s_io = check_no_load_snapshot_unwrap_or_default(&file_root.path).is_err();
-        let u_io = check_no_unbounded_process_helpers(&file_root.path).is_err();
-        prop_assert!(p_io && s_io && u_io);
+        prop_assert!(p_io && s_io);
     }
 }
