@@ -1,19 +1,24 @@
 //! Opt-in deep DST sweep runner (`cargo xtask dst`).
 //!
-//! Runs `symbiote-sim` under an isolated release-like verification profile
-//! (`target/dst-sweep`, `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`,
+//! Runs `symbiote-sim` and `symbiote` (`app_dst`) under an isolated release-like
+//! verification profile (`target/dst-sweep`,
+//! `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`,
 //! `CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true`) with Verus-bounded seed,
 //! trial, profile, and filter controls so deeper simulation sweeps run at
 //! optimized speed with all debug and overflow assertions active without
 //! invalidating the main Cargo build cache.
 //!
-//! The seed-window tracks write one receipt each. A run that cannot prove that
-//! every track ran the requested window fails, so an ignored window cannot pass.
+//! The seed-window tracks write one receipt each containing the proven window
+//! and measured elapsed milliseconds. A run that cannot prove that every track
+//! ran the requested window fails, so an ignored window cannot pass. Passing
+//! runs report per-track throughput slowest first so slow tracks cannot starve
+//! fast ones unnoticed.
 //!
 //! This command is strictly opt-in / scheduled and is NEVER wired into
 //! `cargo xtask ci`.
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
@@ -28,12 +33,20 @@ use crate::domain::{
 /// from the main workspace Cargo build cache.
 pub(crate) const ISOLATED_TARGET_SUBDIR: &str = "dst-sweep";
 
-/// Fixed Cargo package providing the DST oracle and chaos tracks.
+/// Fixed Cargo package providing the core simulator DST oracle and chaos tracks.
 pub(crate) const DST_TEST_PACKAGE: &str = "symbiote-sim";
 
-/// Seed-window tracks in `sim_scenarios/seed_window.rs`. A run must have a receipt from
-/// each, so a track that is added or removed on one side only fails the run.
+/// Fixed Cargo package providing the in-process application DST tracks.
+pub(crate) const DST_APP_PACKAGE: &str = "symbiote";
+
+/// Fixed integration test target inside [`DST_APP_PACKAGE`] providing app DST tracks.
+pub(crate) const DST_APP_TEST_TARGET: &str = "app_dst";
+
+/// Seed-window tracks in `sim_scenarios/seed_window.rs` and `apps/symbiote/tests/integration/app_dst.rs`.
+/// A run must have a receipt from each, so a track that is added or removed on one side only fails the run.
 pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
+    "app_crash_and_resume",
+    "app_power_loss",
     "atlas_routing",
     "atlas_routing_contract",
     "atlas_worlds",
@@ -142,7 +155,34 @@ fn run_with_program(
     writeln!(out, "dst: {summary}").map_err(|err| format!("failed to write dst summary: {err}"))
 }
 
-/// Check that the seed-window tracks ran the window in `config`, and describe the proof.
+fn parse_receipt_elapsed_ms(receipt: &str, expected_window: &str) -> Option<u64> {
+    let rest = receipt.trim_end().strip_prefix(expected_window)?;
+    let raw_ms = rest.strip_prefix(" elapsed_ms=")?;
+    raw_ms.parse::<u64>().ok()
+}
+
+fn format_track_throughput(track: &str, seeds: u32, elapsed_ms: u64) -> String {
+    let denom_ms = u128::from(elapsed_ms.max(1));
+    let tenths = (u128::from(seeds) * 10_000) / denom_ms;
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    let prefix = if elapsed_ms == 0 { ">=" } else { "" };
+    format!("  {track}: {seeds} seeds in {elapsed_ms}ms ({prefix}{whole}.{frac} seeds/s)")
+}
+
+fn format_throughput_report(ran: &BTreeMap<&str, u64>, seeds: u32) -> String {
+    let mut rows: Vec<(&str, u64)> = ran.iter().map(|(&track, &ms)| (track, ms)).collect();
+    rows.sort_by_key(|&(track, ms)| (Reverse(ms), track));
+    let mut lines = Vec::with_capacity(1 + rows.len());
+    lines.push("dst: throughput (slowest first):".to_owned());
+    for (track, elapsed_ms) in rows {
+        lines.push(format_track_throughput(track, seeds, elapsed_ms));
+    }
+    lines.join("\n")
+}
+
+/// Check that the seed-window tracks ran the window in `config`, and describe
+/// the proof alongside per-track throughput.
 ///
 /// Without `--filter`, every track must have run. With `--filter`, at least one must
 /// have run if the command line names a window.
@@ -156,29 +196,34 @@ fn check_receipts(dir: &Path, config: &DstSweepConfig) -> Result<String, String>
         config.seeds.as_u32(),
         config.trials.as_u8()
     );
-    let mut ran = BTreeSet::new();
+    let mut ran: BTreeMap<&str, u64> = BTreeMap::new();
     for path in entries.iter().map(fs::DirEntry::path) {
         let receipt = fs::read_to_string(&path)
             .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
-        let track = SEED_WINDOW_TRACKS
+        let (track, elapsed_ms) = SEED_WINDOW_TRACKS
             .iter()
             .copied()
             .find(|track| path.file_name() == Some(OsStr::new(&format!("{track}.receipt"))))
-            .filter(|_| receipt.trim_end() == window)
+            .and_then(|track| parse_receipt_elapsed_ms(&receipt, &window).map(|ms| (track, ms)))
             .ok_or_else(|| {
                 format!("`{}` does not prove `{window}`: `{receipt}`", path.display())
             })?;
-        let _ = ran.insert(track);
+        let _ = ran.insert(track, elapsed_ms);
     }
     let missing: Vec<&str> =
-        SEED_WINDOW_TRACKS.iter().copied().filter(|track| !ran.contains(track)).collect();
+        SEED_WINDOW_TRACKS.iter().copied().filter(|track| !ran.contains_key(track)).collect();
     if missing.is_empty() {
-        return Ok(format!("all {} seed-window tracks ran {window}", ran.len()));
+        let throughput = format_throughput_report(&ran, config.seeds.as_u32());
+        return Ok(format!("all {} seed-window tracks ran {window}\n{throughput}", ran.len()));
     }
     match (&config.filter, ran.is_empty()) {
         (Some(_), false) => {
-            let names: Vec<&str> = ran.into_iter().collect();
-            Ok(format!("only these seed-window tracks ran {window}: {}", names.join(", ")))
+            let names: Vec<&str> = ran.keys().copied().collect();
+            let throughput = format_throughput_report(&ran, config.seeds.as_u32());
+            Ok(format!(
+                "only these seed-window tracks ran {window}: {}\n{throughput}",
+                names.join(", ")
+            ))
         }
         (Some(_), _) if !config.window_requested => {
             Ok("the filter selected no seed-window track, so no seed window ran".to_owned())
@@ -306,22 +351,29 @@ fn build_dst_command_spec(
     config: &DstSweepConfig,
     extra_envs: &[(OsString, OsString)],
 ) -> CommandSpec {
+    let base_filter = format!(
+        "package(={DST_TEST_PACKAGE}) | (package(={DST_APP_PACKAGE}) & binary(={DST_APP_TEST_TARGET}))"
+    );
+    let effective_filter = match &config.filter {
+        Some(expr) => format!("({base_filter}) & ({})", expr.as_str()),
+        None => base_filter,
+    };
     let mut args = vec![
         OsString::from("nextest"),
         OsString::from("run"),
         OsString::from("-p"),
         OsString::from(DST_TEST_PACKAGE),
+        OsString::from("-p"),
+        OsString::from(DST_APP_PACKAGE),
         OsString::from("--release"),
         OsString::from("--profile"),
         OsString::from("dst"),
+        OsString::from("-E"),
+        OsString::from(effective_filter),
     ];
     if config.profile.runs_ignored() {
         args.push(OsString::from("--run-ignored"));
         args.push(OsString::from("all"));
-    }
-    if let Some(expr) = &config.filter {
-        args.push(OsString::from("-E"));
-        args.push(OsString::from(expr.as_str()));
     }
 
     let mut envs = vec![

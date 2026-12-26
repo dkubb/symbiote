@@ -138,12 +138,14 @@ or specialized mirror, bridged to runtime code via tests and DST).
     seed windows stay fast and bounded under `.config/nextest.toml`, while
     deeper multi-seed sweeps remain opt-in (`#[ignore]` / `cargo xtask dst`).
 - **Seed windows:** `cargo xtask dst --start-seed <S> --seeds <N> --trials <T>`
-    runs each `seed_window` track in `sim_scenarios` over seeds `S..S+N`. Each
-    track that passes writes a receipt, and the command fails if a track has no
-    receipt for that window. A failed track prints a `DST-FAILURE` line for each
-    of its first eight failed seeds, with the command that replays the seed and
-    whether the seed fails again when it runs alone. The app tracks in
-    `app_dst.rs` still use fixed seeds: planned (`T-ADD-DST-APP-SEED-WINDOWS`).
+    runs each `seed_window` track in `symbiote-sim` (`sim_scenarios`) and
+    `symbiote` (`app_dst`) over seeds `S..S+N`. Each track that passes writes a
+    receipt recording the window and elapsed duration in milliseconds, and the
+    command fails if any track has no matching receipt for that window. Passing
+    runs report per-track throughput slowest first so slow tracks do not starve
+    fast ones unnoticed. A failed track prints a `DST-FAILURE` line for each of
+    its first eight failed seeds, with the command that replays the seed and
+    whether the seed fails again when it runs alone.
 - **CI pinning:** GitHub Actions installs pinned `cargo-nextest@0.9.152` and
     runs with `NEXTEST_PROFILE=ci`.
 

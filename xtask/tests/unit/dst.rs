@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    DEFAULT_START_SEED, DST_TEST_PACKAGE, DstSweepConfig, ISOLATED_TARGET_SUBDIR,
-    SEED_WINDOW_TRACKS, build_dst_command_spec, format_command_spec, parse_args, run,
-    run_with_program,
+    DEFAULT_START_SEED, DST_APP_PACKAGE, DST_APP_TEST_TARGET, DST_TEST_PACKAGE, DstSweepConfig,
+    ISOLATED_TARGET_SUBDIR, SEED_WINDOW_TRACKS, build_dst_command_spec, format_command_spec,
+    parse_args, run, run_with_program,
 };
 use crate::domain::{DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile};
 
@@ -169,6 +169,9 @@ fn rejects_missing_duplicate_invalid_and_unsupported_arguments() {
 fn builds_isolated_dst_verification_profile_command_spec() -> Result<(), String> {
     let isolated_dir = Path::new("/repo/target").join(ISOLATED_TARGET_SUBDIR);
     let receipts = Path::new("/repo/receipts");
+    let base_filter = format!(
+        "package(={DST_TEST_PACKAGE}) | (package(={DST_APP_PACKAGE}) & binary(={DST_APP_TEST_TARGET}))"
+    );
 
     let bounded_cfg = parse_args(&[s("--profile=bounded")])?;
     let bounded_spec =
@@ -180,9 +183,13 @@ fn builds_isolated_dst_verification_profile_command_spec() -> Result<(), String>
             OsString::from("run"),
             OsString::from("-p"),
             OsString::from(DST_TEST_PACKAGE),
+            OsString::from("-p"),
+            OsString::from(DST_APP_PACKAGE),
             OsString::from("--release"),
             OsString::from("--profile"),
             OsString::from("dst"),
+            OsString::from("-E"),
+            OsString::from(&base_filter),
         ]
     );
     assert!(
@@ -211,15 +218,15 @@ fn builds_isolated_dst_verification_profile_command_spec() -> Result<(), String>
     assert!(deep_spec.args.contains(&OsString::from("--run-ignored")));
     assert!(deep_spec.args.contains(&OsString::from("all")));
     assert!(deep_spec.args.contains(&OsString::from("-E")));
-    assert!(deep_spec.args.contains(&OsString::from("test(sim_23)")));
+    assert!(deep_spec.args.contains(&OsString::from(format!("({base_filter}) & (test(sim_23))"))));
     assert!(deep_spec.envs.contains(&(OsString::from("EXTRA_KEY"), OsString::from("extra_val"))));
 
     let formatted = format_command_spec(&deep_spec);
     assert!(
-        formatted.contains(
-            "cargo nextest run -p symbiote-sim --release --profile dst --run-ignored all"
-        )
+        formatted
+            .contains("cargo nextest run -p symbiote-sim -p symbiote --release --profile dst -E")
     );
+    assert!(formatted.contains("--run-ignored all"));
     Ok(())
 }
 
@@ -310,14 +317,21 @@ fn runs_dry_run_and_propagates_write_spawn_and_exit_errors() -> Result<(), Strin
 }
 
 /// Write a stand-in for Cargo. `sh nextest run ...` runs this file, which writes a
-/// receipt for each track in `$RAN`, with the window in `$WINDOW` if it is set.
+/// receipt for each entry in `$RAN` (`track` or `track=ms`), with `$RAW_RECEIPT`
+/// overriding the whole line when set.
 fn write_fake_nextest(dir: &Path) -> io::Result<()> {
     fs::write(
         dir.join("nextest"),
-        r#"for track in $RAN; do
+        r#"for item in $RAN; do
+    track=${item%%=*}
+    if [ "$track" = "$item" ]; then
+        ms=${ELAPSED_MS:-1000}
+    else
+        ms=${item#*=}
+    fi
     seeds="start_seed=$SYMBIOTE_DST_START_SEED seeds=$SYMBIOTE_DST_SEED_COUNT"
-    echo "${WINDOW:-$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS}" \
-        > "$SYMBIOTE_DST_RECEIPT_DIR/$track.receipt"
+    default="$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS elapsed_ms=$ms"
+    echo "${RAW_RECEIPT:-$default}" > "$SYMBIOTE_DST_RECEIPT_DIR/$track.receipt"
 done
 [ -z "$EXTRA_ENTRY" ] || mkdir "$SYMBIOTE_DST_RECEIPT_DIR/directory"
 [ -z "$NO_DIR" ] || rm -r "$SYMBIOTE_DST_RECEIPT_DIR"
@@ -340,44 +354,90 @@ fn run_fake_nextest(
 type ReceiptCase<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
 
 #[test]
-fn a_run_passes_only_with_proof_of_the_requested_window() -> Result<(), String> {
+fn a_run_passes_only_with_proof_of_the_requested_window_and_reports_throughput()
+-> Result<(), String> {
     let temp = TempDir::new("receipts")?;
     write_fake_nextest(&temp.path).map_err(|e| e.to_string())?;
     let window = ["--start-seed=5000", "--seeds=25", "--trials=8"];
     let filtered = ["--start-seed=5000", "--seeds=25", "--trials=8", "--filter=test(x)"];
 
+    assert!(SEED_WINDOW_TRACKS.contains(&"app_crash_and_resume"));
+    assert!(SEED_WINDOW_TRACKS.contains(&"app_power_loss"));
+
     let every = SEED_WINDOW_TRACKS.join(" ");
     let all_but_one = SEED_WINDOW_TRACKS[1..].join(" ");
-    let passing: [ReceiptCase<'_>; 3] = [
-        (
-            &window,
-            &[("RAN", &every)],
-            "dst: all 32 seed-window tracks ran start_seed=5000 seeds=25 trials=8\n",
-        ),
-        (
-            &filtered,
-            &[("RAN", "power_loss env_policy")],
-            "tracks ran start_seed=5000 seeds=25 trials=8: env_policy, power_loss\n",
-        ),
-        (&["--filter=test(x)"], &[("RAN", "")], "so no seed window ran\n"),
-    ];
-    for (args, envs, expected) in passing {
-        let mut out = Vec::new();
-        run_fake_nextest(&temp.path, args, envs, &mut out)?;
-        let text = String::from_utf8(out).map_err(|e| e.to_string())?;
-        assert!(text.ends_with(expected), "{args:?}: {text}");
-    }
 
-    let failing: [ReceiptCase<'_>; 10] = [
+    // All 34 tracks pass and report throughput.
+    let mut all_out = Vec::new();
+    run_fake_nextest(
+        &temp.path,
+        &window,
+        &[("RAN", &every), ("ELAPSED_MS", "2500")],
+        &mut all_out,
+    )?;
+    let all_text = String::from_utf8(all_out).map_err(|e| e.to_string())?;
+    assert!(
+        all_text.contains(
+            "dst: all 34 seed-window tracks ran start_seed=5000 seeds=25 trials=8\ndst: throughput (slowest first):\n"
+        ),
+        "{all_text}"
+    );
+    assert!(all_text.contains("  app_crash_and_resume: 25 seeds in 2500ms (10.0 seeds/s)\n"));
+    assert!(all_text.contains("  app_power_loss: 25 seeds in 2500ms (10.0 seeds/s)\n"));
+
+    // Filtered run orders throughput slowest first, breaks equal ties alphabetically, and
+    // formats 0ms honestly as `>=`.
+    let mut filt_out = Vec::new();
+    run_fake_nextest(
+        &temp.path,
+        &filtered,
+        &[("RAN", "power_loss=500 app_power_loss=2500 env_policy=500 app_crash_and_resume=0")],
+        &mut filt_out,
+    )?;
+    let filt_text = String::from_utf8(filt_out).map_err(|e| e.to_string())?;
+    let expected_filtered = concat!(
+        "dst: only these seed-window tracks ran start_seed=5000 seeds=25 trials=8: ",
+        "app_crash_and_resume, app_power_loss, env_policy, power_loss\n",
+        "dst: throughput (slowest first):\n",
+        "  app_power_loss: 25 seeds in 2500ms (10.0 seeds/s)\n",
+        "  env_policy: 25 seeds in 500ms (50.0 seeds/s)\n",
+        "  power_loss: 25 seeds in 500ms (50.0 seeds/s)\n",
+        "  app_crash_and_resume: 25 seeds in 0ms (>=25000.0 seeds/s)\n",
+    );
+    assert!(filt_text.ends_with(expected_filtered), "got:\n{filt_text}");
+
+    // Filter with no window and no seed-window tracks passes without throughput section.
+    let mut no_window_out = Vec::new();
+    run_fake_nextest(&temp.path, &["--filter=test(x)"], &[("RAN", "")], &mut no_window_out)?;
+    let no_window_text = String::from_utf8(no_window_out).map_err(|e| e.to_string())?;
+    assert!(no_window_text.ends_with("so no seed window ran\n"), "{no_window_text}");
+
+    let failing: [ReceiptCase<'_>; 12] = [
         (&window, &[("RAN", "")], "tracks did not run"),
         (&filtered, &[("RAN", "")], "tracks did not run"),
         (&["--trials=8", "--filter=test(x)"], &[("RAN", "")], "tracks did not run"),
         (&["--seeds=25", "--filter=test(x)"], &[("RAN", "")], "tracks did not run"),
         (&[], &[("RAN", "")], "tracks did not run"),
-        (&window, &[("RAN", &all_but_one)], "seeds=25 trials=8: atlas_routing"),
+        (&window, &[("RAN", &all_but_one)], "seeds=25 trials=8: app_crash_and_resume"),
         (
             &window,
-            &[("RAN", "env_policy"), ("WINDOW", "start_seed=1 seeds=25 trials=8")],
+            &[
+                ("RAN", "env_policy"),
+                ("RAW_RECEIPT", "start_seed=1 seeds=25 trials=8 elapsed_ms=1"),
+            ],
+            "does not prove",
+        ),
+        (
+            &window,
+            &[("RAN", "env_policy"), ("RAW_RECEIPT", "start_seed=5000 seeds=25 trials=8")],
+            "does not prove",
+        ),
+        (
+            &window,
+            &[
+                ("RAN", "env_policy"),
+                ("RAW_RECEIPT", "start_seed=5000 seeds=25 trials=8 elapsed_ms=nope"),
+            ],
             "does not prove",
         ),
         (&window, &[("RAN", "unknown")], "does not prove"),

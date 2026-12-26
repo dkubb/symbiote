@@ -6,8 +6,9 @@ use std::path::Path;
 use proptest::prelude::*;
 
 use super::{
-    DEFAULT_START_SEED, DST_TEST_PACKAGE, ISOLATED_TARGET_SUBDIR, SEED_WINDOW_TRACKS,
-    build_dst_command_spec, format_command_spec, parse_args, run, run_with_program,
+    DEFAULT_START_SEED, DST_APP_PACKAGE, DST_APP_TEST_TARGET, DST_TEST_PACKAGE,
+    ISOLATED_TARGET_SUBDIR, SEED_WINDOW_TRACKS, build_dst_command_spec, format_command_spec,
+    parse_args, run, run_with_program,
 };
 use crate::domain::{
     DstConfluenceTrials, DstSweepProfile, MAX_DST_CONFLUENCE_TRIALS, MAX_DST_SEED_COUNT,
@@ -37,14 +38,21 @@ impl io::Write for FailOnLine {
 }
 
 /// Write a stand-in for Cargo. `sh nextest run ...` runs this file, which writes a
-/// receipt for each track in `$RAN`, with the window in `$WINDOW` if it is set.
+/// receipt for each entry in `$RAN` (`track` or `track=ms`), with `$RAW_RECEIPT`
+/// overriding the whole line when set.
 fn write_fake_nextest(dir: &Path) -> io::Result<()> {
     fs::write(
         dir.join("nextest"),
-        r#"for track in $RAN; do
+        r#"for item in $RAN; do
+    track=${item%%=*}
+    if [ "$track" = "$item" ]; then
+        ms=${ELAPSED_MS:-1000}
+    else
+        ms=${item#*=}
+    fi
     seeds="start_seed=$SYMBIOTE_DST_START_SEED seeds=$SYMBIOTE_DST_SEED_COUNT"
-    echo "${WINDOW:-$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS}" \
-        > "$SYMBIOTE_DST_RECEIPT_DIR/$track.receipt"
+    default="$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS elapsed_ms=$ms"
+    echo "${RAW_RECEIPT:-$default}" > "$SYMBIOTE_DST_RECEIPT_DIR/$track.receipt"
 done
 [ -z "$EXTRA_ENTRY" ] || mkdir "$SYMBIOTE_DST_RECEIPT_DIR/directory"
 [ -z "$NO_DIR" ] || rm -r "$SYMBIOTE_DST_RECEIPT_DIR"
@@ -139,8 +147,10 @@ proptest! {
             );
             let formatted = format_command_spec(&spec);
             prop_assert!(formatted.contains(DST_TEST_PACKAGE));
+            prop_assert!(formatted.contains(DST_APP_PACKAGE));
+            prop_assert!(formatted.contains(DST_APP_TEST_TARGET));
             prop_assert_eq!(formatted.contains("--run-ignored all"), profile.runs_ignored());
-            prop_assert_eq!(formatted.contains("-E test(oracle)"), with_filter);
+            prop_assert_eq!(formatted.contains("& (test(oracle))"), with_filter);
             prop_assert!(spec.envs.iter().any(|(k, v)| k == "EXTRA" && v == "1"));
         }
 
@@ -220,6 +230,7 @@ proptest! {
         seeds in 1u32..=MAX_DST_SEED_COUNT,
         trials in 1u8..=MAX_DST_CONFLUENCE_TRIALS,
         missing in 0..SEED_WINDOW_TRACKS.len(),
+        slow_ms in 10u64..5_000,
     ) {
         let tmp = std::env::temp_dir().join(format!(
             "xtask-dst-receipt-prop-{}-{start}-{seeds}",
@@ -233,21 +244,39 @@ proptest! {
         let window: Vec<&str> = flags.iter().map(String::as_str).collect();
         let filtered: Vec<&str> = window.iter().copied().chain(["--filter=test(x)"]).collect();
         let every = SEED_WINDOW_TRACKS.join(" ");
-        let mut some = SEED_WINDOW_TRACKS.to_vec();
-        let _ = some.remove(missing);
-        let some = some.join(" ");
-        let other = format!("start_seed={} seeds={seeds} trials={trials}", start + 1);
+        let mut some_vec = SEED_WINDOW_TRACKS.to_vec();
+        let _ = some_vec.remove(missing);
+        let some = some_vec.join(" ");
+        let timed = format!("app_power_loss={slow_ms} app_crash_and_resume=0");
+        let other = format!("start_seed={} seeds={seeds} trials={trials} elapsed_ms=10", start + 1);
+        let no_ms = format!("start_seed={start} seeds={seeds} trials={trials}");
+        let bad_ms = format!("start_seed={start} seeds={seeds} trials={trials} elapsed_ms=abc");
         let all = [("RAN", every.as_str())];
-        let some = [("RAN", some.as_str())];
-        let wrong = [all[0], ("WINDOW", other.as_str())];
+        let some_env = [("RAN", some.as_str())];
+        let timed_env = [("RAN", timed.as_str())];
+        let wrong = [all[0], ("RAW_RECEIPT", other.as_str())];
+        let missing_ms = [all[0], ("RAW_RECEIPT", no_ms.as_str())];
+        let malformed_ms = [all[0], ("RAW_RECEIPT", bad_ms.as_str())];
         let mut out = Vec::new();
 
         prop_assert_eq!(run_fake_nextest(&tmp, &window, &all, &mut out), Ok(()));
-        prop_assert_eq!(run_fake_nextest(&tmp, &filtered, &some, &mut out), Ok(()));
+        let all_rendered = String::from_utf8(out.clone()).unwrap_or_default();
+        prop_assert!(all_rendered.contains("dst: throughput (slowest first):"));
+
+        out.clear();
+        prop_assert_eq!(run_fake_nextest(&tmp, &filtered, &timed_env, &mut out), Ok(()));
+        let timed_rendered = String::from_utf8(out.clone()).unwrap_or_default();
+        let slow_pos = timed_rendered.find("  app_power_loss:");
+        let fast_pos = timed_rendered.find("  app_crash_and_resume:");
+        prop_assert!(slow_pos.is_some() && fast_pos.is_some() && slow_pos < fast_pos);
+        prop_assert!(timed_rendered.contains("in 0ms (>="));
+
         prop_assert_eq!(run_fake_nextest(&tmp, &filtered[3..], &[("RAN", "")], &mut out), Ok(()));
-        prop_assert!(run_fake_nextest(&tmp, &window, &some, &mut out).is_err());
+        prop_assert!(run_fake_nextest(&tmp, &window, &some_env, &mut out).is_err());
         prop_assert!(run_fake_nextest(&tmp, &window, &[("RAN", "unknown")], &mut out).is_err());
         prop_assert!(run_fake_nextest(&tmp, &window, &wrong, &mut out).is_err());
+        prop_assert!(run_fake_nextest(&tmp, &window, &missing_ms, &mut out).is_err());
+        prop_assert!(run_fake_nextest(&tmp, &window, &malformed_ms, &mut out).is_err());
         prop_assert!(run_fake_nextest(&tmp, &filtered, &[("RAN", "")], &mut out).is_err());
         for flag in &window {
             let one_flag = [*flag, "--filter=test(x)"];
