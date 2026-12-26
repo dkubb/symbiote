@@ -316,3 +316,14 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then a whole stream gives the exact answer, tool calls, token counts, and cost in both worker ports
       And a stream that has a fault fails its Job with the FailureKind of that fault
       And a failed Job adds no tokens and no cost to the totals
+
+  Rule: An inactivity limit stops a CLI worker process only for silence
+
+    @SIM-33 @DST
+    Scenario: Silent processes are stopped at the limit and active ones are not
+      Given CLI worker processes on a virtual clock with a hard time limit and an optional inactivity limit
+      When they write output, stay silent, get heartbeats, end, or refuse a kill, close to either limit
+      Then a process that is silent for the whole inactivity limit is killed at that poll and its Job fails as TimedOut
+      And a process with new output or a heartbeat inside the inactivity limit runs until the hard limit
+      And a Job stays owned and unreported while the kill of its process is refused
+      And the telemetry gives the exact output bytes, elapsed time, and idle time of each Job

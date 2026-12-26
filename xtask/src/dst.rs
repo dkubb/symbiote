@@ -69,6 +69,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "full_disk",
     "gemini_wire",
     "http_transport",
+    "inactivity",
     "kernel_commands",
     "kernel_targeted_fuzz",
     "kernel_targeted_model",
