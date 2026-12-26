@@ -1895,6 +1895,340 @@ mod check_step_invariants {
         assert_eq!(checked, Some(()));
     }
 
+    fn build_replayed_retry_evidence_state(count: usize) -> Option<ExecutionState> {
+        use symbiote_event_log::EventLog;
+        use symbiote_kernel::{
+            Fact, MAX_RETRY_EVIDENCE_PER_JOB, RetrySafetyEvidence, RetryWitnessId,
+        };
+
+        let j1 = JobId::const_new::<1>();
+        let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<3>());
+        let mut state = ExecutionState::new();
+        let mut seq = 1u64;
+        let mut next_id = || -> Option<EventId> {
+            let id = EventId::try_new(1, seq).ok()?;
+            seq += 1;
+            Some(id)
+        };
+        drop(
+            state
+                .apply(Proposal::new(
+                    next_id()?,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+                        initial_context_id: ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    },
+                ))
+                .ok()?,
+        );
+        drop(
+            state
+                .apply(Proposal::new(
+                    next_id()?,
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: j1,
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                ))
+                .ok()?,
+        );
+        drop(state.apply(Proposal::new(next_id()?, submit_cmd(j1))).ok()?);
+        let doubt_id = next_id()?;
+        drop(state.apply(Proposal::new(doubt_id, Command::MarkInDoubt { job: j1 })).ok()?);
+
+        let live_count = count.min(MAX_RETRY_EVIDENCE_PER_JOB);
+        for _ in 0..live_count {
+            drop(
+                state
+                    .apply(Proposal::new(
+                        next_id()?,
+                        Command::RecordRetryEvidence { job: j1, evidence },
+                    ))
+                    .ok()?,
+            );
+        }
+        let mut log = EventLog::<Fact>::new();
+        for event in state.view().event_log().accepted() {
+            drop(
+                log.admit(Proposal::new(event.id(), event.payload().clone()), |_, _| {
+                    Ok::<(), ()>(())
+                })
+                .ok()?,
+            );
+        }
+        let mut prev = log.accepted().last()?.id();
+        for _ in live_count..count {
+            let id = next_id()?;
+            drop(
+                log.admit(
+                    Proposal::new(
+                        id,
+                        Fact::RetryEvidenceRecorded {
+                            job: j1,
+                            evidence,
+                            causes: vec![doubt_id, prev],
+                        },
+                    ),
+                    |_, _| Ok::<(), ()>(()),
+                )
+                .ok()?,
+            );
+            prev = id;
+        }
+        ExecutionState::replay(log.accepted()).ok()
+    }
+
+    #[test]
+    fn projection_clamps_replayed_retry_evidence_counts_across_below_at_and_above_limit() {
+        use std::collections::BTreeMap;
+
+        use symbiote_kernel::{MAX_RETRY_EVIDENCE_PER_JOB, RetryEvidenceCount};
+
+        use super::super::verify_view_projection_against_facts;
+
+        let checked = (|| -> Option<()> {
+            let j1 = JobId::const_new::<1>();
+            for count in [
+                1usize,
+                MAX_RETRY_EVIDENCE_PER_JOB - 1,
+                MAX_RETRY_EVIDENCE_PER_JOB,
+                MAX_RETRY_EVIDENCE_PER_JOB + 1,
+                MAX_RETRY_EVIDENCE_PER_JOB + 3,
+            ] {
+                let replayed = build_replayed_retry_evidence_state(count)?;
+                let view = replayed.view();
+                let expected_clamped = RetryEvidenceCount::try_new(
+                    u8::try_from(count.min(MAX_RETRY_EVIDENCE_PER_JOB)).ok()?,
+                )
+                .ok()?;
+                assert_eq!(view.current_retry_evidence(j1).len(), count);
+                assert_eq!(view.retry_evidence_count(j1), Some(expected_clamped));
+                assert_eq!(check_step_invariants(&view, Capacity::const_new::<2>()), Ok(()));
+
+                let fp = StateFingerprint::from_view(&view);
+                let late_counts: BTreeMap<JobId, usize> = fp
+                    .jobs
+                    .keys()
+                    .filter_map(|&job| {
+                        view.late_notification_count(job).map(|c| (job, c.as_usize()))
+                    })
+                    .collect();
+                let mut wrong_retry = BTreeMap::new();
+                let wrong_val = if expected_clamped == RetryEvidenceCount::MAX {
+                    MAX_RETRY_EVIDENCE_PER_JOB - 1
+                } else {
+                    MAX_RETRY_EVIDENCE_PER_JOB
+                };
+                let _ = wrong_retry.insert(j1, wrong_val);
+                assert_eq!(
+                    verify_view_projection_against_facts(
+                        view.event_log().accepted(),
+                        &fp,
+                        &late_counts,
+                        &wrong_retry,
+                    ),
+                    Err(OracleError::StateMismatch { field: "retry_evidence_count" })
+                );
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    fn build_at_limit_session_late_state() -> Option<(ExecutionState, JobId, EventId, u64)> {
+        use symbiote_kernel::{
+            FailureKind, MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_LATE_NOTIFICATIONS_PER_SESSION,
+            RetrySafetyEvidence, RetryWitnessId,
+        };
+
+        let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<3>());
+        let mut state = ExecutionState::new();
+        let mut seq = 1u64;
+        let mut next_id = || -> Option<EventId> {
+            let id = EventId::try_new(1, seq).ok()?;
+            seq += 1;
+            Some(id)
+        };
+        drop(
+            state
+                .apply(Proposal::new(
+                    next_id()?,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
+                        initial_context_id: ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    },
+                ))
+                .ok()?,
+        );
+        drop(
+            state
+                .apply(Proposal::new(
+                    next_id()?,
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: JobId::const_new::<1>(),
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                ))
+                .ok()?,
+        );
+        let full_jobs = MAX_LATE_NOTIFICATIONS_PER_SESSION / MAX_LATE_NOTIFICATIONS_PER_JOB;
+        let mut retired_jobs = Vec::with_capacity(full_jobs);
+        for idx in 1..=full_jobs {
+            let superseded = JobId::try_from_u64(u64::try_from(idx).ok()?)?;
+            let replacement = JobId::try_from_u64(u64::try_from(idx + 1).ok()?)?;
+            drop(state.apply(Proposal::new(next_id()?, submit_cmd(superseded))).ok()?);
+            drop(
+                state
+                    .apply(Proposal::new(next_id()?, Command::MarkInDoubt { job: superseded }))
+                    .ok()?,
+            );
+            let ev_id = next_id()?;
+            drop(
+                state
+                    .apply(Proposal::new(
+                        ev_id,
+                        Command::RecordRetryEvidence { job: superseded, evidence },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        next_id()?,
+                        Command::RetryJob { superseded, replacement, evidence_event: ev_id },
+                    ))
+                    .ok()?,
+            );
+            retired_jobs.push(superseded);
+        }
+        let extra_job = JobId::try_from_u64(u64::try_from(full_jobs + 1).ok()?)?;
+        let extra_fail_id = next_id()?;
+        drop(
+            state
+                .apply(Proposal::new(
+                    extra_fail_id,
+                    Command::ReportFailure { job: extra_job, reason: FailureKind::CapabilityError },
+                ))
+                .ok()?,
+        );
+        for job in retired_jobs {
+            for n in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                drop(
+                    state
+                        .apply(Proposal::new(
+                            next_id()?,
+                            Command::RecordLateNotification {
+                                job,
+                                detail: format!("late-{job}-{n}"),
+                            },
+                        ))
+                        .ok()?,
+                );
+            }
+        }
+        Some((state, extra_job, extra_fail_id, seq))
+    }
+
+    #[test]
+    fn projection_clamps_replayed_session_late_notification_counts_and_rejects_defects() {
+        use std::collections::BTreeMap;
+
+        use symbiote_event_log::EventLog;
+        use symbiote_kernel::Fact;
+
+        use super::super::verify_view_projection_against_facts;
+
+        let checked = (|| -> Option<()> {
+            let (state, extra_job, extra_fail_id, mut seq) = build_at_limit_session_late_state()?;
+            assert_eq!(
+                state.view().session_late_notification_count(),
+                SessionLateNotificationCount::MAX
+            );
+            assert_eq!(check_step_invariants(&state.view(), Capacity::const_new::<2>()), Ok(()));
+
+            let mut log = EventLog::<Fact>::new();
+            for event in state.view().event_log().accepted() {
+                drop(
+                    log.admit(Proposal::new(event.id(), event.payload().clone()), |_, _| {
+                        Ok::<(), ()>(())
+                    })
+                    .ok()?,
+                );
+            }
+            for extra in 0..2 {
+                let id = EventId::try_new(1, seq).ok()?;
+                seq += 1;
+                drop(
+                    log.admit(
+                        Proposal::new(
+                            id,
+                            Fact::LateNotificationRecorded {
+                                job: extra_job,
+                                detail: format!("overflow-{extra}"),
+                                causes: vec![extra_fail_id],
+                            },
+                        ),
+                        |_, _| Ok::<(), ()>(()),
+                    )
+                    .ok()?,
+                );
+            }
+            let replayed = ExecutionState::replay(log.accepted()).ok()?;
+            let view = replayed.view();
+            assert_eq!(view.session_late_notification_count(), SessionLateNotificationCount::MAX);
+            assert_eq!(check_step_invariants(&view, Capacity::const_new::<2>()), Ok(()));
+
+            let fp = StateFingerprint::from_view(&view);
+            let late_counts: BTreeMap<JobId, usize> = fp
+                .jobs
+                .keys()
+                .filter_map(|&job| view.late_notification_count(job).map(|c| (job, c.as_usize())))
+                .collect();
+            let retry_counts: BTreeMap<JobId, usize> = fp
+                .jobs
+                .keys()
+                .filter_map(|&job| view.retry_evidence_count(job).map(|c| (job, c.as_usize())))
+                .collect();
+            let mut bad_fp = fp.clone();
+            bad_fp.session_late_notification_count =
+                SessionLateNotificationCount::const_new::<511>();
+            assert_eq!(
+                verify_view_projection_against_facts(
+                    view.event_log().accepted(),
+                    &bad_fp,
+                    &late_counts,
+                    &retry_counts,
+                ),
+                Err(OracleError::StateMismatch { field: "session_late_notification_count" })
+            );
+            let mut bad_session_rec = fp;
+            if let Some(rec) = bad_session_rec.sessions.get_mut(&SessionId::const_new::<1>()) {
+                rec.late_notification_count = SessionLateNotificationCount::const_new::<511>();
+            }
+            assert_eq!(
+                verify_view_projection_against_facts(
+                    view.event_log().accepted(),
+                    &bad_session_rec,
+                    &late_counts,
+                    &retry_counts,
+                ),
+                Err(OracleError::StateMismatch { field: "sessions" })
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
     #[test]
     fn tracks_current_retry_evidence_separately_from_historical_evidence_across_doubts() {
         let checked = (|| -> Option<()> {
