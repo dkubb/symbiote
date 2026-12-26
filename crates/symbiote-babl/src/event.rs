@@ -1,12 +1,15 @@
 //! Typed `SignalEvent` payloads, repro witnesses, preference tensions, and trade-off case studies.
 
 use alloc::vec::Vec;
+use core::fmt;
 
 use symbiote_event_log::{CausalRecord, EventId};
 use symbiote_kernel::ArtifactDigest;
 use thiserror::Error;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, View, use_type_invariant};
+use vstd::laws_eq::obeys_concrete_eq;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, View, int, use_type_invariant};
 
 use crate::domain::{
     ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MAX_AFFECTED_CRATES,
@@ -36,26 +39,24 @@ pub enum SignalBodyKind {
     HumanRuling,
 }
 
-/// Fail-closed validation error returned when constructing a [`BoundedUniqueList`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum BoundedListError {
-    /// Element count exceeded the static capacity bound `MAX`.
-    #[error("bounded list length {found} exceeds maximum {max}")]
-    TooManyElements {
-        /// Element count supplied.
-        found: usize,
-        /// Maximum permitted element count.
-        max: usize,
-    },
-    /// Input contained a duplicate element.
-    #[error("bounded list contains duplicate element at index {index}")]
-    DuplicateElement {
-        /// First duplicate element index encountered.
-        index: usize,
-    },
-}
-
 verin::verus! {
+    /// Fail-closed validation error returned when constructing a [`BoundedUniqueList`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum BoundedListError {
+        /// Element count exceeded the static capacity bound `MAX`.
+        TooManyElements {
+            /// Element count supplied.
+            found: usize,
+            /// Maximum permitted element count.
+            max: usize,
+        },
+        /// Input contained a duplicate element.
+        DuplicateElement {
+            /// First duplicate element index encountered.
+            index: usize,
+        },
+    }
+
     /// Verus-verified bounded, duplicate-free ordered list capped at `MAX` elements.
     #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct BoundedUniqueList<T, const MAX: usize> {
@@ -75,6 +76,9 @@ verin::verus! {
         #[verifier::type_invariant]
         closed spec fn inv(self) -> bool {
             self.elements@.len() <= MAX
+                && (forall|i: int, j: int|
+                    0 <= i < j < self.elements@.len()
+                        ==> (#[trigger] self.elements@[i]) != (#[trigger] self.elements@[j]))
         }
 
         /// Construct an empty bounded list.
@@ -86,12 +90,33 @@ verin::verus! {
             Self { elements: Vec::new() }
         }
 
+        /// Construct a single-element bounded list when `MAX >= 1`.
+        #[must_use]
+        #[expect(
+            clippy::vec_init_then_push,
+            reason = "Verus proves Vec::with_capacity + push directly without vec! macro"
+        )]
+        pub(crate) fn from_singleton(element: T) -> (out: Self)
+            requires
+                MAX >= 1,
+            ensures
+                out@.len() == 1,
+                out@[0] == element,
+        {
+            let mut elements = Vec::with_capacity(1);
+            elements.push(element);
+            Self { elements }
+        }
+
         /// Borrow the underlying validated slice.
         #[must_use]
         pub fn as_slice(&self) -> (out: &[T])
             ensures
                 out@ == self@,
                 out@.len() <= MAX,
+                forall|i: int, j: int|
+                    0 <= i < j < out@.len()
+                        ==> (#[trigger] out@[i]) != (#[trigger] out@[j]),
         {
             #[cfg(verus_keep_ghost)]
             proof {
@@ -123,37 +148,135 @@ verin::verus! {
             self.len() == 0
         }
     }
+
+    impl<T: Eq, const MAX: usize> BoundedUniqueList<T, MAX> {
+        /// Validate element count (`<= MAX`) and uniqueness, constructing a [`BoundedUniqueList`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`BoundedListError::TooManyElements`] if `elements.len() > MAX` or
+        /// [`BoundedListError::DuplicateElement`] if any element repeats.
+        pub fn try_new(elements: Vec<T>) -> (out: Result<Self, BoundedListError>)
+            requires
+                obeys_concrete_eq::<T>(),
+            ensures
+                match out {
+                    Ok(list) => list@ == elements@
+                        && list@.len() <= MAX
+                        && (forall|i: int, j: int|
+                            0 <= i < j < list@.len()
+                                ==> (#[trigger] list@[i]) != (#[trigger] list@[j])),
+                    Err(BoundedListError::TooManyElements { found, max }) => {
+                        elements@.len() > MAX && found == elements@.len() && max == MAX
+                    }
+                    Err(BoundedListError::DuplicateElement { index }) => {
+                        elements@.len() <= MAX
+                            && index < elements@.len()
+                            && (exists|prev: int|
+                                0 <= prev < index as int
+                                    && (#[trigger] elements@[prev]) == elements@[index as int])
+                    }
+                },
+        {
+            let len = elements.len();
+            if len > MAX {
+                return Err(BoundedListError::TooManyElements { found: len, max: MAX });
+            }
+            let mut i: usize = 0;
+            while i < len
+                invariant
+                    i <= len,
+                    len == elements@.len(),
+                    len <= MAX,
+                    obeys_concrete_eq::<T>(),
+                    forall|a: int, b: int|
+                        0 <= a < b < i as int
+                            ==> (#[trigger] elements@[a]) != (#[trigger] elements@[b]),
+                decreases len - i,
+            {
+                let mut j: usize = 0;
+                while j < i
+                    invariant
+                        j <= i,
+                        i < len,
+                        len == elements@.len(),
+                        len <= MAX,
+                        obeys_concrete_eq::<T>(),
+                        forall|a: int, b: int|
+                            0 <= a < b < i as int
+                                ==> (#[trigger] elements@[a]) != (#[trigger] elements@[b]),
+                        forall|prev: int|
+                            0 <= prev < j as int
+                                ==> (#[trigger] elements@[prev]) != elements@[i as int],
+                    decreases i - j,
+                {
+                    #[cfg(verus_keep_ghost)]
+                    proof {
+                        reveal(obeys_concrete_eq);
+                    }
+                    if elements[j] == elements[i] {
+                        return Err(BoundedListError::DuplicateElement { index: i });
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+            Ok(Self { elements })
+        }
+
+        /// Return `true` iff `needle` is present in this list.
+        #[must_use]
+        pub fn contains(&self, needle: &T) -> (out: bool)
+            ensures
+                obeys_concrete_eq::<T>() ==> (
+                    out <==> (exists|i: int| 0 <= i < self@.len() && (#[trigger] self@[i]) == *needle)
+                ),
+        {
+            let len = self.elements.len();
+            let mut i: usize = 0;
+            while i < len
+                invariant
+                    i <= len,
+                    len == self@.len(),
+                    obeys_concrete_eq::<T>() ==> (
+                        forall|k: int| 0 <= k < i as int ==> (#[trigger] self@[k]) != *needle
+                    ),
+                decreases len - i,
+            {
+                #[cfg(verus_keep_ghost)]
+                proof {
+                    if obeys_concrete_eq::<T>() {
+                        reveal(obeys_concrete_eq);
+                    }
+                }
+                if self.elements[i] == *needle {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+    }
 }
+
+impl fmt::Display for BoundedListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyElements { found, max } => {
+                write!(f, "bounded list length {found} exceeds maximum {max}")
+            }
+            Self::DuplicateElement { index } => {
+                write!(f, "bounded list contains duplicate element at index {index}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for BoundedListError {}
 
 impl<T: Clone, const MAX: usize> Clone for BoundedUniqueList<T, MAX> {
     fn clone(&self) -> Self {
         Self { elements: self.elements.clone() }
-    }
-}
-
-impl<T: Eq, const MAX: usize> BoundedUniqueList<T, MAX> {
-    /// Validate element count (`<= MAX`) and uniqueness, constructing a [`BoundedUniqueList`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BoundedListError::TooManyElements`] if `elements.len() > MAX` or
-    /// [`BoundedListError::DuplicateElement`] if any element repeats.
-    pub fn try_new(elements: Vec<T>) -> Result<Self, BoundedListError> {
-        if elements.len() > MAX {
-            return Err(BoundedListError::TooManyElements { found: elements.len(), max: MAX });
-        }
-        for (idx, elem) in elements.iter().enumerate() {
-            if elements[..idx].contains(elem) {
-                return Err(BoundedListError::DuplicateElement { index: idx });
-            }
-        }
-        Ok(Self { elements })
-    }
-
-    /// Return `true` iff `needle` is present in this list.
-    #[must_use]
-    pub fn contains(&self, needle: &T) -> bool {
-        self.elements.contains(needle)
     }
 }
 
@@ -829,7 +952,7 @@ impl SignalEvent {
         ruling: HumanRulingPayload,
     ) -> Self {
         let status = crate::proofs::check_human_verdict_status(ruling.verdict);
-        let causal_parents = CausalParents { elements: alloc::vec![ruling.target_event] };
+        let causal_parents = CausalParents::from_singleton(ruling.target_event);
         Self {
             format_version: FormatVersion::V1,
             source: SignalSource::HumanRuling,

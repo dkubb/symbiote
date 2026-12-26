@@ -36,13 +36,21 @@ proptest! {
         let has_dup = xs.iter().enumerate().any(|(i, x)| xs[..i].contains(x));
         let res = BoundedUniqueList::<u8, 3>::try_new(xs.clone());
         if xs.len() > 3 {
+            let err = BoundedListError::TooManyElements { found: xs.len(), max: 3 };
+            prop_assert_eq!(res, Err(err));
             prop_assert_eq!(
-                res,
-                Err(BoundedListError::TooManyElements { found: xs.len(), max: 3 })
+                format!("{err}"),
+                format!("bounded list length {} exceeds maximum 3", xs.len())
             );
         } else if has_dup {
             let is_dup = matches!(res, Err(BoundedListError::DuplicateElement { .. }));
             prop_assert!(is_dup);
+            if let Err(err @ BoundedListError::DuplicateElement { index }) = res {
+                prop_assert_eq!(
+                    format!("{err}"),
+                    format!("bounded list contains duplicate element at index {index}")
+                );
+            }
         } else {
             prop_assert!(res.is_ok());
             if let Ok(list) = res {
@@ -445,6 +453,109 @@ proptest! {
             prop_assert!(matches!(err_from, SignalEventError::UnsupportedFormatVersion(_)));
             let empty_ids: Vec<EventId> = Vec::new();
             prop_assert!(CausalParents::try_new(empty_ids).is_ok());
+        }
+    }
+}
+
+mod bounded_unique_list {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn enforces_capacity_and_first_duplicate_index(
+                xs in prop::collection::vec(0u8..8, 0..=5),
+            ) {
+                let first_dup = xs
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, x)| xs[..i].contains(x).then_some(i));
+                let res = BoundedUniqueList::<u8, 3>::try_new(xs.clone());
+                if xs.len() > 3 {
+                    prop_assert_eq!(
+                        res,
+                        Err(BoundedListError::TooManyElements { found: xs.len(), max: 3 })
+                    );
+                } else if let Some(index) = first_dup {
+                    prop_assert_eq!(res, Err(BoundedListError::DuplicateElement { index }));
+                } else {
+                    prop_assert!(res.is_ok());
+                    if let Ok(list) = res {
+                        prop_assert_eq!(list.as_slice(), xs.as_slice());
+                    }
+                }
+            }
+        }
+    }
+
+    mod as_slice {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_slice_matching_distinct_input(
+                xs in prop::collection::btree_set(0u8..32, 0..=3),
+            ) {
+                let vec_xs: Vec<u8> = xs.into_iter().collect();
+                let list = BoundedUniqueList::<u8, 3>::try_new(vec_xs.clone());
+                prop_assert!(list.is_ok());
+                if let Ok(list) = list {
+                    prop_assert_eq!(list.as_slice(), vec_xs.as_slice());
+                }
+            }
+        }
+    }
+
+    mod contains {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn agrees_with_slice_membership(
+                xs in prop::collection::btree_set(0u8..16, 0..=3),
+                needle in 0u8..16,
+            ) {
+                let vec_xs: Vec<u8> = xs.into_iter().collect();
+                let list = BoundedUniqueList::<u8, 3>::try_new(vec_xs.clone());
+                prop_assert!(list.is_ok());
+                if let Ok(list) = list {
+                    prop_assert_eq!(list.contains(&needle), vec_xs.contains(&needle));
+                }
+            }
+        }
+    }
+}
+
+mod bounded_list_error {
+    use super::*;
+
+    mod display {
+        use super::*;
+
+        mod fmt {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn renders_exact_messages_for_both_variants(
+                    found in 1usize..64,
+                    max in 0usize..64,
+                    index in 0usize..64,
+                ) {
+                    let too_many = BoundedListError::TooManyElements { found, max };
+                    prop_assert_eq!(
+                        format!("{too_many}"),
+                        format!("bounded list length {found} exceeds maximum {max}")
+                    );
+                    let dup = BoundedListError::DuplicateElement { index };
+                    prop_assert_eq!(
+                        format!("{dup}"),
+                        format!("bounded list contains duplicate element at index {index}")
+                    );
+                }
+            }
         }
     }
 }
