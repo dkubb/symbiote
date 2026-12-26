@@ -83,6 +83,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "port_lifecycle",
     "power_loss",
     "process_control",
+    "producer_descriptor",
     "provider_json",
     "response_stream",
     "runner_contract",

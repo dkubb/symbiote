@@ -19,6 +19,7 @@ use std::sync::Mutex;
 
 use crate::artifact_damage::run_artifact_damage_chaos;
 use crate::log_creation::run_log_creation_chaos;
+use crate::producer_descriptor::run_producer_descriptor_chaos;
 
 use symbiote_adapter_cli::ContainmentTier;
 use symbiote_plan::MaxTaskTries;
@@ -122,6 +123,7 @@ seed_tracks! {
     inactivity => |seed, _| check(crate::inactivity::run_liveness_chaos(seed));
     artifact_damage => |seed, _| check(run_artifact_damage_chaos(seed));
     log_creation => |seed, _| check(run_log_creation_chaos(seed));
+    producer_descriptor => |seed, _| check(run_producer_descriptor_chaos(seed));
     atlas_routing_contract => |seed, _| check(crate::atlas_contracts::check_routing_seed(seed));
     atlas_worlds => |seed, _| check(crate::atlas_contracts::check_world_seed(seed));
     cli_stop_contract => |seed, _| check(crate::cli_stop_contract::check_seed(seed));

@@ -339,3 +339,14 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And a damaged artifact is never replaced, and an artifact that is missing can be stored again
       And a store never counts fewer files than its directory has, and accepts nothing past its limits
       And an open removes only the temporary files of processes that ended, and a store opened to read writes nothing
+
+  Rule: A producer descriptor is read back exactly or refused with its reason
+
+    @SIM-35 @DST
+    Scenario: Descriptors from other versions and damaged descriptors are never misread
+      Given producer descriptors in each format version, documents with one or more bad parts, and descriptors with changed bytes
+      When each one is decoded directly and through the artifact store
+      Then a good descriptor comes back the same, with the exact bytes of its prompt and instructions
+      And a document from a later version is reported as unsupported, and each other bad document as invalid
+      And the strict decoder accepts exactly the good documents that are written in the canonical form
+      And a digest with an algorithm label is refused before format version 2
