@@ -834,3 +834,77 @@ fn propagates_linux_cgroup_kill_error_from_managed_child() {
     }
     drop(fs::remove_dir_all(&base));
 }
+
+/// Ask about group 42 in a `/proc` that holds its zombie leader and process 103.
+#[cfg(unix)]
+fn probe_group_beside_an_ended_process(
+    label: &str,
+    stat: &str,
+    status: &str,
+) -> Result<GroupProbeStatus, String> {
+    use std::fs;
+
+    use super::super::{probe_linux_process_group_stopped_in, read_proc_dir_entries};
+
+    let root = std::env::temp_dir().join(format!("symbiote-proc-{label}-{}", std::process::id()));
+    drop(fs::remove_dir_all(&root));
+    let files = [
+        ("self", "mountinfo", "20 1 0:4 / /proc rw - proc proc rw\n"),
+        ("42", "stat", "42 (leader) Z 1 42 42\n"),
+        ("42", "status", "State:\tZ (zombie)\nThreads:\t1\n"),
+        ("103", "stat", stat),
+        ("103", "status", status),
+    ];
+    for (dir, name, text) in files {
+        assert!(fs::create_dir_all(root.join(dir)).is_ok(), "no directory {dir}");
+        assert!(fs::write(root.join(dir).join(name), text).is_ok(), "no file {dir}/{name}");
+    }
+    let probed = probe_linux_process_group_stopped_in(
+        &root,
+        PosixPid::const_new::<42>(),
+        &mut || Ok(false),
+        &mut read_proc_dir_entries,
+    );
+    drop(fs::remove_dir_all(&root));
+    probed.map_err(|err| err.to_string())
+}
+
+/// Linux gives the group of a process as -1 when it was reaped after its `stat` was opened.
+///
+/// Known flaw: `T-BUG-LINUX-GROUP-SCAN-ENDED-PROCESS`. Remove `should_panic` with the fix.
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "a process without a group stopped the scan")]
+fn linux_group_scan_passes_over_a_process_reaped_before_its_stat() {
+    let probed = probe_group_beside_an_ended_process(
+        "no-group",
+        "103 (other) X 0 -1 -1 0 -1 4228108\n",
+        "State:\tX (dead)\nThreads:\t0\n",
+    );
+
+    assert_eq!(
+        probed,
+        Ok(GroupProbeStatus::NoLiveMembers),
+        "a process without a group stopped the scan"
+    );
+}
+
+/// Linux gives a process no threads when it was reaped after its `status` was opened.
+///
+/// Known flaw: `T-BUG-LINUX-GROUP-SCAN-ENDED-PROCESS`. Remove `should_panic` with the fix.
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "a process without threads stopped the scan")]
+fn linux_group_scan_passes_over_a_member_reaped_before_its_status() {
+    let probed = probe_group_beside_an_ended_process(
+        "no-threads",
+        "103 (member) Z 1 42 42\n",
+        "State:\tX (dead)\nThreads:\t0\n",
+    );
+
+    assert_eq!(
+        probed,
+        Ok(GroupProbeStatus::NoLiveMembers),
+        "a process without threads stopped the scan"
+    );
+}
