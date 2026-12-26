@@ -298,4 +298,84 @@ mod signal_log {
             }
         }
     }
+
+    mod active_contested_tensions {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn filters_by_projected_contested_status(
+                verdict in prop::sample::select(HumanVerdict::members()),
+                recontest in any::<bool>(),
+            ) {
+                let mut log = SignalLog::default();
+                let oid = GitOid::try_new("0123456789abcdef".repeat(4))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let (t1_id, t2_id, r1_id, r2_id) =
+                    (ev_id(1, 1)?, ev_id(1, 2)?, ev_id(2, 1)?, ev_id(2, 2)?);
+                let r_a = RuleId::try_new(String::from("r:a"))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let r_b = RuleId::try_new(String::from("r:b"))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let r_c = RuleId::try_new(String::from("r:c"))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let rat = RationaleText::try_new(String::from("ctx"))
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+
+                let t1 = PreferenceTension::try_new(r_a.clone(), r_b, WorkStratum::L4, rat.clone())
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let t2 = PreferenceTension::try_new(r_a, r_c, WorkStratum::L4, rat)
+                    .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let t1_ev = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::CrossReview,
+                    stratum: WorkStratum::L4,
+                    status: ClaimStatus::Contested,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: SignalBody::PreferenceTension(t1.clone()),
+                })
+                .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+                let t2_ev = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::CrossReview,
+                    stratum: WorkStratum::L4,
+                    status: ClaimStatus::Contested,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: SignalBody::PreferenceTension(t2.clone()),
+                })
+                .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))?;
+
+                prop_assert!(log.admit(t1_id, t1_ev).is_ok());
+                prop_assert!(log.admit(t2_id, t2_ev).is_ok());
+                prop_assert_eq!(
+                    log.active_contested_tensions().collect::<Vec<_>>(),
+                    vec![(t1_id, &t1), (t2_id, &t2)]
+                );
+
+                let first_res = log.admit(r1_id, prop_ruling(oid.clone(), t1_id, verdict)?);
+                if verdict == HumanVerdict::Contested {
+                    prop_assert!(first_res.is_err());
+                } else {
+                    prop_assert!(first_res.is_ok());
+                    if recontest && matches!(verdict, HumanVerdict::Accepted | HumanVerdict::Modified) {
+                        prop_assert!(
+                            log.admit(r2_id, prop_ruling(oid, t1_id, HumanVerdict::Contested)?).is_ok()
+                        );
+                    }
+                }
+
+                let expected: Vec<(EventId, &PreferenceTension)> = log
+                    .contested_tensions()
+                    .filter(|&(id, _)| log.effective_status(id) == Some(ClaimStatus::Contested))
+                    .collect();
+                prop_assert_eq!(log.active_contested_tensions().collect::<Vec<_>>(), expected);
+            }
+        }
+    }
 }

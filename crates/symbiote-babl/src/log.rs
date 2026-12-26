@@ -155,6 +155,13 @@ impl SignalLog {
         })
     }
 
+    /// Iterate over admitted [`PreferenceTension`] payloads whose replay-projected
+    /// [`Self::effective_status`] is still [`ClaimStatus::Contested`].
+    pub fn active_contested_tensions(&self) -> impl Iterator<Item = (EventId, &PreferenceTension)> {
+        self.contested_tensions()
+            .filter(|&(id, _)| self.effective_status(id) == Some(ClaimStatus::Contested))
+    }
+
     /// Iterate over all admitted [`TradeOffCaseStudy`] values attached to human rulings.
     pub fn trade_off_case_studies(&self) -> impl Iterator<Item = (EventId, &TradeOffCaseStudy)> {
         self.inner.accepted().iter().filter_map(|acc| match acc.payload().body() {

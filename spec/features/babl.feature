@@ -58,7 +58,8 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
     Scenario: SignalLog admits valid causal chains and refuses missing parents or illegal lifecycle transitions
       Given a SignalLog backed by EventLog admitting Observed, Proposed, Contested, and HumanRuling SignalEvents
       When causal admission and query filters execute
-      Then valid causal chains advance CausalDepth deterministically and expose crate, RequirementTag, PreferenceTension, and TradeOffCaseStudy queries
+      Then valid causal chains advance CausalDepth deterministically and expose crate, RequirementTag, PreferenceTension, active contested tension, and TradeOffCaseStudy queries
+      And active contested tension queries exclude PreferenceTension events already resolved by a HumanRuling
       And missing causal parents fail closed with a missing-cause refusal
       And HumanRuling transitions violating projected ClaimStatus lifecycle laws (including any ruling after terminal Rejected or Superseded) fail closed with a domain-rejected refusal
 

@@ -359,6 +359,36 @@ fn assert_projected_terminal_refusal(
             to: ClaimStatus::Contested,
         }))
     );
+
+    // Active contested tensions exclude tensions already resolved by a HumanRuling.
+    let (t_id, r_id) = (ev_id(1, 8)?, ev_id(1, 9)?);
+    let r_a = RuleId::try_new(String::from("pref:t1")).map_err(|e| format!("{e:?}"))?;
+    let r_b = RuleId::try_new(String::from("pref:t2")).map_err(|e| format!("{e:?}"))?;
+    let tension = PreferenceTension::try_new(r_a, r_b, WorkStratum::L4, rationale.clone())
+        .map_err(|e| format!("{e:?}"))?;
+    let t_ev = make_event(
+        oid.clone(),
+        SignalSource::CrossReview,
+        WorkStratum::L4,
+        ClaimStatus::Contested,
+        CausalParents::empty(),
+        SignalBody::PreferenceTension(tension.clone()),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(t_id, t_ev).is_ok());
+    assert_eq!(log.active_contested_tensions().collect::<Vec<_>>(), vec![(t_id, &tension)]);
+
+    let resolve_t = make_event(
+        oid.clone(),
+        SignalSource::HumanRuling,
+        WorkStratum::L4,
+        ClaimStatus::Accepted,
+        CausalParents::try_new(vec![t_id]).ok().unwrap_or_default(),
+        ruling_body(t_id, HumanVerdict::Accepted, rationale.clone(), None),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(r_id, resolve_t).is_ok());
+    assert!(log.active_contested_tensions().next().is_none());
     Ok(())
 }
 

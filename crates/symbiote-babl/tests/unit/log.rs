@@ -341,4 +341,62 @@ mod signal_log {
             Ok(())
         }
     }
+
+    mod active_contested_tensions {
+        use super::*;
+
+        fn tension_event(
+            first: &str,
+            second: &str,
+        ) -> Result<(PreferenceTension, SignalEvent), String> {
+            let tension = PreferenceTension::try_new(
+                rule(first)?,
+                rule(second)?,
+                WorkStratum::L4,
+                rat("competing rules")?,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let ev = build_event(
+                SignalSource::CrossReview,
+                WorkStratum::L4,
+                ClaimStatus::Contested,
+                (AffectedCrates::empty(), LinkedTags::empty(), CausalParents::empty()),
+                SignalBody::PreferenceTension(tension.clone()),
+            )?;
+            Ok((tension, ev))
+        }
+
+        #[test]
+        fn excludes_resolved_tensions_and_restores_recontested_tensions() -> Result<(), String> {
+            let mut log = SignalLog::default();
+            let (t1_id, t2_id, r1_id, r2_id) =
+                (ev_id(1, 1)?, ev_id(1, 2)?, ev_id(2, 1)?, ev_id(2, 2)?);
+            let (t1, t1_ev) = tension_event("pref:a", "pref:b")?;
+            let (t2, t2_ev) = tension_event("pref:c", "pref:d")?;
+
+            assert!(log.admit(t1_id, t1_ev).is_ok());
+            assert!(log.admit(t2_id, t2_ev).is_ok());
+            assert_eq!(
+                log.active_contested_tensions().collect::<Vec<_>>(),
+                vec![(t1_id, &t1), (t2_id, &t2)]
+            );
+
+            // Resolving t1 via Accepted removes it from active_contested_tensions while keeping t2.
+            assert!(
+                log.admit(r1_id, ruling_event(t1_id, HumanVerdict::Accepted, "resolved")?).is_ok()
+            );
+            assert_eq!(log.contested_tensions().count(), 2);
+            assert_eq!(log.active_contested_tensions().collect::<Vec<_>>(), vec![(t2_id, &t2)]);
+
+            // Re-contesting t1 restores it to active_contested_tensions.
+            assert!(
+                log.admit(r2_id, ruling_event(t1_id, HumanVerdict::Contested, "reopened")?).is_ok()
+            );
+            assert_eq!(
+                log.active_contested_tensions().collect::<Vec<_>>(),
+                vec![(t1_id, &t1), (t2_id, &t2)]
+            );
+            Ok(())
+        }
+    }
 }
