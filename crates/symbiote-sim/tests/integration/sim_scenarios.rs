@@ -35,6 +35,9 @@ mod log_creation;
 #[path = "sim_scenarios/noisy_reports.rs"]
 mod noisy_reports;
 #[cfg(feature = "file-store")]
+#[path = "sim_scenarios/preference_rulings.rs"]
+mod preference_rulings;
+#[cfg(feature = "file-store")]
 #[path = "sim_scenarios/producer_descriptor.rs"]
 mod producer_descriptor;
 #[cfg(feature = "adapters")]

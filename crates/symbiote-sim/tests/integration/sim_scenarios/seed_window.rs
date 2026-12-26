@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use crate::artifact_damage::run_artifact_damage_chaos;
 use crate::log_creation::run_log_creation_chaos;
 use crate::noisy_reports::run_noisy_report_chaos;
+use crate::preference_rulings::run_preference_ruling_chaos;
 use crate::producer_descriptor::run_producer_descriptor_chaos;
 
 use symbiote_adapter_cli::ContainmentTier;
@@ -125,6 +126,7 @@ seed_tracks! {
     artifact_damage => |seed, _| check(run_artifact_damage_chaos(seed));
     log_creation => |seed, _| check(run_log_creation_chaos(seed));
     noisy_reports => |seed, _| check(run_noisy_report_chaos(seed));
+    preference_rulings => |seed, _| check(run_preference_ruling_chaos(seed));
     producer_descriptor => |seed, _| check(run_producer_descriptor_chaos(seed));
     atlas_routing_contract => |seed, _| check(crate::atlas_contracts::check_routing_seed(seed));
     atlas_worlds => |seed, _| check(crate::atlas_contracts::check_world_seed(seed));

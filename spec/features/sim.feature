@@ -373,3 +373,15 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And the target seed window fails with a DstSeed ReproWitness naming the track, failing seed, and replay command
       And executing the logged replay command reproduces the same track and seed failure
       And babl-f report surfaces the recorded DstSeed finding while disposable worktrees and temporary branches are removed on exit
+
+  Rule: Preference rules change only as the evidence and the human rulings in the signal log say
+
+    @SIM-38 @DST
+    Scenario: Rulings on random evidence change claims and rules at once as a replay of the log does
+      Given preference rules, and a log of observations, proposals and tensions from many sources
+      When a person rules on claims that are open, decided, or unknown, with trade-offs, supersessions and mutation evidence
+      Then a ruling that the lifecycle or the retirement gate forbids is refused and changes nothing
+      And the rules after a recorded ruling are the rules that a replay of the written log gives
+      And each open observation is in one cluster with its evidence, and proposals are scored by active rules only
+      And each contested, foreign, or disconfirming signal is told as a challenge, also after it is decided
+      And a rule may retire only for a stronger replacement that was tested and let no mutant survive
