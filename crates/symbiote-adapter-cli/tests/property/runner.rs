@@ -720,6 +720,132 @@ mod group_probe_status {
     }
 }
 
+mod proc_stat_pgid {
+    use proptest::prelude::*;
+
+    use super::super::{MAX_POSIX_PID, PosixPid, ProcStatPgid};
+
+    fn outcome_for_tag(tag: u8, group: u32) -> ProcStatPgid {
+        match tag % 3 {
+            0 => ProcStatPgid::Group(group),
+            1 => ProcStatPgid::Gone,
+            _ => ProcStatPgid::Malformed,
+        }
+    }
+
+    mod belongs_to_group {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn partitions_every_outcome_against_target_pgid(
+                tag in any::<u8>(),
+                group in 0u32..=128,
+                target_raw in 1u32..=128,
+            ) {
+                let Some(pgid) = PosixPid::try_from_u32(target_raw) else {
+                    return Err(TestCaseError::fail("target_raw must be valid PosixPid"));
+                };
+                let outcome = outcome_for_tag(tag, group);
+                let count = usize::from(outcome.belongs_to_group(pgid))
+                    + usize::from(outcome.can_skip_in_group_scan(pgid))
+                    + usize::from(outcome.is_malformed());
+                prop_assert_eq!(count, 1);
+                prop_assert_eq!(
+                    outcome.belongs_to_group(pgid),
+                    outcome == ProcStatPgid::Group(target_raw)
+                );
+            }
+        }
+    }
+
+    mod can_skip_in_group_scan {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_skips_gone_and_zero_group_for_every_posix_pid(
+                target_raw in 1u32..=MAX_POSIX_PID,
+                other_raw in 0u32..=128,
+            ) {
+                let Some(pgid) = PosixPid::try_from_u32(target_raw) else {
+                    return Err(TestCaseError::fail("target_raw must be valid PosixPid"));
+                };
+                prop_assert!(ProcStatPgid::Gone.can_skip_in_group_scan(pgid));
+                prop_assert!(ProcStatPgid::Group(0).can_skip_in_group_scan(pgid));
+                prop_assert!(!ProcStatPgid::Group(target_raw).can_skip_in_group_scan(pgid));
+                prop_assert_eq!(
+                    ProcStatPgid::Group(other_raw).can_skip_in_group_scan(pgid),
+                    other_raw != target_raw
+                );
+                prop_assert!(!ProcStatPgid::Malformed.can_skip_in_group_scan(pgid));
+            }
+        }
+    }
+
+    mod is_malformed {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn true_iff_malformed_variant(tag in any::<u8>(), group in any::<u32>()) {
+                let outcome = outcome_for_tag(tag, group);
+                prop_assert_eq!(outcome.is_malformed(), outcome == ProcStatPgid::Malformed);
+            }
+        }
+    }
+}
+
+mod proc_status_zombie_probe {
+    use proptest::prelude::*;
+    use verin::ClosedSet as _;
+
+    use super::super::ProcStatusZombieProbe;
+
+    mod allows_group_scan_continue {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn closed_set_predicates_partition_all_variants(
+                idx in 0usize..ProcStatusZombieProbe::COUNT,
+            ) {
+                let probe = ProcStatusZombieProbe::members()[idx];
+                let count = usize::from(probe.allows_group_scan_continue())
+                    + usize::from(probe.has_live_member())
+                    + usize::from(probe.is_malformed());
+                prop_assert_eq!(count, 1);
+                prop_assert_eq!(probe.index(), idx);
+                prop_assert_eq!(ProcStatusZombieProbe::parse(probe.as_str()), Ok(probe));
+            }
+        }
+    }
+
+    mod has_live_member {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn true_iff_alive_variant(idx in 0usize..ProcStatusZombieProbe::COUNT) {
+                let probe = ProcStatusZombieProbe::members()[idx];
+                prop_assert_eq!(probe.has_live_member(), probe == ProcStatusZombieProbe::Alive);
+            }
+        }
+    }
+
+    mod is_malformed {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn true_iff_malformed_variant(idx in 0usize..ProcStatusZombieProbe::COUNT) {
+                let probe = ProcStatusZombieProbe::members()[idx];
+                prop_assert_eq!(probe.is_malformed(), probe == ProcStatusZombieProbe::Malformed);
+            }
+        }
+    }
+}
+
 mod child_stdin_stream {
     use proptest::prelude::*;
 
@@ -1351,7 +1477,9 @@ mod os_managed_child {
 }
 
 mod std_process_runner {
-    use super::super::{parse_proc_stat_pgid, proc_mountinfo_has_unrestricted_visibility};
+    use super::super::{
+        ProcStatPgid, parse_proc_stat_pgid, proc_mountinfo_has_unrestricted_visibility,
+    };
     use super::*;
 
     mod containment_tier {
@@ -1942,13 +2070,18 @@ mod std_process_runner {
             pid in 1u32..100_000,
             comm in prop::collection::vec(any::<u8>(), 0..=32),
             ppid in 0u32..100_000,
-            pgid in 1u32..100_000,
+            pgid in 0u32..100_000,
             sid in 1u32..100_000,
         ) {
             let mut record = format!("{pid} (").into_bytes();
             record.extend_from_slice(&comm);
             record.extend_from_slice(format!(") S {ppid} {pgid} {sid}\n").as_bytes());
-            prop_assert_eq!(parse_proc_stat_pgid(&record), Some(pgid));
+            prop_assert_eq!(parse_proc_stat_pgid(&record), ProcStatPgid::Group(pgid));
+
+            let mut gone_record = format!("{pid} (").into_bytes();
+            gone_record.extend_from_slice(&comm);
+            gone_record.extend_from_slice(b") X 0 -1 -1 0 -1\n");
+            prop_assert_eq!(parse_proc_stat_pgid(&gone_record), ProcStatPgid::Gone);
         }
 
         #[test]
@@ -5526,13 +5659,15 @@ mod batch_c3_runner_core_contracts {
 
             // 4. parse_proc_stat_pgid & proc_mountinfo_has_unrestricted_visibility!
             let stat_ok = format!("{pid_raw} (a)b) Z 1 {pid_raw} 0");
-            prop_assert_eq!(parse_proc_stat_pgid(stat_ok.as_bytes()), Some(pid_raw));
-            prop_assert_eq!(parse_proc_stat_pgid(b"no-paren"), None);
-            prop_assert_eq!(parse_proc_stat_pgid(&[b')', b' ', 0xff]), None);
-            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a)"), None);
-            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a) Z"), None);
-            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a) Z 1"), None);
-            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a) Z 1 bad"), None);
+            prop_assert_eq!(parse_proc_stat_pgid(stat_ok.as_bytes()), ProcStatPgid::Group(pid_raw));
+            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a) X 0 -1 -1"), ProcStatPgid::Gone);
+            prop_assert_eq!(parse_proc_stat_pgid(b"no-paren"), ProcStatPgid::Malformed);
+            prop_assert_eq!(parse_proc_stat_pgid(&[b')', b' ', 0xff]), ProcStatPgid::Malformed);
+            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a)"), ProcStatPgid::Malformed);
+            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a) Z"), ProcStatPgid::Malformed);
+            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a) Z 1"), ProcStatPgid::Malformed);
+            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a) Z 1 bad"), ProcStatPgid::Malformed);
+            prop_assert_eq!(parse_proc_stat_pgid(b"1 (a) Z 1 -2"), ProcStatPgid::Malformed);
 
             let valid_mi = "no-sep\n - proc\n1 - proc\n1 2 0:1 / /other rw - proc proc rw\n10 1 0:4 / /proc rw,hidepid=0 - proc proc rw,hidepid=off\n20 10 0:4 / /proc rw - proc proc rw\n";
             prop_assert!(proc_mountinfo_has_unrestricted_visibility(valid_mi));
@@ -5565,13 +5700,42 @@ mod batch_c3_runner_core_contracts {
             prop_assert_eq!(parse_ps_leader_is_zombie(" \n "), None);
             prop_assert_eq!(parse_ps_leader_is_zombie("Z\nS\n"), None);
 
-            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tZ (zombie)\nThreads:\t1\n"), Some(true));
-            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tX (dead)\nThreads:\t1\n"), Some(true));
-            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tZ\nThreads:\t2\n"), Some(false));
-            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tS\nThreads:\t1\n"), Some(false));
-            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tZ\nThreads:\t0\n"), None);
-            prop_assert_eq!(parse_proc_status_is_waitable_zombie("State:\tZ\n"), None);
-            prop_assert_eq!(parse_proc_status_is_waitable_zombie("Threads:\t1\n"), None);
+            prop_assert_eq!(
+                parse_proc_status_is_waitable_zombie("State:\tZ (zombie)\nThreads:\t1\n"),
+                ProcStatusZombieProbe::WaitableZombie
+            );
+            prop_assert_eq!(
+                parse_proc_status_is_waitable_zombie("State:\tX (dead)\nThreads:\t1\n"),
+                ProcStatusZombieProbe::WaitableZombie
+            );
+            prop_assert_eq!(
+                parse_proc_status_is_waitable_zombie("State:\tZ\nThreads:\t2\n"),
+                ProcStatusZombieProbe::Alive
+            );
+            prop_assert_eq!(
+                parse_proc_status_is_waitable_zombie("State:\tS\nThreads:\t1\n"),
+                ProcStatusZombieProbe::Alive
+            );
+            prop_assert_eq!(
+                parse_proc_status_is_waitable_zombie("State:\tZ\nThreads:\t0\n"),
+                ProcStatusZombieProbe::Gone
+            );
+            prop_assert_eq!(
+                parse_proc_status_is_waitable_zombie("State:\tX (dead)\nThreads:\t0\n"),
+                ProcStatusZombieProbe::Gone
+            );
+            prop_assert_eq!(
+                parse_proc_status_is_waitable_zombie("State:\tZ\n"),
+                ProcStatusZombieProbe::Malformed
+            );
+            prop_assert_eq!(
+                parse_proc_status_is_waitable_zombie("Threads:\t0\n"),
+                ProcStatusZombieProbe::Malformed
+            );
+            prop_assert_eq!(
+                parse_proc_status_is_waitable_zombie("Threads:\t1\n"),
+                ProcStatusZombieProbe::Malformed
+            );
 
             prop_assert_eq!(parse_ps_linux_is_waitable_zombie("\nZ 1\n"), Some(true));
             prop_assert_eq!(parse_ps_linux_is_waitable_zombie("S 1\n"), Some(false));
@@ -5625,7 +5789,7 @@ mod batch_c3_runner_core_contracts {
                     Some(GroupProbeStatus::NoLiveMembers)
                 );
             }
-            // Populate entries: non-numeric ("self"), vanished stat (pid+1), different pgid (pid+2), vanished status (pid+3), zombie (pid)!
+            // Populate entries: non-numeric ("self"), vanished stat (pid+1), different pgid (pid+2), vanished status (pid+3), reaped stat pgid -1 (pid+4), reaped status Threads: 0 (pid+5), zombie (pid)!
             prop_assert!(fs::create_dir_all(fake_proc.join((pid_raw + 1).to_string())).is_ok());
             prop_assert!(fs::create_dir_all(fake_proc.join((pid_raw + 2).to_string())).is_ok());
             let stat_other = format!("{} (x) S 1 {} 0", pid_raw + 2, pid_raw + 99);
@@ -5633,6 +5797,13 @@ mod batch_c3_runner_core_contracts {
             prop_assert!(fs::create_dir_all(fake_proc.join((pid_raw + 3).to_string())).is_ok());
             let stat_vanished = format!("{} (x) Z 1 {pid_raw} 0", pid_raw + 3);
             prop_assert!(fs::write(fake_proc.join((pid_raw + 3).to_string()).join("stat"), stat_vanished).is_ok());
+            prop_assert!(fs::create_dir_all(fake_proc.join((pid_raw + 4).to_string())).is_ok());
+            let stat_reaped = format!("{} (gone) X 0 -1 -1 0 -1", pid_raw + 4);
+            prop_assert!(fs::write(fake_proc.join((pid_raw + 4).to_string()).join("stat"), stat_reaped).is_ok());
+            prop_assert!(fs::create_dir_all(fake_proc.join((pid_raw + 5).to_string())).is_ok());
+            let stat_reaped_member = format!("{} (gone-member) Z 1 {pid_raw} 0", pid_raw + 5);
+            prop_assert!(fs::write(fake_proc.join((pid_raw + 5).to_string()).join("stat"), stat_reaped_member).is_ok());
+            prop_assert!(fs::write(fake_proc.join((pid_raw + 5).to_string()).join("status"), "State:\tX (dead)\nThreads:\t0\n").is_ok());
             prop_assert!(fs::create_dir_all(fake_proc.join(pid_raw.to_string())).is_ok());
             let stat_self = format!("{pid_raw} (x) Z 1 {pid_raw} 0");
             prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("stat"), stat_self).is_ok());
@@ -5673,15 +5844,30 @@ mod batch_c3_runner_core_contracts {
             // read_proc_dir_entries on missing path -> Err!
             prop_assert!(read_proc_dir_entries(&fake_proc.join("nonexistent")).is_err());
 
-            // probe_linux_leader_is_zombie_in: valid status, malformed status, missing status -> ask_ps (err, failed, ok valid, ok malformed)!
+            // probe_linux_leader_is_zombie_in: WaitableZombie, Alive, Gone, Malformed, missing status -> ask_ps (err, failed, ok valid, ok malformed)!
             prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("status"), "State:\tZ\nThreads:\t1\n").is_ok());
             prop_assert_eq!(
                 probe_linux_leader_is_zombie_in(&fake_proc, pgid, &mut |_| Err(io::Error::other("unused"))).ok(),
                 Some(true)
             );
+            prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("status"), "State:\tS\nThreads:\t1\n").is_ok());
+            prop_assert_eq!(
+                probe_linux_leader_is_zombie_in(&fake_proc, pgid, &mut |_| Err(io::Error::other("unused"))).ok(),
+                Some(false)
+            );
+            prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("status"), "State:\tX (dead)\nThreads:\t0\n").is_ok());
+            prop_assert_eq!(
+                probe_linux_leader_is_zombie_in(&fake_proc, pgid, &mut |_| Err(io::Error::other("unused")))
+                    .err()
+                    .map(|err| err.kind()),
+                Some(io::ErrorKind::NotFound)
+            );
             prop_assert!(fs::write(fake_proc.join(pid_raw.to_string()).join("status"), "bad").is_ok());
-            prop_assert!(
-                probe_linux_leader_is_zombie_in(&fake_proc, pgid, &mut |_| Err(io::Error::other("unused"))).is_err()
+            prop_assert_eq!(
+                probe_linux_leader_is_zombie_in(&fake_proc, pgid, &mut |_| Err(io::Error::other("unused")))
+                    .err()
+                    .map(|err| err.kind()),
+                Some(io::ErrorKind::Other)
             );
             drop(fs::remove_file(fake_proc.join(pid_raw.to_string()).join("status")));
             prop_assert!(

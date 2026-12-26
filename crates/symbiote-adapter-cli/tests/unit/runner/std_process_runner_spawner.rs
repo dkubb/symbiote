@@ -846,9 +846,9 @@ fn kill_fails_closed_on_invalid_input_and_bounded_reap_without_blocking() {
 #[test]
 fn macos_eperm_group_parser_requires_zombie_leader_and_zero_living_members() {
     use super::super::super::{
-        GroupProbeStatus, parse_proc_stat_pgid, parse_proc_status_is_waitable_zombie,
-        parse_ps_group_has_only_zombies, parse_ps_group_stop_state, parse_ps_leader_is_zombie,
-        parse_ps_linux_is_waitable_zombie,
+        GroupProbeStatus, ProcStatPgid, ProcStatusZombieProbe, parse_proc_stat_pgid,
+        parse_proc_status_is_waitable_zombie, parse_ps_group_has_only_zombies,
+        parse_ps_group_stop_state, parse_ps_leader_is_zombie, parse_ps_linux_is_waitable_zombie,
     };
 
     assert_eq!(parse_ps_group_has_only_zombies("42 42 Z\n", 42), Some(true));
@@ -882,23 +882,45 @@ fn macos_eperm_group_parser_requires_zombie_leader_and_zero_living_members() {
     // MUST NOT report waitable exit (pthread_exit false positive prevention).
     assert_eq!(
         parse_proc_status_is_waitable_zombie("Name:\tworker\nState:\tZ (zombie)\nThreads:\t2\n"),
-        Some(false)
+        ProcStatusZombieProbe::Alive
     );
     assert_eq!(
         parse_proc_status_is_waitable_zombie("Name:\tworker\nState:\tZ (zombie)\nThreads:\t1\n"),
-        Some(true)
+        ProcStatusZombieProbe::WaitableZombie
     );
     assert_eq!(
         parse_proc_status_is_waitable_zombie("Name:\tworker\nState:\tX (dead)\nThreads:\t1\n"),
-        Some(true)
+        ProcStatusZombieProbe::WaitableZombie
     );
     assert_eq!(
         parse_proc_status_is_waitable_zombie("Name:\tworker\nState:\tS (sleeping)\nThreads:\t1\n"),
-        Some(false)
+        ProcStatusZombieProbe::Alive
     );
-    assert_eq!(parse_proc_status_is_waitable_zombie("State:\tZ (zombie)\n"), None);
-    assert_eq!(parse_proc_status_is_waitable_zombie("State:\tZ (zombie)\nThreads:\t0\n"), None);
-    assert_eq!(parse_proc_status_is_waitable_zombie("malformed"), None);
+    assert_eq!(
+        parse_proc_status_is_waitable_zombie("State:\tZ (zombie)\nThreads:\t0\n"),
+        ProcStatusZombieProbe::Gone
+    );
+    assert_eq!(
+        parse_proc_status_is_waitable_zombie("State:\tX (dead)\nThreads:\t0\n"),
+        ProcStatusZombieProbe::Gone
+    );
+    assert_eq!(
+        parse_proc_status_is_waitable_zombie("State:\tS (sleeping)\nThreads:\t0\n"),
+        ProcStatusZombieProbe::Gone
+    );
+    assert_eq!(
+        parse_proc_status_is_waitable_zombie("State:\tZ (zombie)\n"),
+        ProcStatusZombieProbe::Malformed
+    );
+    assert_eq!(
+        parse_proc_status_is_waitable_zombie("Threads:\t0\n"),
+        ProcStatusZombieProbe::Malformed
+    );
+    assert_eq!(
+        parse_proc_status_is_waitable_zombie("Threads:\t1\n"),
+        ProcStatusZombieProbe::Malformed
+    );
+    assert_eq!(parse_proc_status_is_waitable_zombie("malformed"), ProcStatusZombieProbe::Malformed);
 
     // Linux ps fallback also requires nlwp == 1 alongside Z state.
     assert_eq!(parse_ps_linux_is_waitable_zombie("Z 2\n"), Some(false));
@@ -920,14 +942,17 @@ fn macos_eperm_group_parser_requires_zombie_leader_and_zero_living_members() {
     );
     assert_eq!(parse_ps_group_stop_state("", 42), None);
     assert_eq!(parse_ps_group_stop_state("42 99 Z\n", 42), None);
-    assert_eq!(parse_proc_stat_pgid(b"42 (my (cmd)) Z 1 42 42"), Some(42));
-    assert_eq!(parse_proc_stat_pgid(b"99 (12345678901234\xc3) S 1 77 77"), Some(77));
-    assert_eq!(parse_proc_stat_pgid(b"99 (bad\xff) \xff 1 77"), None);
-    assert_eq!(parse_proc_stat_pgid(b"99 (ok)"), None);
-    assert_eq!(parse_proc_stat_pgid(b"99 (ok) S"), None);
-    assert_eq!(parse_proc_stat_pgid(b"99 (ok) S 1"), None);
-    assert_eq!(parse_proc_stat_pgid(b"99 (ok) S 1 nope"), None);
-    assert_eq!(parse_proc_stat_pgid(b"malformed"), None);
+    assert_eq!(parse_proc_stat_pgid(b"42 (my (cmd)) Z 1 42 42"), ProcStatPgid::Group(42));
+    assert_eq!(parse_proc_stat_pgid(b"99 (12345678901234\xc3) S 1 77 99"), ProcStatPgid::Group(77));
+    assert_eq!(parse_proc_stat_pgid(b"2 (kthreadd) S 0 0 0"), ProcStatPgid::Group(0));
+    assert_eq!(parse_proc_stat_pgid(b"103 (other) X 0 -1 -1 0 -1 4228108\n"), ProcStatPgid::Gone);
+    assert_eq!(parse_proc_stat_pgid(b"99 (ok) S 1 -2"), ProcStatPgid::Malformed);
+    assert_eq!(parse_proc_stat_pgid(b"99 (bad\xff) \xff 1 77"), ProcStatPgid::Malformed);
+    assert_eq!(parse_proc_stat_pgid(b"99 (ok)"), ProcStatPgid::Malformed);
+    assert_eq!(parse_proc_stat_pgid(b"99 (ok) S"), ProcStatPgid::Malformed);
+    assert_eq!(parse_proc_stat_pgid(b"99 (ok) S 1"), ProcStatPgid::Malformed);
+    assert_eq!(parse_proc_stat_pgid(b"99 (ok) S 1 nope"), ProcStatPgid::Malformed);
+    assert_eq!(parse_proc_stat_pgid(b"malformed"), ProcStatPgid::Malformed);
 }
 
 #[test]
