@@ -3,6 +3,8 @@ use symbiote_adapter_cli::CliProviderKind;
 
 use super::{run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos};
 use crate::fault::FaultProfile;
+use crate::oracle::OracleError;
+use crate::scenario::SimError;
 
 mod run_concurrent_cli_adapter_chaos {
     use symbiote_runtime::{RuntimeError, TickOutcome};
@@ -161,5 +163,16 @@ mod run_concurrent_llm_adapter_chaos {
             prop_assert_eq!(&first, &second);
             prop_assert!(first.is_ok());
         }
+    }
+}
+
+proptest! {
+    #[test]
+    fn a_process_step_fails_only_when_it_is_not_ok(ok in any::<bool>(), seen in ".{0,1100}") {
+        let result = super::process_step(ok, "step", &seen);
+
+        let detail = format!("{seen:?}").chars().take(super::MAX_STEP_DETAIL_CHARS).collect();
+        let failed = Err(SimError::Oracle(OracleError::ProcessStepFailed { step: "step", detail }));
+        prop_assert_eq!(result, if ok { Ok(()) } else { failed });
     }
 }
