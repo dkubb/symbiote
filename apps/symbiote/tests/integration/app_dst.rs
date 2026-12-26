@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -20,16 +20,18 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use symbiote::{
-    AppError, CliCommand, PROVENANCE_LOG_FILE_NAME, PlanExecutionOutput, RunPlanOptions,
-    StatusDisposition, execute_command_with_ports, execute_plan_with_ports, inspect_session_status,
-    parse_cli_args,
+    AppError, CliCommand, EventLogTailHealth, HaltKind, InDoubtJobList, InDoubtJobSummary,
+    JobStatusSummary, PROVENANCE_LOG_FILE_NAME, PlanExecutionOutput, RunPlanOptions,
+    SessionStatusSummary, StatusDisposition, execute_command_with_ports, execute_plan_with_ports,
+    inspect_session_status, parse_cli_args,
 };
 use symbiote_adapter_cli::{
     CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner,
     SpawnedProcess,
 };
 use symbiote_context::MAX_CONTEXT_ITEMS;
-use symbiote_kernel::EpochMillis;
+use symbiote_kernel::{EpochMillis, JobId, JobPhase, ScopeInstanceId};
+use symbiote_petri::TransitionId;
 use symbiote_runtime::{ClockPort as _, ManualClock, MonotonicInstant};
 use symbiote_sim::{
     DirOrder, PowerRecorder, SimDrainWaitPort, SimRng, SimTempIdPort,
@@ -993,6 +995,106 @@ fn verify_corrupt_bindings_rejected(
     check_scoped_paths_not_created(&scoped).map_err(|e| format!("scoped leak: {e}"))
 }
 
+const fn can_become_in_doubt_on_resume(phase: JobPhase) -> bool {
+    match phase {
+        JobPhase::Submitted | JobPhase::Running | JobPhase::InDoubt => true,
+        JobPhase::Created
+        | JobPhase::CancelObserved
+        | JobPhase::Succeeded
+        | JobPhase::Failed
+        | JobPhase::Cancelled
+        | JobPhase::Retried => false,
+    }
+}
+
+fn crash_snapshot_in_flight_jobs(jobs: &[JobStatusSummary]) -> BTreeSet<JobId> {
+    jobs.iter()
+        .filter(|job| can_become_in_doubt_on_resume(job.phase))
+        .map(|job| job.job_id)
+        .collect()
+}
+
+fn validate_resume_in_doubt_stop(
+    context_label: &str,
+    already_reconciled: bool,
+    in_flight_in_snapshot: &BTreeSet<JobId>,
+    in_doubt: &InDoubtJobList,
+) -> Result<(), String> {
+    if already_reconciled {
+        return Err(format!(
+            "{context_label}: resume returned JobsInDoubt after reconciliation already ran: {in_doubt:?}"
+        ));
+    }
+    if in_doubt.is_empty() {
+        return Err(format!("{context_label}: resume returned empty JobsInDoubt list"));
+    }
+    let unexpected: Vec<u64> = in_doubt
+        .iter()
+        .map(|job| job.job_id)
+        .filter(|job_id| !in_flight_in_snapshot.contains(job_id))
+        .map(JobId::as_u64)
+        .collect();
+    if !unexpected.is_empty() {
+        let expected: Vec<u64> = in_flight_in_snapshot.iter().copied().map(JobId::as_u64).collect();
+        return Err(format!(
+            "{context_label}: JobsInDoubt named unexpected job(s) {unexpected:?} not in-flight in crash snapshot {expected:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn resume_with_bounded_reconcile<T, R, FResume, FReconcile>(
+    context_label: &str,
+    already_reconciled: bool,
+    in_flight_in_snapshot: &BTreeSet<JobId>,
+    mut resume: FResume,
+    mut reconcile: FReconcile,
+) -> Result<T, String>
+where
+    FResume: FnMut() -> Result<T, AppError>,
+    FReconcile: FnMut() -> Result<R, String>,
+{
+    match resume() {
+        Ok(out) => Ok(out),
+        Err(AppError::JobsInDoubt(in_doubt)) => {
+            validate_resume_in_doubt_stop(
+                context_label,
+                already_reconciled,
+                in_flight_in_snapshot,
+                &in_doubt,
+            )?;
+            drop(reconcile().map_err(|e| format!("{context_label} reconcile after stop: {e}"))?);
+            resume().map_err(|e| format!("{context_label} resume after reconcile failed: {e}"))
+        }
+        Err(err) => Err(format!("{context_label} resume failed: {err}")),
+    }
+}
+
+fn reconcile_and_resume_after_crash<T, R, FResume, FReconcile>(
+    context_label: &str,
+    status: &SessionStatusSummary,
+    resume: FResume,
+    mut reconcile: FReconcile,
+) -> Result<T, String>
+where
+    FResume: FnMut() -> Result<T, AppError>,
+    FReconcile: FnMut() -> Result<R, String>,
+{
+    let in_flight_in_snapshot = crash_snapshot_in_flight_jobs(status.jobs.as_slice());
+    let mut already_reconciled = false;
+    if status.disposition == StatusDisposition::InDoubt {
+        drop(reconcile().map_err(|e| format!("{context_label} reconcile: {e}"))?);
+        already_reconciled = true;
+    }
+    resume_with_bounded_reconcile(
+        context_label,
+        already_reconciled,
+        &in_flight_in_snapshot,
+        resume,
+        reconcile,
+    )
+}
+
 fn run_app_crash_and_resume_seed(seed: u64) -> Result<(), String> {
     let scratch = ScratchDir::new(&format!("exec-{seed}"))?;
     let plan_path = scratch.path().join("plan.yaml");
@@ -1042,16 +1144,6 @@ fn run_app_crash_and_resume_seed(seed: u64) -> Result<(), String> {
 
     let status = inspect_session_status(&opts.state_dir.clone().ok_or("missing state dir")?)
         .map_err(|e| format!("status after crash: {e}"))?;
-    if status.disposition == StatusDisposition::InDoubt {
-        let _reconciled = run_reconcile_command(
-            state_str,
-            ports.clock.as_ref(),
-            &ports.temp_id,
-            &ports.drain_wait,
-        )
-        .map_err(|e| format!("reconcile failed: {e}"))?;
-    }
-
     let resume_opts = parse_run_plan_opts(&[
         "run-plan",
         plan_str,
@@ -1064,20 +1156,33 @@ fn run_app_crash_and_resume_seed(seed: u64) -> Result<(), String> {
         "--resume",
     ])?;
     let mut lines_2 = Vec::new();
-    let final_out = execute_plan_with_ports(
-        &resume_opts,
-        AppDstSpawner {
-            model: model.clone(),
-            world: Arc::clone(&world),
-            clock: Arc::clone(&ports.clock),
+    let final_out = reconcile_and_resume_after_crash(
+        &format!("seed {seed}"),
+        &status,
+        || {
+            execute_plan_with_ports(
+                &resume_opts,
+                AppDstSpawner {
+                    model: model.clone(),
+                    world: Arc::clone(&world),
+                    clock: Arc::clone(&ports.clock),
+                },
+                ports.clock.as_ref(),
+                &ports.temp_id,
+                &ports.drain_wait,
+                &ports.interrupt,
+                |line| lines_2.push(line.to_owned()),
+            )
         },
-        ports.clock.as_ref(),
-        &ports.temp_id,
-        &ports.drain_wait,
-        &ports.interrupt,
-        |line| lines_2.push(line.to_owned()),
-    )
-    .map_err(|e| format!("seed {seed} resume failed: {e}"))?;
+        || {
+            run_reconcile_command(
+                state_str,
+                ports.clock.as_ref(),
+                &ports.temp_id,
+                &ports.drain_wait,
+            )
+        },
+    )?;
 
     let final_ctx = extract_final_context(&final_out)?;
     let hints = read_durable_job_hints(&state_dir)?;
@@ -1447,36 +1552,56 @@ fn verify_app_power_crash_snapshot(
         return Err(format!("crash {idx}: legal post-power-loss disk reported Corrupt"));
     }
     if crash.acknowledged() == 0 && logged_ids.is_empty() {
+        if status.disposition != StatusDisposition::NotStarted
+            || status.session_id.is_some()
+            || status.accepted_events.as_usize() != 0
+        {
+            return Err(format!(
+                "crash {idx}: crash with zero logged events reported disposition={:?} session_id={:?} accepted={}; expected NotStarted",
+                status.disposition,
+                status.session_id,
+                status.accepted_events.as_usize(),
+            ));
+        }
+        let has_event_log = crash_state.join(symbiote_runtime::EVENT_LOG_FILE_NAME).exists();
+        if has_event_log == (status.event_log_tail_health == EventLogTailHealth::Missing) {
+            return Err(format!(
+                "crash {idx}: event_log_tail_health {:?} disagreed with event_log.jsonl presence ({has_event_log})",
+                status.event_log_tail_health,
+            ));
+        }
         return Ok(());
     }
     let _prov_exists = crash_state.join(PROVENANCE_LOG_FILE_NAME).exists();
     let rec_temp = SimTempIdPort::new(&crash_root, NonZeroU32::MIN);
-    if status.disposition == StatusDisposition::InDoubt {
-        drop(
+    let resumed = reconcile_and_resume_after_crash(
+        &format!("crash {idx}"),
+        &status,
+        || {
+            let rec_world = Arc::new(Mutex::new(AppWorldState::default()));
+            execute_plan_with_ports(
+                &status_opt,
+                AppDstSpawner {
+                    model: expected.model.clone(),
+                    world: Arc::clone(&rec_world),
+                    clock: Arc::clone(&ports.clock),
+                },
+                ports.clock.as_ref(),
+                &rec_temp,
+                &ports.drain_wait,
+                &ports.interrupt,
+                |_| {},
+            )
+        },
+        || {
             run_reconcile_command(
                 crash_state_str,
                 ports.clock.as_ref(),
                 &rec_temp,
                 &ports.drain_wait,
             )
-            .map_err(|e| format!("crash {idx} reconcile: {e}"))?,
-        );
-    }
-    let rec_world = Arc::new(Mutex::new(AppWorldState::default()));
-    let resumed = execute_plan_with_ports(
-        &status_opt,
-        AppDstSpawner {
-            model: expected.model.clone(),
-            world: Arc::clone(&rec_world),
-            clock: Arc::clone(&ports.clock),
         },
-        ports.clock.as_ref(),
-        &rec_temp,
-        &ports.drain_wait,
-        &ports.interrupt,
-        |_| {},
-    )
-    .map_err(|e| format!("crash {idx} resume failed: {e}"))?;
+    )?;
     let resumed_ctx = extract_final_context(&resumed)?;
     if resumed_ctx != expected.live_ctx {
         return Err(format!(
@@ -1583,28 +1708,196 @@ fn app_power_loss_bindings_provenance_artifacts_and_logs_track() {
     }
 }
 
+/// Regression seeds (`14`, `26`, `32`) where power loss before the first persisted
+/// event leaves an empty state directory or only an empty `contexts.jsonl`.
+///
+/// Bound to `spec/features/app.feature` (`@APP-43`).
+#[cfg(unix)]
+#[test]
+fn app_power_loss_unstarted_session_seeds_report_not_started() {
+    for seed in [14u64, 26, 32] {
+        let res = run_app_power_loss_seed(seed);
+        assert!(res.is_ok(), "app power-loss unstarted regression seed {seed} failed: {res:?}");
+    }
+}
+
 /// Deep multi-seed opt-in sweep for in-process app execution and power-loss tracks.
 #[cfg(unix)]
 #[test]
 #[ignore = "deep opt-in app DST sweep; invoke with --ignored"]
 fn stress_app_dst_deep_sweep() {
+    let mut failures = Vec::new();
     for seed in 1u64..=24 {
-        assert!(run_app_crash_and_resume_seed(seed).is_ok(), "exec deep seed {seed} failed");
-        assert!(run_app_power_loss_seed(seed).is_ok(), "power deep seed {seed} failed");
+        if let Err(err) = run_app_crash_and_resume_seed(seed) {
+            failures.push(format!("exec deep seed {seed} failed: {err}"));
+        }
+        if let Err(err) = run_app_power_loss_seed(seed) {
+            failures.push(format!("power deep seed {seed} failed: {err}"));
+        }
     }
+    assert!(failures.is_empty(), "app DST deep sweep failures:\n{}", failures.join("\n"));
 }
 
-/// Known flaw: `T-BUG-APP-POWER-TRACK-SKIPS-RECONCILE`. Remove `should_panic` with the fix.
-///
-/// A resume that finds a job of a lost worker stops and asks for `sym reconcile`. That is
-/// correct, but the track counts it as a failure and does not try to reconcile and resume.
+/// Regression check for `T-BUG-APP-POWER-TRACK-SKIPS-RECONCILE`:
+/// when a power-loss crash snapshot has `StatusDisposition::Active` and `--resume`
+/// halts with `AppError::JobsInDoubt` naming only jobs that were in-flight in the
+/// crash snapshot, the track reconciles once, resumes once more, and verifies the
+/// final context matches the live run.
 #[cfg(unix)]
 #[test]
-#[should_panic(expected = "the track did not reconcile a session that asked for it")]
 fn app_power_loss_track_reconciles_a_session_that_asks_for_it() {
     let halted = (5u64..=20).filter_map(|seed| run_app_power_loss_seed(seed).err()).find(|error| {
-        error.contains("resume failed")
-            && error.contains("in-doubt job(s) requiring operator reconciliation")
+        error.contains("in-doubt job(s) requiring operator reconciliation")
+            || error.contains("JobsInDoubt")
     });
     assert_eq!(halted, None, "the track did not reconcile a session that asked for it");
+}
+
+fn make_in_doubt_list(job_ids: &[u64]) -> Result<InDoubtJobList, String> {
+    let mut items = Vec::with_capacity(job_ids.len());
+    for &raw_id in job_ids {
+        let non_zero = NonZeroU64::new(raw_id).ok_or_else(|| format!("zero JobId {raw_id}"))?;
+        let job_id =
+            JobId::try_new(non_zero).map_err(|e| format!("invalid JobId {raw_id}: {e}"))?;
+        items.push(InDoubtJobSummary {
+            job_id,
+            scope_id: ScopeInstanceId::const_new::<1>(),
+            transition_id: TransitionId::const_new::<1>(),
+            task_id: None,
+        });
+    }
+    InDoubtJobList::try_new(items).map_err(|e| format!("invalid InDoubtJobList: {e}"))
+}
+
+fn assert_resume_rejected(
+    label: &str,
+    already_reconciled: bool,
+    in_flight: &BTreeSet<JobId>,
+    err: &AppError,
+    expected_resume_calls: u32,
+    expected_reconcile_calls: u32,
+) {
+    let mut resume_calls = 0u32;
+    let mut reconcile_calls = 0u32;
+    let res: Result<&str, String> = resume_with_bounded_reconcile(
+        label,
+        already_reconciled,
+        in_flight,
+        || {
+            resume_calls += 1;
+            Err(err.clone())
+        },
+        || {
+            reconcile_calls += 1;
+            Ok(())
+        },
+    );
+    assert!(res.is_err(), "{label}: expected failure, got {res:?}");
+    assert_eq!(resume_calls, expected_resume_calls, "{label}: unexpected resume count");
+    assert_eq!(reconcile_calls, expected_reconcile_calls, "{label}: unexpected reconcile count");
+}
+
+/// Negative-control tests proving `resume_with_bounded_reconcile` never excuses
+/// an unexpected job ID in `JobsInDoubt`, an empty `JobsInDoubt` list, a second
+/// `JobsInDoubt` stop after reconciling once, or a stop after pre-resume reconcile.
+#[test]
+fn app_resume_reconcile_guard_negative_controls_reject_wrong_or_repeated_stops()
+-> Result<(), String> {
+    assert!(can_become_in_doubt_on_resume(JobPhase::Submitted));
+    assert!(can_become_in_doubt_on_resume(JobPhase::Running));
+    assert!(can_become_in_doubt_on_resume(JobPhase::InDoubt));
+    assert!(!can_become_in_doubt_on_resume(JobPhase::Created));
+    assert!(!can_become_in_doubt_on_resume(JobPhase::CancelObserved));
+    assert!(!can_become_in_doubt_on_resume(JobPhase::Succeeded));
+    assert!(!can_become_in_doubt_on_resume(JobPhase::Failed));
+    assert!(!can_become_in_doubt_on_resume(JobPhase::Cancelled));
+    assert!(!can_become_in_doubt_on_resume(JobPhase::Retried));
+
+    let in_flight: BTreeSet<JobId> = [JobId::const_new::<2>()].into_iter().collect();
+    let valid_list = make_in_doubt_list(&[2])?;
+    let wrong_list = make_in_doubt_list(&[99])?;
+    let mixed_list = make_in_doubt_list(&[2, 99])?;
+    let empty_list = make_in_doubt_list(&[])?;
+
+    // 1. Positive control: valid single JobsInDoubt naming an in-flight snapshot job
+    // reconciles once and resumes once to succeed.
+    let mut resume_calls = 0u32;
+    let mut reconcile_calls = 0u32;
+    let ok_res = resume_with_bounded_reconcile(
+        "positive",
+        false,
+        &in_flight,
+        || {
+            resume_calls += 1;
+            if resume_calls == 1 {
+                Err(AppError::JobsInDoubt(valid_list.clone()))
+            } else {
+                Ok("completed")
+            }
+        },
+        || {
+            reconcile_calls += 1;
+            Ok(())
+        },
+    );
+    assert_eq!(ok_res, Ok("completed"));
+    assert_eq!(resume_calls, 2);
+    assert_eq!(reconcile_calls, 1);
+
+    // 2. Unexpected, mixed, or empty job lists fail without reconciling.
+    assert_resume_rejected(
+        "wrong-job",
+        false,
+        &in_flight,
+        &AppError::JobsInDoubt(wrong_list),
+        1,
+        0,
+    );
+    assert_resume_rejected(
+        "mixed-job",
+        false,
+        &in_flight,
+        &AppError::JobsInDoubt(mixed_list),
+        1,
+        0,
+    );
+    assert_resume_rejected(
+        "empty-list",
+        false,
+        &in_flight,
+        &AppError::JobsInDoubt(empty_list),
+        1,
+        0,
+    );
+
+    // 3. A second JobsInDoubt stop after reconciling once fails without a second reconcile.
+    assert_resume_rejected(
+        "second-stop",
+        false,
+        &in_flight,
+        &AppError::JobsInDoubt(valid_list.clone()),
+        2,
+        1,
+    );
+
+    // 4. JobsInDoubt after pre-resume reconciliation already ran fails without reconciling again.
+    assert_resume_rejected(
+        "already-reconciled",
+        true,
+        &in_flight,
+        &AppError::JobsInDoubt(valid_list),
+        1,
+        0,
+    );
+
+    // 5. Non-JobsInDoubt errors fail directly without reconciling.
+    assert_resume_rejected(
+        "other-error",
+        false,
+        &in_flight,
+        &AppError::SessionHalted(HaltKind::Stuck),
+        1,
+        0,
+    );
+    Ok(())
 }

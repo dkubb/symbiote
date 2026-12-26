@@ -33,7 +33,7 @@ use crate::cli::OutputFormat;
 use crate::review::{PreferencesPath, SignalLogPath};
 use crate::watch::{
     DEFAULT_WATCH_REPO, SignalLogRecord as WatchSignalLogRecord, WATCH_SIGNAL_LOG_DIR_NAME,
-    WATCH_SIGNAL_LOG_FILE_NAME, WatchRepoPath, WatchScratchDir,
+    WATCH_SIGNAL_LOG_FILE_NAME, WatchLogFormatVersion, WatchRepoPath, WatchScratchDir,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -314,7 +314,7 @@ mod signal_log_decoding {
             )?;
             let line1 = sample_jsonl_line(EventId::try_new(10, 1).ok()?, ev1)?;
             let watch_rec = WatchSignalLogRecord {
-                format_version: FormatVersion::V1,
+                format_version: WatchLogFormatVersion::CURRENT,
                 event_id: EventId::try_new(7, 1).ok()?,
                 event: ev2,
                 seed_window: None,

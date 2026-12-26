@@ -347,7 +347,7 @@ mod format_session_status {
                     disposition,
                     context_status: ContextRecoveryStatus::Verified,
                     context_warning: None,
-                    event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
+                    event_log_tail_health: crate::status::EventLogTailHealth::Clean,
                     context_log_tail_health: ContextLogTailHealth::Clean,
                     provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Missing,
                     accepted_events: accepted_dom,
@@ -906,7 +906,7 @@ mod complete_text_and_json_formatters {
                         disposition: StatusDisposition::InDoubt,
                         context_status: ContextRecoveryStatus::Unavailable,
                         context_warning: if has_warning { Some(diag) } else { None },
-                        event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
+                        event_log_tail_health: crate::status::EventLogTailHealth::Clean,
                         context_log_tail_health: ContextLogTailHealth::Clean,
                         provenance_log_tail_health: ProvenanceLogTailHealth::Clean,
                         accepted_events: EventCount::const_new::<4>(),
@@ -1029,7 +1029,7 @@ mod complete_text_and_json_formatters {
                 let parsed = serde_json::from_str::<Value>(&w_json);
                 prop_assert!(parsed.is_ok());
                 if let Ok(v) = parsed {
-                    prop_assert_eq!(v["format_version"].as_u64(), Some(1));
+                    prop_assert_eq!(v["format_version"].as_u64(), Some(2));
                 }
                 let w_text = crate::format_watch_report(&watch, OutputFormat::Text);
                 prop_assert!(w_text.contains("Symbiote Watch Report"));

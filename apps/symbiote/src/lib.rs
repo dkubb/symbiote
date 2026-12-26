@@ -445,9 +445,10 @@ pub use symbiote_plan::{MaxTaskTries, TaskAttempt, TaskTryNumber};
 pub use symbiote_runtime::LogTailHealth;
 
 pub use crate::status::{
-    CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, JobProducerProvenance,
-    JobStatusList, JobStatusSummary, MAX_STATUS_JOBS, ProvenanceLogTailHealth, SessionRecordList,
-    SessionStatusSummary, StatusDiagnostic, StatusDisposition, inspect_session_status,
+    CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, EventLogTailHealth,
+    JobProducerProvenance, JobStatusList, JobStatusSummary, MAX_STATUS_JOBS,
+    ProvenanceLogTailHealth, SessionRecordList, SessionStatusSummary, StatusDiagnostic,
+    StatusDisposition, inspect_session_status,
 };
 pub use crate::telemetry::{
     CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,
@@ -460,16 +461,16 @@ pub use crate::watch::{
     CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS, DEFAULT_WATCH_DST_SEEDS,
     DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
     DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading, DstCovReadingError, DstFailureScope,
-    DstFailureWitness, FAULT_SEED_OFFSET, GitRefName, MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR,
+    DstFailureWitness, GitRefName, MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR,
     MAX_SIGNAL_SUMMARY_BYTES, MAX_WATCH_CYCLES, MAX_WATCH_PASS_BUDGET_SECS,
     MAX_WATCH_PASS_OUTPUT_BYTES, MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE,
-    MAX_WATCH_WINDOW_BUDGET_MS, SCHEDULE_SEED_OFFSET, SafeGitRef, SafeGitRefError, SeedWindow,
-    SeedWindowError, SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME,
-    WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME,
-    WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
-    WatchExplorationMode, WatchExplorationSummary, WatchMaxCycles, WatchMaxPasses, WatchOptions,
-    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchProbeCadence,
-    WatchRepoPath, WatchReport, WatchScratchDir, WatchStopReason, WatchWindowBudgetMs,
+    MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef, SafeGitRefError, SeedWindow, SeedWindowError,
+    SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME, WATCH_DST_FAILURE_TAG,
+    WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME, WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX,
+    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchExplorationMode, WatchExplorationSummary,
+    WatchLogFormatVersion, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
+    WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchProbeCadence, WatchRepoPath,
+    WatchReport, WatchScratchDir, WatchSignalLogDecodeError, WatchStopReason, WatchWindowBudgetMs,
     bounded_output_split_budgets, execute_watch_with_ports, format_bounded_pass_output,
     load_signal_log, parse_and_replay_signal_log, parse_dst_cov_reading, parse_dst_failure_line,
     parse_dst_failure_records, parse_dst_failure_witnesses, parse_surviving_mutant_witness,

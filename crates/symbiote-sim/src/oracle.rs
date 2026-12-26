@@ -9,9 +9,10 @@ use symbiote_event_log::{Accepted, CausalDepth, CausalRecord, EventId};
 use symbiote_kernel::{
     ArtifactDigest, CapabilityId, CoordinatorSteeringState, CreatedJobSummary, ExecutionState,
     ExecutionView, Fact, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, JobRecord, KernelError,
-    KernelToken, ReadyTransition, RetrySafetyEvidence, RevisionId, ScopeInstanceId, ScopeRollup,
-    SessionId, SessionLateNotificationCount, SessionRecord, SessionRunSalt, SessionStatus,
-    SpliceAdmissibility, SteeringGuidance, UnmatchedDataToken, should_advance_session_head,
+    KernelToken, LateNotificationCount, ReadyTransition, RetryEvidenceCount, RetrySafetyEvidence,
+    RevisionId, ScopeInstanceId, ScopeRollup, SessionId, SessionLateNotificationCount,
+    SessionRecord, SessionRunSalt, SessionStatus, SpliceAdmissibility, SteeringGuidance,
+    UnmatchedDataToken, should_advance_session_head,
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
 use symbiote_runtime::{
@@ -1312,18 +1313,21 @@ fn verify_context_entries_bijection<Item: Clone + Eq + Hash + ContextItemBytes>(
     Ok(())
 }
 
+type ProjectedSessionSummary =
+    (SessionStatus, ContextId, ContextId, CoordinatorSteeringState, SessionLateNotificationCount);
+
 struct FactDerivedProjection {
     run_salt: Option<SessionRunSalt>,
     highest_revision: RevisionId,
     late_notifications: BTreeMap<JobId, Vec<EventId>>,
-    session_late_notification_count: usize,
+    session_late_notification_count: SessionLateNotificationCount,
     retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
     current_retry_evidence: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
     steering_state: CoordinatorSteeringState,
     pending_guidance: Vec<SteeringGuidance>,
     session_pending_guidance: BTreeMap<SessionId, Vec<SteeringGuidance>>,
     job_consumed_guidance: BTreeMap<JobId, Vec<SteeringGuidance>>,
-    sessions: BTreeMap<SessionId, (SessionStatus, ContextId, ContextId, CoordinatorSteeringState)>,
+    sessions: BTreeMap<SessionId, ProjectedSessionSummary>,
     context_owners: BTreeMap<ContextId, SessionId>,
 }
 
@@ -1343,7 +1347,6 @@ struct FactProjectionAccumulator {
     run_salt: Option<SessionRunSalt>,
     highest_revision: Option<RevisionId>,
     late_notifications: BTreeMap<JobId, Vec<EventId>>,
-    per_session_late_counts: BTreeMap<SessionId, usize>,
     retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
     current_retry_evidence: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
     steering_state: Option<CoordinatorSteeringState>,
@@ -1353,7 +1356,7 @@ struct FactProjectionAccumulator {
     context_owners: BTreeMap<ContextId, SessionId>,
     job_owners: BTreeMap<JobId, SessionId>,
     session_heads: BTreeMap<SessionId, (CausalDepth, EventId, ContextId)>,
-    sessions: BTreeMap<SessionId, (SessionStatus, ContextId, ContextId, CoordinatorSteeringState)>,
+    sessions: BTreeMap<SessionId, ProjectedSessionSummary>,
 }
 
 impl FactProjectionAccumulator {
@@ -1367,6 +1370,15 @@ impl FactProjectionAccumulator {
                 entry.2 = ctx;
             });
         }
+    }
+
+    fn record_late_notification(&mut self, event_id: EventId, job: JobId) {
+        self.late_notifications.entry(job).or_default().push(event_id);
+        self.job_owners.get(&job).copied().into_iter().for_each(|sid| {
+            let _ = self.sessions.entry(sid).and_modify(|entry| {
+                entry.4 = entry.4.increment().unwrap_or(SessionLateNotificationCount::MAX);
+            });
+        });
     }
 
     fn apply(&mut self, event: &Accepted<Fact>) {
@@ -1387,6 +1399,7 @@ impl FactProjectionAccumulator {
                         *initial_context_id,
                         *initial_context_id,
                         CoordinatorSteeringState::Running,
+                        SessionLateNotificationCount::ZERO,
                     ),
                 );
             }
@@ -1421,10 +1434,7 @@ impl FactProjectionAccumulator {
                 self.highest_revision = Some(current.max(*new_revision));
             }
             Fact::LateNotificationRecorded { job, .. } => {
-                self.late_notifications.entry(*job).or_default().push(event.id());
-                self.job_owners.get(job).copied().into_iter().for_each(|sid| {
-                    *self.per_session_late_counts.entry(sid).or_insert(0) += 1;
-                });
+                self.record_late_notification(event.id(), *job);
             }
             Fact::RetryEvidenceRecorded { job, evidence, .. } => {
                 let _ = self
@@ -1538,8 +1548,8 @@ impl FactProjectionAccumulator {
         }
         let session_late_notification_count = self
             .first_session
-            .and_then(|sid| self.per_session_late_counts.get(&sid).copied())
-            .unwrap_or(0);
+            .and_then(|sid| self.sessions.get(&sid).map(|entry| entry.4))
+            .unwrap_or(SessionLateNotificationCount::ZERO);
         FactDerivedProjection {
             run_salt: self.run_salt,
             highest_revision: self.highest_revision.unwrap_or(INITIAL_REVISION_ID),
@@ -1570,9 +1580,7 @@ fn verify_view_projection_against_facts(
     if fp.highest_revision != expected.highest_revision {
         return Err(OracleError::StateMismatch { field: "highest_revision" });
     }
-    if usize::from(*fp.session_late_notification_count.as_inner())
-        != expected.session_late_notification_count
-    {
+    if fp.session_late_notification_count != expected.session_late_notification_count {
         return Err(OracleError::StateMismatch { field: "session_late_notification_count" });
     }
     if fp.late_notifications != expected.late_notifications {
@@ -1581,7 +1589,15 @@ fn verify_view_projection_against_facts(
     let expected_late_counts: BTreeMap<JobId, usize> = fp
         .jobs
         .keys()
-        .map(|&job| (job, expected.late_notifications.get(&job).map_or(0, Vec::len)))
+        .map(|&job| {
+            let count =
+                expected.late_notifications.get(&job).map_or(LateNotificationCount::ZERO, |ids| {
+                    ids.iter().fold(LateNotificationCount::ZERO, |acc, _| {
+                        acc.increment().unwrap_or(LateNotificationCount::MAX)
+                    })
+                });
+            (job, count.as_usize())
+        })
         .collect();
     if late_counts != &expected_late_counts {
         return Err(OracleError::StateMismatch { field: "late_notification_count" });
@@ -1595,7 +1611,17 @@ fn verify_view_projection_against_facts(
     let expected_retry_counts: BTreeMap<JobId, usize> = fp
         .jobs
         .keys()
-        .map(|&job| (job, expected.current_retry_evidence.get(&job).map_or(0, BTreeMap::len)))
+        .map(|&job| {
+            let count = expected.current_retry_evidence.get(&job).map_or(
+                RetryEvidenceCount::ZERO,
+                |entries| {
+                    entries.keys().fold(RetryEvidenceCount::ZERO, |acc, _| {
+                        acc.increment().unwrap_or(RetryEvidenceCount::MAX)
+                    })
+                },
+            );
+            (job, count.as_usize())
+        })
         .collect();
     if retry_counts != &expected_retry_counts {
         return Err(OracleError::StateMismatch { field: "retry_evidence_count" });
@@ -1615,14 +1641,20 @@ fn verify_view_projection_against_facts(
     if fp.context_owners != expected.context_owners {
         return Err(OracleError::StateMismatch { field: "context_owners" });
     }
-    let observed_sessions: BTreeMap<
-        SessionId,
-        (SessionStatus, ContextId, ContextId, CoordinatorSteeringState),
-    > = fp
+    let observed_sessions: BTreeMap<SessionId, ProjectedSessionSummary> = fp
         .sessions
         .iter()
         .map(|(&sid, rec)| {
-            (sid, (rec.status, rec.initial_context_id, rec.head, rec.steering_state))
+            (
+                sid,
+                (
+                    rec.status,
+                    rec.initial_context_id,
+                    rec.head,
+                    rec.steering_state,
+                    rec.late_notification_count,
+                ),
+            )
         })
         .collect();
     if observed_sessions != expected.sessions {
@@ -1727,16 +1759,12 @@ fn check_view_projection_parity(
     let late_counts: BTreeMap<JobId, usize> = fp
         .jobs
         .keys()
-        .filter_map(|&job| {
-            view.late_notification_count(job).map(|count| (job, usize::from(*count.as_inner())))
-        })
+        .filter_map(|&job| view.late_notification_count(job).map(|count| (job, count.as_usize())))
         .collect();
     let retry_counts: BTreeMap<JobId, usize> = fp
         .jobs
         .keys()
-        .filter_map(|&job| {
-            view.retry_evidence_count(job).map(|count| (job, usize::from(*count.as_inner())))
-        })
+        .filter_map(|&job| view.retry_evidence_count(job).map(|count| (job, count.as_usize())))
         .collect();
     verify_view_projection_against_facts(
         view.event_log().accepted(),

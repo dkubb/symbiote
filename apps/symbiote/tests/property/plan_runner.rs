@@ -1,3 +1,6 @@
+#[path = "../support/worker_wait.rs"]
+mod worker_wait;
+
 use core::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -1373,12 +1376,8 @@ mod execute_plan_with_spawner_and_clock {
                 })
                 .to_string(),
             );
-            let first = execute_plan_with_spawner(
-                &fresh,
-                ThreadedProcessSpawner::new(r1),
-                std::thread::sleep,
-                |_| {},
-            );
+            let (first_spawner, first_sleep) = worker_wait::tracked_threaded_spawner(r1);
+            let first = execute_plan_with_spawner(&fresh, first_spawner, first_sleep, |_| {});
             let is_resumable = matches!(
                 first,
                 Err(crate::session::AppError::TickBudgetExceeded {
@@ -1386,7 +1385,7 @@ mod execute_plan_with_spawner_and_clock {
                     ..
                 })
             );
-            prop_assert!(is_resumable);
+            prop_assert!(is_resumable, "unexpected first outcome: {first:?}");
 
             let ctx_path = state_path.join(CONTEXT_LOG_FILE_NAME);
             let Ok(orig_ctx) = fs::read_to_string(&ctx_path) else {
@@ -1438,12 +1437,10 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<32>(),
                 ..fresh
             };
-            let resumed = execute_plan_with_spawner(
-                &resume_opts,
-                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                std::thread::sleep,
-                |_| {},
-            );
+            let (resume_spawner, resume_sleep) =
+                worker_wait::tracked_threaded_spawner(FakeProcessRunner::new());
+            let resumed =
+                execute_plan_with_spawner(&resume_opts, resume_spawner, resume_sleep, |_| {});
             prop_assert!(resumed.is_err());
         }
 
@@ -2221,8 +2218,8 @@ mod complete_a3_leaves {
         TaskWorktreePath,
     };
     use symbiote_runtime::{
-        ClockPort, EventLogSnapshot, LogTailHealth, MonotonicInstant, ReportDropCause,
-        SessionPersistence, StoreError, StoreIoErrorKind, StoreIoOp,
+        ClockPort, EventLogSnapshot, MonotonicInstant, ReportDropCause, SessionPersistence,
+        StoreError, StoreIoErrorKind, StoreIoOp,
     };
     use symbiote_scheduler::Capacity;
 
@@ -3363,7 +3360,7 @@ mod complete_a3_leaves {
                                 build_validated_resume_state(
                                     persist,
                                     bad_snap_p,
-                                    LogTailHealth::Clean,
+                                    crate::status::EventLogTailHealth::Clean,
                                     LoadedContextLog::Present(
                                         ContextStore::new(),
                                         crate::status::ContextLogTailHealth::Clean,
@@ -3378,7 +3375,7 @@ mod complete_a3_leaves {
                                 build_validated_resume_state(
                                     persist,
                                     bad_snap_m,
-                                    LogTailHealth::Clean,
+                                    crate::status::EventLogTailHealth::Clean,
                                     LoadedContextLog::Missing,
                                 )
                                 .is_err()
@@ -3395,7 +3392,7 @@ mod complete_a3_leaves {
                                 build_validated_resume_state(
                                     persist,
                                     EventLogSnapshot::default(),
-                                    LogTailHealth::Clean,
+                                    crate::status::EventLogTailHealth::Clean,
                                     LoadedContextLog::Unreadable(unsup),
                                 )
                                 .is_err()
@@ -3411,7 +3408,7 @@ mod complete_a3_leaves {
                                 build_validated_resume_state(
                                     persist,
                                     bad_snap,
-                                    LogTailHealth::Clean,
+                                    crate::status::EventLogTailHealth::Clean,
                                     LoadedContextLog::Unreadable(io_st),
                                 )
                                 .is_err()
@@ -5436,12 +5433,64 @@ tasks:
                     // Non-empty dir without event_log.jsonl & with empty event_log.jsonl
                     let nonempty_dir = tmp.0.join("nonempty");
                     prop_assert!(fs::create_dir_all(&nonempty_dir).is_ok());
-                    prop_assert!(fs::write(nonempty_dir.join("stray.txt"), "hi").is_ok());
                     if let Ok(sd_ne) = StateDirPath::try_new(nonempty_dir.to_string_lossy().into_owned()) {
-                        prop_assert!(super::super::validate_fresh_state_readonly(&sd_ne).is_err());
-                        prop_assert!(super::super::validate_resume_state_readonly(
+                        // Empty dir (no event_log.jsonl) -> empty state dir refusal
+                        let empty_res = super::super::validate_resume_state_readonly(
                             &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
-                        ).is_err());
+                        );
+                        let is_empty_resume = matches!(
+                            empty_res,
+                            Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                                if detail.contains("cannot resume empty state directory")
+                                    && detail.contains("zero persisted events")
+                        );
+                        prop_assert!(is_empty_resume);
+                        let rec_empty = super::super::require_non_empty_event_snapshot(
+                            super::super::EmptyStateAction::Reconcile,
+                            &sd_ne,
+                            &EventLogSnapshot::new(),
+                        );
+                        let is_empty_reconcile = matches!(
+                            rec_empty,
+                            Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                                if detail.contains("cannot reconcile empty state directory")
+                                    && detail.contains("zero persisted events")
+                        );
+                        prop_assert!(is_empty_reconcile);
+                        // Only empty contexts.jsonl -> empty state dir refusal
+                        prop_assert!(fs::write(nonempty_dir.join("contexts.jsonl"), "").is_ok());
+                        let empty_ctx_res = super::super::validate_resume_state_readonly(
+                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                        );
+                        let is_empty_ctx_resume = matches!(
+                            empty_ctx_res,
+                            Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                                if detail.contains("cannot resume empty state directory")
+                                    && detail.contains("zero persisted events")
+                        );
+                        prop_assert!(is_empty_ctx_resume);
+                        // Non-empty contexts.jsonl without event_log.jsonl -> damage refusal
+                        prop_assert!(fs::write(nonempty_dir.join("contexts.jsonl"), "x").is_ok());
+                        let nonempty_ctx_res = super::super::validate_resume_state_readonly(
+                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                        );
+                        let is_nonempty_ctx_damage = matches!(
+                            nonempty_ctx_res,
+                            Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
+                        );
+                        prop_assert!(is_nonempty_ctx_damage);
+                        drop(fs::remove_file(nonempty_dir.join("contexts.jsonl")));
+                        // Stray entry without event_log.jsonl -> damage refusal
+                        prop_assert!(fs::write(nonempty_dir.join("stray.txt"), "hi").is_ok());
+                        prop_assert!(super::super::validate_fresh_state_readonly(&sd_ne).is_err());
+                        let stray_res = super::super::validate_resume_state_readonly(
+                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                        );
+                        let is_stray_damage = matches!(
+                            stray_res,
+                            Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
+                        );
+                        prop_assert!(is_stray_damage);
                         // Empty event_log.jsonl
                         prop_assert!(fs::write(nonempty_dir.join("event_log.jsonl"), "").is_ok());
                         prop_assert!(super::super::validate_fresh_state_readonly(&sd_ne).is_err());

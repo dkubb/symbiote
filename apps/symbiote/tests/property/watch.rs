@@ -29,14 +29,14 @@ use super::{
     CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
     DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading, DstCovReadingError, DstFailureScope,
-    FAULT_SEED_OFFSET, GitRefName, MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR,
-    MAX_SIGNAL_SUMMARY_BYTES, MAX_WATCH_CYCLES, MAX_WATCH_PASS_OUTPUT_BYTES, MAX_WATCH_PASSES,
-    MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SCHEDULE_SEED_OFFSET, SafeGitRef,
-    SafeGitRefError, SeedWindow, SeedWindowError, SignalLogPath, SignalLogRecord,
-    WATCH_ARTIFACTS_DIR_NAME, WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME,
-    WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
-    WatchExplorationMode, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
-    WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchScratchDir,
+    GitRefName, MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR, MAX_SIGNAL_SUMMARY_BYTES,
+    MAX_WATCH_CYCLES, MAX_WATCH_PASS_OUTPUT_BYTES, MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE,
+    MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef, SafeGitRefError, SeedWindow, SeedWindowError,
+    SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME, WATCH_DST_FAILURE_TAG,
+    WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME, WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX,
+    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchExplorationMode, WatchLogFormatVersion,
+    WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind,
+    WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchScratchDir, WatchSignalLogDecodeError,
     WatchStopReason, WatchWindowBudgetMs, append_signal_line_with_io, bounded_output_split_budgets,
     build_causal_parents, build_linked_tags, build_watch_command_spec,
     collect_pass_artifacts_with_tag, emit_signal_record_from_parts, encode_observation_record_json,
@@ -290,6 +290,29 @@ proptest! {
 
         let mp_str = WatchMaxPasses::from_str(&raw_passes.to_string());
         prop_assert_eq!(mp_str.is_ok(), (1..=MAX_WATCH_PASSES).contains(&raw_passes));
+
+        let v_str = WatchLogFormatVersion::from_str(&raw_passes.to_string());
+        prop_assert_eq!(v_str.is_ok(), (1..=2).contains(&raw_passes));
+        prop_assert!(WatchLogFormatVersion::from_str("abc").is_err());
+        let decoded_v = WatchLogFormatVersion::decode_wire(raw_passes);
+        prop_assert_eq!(decoded_v.is_ok(), (1..=2).contains(&raw_passes));
+        if let Ok(v) = decoded_v {
+            prop_assert_eq!(v.as_u8(), raw_passes);
+            prop_assert_eq!(v.is_legacy_v1(), raw_passes == 1);
+            prop_assert_eq!(v.to_string(), raw_passes.to_string());
+        } else if let Err(err) = decoded_v {
+            prop_assert!(err.to_string().contains("expected `1` or `2`"));
+        }
+        if let Some(nz) = NonZeroU8::new(raw_passes) {
+            prop_assert_eq!(WatchLogFormatVersion::try_new(nz).is_ok(), raw_passes <= 2);
+        }
+        drop(
+            WatchSignalLogDecodeError::InvalidSeedWindow {
+                version: 2,
+                detail: "bad".to_owned(),
+            }
+            .to_string(),
+        );
         prop_assert!(WatchMaxPasses::from_str("abc").is_err());
         if let Some(nz) = NonZeroU8::new(raw_passes) {
             let parsed = WatchMaxPasses::try_new(nz);
@@ -568,7 +591,7 @@ proptest! {
                     1 => {
                         let mut val = serde_json::from_str::<serde_json::Value>(&line)
                             .unwrap_or(serde_json::Value::Null);
-                        val["format_version"] = serde_json::Value::from(2);
+                        val["format_version"] = serde_json::Value::from(3);
                         val.to_string()
                     }
                     2 => format!("{line}\n{line}\n"),
@@ -582,23 +605,25 @@ proptest! {
         // SeedWindow, DstCovReading, parsers, and rehydration
         let count10 = SeedCount::const_new::<10>();
         if let Some(w0) = SeedWindow::try_new(0, count10) {
-            prop_assert_eq!(w0.workflow_seed(), 0);
-            prop_assert_eq!(w0.schedule_seed(), SCHEDULE_SEED_OFFSET);
-            prop_assert_eq!(w0.fault_seed(), FAULT_SEED_OFFSET);
+            prop_assert_eq!(w0.start_seed(), 0);
+            prop_assert_eq!(w0.seed_count(), count10);
             prop_assert_eq!(w0.next_seed(), 10);
             if let Ok(s) = serde_json::to_string(&w0) {
+                prop_assert!(!s.contains("workflow_seed"));
+                prop_assert!(!s.contains("schedule_seed"));
+                prop_assert!(!s.contains("fault_seed"));
                 prop_assert_eq!(serde_json::from_str::<SeedWindow>(&s).ok(), Some(w0));
                 let empty_obj = "{}";
                 prop_assert!(serde_json::from_str::<SeedWindow>(empty_obj).is_err());
                 let bad_oob = s.replacen("\"start_seed\":0", "\"start_seed\":1000000001", 1);
                 prop_assert!(serde_json::from_str::<SeedWindow>(&bad_oob).is_err());
-                let bad_der = s.replacen("\"next_seed\":10", "\"next_seed\":11", 1);
-                prop_assert!(serde_json::from_str::<SeedWindow>(&bad_der).is_err());
+                let bad_next = s.replacen("\"next_seed\":10", "\"next_seed\":11", 1);
+                prop_assert!(serde_json::from_str::<SeedWindow>(&bad_next).is_err());
             }
         }
         prop_assert!(SeedWindow::try_new(MAX_SEED_CURSOR + 1, count10).is_none());
         drop(SeedWindowError::StartOutOfBounds { start_seed: 1 }.to_string());
-        drop(SeedWindowError::InconsistentDerivedSeeds.to_string());
+        drop(SeedWindowError::InconsistentNextSeed.to_string());
 
         if let (Some(r0), Some(r1), Some(r_full)) = (
             DstCovReading::try_new(150, 200),
@@ -637,11 +662,34 @@ proptest! {
         prop_assert!(extract_mutant_crate_name_with_fallback("crates/symbiote-babl", "").is_some());
         prop_assert!(extract_mutant_crate_name_with_fallback("crates/BAD/src/x.rs", "").is_none());
 
-        if let Ok((recs, _)) = parse_and_replay_signal_log(include_str!("../fixtures/watch_continuous_signal_log_v1.jsonl")) {
+        let cont_v1 = include_str!("../fixtures/watch_continuous_signal_log_v1.jsonl");
+        let cont_v2 = include_str!("../fixtures/watch_continuous_signal_log_v2.jsonl");
+        if let Ok((recs, _)) = parse_and_replay_signal_log(cont_v1) {
             drop(rehydrate_commit_states(&recs));
             let rev: Vec<SignalLogRecord> = recs.into_iter().rev().collect();
             drop(rehydrate_commit_states(&rev));
         }
+        prop_assert!(parse_and_replay_signal_log(cont_v2).is_ok());
+        prop_assert!(
+            parse_and_replay_signal_log(&cont_v1.replacen("\"next_seed\":10", "\"next_seed\":11", 1))
+                .is_err()
+        );
+        prop_assert!(
+            parse_and_replay_signal_log(&cont_v2.replacen(
+                "\"format_version\":2,\"seed_window\"",
+                "\"format_version\":1,\"seed_window\"",
+                1
+            ))
+            .is_err()
+        );
+        prop_assert!(
+            parse_and_replay_signal_log(&cont_v1.replacen(
+                "\"format_version\":1,\"seed_window\"",
+                "\"format_version\":2,\"seed_window\"",
+                1
+            ))
+            .is_err()
+        );
 
         let mut w = PropWriter(fail_write);
         let write_ok = write_signal_line(&mut w, "{}").is_ok();

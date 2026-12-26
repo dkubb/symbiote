@@ -7,14 +7,13 @@ use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{ExecutionState, Fact, KernelError, SessionId};
 use symbiote_plan::CompiledPlan;
-use symbiote_runtime::{
-    EventLogSnapshot, LogTailHealth, RuntimeError, SessionPersistence, StoreError,
-};
+use symbiote_runtime::{EventLogSnapshot, RuntimeError, SessionPersistence, StoreError};
 
 use crate::cli::{PlanCapacity, StateDirPath};
 use crate::session::{AppError, kernel_err_to_app};
 use crate::status::{
-    ContextLogTailHealth, ContextRecoveryStatus, StatusDiagnostic, bound_diagnostic,
+    ContextLogTailHealth, ContextRecoveryStatus, EventLogTailHealth, StatusDiagnostic,
+    bound_diagnostic,
 };
 
 use super::bindings::{PersistedPlanBindings, SessionRunConfig, load_plan_bindings};
@@ -82,6 +81,43 @@ pub(super) fn verify_resumed_plan(
     })
 }
 
+/// Closed action classification for refusing an unstarted empty state directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmptyStateAction {
+    Resume,
+    Reconcile,
+}
+
+impl EmptyStateAction {
+    #[inline]
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Resume => "resume",
+            Self::Reconcile => "reconcile",
+        }
+    }
+}
+
+/// Refuse an empty [`EventLogSnapshot`] with the canonical `state_dir` configuration
+/// error shared across `run-plan --resume` and `sym reconcile`.
+pub(crate) fn require_non_empty_event_snapshot(
+    action: EmptyStateAction,
+    state_dir: &StateDirPath,
+    snapshot: &EventLogSnapshot,
+) -> Result<(), AppError> {
+    if snapshot.is_empty() {
+        return Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "cannot {} empty state directory `{}` with zero persisted events",
+                action.verb(),
+                state_dir.as_str()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Closed context verification outcome carried inside [`ValidatedResumeState`].
 pub(crate) enum ContextReplayOutcome {
     /// Every referenced `ContextId` was verified against `contexts.jsonl` by
@@ -109,7 +145,7 @@ pub(crate) enum ContextReplayOutcome {
 pub(crate) struct ValidatedResumeState {
     persistence: SessionPersistence,
     snapshot: EventLogSnapshot,
-    event_log_tail_health: LogTailHealth,
+    event_log_tail_health: EventLogTailHealth,
     state: ExecutionState,
     context_replay: ContextReplayOutcome,
 }
@@ -129,7 +165,7 @@ impl ValidatedResumeState {
 
     #[inline]
     #[must_use]
-    pub(crate) const fn event_log_tail_health(&self) -> LogTailHealth {
+    pub(crate) const fn event_log_tail_health(&self) -> EventLogTailHealth {
         self.event_log_tail_health
     }
 
@@ -252,7 +288,7 @@ pub(crate) fn restore_rejected_ids(
 pub(super) fn build_validated_resume_state(
     persistence: SessionPersistence,
     snapshot: EventLogSnapshot,
-    event_log_tail_health: LogTailHealth,
+    event_log_tail_health: EventLogTailHealth,
     loaded_contexts: LoadedContextLog,
 ) -> Result<ValidatedResumeState, AppError> {
     let ReplayedSessionContexts { mut state, context_replay } = match loaded_contexts {
@@ -409,15 +445,7 @@ pub(super) fn validate_resume_event_snapshot(
     expected_bindings: &PersistedPlanBindings,
     requested_capacity: PlanCapacity,
 ) -> Result<(SessionId, SessionRunConfig), AppError> {
-    if snapshot.is_empty() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "cannot resume empty state directory `{}` with zero persisted events",
-                state_dir.as_str()
-            ),
-        });
-    }
+    require_non_empty_event_snapshot(EmptyStateAction::Resume, state_dir, snapshot)?;
     ExecutionState::replay(&snapshot.accepted).map_err(kernel_err_to_app).and_then(|mut state| {
         restore_rejected_ids(&mut state, &snapshot.rejected)?;
         verify_resumed_plan(

@@ -18,8 +18,8 @@ use symbiote_runtime::{
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use super::{
-    CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, JobStatusList,
-    MAX_STATUS_JOBS, ProvenanceLogTailHealth, StatusDisposition, bound_diagnostic,
+    CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, EventLogTailHealth,
+    JobStatusList, MAX_STATUS_JOBS, ProvenanceLogTailHealth, StatusDisposition, bound_diagnostic,
     inspect_session_status,
 };
 use crate::cli::StateDirPath;
@@ -359,8 +359,17 @@ mod inspect_session_status {
         assert_closed_set_serde(StatusDisposition::members());
         assert_closed_set_serde(CancelRequestState::members());
         assert_closed_set_serde(ContextRecoveryStatus::members());
+        assert_closed_set_serde(EventLogTailHealth::members());
         assert_closed_set_serde(ContextLogTailHealth::members());
         assert_closed_set_serde(ProvenanceLogTailHealth::members());
+        assert_eq!(
+            EventLogTailHealth::from(symbiote_runtime::LogTailHealth::Clean),
+            EventLogTailHealth::Clean
+        );
+        assert_eq!(
+            EventLogTailHealth::from(symbiote_runtime::LogTailHealth::TornTrailingLine),
+            EventLogTailHealth::TornTrailingLine
+        );
         assert_eq!(
             ProvenanceLogTailHealth::from(symbiote_runtime::LogTailHealth::Clean),
             ProvenanceLogTailHealth::Clean
@@ -670,11 +679,16 @@ mod inspect_session_status {
             assert!(!owned_path.exists());
             assert_eq!(fs::read_to_string(&marker).ok().as_deref(), Some("previous owner"));
 
-            // 3. Early-error exit after exclusive creation (missing event log fails status):
+            // 3. Early-error exit after exclusive creation: empty dir reports NotStarted,
+            //    while missing event log beside plan_bindings.json fails closed as damage:
             let owned_err =
                 TempStatusDir::create_in(&sandbox.path, "audit", &AtomicU64::new(0), 4).ok()?;
             let err_path = owned_err.path.clone();
             let err_state = owned_err.state_dir()?;
+            let unstarted_status = inspect_session_status(&err_state).ok()?;
+            assert_eq!(unstarted_status.disposition, StatusDisposition::NotStarted);
+            assert_eq!(unstarted_status.event_log_tail_health, EventLogTailHealth::Missing);
+            fs::write(err_path.join("plan_bindings.json"), MINIMAL_PLAN_BINDINGS).ok()?;
             assert!(inspect_session_status(&err_state).is_err());
             drop(owned_err);
             assert!(!err_path.exists());
@@ -716,7 +730,7 @@ mod inspect_session_status {
             // Status must classify the stranded InDoubt session as StatusDisposition::InDoubt (BUG-015).
             let in_doubt = inspect_session_status(&state_dir).ok()?;
             assert_eq!(in_doubt.disposition, StatusDisposition::InDoubt);
-            assert_eq!(in_doubt.event_log_tail_health, super::super::LogTailHealth::Clean);
+            assert_eq!(in_doubt.event_log_tail_health, EventLogTailHealth::Clean);
             assert_eq!(in_doubt.context_log_tail_health, ContextLogTailHealth::Clean);
 
             // Appending an incomplete trailing line to event_log.jsonl and contexts.jsonl surfaces TornTrailingLine.
@@ -730,7 +744,7 @@ mod inspect_session_status {
 
             let torn = inspect_session_status(&state_dir).ok()?;
             assert_eq!(torn.disposition, StatusDisposition::InDoubt);
-            assert_eq!(torn.event_log_tail_health, super::super::LogTailHealth::TornTrailingLine);
+            assert_eq!(torn.event_log_tail_health, EventLogTailHealth::TornTrailingLine);
             assert_eq!(torn.context_log_tail_health, ContextLogTailHealth::TornTrailingLine);
             Some(())
         })();

@@ -1322,7 +1322,7 @@ mod execute_command_with_ports_tests {
             drain_wait.as_ref(),
         )
         .map_err(|err| format!("execute watch cmd: {err}"))?;
-        assert!(watch_out.contains("\"format_version\": 1"));
+        assert!(watch_out.contains("\"format_version\": 2"));
 
         let mut bad_runner = FakeProcessRunner::new();
         bad_runner.push_stdout(format!("{}\n", wdir.path().join("common-git").display()));

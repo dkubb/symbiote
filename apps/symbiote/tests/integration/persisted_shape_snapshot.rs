@@ -7,6 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../support/worker_wait.rs"]
+mod worker_wait;
+
 use core::str::FromStr;
 use std::collections::BTreeSet;
 use std::fs;
@@ -108,15 +111,18 @@ fn run_diamond_plan_for_snapshot(dir: &std::path::Path) -> Option<std::path::Pat
         );
     }
 
+    let (spawner, sleep) = worker_wait::tracked_threaded_spawner(runner);
     let out = execute_plan_with_spawner_and_clock(
         &opts,
-        ThreadedProcessSpawner::new(runner),
+        spawner,
         Arc::new(ManualClock::new()),
-        std::thread::sleep,
+        sleep,
         |_| {},
-    )
-    .ok()?;
-    assert!(matches!(out, PlanExecutionOutput::Executed(_)));
+    );
+    assert!(
+        matches!(out, Ok(PlanExecutionOutput::Executed(_))),
+        "snapshot diamond plan run failed: {out:?}"
+    );
     Some(state_path.join("plan_bindings.json"))
 }
 
@@ -636,7 +642,7 @@ fn plan_v1_golden_fixtures_match_canonical_formatter_outputs() {
 }
 
 #[test]
-fn watch_v1_golden_fixtures_match_canonical_formatter_and_signal_log_replay() {
+fn watch_v2_and_legacy_v1_golden_fixtures_match_canonical_formatter_and_signal_log_replay() {
     let checked = (|| -> Option<()> {
         let oid =
             symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
@@ -680,21 +686,32 @@ fn watch_v1_golden_fixtures_match_canonical_formatter_and_signal_log_replay() {
         };
         assert_eq!(
             symbiote::format_watch_report(&report, OutputFormat::Json),
-            include_str!("../fixtures/watch_output_v1.json").trim_end()
+            include_str!("../fixtures/watch_output_v2.json").trim_end()
         );
-        let (records, log) = symbiote::parse_and_replay_signal_log(include_str!(
+        let legacy_out_v1: Value =
+            serde_json::from_str(include_str!("../fixtures/watch_output_v1.json")).ok()?;
+        assert_eq!(legacy_out_v1["format_version"], Value::from(1));
+
+        let (records_v2, log_v2) = symbiote::parse_and_replay_signal_log(include_str!(
+            "../fixtures/watch_signal_log_v2.jsonl"
+        ))
+        .ok()?;
+        assert_eq!(records_v2.len(), 2);
+        assert_eq!(log_v2.len(), 2);
+        let (records_v1, log_v1) = symbiote::parse_and_replay_signal_log(include_str!(
             "../fixtures/watch_signal_log_v1.jsonl"
         ))
         .ok()?;
-        assert_eq!(records.len(), 2);
-        assert_eq!(log.len(), 2);
+        assert_eq!(records_v1.len(), 2);
+        assert_eq!(log_v1.len(), 2);
         Some(())
     })();
     assert_eq!(checked, Some(()));
 }
 
 #[test]
-fn watch_continuous_v1_golden_fixtures_match_canonical_formatter_and_signal_log_replay() {
+fn watch_continuous_v2_and_legacy_v1_golden_fixtures_match_canonical_formatter_and_signal_log_replay()
+ {
     let checked = (|| -> Option<()> {
         let oid =
             symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
@@ -769,20 +786,25 @@ fn watch_continuous_v1_golden_fixtures_match_canonical_formatter_and_signal_log_
         };
         assert_eq!(
             symbiote::format_watch_report(&cont_report, OutputFormat::Json),
-            include_str!("../fixtures/watch_continuous_output_v1.json").trim_end()
+            include_str!("../fixtures/watch_continuous_output_v2.json").trim_end()
         );
-        let (cont_records, cont_log) = symbiote::parse_and_replay_signal_log(include_str!(
-            "../fixtures/watch_continuous_signal_log_v1.jsonl"
-        ))
-        .ok()?;
-        assert_eq!(cont_records.len(), 6);
-        assert_eq!(cont_log.len(), 6);
-        let (dst_fail_records, dst_fail_log) = symbiote::parse_and_replay_signal_log(include_str!(
-            "../fixtures/watch_dst_failure_witness_v1.jsonl"
-        ))
-        .ok()?;
-        assert_eq!(dst_fail_records.len(), 3);
-        assert_eq!(dst_fail_log.len(), 3);
+        let legacy_cont_v1: Value =
+            serde_json::from_str(include_str!("../fixtures/watch_continuous_output_v1.json"))
+                .ok()?;
+        assert_eq!(legacy_cont_v1["format_version"], Value::from(1));
+
+        for (jsonl, expected_len) in [
+            (include_str!("../fixtures/watch_continuous_signal_log_v2.jsonl"), 6),
+            (include_str!("../fixtures/watch_continuous_signal_log_v1.jsonl"), 6),
+            (include_str!("../fixtures/watch_dst_failure_witness_v2.jsonl"), 3),
+            (include_str!("../fixtures/watch_dst_failure_witness_v1.jsonl"), 3),
+        ] {
+            let (recs, log) = symbiote::parse_and_replay_signal_log(jsonl).ok()?;
+            assert_eq!(recs.len(), expected_len);
+            assert_eq!(log.len(), expected_len);
+            let (babl_log, _) = symbiote::decode_babl_f_signal_log_str(jsonl).ok()?;
+            assert_eq!(babl_log.len(), expected_len);
+        }
         Some(())
     })();
     assert_eq!(checked, Some(()));
