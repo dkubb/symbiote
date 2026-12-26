@@ -57,6 +57,22 @@ impl Orphan for DefaultCleanupOrphan {
     }
 }
 
+struct NotifyingOrphan(Option<std::sync::mpsc::SyncSender<()>>);
+
+impl Orphan for NotifyingOrphan {
+    fn try_confirm_stopped(&mut self, _failed: FailedTries) -> bool {
+        true
+    }
+}
+
+impl Drop for NotifyingOrphan {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 #[derive(Default)]
 struct RecordingObserver {
     warnings: usize,
@@ -128,8 +144,10 @@ mod orphan_pool_contracts {
             drop(LastStop::<ScriptedOrphan>::new(None));
 
             // Default needs_cleanup() == true -> hands off to global ORPHANS pool which immediately confirms stopped.
+            let (global_tx, global_rx) = std::sync::mpsc::sync_channel::<()>(1);
             drop(LastStop::new(Some(DefaultCleanupOrphan)));
-            adopt_orphan(Box::new(DefaultCleanupOrphan));
+            adopt_orphan(Box::new(NotifyingOrphan(Some(global_tx))));
+            prop_assert_eq!(global_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
             let _ = admits_new_run();
             let mut global_obs = RecordingObserver::default();
             observe_orphans(&mut global_obs);
