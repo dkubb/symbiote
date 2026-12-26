@@ -234,7 +234,7 @@ and apply the triad according to task maturity and boundary criticality:
 
 - **Glossary first (layer-scoped)**: use only approved terms from
   `spec/GLOSSARY.md` within each entry's declared architectural `Scope`
-  (`core`, `runtime`, `adapter-cli`, `plan`, `atlas`) matching
+  (`core`, `runtime`, `adapter-cli`, `plan`, `atlas`, `babl`) matching
   `xtask/src/verify_checks/glossary.rs`. Propose and define any new domain term
   explicitly. Never introduce silent synonyms within scope.
 - **Gherkin first at behavioral boundaries (zero symbol leakage)**: write
