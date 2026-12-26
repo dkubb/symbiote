@@ -81,6 +81,16 @@ static CHECK_FN_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"check_[a-z0-9_]{1,96}").expect("CHECK_FN_NAME_RE must compile")
 });
 
+// Intentionally unanchored token finder for `T-*` task IDs cited inside
+// allowlist `revisit_when` triggers; caller enforces surrounding word/hyphen boundaries.
+static REVISIT_TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"T-[A-Z0-9](?:[A-Z0-9-]{0,125}[A-Z0-9])?").expect("REVISIT_TASK_ID_RE must compile")
+});
+
 /// Enforce structured constraint provenance across `spec/PREFERENCES.md`,
 /// `cargo xtask verify` checks, and `xtask` allowlists (`recursive-ratchet.md` §6–7):
 /// 1. Every ratified rule entry in `spec/PREFERENCES.md` must declare non-empty
@@ -194,6 +204,7 @@ pub(super) fn check_constraint_provenance_with(
     validate_allowlist_provenance_descriptors(
         repo_root,
         &all_sources,
+        &plan_task_statuses,
         allowlist_descriptors,
         primitive_audit_descriptors,
     )
@@ -728,6 +739,7 @@ fn collect_check_calls_in_fn(
 fn validate_allowlist_provenance_descriptors(
     repo_root: &Path,
     parsed_sources: &[(&str, &syn::File)],
+    plan_task_statuses: &BTreeMap<String, String>,
     allowlist_descriptors: &[AllowlistProvenanceDescriptor],
     primitive_audit_descriptors: &[AllowlistProvenanceDescriptor],
 ) -> Result<(), String> {
@@ -756,6 +768,7 @@ fn validate_allowlist_provenance_descriptors(
             repo_root,
             "ALLOWLIST_PROVENANCE_DESCRIPTORS",
             descriptor,
+            plan_task_statuses,
             &mut seen_allowlists,
         )?;
         let Some(actual_file) = discovered.get(name.as_str()) else {
@@ -791,6 +804,7 @@ fn validate_allowlist_provenance_descriptors(
             repo_root,
             "PRIMITIVE_AUDIT_EXEMPTION_DESCRIPTORS",
             descriptor,
+            plan_task_statuses,
             &mut seen_primitive_exemptions,
         )?);
     }
@@ -802,6 +816,7 @@ fn validate_allowlist_descriptor_fields(
     repo_root: &Path,
     manifest_name: &str,
     descriptor: &AllowlistProvenanceDescriptor,
+    plan_task_statuses: &BTreeMap<String, String>,
     seen: &mut BTreeSet<NonEmptyProvenanceField>,
 ) -> Result<NonEmptyProvenanceField, String> {
     let name = NonEmptyProvenanceField::try_new(descriptor.name.to_owned())
@@ -824,10 +839,38 @@ fn validate_allowlist_descriptor_fields(
     drop(NonEmptyProvenanceField::try_new(descriptor.enforcement_owner.to_owned()).map_err(
         |_| format!("`{manifest_name}` entry `{name}` has an empty `enforcement_owner` field"),
     )?);
-    drop(NonEmptyProvenanceField::try_new(descriptor.revisit_when.to_owned()).map_err(|_| {
-        format!("`{manifest_name}` entry `{name}` has an empty `revisit_when` field")
-    })?);
+    let revisit_when = NonEmptyProvenanceField::try_new(descriptor.revisit_when.to_owned())
+        .map_err(|_| {
+            format!("`{manifest_name}` entry `{name}` has an empty `revisit_when` field")
+        })?;
+    validate_revisit_when_not_completed(
+        manifest_name,
+        name.as_str(),
+        revisit_when.as_str(),
+        plan_task_statuses,
+    )?;
     Ok(name)
+}
+
+fn validate_revisit_when_not_completed(
+    manifest_name: &str,
+    entry_name: &str,
+    revisit_when: &str,
+    plan_task_statuses: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let bytes = revisit_when.as_bytes();
+    for m in REVISIT_TASK_ID_RE.find_iter(revisit_when) {
+        if !has_word_boundaries(bytes, m.start(), m.end()) {
+            continue;
+        }
+        let task_id = m.as_str();
+        if plan_task_statuses.get(task_id).map(String::as_str) == Some("completed") {
+            return Err(format!(
+                "`{manifest_name}` entry `{entry_name}` cites completed task `{task_id}` in `revisit_when` (`status: completed` in `plan.yaml`); retire the allowlist or update `revisit_when` to a live pending task",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

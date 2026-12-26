@@ -350,9 +350,9 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
     VerifyCheckDescriptor {
         name: "check_constraint_provenance",
         stratum: WorkStratum::L4Governance,
-        rule: "Require structured provenance (origin_task, enforcement_owner with active/planned status, and Revisit when:) on all preferences, verify descriptors, and allowlists.",
+        rule: "Require structured provenance (origin_task, enforcement_owner with active/planned status, and live Revisit when: triggers with zero completed task IDs) on all preferences, verify descriptors, and allowlists.",
         distinction: "Prevents undocumented policy rules and fossilized allowlists whose motivating assumption has expired.",
-        origin_task: "T-VERIFY-CONSTRAINT-PROVENANCE-SWEEP",
+        origin_task: "T-VERIFY-CONSTRAINT-PROVENANCE-SWEEP (completed revisit_when task ratchet added in T-REFACTOR-XTASK-CLIPPY-DISALLOWED-AND-OID)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/provenance.rs::check_constraint_provenance) (active)",
         revisit_when: "all preferences, checks, and allowlists are stored in a single schema-validated constraint manifest",
     },
@@ -422,7 +422,7 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
         source_file: "xtask/src/verify_checks/architecture.rs",
         origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC, T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE",
         enforcement_owner: "xtask verify (check_crate_tier_dependencies) (active)",
-        revisit_when: "T-EFF-NATIVE-PROVIDERS replaces CurlHttpTransport with native HTTP so symbiote-adapter-llm drops its remaining ProcessRunner dependency on symbiote-adapter-cli",
+        revisit_when: "T-Q-UNWIRED-ROUTING-AND-GEMINI decides whether to replace CurlHttpTransport with native HTTP or prune it so symbiote-adapter-llm drops its remaining ProcessRunner dependency on symbiote-adapter-cli",
     },
     AllowlistProvenanceDescriptor {
         name: "DOC_REF_HISTORICAL_SNAPSHOT_ALLOWLIST",
