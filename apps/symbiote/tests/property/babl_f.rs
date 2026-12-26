@@ -1,0 +1,661 @@
+use core::str::FromStr as _;
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use proptest::prelude::*;
+use symbiote_babl::{
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict,
+    LinkedTags, MutationExitCheck, ObservationPayload, PreferenceStatus, PreferenceTension,
+    PreventionLayer, RationaleText, RequirementTag, RetirementGateStatus, RuleId, SignalBody,
+    SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
+    plan_promotions,
+};
+use symbiote_event_log::{EventCapacity, EventId};
+use symbiote_runtime::{BablSignalLogRecord, FALLBACK_COMMIT_OID_HEX, encode_babl_signal_record};
+use verin::ClosedSet as _;
+
+use super::{
+    BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, BABLF_HUMAN_RULING_PRODUCER_ID,
+    BABLF_PROPOSAL_PRODUCER_ID, BablFCommand, BablFDecideOptions, BablFOutput,
+    BablFPreferenceCounts, BablFProposeOptions, BablFRecordMode, BablFReportOptions,
+    BablFSubcommand, BablFTradeOffInput, ProducerHeads, admit_and_encode_proposal_event,
+    append_line_durably, decode_babl_f_signal_log_str, decode_signal_line, execute_babl_f,
+    execute_babl_f_decide, execute_babl_f_propose, execute_babl_f_propose_with_fallback,
+    execute_babl_f_report, next_producer_event_id, parse_babl_f_preferences_markdown,
+    parse_event_id_arg, parse_human_verdict_arg, resolve_propose_commit_oid,
+};
+use crate::cli::OutputFormat;
+use crate::review::{PreferencesPath, SignalLogPath};
+use crate::watch::SignalLogRecord as WatchSignalLogRecord;
+
+static PROP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_prop_dir(prefix: &str) -> std::path::PathBuf {
+    let seq = PROP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    drop(fs::create_dir_all(&dir));
+    dir
+}
+
+fn prop_oid() -> Option<GitOid> {
+    GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()
+}
+
+fn prop_obs(
+    source: SignalSource,
+    stratum: WorkStratum,
+    summary_raw: &str,
+    layer: Option<PreventionLayer>,
+) -> Option<SignalEvent> {
+    let krate = CrateName::try_new("symbiote-babl".to_owned()).ok()?;
+    let tag = RequirementTag::parse("@BABL-13").ok()?;
+    SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source,
+        stratum,
+        status: ClaimStatus::Observed,
+        commit_oid: prop_oid()?,
+        affected_crates: AffectedCrates::try_new(vec![krate]).ok()?,
+        linked_tags: LinkedTags::try_new(vec![tag]).ok()?,
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Observation(ObservationPayload {
+            summary: SignalSummary::try_new(summary_raw.to_owned()).ok()?,
+            target_layer: layer,
+            witness: None,
+        }),
+    })
+    .ok()
+}
+
+fn prop_jsonl_line(id: EventId, ev: SignalEvent) -> Option<String> {
+    let mut log = SignalLog::with_defaults();
+    let acc = log.admit(id, ev).ok()?;
+    Some(encode_babl_signal_record(&acc))
+}
+
+mod babl_f_props {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn covers_closed_sets_parsers_decoding_and_full_cli_pipeline(
+            producer in 1u16..=64,
+            seq in 1u64..=64,
+            use_json in any::<bool>(),
+            verdict_idx in 0usize..10,
+        ) {
+            let format = if use_json { OutputFormat::Json } else { OutputFormat::Text };
+
+            // 1. Closed sets and producer constants
+            for (idx, &sub) in BablFSubcommand::members().iter().enumerate() {
+                prop_assert_eq!(sub.index(), idx);
+                prop_assert_eq!(*sub.refined_index().as_inner(), idx);
+                prop_assert_eq!(BablFSubcommand::verus_from_index(idx), Some(sub));
+                prop_assert_eq!(BablFSubcommand::verus_parse_bytes(sub.as_str().as_bytes()), Some(sub));
+                prop_assert_eq!(BablFSubcommand::parse(sub.as_str()), Ok(sub));
+                prop_assert_eq!(BablFSubcommand::from_str(sub.as_str()), Ok(sub));
+                prop_assert_eq!(sub.to_string(), sub.as_str());
+            }
+            prop_assert_eq!(BablFSubcommand::verus_from_index(3), None);
+            prop_assert_eq!(BablFSubcommand::verus_parse_bytes(b"bad"), None);
+            prop_assert!(BablFSubcommand::parse("bad").is_err());
+
+            prop_assert_eq!(BablFRecordMode::default(), BablFRecordMode::DryRun);
+            prop_assert!(!BablFRecordMode::DryRun.writes_to_log());
+            prop_assert!(BablFRecordMode::AppendToLog.writes_to_log());
+            for (idx, &mode) in BablFRecordMode::members().iter().enumerate() {
+                prop_assert_eq!(mode.index(), idx);
+                prop_assert_eq!(BablFRecordMode::verus_from_index(idx), Some(mode));
+                prop_assert_eq!(BablFRecordMode::verus_parse_bytes(mode.as_str().as_bytes()), Some(mode));
+                prop_assert_eq!(BablFRecordMode::parse(mode.as_str()), Ok(mode));
+                prop_assert_eq!(BablFRecordMode::from_str(mode.as_str()), Ok(mode));
+                prop_assert_eq!(mode.to_string(), mode.as_str());
+            }
+            prop_assert_eq!(BablFRecordMode::verus_from_index(2), None);
+            prop_assert_eq!(BablFRecordMode::verus_parse_bytes(b"bad"), None);
+            prop_assert!(BablFRecordMode::parse("bad").is_err());
+            prop_assert_eq!(BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, 12);
+            prop_assert_eq!(BABLF_PROPOSAL_PRODUCER_ID, 13);
+            prop_assert_eq!(BABLF_HUMAN_RULING_PRODUCER_ID, 14);
+
+            // 2. EventId and HumanVerdict CLI parsers
+            let raw_id = format!("{producer}:{seq}");
+            let parsed_id = parse_event_id_arg(&raw_id);
+            prop_assert!(parsed_id.is_ok());
+            prop_assert!(parse_event_id_arg("nosep").is_err());
+            prop_assert!(parse_event_id_arg("bad:1").is_err());
+            prop_assert!(parse_event_id_arg("1:bad").is_err());
+            prop_assert!(parse_event_id_arg("0:1").is_err());
+
+            let verdict_pairs = [
+                ("accept", HumanVerdict::Accepted),
+                ("accepted", HumanVerdict::Accepted),
+                ("modify", HumanVerdict::Modified),
+                ("modified", HumanVerdict::Modified),
+                ("reject", HumanVerdict::Rejected),
+                ("rejected", HumanVerdict::Rejected),
+                ("contest", HumanVerdict::Contested),
+                ("contested", HumanVerdict::Contested),
+                ("defer", HumanVerdict::Deferred),
+                ("deferred", HumanVerdict::Deferred),
+            ];
+            let (raw_v, exp_v) = verdict_pairs[verdict_idx];
+            prop_assert_eq!(parse_human_verdict_arg(raw_v), Ok(exp_v));
+            for (v_str, v_val) in verdict_pairs {
+                prop_assert_eq!(parse_human_verdict_arg(v_str), Ok(v_val));
+            }
+            prop_assert!(parse_human_verdict_arg("unknown").is_err());
+
+            // 3. Preferences markdown parser (all inference branches + errors)
+            let md = concat!(
+                "# Header\n",
+                "preamble\n",
+                "```\n",
+                "- **fenced**\n",
+                "```\n",
+                "## S1\n",
+                "\n",
+                "- **Type Rule!**\n",
+                "  - `stratum`: `L2`\n",
+                "  - `enforcement_owner`: verin types\n",
+                "  - extra note ignored\n",
+                "- **Proof Rule**\n",
+                "  - `stratum`: L3\n",
+                "  - `enforcement_owner`: verus proof\n",
+                "* **Tool Rule**\n",
+                "  - `stratum`: L2\n",
+                "  - `enforcement_owner`: clippy\n",
+                "- **Eval Rule**\n",
+                "  - `stratum`: L1\n",
+                "  - `enforcement_owner`: dst coverage\n",
+                "- **Guide Rule**\n",
+                "  - `stratum`: L4\n",
+                "  - `enforcement_owner`: manual\n",
+                "## S2\n",
+                "- **New Rule**\n",
+                "  - `id`: `local:new-rule`\n",
+                "  - `stratum`: L2\n",
+                "  - `layer`: `boundary_proof`\n",
+                "  - `topic`: `soft_limit_crossing`\n",
+                "  - `supersedes`: `local:old-rule`\n",
+                "- **Old Rule**\n",
+                "  - `id`: `local:old-rule`\n",
+                "  - `stratum`: L2\n",
+                "  - `layer`: `guidance`\n",
+                "  - `topic`: `soft_limit_crossing`\n",
+                "- **!!!**\n",
+                "  - `stratum`: L1\n",
+                "- ",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+                "  - `stratum`: L1\n",
+            );
+            let parsed_prefs = parse_babl_f_preferences_markdown(md);
+            prop_assert!(parsed_prefs.is_ok());
+            if let Ok(mut rules) = parsed_prefs {
+                rules[0].status = PreferenceStatus::Active;
+                rules[1].status = PreferenceStatus::Contested;
+                rules[2].status = PreferenceStatus::Superseded;
+                rules[3].status = PreferenceStatus::Retired;
+                let counts = BablFPreferenceCounts::from_rules(&rules[..4]);
+                prop_assert_eq!(counts.active, 1);
+                prop_assert_eq!(counts.contested, 1);
+                prop_assert_eq!(counts.superseded, 1);
+                prop_assert_eq!(counts.retired, 1);
+            }
+            prop_assert_eq!(parse_babl_f_preferences_markdown("").ok(), Some(Vec::new()));
+            for bad_md in [
+                "## S\n- **No Stratum**\n",
+                "## S\n- **Empty Stratum**\n  - `stratum`:   \n",
+                "## S\n- **Bad Layer**\n  - `stratum`: L1\n  - `layer`: nope\n",
+                "## S\n- **Bad Topic**\n  - `stratum`: L1\n  - `topic`: ``\n",
+                "## S\n- **Bad Sup**\n  - `stratum`: L1\n  - `supersedes`: ``\n",
+                "## S\n- **Bad Id**\n  - `id`: ``\n  - `stratum`: L1\n",
+                "## S\n- \n  - `stratum`: L1\n",
+            ] {
+                prop_assert!(parse_babl_f_preferences_markdown(bad_md).is_err());
+            }
+
+            // 4. Multi-shape JSONL decoding & error paths
+            if let (Some(ev1), Some(ev2), Some(ev3), Some(oid)) = (
+                prop_obs(
+                    SignalSource::SoftLimit,
+                    WorkStratum::L2,
+                    "soft limit crossed",
+                    Some(PreventionLayer::Evaluation),
+                ),
+                prop_obs(
+                    SignalSource::StaticVerify,
+                    WorkStratum::L2,
+                    "watch failure",
+                    Some(PreventionLayer::DeterministicTool),
+                ),
+                prop_obs(
+                    SignalSource::CrossReview,
+                    WorkStratum::L3,
+                    "foreign pack finding",
+                    Some(PreventionLayer::Guidance),
+                ),
+                prop_oid(),
+            ) && let (Ok(id10), Ok(id7), Ok(id12_2), Ok(r_new), Ok(r_old), Ok(t_rat)) = (
+                EventId::try_new(10, 1),
+                EventId::try_new(7, 1),
+                EventId::try_new(12, 2),
+                RuleId::try_new("local:new-rule".to_owned()),
+                RuleId::try_new("local:old-rule".to_owned()),
+                RationaleText::try_new("Preference tension.".to_owned()),
+            ) && let Some(line1) = prop_jsonl_line(id10, ev1)
+                && let Ok(line2) = serde_json::to_string(&WatchSignalLogRecord {
+                    format_version: FormatVersion::V1,
+                    event_id: id7,
+                    event: ev2,
+                    seed_window: None,
+                    coverage_reading: None,
+                })
+                && let Ok(line3) = serde_json::to_string(&ev3)
+            {
+                let combined = format!("\n{line1}\n{line2}\n{line3}\n");
+                let decoded = decode_babl_f_signal_log_str(&combined);
+                prop_assert!(decoded.is_ok());
+
+                let overlong = "a".repeat(symbiote_runtime::MAX_BABL_SIGNAL_LINE_BYTES + 1);
+                prop_assert!(decode_babl_f_signal_log_str(&overlong).is_err());
+                prop_assert!(decode_babl_f_signal_log_str("not-json").is_err());
+                let dup_lines = format!("{line1}\n{line1}\n");
+                let dup_is_err = decode_babl_f_signal_log_str(&dup_lines).is_err();
+                prop_assert!(dup_is_err);
+                if let Ok(rec) = serde_json::from_str::<BablSignalLogRecord>(&line1) {
+                    let tampered = serde_json::json!({
+                        "format_version": 1,
+                        "event_id": rec.event_id(),
+                        "depth": 9,
+                        "event": rec.event(),
+                    })
+                    .to_string();
+                    prop_assert!(decode_babl_f_signal_log_str(&tampered).is_err());
+                }
+                let mut overflow_seq = (i64::MAX as u64) + 1;
+                prop_assert!(decode_signal_line(&line3, 1, &mut overflow_seq).is_err());
+
+                let mut full_heads = ProducerHeads::new();
+                if let Ok(max_id) = EventId::try_new(13, i64::MAX as u64) {
+                    let _ = full_heads.insert(13, (i64::MAX as u64, max_id));
+                    prop_assert!(next_producer_event_id(&full_heads, 13).is_err());
+                }
+
+                if let Ok((log, _)) = decoded {
+                    prop_assert!(resolve_propose_commit_oid(Some(&oid), &log, None).is_ok());
+                    prop_assert!(resolve_propose_commit_oid(None, &log, None).is_ok());
+                    let empty_log = SignalLog::with_defaults();
+                    prop_assert!(
+                        resolve_propose_commit_oid(None, &empty_log, Some(FALLBACK_COMMIT_OID_HEX))
+                            .is_ok()
+                    );
+                    prop_assert!(resolve_propose_commit_oid(None, &empty_log, None).is_err());
+
+                    let plan = plan_promotions(&log, &[]);
+                    if let Some(first_prop) = plan.proposals.first()
+                        && let Ok(prop_ev) = first_prop.to_signal_event(oid.clone())
+                    {
+                        let mut tiny = SignalLog::new(EventCapacity::MIN, EventCapacity::MIN);
+                        let mut th = ProducerHeads::new();
+                        prop_assert!(
+                            admit_and_encode_proposal_event(&mut tiny, &mut th, prop_ev.clone())
+                                .is_err()
+                        );
+                        let mut fresh = SignalLog::with_defaults();
+                        prop_assert!(
+                            admit_and_encode_proposal_event(&mut fresh, &mut full_heads, prop_ev)
+                                .is_err()
+                        );
+                    }
+                }
+
+                // 5. End-to-end execute_babl_f (report, propose dry/record/dup, decide ok/err, I/O errors)
+                let dir = fresh_prop_dir("symbiote-prop-babl-f");
+                let log_file = dir.join("babl.jsonl");
+                let pref_file = dir.join("PREFERENCES.md");
+                if let Ok(tension_payload) =
+                    PreferenceTension::try_new(r_new.clone(), r_old.clone(), WorkStratum::L2, t_rat)
+                    && let Ok(tension_ev) = SignalEvent::try_new(SignalEventParams {
+                        format_version: FormatVersion::V1,
+                        source: SignalSource::CrossReview,
+                        stratum: WorkStratum::L2,
+                        status: ClaimStatus::Contested,
+                        commit_oid: oid.clone(),
+                        affected_crates: AffectedCrates::empty(),
+                        linked_tags: LinkedTags::empty(),
+                        causal_parents: CausalParents::empty(),
+                        body: SignalBody::PreferenceTension(tension_payload),
+                    })
+                    && let Some(line_t) = prop_jsonl_line(id12_2, tension_ev)
+                    && fs::write(&log_file, format!("{line1}\n{line2}\n{line3}\n{line_t}\n")).is_ok()
+                    && fs::write(&pref_file, md).is_ok()
+                    && let (Ok(log_path), Ok(pref_path)) = (
+                        SignalLogPath::try_new(log_file.to_string_lossy().into_owned()),
+                        PreferencesPath::try_new(pref_file.to_string_lossy().into_owned()),
+                    )
+                {
+                    let rep_cmd = BablFCommand::Report(BablFReportOptions {
+                        signal_log: log_path.clone(),
+                        preferences: Some(pref_path.clone()),
+                        format,
+                    });
+                    prop_assert_eq!(rep_cmd.format(), format);
+                    let rep_ok = matches!(execute_babl_f(&rep_cmd), Ok(BablFOutput::Report(_)));
+                    prop_assert!(rep_ok);
+
+                    let dry_cmd = BablFCommand::Propose(BablFProposeOptions {
+                        signal_log: log_path.clone(),
+                        preferences: Some(pref_path.clone()),
+                        commit_oid: None,
+                        record_mode: BablFRecordMode::DryRun,
+                        format,
+                    });
+                    prop_assert_eq!(dry_cmd.format(), format);
+                    let dry_ok = matches!(execute_babl_f(&dry_cmd), Ok(BablFOutput::Propose(_)));
+                    prop_assert!(dry_ok);
+
+                    let rec_cmd = BablFCommand::Propose(BablFProposeOptions {
+                        signal_log: log_path.clone(),
+                        preferences: Some(pref_path.clone()),
+                        commit_oid: Some(oid.clone()),
+                        record_mode: BablFRecordMode::AppendToLog,
+                        format,
+                    });
+                    let rec_res = execute_babl_f(&rec_cmd);
+                    prop_assert!(rec_res.is_ok());
+                    // Second call skips already-recorded proposals
+                    let rec_dup = execute_babl_f(&rec_cmd);
+                    prop_assert!(rec_dup.is_ok());
+
+                    if let Ok(BablFOutput::Propose(p_out)) = rec_res
+                        && let Some(&target_id) = p_out.recorded_event_ids.first()
+                        && let (Ok(rat), Ok(why), Ok(ctx)) = (
+                            RationaleText::try_new("Accepted ruling.".to_owned()),
+                            RationaleText::try_new("Proof wins.".to_owned()),
+                            RationaleText::try_new("L2 check.".to_owned()),
+                        )
+                    {
+                        let dec_cmd = BablFCommand::Decide(Box::new(BablFDecideOptions {
+                            signal_log: log_path.clone(),
+                            target_event: target_id,
+                            verdict: HumanVerdict::Accepted,
+                            rationale: rat.clone(),
+                            preferences: Some(pref_path.clone()),
+                            commit_oid: Some(oid),
+                            supersedes_rule: Some(r_old.clone()),
+                            trade_off: Some(BablFTradeOffInput {
+                                winning_rule: r_new.clone(),
+                                yielding_rule: r_old.clone(),
+                                why: why.clone(),
+                                context: ctx.clone(),
+                            }),
+                            retirement_gate: Some(MutationExitCheck {
+                                replacement_layer: PreventionLayer::BoundaryProof,
+                                retired_layer: PreventionLayer::Guidance,
+                                mutants_tested: 2,
+                                mutants_killed: 2,
+                                witness: None,
+                            }),
+                            format,
+                        }));
+                        prop_assert_eq!(dec_cmd.format(), format);
+                        let dec_ok = matches!(
+                            execute_babl_f(&dec_cmd),
+                            Ok(BablFOutput::Decide(ref d))
+                                if d.retirement_gate_status == Some(RetirementGateStatus::Satisfied)
+                        );
+                        prop_assert!(dec_ok);
+
+                        // Error paths for decide
+                        if let Ok(bad_target) = EventId::try_new(99, 99) {
+                            let bad_target_err = execute_babl_f_decide(&BablFDecideOptions {
+                                signal_log: log_path.clone(),
+                                target_event: bad_target,
+                                verdict: HumanVerdict::Accepted,
+                                rationale: rat.clone(),
+                                preferences: None,
+                                commit_oid: None,
+                                supersedes_rule: None,
+                                trade_off: None,
+                                retirement_gate: None,
+                                format,
+                            })
+                            .is_err();
+                            prop_assert!(bad_target_err);
+                        }
+                        let same_rule_err = execute_babl_f_decide(&BablFDecideOptions {
+                            signal_log: log_path.clone(),
+                            target_event: id10,
+                            verdict: HumanVerdict::Accepted,
+                            rationale: rat.clone(),
+                            preferences: None,
+                            commit_oid: None,
+                            supersedes_rule: None,
+                            trade_off: Some(BablFTradeOffInput {
+                                winning_rule: r_new.clone(),
+                                yielding_rule: r_new,
+                                why,
+                                context: ctx,
+                            }),
+                            retirement_gate: None,
+                            format,
+                        })
+                        .is_err();
+                        prop_assert!(same_rule_err);
+                        let weak_gate_err = execute_babl_f_decide(&BablFDecideOptions {
+                            signal_log: log_path.clone(),
+                            target_event: id10,
+                            verdict: HumanVerdict::Accepted,
+                            rationale: rat,
+                            preferences: None,
+                            commit_oid: None,
+                            supersedes_rule: None,
+                            trade_off: None,
+                            retirement_gate: Some(MutationExitCheck {
+                                replacement_layer: PreventionLayer::BoundaryProof,
+                                retired_layer: PreventionLayer::Guidance,
+                                mutants_tested: 3,
+                                mutants_killed: 1,
+                                witness: None,
+                            }),
+                            format,
+                        })
+                        .is_err();
+                        prop_assert!(weak_gate_err);
+                    }
+
+                    // File I/O and sync error branches
+                    if let (Ok(abs_log), Ok(abs_pref)) = (
+                        SignalLogPath::try_new(dir.join("absent.jsonl").to_string_lossy().into_owned()),
+                        PreferencesPath::try_new(dir.join("absent.md").to_string_lossy().into_owned()),
+                    ) {
+                        let abs_log_err = execute_babl_f_report(&BablFReportOptions {
+                            signal_log: abs_log.clone(),
+                            preferences: None,
+                            format,
+                        })
+                        .is_err();
+                        prop_assert!(abs_log_err);
+                        let abs_pref_err = execute_babl_f_report(&BablFReportOptions {
+                            signal_log: log_path.clone(),
+                            preferences: Some(abs_pref.clone()),
+                            format,
+                        })
+                        .is_err();
+                        prop_assert!(abs_pref_err);
+                        let abs_prop_err = execute_babl_f_propose(&BablFProposeOptions {
+                            signal_log: abs_log.clone(),
+                            preferences: None,
+                            commit_oid: None,
+                            record_mode: BablFRecordMode::DryRun,
+                            format,
+                        })
+                        .is_err();
+                        prop_assert!(abs_prop_err);
+                        let abs_prop_pref_err = execute_babl_f_propose(&BablFProposeOptions {
+                            signal_log: log_path.clone(),
+                            preferences: Some(abs_pref.clone()),
+                            commit_oid: None,
+                            record_mode: BablFRecordMode::DryRun,
+                            format,
+                        })
+                        .is_err();
+                        prop_assert!(abs_prop_pref_err);
+                        let empty_file = dir.join("empty.jsonl");
+                        drop(fs::write(&empty_file, ""));
+                        if let Ok(empty_path) = SignalLogPath::try_new(
+                            empty_file.to_string_lossy().into_owned(),
+                        ) {
+                            let no_fb_err = execute_babl_f_propose_with_fallback(
+                                &BablFProposeOptions {
+                                    signal_log: empty_path,
+                                    preferences: None,
+                                    commit_oid: None,
+                                    record_mode: BablFRecordMode::DryRun,
+                                    format,
+                                },
+                                None,
+                            )
+                            .is_err();
+                            prop_assert!(no_fb_err);
+                        }
+                        if let Ok(p_rat) = RationaleText::try_new("prop rat".to_owned()) {
+                            let abs_dec_log_err = execute_babl_f_decide(&BablFDecideOptions {
+                                signal_log: abs_log,
+                                target_event: id10,
+                                verdict: HumanVerdict::Deferred,
+                                rationale: p_rat.clone(),
+                                preferences: None,
+                                commit_oid: None,
+                                supersedes_rule: None,
+                                trade_off: None,
+                                retirement_gate: None,
+                                format,
+                            })
+                            .is_err();
+                            prop_assert!(abs_dec_log_err);
+                            let abs_dec_pref_err = execute_babl_f_decide(&BablFDecideOptions {
+                                signal_log: log_path.clone(),
+                                target_event: id10,
+                                verdict: HumanVerdict::Deferred,
+                                rationale: p_rat.clone(),
+                                preferences: Some(abs_pref),
+                                commit_oid: None,
+                                supersedes_rule: None,
+                                trade_off: None,
+                                retirement_gate: None,
+                                format,
+                            })
+                            .is_err();
+                            prop_assert!(abs_dec_pref_err);
+                            let dec_sync_err = symbiote_runtime::sync_probe::with_sync(
+                                std::rc::Rc::new(|_| {
+                                    Err(std::io::Error::other("injected decide sync fail"))
+                                }),
+                                || {
+                                    execute_babl_f_decide(&BablFDecideOptions {
+                                        signal_log: log_path.clone(),
+                                        target_event: id10,
+                                        verdict: HumanVerdict::Deferred,
+                                        rationale: p_rat.clone(),
+                                        preferences: None,
+                                        commit_oid: None,
+                                        supersedes_rule: None,
+                                        trade_off: None,
+                                        retirement_gate: None,
+                                        format,
+                                    })
+                                },
+                            )
+                            .is_err();
+                            prop_assert!(dec_sync_err);
+
+                            // Overflow producer 13 and 14 inside propose and decide
+                            let ov_file = dir.join("ov.jsonl");
+                            if let (Ok(id13m), Ok(id14m), Some(o13), Some(o14)) = (
+                                EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, i64::MAX as u64),
+                                EventId::try_new(BABLF_HUMAN_RULING_PRODUCER_ID, i64::MAX as u64),
+                                prop_obs(
+                                    SignalSource::SoftLimit,
+                                    WorkStratum::L2,
+                                    "max 13",
+                                    Some(PreventionLayer::Evaluation),
+                                ),
+                                prop_obs(
+                                    SignalSource::SoftLimit,
+                                    WorkStratum::L2,
+                                    "max 14",
+                                    Some(PreventionLayer::Evaluation),
+                                ),
+                            ) && let (Some(l13), Some(l14)) =
+                                (prop_jsonl_line(id13m, o13), prop_jsonl_line(id14m, o14))
+                                && fs::write(&ov_file, format!("{l13}\n{l14}\n")).is_ok()
+                                && let Ok(ov_path) = SignalLogPath::try_new(
+                                    ov_file.to_string_lossy().into_owned(),
+                                )
+                            {
+                                let ov_prop_err = execute_babl_f_propose(&BablFProposeOptions {
+                                    signal_log: ov_path.clone(),
+                                    preferences: None,
+                                    commit_oid: None,
+                                    record_mode: BablFRecordMode::AppendToLog,
+                                    format,
+                                })
+                                .is_err();
+                                prop_assert!(ov_prop_err);
+                                let ov_dec_err = execute_babl_f_decide(&BablFDecideOptions {
+                                    signal_log: ov_path,
+                                    target_event: id13m,
+                                    verdict: HumanVerdict::Deferred,
+                                    rationale: p_rat,
+                                    preferences: None,
+                                    commit_oid: None,
+                                    supersedes_rule: None,
+                                    trade_off: None,
+                                    retirement_gate: None,
+                                    format,
+                                })
+                                .is_err();
+                                prop_assert!(ov_dec_err);
+                            }
+                        }
+                        let fresh_rec_file = dir.join("fresh-rec.jsonl");
+                        drop(fs::write(&fresh_rec_file, format!("{line1}\n")));
+                        if let Ok(fresh_rec_path) = SignalLogPath::try_new(
+                            fresh_rec_file.to_string_lossy().into_owned(),
+                        ) {
+                            let prop_sync_err = symbiote_runtime::sync_probe::with_sync(
+                                std::rc::Rc::new(|_| {
+                                    Err(std::io::Error::other("injected propose sync fail"))
+                                }),
+                                || {
+                                    execute_babl_f_propose(&BablFProposeOptions {
+                                        signal_log: fresh_rec_path,
+                                        preferences: None,
+                                        commit_oid: None,
+                                        record_mode: BablFRecordMode::AppendToLog,
+                                        format,
+                                    })
+                                },
+                            )
+                            .is_err();
+                            prop_assert!(prop_sync_err);
+                        }
+                    }
+                    let dir_append_err = append_line_durably(&dir, "{}").is_err();
+                    prop_assert!(dir_append_err);
+                    let fail_sync = symbiote_runtime::sync_probe::with_sync(
+                        std::rc::Rc::new(|_| Err(std::io::Error::other("injected sync failure"))),
+                        || append_line_durably(&dir.join("sync-fail.jsonl"), "{}"),
+                    );
+                    prop_assert!(fail_sync.is_err());
+                }
+                drop(fs::remove_dir_all(&dir));
+            }
+        }
+    }
+}

@@ -1210,3 +1210,162 @@ mod format_review_summary {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod format_babl_f {
+    use symbiote_babl::{
+        AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict,
+        LinkedTags, ObservationPayload, PreferenceRule, PreferenceStatus, PreventionLayer,
+        RationaleText, RetirementGateStatus, RuleId, RulingRequest, SignalBody, SignalEvent,
+        SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum, analyze_signal_log,
+        apply_human_ruling, plan_promotions,
+    };
+    use symbiote_event_log::EventId;
+
+    use super::*;
+    use crate::babl_f::{
+        BablFDecideOutput, BablFOutput, BablFPreferenceCounts, BablFProposeOutput, BablFRecordMode,
+        BablFReportOutput,
+    };
+    use crate::review::SignalLogPath;
+
+    fn sample_log_and_prefs() -> Option<(SignalLog, Vec<PreferenceRule>, GitOid, EventId)> {
+        let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
+        let krate = CrateName::try_new("symbiote-babl".to_owned()).ok()?;
+        let crates = AffectedCrates::try_new(vec![krate]).ok()?;
+        let mut log = SignalLog::with_defaults();
+        let ev1 = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::SoftLimit,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Observed,
+            commit_oid: oid.clone(),
+            affected_crates: crates.clone(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Observation(ObservationPayload {
+                summary: SignalSummary::try_new("soft limit crossed".to_owned()).ok()?,
+                target_layer: Some(PreventionLayer::Evaluation),
+                witness: None,
+            }),
+        })
+        .ok()?;
+        let ev2 = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::CrossReview,
+            stratum: WorkStratum::L3,
+            status: ClaimStatus::Observed,
+            commit_oid: oid.clone(),
+            affected_crates: crates,
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Observation(ObservationPayload {
+                summary: SignalSummary::try_new("foreign review finding".to_owned()).ok()?,
+                target_layer: Some(PreventionLayer::Guidance),
+                witness: None,
+            }),
+        })
+        .ok()?;
+        let id1 = EventId::try_new(10, 1).ok()?;
+        let id2 = EventId::try_new(12, 1).ok()?;
+        drop(log.admit(id1, ev1).ok()?);
+        drop(log.admit(id2, ev2).ok()?);
+
+        let prefs = vec![PreferenceRule {
+            rule_id: RuleId::try_new("local:old-rule".to_owned()).ok()?,
+            title: SignalSummary::try_new("Old rule".to_owned()).ok()?,
+            stratum: WorkStratum::L2,
+            layer: PreventionLayer::Guidance,
+            status: PreferenceStatus::Active,
+            topic: RuleId::try_new("soft_limit_crossing".to_owned()).ok()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            supersedes_rule: None,
+        }];
+        Some((log, prefs, oid, id1))
+    }
+
+    #[test]
+    fn renders_report_propose_and_decide_in_text_and_json() {
+        let checked = (|| -> Option<()> {
+            let (mut log, mut prefs, oid, id1) = sample_log_and_prefs()?;
+            let report = analyze_signal_log(&log, &prefs);
+            let log_path = SignalLogPath::try_new("babl.jsonl".to_owned()).ok()?;
+            let rep_out = BablFOutput::Report(BablFReportOutput {
+                signal_log: log_path.clone(),
+                preference_counts: BablFPreferenceCounts::from_rules(&report.preferences),
+                report,
+            });
+            let rep_text = super::super::format_babl_f_output(&rep_out, OutputFormat::Text);
+            assert!(rep_text.contains("Symbiote babl-f Report"));
+            let rep_json: Value = serde_json::from_str(&super::super::format_babl_f_output(
+                &rep_out,
+                OutputFormat::Json,
+            ))
+            .ok()?;
+            assert_eq!(rep_json["format_version"], 1);
+            assert_eq!(rep_json["subcommand"], "report");
+
+            let plan = plan_promotions(&log, &prefs);
+            let prop_id = EventId::try_new(13, 1).ok()?;
+            let prop_ev = plan.proposals[0].to_signal_event(oid.clone()).ok()?;
+            drop(log.admit(prop_id, prop_ev).ok()?);
+            let prop_out = BablFOutput::Propose(BablFProposeOutput {
+                signal_log: log_path.clone(),
+                commit_oid: oid.clone(),
+                record_mode: BablFRecordMode::AppendToLog,
+                recorded_event_ids: vec![prop_id],
+                plan,
+            });
+            let prop_text = super::super::format_babl_f_output(&prop_out, OutputFormat::Text);
+            assert!(prop_text.contains("Symbiote babl-f Promotion Plan"));
+            let prop_json: Value = serde_json::from_str(&super::super::format_babl_f_output(
+                &prop_out,
+                OutputFormat::Json,
+            ))
+            .ok()?;
+            assert_eq!(prop_json["format_version"], 1);
+            assert_eq!(prop_json["subcommand"], "propose");
+
+            let outcome = apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: EventId::try_new(14, 1).ok()?,
+                    target_event: prop_id,
+                    verdict: HumanVerdict::Accepted,
+                    commit_oid: oid,
+                    rationale: RationaleText::try_new("Accepted ruling.".to_owned()).ok()?,
+                    trade_off: None,
+                    supersedes_rule: Some(RuleId::try_new("local:old-rule".to_owned()).ok()?),
+                    retirement_gate: None,
+                },
+            )
+            .ok()?;
+            let _ = id1;
+            let dec_out = BablFOutput::Decide(BablFDecideOutput {
+                signal_log: log_path,
+                event_id: outcome.accepted_event_id,
+                target_event: outcome.target_event,
+                verdict: outcome.verdict,
+                prior_status: outcome.prior_status,
+                resulting_status: outcome.resulting_status,
+                retirement_gate_status: Some(RetirementGateStatus::Satisfied),
+                transitioned_rules: outcome.transitioned_rules,
+                event: outcome.event,
+            });
+            let dec_text = super::super::format_babl_f_output(&dec_out, OutputFormat::Text);
+            assert!(dec_text.contains("Symbiote babl-f Human Ruling"));
+            assert!(dec_text.contains("local:old-rule -> superseded"));
+            let dec_json: Value = serde_json::from_str(&super::super::format_babl_f_output(
+                &dec_out,
+                OutputFormat::Json,
+            ))
+            .ok()?;
+            assert_eq!(dec_json["format_version"], 1);
+            assert_eq!(dec_json["subcommand"], "decide");
+            assert_eq!(dec_json["retirement_gate_status"], "satisfied");
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

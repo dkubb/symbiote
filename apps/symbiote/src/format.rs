@@ -1,4 +1,4 @@
-//! Human-readable and JSON formatters for `demo`, `dst`, `schema`, `run`, `run-plan`, `status`, `reconcile`, and `watch` outputs.
+//! Human-readable and JSON formatters for `demo`, `dst`, `schema`, `run`, `run-plan`, `status`, `reconcile`, `watch`, `review`, and `babl-f` outputs.
 
 use core::fmt::Write as _;
 use core::num::NonZeroU8;
@@ -10,6 +10,9 @@ use symbiote_kernel::ScopeRollup;
 #[cfg(feature = "sim")]
 use symbiote_sim::{SimReport, SimSeed};
 
+use crate::babl_f::{
+    BablFDecideOutput, BablFOutput, BablFProposeOutput, BablFReportOutput, BablFSubcommand,
+};
 use crate::cli::OutputFormat;
 use crate::plan_runner::{
     CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary,
@@ -994,6 +997,182 @@ pub fn format_review_summary(summary: &ReviewSummary, format: OutputFormat) -> S
     let log_label = summary.output_log.as_ref().map_or("none", |p| p.as_str());
     let _ = write!(out, "output_log: {log_label}");
     out
+}
+
+/// Format a [`BablFReportOutput`] (`sym babl-f report`) according to [`OutputFormat`].
+#[must_use]
+pub fn format_babl_f_report(output: &BablFReportOutput, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
+        let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+            "subcommand": BablFSubcommand::Report.as_str(),
+            "signal_log": output.signal_log.as_str(),
+            "total_events": output.report.total_events,
+            "preference_counts": output.preference_counts,
+            "clusters": output.report.clusters,
+            "preferences": output.report.preferences,
+            "alignment_findings": output.report.alignment_findings,
+            "compaction_proposals": output.report.compaction_proposals,
+            "orthogonal_challenges": output.report.orthogonal_challenges,
+        });
+        return format!("{value:#}");
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Symbiote babl-f Report");
+    let _ = writeln!(out, "signal_log: {}", output.signal_log.as_str());
+    let _ = writeln!(out, "total_events: {}", output.report.total_events);
+    let _ = writeln!(
+        out,
+        "preferences: active={} contested={} superseded={} retired={}",
+        output.preference_counts.active,
+        output.preference_counts.contested,
+        output.preference_counts.superseded,
+        output.preference_counts.retired,
+    );
+    let _ = writeln!(out, "clusters: {}", output.report.clusters.len());
+    for cluster in &output.report.clusters {
+        let _ = writeln!(
+            out,
+            "  - {} ({}x) {} -> {}: {}",
+            cluster.cluster_id.as_str(),
+            cluster.recurrence_count,
+            cluster.current_layer.as_str(),
+            cluster.recommended_layer.as_str(),
+            cluster.sample_summary.as_str(),
+        );
+    }
+    let _ = writeln!(out, "alignment_findings: {}", output.report.alignment_findings.len());
+    let _ = writeln!(out, "compaction_proposals: {}", output.report.compaction_proposals.len());
+    let _ = write!(out, "orthogonal_challenges: {}", output.report.orthogonal_challenges.len());
+    for challenge in &output.report.orthogonal_challenges {
+        let _ = write!(
+            out,
+            "\n  - {} [{} / {}]: {}",
+            challenge.event_id,
+            challenge.kind.as_str(),
+            challenge.effective_status.as_str(),
+            challenge.summary.as_str(),
+        );
+    }
+    out
+}
+
+/// Format a [`BablFProposeOutput`] (`sym babl-f propose`) according to [`OutputFormat`].
+#[must_use]
+pub fn format_babl_f_propose(output: &BablFProposeOutput, format: OutputFormat) -> String {
+    let recorded_ids: Vec<String> =
+        output.recorded_event_ids.iter().map(ToString::to_string).collect();
+    if format == OutputFormat::Json {
+        let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+            "subcommand": BablFSubcommand::Propose.as_str(),
+            "signal_log": output.signal_log.as_str(),
+            "commit_oid": output.commit_oid.as_str(),
+            "record_mode": output.record_mode.as_str(),
+            "recorded_event_ids": recorded_ids,
+            "proposals": output.plan.proposals,
+            "compaction_proposals": output.plan.compaction_proposals,
+            "alignment_findings": output.plan.alignment_findings,
+            "orthogonal_challenges": output.plan.orthogonal_challenges,
+            "preferences": output.plan.preferences,
+        });
+        return format!("{value:#}");
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Symbiote babl-f Promotion Plan");
+    let _ = writeln!(out, "signal_log: {}", output.signal_log.as_str());
+    let _ = writeln!(out, "commit_oid: {}", output.commit_oid.as_str());
+    let _ = writeln!(out, "record_mode: {}", output.record_mode.as_str());
+    let _ = writeln!(out, "recorded_event_ids: [{}]", recorded_ids.join(", "));
+    let _ = writeln!(out, "proposals: {}", output.plan.proposals.len());
+    for proposal in &output.plan.proposals {
+        let _ = writeln!(
+            out,
+            "  - {} score={} {} -> {} ({})",
+            proposal.proposal.rule_id().as_str(),
+            proposal.evidence.score,
+            proposal.evidence.current_layer.as_str(),
+            proposal.proposal.target_layer().as_str(),
+            proposal.proposal.summary().as_str(),
+        );
+    }
+    let _ = writeln!(out, "compaction_proposals: {}", output.plan.compaction_proposals.len());
+    let _ = write!(out, "orthogonal_challenges: {}", output.plan.orthogonal_challenges.len());
+    for challenge in &output.plan.orthogonal_challenges {
+        let _ = write!(
+            out,
+            "\n  - {} [{}]: {}",
+            challenge.event_id,
+            challenge.kind.as_str(),
+            challenge.summary.as_str(),
+        );
+    }
+    out
+}
+
+/// Format a [`BablFDecideOutput`] (`sym babl-f decide`) according to [`OutputFormat`].
+#[must_use]
+pub fn format_babl_f_decide(output: &BablFDecideOutput, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
+        let transitions: Vec<Value> = output
+            .transitioned_rules
+            .iter()
+            .map(|(rule_id, status)| {
+                json!({
+                    "rule_id": rule_id.as_str(),
+                    "status": status.as_str(),
+                })
+            })
+            .collect();
+        let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+            "subcommand": BablFSubcommand::Decide.as_str(),
+            "signal_log": output.signal_log.as_str(),
+            "event_id": output.event_id.to_string(),
+            "target_event": output.target_event.to_string(),
+            "verdict": output.verdict.as_str(),
+            "prior_status": output.prior_status.as_str(),
+            "resulting_status": output.resulting_status.as_str(),
+            "retirement_gate_status": output
+                .retirement_gate_status
+                .map(symbiote_babl::RetirementGateStatus::as_str),
+            "transitioned_rules": transitions,
+            "event": output.event,
+        });
+        return format!("{value:#}");
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Symbiote babl-f Human Ruling");
+    let _ = writeln!(out, "signal_log: {}", output.signal_log.as_str());
+    let _ = writeln!(out, "event_id: {}", output.event_id);
+    let _ = writeln!(out, "target_event: {}", output.target_event);
+    let _ = writeln!(out, "verdict: {}", output.verdict.as_str());
+    let _ = writeln!(
+        out,
+        "status_transition: {} -> {}",
+        output.prior_status.as_str(),
+        output.resulting_status.as_str(),
+    );
+    let gate = output.retirement_gate_status.map_or("none", |s| s.as_str());
+    let _ = writeln!(out, "retirement_gate: {gate}");
+    let _ = write!(out, "transitioned_rules: {}", output.transitioned_rules.len());
+    for (rule_id, status) in &output.transitioned_rules {
+        let _ = write!(out, "\n  - {} -> {}", rule_id.as_str(), status.as_str());
+    }
+    out
+}
+
+/// Format any [`BablFOutput`] branch according to [`OutputFormat`].
+#[must_use]
+pub fn format_babl_f_output(output: &BablFOutput, format: OutputFormat) -> String {
+    match output {
+        BablFOutput::Report(report) => format_babl_f_report(report, format),
+        BablFOutput::Propose(propose) => format_babl_f_propose(propose, format),
+        BablFOutput::Decide(decide) => format_babl_f_decide(decide, format),
+    }
 }
 
 /// Format an [`AppError`] for CLI `stderr` emission according to [`OutputFormat`].

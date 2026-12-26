@@ -1,0 +1,56 @@
+{
+  "event": {
+    "affected_crates": [
+      "symbiote-babl"
+    ],
+    "body": {
+      "kind": "human_ruling",
+      "rationale": "Promote soft-limit handling to boundary proof and retire manual checklist. [retires=local:manual-soft-limit-checklist]",
+      "target_event": {
+        "producer": 13,
+        "seq": 1
+      },
+      "trade_off": {
+        "context": "L2 soft-limit boundary verification.",
+        "stratum": "L2",
+        "why": "Machine-checked boundary proof eliminates manual drift.",
+        "winning_rule": "local:bounded-domains",
+        "yielding_rule": "local:manual-soft-limit-checklist"
+      },
+      "verdict": "accepted"
+    },
+    "causal_parents": [
+      {
+        "producer": 13,
+        "seq": 1
+      }
+    ],
+    "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+    "format_version": 1,
+    "linked_tags": [
+      "@BABL-13"
+    ],
+    "source": "human_ruling",
+    "status": "accepted",
+    "stratum": "L2"
+  },
+  "event_id": "14:1",
+  "format_version": 1,
+  "prior_status": "proposed",
+  "resulting_status": "accepted",
+  "retirement_gate_status": "satisfied",
+  "signal_log": "signals.jsonl",
+  "subcommand": "decide",
+  "target_event": "13:1",
+  "transitioned_rules": [
+    {
+      "rule_id": "local:bounded-domains",
+      "status": "active"
+    },
+    {
+      "rule_id": "local:manual-soft-limit-checklist",
+      "status": "superseded"
+    }
+  ],
+  "verdict": "accepted"
+}

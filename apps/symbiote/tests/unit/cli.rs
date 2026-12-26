@@ -66,6 +66,7 @@ mod app_command {
                 AppCommand::Reconcile,
                 AppCommand::Watch,
                 AppCommand::Review,
+                AppCommand::BablF,
             ]
         );
         #[cfg(not(feature = "sim"))]
@@ -79,6 +80,7 @@ mod app_command {
                 AppCommand::Reconcile,
                 AppCommand::Watch,
                 AppCommand::Review,
+                AppCommand::BablF,
             ]
         );
         for (idx, &cmd) in AppCommand::members().iter().enumerate() {
@@ -2324,6 +2326,378 @@ mod review_flags {
                 super::super::requested_output_format_os(["review", flag, "value"]),
                 OutputFormat::Text
             );
+        }
+    }
+
+    #[test]
+    fn parses_babl_f_report_propose_and_decide_flags_and_rejects_partial_groups() {
+        use crate::babl_f::{BablFCommand, BablFRecordMode};
+
+        let report = parse_cli_args([
+            "babl-f",
+            "report",
+            "--signal-log",
+            "signals.jsonl",
+            "--preferences",
+            "spec/PREFERENCES.md",
+            "--json",
+        ]);
+        assert!(matches!(
+            report,
+            Ok(CliCommand::BablF(BablFCommand::Report(ref opts)))
+                if opts.signal_log.as_str() == "signals.jsonl"
+                    && opts.preferences.as_ref().map(crate::review::PreferencesPath::as_str)
+                        == Some("spec/PREFERENCES.md")
+                    && opts.format == OutputFormat::Json
+        ));
+        let report_text = parse_cli_args(["babl-f", "report", "--signal-log", "signals.jsonl"]);
+        assert!(matches!(
+            report_text,
+            Ok(CliCommand::BablF(BablFCommand::Report(ref opts)))
+                if opts.format == OutputFormat::Text
+        ));
+
+        let propose_dry = parse_cli_args(["babl-f", "propose", "--signal-log", "signals.jsonl"]);
+        assert!(matches!(
+            propose_dry,
+            Ok(CliCommand::BablF(BablFCommand::Propose(ref opts)))
+                if opts.record_mode == BablFRecordMode::DryRun
+                    && opts.format == OutputFormat::Text
+                    && opts.commit_oid.is_none()
+        ));
+        let propose_record = parse_cli_args([
+            "babl-f",
+            "propose",
+            "--signal-log",
+            "signals.jsonl",
+            "--preferences",
+            "spec/PREFERENCES.md",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--record",
+            "--json",
+        ]);
+        assert!(matches!(
+            propose_record,
+            Ok(CliCommand::BablF(BablFCommand::Propose(ref opts)))
+                if opts.record_mode == BablFRecordMode::AppendToLog
+                    && opts.format == OutputFormat::Json
+                    && opts.commit_oid.is_some()
+        ));
+    }
+
+    #[test]
+    fn parses_babl_f_decide_full_and_minimal_flags() {
+        use crate::babl_f::BablFCommand;
+
+        let decide_full = parse_cli_args([
+            "babl-f",
+            "decide",
+            "--signal-log",
+            "signals.jsonl",
+            "--target",
+            "13:1",
+            "--verdict",
+            "accept",
+            "--rationale",
+            "Promoted to boundary proof.",
+            "--preferences",
+            "spec/PREFERENCES.md",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--supersedes",
+            "local:old-rule",
+            "--winning-rule",
+            "local:new-rule",
+            "--yielding-rule",
+            "local:old-rule",
+            "--trade-off-why",
+            "Stronger proof wins.",
+            "--trade-off-context",
+            "CI release gate.",
+            "--replacement-layer",
+            "boundary_proof",
+            "--retired-layer",
+            "guidance",
+            "--mutants-tested",
+            "4",
+            "--mutants-killed",
+            "4",
+            "--json",
+        ]);
+        assert!(matches!(
+            decide_full,
+            Ok(CliCommand::BablF(BablFCommand::Decide(ref opts)))
+                if opts.format == OutputFormat::Json
+                    && opts.trade_off.is_some()
+                    && opts.retirement_gate.is_some()
+                    && opts.supersedes_rule.is_some()
+        ));
+        let decide_min = parse_cli_args([
+            "babl-f",
+            "decide",
+            "--signal-log",
+            "signals.jsonl",
+            "--target",
+            "13:1",
+            "--verdict",
+            "reject",
+            "--rationale",
+            "Keep existing rule.",
+        ]);
+        assert!(matches!(
+            decide_min,
+            Ok(CliCommand::BablF(BablFCommand::Decide(ref opts)))
+                if opts.format == OutputFormat::Text
+                    && opts.trade_off.is_none()
+                    && opts.retirement_gate.is_none()
+        ));
+    }
+
+    #[test]
+    fn rejects_partial_babl_f_trade_off_flag_groups() {
+        let base = [
+            "babl-f",
+            "decide",
+            "--signal-log",
+            "s.jsonl",
+            "--target",
+            "13:1",
+            "--verdict",
+            "accept",
+            "--rationale",
+            "ok",
+        ];
+        for (extra, expected_missing) in [
+            (
+                ["--yielding-rule", "local:b", "--trade-off-why", "w", "--trade-off-context", "c"],
+                "--winning-rule",
+            ),
+            (
+                ["--winning-rule", "local:a", "--trade-off-why", "w", "--trade-off-context", "c"],
+                "--yielding-rule",
+            ),
+            (
+                [
+                    "--winning-rule",
+                    "local:a",
+                    "--yielding-rule",
+                    "local:b",
+                    "--trade-off-context",
+                    "c",
+                ],
+                "--trade-off-why",
+            ),
+            (
+                ["--winning-rule", "local:a", "--yielding-rule", "local:b", "--trade-off-why", "w"],
+                "--trade-off-context",
+            ),
+        ] {
+            let mut argv: Vec<&str> = base.to_vec();
+            argv.extend(extra);
+            assert_eq!(
+                parse_cli_args(argv),
+                Err(CliParseError::MissingRequiredFlag(expected_missing))
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_partial_babl_f_retirement_gate_flag_groups() {
+        let base = [
+            "babl-f",
+            "decide",
+            "--signal-log",
+            "s.jsonl",
+            "--target",
+            "13:1",
+            "--verdict",
+            "accept",
+            "--rationale",
+            "ok",
+        ];
+        for (extra, expected_missing) in [
+            (
+                ["--retired-layer", "guidance", "--mutants-tested", "2", "--mutants-killed", "2"],
+                "--replacement-layer",
+            ),
+            (
+                [
+                    "--replacement-layer",
+                    "boundary_proof",
+                    "--mutants-tested",
+                    "2",
+                    "--mutants-killed",
+                    "2",
+                ],
+                "--retired-layer",
+            ),
+            (
+                [
+                    "--replacement-layer",
+                    "boundary_proof",
+                    "--retired-layer",
+                    "guidance",
+                    "--mutants-killed",
+                    "2",
+                ],
+                "--mutants-tested",
+            ),
+            (
+                [
+                    "--replacement-layer",
+                    "boundary_proof",
+                    "--retired-layer",
+                    "guidance",
+                    "--mutants-tested",
+                    "2",
+                ],
+                "--mutants-killed",
+            ),
+        ] {
+            let mut argv: Vec<&str> = base.to_vec();
+            argv.extend(extra);
+            assert_eq!(
+                parse_cli_args(argv),
+                Err(CliParseError::MissingRequiredFlag(expected_missing))
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_babl_f_flag_values_and_duplicates() {
+        let base = [
+            "babl-f",
+            "decide",
+            "--signal-log",
+            "s.jsonl",
+            "--target",
+            "13:1",
+            "--verdict",
+            "accept",
+            "--rationale",
+            "ok",
+        ];
+        for (extra, expected_flag) in [
+            (["--commit", "not-a-hex-oid"], "--commit"),
+            (["--supersedes", "   "], "--supersedes"),
+            (["--winning-rule", "   "], "--winning-rule"),
+            (["--yielding-rule", "   "], "--yielding-rule"),
+            (["--trade-off-why", "   "], "--trade-off-why"),
+            (["--trade-off-context", "   "], "--trade-off-context"),
+            (["--replacement-layer", "bogus"], "--replacement-layer"),
+            (["--retired-layer", "bogus"], "--retired-layer"),
+            (["--mutants-tested", "not-a-num"], "--mutants-tested"),
+            (["--mutants-killed", "not-a-num"], "--mutants-killed"),
+        ] {
+            let mut argv: Vec<&str> = base.to_vec();
+            argv.extend(extra);
+            let err = parse_cli_args(argv);
+            assert!(
+                matches!(err, Err(CliParseError::InvalidFlagValue { flag, .. }) if flag == expected_flag),
+                "expected InvalidFlagValue({expected_flag}), got {err:?}"
+            );
+        }
+        for (argv, expected_flag) in [
+            (
+                [
+                    "babl-f",
+                    "decide",
+                    "--signal-log",
+                    "s.jsonl",
+                    "--target",
+                    "bad",
+                    "--verdict",
+                    "accept",
+                    "--rationale",
+                    "ok",
+                ],
+                "--target",
+            ),
+            (
+                [
+                    "babl-f",
+                    "decide",
+                    "--signal-log",
+                    "s.jsonl",
+                    "--target",
+                    "1:1",
+                    "--verdict",
+                    "bogus",
+                    "--rationale",
+                    "ok",
+                ],
+                "--verdict",
+            ),
+            (
+                [
+                    "babl-f",
+                    "decide",
+                    "--signal-log",
+                    "s.jsonl",
+                    "--target",
+                    "1:1",
+                    "--verdict",
+                    "accept",
+                    "--rationale",
+                    "   ",
+                ],
+                "--rationale",
+            ),
+        ] {
+            assert!(matches!(
+                parse_cli_args(argv),
+                Err(CliParseError::InvalidFlagValue { flag, .. }) if flag == expected_flag
+            ));
+        }
+        assert_eq!(
+            parse_cli_args([
+                "babl-f",
+                "propose",
+                "--signal-log",
+                "s.jsonl",
+                "--record",
+                "--record",
+            ]),
+            Err(CliParseError::DuplicateFlag("--record"))
+        );
+    }
+
+    #[test]
+    fn scans_babl_f_json_flags_and_keeps_help_clean() {
+        for flag in [
+            "--commit",
+            "--target",
+            "--verdict",
+            "--rationale",
+            "--supersedes",
+            "--winning-rule",
+            "--yielding-rule",
+            "--trade-off-why",
+            "--trade-off-context",
+            "--replacement-layer",
+            "--retired-layer",
+            "--mutants-tested",
+            "--mutants-killed",
+        ] {
+            assert_eq!(
+                super::super::requested_output_format_os(["babl-f", "decide", flag, "--json"]),
+                OutputFormat::Json
+            );
+            assert_eq!(
+                super::super::requested_output_format_os(["babl-f", "decide", flag, "value"]),
+                OutputFormat::Text
+            );
+        }
+
+        for help_args in [
+            vec!["babl-f", "--help"],
+            vec!["babl-f", "report", "--help"],
+            vec!["babl-f", "propose", "--help"],
+            vec!["babl-f", "decide", "--help"],
+        ] {
+            let parsed = parse_cli_args(help_args);
+            assert!(matches!(parsed, Ok(CliCommand::Help(ref h)) if !h.as_str().contains("::")));
         }
     }
 }

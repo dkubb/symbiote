@@ -1,0 +1,785 @@
+use core::str::FromStr as _;
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use symbiote_babl::{
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict,
+    LinkedTags, MutationExitCheck, ObservationPayload, PreferenceStatus, PreferenceTension,
+    PreventionLayer, RationaleText, ReproWitness, RequirementTag, RetirementGateStatus, RuleId,
+    SignalBody, SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary,
+    WorkStratum, plan_promotions,
+};
+use symbiote_event_log::{EventCapacity, EventId};
+use symbiote_runtime::{BablSignalLogRecord, FALLBACK_COMMIT_OID_HEX, encode_babl_signal_record};
+use verin::ClosedSet as _;
+
+use super::{
+    BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, BABLF_HUMAN_RULING_PRODUCER_ID,
+    BABLF_PROPOSAL_PRODUCER_ID, BablFCommand, BablFDecideOptions, BablFOutput,
+    BablFPreferenceCounts, BablFProposeOptions, BablFRecordMode, BablFReportOptions,
+    BablFSubcommand, BablFTradeOffInput, ProducerHeads, admit_and_encode_proposal_event,
+    append_line_durably, decode_babl_f_signal_log_str, decode_signal_line, execute_babl_f,
+    execute_babl_f_decide, execute_babl_f_propose, execute_babl_f_propose_with_fallback,
+    execute_babl_f_report, next_producer_event_id, parse_babl_f_preferences_markdown,
+    parse_event_id_arg, parse_human_verdict_arg, resolve_propose_commit_oid,
+};
+use crate::cli::OutputFormat;
+use crate::review::{PreferencesPath, SignalLogPath};
+use crate::watch::SignalLogRecord as WatchSignalLogRecord;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_temp_dir(prefix: &str) -> std::path::PathBuf {
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    drop(fs::create_dir_all(&dir));
+    dir
+}
+
+fn sample_oid() -> Option<GitOid> {
+    GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()
+}
+
+fn sample_observation(
+    source: SignalSource,
+    stratum: WorkStratum,
+    summary_raw: &str,
+    target_layer: Option<PreventionLayer>,
+    witness: Option<ReproWitness>,
+) -> Option<SignalEvent> {
+    let krate = CrateName::try_new("symbiote-babl".to_owned()).ok()?;
+    let tag = RequirementTag::parse("@BABL-13").ok()?;
+    SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source,
+        stratum,
+        status: ClaimStatus::Observed,
+        commit_oid: sample_oid()?,
+        affected_crates: AffectedCrates::try_new(vec![krate]).ok()?,
+        linked_tags: LinkedTags::try_new(vec![tag]).ok()?,
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Observation(ObservationPayload {
+            summary: SignalSummary::try_new(summary_raw.to_owned()).ok()?,
+            target_layer,
+            witness,
+        }),
+    })
+    .ok()
+}
+
+fn sample_jsonl_line(id: EventId, ev: SignalEvent) -> Option<String> {
+    let mut log = SignalLog::with_defaults();
+    let accepted = log.admit(id, ev).ok()?;
+    Some(encode_babl_signal_record(&accepted))
+}
+
+mod closed_sets {
+    use super::*;
+
+    #[test]
+    fn round_trips_babl_f_subcommand_and_record_mode() {
+        assert_eq!(
+            BablFSubcommand::members(),
+            &[BablFSubcommand::Report, BablFSubcommand::Propose, BablFSubcommand::Decide]
+        );
+        for (idx, &sub) in BablFSubcommand::members().iter().enumerate() {
+            assert_eq!(sub.index(), idx);
+            assert_eq!(*sub.refined_index().as_inner(), idx);
+            assert_eq!(BablFSubcommand::verus_from_index(idx), Some(sub));
+            assert_eq!(BablFSubcommand::verus_parse_bytes(sub.as_str().as_bytes()), Some(sub));
+            assert_eq!(BablFSubcommand::parse(sub.as_str()), Ok(sub));
+            assert_eq!(BablFSubcommand::from_str(sub.as_str()), Ok(sub));
+            assert_eq!(sub.to_string(), sub.as_str());
+        }
+        assert_eq!(BablFSubcommand::verus_from_index(3), None);
+        assert_eq!(BablFSubcommand::verus_parse_bytes(b"unknown"), None);
+        assert!(BablFSubcommand::parse("unknown").is_err());
+
+        assert_eq!(BablFRecordMode::default(), BablFRecordMode::DryRun);
+        assert!(!BablFRecordMode::DryRun.writes_to_log());
+        assert!(BablFRecordMode::AppendToLog.writes_to_log());
+        for (idx, &mode) in BablFRecordMode::members().iter().enumerate() {
+            assert_eq!(mode.index(), idx);
+            assert_eq!(BablFRecordMode::verus_from_index(idx), Some(mode));
+            assert_eq!(BablFRecordMode::verus_parse_bytes(mode.as_str().as_bytes()), Some(mode));
+            assert_eq!(BablFRecordMode::parse(mode.as_str()), Ok(mode));
+            assert_eq!(BablFRecordMode::from_str(mode.as_str()), Ok(mode));
+            assert_eq!(mode.to_string(), mode.as_str());
+        }
+        assert_eq!(BablFRecordMode::verus_from_index(2), None);
+        assert_eq!(BablFRecordMode::verus_parse_bytes(b"nope"), None);
+        assert!(BablFRecordMode::parse("nope").is_err());
+
+        assert_eq!(BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, 12);
+        assert_eq!(BABLF_PROPOSAL_PRODUCER_ID, 13);
+        assert_eq!(BABLF_HUMAN_RULING_PRODUCER_ID, 14);
+    }
+}
+
+mod cli_parsers {
+    use super::*;
+
+    #[test]
+    fn parses_event_id_and_human_verdict_args_fail_closed() {
+        assert_eq!(
+            parse_event_id_arg(" 10:2 "),
+            EventId::try_new(10, 2).map_err(|e| format!("{e:?}"))
+        );
+        assert!(parse_event_id_arg("10").is_err());
+        assert!(parse_event_id_arg("abc:1").is_err());
+        assert!(parse_event_id_arg("10:xyz").is_err());
+        assert!(parse_event_id_arg("0:1").is_err());
+        assert!(parse_event_id_arg("10:0").is_err());
+
+        for (raw, expected) in [
+            ("accept", HumanVerdict::Accepted),
+            ("accepted", HumanVerdict::Accepted),
+            ("modify", HumanVerdict::Modified),
+            ("modified", HumanVerdict::Modified),
+            ("reject", HumanVerdict::Rejected),
+            ("rejected", HumanVerdict::Rejected),
+            ("contest", HumanVerdict::Contested),
+            ("contested", HumanVerdict::Contested),
+            ("defer", HumanVerdict::Deferred),
+            ("deferred", HumanVerdict::Deferred),
+        ] {
+            assert_eq!(parse_human_verdict_arg(raw), Ok(expected));
+        }
+        assert!(parse_human_verdict_arg("unknown").is_err());
+    }
+}
+
+mod preferences_parser {
+    use super::*;
+
+    #[test]
+    fn parses_valid_markdown_sections_and_rejects_malformed_fields() {
+        let md = concat!(
+            "# Residual Preferences\n",
+            "ignored preamble\n",
+            "```markdown\n",
+            "- **Fenced bullet ignored**\n",
+            "```\n",
+            "## L2 Engineering\n",
+            "\n",
+            "- **Type Safety Rule!**: keep bounds tight\n",
+            "  - `stratum`: `L2`.\n",
+            "  - `enforcement_owner`: `verin` domain types.\n",
+            "  - extra prose note ignored cleanly\n",
+            "- **Verus Proof Rule**\n",
+            "  - `stratum`: L3\n",
+            "  - `enforcement_owner`: Verus proofs\n",
+            "* **Clippy Tool Rule**\n",
+            "  - `stratum`: L2\n",
+            "  - `enforcement_owner`: clippy lint\n",
+            "- **Coverage Eval Rule**\n",
+            "  - `stratum`: L1\n",
+            "  - `enforcement_owner`: coverage tests\n",
+            "- **Guidance Prose Rule**\n",
+            "  - `stratum`: L4\n",
+            "  - `enforcement_owner`: reviewer prose\n",
+            "## Explicit Metadata\n",
+            "- **!!!** — symbol only title tests fallback slug\n",
+            "  - `id`: `local:explicit-id`\n",
+            "  - `stratum`: L2\n",
+            "  - `layer`: `boundary_proof`\n",
+            "  - `topic`: `soft_limit_crossing`\n",
+            "  - `supersedes`: `local:old-rule`\n",
+            "- ***\n",
+            "  - `stratum`: L1\n",
+            "  - `enforcement_owner`: manual\n",
+            "- ",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+            "  - `stratum`: L1\n",
+        );
+        let parsed = parse_babl_f_preferences_markdown(md);
+        assert!(parsed.is_ok(), "unexpected error: {parsed:?}");
+        if let Ok(rules) = parsed {
+            assert_eq!(rules.len(), 8);
+            assert_eq!(rules[0].layer, PreventionLayer::TypeShape);
+            assert_eq!(rules[1].layer, PreventionLayer::BoundaryProof);
+            assert_eq!(rules[2].layer, PreventionLayer::DeterministicTool);
+            assert_eq!(rules[3].layer, PreventionLayer::Evaluation);
+            assert_eq!(rules[4].layer, PreventionLayer::Guidance);
+            assert_eq!(rules[5].rule_id.as_str(), "local:explicit-id");
+            assert_eq!(rules[5].layer, PreventionLayer::BoundaryProof);
+            assert_eq!(rules[5].topic.as_str(), "soft_limit_crossing");
+            assert_eq!(
+                rules[5].supersedes_rule.as_ref().map(RuleId::as_str),
+                Some("local:old-rule")
+            );
+            assert_eq!(rules[6].rule_id.as_str(), "local:rule");
+            assert!(rules[7].rule_id.as_str().len() <= 102);
+
+            let mut status_samples = rules[..4].to_vec();
+            status_samples[0].status = PreferenceStatus::Active;
+            status_samples[1].status = PreferenceStatus::Contested;
+            status_samples[2].status = PreferenceStatus::Superseded;
+            status_samples[3].status = PreferenceStatus::Retired;
+            let counts = BablFPreferenceCounts::from_rules(&status_samples);
+            assert_eq!(
+                counts,
+                BablFPreferenceCounts { active: 1, contested: 1, superseded: 1, retired: 1 }
+            );
+        }
+
+        assert_eq!(parse_babl_f_preferences_markdown("").ok(), Some(Vec::new()));
+
+        // Error branches: missing stratum, empty stratum, bad layer, bad topic, bad supersedes, bad id, empty title
+        for bad_md in [
+            "## S\n- **No Stratum**\n  - `enforcement_owner`: clippy\n",
+            "## S\n- **Empty Stratum**\n  - `stratum`:   \n",
+            "## S\n- **Bad Layer**\n  - `stratum`: L1\n  - `layer`: bogus\n",
+            "## S\n- **Bad Topic**\n  - `stratum`: L1\n  - `topic`: ``\n",
+            "## S\n- **Bad Supersedes**\n  - `stratum`: L1\n  - `supersedes`: ``\n",
+            "## S\n- **Bad Id**\n  - `id`: ``\n  - `stratum`: L1\n",
+            "## S\n- \n  - `stratum`: L1\n",
+        ] {
+            assert!(parse_babl_f_preferences_markdown(bad_md).is_err());
+        }
+    }
+}
+
+mod signal_log_decoding {
+    use super::*;
+
+    #[test]
+    fn decodes_all_three_jsonl_shapes_and_fails_closed_on_tampering() {
+        let checked = (|| -> Option<()> {
+            let ev1 = sample_observation(
+                SignalSource::SoftLimit,
+                WorkStratum::L2,
+                "soft limit 1",
+                Some(PreventionLayer::Evaluation),
+                None,
+            )?;
+            let ev2 = sample_observation(
+                SignalSource::StaticVerify,
+                WorkStratum::L2,
+                "watch failure 1",
+                Some(PreventionLayer::DeterministicTool),
+                None,
+            )?;
+            let ev3 = sample_observation(
+                SignalSource::CrossReview,
+                WorkStratum::L3,
+                "foreign finding 1",
+                Some(PreventionLayer::Guidance),
+                None,
+            )?;
+            let line1 = sample_jsonl_line(EventId::try_new(10, 1).ok()?, ev1)?;
+            let watch_rec = WatchSignalLogRecord {
+                format_version: FormatVersion::V1,
+                event_id: EventId::try_new(7, 1).ok()?,
+                event: ev2,
+                seed_window: None,
+                coverage_reading: None,
+            };
+            let line2 = serde_json::to_string(&watch_rec).ok()?;
+            let line3 = serde_json::to_string(&ev3).ok()?;
+
+            let combined = format!("\n{line1}\n\n{line2}\n{line3}\n");
+            let decoded = decode_babl_f_signal_log_str(&combined);
+            assert!(decoded.is_ok(), "unexpected error: {decoded:?}");
+            let (log, heads) = decoded.ok()?;
+            assert_eq!(log.len(), 3);
+            assert_eq!(heads.get(&10).map(|(s, _)| *s), Some(1));
+            assert_eq!(heads.get(&7).map(|(s, _)| *s), Some(1));
+            assert_eq!(heads.get(&BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID).map(|(s, _)| *s), Some(1));
+
+            // Overlong line fails closed
+            let overlong = "x".repeat(symbiote_runtime::MAX_BABL_SIGNAL_LINE_BYTES + 1);
+            assert!(decode_babl_f_signal_log_str(&overlong).is_err());
+
+            // Corrupt JSON fails closed
+            assert!(decode_babl_f_signal_log_str("{not json}").is_err());
+
+            // Duplicate EventId fails causal admission
+            let dup = format!("{line1}\n{line1}\n");
+            assert!(decode_babl_f_signal_log_str(&dup).is_err());
+
+            // Tampered depth fails closed
+            let rec: BablSignalLogRecord = serde_json::from_str(&line1).ok()?;
+            let tampered = serde_json::json!({
+                "format_version": 1,
+                "event_id": rec.event_id(),
+                "depth": 5,
+                "event": rec.event(),
+            })
+            .to_string();
+            assert!(decode_babl_f_signal_log_str(&tampered).is_err());
+
+            // Import sequence overflow in decode_signal_line
+            let mut overflow_seq = (i64::MAX as u64) + 1;
+            assert!(decode_signal_line(&line3, 1, &mut overflow_seq).is_err());
+
+            // Producer head overflow in next_producer_event_id
+            let mut full_heads = ProducerHeads::new();
+            let max_id = EventId::try_new(13, i64::MAX as u64).ok()?;
+            let _ = full_heads.insert(13, (i64::MAX as u64, max_id));
+            assert!(next_producer_event_id(&full_heads, 13).is_err());
+
+            // resolve_propose_commit_oid covers explicit, last-event, fallback, and error
+            let explicit = sample_oid()?;
+            assert_eq!(
+                resolve_propose_commit_oid(Some(&explicit), &log, None).ok(),
+                Some(explicit.clone())
+            );
+            assert_eq!(resolve_propose_commit_oid(None, &log, None).ok(), Some(explicit));
+            let empty_log = SignalLog::with_defaults();
+            assert!(
+                resolve_propose_commit_oid(None, &empty_log, Some(FALLBACK_COMMIT_OID_HEX)).is_ok()
+            );
+            assert!(resolve_propose_commit_oid(None, &empty_log, None).is_err());
+
+            // admit_and_encode_proposal_event covers admission refusal on full capacity-1 log and sequence overflow
+            let plan = plan_promotions(&log, &[]);
+            assert_ne!(plan.proposals.len(), 0);
+            let prop_ev = plan.proposals[0].to_signal_event(sample_oid()?).ok()?;
+            let mut tiny_log = SignalLog::new(EventCapacity::MIN, EventCapacity::MIN);
+            let mut tiny_heads = ProducerHeads::new();
+            assert!(
+                admit_and_encode_proposal_event(&mut tiny_log, &mut tiny_heads, prop_ev.clone())
+                    .is_err()
+            );
+            let mut fresh_log = SignalLog::with_defaults();
+            assert!(
+                admit_and_encode_proposal_event(&mut fresh_log, &mut full_heads, prop_ev).is_err()
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod command_execution {
+    use super::*;
+
+    fn write_sample_fixture(dir: &std::path::Path) -> Option<(SignalLogPath, PreferencesPath)> {
+        let log_file = dir.join("babl.jsonl");
+        let pref_file = dir.join("PREFERENCES.md");
+
+        let ev1 = sample_observation(
+            SignalSource::SoftLimit,
+            WorkStratum::L2,
+            "soft limit crossed in symbiote-babl",
+            Some(PreventionLayer::Evaluation),
+            None,
+        )?;
+        let ev2 = sample_observation(
+            SignalSource::CrossReview,
+            WorkStratum::L3,
+            "foreign pack orthogonal observation",
+            Some(PreventionLayer::Guidance),
+            None,
+        )?;
+        let tension_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::CrossReview,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Contested,
+            commit_oid: sample_oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::PreferenceTension(
+                PreferenceTension::try_new(
+                    RuleId::try_new("local:new-rule".to_owned()).ok()?,
+                    RuleId::try_new("local:old-rule".to_owned()).ok()?,
+                    WorkStratum::L2,
+                    RationaleText::try_new("Tension between old and new rule.".to_owned()).ok()?,
+                )
+                .ok()?,
+            ),
+        })
+        .ok()?;
+
+        let line1 = sample_jsonl_line(EventId::try_new(10, 1).ok()?, ev1)?;
+        let line2 = sample_jsonl_line(EventId::try_new(12, 1).ok()?, ev2)?;
+        let line3 = sample_jsonl_line(EventId::try_new(12, 2).ok()?, tension_ev)?;
+        fs::write(&log_file, format!("{line1}\n{line2}\n{line3}\n")).ok()?;
+        fs::write(
+            &pref_file,
+            concat!(
+                "## L2 Rules\n",
+                "- **New Rule**\n",
+                "  - `id`: `local:new-rule`\n",
+                "  - `stratum`: L2\n",
+                "  - `layer`: `boundary_proof`\n",
+                "  - `topic`: `soft_limit_crossing`\n",
+                "- **Old Rule**\n",
+                "  - `id`: `local:old-rule`\n",
+                "  - `stratum`: L2\n",
+                "  - `layer`: `guidance`\n",
+                "  - `topic`: `soft_limit_crossing`\n",
+            ),
+        )
+        .ok()?;
+
+        let log_path = SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?;
+        let pref_path = PreferencesPath::try_new(pref_file.to_string_lossy().into_owned()).ok()?;
+        Some((log_path, pref_path))
+    }
+
+    #[test]
+    fn executes_report_propose_and_decide_happy_paths() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("symbiote-unit-babl-f-ok");
+            let (log_path, pref_path) = write_sample_fixture(&dir)?;
+            let log_file = std::path::PathBuf::from(log_path.as_str());
+
+            let rep_cmd = BablFCommand::Report(BablFReportOptions {
+                signal_log: log_path.clone(),
+                preferences: Some(pref_path.clone()),
+                format: OutputFormat::Json,
+            });
+            assert_eq!(rep_cmd.format(), OutputFormat::Json);
+            let rep_out = execute_babl_f(&rep_cmd).ok()?;
+            assert!(matches!(
+                rep_out,
+                BablFOutput::Report(ref r)
+                    if r.report.total_events == 3
+                        && !r.report.clusters.is_empty()
+                        && !r.report.orthogonal_challenges.is_empty()
+            ));
+
+            let before_bytes = fs::read(&log_file).ok()?;
+            let prop_dry = BablFCommand::Propose(BablFProposeOptions {
+                signal_log: log_path.clone(),
+                preferences: Some(pref_path.clone()),
+                commit_oid: None,
+                record_mode: BablFRecordMode::DryRun,
+                format: OutputFormat::Text,
+            });
+            assert_eq!(prop_dry.format(), OutputFormat::Text);
+            let dry_out = execute_babl_f(&prop_dry).ok()?;
+            assert!(matches!(
+                dry_out,
+                BablFOutput::Propose(ref p)
+                    if p.recorded_event_ids.is_empty() && !p.plan.proposals.is_empty()
+            ));
+            assert_eq!(fs::read(&log_file).ok()?, before_bytes);
+
+            let prop_rec = BablFCommand::Propose(BablFProposeOptions {
+                signal_log: log_path.clone(),
+                preferences: Some(pref_path.clone()),
+                commit_oid: sample_oid(),
+                record_mode: BablFRecordMode::AppendToLog,
+                format: OutputFormat::Json,
+            });
+            let recorded_out = execute_babl_f(&prop_rec).ok()?;
+            let recorded_target = match recorded_out {
+                BablFOutput::Propose(ref p) => {
+                    assert_ne!(p.recorded_event_ids.len(), 0);
+                    p.recorded_event_ids[0]
+                }
+                _ => return None,
+            };
+            let rec_again = execute_babl_f(&prop_rec).ok()?;
+            assert!(matches!(
+                rec_again,
+                BablFOutput::Propose(ref p) if p.recorded_event_ids.is_empty()
+            ));
+
+            let decide_cmd = BablFCommand::Decide(Box::new(BablFDecideOptions {
+                signal_log: log_path,
+                target_event: recorded_target,
+                verdict: HumanVerdict::Accepted,
+                rationale: RationaleText::try_new("Promote and retire old guidance.".to_owned())
+                    .ok()?,
+                preferences: Some(pref_path),
+                commit_oid: sample_oid(),
+                supersedes_rule: Some(RuleId::try_new("local:old-rule".to_owned()).ok()?),
+                trade_off: Some(BablFTradeOffInput {
+                    winning_rule: RuleId::try_new("local:new-rule".to_owned()).ok()?,
+                    yielding_rule: RuleId::try_new("local:old-rule".to_owned()).ok()?,
+                    why: RationaleText::try_new("Proof beats prose.".to_owned()).ok()?,
+                    context: RationaleText::try_new("L2 invariant check.".to_owned()).ok()?,
+                }),
+                retirement_gate: Some(MutationExitCheck {
+                    replacement_layer: PreventionLayer::BoundaryProof,
+                    retired_layer: PreventionLayer::Guidance,
+                    mutants_tested: 4,
+                    mutants_killed: 4,
+                    witness: None,
+                }),
+                format: OutputFormat::Json,
+            }));
+            assert_eq!(decide_cmd.format(), OutputFormat::Json);
+            let dec_out = execute_babl_f(&decide_cmd).ok()?;
+            assert!(matches!(
+                dec_out,
+                BablFOutput::Decide(ref d)
+                    if d.resulting_status == ClaimStatus::Accepted
+                        && d.retirement_gate_status == Some(RetirementGateStatus::Satisfied)
+            ));
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fails_closed_on_decide_validation_and_io_errors() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("symbiote-unit-babl-f-err");
+            let (log_path, _) = write_sample_fixture(&dir)?;
+
+            assert!(
+                execute_babl_f_decide(&BablFDecideOptions {
+                    signal_log: log_path.clone(),
+                    target_event: EventId::try_new(99, 99).ok()?,
+                    verdict: HumanVerdict::Accepted,
+                    rationale: RationaleText::try_new("bad".to_owned()).ok()?,
+                    preferences: None,
+                    commit_oid: None,
+                    supersedes_rule: None,
+                    trade_off: None,
+                    retirement_gate: None,
+                    format: OutputFormat::Text,
+                })
+                .is_err()
+            );
+            assert!(
+                execute_babl_f_decide(&BablFDecideOptions {
+                    signal_log: log_path.clone(),
+                    target_event: EventId::try_new(10, 1).ok()?,
+                    verdict: HumanVerdict::Accepted,
+                    rationale: RationaleText::try_new("same rule".to_owned()).ok()?,
+                    preferences: None,
+                    commit_oid: None,
+                    supersedes_rule: None,
+                    trade_off: Some(BablFTradeOffInput {
+                        winning_rule: RuleId::try_new("local:same".to_owned()).ok()?,
+                        yielding_rule: RuleId::try_new("local:same".to_owned()).ok()?,
+                        why: RationaleText::try_new("why".to_owned()).ok()?,
+                        context: RationaleText::try_new("ctx".to_owned()).ok()?,
+                    }),
+                    retirement_gate: None,
+                    format: OutputFormat::Text,
+                })
+                .is_err()
+            );
+            assert!(
+                execute_babl_f_decide(&BablFDecideOptions {
+                    signal_log: log_path.clone(),
+                    target_event: EventId::try_new(10, 1).ok()?,
+                    verdict: HumanVerdict::Accepted,
+                    rationale: RationaleText::try_new("weak gate".to_owned()).ok()?,
+                    preferences: None,
+                    commit_oid: None,
+                    supersedes_rule: None,
+                    trade_off: None,
+                    retirement_gate: Some(MutationExitCheck {
+                        replacement_layer: PreventionLayer::BoundaryProof,
+                        retired_layer: PreventionLayer::Guidance,
+                        mutants_tested: 4,
+                        mutants_killed: 3,
+                        witness: None,
+                    }),
+                    format: OutputFormat::Text,
+                })
+                .is_err()
+            );
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fails_closed_on_missing_files_and_sync_errors() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("symbiote-unit-babl-f-io");
+            let (log_path, _) = write_sample_fixture(&dir)?;
+            let absent_log =
+                SignalLogPath::try_new(dir.join("absent.jsonl").to_string_lossy().into_owned())
+                    .ok()?;
+            let absent_pref =
+                PreferencesPath::try_new(dir.join("absent.md").to_string_lossy().into_owned())
+                    .ok()?;
+            assert!(
+                execute_babl_f_report(&BablFReportOptions {
+                    signal_log: absent_log.clone(),
+                    preferences: None,
+                    format: OutputFormat::Text,
+                })
+                .is_err()
+            );
+            assert!(
+                execute_babl_f_report(&BablFReportOptions {
+                    signal_log: log_path.clone(),
+                    preferences: Some(absent_pref.clone()),
+                    format: OutputFormat::Text,
+                })
+                .is_err()
+            );
+            assert!(
+                execute_babl_f_propose(&BablFProposeOptions {
+                    signal_log: absent_log.clone(),
+                    preferences: None,
+                    commit_oid: None,
+                    record_mode: BablFRecordMode::DryRun,
+                    format: OutputFormat::Text,
+                })
+                .is_err()
+            );
+            assert!(
+                execute_babl_f_propose(&BablFProposeOptions {
+                    signal_log: log_path.clone(),
+                    preferences: Some(absent_pref.clone()),
+                    commit_oid: None,
+                    record_mode: BablFRecordMode::DryRun,
+                    format: OutputFormat::Text,
+                })
+                .is_err()
+            );
+            let empty_file = dir.join("empty.jsonl");
+            fs::write(&empty_file, "").ok()?;
+            let empty_path =
+                SignalLogPath::try_new(empty_file.to_string_lossy().into_owned()).ok()?;
+            assert!(
+                execute_babl_f_propose_with_fallback(
+                    &BablFProposeOptions {
+                        signal_log: empty_path,
+                        preferences: None,
+                        commit_oid: None,
+                        record_mode: BablFRecordMode::DryRun,
+                        format: OutputFormat::Text,
+                    },
+                    None,
+                )
+                .is_err()
+            );
+
+            // Sync failure during execute_babl_f_propose (--record)
+            let sync_fail_prop = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(|_| Err(std::io::Error::other("injected propose sync fail"))),
+                || {
+                    execute_babl_f_propose(&BablFProposeOptions {
+                        signal_log: log_path.clone(),
+                        preferences: None,
+                        commit_oid: None,
+                        record_mode: BablFRecordMode::AppendToLog,
+                        format: OutputFormat::Text,
+                    })
+                },
+            );
+            assert!(sync_fail_prop.is_err());
+
+            let rat = RationaleText::try_new("test rationale".to_owned()).ok()?;
+            let target_10 = EventId::try_new(10, 1).ok()?;
+            for (sig, pref) in [(absent_log, None), (log_path, Some(absent_pref))] {
+                assert!(
+                    execute_babl_f_decide(&BablFDecideOptions {
+                        signal_log: sig,
+                        target_event: target_10,
+                        verdict: HumanVerdict::Deferred,
+                        rationale: rat.clone(),
+                        preferences: pref,
+                        commit_oid: None,
+                        supersedes_rule: None,
+                        trade_off: None,
+                        retirement_gate: None,
+                        format: OutputFormat::Text,
+                    })
+                    .is_err()
+                );
+            }
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fails_closed_on_sync_and_producer_overflow_errors() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("symbiote-unit-babl-f-ov");
+            let (log_path, _) = write_sample_fixture(&dir)?;
+            let rat = RationaleText::try_new("test rationale".to_owned()).ok()?;
+            let target_10_1 = EventId::try_new(10, 1).ok()?;
+            let sync_fail_dec = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(|_| Err(std::io::Error::other("injected decide sync fail"))),
+                || {
+                    execute_babl_f_decide(&BablFDecideOptions {
+                        signal_log: log_path.clone(),
+                        target_event: target_10_1,
+                        verdict: HumanVerdict::Deferred,
+                        rationale: rat.clone(),
+                        preferences: None,
+                        commit_oid: None,
+                        supersedes_rule: None,
+                        trade_off: None,
+                        retirement_gate: None,
+                        format: OutputFormat::Text,
+                    })
+                },
+            );
+            assert!(sync_fail_dec.is_err());
+
+            // Producer sequence overflow inside execute_babl_f_propose and execute_babl_f_decide
+            let ov_file = dir.join("overflow.jsonl");
+            let max_obs_13 = sample_jsonl_line(
+                EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, i64::MAX as u64).ok()?,
+                sample_observation(
+                    SignalSource::SoftLimit,
+                    WorkStratum::L2,
+                    "soft limit max 13",
+                    Some(PreventionLayer::Evaluation),
+                    None,
+                )?,
+            )?;
+            let max_obs_14 = sample_jsonl_line(
+                EventId::try_new(BABLF_HUMAN_RULING_PRODUCER_ID, i64::MAX as u64).ok()?,
+                sample_observation(
+                    SignalSource::SoftLimit,
+                    WorkStratum::L2,
+                    "soft limit max 14",
+                    Some(PreventionLayer::Evaluation),
+                    None,
+                )?,
+            )?;
+            fs::write(&ov_file, format!("{max_obs_13}\n{max_obs_14}\n")).ok()?;
+            let ov_path = SignalLogPath::try_new(ov_file.to_string_lossy().into_owned()).ok()?;
+            assert!(
+                execute_babl_f_propose(&BablFProposeOptions {
+                    signal_log: ov_path.clone(),
+                    preferences: None,
+                    commit_oid: None,
+                    record_mode: BablFRecordMode::AppendToLog,
+                    format: OutputFormat::Text,
+                })
+                .is_err()
+            );
+            assert!(
+                execute_babl_f_decide(&BablFDecideOptions {
+                    signal_log: ov_path,
+                    target_event: EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, i64::MAX as u64)
+                        .ok()?,
+                    verdict: HumanVerdict::Deferred,
+                    rationale: rat,
+                    preferences: None,
+                    commit_oid: None,
+                    supersedes_rule: None,
+                    trade_off: None,
+                    retirement_gate: None,
+                    format: OutputFormat::Text,
+                })
+                .is_err()
+            );
+            assert!(append_line_durably(&dir, "{}").is_err());
+            let fail_log = dir.join("fail-sync.jsonl");
+            let fail_res = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(|_| Err(std::io::Error::other("injected sync failure"))),
+                || append_line_durably(&fail_log, "{}"),
+            );
+            assert!(fail_res.is_err());
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

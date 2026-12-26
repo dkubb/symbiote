@@ -16,7 +16,10 @@ use symbiote_adapter_cli::{
     OperationalEnvProfile, OperationalEnvVarName, SecretEnvVarName, SharedBuildCacheMode,
 };
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
-use symbiote_babl::WorkStratum;
+use symbiote_babl::{
+    GitOid, HumanVerdict, MutationExitCheck, PreventionLayer, RationaleText, RuleId, WorkStratum,
+};
+use symbiote_event_log::EventId;
 use symbiote_kernel::JobId;
 use symbiote_plan::{MaxTaskTries, PlanFilter};
 use symbiote_scheduler::Capacity;
@@ -25,6 +28,10 @@ use symbiote_sim::SimSeed;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::int;
 
+use crate::babl_f::{
+    BablFCommand, BablFDecideOptions, BablFProposeOptions, BablFRecordMode, BablFReportOptions,
+    BablFTradeOffInput, parse_event_id_arg, parse_human_verdict_arg,
+};
 use crate::plan_runner::{
     GateCliConfig, GateCommandLine, GateSpecPath, GateSpecSource, MAX_GATE_COMMANDS,
 };
@@ -164,6 +171,9 @@ pub enum AppCommand {
     /// Run a read-only foreign `babl-f` cross-review against a pinned Git revision range.
     #[verin(wire = "review")]
     Review,
+    /// Run `babl-f` promotion, alignment, compaction, and human-ruling workflows.
+    #[verin(wire = "babl-f")]
+    BablF,
 }
 
 /// Closed set of supported `symbiote` CLI subcommands (simulator feature disabled).
@@ -192,6 +202,9 @@ pub enum AppCommand {
     /// Run a read-only foreign `babl-f` cross-review against a pinned Git revision range.
     #[verin(wire = "review")]
     Review,
+    /// Run `babl-f` promotion, alignment, compaction, and human-ruling workflows.
+    #[verin(wire = "babl-f")]
+    BablF,
 }
 
 /// Closed set of supported provider backends for the `run` subcommand.
@@ -859,6 +872,8 @@ pub enum CliCommand {
     Watch(WatchOptions),
     /// Run a read-only foreign `babl-f` cross-review against a pinned Git revision range.
     Review(ReviewOptions),
+    /// Run `babl-f` promotion, alignment, compaction, and human-ruling workflows.
+    BablF(BablFCommand),
 }
 
 /// Typed fail-closed error returned when CLI arguments violate grammar or bounds.
@@ -944,7 +959,8 @@ pub const fn usage_text() -> &'static str {
             "  status    <state-dir> [--json]\n",
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
             "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=4>] [--continuous] [--cov-probe-every <1..=10000>] [--mutants-probe-every <1..=10000>] [--max-window-budget-ms <1..=86400000>] [--once | --max-cycles <1..=100000>] [--json]\n",
-            "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]",
+            "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]\n",
+            "  babl-f    <report|propose|decide> --signal-log <FILE> [--preferences <FILE>] [--json]",
         )
     }
     #[cfg(not(feature = "sim"))]
@@ -958,7 +974,8 @@ pub const fn usage_text() -> &'static str {
             "  status    <state-dir> [--json]\n",
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
             "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=4>] [--continuous] [--cov-probe-every <1..=10000>] [--mutants-probe-every <1..=10000>] [--max-window-budget-ms <1..=86400000>] [--once | --max-cycles <1..=100000>] [--json]\n",
-            "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]",
+            "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]\n",
+            "  babl-f    <report|propose|decide> --signal-log <FILE> [--preferences <FILE>] [--json]",
         )
     }
 }
@@ -999,6 +1016,9 @@ enum ClapCommand {
     Watch(ClapWatchArgs),
     /// Run a read-only foreign babl-f cross-review against a pinned Git revision range.
     Review(ClapReviewArgs),
+    /// Run babl-f promotion, alignment, compaction, and human-ruling workflows.
+    #[command(name = "babl-f")]
+    BablF(ClapBablFArgs),
 }
 
 #[cfg(feature = "sim")]
@@ -1255,6 +1275,106 @@ struct ClapReviewArgs {
     json: bool,
 }
 
+#[derive(Args, Debug)]
+struct ClapBablFArgs {
+    #[command(subcommand)]
+    subcommand: ClapBablFSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ClapBablFSubcommand {
+    /// Inspect causal signal clusters, preference alignment, and orthogonal challenges read-only.
+    Report(ClapBablFReportArgs),
+    /// Rank promotion and compaction proposals alongside orthogonal challenges.
+    Propose(ClapBablFProposeArgs),
+    /// Record an explicit human ruling and preference transition into the causal signal log.
+    Decide(ClapBablFDecideArgs),
+}
+
+#[derive(Args, Debug)]
+struct ClapBablFReportArgs {
+    /// Path to the append-only babl-f JSONL causal signal log.
+    #[arg(long = "signal-log", required = true, value_parser = parse_review_signal_log_path_value)]
+    signal_log: ReviewSignalLogPath,
+    /// Optional local engineering preferences Markdown file path.
+    #[arg(long, value_parser = parse_preferences_path_value)]
+    preferences: Option<PreferencesPath>,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ClapBablFProposeArgs {
+    /// Path to the append-only babl-f JSONL causal signal log.
+    #[arg(long = "signal-log", required = true, value_parser = parse_review_signal_log_path_value)]
+    signal_log: ReviewSignalLogPath,
+    /// Optional local engineering preferences Markdown file path.
+    #[arg(long, value_parser = parse_preferences_path_value)]
+    preferences: Option<PreferencesPath>,
+    /// Optional explicit 40-hex Git commit OID stamped on synthesized proposals.
+    #[arg(long, value_parser = parse_git_oid_value)]
+    commit: Option<GitOid>,
+    /// Append newly synthesized proposal signals durably to --signal-log.
+    #[arg(long, action = ArgAction::SetTrue)]
+    record: bool,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ClapBablFDecideArgs {
+    /// Path to the append-only babl-f JSONL causal signal log.
+    #[arg(long = "signal-log", required = true, value_parser = parse_review_signal_log_path_value)]
+    signal_log: ReviewSignalLogPath,
+    /// Causal parent event identifier to rule on (producer:seq).
+    #[arg(long, required = true, value_parser = parse_event_id_arg)]
+    target: EventId,
+    /// Explicit human verdict (accept, modify, reject, contest, defer).
+    #[arg(long, required = true, value_parser = parse_human_verdict_arg)]
+    verdict: HumanVerdict,
+    /// Bounded human rationale explaining the ruling.
+    #[arg(long, required = true, value_parser = parse_rationale_text_value)]
+    rationale: RationaleText,
+    /// Optional local engineering preferences Markdown file path.
+    #[arg(long, value_parser = parse_preferences_path_value)]
+    preferences: Option<PreferencesPath>,
+    /// Optional explicit 40-hex Git commit OID stamped on the human ruling signal.
+    #[arg(long, value_parser = parse_git_oid_value)]
+    commit: Option<GitOid>,
+    /// Optional older preference rule identifier superseded or retired by this ruling.
+    #[arg(long, value_parser = parse_rule_id_value)]
+    supersedes: Option<RuleId>,
+    /// Prevailing rule identifier for a trade-off case study.
+    #[arg(long = "winning-rule", value_parser = parse_rule_id_value)]
+    winning_rule: Option<RuleId>,
+    /// Yielding rule identifier for a trade-off case study.
+    #[arg(long = "yielding-rule", value_parser = parse_rule_id_value)]
+    yielding_rule: Option<RuleId>,
+    /// Rationale explaining why the winning rule prevailed in the trade-off case study.
+    #[arg(long = "trade-off-why", value_parser = parse_rationale_text_value)]
+    trade_off_why: Option<RationaleText>,
+    /// Situational context for the trade-off case study.
+    #[arg(long = "trade-off-context", value_parser = parse_rationale_text_value)]
+    trade_off_context: Option<RationaleText>,
+    /// Stronger replacement prevention layer for a retirement mutation exit check.
+    #[arg(long = "replacement-layer", value_parser = parse_prevention_layer_value)]
+    replacement_layer: Option<PreventionLayer>,
+    /// Weaker retired prevention layer for a retirement mutation exit check.
+    #[arg(long = "retired-layer", value_parser = parse_prevention_layer_value)]
+    retired_layer: Option<PreventionLayer>,
+    /// Number of mutants evaluated by the retirement mutation exit check.
+    #[arg(long = "mutants-tested", value_parser = parse_u32_value)]
+    mutants_tested: Option<u32>,
+    /// Number of mutants killed by the retirement mutation exit check.
+    #[arg(long = "mutants-killed", value_parser = parse_u32_value)]
+    mutants_killed: Option<u32>,
+    /// Emit pretty-printed JSON output.
+    #[arg(long, action = ArgAction::SetTrue)]
+    json: bool,
+}
+
 #[cfg(feature = "sim")]
 fn parse_sim_seed_value(raw: &str) -> Result<SimSeed, String> {
     raw.parse::<u64>().map(SimSeed::new).map_err(|err| err.to_string())
@@ -1425,6 +1545,29 @@ fn parse_preferences_path_value(raw: &str) -> Result<PreferencesPath, String> {
     PreferencesPath::try_new(raw.to_owned()).map_err(|err| err.to_string())
 }
 
+fn parse_git_oid_value(raw: &str) -> Result<GitOid, String> {
+    GitOid::try_new(raw).map_err(|err| err.to_string())
+}
+
+fn parse_rule_id_value(raw: &str) -> Result<RuleId, String> {
+    RuleId::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_rationale_text_value(raw: &str) -> Result<RationaleText, String> {
+    RationaleText::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_prevention_layer_value(raw: &str) -> Result<PreventionLayer, String> {
+    PreventionLayer::parse(raw).map_err(|_| {
+        "expected one of: type_shape, boundary_proof, deterministic_tool, evaluation, guidance"
+            .to_owned()
+    })
+}
+
+fn parse_u32_value(raw: &str) -> Result<u32, String> {
+    raw.parse::<u32>().map_err(|err| err.to_string())
+}
+
 fn matched_secret_flag_bytes(arg: &[u8]) -> Option<&'static str> {
     const SECRET_FLAGS: [(&[u8], &str); 4] = [
         (b"--api-key", "--api-key"),
@@ -1496,6 +1639,20 @@ fn canonical_flag_name(raw: &str) -> &'static str {
         "--stratum" => "--stratum",
         "--output-log" => "--output-log",
         "--preferences" => "--preferences",
+        "--commit" => "--commit",
+        "--record" => "--record",
+        "--target" => "--target",
+        "--verdict" => "--verdict",
+        "--rationale" => "--rationale",
+        "--supersedes" => "--supersedes",
+        "--winning-rule" => "--winning-rule",
+        "--yielding-rule" => "--yielding-rule",
+        "--trade-off-why" => "--trade-off-why",
+        "--trade-off-context" => "--trade-off-context",
+        "--replacement-layer" => "--replacement-layer",
+        "--retired-layer" => "--retired-layer",
+        "--mutants-tested" => "--mutants-tested",
+        "--mutants-killed" => "--mutants-killed",
         "<plan.yaml>" => "<plan.yaml>",
         "<state-dir>" => "<state-dir>",
         _ => "<argument>",
@@ -1563,6 +1720,19 @@ fn value_taking_flag_name(token: &str) -> Option<&'static str> {
         "--stratum" => Some("--stratum"),
         "--output-log" => Some("--output-log"),
         "--preferences" => Some("--preferences"),
+        "--commit" => Some("--commit"),
+        "--target" => Some("--target"),
+        "--verdict" => Some("--verdict"),
+        "--rationale" => Some("--rationale"),
+        "--supersedes" => Some("--supersedes"),
+        "--winning-rule" => Some("--winning-rule"),
+        "--yielding-rule" => Some("--yielding-rule"),
+        "--trade-off-why" => Some("--trade-off-why"),
+        "--trade-off-context" => Some("--trade-off-context"),
+        "--replacement-layer" => Some("--replacement-layer"),
+        "--retired-layer" => Some("--retired-layer"),
+        "--mutants-tested" => Some("--mutants-tested"),
+        "--mutants-killed" => Some("--mutants-killed"),
         _ => None,
     }
 }
@@ -1829,6 +1999,99 @@ fn parse_cli_args_os_vec(raw_args: Vec<OsString>) -> Result<CliCommand, CliParse
             preferences: args.preferences,
             format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
         })),
+        ClapCommand::BablF(args) => build_babl_f_command(args).map(CliCommand::BablF),
+    }
+}
+
+fn build_babl_f_trade_off(
+    winning: Option<RuleId>,
+    yielding: Option<RuleId>,
+    why: Option<RationaleText>,
+    context: Option<RationaleText>,
+) -> Result<Option<BablFTradeOffInput>, CliParseError> {
+    match (winning, yielding, why, context) {
+        (None, None, None, None) => Ok(None),
+        (Some(winning_rule), Some(yielding_rule), Some(why), Some(context)) => {
+            Ok(Some(BablFTradeOffInput { winning_rule, yielding_rule, why, context }))
+        }
+        (None, _, _, _) => Err(CliParseError::MissingRequiredFlag("--winning-rule")),
+        (_, None, _, _) => Err(CliParseError::MissingRequiredFlag("--yielding-rule")),
+        (_, _, None, _) => Err(CliParseError::MissingRequiredFlag("--trade-off-why")),
+        (_, _, _, None) => Err(CliParseError::MissingRequiredFlag("--trade-off-context")),
+    }
+}
+
+fn build_babl_f_retirement_gate(
+    replacement: Option<PreventionLayer>,
+    retired: Option<PreventionLayer>,
+    tested: Option<u32>,
+    killed: Option<u32>,
+) -> Result<Option<MutationExitCheck>, CliParseError> {
+    match (replacement, retired, tested, killed) {
+        (None, None, None, None) => Ok(None),
+        (
+            Some(replacement_layer),
+            Some(retired_layer),
+            Some(mutants_tested),
+            Some(mutants_killed),
+        ) => Ok(Some(MutationExitCheck {
+            replacement_layer,
+            retired_layer,
+            mutants_tested,
+            mutants_killed,
+            witness: None,
+        })),
+        (None, _, _, _) => Err(CliParseError::MissingRequiredFlag("--replacement-layer")),
+        (_, None, _, _) => Err(CliParseError::MissingRequiredFlag("--retired-layer")),
+        (_, _, None, _) => Err(CliParseError::MissingRequiredFlag("--mutants-tested")),
+        (_, _, _, None) => Err(CliParseError::MissingRequiredFlag("--mutants-killed")),
+    }
+}
+
+fn build_babl_f_command(args: ClapBablFArgs) -> Result<BablFCommand, CliParseError> {
+    match args.subcommand {
+        ClapBablFSubcommand::Report(sub) => Ok(BablFCommand::Report(BablFReportOptions {
+            signal_log: sub.signal_log,
+            preferences: sub.preferences,
+            format: if sub.json { OutputFormat::Json } else { OutputFormat::Text },
+        })),
+        ClapBablFSubcommand::Propose(sub) => Ok(BablFCommand::Propose(BablFProposeOptions {
+            signal_log: sub.signal_log,
+            preferences: sub.preferences,
+            commit_oid: sub.commit,
+            record_mode: if sub.record {
+                BablFRecordMode::AppendToLog
+            } else {
+                BablFRecordMode::DryRun
+            },
+            format: if sub.json { OutputFormat::Json } else { OutputFormat::Text },
+        })),
+        ClapBablFSubcommand::Decide(sub) => {
+            let trade_off = build_babl_f_trade_off(
+                sub.winning_rule,
+                sub.yielding_rule,
+                sub.trade_off_why,
+                sub.trade_off_context,
+            )?;
+            let retirement_gate = build_babl_f_retirement_gate(
+                sub.replacement_layer,
+                sub.retired_layer,
+                sub.mutants_tested,
+                sub.mutants_killed,
+            )?;
+            Ok(BablFCommand::Decide(Box::new(BablFDecideOptions {
+                signal_log: sub.signal_log,
+                target_event: sub.target,
+                verdict: sub.verdict,
+                rationale: sub.rationale,
+                preferences: sub.preferences,
+                commit_oid: sub.commit,
+                supersedes_rule: sub.supersedes,
+                trade_off,
+                retirement_gate,
+                format: if sub.json { OutputFormat::Json } else { OutputFormat::Text },
+            })))
+        }
     }
 }
 

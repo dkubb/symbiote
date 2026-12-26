@@ -1,0 +1,841 @@
+//! CLI orchestration for `sym babl-f <report|propose|decide>`.
+//!
+//! Reads append-only `FormatVersion::V1` `babl-f` JSONL signal logs and
+//! optional residual-preference Markdown files (`spec/PREFERENCES.md`), runs
+//! `symbiote-babl`'s pure deterministic clustering, prevention-ladder routing,
+//! alignment ranking, Orthogonal Challenges extraction, and cross-preference
+//! compaction analysis, and records validated proposals or human rulings back
+//! into the causal signal log with explicit fsync durability.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::path::Path;
+
+use symbiote_babl::{
+    AffectedCrates, ClaimStatus, CompactionProposal, FormatVersion, GitOid, HumanVerdict,
+    LinkedTags, MutationExitCheck, OrthogonalChallenge, PreferenceAlignmentFinding, PreferenceRule,
+    PreferenceStatus, PreventionLayer, PromotionPlan, PromotionProposal, PromotionReport,
+    RationaleText, RetirementGateStatus, RuleId, RulingRequest, SignalBody, SignalEvent, SignalLog,
+    SignalSummary, TradeOffCaseStudy, WorkStratum, analyze_signal_log, apply_human_ruling,
+    plan_promotions,
+};
+use symbiote_event_log::{EventCapacity, EventId};
+use symbiote_runtime::sync_probe::write_and_sync_file;
+use symbiote_runtime::{
+    FALLBACK_COMMIT_OID_HEX, MAX_BABL_SIGNAL_LINE_BYTES, decode_babl_signal_record,
+    encode_babl_signal_record,
+};
+
+use crate::cli::OutputFormat;
+use crate::review::{PreferencesPath, SignalLogPath};
+use crate::session::AppError;
+use crate::watch::SignalLogRecord as WatchSignalLogRecord;
+#[cfg(verus_keep_ghost)]
+use crate::watch::WATCH_PRODUCER_ID;
+
+verin::verus! {
+    /// Dedicated `EventId` producer identifier when importing bare `sym review` signals (`12`).
+    pub const BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID: u16 = 12;
+
+    /// Dedicated `EventId` producer identifier for synthesized `sym babl-f propose` events (`13`).
+    pub const BABLF_PROPOSAL_PRODUCER_ID: u16 = 13;
+
+    /// Dedicated `EventId` producer identifier for `sym babl-f decide` human rulings (`14`).
+    pub const BABLF_HUMAN_RULING_PRODUCER_ID: u16 = 14;
+
+    /// Formal proof that `babl-f` CLI producer identifiers are non-zero, pairwise
+    /// distinct, and disjoint from watch (`7`), soft-limit (`10`), and run-plan
+    /// telemetry (`11`) producer identifiers.
+    pub(crate) proof fn lemma_babl_f_producer_ids_distinct_and_nonzero()
+        ensures
+            BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID >= 1,
+            BABLF_PROPOSAL_PRODUCER_ID >= 1,
+            BABLF_HUMAN_RULING_PRODUCER_ID >= 1,
+            BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID != BABLF_PROPOSAL_PRODUCER_ID,
+            BABLF_PROPOSAL_PRODUCER_ID != BABLF_HUMAN_RULING_PRODUCER_ID,
+            BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID != BABLF_HUMAN_RULING_PRODUCER_ID,
+            BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID != WATCH_PRODUCER_ID,
+            BABLF_PROPOSAL_PRODUCER_ID != WATCH_PRODUCER_ID,
+            BABLF_HUMAN_RULING_PRODUCER_ID != WATCH_PRODUCER_ID,
+            BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID != 10u16,
+            BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID != 11u16,
+    {
+    }
+}
+
+/// Closed three-variant subcommand selector for `sym babl-f`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BablFSubcommand {
+    /// Inspect signal clusters, preference alignment, and orthogonal challenges read-only.
+    #[verin(wire = "report")]
+    Report,
+    /// Rank promotion and compaction proposals with optional append-only log recording.
+    #[verin(wire = "propose")]
+    Propose,
+    /// Record an explicit human ruling and preference supersession into the causal log.
+    #[verin(wire = "decide")]
+    Decide,
+}
+
+/// Closed two-state persistence mode for `sym babl-f propose`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BablFRecordMode {
+    /// Fail-closed read-only planning without writing to `--signal-log` (default).
+    #[default]
+    #[verin(wire = "dry_run")]
+    DryRun,
+    /// Append newly synthesized `Proposed` signals durably to `--signal-log`.
+    #[verin(wire = "append_to_log")]
+    AppendToLog,
+}
+
+verin::verus! {
+    impl BablFRecordMode {
+        /// Return `true` iff this mode appends synthesized proposals to the signal log.
+        #[inline]
+        #[must_use]
+        pub const fn writes_to_log(self) -> (out: bool)
+            ensures
+                out <==> self == Self::AppendToLog,
+        {
+            matches!(self, Self::AppendToLog)
+        }
+    }
+}
+
+/// Validated options for `sym babl-f report`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BablFReportOptions {
+    /// Path to the append-only `babl-f` JSONL causal signal log.
+    pub signal_log: SignalLogPath,
+    /// Optional path to a residual-preferences Markdown file (`spec/PREFERENCES.md`).
+    pub preferences: Option<PreferencesPath>,
+    /// Output formatting mode (`Text` or `Json`).
+    pub format: OutputFormat,
+}
+
+/// Validated options for `sym babl-f propose`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BablFProposeOptions {
+    /// Path to the append-only `babl-f` JSONL causal signal log.
+    pub signal_log: SignalLogPath,
+    /// Optional path to a residual-preferences Markdown file (`spec/PREFERENCES.md`).
+    pub preferences: Option<PreferencesPath>,
+    /// Optional explicit commit OID stamped on emitted proposals.
+    pub commit_oid: Option<GitOid>,
+    /// Whether synthesized proposals are appended durably (`AppendToLog`) or read-only (`DryRun`).
+    pub record_mode: BablFRecordMode,
+    /// Output formatting mode (`Text` or `Json`).
+    pub format: OutputFormat,
+}
+
+/// Validated trade-off case study input captured from `sym babl-f decide` flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BablFTradeOffInput {
+    /// Prevailing [`RuleId`].
+    pub winning_rule: RuleId,
+    /// Distinct yielding [`RuleId`].
+    pub yielding_rule: RuleId,
+    /// Rationale explaining why `winning_rule` prevailed.
+    pub why: RationaleText,
+    /// Bounded situational context for the trade-off.
+    pub context: RationaleText,
+}
+
+/// Validated options for `sym babl-f decide`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BablFDecideOptions {
+    /// Path to the append-only `babl-f` JSONL causal signal log.
+    pub signal_log: SignalLogPath,
+    /// Causal parent [`EventId`] targeted by this human ruling.
+    pub target_event: EventId,
+    /// Explicit [`HumanVerdict`] selected by the repository owner.
+    pub verdict: HumanVerdict,
+    /// Bounded human rationale explaining the ruling.
+    pub rationale: RationaleText,
+    /// Optional path to a residual-preferences Markdown file (`spec/PREFERENCES.md`).
+    pub preferences: Option<PreferencesPath>,
+    /// Optional explicit commit OID stamped on the emitted human ruling.
+    pub commit_oid: Option<GitOid>,
+    /// Optional older [`RuleId`] superseded or retired by this ruling.
+    pub supersedes_rule: Option<RuleId>,
+    /// Optional trade-off case study captured alongside the ruling.
+    pub trade_off: Option<BablFTradeOffInput>,
+    /// Optional mutation-exit-check evidence gating retirement acceptance.
+    pub retirement_gate: Option<MutationExitCheck>,
+    /// Output formatting mode (`Text` or `Json`).
+    pub format: OutputFormat,
+}
+
+/// Validated `sym babl-f` subcommand dispatch payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BablFCommand {
+    /// Execute `sym babl-f report`.
+    Report(BablFReportOptions),
+    /// Execute `sym babl-f propose`.
+    Propose(BablFProposeOptions),
+    /// Execute `sym babl-f decide`.
+    Decide(Box<BablFDecideOptions>),
+}
+
+impl BablFCommand {
+    /// Return the configured [`OutputFormat`] for this `babl-f` command.
+    #[inline]
+    #[must_use]
+    pub const fn format(&self) -> OutputFormat {
+        match self {
+            Self::Report(opts) => opts.format,
+            Self::Propose(opts) => opts.format,
+            Self::Decide(opts) => opts.format,
+        }
+    }
+}
+
+/// Summary counts of preference lifecycle states after replaying the causal log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BablFPreferenceCounts {
+    /// Number of active preference rules governing alignment ranking.
+    pub active: usize,
+    /// Number of contested preference rules under active tension.
+    pub contested: usize,
+    /// Number of superseded preference rules.
+    pub superseded: usize,
+    /// Number of retired preference rules.
+    pub retired: usize,
+}
+
+impl BablFPreferenceCounts {
+    /// Count preference rules by [`PreferenceStatus`].
+    #[must_use]
+    pub fn from_rules(rules: &[PreferenceRule]) -> Self {
+        let mut counts = Self { active: 0, contested: 0, superseded: 0, retired: 0 };
+        for rule in rules {
+            match rule.status {
+                PreferenceStatus::Active => counts.active += 1,
+                PreferenceStatus::Contested => counts.contested += 1,
+                PreferenceStatus::Superseded => counts.superseded += 1,
+                PreferenceStatus::Retired => counts.retired += 1,
+            }
+        }
+        counts
+    }
+}
+
+/// Observable output produced by `sym babl-f report`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BablFReportOutput {
+    /// Inspected signal log path.
+    pub signal_log: SignalLogPath,
+    /// Preference lifecycle counts across the resolved preference union.
+    pub preference_counts: BablFPreferenceCounts,
+    /// Deterministic analysis report from `symbiote-babl`.
+    pub report: PromotionReport,
+}
+
+/// Observable output produced by `sym babl-f propose`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BablFProposeOutput {
+    /// Inspected or updated signal log path.
+    pub signal_log: SignalLogPath,
+    /// Commit OID linked to synthesized proposal signals.
+    pub commit_oid: GitOid,
+    /// Persistence mode (`DryRun` or `AppendToLog`).
+    pub record_mode: BablFRecordMode,
+    /// Newly recorded causal `EventId`s appended when `record_mode == AppendToLog`.
+    pub recorded_event_ids: Vec<EventId>,
+    /// Complete promotion plan from `symbiote-babl`.
+    pub plan: PromotionPlan,
+}
+
+/// Observable output produced by `sym babl-f decide`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BablFDecideOutput {
+    /// Updated signal log path.
+    pub signal_log: SignalLogPath,
+    /// Newly admitted human ruling [`EventId`].
+    pub event_id: EventId,
+    /// Causal parent [`EventId`] ruled on.
+    pub target_event: EventId,
+    /// Applied [`HumanVerdict`].
+    pub verdict: HumanVerdict,
+    /// Effective [`ClaimStatus`] prior to this ruling.
+    pub prior_status: ClaimStatus,
+    /// Resulting [`ClaimStatus`] recorded on the ruling.
+    pub resulting_status: ClaimStatus,
+    /// Verified [`RetirementGateStatus`] when retirement evidence accompanied the ruling.
+    pub retirement_gate_status: Option<RetirementGateStatus>,
+    /// Preference rules transitioned by this ruling.
+    pub transitioned_rules: Vec<(RuleId, PreferenceStatus)>,
+    /// Admitted `HumanRuling` [`SignalEvent`].
+    pub event: SignalEvent,
+}
+
+/// Unified output returned by [`execute_babl_f`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BablFOutput {
+    /// Output from `sym babl-f report`.
+    Report(BablFReportOutput),
+    /// Output from `sym babl-f propose`.
+    Propose(BablFProposeOutput),
+    /// Output from `sym babl-f decide`.
+    Decide(BablFDecideOutput),
+}
+
+/// Parse an `EventId` CLI argument in canonical `<producer>:<seq>` form (e.g. `7:2`).
+///
+/// # Errors
+///
+/// Returns an explanatory validation error if the separator is missing, either
+/// component is not a positive integer, or `EventId` bounds fail.
+pub fn parse_event_id_arg(raw: &str) -> Result<EventId, String> {
+    let trimmed = raw.trim_ascii();
+    let (prod_raw, seq_raw) = trimmed
+        .split_once(':')
+        .ok_or_else(|| "expected `<producer>:<seq>` (for example `10:1`)".to_owned())?;
+    let producer: u16 = prod_raw
+        .parse()
+        .map_err(|_| format!("invalid producer `{prod_raw}`; expected 1..=65535"))?;
+    let seq: u64 = seq_raw
+        .parse()
+        .map_err(|_| format!("invalid sequence `{seq_raw}`; expected positive u64"))?;
+    EventId::try_new(producer, seq).map_err(|err| format!("invalid event id: {err:?}"))
+}
+
+/// Parse a [`HumanVerdict`] CLI argument accepting either short verb forms
+/// (`accept`, `modify`, `reject`, `contest`, `defer`) or canonical wire forms
+/// (`accepted`, `modified`, `rejected`, `contested`, `deferred`).
+///
+/// # Errors
+///
+/// Returns an error string naming the accepted values on unknown input.
+pub fn parse_human_verdict_arg(raw: &str) -> Result<HumanVerdict, String> {
+    match raw.trim_ascii() {
+        "accept" | "accepted" => Ok(HumanVerdict::Accepted),
+        "modify" | "modified" => Ok(HumanVerdict::Modified),
+        "reject" | "rejected" => Ok(HumanVerdict::Rejected),
+        "contest" | "contested" => Ok(HumanVerdict::Contested),
+        "defer" | "deferred" => Ok(HumanVerdict::Deferred),
+        _ => Err(
+            "expected one of: accept, modify, reject, contest, defer (or accepted, modified, rejected, contested, deferred)"
+                .to_owned(),
+        ),
+    }
+}
+
+fn babl_f_err(field: &'static str, detail: impl Into<String>) -> AppError {
+    AppError::InvalidConfig { field, detail: detail.into() }
+}
+
+fn slugify_pref_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in raw.chars() {
+        if out.len() >= 96 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        let _ = out.pop();
+    }
+    if out.is_empty() { "rule".to_owned() } else { out }
+}
+
+fn parse_stratum_bullet(raw: &str) -> Option<WorkStratum> {
+    let cleaned = raw.trim().trim_matches('`').trim_end_matches('.');
+    let token = cleaned.split_ascii_whitespace().next()?;
+    WorkStratum::parse(token.trim_matches('`')).ok()
+}
+
+fn infer_layer_from_owner(owner: &str) -> PreventionLayer {
+    let lower = owner.to_ascii_lowercase();
+    if ["type", "verin"].iter().any(|kw| lower.contains(kw)) {
+        PreventionLayer::TypeShape
+    } else if ["verus", "proof"].iter().any(|kw| lower.contains(kw)) {
+        PreventionLayer::BoundaryProof
+    } else if ["clippy", "xtask verify", "deny", "docs"].iter().any(|kw| lower.contains(kw)) {
+        PreventionLayer::DeterministicTool
+    } else if ["coverage", "rti", "dst", "test"].iter().any(|kw| lower.contains(kw)) {
+        PreventionLayer::Evaluation
+    } else {
+        PreventionLayer::Guidance
+    }
+}
+
+fn clean_bullet_value(raw: &str) -> &str {
+    raw.trim().trim_end_matches('.').trim().trim_matches('`').trim()
+}
+
+fn build_parsed_preference_rule(
+    line_no: usize,
+    first: &str,
+    rest: &[&str],
+) -> Result<PreferenceRule, AppError> {
+    let body = first[2..].trim();
+    let title_str = body
+        .strip_prefix("**")
+        .and_then(|tail| tail.split_once("**"))
+        .map_or(body, |(t, _)| t.trim_end_matches(':').trim());
+
+    let mut stratum: Option<WorkStratum> = None;
+    let mut explicit_id: Option<String> = None;
+    let mut explicit_layer: Option<PreventionLayer> = None;
+    let mut owner_text = String::new();
+    let mut explicit_topic: Option<RuleId> = None;
+    let mut supersedes_rule: Option<RuleId> = None;
+
+    for line in rest {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("- `stratum`:") {
+            stratum = parse_stratum_bullet(val);
+        } else if let Some(val) = trimmed.strip_prefix("- `id`:") {
+            explicit_id = Some(clean_bullet_value(val).to_owned());
+        } else if let Some(val) = trimmed.strip_prefix("- `enforcement_owner`:") {
+            owner_text.push_str(val.trim());
+        } else if let Some(val) = trimmed.strip_prefix("- `layer`:") {
+            let cleaned = clean_bullet_value(val);
+            let parsed = PreventionLayer::parse(cleaned).map_err(|_| {
+                babl_f_err("preferences", format!("invalid `layer` `{cleaned}` at line {line_no}"))
+            })?;
+            explicit_layer = Some(parsed);
+        } else if let Some(val) = trimmed.strip_prefix("- `topic`:") {
+            let cleaned = clean_bullet_value(val);
+            let parsed = RuleId::try_new(cleaned.to_owned())
+                .map_err(|err| babl_f_err("preferences", format!("line {line_no}: {err}")))?;
+            explicit_topic = Some(parsed);
+        } else if let Some(val) = trimmed.strip_prefix("- `supersedes`:") {
+            let cleaned = clean_bullet_value(val);
+            let parsed = RuleId::try_new(cleaned.to_owned())
+                .map_err(|err| babl_f_err("preferences", format!("line {line_no}: {err}")))?;
+            supersedes_rule = Some(parsed);
+        }
+    }
+
+    let stratum = stratum.ok_or_else(|| {
+        babl_f_err(
+            "preferences",
+            format!("preference `{title_str}` at line {line_no} lacks valid `- `stratum`:`"),
+        )
+    })?;
+    let raw_rule_id =
+        explicit_id.unwrap_or_else(|| format!("local:{}", slugify_pref_id(title_str)));
+    let rule_id = RuleId::try_new(raw_rule_id)
+        .map_err(|err| babl_f_err("preferences", format!("line {line_no}: {err}")))?;
+    let title_bounded: String = title_str.chars().take(512).collect();
+    let title = SignalSummary::try_new(title_bounded)
+        .map_err(|err| babl_f_err("preferences", err.to_string()))?;
+    let layer = explicit_layer.unwrap_or_else(|| infer_layer_from_owner(&owner_text));
+    let topic = explicit_topic.unwrap_or_else(|| rule_id.clone());
+
+    Ok(PreferenceRule {
+        rule_id,
+        title,
+        stratum,
+        layer,
+        status: PreferenceStatus::Active,
+        topic,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        supersedes_rule,
+    })
+}
+
+/// Parse residual preferences Markdown (`spec/PREFERENCES.md`) into pure
+/// `symbiote-babl` [`PreferenceRule`] entries fail-closed.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidConfig`] when any preference bullet lacks a
+/// valid `- `stratum`:` field or specifies an invalid `id`, `layer`, `topic`, or
+/// `supersedes` identifier.
+pub fn parse_babl_f_preferences_markdown(markdown: &str) -> Result<Vec<PreferenceRule>, AppError> {
+    let mut in_section = false;
+    let mut in_fence = false;
+    let mut raw_entries: Vec<(usize, &str, Vec<&str>)> = Vec::new();
+    let mut current: Option<(usize, &str, Vec<&str>)> = None;
+
+    for (idx, line) in markdown.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if line.starts_with("## ") {
+            if let Some(entry) = current.take() {
+                raw_entries.push(entry);
+            }
+            in_section = true;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if line.starts_with("- ") || line.starts_with("* ") {
+            if let Some(entry) = current.take() {
+                raw_entries.push(entry);
+            }
+            current = Some((idx + 1, line, Vec::new()));
+        } else if let Some((_, _, ref mut rest)) = current {
+            rest.push(line);
+        }
+    }
+    if let Some(entry) = current.take() {
+        raw_entries.push(entry);
+    }
+
+    let mut rules = Vec::with_capacity(raw_entries.len());
+    for (line_no, first, rest) in raw_entries {
+        rules.push(build_parsed_preference_rule(line_no, first, &rest)?);
+    }
+    Ok(rules)
+}
+
+pub(crate) type ProducerHeads = BTreeMap<u16, (u64, EventId)>;
+
+pub(crate) fn decode_signal_line(
+    raw_line: &str,
+    line_no: usize,
+    import_seq: &mut u64,
+) -> Result<(EventId, Option<u16>, SignalEvent), AppError> {
+    if let Ok(rec) = decode_babl_signal_record(raw_line, line_no) {
+        return Ok((rec.event_id(), Some(rec.depth().as_u16()), rec.event().clone()));
+    }
+    if let Ok(watch_rec) = serde_json::from_str::<WatchSignalLogRecord>(raw_line) {
+        return Ok((watch_rec.event_id, None, watch_rec.event));
+    }
+    if let Ok(event) = serde_json::from_str::<SignalEvent>(raw_line) {
+        let seq = *import_seq;
+        *import_seq = seq.saturating_add(1);
+        let id = EventId::try_new(BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, seq)
+            .map_err(|err| babl_f_err("signal_log", format!("line {line_no}: {err:?}")))?;
+        return Ok((id, None, event));
+    }
+    Err(babl_f_err(
+        "signal_log",
+        format!(
+            "line {line_no} failed FormatVersion::V1 signal log decoding (unsupported version, unknown field, or invariant violation)"
+        ),
+    ))
+}
+
+/// Replay a `babl-f` JSONL string into a validated causal [`SignalLog`] and
+/// per-producer monotonic sequence heads fail-closed.
+///
+/// Accepts canonical `BablSignalLogRecord` lines (verifying recorded `depth`),
+/// `sym watch` `SignalLogRecord` lines, and bare `sym review` `SignalEvent`
+/// lines while rejecting unsupported `format_version` discriminators, unknown
+/// fields, over-length lines, tampered causal depths, and causal violations.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidConfig`] on any decoding or causal violation.
+pub fn decode_babl_f_signal_log_str(content: &str) -> Result<(SignalLog, ProducerHeads), AppError> {
+    let mut log = SignalLog::new(EventCapacity::MAX, EventCapacity::MAX);
+    let mut heads: ProducerHeads = BTreeMap::new();
+    let mut import_seq = 1u64;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        if raw_line.len() > MAX_BABL_SIGNAL_LINE_BYTES {
+            return Err(babl_f_err(
+                "signal_log",
+                format!("line {line_no} exceeds maximum {MAX_BABL_SIGNAL_LINE_BYTES} bytes"),
+            ));
+        }
+        let (event_id, expected_depth, event) =
+            decode_signal_line(raw_line, line_no, &mut import_seq)?;
+        let accepted = log.admit(event_id, event).map_err(|refusal| {
+            babl_f_err(
+                "signal_log",
+                format!("line {line_no} causal admission refused: {refusal:?}"),
+            )
+        })?;
+        if let Some(recorded_depth) = expected_depth
+            && accepted.depth().as_u16() != recorded_depth
+        {
+            return Err(babl_f_err(
+                "signal_log",
+                format!(
+                    "line {line_no} causal depth mismatch: recorded {recorded_depth}, computed {}",
+                    accepted.depth().as_u16()
+                ),
+            ));
+        }
+        let admitted = accepted.id();
+        let _ = heads.insert(*admitted.producer(), (*admitted.seq(), admitted));
+    }
+
+    Ok((log, heads))
+}
+
+fn load_signal_log_file(path: &SignalLogPath) -> Result<(SignalLog, ProducerHeads), AppError> {
+    let content = fs::read_to_string(Path::new(path.as_str())).map_err(|err| AppError::Io {
+        operation: "read babl-f signal log",
+        detail: err.to_string(),
+    })?;
+    decode_babl_f_signal_log_str(&content)
+}
+
+fn load_optional_preferences(
+    path: Option<&PreferencesPath>,
+) -> Result<Vec<PreferenceRule>, AppError> {
+    let Some(pref_path) = path else {
+        return Ok(Vec::new());
+    };
+    let raw = fs::read_to_string(Path::new(pref_path.as_str())).map_err(|err| AppError::Io {
+        operation: "read preferences file",
+        detail: err.to_string(),
+    })?;
+    parse_babl_f_preferences_markdown(&raw)
+}
+
+pub(crate) fn append_line_durably(path: &Path, line: &str) -> Result<(), AppError> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path).map_err(|err| {
+        AppError::Io { operation: "open babl-f signal log for append", detail: err.to_string() }
+    })?;
+    let mut buf = String::with_capacity(line.len() + 1);
+    buf.push_str(line);
+    buf.push('\n');
+    write_and_sync_file(&mut file, buf.as_bytes()).map(|_| ()).map_err(|err| AppError::Io {
+        operation: "append and sync babl-f signal log",
+        detail: err.to_string(),
+    })
+}
+
+pub(crate) fn next_producer_event_id(
+    heads: &ProducerHeads,
+    producer: u16,
+) -> Result<EventId, AppError> {
+    let next_seq = heads.get(&producer).map_or(1, |(seq, _)| seq.saturating_add(1));
+    EventId::try_new(producer, next_seq).map_err(|err| babl_f_err("signal_log", format!("{err:?}")))
+}
+
+pub(crate) fn resolve_propose_commit_oid(
+    explicit: Option<&GitOid>,
+    log: &SignalLog,
+    fallback_hex: Option<&str>,
+) -> Result<GitOid, AppError> {
+    if let Some(oid) = explicit {
+        return Ok(oid.clone());
+    }
+    if let Some(last) = log.accepted().last() {
+        return Ok(last.payload().commit_oid().clone());
+    }
+    fallback_hex
+        .and_then(|raw| GitOid::try_new(raw).ok())
+        .ok_or_else(|| babl_f_err("commit", "unable to resolve fallback commit OID"))
+}
+
+pub(crate) fn admit_and_encode_proposal_event(
+    log: &mut SignalLog,
+    heads: &mut ProducerHeads,
+    event: SignalEvent,
+) -> Result<(EventId, String), AppError> {
+    let id = next_producer_event_id(heads, BABLF_PROPOSAL_PRODUCER_ID)?;
+    let accepted = log
+        .admit(id, event)
+        .map_err(|refusal| babl_f_err("propose", format!("refused: {refusal:?}")))?;
+    let encoded = encode_babl_signal_record(&accepted);
+    let admitted_id = accepted.id();
+    let _ = heads.insert(*admitted_id.producer(), (*admitted_id.seq(), admitted_id));
+    Ok((admitted_id, encoded))
+}
+
+fn encode_ruling_record_json(event_id: EventId, depth: u16, event: &SignalEvent) -> String {
+    serde_json::json!({
+        "format_version": FormatVersion::V1,
+        "event_id": event_id,
+        "depth": depth,
+        "event": event,
+    })
+    .to_string()
+}
+
+/// Execute `sym babl-f report`: read the causal signal log and optional
+/// preferences file, emitting clusters, resolved preference states, alignment
+/// findings, compaction proposals, and orthogonal challenges read-only.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if reading or validating the signal log or preferences fails.
+pub fn execute_babl_f_report(opts: &BablFReportOptions) -> Result<BablFReportOutput, AppError> {
+    let (log, _) = load_signal_log_file(&opts.signal_log)?;
+    let prefs = load_optional_preferences(opts.preferences.as_ref())?;
+    let report = analyze_signal_log(&log, &prefs);
+    let preference_counts = BablFPreferenceCounts::from_rules(&report.preferences);
+    Ok(BablFReportOutput { signal_log: opts.signal_log.clone(), preference_counts, report })
+}
+
+fn proposal_already_recorded(log: &SignalLog, proposal: &PromotionProposal) -> bool {
+    log.accepted().iter().any(|acc| {
+        matches!(
+            acc.payload().body(),
+            SignalBody::Proposal(existing) if existing.rule_id() == proposal.proposal.rule_id()
+        )
+    })
+}
+
+pub(crate) fn execute_babl_f_propose_with_fallback(
+    opts: &BablFProposeOptions,
+    fallback_hex: Option<&str>,
+) -> Result<BablFProposeOutput, AppError> {
+    let (mut log, mut heads) = load_signal_log_file(&opts.signal_log)?;
+    let prefs = load_optional_preferences(opts.preferences.as_ref())?;
+    let commit_oid = resolve_propose_commit_oid(opts.commit_oid.as_ref(), &log, fallback_hex)?;
+    let plan = plan_promotions(&log, &prefs);
+    let mut recorded_event_ids = Vec::new();
+
+    if opts.record_mode.writes_to_log() {
+        let log_path = Path::new(opts.signal_log.as_str());
+        let pending_events: Vec<SignalEvent> = plan
+            .proposals
+            .iter()
+            .filter(|proposal| !proposal_already_recorded(&log, proposal))
+            .filter_map(|proposal| proposal.to_signal_event(commit_oid.clone()).ok())
+            .collect();
+        for event in pending_events {
+            let (admitted_id, encoded) =
+                admit_and_encode_proposal_event(&mut log, &mut heads, event)?;
+            append_line_durably(log_path, &encoded)?;
+            recorded_event_ids.push(admitted_id);
+        }
+    }
+
+    Ok(BablFProposeOutput {
+        signal_log: opts.signal_log.clone(),
+        commit_oid,
+        record_mode: opts.record_mode,
+        recorded_event_ids,
+        plan,
+    })
+}
+
+/// Execute `sym babl-f propose`: rank promotion proposals alongside the
+/// dedicated Orthogonal Challenges lane and paired compaction proposals,
+/// optionally appending newly synthesized `Proposed` signals durably when
+/// `record_mode == BablFRecordMode::AppendToLog`.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if reading, validating, admitting, or syncing fails.
+pub fn execute_babl_f_propose(opts: &BablFProposeOptions) -> Result<BablFProposeOutput, AppError> {
+    execute_babl_f_propose_with_fallback(opts, Some(FALLBACK_COMMIT_OID_HEX))
+}
+
+/// Execute `sym babl-f decide`: validate causal parent linkage, `ClaimStatus`
+/// transitions, optional trade-off case study, preference supersession, and
+/// retirement mutation exit gate, then durably append the `HumanRuling` signal.
+///
+/// # Errors
+///
+/// Returns [`AppError`] fail-closed without mutating `--signal-log` if target
+/// lookup, lifecycle transition, trade-off validation, preference transition,
+/// retirement gate, or file persistence fails.
+pub fn execute_babl_f_decide(opts: &BablFDecideOptions) -> Result<BablFDecideOutput, AppError> {
+    let (mut log, heads) = load_signal_log_file(&opts.signal_log)?;
+    let raw_prefs = load_optional_preferences(opts.preferences.as_ref())?;
+    let mut resolved_prefs = symbiote_babl::resolve_preference_states(&raw_prefs, &log);
+
+    let target = log.get(opts.target_event).ok_or_else(|| {
+        babl_f_err("target", format!("unknown target event `{}` in signal log", opts.target_event))
+    })?;
+    let target_stratum = target.payload().stratum();
+    let target_depth = target.depth().as_u16();
+    let commit_oid =
+        opts.commit_oid.clone().unwrap_or_else(|| target.payload().commit_oid().clone());
+
+    let trade_off = match &opts.trade_off {
+        Some(input) => Some(
+            TradeOffCaseStudy::try_new(
+                input.winning_rule.clone(),
+                input.yielding_rule.clone(),
+                target_stratum,
+                input.why.clone(),
+                input.context.clone(),
+            )
+            .map_err(|err| babl_f_err("trade_off", err.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let event_id = next_producer_event_id(&heads, BABLF_HUMAN_RULING_PRODUCER_ID)?;
+    let outcome = apply_human_ruling(
+        &mut log,
+        &mut resolved_prefs,
+        RulingRequest {
+            event_id,
+            target_event: opts.target_event,
+            verdict: opts.verdict,
+            commit_oid,
+            rationale: opts.rationale.clone(),
+            trade_off,
+            supersedes_rule: opts.supersedes_rule.clone(),
+            retirement_gate: opts.retirement_gate.clone(),
+        },
+    )
+    .map_err(|err| babl_f_err("decide", err.to_string()))?;
+
+    let encoded = encode_ruling_record_json(
+        outcome.accepted_event_id,
+        target_depth.saturating_add(1),
+        &outcome.event,
+    );
+    append_line_durably(Path::new(opts.signal_log.as_str()), &encoded)?;
+
+    Ok(BablFDecideOutput {
+        signal_log: opts.signal_log.clone(),
+        event_id: outcome.accepted_event_id,
+        target_event: outcome.target_event,
+        verdict: outcome.verdict,
+        prior_status: outcome.prior_status,
+        resulting_status: outcome.resulting_status,
+        retirement_gate_status: outcome.retirement_gate_status,
+        transitioned_rules: outcome.transitioned_rules,
+        event: outcome.event,
+    })
+}
+
+/// Dispatch a validated [`BablFCommand`] into its report, propose, or decide handler.
+///
+/// # Errors
+///
+/// Propagates [`AppError`] from the selected `babl-f` subcommand.
+pub fn execute_babl_f(command: &BablFCommand) -> Result<BablFOutput, AppError> {
+    match command {
+        BablFCommand::Report(opts) => execute_babl_f_report(opts).map(BablFOutput::Report),
+        BablFCommand::Propose(opts) => execute_babl_f_propose(opts).map(BablFOutput::Propose),
+        BablFCommand::Decide(opts) => execute_babl_f_decide(opts).map(BablFOutput::Decide),
+    }
+}
+
+/// Re-exported compaction list type for golden fixture deserialization tests.
+pub type BablFCompactionList = Vec<CompactionProposal>;
+/// Re-exported alignment finding list type for CLI formatting.
+pub type BablFAlignmentList = Vec<PreferenceAlignmentFinding>;
+/// Re-exported orthogonal challenge list type for CLI formatting.
+pub type BablFChallengeList = Vec<OrthogonalChallenge>;
+/// Re-exported `FormatVersion` for V1 compatibility checks.
+pub const BABLF_SIGNAL_FORMAT_VERSION: FormatVersion = FormatVersion::V1;
+
+#[cfg(test)]
+#[path = "../tests/unit/babl_f.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/babl_f.rs"]
+mod proptests;

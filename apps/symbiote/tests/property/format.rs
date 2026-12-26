@@ -1076,6 +1076,151 @@ mod complete_text_and_json_formatters {
                 let json_some = super::super::format_review_summary(&rev, OutputFormat::Json);
                 prop_assert!(json_some.contains("\"output_log\": \"signals.jsonl\""));
             }
+
+            // Cover format_babl_f_output / report / propose / decide in Text and Json modes
+            if let (Ok(oid), Ok(krate), Ok(log_p), Ok(rule_id), Ok(title), Ok(topic), Ok(rat)) = (
+                symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
+                symbiote_babl::CrateName::try_new("symbiote-babl".to_owned()),
+                crate::review::SignalLogPath::try_new("babl.jsonl".to_owned()),
+                symbiote_babl::RuleId::try_new("local:old".to_owned()),
+                symbiote_babl::SignalSummary::try_new("Old".to_owned()),
+                symbiote_babl::RuleId::try_new("soft_limit_crossing".to_owned()),
+                symbiote_babl::RationaleText::try_new("Accepted.".to_owned()),
+            ) && let (Ok(crates), Ok(id1), Ok(id2), Ok(id3), Ok(id4), Ok(s1), Ok(s2)) = (
+                symbiote_babl::AffectedCrates::try_new(vec![krate]),
+                EventId::try_new(10, 1),
+                EventId::try_new(12, 1),
+                EventId::try_new(13, 1),
+                EventId::try_new(14, 1),
+                symbiote_babl::SignalSummary::try_new("soft limit".to_owned()),
+                symbiote_babl::SignalSummary::try_new("cross review".to_owned()),
+            ) {
+                let mut log = symbiote_babl::SignalLog::with_defaults();
+                if let Ok(e1) = symbiote_babl::SignalEvent::try_new(symbiote_babl::SignalEventParams {
+                    format_version: symbiote_babl::FormatVersion::V1,
+                    source: symbiote_babl::SignalSource::SoftLimit,
+                    stratum: symbiote_babl::WorkStratum::L2,
+                    status: symbiote_babl::ClaimStatus::Observed,
+                    commit_oid: oid.clone(),
+                    affected_crates: crates.clone(),
+                    linked_tags: symbiote_babl::LinkedTags::empty(),
+                    causal_parents: symbiote_babl::CausalParents::empty(),
+                    body: symbiote_babl::SignalBody::Observation(symbiote_babl::ObservationPayload {
+                        summary: s1,
+                        target_layer: Some(symbiote_babl::PreventionLayer::Evaluation),
+                        witness: None,
+                    }),
+                }) {
+                    drop(log.admit(id1, e1));
+                }
+                if let Ok(e2) = symbiote_babl::SignalEvent::try_new(symbiote_babl::SignalEventParams {
+                    format_version: symbiote_babl::FormatVersion::V1,
+                    source: symbiote_babl::SignalSource::CrossReview,
+                    stratum: symbiote_babl::WorkStratum::L3,
+                    status: symbiote_babl::ClaimStatus::Observed,
+                    commit_oid: oid.clone(),
+                    affected_crates: crates,
+                    linked_tags: symbiote_babl::LinkedTags::empty(),
+                    causal_parents: symbiote_babl::CausalParents::empty(),
+                    body: symbiote_babl::SignalBody::Observation(symbiote_babl::ObservationPayload {
+                        summary: s2,
+                        target_layer: Some(symbiote_babl::PreventionLayer::Guidance),
+                        witness: None,
+                    }),
+                }) {
+                    drop(log.admit(id2, e2));
+                }
+                let mut prefs = vec![symbiote_babl::PreferenceRule {
+                    rule_id: rule_id.clone(),
+                    title,
+                    stratum: symbiote_babl::WorkStratum::L2,
+                    layer: symbiote_babl::PreventionLayer::Guidance,
+                    status: symbiote_babl::PreferenceStatus::Active,
+                    topic,
+                    affected_crates: symbiote_babl::AffectedCrates::empty(),
+                    linked_tags: symbiote_babl::LinkedTags::empty(),
+                    supersedes_rule: None,
+                }];
+                let rep = symbiote_babl::analyze_signal_log(&log, &prefs);
+                let rep_out = crate::babl_f::BablFOutput::Report(crate::babl_f::BablFReportOutput {
+                    signal_log: log_p.clone(),
+                    preference_counts: crate::babl_f::BablFPreferenceCounts::from_rules(
+                        &rep.preferences,
+                    ),
+                    report: rep,
+                });
+                prop_assert!(
+                    super::super::format_babl_f_output(&rep_out, OutputFormat::Text)
+                        .contains("Symbiote babl-f Report")
+                );
+                prop_assert!(
+                    super::super::format_babl_f_output(&rep_out, OutputFormat::Json)
+                        .contains("\"format_version\": 1")
+                );
+
+                let plan = symbiote_babl::plan_promotions(&log, &prefs);
+                if let Some(first_prop) = plan.proposals.first()
+                    && let Ok(prop_ev) = first_prop.to_signal_event(oid.clone())
+                {
+                    drop(log.admit(id3, prop_ev));
+                }
+                let prop_out =
+                    crate::babl_f::BablFOutput::Propose(crate::babl_f::BablFProposeOutput {
+                        signal_log: log_p.clone(),
+                        commit_oid: oid.clone(),
+                        record_mode: crate::babl_f::BablFRecordMode::AppendToLog,
+                        recorded_event_ids: vec![id3],
+                        plan,
+                    });
+                prop_assert!(
+                    super::super::format_babl_f_output(&prop_out, OutputFormat::Text)
+                        .contains("Symbiote babl-f Promotion Plan")
+                );
+                prop_assert!(
+                    super::super::format_babl_f_output(&prop_out, OutputFormat::Json)
+                        .contains("\"subcommand\": \"propose\"")
+                );
+
+                if let Ok(outcome) = symbiote_babl::apply_human_ruling(
+                    &mut log,
+                    &mut prefs,
+                    symbiote_babl::RulingRequest {
+                        event_id: id4,
+                        target_event: id3,
+                        verdict: symbiote_babl::HumanVerdict::Accepted,
+                        commit_oid: oid,
+                        rationale: rat,
+                        trade_off: None,
+                        supersedes_rule: Some(rule_id),
+                        retirement_gate: None,
+                    },
+                ) {
+                    let dec_out =
+                        crate::babl_f::BablFOutput::Decide(crate::babl_f::BablFDecideOutput {
+                            signal_log: log_p,
+                            event_id: outcome.accepted_event_id,
+                            target_event: outcome.target_event,
+                            verdict: outcome.verdict,
+                            prior_status: outcome.prior_status,
+                            resulting_status: outcome.resulting_status,
+                            retirement_gate_status: if has_warning {
+                                Some(symbiote_babl::RetirementGateStatus::Satisfied)
+                            } else {
+                                None
+                            },
+                            transitioned_rules: outcome.transitioned_rules,
+                            event: outcome.event,
+                        });
+                    prop_assert!(
+                        super::super::format_babl_f_output(&dec_out, OutputFormat::Text)
+                            .contains("Symbiote babl-f Human Ruling")
+                    );
+                    prop_assert!(
+                        super::super::format_babl_f_output(&dec_out, OutputFormat::Json)
+                            .contains("\"subcommand\": \"decide\"")
+                    );
+                }
+            }
         }
     }
 }

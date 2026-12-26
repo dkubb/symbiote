@@ -149,3 +149,30 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       When human rulings apply Accepted, Modified, Rejected, Contested, and Deferred verdicts with rationale, optional TradeOffCaseStudy, supersession links, and mutation exit checks
       Then missing target events, illegal ClaimStatus transitions, and unsatisfied retirement gates fail closed without mutating the SignalLog
       And accepted superseding rulings transition superseded or retired preferences to absorbing terminal PreferenceStatus values that no longer boost future alignment scores
+
+  Rule: The babl-f CLI report command summarizes clusters, preference states, and orthogonal challenges
+
+    @BABL-17
+    Scenario: Running babl-f report emits clusters, preference alignment, compaction proposals, and orthogonal challenges in versioned JSON
+      Given a causal signal log containing recurring Observed weaknesses, a CrossReview finding, and a Contested PreferenceTension alongside a preferences file
+      When the operator invokes babl-f report in text and JSON output modes
+      Then the report lists WeaknessClusters, active and contested preference counts, alignment findings, compaction proposals, and OrthogonalChallenges
+      And JSON output carries format_version 1 matching the checked-in V1 report golden fixture
+
+  Rule: The babl-f CLI propose command ranks proposals and appends proposed events only when recording is enabled
+
+    @BABL-18
+    Scenario: Running babl-f propose stays read-only by default and durably records new Proposal signals when record mode is enabled
+      Given a causal signal log containing recurring Observed weaknesses and a preferences file
+      When the operator invokes babl-f propose first without recording and then with recording enabled
+      Then the read-only invocation emits ranked proposals, paired compaction proposals, and OrthogonalChallenges without modifying the signal log file
+      And the recording invocation appends explicit format_version 1 Proposed SignalEvents durably and matches the checked-in V1 propose golden fixture
+
+  Rule: The babl-f CLI decide command records validated human rulings and fails closed on invalid transitions or gates
+
+    @BABL-19
+    Scenario: Running babl-f decide records validated human rulings with trade-offs and retirement gates while failing closed on invalid inputs
+      Given a causal signal log with Observed, Proposed, and Contested signals and a preferences file
+      When the operator invokes babl-f decide with valid verdicts, rationale, optional trade-off studies, rule supersession, and satisfied mutation exit checks
+      Then each valid ruling appends a format_version 1 HumanRuling SignalEvent durably, transitions superseded preferences, and matches the checked-in V1 decide golden fixture
+      And unknown parent EventIds, illegal ClaimStatus transitions, empty rationale, or unsatisfied retirement gates fail closed without mutating the signal log file

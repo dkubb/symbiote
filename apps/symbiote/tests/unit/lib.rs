@@ -1336,4 +1336,50 @@ mod execute_command_with_ports_tests {
         assert!(watch_err.is_err());
         Ok(())
     }
+
+    #[test]
+    fn execute_command_dispatches_babl_f_ok_and_err() -> Result<(), String> {
+        static BABL_CMD_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = ExclusiveTempDir::create_in(
+            &std::env::temp_dir(),
+            "symbiote-lib-babl-f",
+            &BABL_CMD_COUNTER,
+            MAX_EXCLUSIVE_TEMP_DIR_ATTEMPTS,
+        )
+        .map_err(|err| format!("babl temp dir: {err}"))?;
+        let clock = Arc::new(ManualClock::new());
+        let temp_id = Arc::new(ManualTempIdPort::new(dir.path(), NonZeroU32::MIN));
+        let drain_wait = Arc::new(ManualDrainWait::new(Arc::clone(&clock)));
+
+        let babl_log = dir.path().join("babl.jsonl");
+        std::fs::write(&babl_log, "").map_err(|err| format!("write babl log: {err}"))?;
+        let babl_str = babl_log.to_str().ok_or("utf8 babl log")?;
+        let babl_cmd = parse_cli_args(["babl-f", "report", "--signal-log", babl_str, "--json"])
+            .map_err(|err| format!("parse babl cmd: {err}"))?;
+        let babl_out = execute_command_with_ports(
+            &babl_cmd,
+            FakeProcessRunner::new(),
+            |_| None,
+            clock.as_ref(),
+            temp_id.as_ref(),
+            drain_wait.as_ref(),
+        )
+        .map_err(|err| format!("execute babl cmd: {err}"))?;
+        assert!(babl_out.contains("\"subcommand\": \"report\""));
+
+        let missing_babl = dir.path().join("missing-babl.jsonl");
+        let missing_str = missing_babl.to_str().ok_or("utf8 missing babl")?;
+        let babl_missing_cmd = parse_cli_args(["babl-f", "report", "--signal-log", missing_str])
+            .map_err(|err| format!("parse missing babl cmd: {err}"))?;
+        let babl_err = execute_command_with_ports(
+            &babl_missing_cmd,
+            FakeProcessRunner::new(),
+            |_| None,
+            clock.as_ref(),
+            temp_id.as_ref(),
+            drain_wait.as_ref(),
+        );
+        assert!(babl_err.is_err());
+        Ok(())
+    }
 }

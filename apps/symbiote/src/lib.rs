@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod babl_f;
 mod cli;
 mod entry;
 mod format;
@@ -271,6 +272,9 @@ fn execute_command_dyn(
             .map(|summary| format_reconcile_summary(&summary, opts.format)),
         CliCommand::Review(opts) => execute_review_with_runner(opts, runner)
             .map(|summary| format_review_summary(&summary, opts.format)),
+        CliCommand::BablF(cmd) => {
+            execute_babl_f(cmd).map(|output| format_babl_f_output(&output, cmd.format()))
+        }
         CliCommand::RunPlan(opts) => {
             let spawner = SyncRunnerSpawner(runner);
             let output = execute_plan_with_ports(
@@ -354,6 +358,16 @@ fn execute_cli_command_with_system(
     }
 }
 
+pub use crate::babl_f::{
+    BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, BABLF_HUMAN_RULING_PRODUCER_ID,
+    BABLF_PROPOSAL_PRODUCER_ID, BABLF_SIGNAL_FORMAT_VERSION, BablFAlignmentList,
+    BablFChallengeList, BablFCommand, BablFCompactionList, BablFDecideOptions, BablFDecideOutput,
+    BablFOutput, BablFPreferenceCounts, BablFProposeOptions, BablFProposeOutput, BablFRecordMode,
+    BablFReportOptions, BablFReportOutput, BablFSubcommand, BablFTradeOffInput,
+    decode_babl_f_signal_log_str, execute_babl_f, execute_babl_f_decide, execute_babl_f_propose,
+    execute_babl_f_report, parse_babl_f_preferences_markdown, parse_event_id_arg,
+    parse_human_verdict_arg,
+};
 pub use crate::cli::{
     AppCommand, CatalogMode, CliCommand, CliEnvPassthrough, CliInfoText, CliParseError,
     CliProviderChoice, DEFAULT_DST_SEEDS, DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS,
@@ -367,7 +381,8 @@ pub use crate::cli::{
 #[cfg(feature = "sim")]
 pub use crate::cli::{DemoOptions, DstOptions};
 pub use crate::format::{
-    CliOutputFormatVersion, format_cli_error, format_plan_dry_run, format_plan_execution_output,
+    CliOutputFormatVersion, format_babl_f_decide, format_babl_f_output, format_babl_f_propose,
+    format_babl_f_report, format_cli_error, format_plan_dry_run, format_plan_execution_output,
     format_plan_run_summary, format_provider_schema, format_reconcile_summary,
     format_review_summary, format_session_status, format_session_summary, format_watch_report,
 };

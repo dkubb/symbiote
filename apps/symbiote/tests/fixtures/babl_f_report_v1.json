@@ -1,0 +1,180 @@
+{
+  "alignment_findings": [
+    {
+      "kind": "superseded_by_stronger_layer",
+      "primary_rule": "local:type-safe-bounds",
+      "secondary_rule": "local:runtime-bounds-guard",
+      "stratum": "L2",
+      "summary": "`local:type-safe-bounds` (type_shape) supersedes weaker active rule `local:runtime-bounds-guard` (evaluation) on topic `boundary_invariant_violation`"
+    },
+    {
+      "kind": "active_tension",
+      "primary_rule": "local:bounded-domains",
+      "secondary_rule": "local:manual-soft-limit-checklist",
+      "stratum": "L2",
+      "summary": "Unresolved contested tension between `local:bounded-domains` and `local:manual-soft-limit-checklist` at L2"
+    }
+  ],
+  "clusters": [
+    {
+      "affected_crates": [
+        "symbiote-babl"
+      ],
+      "causal_parents": [
+        {
+          "producer": 10,
+          "seq": 1
+        },
+        {
+          "producer": 10,
+          "seq": 2
+        }
+      ],
+      "cluster_id": "cluster:boundary_invariant_violation:tag:-BABL-13",
+      "current_layer": "evaluation",
+      "failure_class": "boundary_invariant_violation",
+      "linked_tags": [
+        "@BABL-13"
+      ],
+      "primary_source": "soft_limit",
+      "recommended_layer": "boundary_proof",
+      "recurrence_count": 2,
+      "sample_summary": "soft limit crossed in symbiote-babl (episode 1)",
+      "stratum": "L2"
+    },
+    {
+      "affected_crates": [
+        "symbiote-babl"
+      ],
+      "causal_parents": [
+        {
+          "producer": 12,
+          "seq": 1
+        }
+      ],
+      "cluster_id": "cluster:process_guidance_gap:tag:-BABL-13",
+      "current_layer": "guidance",
+      "failure_class": "process_guidance_gap",
+      "linked_tags": [
+        "@BABL-13"
+      ],
+      "primary_source": "cross_review",
+      "recommended_layer": "guidance",
+      "recurrence_count": 1,
+      "sample_summary": "foreign pack review challenges implicit budget default",
+      "stratum": "L3"
+    }
+  ],
+  "compaction_proposals": [
+    {
+      "causal_parents": [],
+      "gate_status": "pending_mutation_evidence",
+      "mutation_exit_check": {
+        "mutants_killed": 0,
+        "mutants_tested": 0,
+        "replacement_layer": "type_shape",
+        "retired_layer": "evaluation"
+      },
+      "proposal_id": "compact:local:type-safe-bounds:retires:local:runtime-bounds-guard",
+      "rationale": "Rule `local:type-safe-bounds` at `type_shape` strictly supersedes `local:runtime-bounds-guard` at `evaluation` on topic `boundary_invariant_violation`; retirement gate is `pending_mutation_evidence` (mutants_killed=0/0).",
+      "replacement_layer": "type_shape",
+      "retired_layer": "evaluation",
+      "retiring_rule": "local:runtime-bounds-guard",
+      "stratum": "L2",
+      "summary": "Retire `local:runtime-bounds-guard` (evaluation) superseded by `local:type-safe-bounds` (type_shape)",
+      "superseding_rule": "local:type-safe-bounds"
+    }
+  ],
+  "format_version": 1,
+  "orthogonal_challenges": [
+    {
+      "affected_crates": [
+        "symbiote-babl"
+      ],
+      "effective_status": "observed",
+      "event_id": {
+        "producer": 12,
+        "seq": 1
+      },
+      "kind": "foreign_pack_finding",
+      "lane": "orthogonal_challenge",
+      "linked_tags": [
+        "@BABL-13"
+      ],
+      "source": "cross_review",
+      "stratum": "L3",
+      "summary": "foreign pack review challenges implicit budget default"
+    },
+    {
+      "affected_crates": [],
+      "effective_status": "contested",
+      "event_id": {
+        "producer": 12,
+        "seq": 2
+      },
+      "kind": "contested_preference_tension",
+      "lane": "orthogonal_challenge",
+      "linked_tags": [],
+      "source": "cross_review",
+      "stratum": "L2",
+      "summary": "Contested preference tension `local:bounded-domains` vs `local:manual-soft-limit-checklist` at L2",
+      "tension": {
+        "context": "Proof boundary supersedes manual soft-limit checklist.",
+        "first_rule": "local:bounded-domains",
+        "second_rule": "local:manual-soft-limit-checklist",
+        "stratum": "L2"
+      }
+    }
+  ],
+  "preference_counts": {
+    "active": 2,
+    "contested": 2,
+    "retired": 0,
+    "superseded": 0
+  },
+  "preferences": [
+    {
+      "affected_crates": [],
+      "layer": "boundary_proof",
+      "linked_tags": [],
+      "rule_id": "local:bounded-domains",
+      "status": "contested",
+      "stratum": "L2",
+      "title": "Bounded Domain Types",
+      "topic": "boundary_invariant_violation"
+    },
+    {
+      "affected_crates": [],
+      "layer": "guidance",
+      "linked_tags": [],
+      "rule_id": "local:manual-soft-limit-checklist",
+      "status": "contested",
+      "stratum": "L2",
+      "title": "Manual Soft Limit Checklist",
+      "topic": "boundary_invariant_violation"
+    },
+    {
+      "affected_crates": [],
+      "layer": "type_shape",
+      "linked_tags": [],
+      "rule_id": "local:type-safe-bounds",
+      "status": "active",
+      "stratum": "L2",
+      "title": "Type-Shape Bounds Invariant",
+      "topic": "boundary_invariant_violation"
+    },
+    {
+      "affected_crates": [],
+      "layer": "evaluation",
+      "linked_tags": [],
+      "rule_id": "local:runtime-bounds-guard",
+      "status": "active",
+      "stratum": "L2",
+      "title": "Runtime Bounds Evaluation Check",
+      "topic": "boundary_invariant_violation"
+    }
+  ],
+  "signal_log": "signals.jsonl",
+  "subcommand": "report",
+  "total_events": 4
+}

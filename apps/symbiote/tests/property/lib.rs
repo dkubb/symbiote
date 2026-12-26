@@ -1059,6 +1059,33 @@ mod full_dispatch_and_adapters {
                 prop_assert!(err_out.is_err());
             }
 
+            // Cover CliCommand::BablF dispatch through execute_command_with (Ok and Err)
+            let babl_file = tmp.join("babl.jsonl");
+            drop(fs::write(&babl_file, ""));
+            if let Ok(babl_cmd) = parse_cli_args([
+                "babl-f",
+                "report",
+                "--signal-log",
+                &babl_file.to_string_lossy(),
+                "--json",
+            ]) {
+                let ok_babl = execute_command_with(&babl_cmd, UnifiedPropRunner::new(None, 0), |_| None);
+                prop_assert!(ok_babl.is_ok());
+            }
+            if let Ok(babl_missing) = parse_cli_args([
+                "babl-f",
+                "report",
+                "--signal-log",
+                &tmp.join("absent.jsonl").to_string_lossy(),
+            ]) {
+                let err_babl = execute_command_with(
+                    &babl_missing,
+                    UnifiedPropRunner::new(None, 0),
+                    |_| None,
+                );
+                prop_assert!(err_babl.is_err());
+            }
+
             let _ = OutputFormat::Text;
             drop(fs::remove_dir_all(&tmp));
         }

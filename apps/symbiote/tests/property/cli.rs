@@ -1125,6 +1125,207 @@ mod complete_cli_surface {
                     OutputFormat::Text
                 );
             }
+
+            // Cover babl-f subcommand parsing, value parsers, and flag-group validation
+            let rep_ok = matches!(
+                parse_cli_args(["babl-f", "report", "--signal-log", "s.jsonl", "--json"]),
+                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Report(ref o)))
+                    if o.format == OutputFormat::Json
+            );
+            prop_assert!(rep_ok);
+            let rep_txt = matches!(
+                parse_cli_args(["babl-f", "report", "--signal-log", "s.jsonl"]),
+                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Report(ref o)))
+                    if o.format == OutputFormat::Text
+            );
+            prop_assert!(rep_txt);
+            let prop_rec = matches!(
+                parse_cli_args([
+                    "babl-f",
+                    "propose",
+                    "--signal-log",
+                    "s.jsonl",
+                    "--commit",
+                    "0123456789abcdef0123456789abcdef01234567",
+                    "--record",
+                    "--json",
+                ]),
+                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Propose(ref o)))
+                    if o.record_mode == crate::babl_f::BablFRecordMode::AppendToLog
+                        && o.format == OutputFormat::Json
+            );
+            prop_assert!(prop_rec);
+            let prop_dry = matches!(
+                parse_cli_args(["babl-f", "propose", "--signal-log", "s.jsonl"]),
+                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Propose(ref o)))
+                    if o.record_mode == crate::babl_f::BablFRecordMode::DryRun
+                        && o.format == OutputFormat::Text
+            );
+            prop_assert!(prop_dry);
+            let dec_full = matches!(
+                parse_cli_args([
+                    "babl-f",
+                    "decide",
+                    "--signal-log",
+                    "s.jsonl",
+                    "--target",
+                    "13:1",
+                    "--verdict",
+                    "accept",
+                    "--rationale",
+                    "ok",
+                    "--supersedes",
+                    "local:old",
+                    "--winning-rule",
+                    "local:a",
+                    "--yielding-rule",
+                    "local:b",
+                    "--trade-off-why",
+                    "why",
+                    "--trade-off-context",
+                    "ctx",
+                    "--replacement-layer",
+                    "boundary_proof",
+                    "--retired-layer",
+                    "guidance",
+                    "--mutants-tested",
+                    "2",
+                    "--mutants-killed",
+                    "2",
+                    "--json",
+                ]),
+                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Decide(ref o)))
+                    if o.format == OutputFormat::Json
+                        && o.trade_off.is_some()
+                        && o.retirement_gate.is_some()
+            );
+            prop_assert!(dec_full);
+            let dec_min = matches!(
+                parse_cli_args([
+                    "babl-f", "decide", "--signal-log", "s.jsonl", "--target", "13:1",
+                    "--verdict", "defer", "--rationale", "later",
+                ]),
+                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Decide(ref o)))
+                    if o.format == OutputFormat::Text
+                        && o.trade_off.is_none()
+                        && o.retirement_gate.is_none()
+            );
+            prop_assert!(dec_min);
+            for (extra, missing) in [
+                (
+                    vec!["--yielding-rule", "local:b", "--trade-off-why", "w", "--trade-off-context", "c"],
+                    "--winning-rule",
+                ),
+                (
+                    vec!["--winning-rule", "local:a", "--trade-off-why", "w", "--trade-off-context", "c"],
+                    "--yielding-rule",
+                ),
+                (
+                    vec!["--winning-rule", "local:a", "--yielding-rule", "local:b", "--trade-off-context", "c"],
+                    "--trade-off-why",
+                ),
+                (
+                    vec!["--winning-rule", "local:a", "--yielding-rule", "local:b", "--trade-off-why", "w"],
+                    "--trade-off-context",
+                ),
+                (
+                    vec!["--retired-layer", "guidance", "--mutants-tested", "2", "--mutants-killed", "2"],
+                    "--replacement-layer",
+                ),
+                (
+                    vec!["--replacement-layer", "boundary_proof", "--mutants-tested", "2", "--mutants-killed", "2"],
+                    "--retired-layer",
+                ),
+                (
+                    vec!["--replacement-layer", "boundary_proof", "--retired-layer", "guidance", "--mutants-killed", "2"],
+                    "--mutants-tested",
+                ),
+                (
+                    vec!["--replacement-layer", "boundary_proof", "--retired-layer", "guidance", "--mutants-tested", "2"],
+                    "--mutants-killed",
+                ),
+            ] {
+                let mut argv = vec![
+                    "babl-f", "decide", "--signal-log", "s.jsonl", "--target", "1:1",
+                    "--verdict", "accept", "--rationale", "ok",
+                ];
+                argv.extend(extra);
+                prop_assert_eq!(
+                    parse_cli_args(argv),
+                    Err(CliParseError::MissingRequiredFlag(missing))
+                );
+            }
+            for (extra, flag_name) in [
+                (vec!["--commit", "bad"], "--commit"),
+                (vec!["--supersedes", " "], "--supersedes"),
+                (vec!["--winning-rule", " "], "--winning-rule"),
+                (vec!["--yielding-rule", " "], "--yielding-rule"),
+                (vec!["--trade-off-why", " "], "--trade-off-why"),
+                (vec!["--trade-off-context", " "], "--trade-off-context"),
+                (vec!["--replacement-layer", "bad"], "--replacement-layer"),
+                (vec!["--retired-layer", "bad"], "--retired-layer"),
+                (vec!["--mutants-tested", "bad"], "--mutants-tested"),
+                (vec!["--mutants-killed", "bad"], "--mutants-killed"),
+            ] {
+                let mut argv = vec![
+                    "babl-f", "decide", "--signal-log", "s.jsonl", "--target", "1:1",
+                    "--verdict", "accept", "--rationale", "ok",
+                ];
+                argv.extend(extra);
+                let is_invalid = matches!(
+                    parse_cli_args(argv),
+                    Err(CliParseError::InvalidFlagValue { flag, .. }) if flag == flag_name
+                );
+                prop_assert!(is_invalid);
+            }
+            let bad_target = matches!(
+                parse_cli_args([
+                    "babl-f", "decide", "--signal-log", "s.jsonl", "--target", "bad",
+                    "--verdict", "accept", "--rationale", "ok",
+                ]),
+                Err(CliParseError::InvalidFlagValue { flag: "--target", .. })
+            );
+            prop_assert!(bad_target);
+            let bad_verdict = matches!(
+                parse_cli_args([
+                    "babl-f", "decide", "--signal-log", "s.jsonl", "--target", "1:1",
+                    "--verdict", "bad", "--rationale", "ok",
+                ]),
+                Err(CliParseError::InvalidFlagValue { flag: "--verdict", .. })
+            );
+            prop_assert!(bad_verdict);
+            let bad_rat = matches!(
+                parse_cli_args([
+                    "babl-f", "decide", "--signal-log", "s.jsonl", "--target", "1:1",
+                    "--verdict", "accept", "--rationale", " ",
+                ]),
+                Err(CliParseError::InvalidFlagValue { flag: "--rationale", .. })
+            );
+            prop_assert!(bad_rat);
+            prop_assert_eq!(
+                parse_cli_args(["babl-f", "propose", "--signal-log", "s.jsonl", "--record", "--record"]),
+                Err(CliParseError::DuplicateFlag("--record"))
+            );
+            for flag in [
+                "--commit",
+                "--target",
+                "--verdict",
+                "--rationale",
+                "--supersedes",
+                "--winning-rule",
+                "--yielding-rule",
+                "--trade-off-why",
+                "--trade-off-context",
+                "--replacement-layer",
+                "--retired-layer",
+                "--mutants-tested",
+                "--mutants-killed",
+            ] {
+                prop_assert_eq!(
+                    requested_output_format_os(["babl-f", "decide", flag, "--json"]),
+                    OutputFormat::Json
+                );
+            }
         }
     }
 }

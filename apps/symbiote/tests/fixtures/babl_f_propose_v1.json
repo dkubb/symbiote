@@ -1,0 +1,236 @@
+{
+  "alignment_findings": [
+    {
+      "kind": "superseded_by_stronger_layer",
+      "primary_rule": "local:type-safe-bounds",
+      "secondary_rule": "local:runtime-bounds-guard",
+      "stratum": "L2",
+      "summary": "`local:type-safe-bounds` (type_shape) supersedes weaker active rule `local:runtime-bounds-guard` (evaluation) on topic `boundary_invariant_violation`"
+    },
+    {
+      "kind": "active_tension",
+      "primary_rule": "local:bounded-domains",
+      "secondary_rule": "local:manual-soft-limit-checklist",
+      "stratum": "L2",
+      "summary": "Unresolved contested tension between `local:bounded-domains` and `local:manual-soft-limit-checklist` at L2"
+    }
+  ],
+  "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+  "compaction_proposals": [
+    {
+      "causal_parents": [],
+      "gate_status": "pending_mutation_evidence",
+      "mutation_exit_check": {
+        "mutants_killed": 0,
+        "mutants_tested": 0,
+        "replacement_layer": "type_shape",
+        "retired_layer": "evaluation"
+      },
+      "proposal_id": "compact:local:type-safe-bounds:retires:local:runtime-bounds-guard",
+      "rationale": "Rule `local:type-safe-bounds` at `type_shape` strictly supersedes `local:runtime-bounds-guard` at `evaluation` on topic `boundary_invariant_violation`; retirement gate is `pending_mutation_evidence` (mutants_killed=0/0).",
+      "replacement_layer": "type_shape",
+      "retired_layer": "evaluation",
+      "retiring_rule": "local:runtime-bounds-guard",
+      "stratum": "L2",
+      "summary": "Retire `local:runtime-bounds-guard` (evaluation) superseded by `local:type-safe-bounds` (type_shape)",
+      "superseding_rule": "local:type-safe-bounds"
+    }
+  ],
+  "format_version": 1,
+  "orthogonal_challenges": [
+    {
+      "affected_crates": [
+        "symbiote-babl"
+      ],
+      "effective_status": "observed",
+      "event_id": {
+        "producer": 12,
+        "seq": 1
+      },
+      "kind": "foreign_pack_finding",
+      "lane": "orthogonal_challenge",
+      "linked_tags": [
+        "@BABL-13"
+      ],
+      "source": "cross_review",
+      "stratum": "L3",
+      "summary": "foreign pack review challenges implicit budget default"
+    },
+    {
+      "affected_crates": [],
+      "effective_status": "contested",
+      "event_id": {
+        "producer": 12,
+        "seq": 2
+      },
+      "kind": "contested_preference_tension",
+      "lane": "orthogonal_challenge",
+      "linked_tags": [],
+      "source": "cross_review",
+      "stratum": "L2",
+      "summary": "Contested preference tension `local:bounded-domains` vs `local:manual-soft-limit-checklist` at L2",
+      "tension": {
+        "context": "Proof boundary supersedes manual soft-limit checklist.",
+        "first_rule": "local:bounded-domains",
+        "second_rule": "local:manual-soft-limit-checklist",
+        "stratum": "L2"
+      }
+    }
+  ],
+  "preferences": [
+    {
+      "affected_crates": [],
+      "layer": "boundary_proof",
+      "linked_tags": [],
+      "rule_id": "local:bounded-domains",
+      "status": "contested",
+      "stratum": "L2",
+      "title": "Bounded Domain Types",
+      "topic": "boundary_invariant_violation"
+    },
+    {
+      "affected_crates": [],
+      "layer": "guidance",
+      "linked_tags": [],
+      "rule_id": "local:manual-soft-limit-checklist",
+      "status": "contested",
+      "stratum": "L2",
+      "title": "Manual Soft Limit Checklist",
+      "topic": "boundary_invariant_violation"
+    },
+    {
+      "affected_crates": [],
+      "layer": "type_shape",
+      "linked_tags": [],
+      "rule_id": "local:type-safe-bounds",
+      "status": "active",
+      "stratum": "L2",
+      "title": "Type-Shape Bounds Invariant",
+      "topic": "boundary_invariant_violation"
+    },
+    {
+      "affected_crates": [],
+      "layer": "evaluation",
+      "linked_tags": [],
+      "rule_id": "local:runtime-bounds-guard",
+      "status": "active",
+      "stratum": "L2",
+      "title": "Runtime Bounds Evaluation Check",
+      "topic": "boundary_invariant_violation"
+    }
+  ],
+  "proposals": [
+    {
+      "affected_crates": [
+        "symbiote-babl"
+      ],
+      "cluster_id": "cluster:boundary_invariant_violation:tag:-BABL-13",
+      "evidence": {
+        "causal_parents": [
+          {
+            "producer": 10,
+            "seq": 1
+          },
+          {
+            "producer": 10,
+            "seq": 2
+          }
+        ],
+        "current_layer": "evaluation",
+        "has_clean_backtest": false,
+        "layer_gain": 2,
+        "matched_preference_rules": [
+          "local:runtime-bounds-guard",
+          "local:type-safe-bounds"
+        ],
+        "recurrence_count": 2,
+        "score": 180,
+        "stratum": "L2",
+        "target_layer": "boundary_proof"
+      },
+      "failure_class": "boundary_invariant_violation",
+      "lane": "alignment_ranked",
+      "linked_tags": [
+        "@BABL-13"
+      ],
+      "paired_compaction": {
+        "causal_parents": [
+          {
+            "producer": 10,
+            "seq": 1
+          },
+          {
+            "producer": 10,
+            "seq": 2
+          }
+        ],
+        "gate_status": "pending_mutation_evidence",
+        "mutation_exit_check": {
+          "mutants_killed": 0,
+          "mutants_tested": 0,
+          "replacement_layer": "boundary_proof",
+          "retired_layer": "evaluation"
+        },
+        "proposal_id": "compact:cluster:boundary_invariant_violation:tag:-BABL-13:retires:local:runtime-bounds-guard",
+        "rationale": "Cluster `cluster:boundary_invariant_violation:tag:-BABL-13` promotes `boundary_invariant_violation` from `evaluation` to `boundary_proof`; retiring `local:runtime-bounds-guard` requires verified mutation exit evidence (`pending_mutation_evidence`).",
+        "replacement_layer": "boundary_proof",
+        "retired_layer": "evaluation",
+        "retiring_rule": "local:runtime-bounds-guard",
+        "stratum": "L2",
+        "summary": "Retire `local:runtime-bounds-guard` (evaluation) once `cluster:boundary_invariant_violation:tag:-BABL-13` (boundary_proof) passes mutation exit checks",
+        "superseding_rule": "cluster:boundary_invariant_violation:tag:-BABL-13"
+      },
+      "proposal": {
+        "rationale": "Cluster `cluster:boundary_invariant_violation:tag:-BABL-13` recurred 2 time(s) at `evaluation` with 2 active preference match(es) (score=180); promote to `boundary_proof`.",
+        "rule_id": "promote:cluster:boundary_invariant_violation:tag:-BABL-13",
+        "summary": "Promote `boundary_invariant_violation` (2x) from `evaluation` to `boundary_proof`: soft limit crossed in symbiote-babl (episode 1)",
+        "supersedes_layer": "evaluation",
+        "target_layer": "boundary_proof"
+      },
+      "source": "soft_limit",
+      "stratum": "L2"
+    },
+    {
+      "affected_crates": [
+        "symbiote-babl"
+      ],
+      "cluster_id": "cluster:process_guidance_gap:tag:-BABL-13",
+      "evidence": {
+        "causal_parents": [
+          {
+            "producer": 12,
+            "seq": 1
+          }
+        ],
+        "current_layer": "guidance",
+        "has_clean_backtest": false,
+        "layer_gain": 0,
+        "matched_preference_rules": [],
+        "recurrence_count": 1,
+        "score": 55,
+        "stratum": "L3",
+        "target_layer": "guidance"
+      },
+      "failure_class": "process_guidance_gap",
+      "lane": "alignment_ranked",
+      "linked_tags": [
+        "@BABL-13"
+      ],
+      "proposal": {
+        "rationale": "Cluster `cluster:process_guidance_gap:tag:-BABL-13` recurred 1 time(s) at `guidance` with 0 active preference match(es) (score=55); promote to `guidance`.",
+        "rule_id": "promote:cluster:process_guidance_gap:tag:-BABL-13",
+        "summary": "Promote `process_guidance_gap` (1x) from `guidance` to `guidance`: foreign pack review challenges implicit budget default",
+        "target_layer": "guidance"
+      },
+      "source": "cross_review",
+      "stratum": "L3"
+    }
+  ],
+  "record_mode": "append_to_log",
+  "recorded_event_ids": [
+    "13:1",
+    "13:2"
+  ],
+  "signal_log": "signals.jsonl",
+  "subcommand": "propose"
+}
