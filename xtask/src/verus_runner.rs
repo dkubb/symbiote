@@ -133,7 +133,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
         routing_min_verified: None,
     },
     VerusObligationFloor { package: "symbiote-sim", min_verified: 14, routing_min_verified: None },
-    VerusObligationFloor { package: "xtask", min_verified: 674, routing_min_verified: None },
+    VerusObligationFloor { package: "xtask", min_verified: 745, routing_min_verified: None },
 ];
 
 /// Reviewed snapshot entry for an exported verified helper's `ensures` clause.
