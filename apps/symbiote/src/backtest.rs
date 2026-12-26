@@ -36,7 +36,9 @@ use crate::babl_f::{
 use crate::cli::{OutputFormat, PlanPath};
 use crate::review::SignalLogPath;
 use crate::session::AppError;
-use crate::watch::{WatchRepoPath, WatchScratchDir, run_git_command_with_program};
+use crate::watch::{
+    WatchRepoPath, WatchScratchDir, resolve_signal_log_path, run_git_command_with_program,
+};
 
 /// Prefix for scratch detached and draft worktree directories created under `scratch_dir`.
 pub const BACKTEST_WORKTREE_PREFIX: &str = "symbiote-backtest-wt-";
@@ -86,8 +88,8 @@ pub struct BablFBacktestOptions {
     pub repo_path: WatchRepoPath,
     /// Optional scratch root for detached worktrees and isolated `CARGO_TARGET_DIR`s.
     pub scratch_dir: Option<WatchScratchDir>,
-    /// Path to the append-only `babl-f` JSONL causal signal log.
-    pub signal_log: SignalLogPath,
+    /// Optional explicit path to the append-only `babl-f` JSONL causal signal log.
+    pub signal_log: Option<SignalLogPath>,
     /// Per-command wall-clock timeout in seconds (`1..=3_600`).
     pub timeout_secs: CliTimeoutSecs,
     /// Governing [`WorkStratum`] stamped on the emitted observation.
@@ -1032,6 +1034,32 @@ pub fn execute_babl_f_backtest_with_ports(
     )
 }
 
+fn resolve_burndown_plan<'a>(
+    log: &SignalLog,
+    rule_id: &RuleId,
+    burndown_mode: BurndownMode,
+    draft_branch: Option<&'a str>,
+) -> Result<VerifiedBurndownPlan<'a>, AppError> {
+    let gate_status = evaluate_burndown_gate(log, rule_id, burndown_mode, draft_branch);
+    match (burndown_mode, gate_status, draft_branch) {
+        (BurndownMode::Disabled, _, _) => Ok(VerifiedBurndownPlan::Disabled),
+        (BurndownMode::QueuePlanTask, BurndownGateStatus::Permitted, _) => {
+            Ok(VerifiedBurndownPlan::QueuePlanTask)
+        }
+        (BurndownMode::DraftBranch, BurndownGateStatus::Permitted, Some(branch)) => {
+            Ok(VerifiedBurndownPlan::DraftBranch(branch))
+        }
+        _ => Err(backtest_err(
+            "burndown",
+            format!(
+                "sandboxed burn-down refused by gate `{}` for rule `{}`",
+                gate_status.as_str(),
+                rule_id.as_str(),
+            ),
+        )),
+    }
+}
+
 pub(crate) fn execute_babl_f_backtest_with_programs(
     opts: &BablFBacktestOptions,
     runner: &mut dyn ProcessRunner,
@@ -1040,7 +1068,13 @@ pub(crate) fn execute_babl_f_backtest_with_programs(
     bins: BacktestRuntimeBins<'_>,
 ) -> Result<BablFBacktestOutput, AppError> {
     let programs = BacktestPrograms::try_new(bins)?;
-    let (mut log, mut heads) = load_or_empty_signal_log(&opts.signal_log)?;
+    let signal_log = resolve_signal_log_path(
+        opts.signal_log.as_ref(),
+        runner,
+        &opts.repo_path,
+        opts.timeout_secs,
+    )?;
+    let (mut log, mut heads) = load_or_empty_signal_log(&signal_log)?;
     let rule_id = match &opts.rule_id {
         Some(explicit) => explicit.clone(),
         None => derive_default_rule_id_with_prefix(
@@ -1051,26 +1085,8 @@ pub(crate) fn execute_babl_f_backtest_with_programs(
     };
 
     let draft_branch_str = opts.draft_branch.as_ref().map(DraftBranchName::as_str);
-    let gate_status = evaluate_burndown_gate(&log, &rule_id, opts.burndown_mode, draft_branch_str);
-    let burndown_plan = match (opts.burndown_mode, gate_status, draft_branch_str) {
-        (BurndownMode::Disabled, _, _) => VerifiedBurndownPlan::Disabled,
-        (BurndownMode::QueuePlanTask, BurndownGateStatus::Permitted, _) => {
-            VerifiedBurndownPlan::QueuePlanTask
-        }
-        (BurndownMode::DraftBranch, BurndownGateStatus::Permitted, Some(branch)) => {
-            VerifiedBurndownPlan::DraftBranch(branch)
-        }
-        _ => {
-            return Err(backtest_err(
-                "burndown",
-                format!(
-                    "sandboxed burn-down refused by gate `{}` for rule `{}`",
-                    gate_status.as_str(),
-                    rule_id.as_str(),
-                ),
-            ));
-        }
-    };
+    let burndown_plan =
+        resolve_burndown_plan(&log, &rule_id, opts.burndown_mode, draft_branch_str)?;
 
     let parent_commit =
         resolve_parent_commit_oid(runner, &opts.repo_path, &opts.fix_commit, opts.timeout_secs)?;
@@ -1094,7 +1110,7 @@ pub(crate) fn execute_babl_f_backtest_with_programs(
         )?;
         let (event_id, encoded) =
             admit_and_encode_backtest_event(&mut log, &mut heads, eval.event.clone())?;
-        append_line_durably(Path::new(opts.signal_log.as_str()), &encoded)?;
+        append_line_durably(Path::new(signal_log.as_str()), &encoded)?;
 
         let burndown = match burndown_plan {
             VerifiedBurndownPlan::Disabled => BurndownReport {
@@ -1124,7 +1140,7 @@ pub(crate) fn execute_babl_f_backtest_with_programs(
         };
 
         Ok(BablFBacktestOutput {
-            signal_log: opts.signal_log.clone(),
+            signal_log,
             event_id,
             fix_commit: opts.fix_commit.clone(),
             parent_commit,

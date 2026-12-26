@@ -235,10 +235,10 @@ fn base_opts(dir: &std::path::Path) -> Result<BablFBacktestOptions, String> {
             WatchScratchDir::try_new(dir.join("scratch").to_string_lossy().into_owned())
                 .map_err(|e| e.to_string())?,
         ),
-        signal_log: SignalLogPath::try_new(
-            dir.join("signals.jsonl").to_string_lossy().into_owned(),
-        )
-        .map_err(|e| e.to_string())?,
+        signal_log: Some(
+            SignalLogPath::try_new(dir.join("signals.jsonl").to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        ),
         timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
         stratum: WorkStratum::L2,
         affected_crates: AffectedCrates::empty(),
@@ -692,8 +692,10 @@ fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<
     let log_path = dir.join("ratified.jsonl");
     write_ratified_log(&log_path, "rule:unwrap")?;
     let mut q_opts = base_opts(&dir)?;
-    q_opts.signal_log = SignalLogPath::try_new(log_path.to_string_lossy().into_owned())
-        .map_err(|e| e.to_string())?;
+    q_opts.signal_log = Some(
+        SignalLogPath::try_new(log_path.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?,
+    );
     q_opts.rule_id = Some(RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?);
     q_opts.burndown_mode = BurndownMode::QueuePlanTask;
     q_opts.plan_file =
@@ -761,15 +763,18 @@ fn execute_backtest_fails_closed_on_all_error_paths() -> Result<(), String> {
 
     // Unreadable signal log (directory) & corrupt signal log
     let mut bad_log_opts = base_opts(&dir)?;
-    bad_log_opts.signal_log =
-        SignalLogPath::try_new(dir.to_string_lossy().into_owned()).map_err(|e| e.to_string())?;
+    bad_log_opts.signal_log = Some(
+        SignalLogPath::try_new(dir.to_string_lossy().into_owned()).map_err(|e| e.to_string())?,
+    );
     let mut r0 = ScriptedRunner::new(Vec::new());
     assert!(execute_babl_f_backtest_with_ports(&bad_log_opts, &mut r0, &clock, &temp_id).is_err());
 
     let corrupt_file = dir.join("corrupt.jsonl");
     fs::write(&corrupt_file, "{bad json}\n").map_err(|e| e.to_string())?;
-    bad_log_opts.signal_log = SignalLogPath::try_new(corrupt_file.to_string_lossy().into_owned())
-        .map_err(|e| e.to_string())?;
+    bad_log_opts.signal_log = Some(
+        SignalLogPath::try_new(corrupt_file.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?,
+    );
     assert!(execute_babl_f_backtest_with_ports(&bad_log_opts, &mut r0, &clock, &temp_id).is_err());
 
     // Unratified burn-down refused fail-closed before running git
@@ -782,8 +787,10 @@ fn execute_backtest_fails_closed_on_all_error_paths() -> Result<(), String> {
     let log_path = dir.join("ratified.jsonl");
     write_ratified_log(&log_path, "rule:unwrap")?;
     let mut prot = base_opts(&dir)?;
-    prot.signal_log = SignalLogPath::try_new(log_path.to_string_lossy().into_owned())
-        .map_err(|e| e.to_string())?;
+    prot.signal_log = Some(
+        SignalLogPath::try_new(log_path.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?,
+    );
     prot.rule_id = Some(RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?);
     prot.burndown_mode = BurndownMode::DraftBranch;
     prot.draft_branch =
@@ -961,8 +968,10 @@ fn execute_backtest_fails_closed_on_admit_overflow_and_unwritable_log() -> Resul
     let overflow_log = dir.join("overflow.jsonl");
     write_overflow_log(&overflow_log)?;
     let mut ov_opts = base_opts(&dir)?;
-    ov_opts.signal_log = SignalLogPath::try_new(overflow_log.to_string_lossy().into_owned())
-        .map_err(|e| e.to_string())?;
+    ov_opts.signal_log = Some(
+        SignalLogPath::try_new(overflow_log.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?,
+    );
     let mut r_ov = ScriptedRunner::new(vec![
         ScriptedRunner::ok_out(PARENT_OID),
         ScriptedRunner::ok_out(""),
@@ -976,12 +985,16 @@ fn execute_backtest_fails_closed_on_admit_overflow_and_unwritable_log() -> Resul
     ]);
     assert!(execute_babl_f_backtest_with_ports(&ov_opts, &mut r_ov, &clock, &temp_id).is_err());
 
-    // Unwritable signal_log parent directory fails append_line_durably
+    // Unwritable signal_log parent (regular file blocker) fails append_line_durably
+    let unwritable_blocker = dir.join("signal-parent-blocker");
+    fs::write(&unwritable_blocker, "x").map_err(|e| e.to_string())?;
     let mut unwritable_opts = base_opts(&dir)?;
-    unwritable_opts.signal_log = SignalLogPath::try_new(
-        dir.join("missing-parent/signals.jsonl").to_string_lossy().into_owned(),
-    )
-    .map_err(|e| e.to_string())?;
+    unwritable_opts.signal_log = Some(
+        SignalLogPath::try_new(
+            unwritable_blocker.join("signals.jsonl").to_string_lossy().into_owned(),
+        )
+        .map_err(|e| e.to_string())?,
+    );
     let mut r_unw = ScriptedRunner::new(vec![
         ScriptedRunner::ok_out(PARENT_OID),
         ScriptedRunner::ok_out(""),
@@ -1008,8 +1021,10 @@ fn execute_backtest_burndown_error_paths_clean_up_and_fail_closed() -> Result<()
     let log_path = dir.join("ratified.jsonl");
     write_ratified_log(&log_path, "rule:unwrap")?;
     let mut prot = base_opts(&dir)?;
-    prot.signal_log = SignalLogPath::try_new(log_path.to_string_lossy().into_owned())
-        .map_err(|e| e.to_string())?;
+    prot.signal_log = Some(
+        SignalLogPath::try_new(log_path.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?,
+    );
     prot.rule_id = Some(RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?);
     prot.burndown_mode = BurndownMode::DraftBranch;
 
@@ -1084,6 +1099,38 @@ fn execute_backtest_burndown_error_paths_clean_up_and_fail_closed() -> Result<()
         let mut r = ScriptedRunner::new(steps);
         assert!(execute_babl_f_backtest_with_ports(&d_opts, &mut r, &clock, &temp_id).is_err());
     }
+
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn execute_backtest_resolves_default_signal_log_and_fails_closed() -> Result<(), String> {
+    let dir = fresh_dir("default-log");
+    let clock = ManualClock::new();
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let mut opts = base_opts(&dir)?;
+    opts.signal_log = None;
+
+    let mut r_fail = ScriptedRunner::new(vec![ScriptedRunner::err_out(128, "", "not git")]);
+    assert!(execute_babl_f_backtest_with_ports(&opts, &mut r_fail, &clock, &temp_id).is_err());
+
+    let common_git = dir.join("common-git");
+    let mut r_ok = ScriptedRunner::new(vec![
+        ScriptedRunner::ok_out(&format!("{}\n", common_git.display())),
+        ScriptedRunner::ok_out(PARENT_OID),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(1, "caught", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(0, "", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+    ]);
+    let out = execute_babl_f_backtest_with_ports(&opts, &mut r_ok, &clock, &temp_id)
+        .map_err(|e| e.to_string())?;
+    assert!(std::path::Path::new(out.signal_log.as_str()).starts_with(&common_git));
 
     drop(fs::remove_dir_all(&dir));
     Ok(())

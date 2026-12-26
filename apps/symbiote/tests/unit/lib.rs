@@ -1304,6 +1304,7 @@ mod execute_command_with_ports_tests {
         ])
         .map_err(|err| format!("parse watch cmd: {err}"))?;
         let mut watch_runner = FakeProcessRunner::new();
+        watch_runner.push_stdout(format!("{}\n", wdir.path().join("common-git").display()));
         watch_runner.push_stdout("0123456789abcdef0123456789abcdef01234567\n");
         watch_runner.push_stdout("");
         watch_runner.push_stdout("verify ok");
@@ -1324,6 +1325,7 @@ mod execute_command_with_ports_tests {
         assert!(watch_out.contains("\"format_version\": 1"));
 
         let mut bad_runner = FakeProcessRunner::new();
+        bad_runner.push_stdout(format!("{}\n", wdir.path().join("common-git").display()));
         bad_runner.push_stdout("not-a-valid-oid");
         let watch_err = execute_command_with_ports(
             &watch_cmd,

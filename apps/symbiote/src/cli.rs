@@ -967,7 +967,7 @@ pub const fn usage_text() -> &'static str {
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
             "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=4>] [--continuous] [--cov-probe-every <1..=10000>] [--mutants-probe-every <1..=10000>] [--max-window-budget-ms <1..=86400000>] [--once | --max-cycles <1..=100000>] [--json]\n",
             "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]\n",
-            "  babl-f    <report|propose|decide|backtest> --signal-log <FILE> [options] [--json]",
+            "  babl-f    <report|propose|decide|backtest> [--signal-log <FILE>] [--repo <DIR>] [options] [--json]",
         )
     }
     #[cfg(not(feature = "sim"))]
@@ -982,7 +982,7 @@ pub const fn usage_text() -> &'static str {
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
             "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=4>] [--continuous] [--cov-probe-every <1..=10000>] [--mutants-probe-every <1..=10000>] [--max-window-budget-ms <1..=86400000>] [--once | --max-cycles <1..=100000>] [--json]\n",
             "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]\n",
-            "  babl-f    <report|propose|decide|backtest> --signal-log <FILE> [options] [--json]",
+            "  babl-f    <report|propose|decide|backtest> [--signal-log <FILE>] [--repo <DIR>] [options] [--json]",
         )
     }
 }
@@ -1302,9 +1302,12 @@ enum ClapBablFSubcommand {
 
 #[derive(Args, Debug)]
 struct ClapBablFReportArgs {
-    /// Path to the append-only babl-f JSONL causal signal log.
-    #[arg(long = "signal-log", required = true, value_parser = parse_review_signal_log_path_value)]
-    signal_log: ReviewSignalLogPath,
+    /// Local Git repository path used when --signal-log is omitted (default: .).
+    #[arg(long = "repo", default_value = DEFAULT_WATCH_REPO, value_parser = parse_watch_repo_path_value)]
+    repo: WatchRepoPath,
+    /// Optional explicit path to the append-only babl-f JSONL causal signal log.
+    #[arg(long = "signal-log", value_parser = parse_review_signal_log_path_value)]
+    signal_log: Option<ReviewSignalLogPath>,
     /// Optional local engineering preferences Markdown file path.
     #[arg(long, value_parser = parse_preferences_path_value)]
     preferences: Option<PreferencesPath>,
@@ -1315,9 +1318,12 @@ struct ClapBablFReportArgs {
 
 #[derive(Args, Debug)]
 struct ClapBablFProposeArgs {
-    /// Path to the append-only babl-f JSONL causal signal log.
-    #[arg(long = "signal-log", required = true, value_parser = parse_review_signal_log_path_value)]
-    signal_log: ReviewSignalLogPath,
+    /// Local Git repository path used when --signal-log is omitted (default: .).
+    #[arg(long = "repo", default_value = DEFAULT_WATCH_REPO, value_parser = parse_watch_repo_path_value)]
+    repo: WatchRepoPath,
+    /// Optional explicit path to the append-only babl-f JSONL causal signal log.
+    #[arg(long = "signal-log", value_parser = parse_review_signal_log_path_value)]
+    signal_log: Option<ReviewSignalLogPath>,
     /// Optional local engineering preferences Markdown file path.
     #[arg(long, value_parser = parse_preferences_path_value)]
     preferences: Option<PreferencesPath>,
@@ -1334,9 +1340,12 @@ struct ClapBablFProposeArgs {
 
 #[derive(Args, Debug)]
 struct ClapBablFDecideArgs {
-    /// Path to the append-only babl-f JSONL causal signal log.
-    #[arg(long = "signal-log", required = true, value_parser = parse_review_signal_log_path_value)]
-    signal_log: ReviewSignalLogPath,
+    /// Local Git repository path used when --signal-log is omitted (default: .).
+    #[arg(long = "repo", default_value = DEFAULT_WATCH_REPO, value_parser = parse_watch_repo_path_value)]
+    repo: WatchRepoPath,
+    /// Optional explicit path to the append-only babl-f JSONL causal signal log.
+    #[arg(long = "signal-log", value_parser = parse_review_signal_log_path_value)]
+    signal_log: Option<ReviewSignalLogPath>,
     /// Causal parent event identifier to rule on (producer:seq).
     #[arg(long, required = true, value_parser = parse_event_id_arg)]
     target: EventId,
@@ -1404,9 +1413,9 @@ struct ClapBablFBacktestArgs {
     /// Optional scratch root for detached worktrees and isolated target directories.
     #[arg(long = "scratch-dir", value_parser = parse_watch_scratch_dir_value)]
     scratch_dir: Option<WatchScratchDir>,
-    /// Path to the append-only babl-f JSONL causal signal log.
-    #[arg(long = "signal-log", required = true, value_parser = parse_review_signal_log_path_value)]
-    signal_log: ReviewSignalLogPath,
+    /// Optional explicit path to the append-only babl-f JSONL causal signal log.
+    #[arg(long = "signal-log", value_parser = parse_review_signal_log_path_value)]
+    signal_log: Option<ReviewSignalLogPath>,
     /// Per-command wall-clock timeout in seconds (1..=3600, default 300).
     #[arg(long = "timeout-secs", value_parser = parse_backtest_timeout_secs_value)]
     timeout_secs: Option<CliTimeoutSecs>,
@@ -2154,11 +2163,13 @@ fn build_babl_f_retirement_gate(
 fn build_babl_f_command(args: ClapBablFArgs) -> Result<BablFCommand, CliParseError> {
     match args.subcommand {
         ClapBablFSubcommand::Report(sub) => Ok(BablFCommand::Report(BablFReportOptions {
+            repo_path: sub.repo,
             signal_log: sub.signal_log,
             preferences: sub.preferences,
             format: if sub.json { OutputFormat::Json } else { OutputFormat::Text },
         })),
         ClapBablFSubcommand::Propose(sub) => Ok(BablFCommand::Propose(BablFProposeOptions {
+            repo_path: sub.repo,
             signal_log: sub.signal_log,
             preferences: sub.preferences,
             commit_oid: sub.commit,
@@ -2183,6 +2194,7 @@ fn build_babl_f_command(args: ClapBablFArgs) -> Result<BablFCommand, CliParseErr
                 sub.mutants_killed,
             )?;
             Ok(BablFCommand::Decide(Box::new(BablFDecideOptions {
+                repo_path: sub.repo,
                 signal_log: sub.signal_log,
                 target_event: sub.target,
                 verdict: sub.verdict,

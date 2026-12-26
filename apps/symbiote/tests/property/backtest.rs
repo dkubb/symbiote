@@ -487,7 +487,7 @@ proptest! {
                     rule_id: None,
                     repo_path: repo.clone(),
                     scratch_dir: if use_custom_scratch { Some(scratch_w.clone()) } else { None },
-                    signal_log: sig_path,
+                    signal_log: Some(sig_path),
                     timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
                     stratum: WorkStratum::L2,
                     affected_crates: AffectedCrates::empty(),
@@ -536,7 +536,7 @@ proptest! {
                     DraftBranchName::try_new("main".to_owned()),
                 ) {
                     let mut q_opts = opts.clone();
-                    q_opts.signal_log = rat_sig.clone();
+                    q_opts.signal_log = Some(rat_sig.clone());
                     q_opts.rule_id = Some(rat_rule.clone());
                     q_opts.burndown_mode = BurndownMode::QueuePlanTask;
                     q_opts.plan_file = if use_explicit_plan { Some(plan_p) } else { None };
@@ -576,7 +576,7 @@ proptest! {
 
                     // DraftBranch happy path
                     let mut d_opts = opts.clone();
-                    d_opts.signal_log = rat_sig;
+                    d_opts.signal_log = Some(rat_sig);
                     d_opts.rule_id = Some(rat_rule);
                     d_opts.burndown_mode = BurndownMode::DraftBranch;
                     d_opts.draft_branch = Some(safe_br);
@@ -637,10 +637,28 @@ proptest! {
                     }
                 }
 
-                // Error paths: directory signal_log, corrupt log, unratified burn-down, bad parent OID, blocker scratch_dir, wt add fail, env err, env None, post fail
+                // Error paths: default signal_log discovery fail/ok, directory signal_log, corrupt log, unratified burn-down, bad parent OID, blocker scratch_dir, wt add fail, env err, env None, post fail
+                let mut def_log = opts.clone();
+                def_log.signal_log = None;
+                let mut r_def_fail = PropRunner::new(vec![PropRunner::fail(128, "", "not git")]);
+                prop_assert!(execute_babl_f_backtest_with_ports(&def_log, &mut r_def_fail, &clock, &temp_id).is_err());
+                let mut r_def_ok = PropRunner::new(vec![
+                    PropRunner::ok(&format!("{}\n", dir.join("common-git").display())),
+                    PropRunner::ok(PARENT_OID),
+                    PropRunner::ok(""),
+                    PropRunner::env(1, "h", ""),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                    PropRunner::env(0, "", ""),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                ]);
+                prop_assert!(execute_babl_f_backtest_with_ports(&def_log, &mut r_def_ok, &clock, &temp_id).is_ok());
+
                 let mut dir_log = opts.clone();
                 if let Ok(dp) = SignalLogPath::try_new(dir.to_string_lossy().into_owned()) {
-                    dir_log.signal_log = dp;
+                    dir_log.signal_log = Some(dp);
                     let mut r = PropRunner::new(Vec::new());
                     prop_assert!(execute_babl_f_backtest_with_ports(&dir_log, &mut r, &clock, &temp_id).is_err());
                 }
@@ -648,7 +666,7 @@ proptest! {
                 drop(fs::write(&corrupt_p, "bad\n"));
                 if let Ok(cp) = SignalLogPath::try_new(corrupt_p.to_string_lossy().into_owned()) {
                     let mut co = opts.clone();
-                    co.signal_log = cp;
+                    co.signal_log = Some(cp);
                     let mut r = PropRunner::new(Vec::new());
                     prop_assert!(execute_babl_f_backtest_with_ports(&co, &mut r, &clock, &temp_id).is_err());
                 }
@@ -765,7 +783,7 @@ proptest! {
                 let _ = seed_overflow_file(&ov_p);
                 if let Ok(ov_sig) = SignalLogPath::try_new(ov_p.to_string_lossy().into_owned()) {
                     let mut ov_o = opts.clone();
-                    ov_o.signal_log = ov_sig;
+                    ov_o.signal_log = Some(ov_sig);
                     let mut r_ov = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
@@ -780,11 +798,13 @@ proptest! {
                     prop_assert!(execute_babl_f_backtest_with_ports(&ov_o, &mut r_ov, &clock, &temp_id).is_err());
                 }
 
+                let blocker = dir.join("blk");
+                drop(fs::write(&blocker, "x"));
                 if let Ok(unw_sig) = SignalLogPath::try_new(
-                    dir.join("missing-parent/sig.jsonl").to_string_lossy().into_owned(),
+                    blocker.join("sig.jsonl").to_string_lossy().into_owned(),
                 ) {
                     let mut unw_o = opts.clone();
-                    unw_o.signal_log = unw_sig;
+                    unw_o.signal_log = Some(unw_sig);
                     let mut r_unw = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
@@ -799,8 +819,6 @@ proptest! {
                     prop_assert!(execute_babl_f_backtest_with_ports(&unw_o, &mut r_unw, &clock, &temp_id).is_err());
                 }
 
-                let blocker = dir.join("blk");
-                drop(fs::write(&blocker, "x"));
                 if let Ok(bw) = WatchScratchDir::try_new(blocker.to_string_lossy().into_owned()) {
                     let mut bo = opts.clone();
                     bo.scratch_dir = Some(bw);

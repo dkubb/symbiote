@@ -155,7 +155,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
     @BABL-17
     Scenario: Running babl-f report emits clusters, preference alignment, compaction proposals, and orthogonal challenges in versioned JSON
       Given a causal signal log containing recurring Observed weaknesses, a CrossReview finding, and a Contested PreferenceTension alongside a preferences file
-      When the operator invokes babl-f report in text and JSON output modes
+      When the operator invokes babl-f report in text and JSON output modes with an explicit log or the repository default log
       Then the report lists WeaknessClusters, active and contested preference counts, alignment findings, compaction proposals, and OrthogonalChallenges
       And JSON output carries format_version 1 matching the checked-in V1 report golden fixture
 

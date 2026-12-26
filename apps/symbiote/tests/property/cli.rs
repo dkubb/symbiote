@@ -1127,6 +1127,12 @@ mod complete_cli_surface {
             }
 
             // Cover babl-f subcommand parsing, value parsers, and flag-group validation
+            let rep_default = matches!(
+                parse_cli_args(["babl-f", "report", "--repo", "/tmp/r"]),
+                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Report(ref o)))
+                    if o.signal_log.is_none() && o.repo_path.as_str() == "/tmp/r"
+            );
+            prop_assert!(rep_default);
             let rep_ok = matches!(
                 parse_cli_args(["babl-f", "report", "--signal-log", "s.jsonl", "--json"]),
                 Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Report(ref o)))
@@ -1155,6 +1161,12 @@ mod complete_cli_surface {
                         && o.format == OutputFormat::Json
             );
             prop_assert!(prop_rec);
+            let prop_default = matches!(
+                parse_cli_args(["babl-f", "propose"]),
+                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Propose(ref o)))
+                    if o.signal_log.is_none()
+            );
+            prop_assert!(prop_default);
             let prop_dry = matches!(
                 parse_cli_args(["babl-f", "propose", "--signal-log", "s.jsonl"]),
                 Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Propose(ref o)))
@@ -1200,6 +1212,15 @@ mod complete_cli_surface {
                         && o.retirement_gate.is_some()
             );
             prop_assert!(dec_full);
+            let dec_default = matches!(
+                parse_cli_args([
+                    "babl-f", "decide", "--target", "13:1", "--verdict", "defer",
+                    "--rationale", "later",
+                ]),
+                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Decide(ref o)))
+                    if o.signal_log.is_none()
+            );
+            prop_assert!(dec_default);
             let dec_min = matches!(
                 parse_cli_args([
                     "babl-f", "decide", "--signal-log", "s.jsonl", "--target", "13:1",
@@ -1340,6 +1361,9 @@ mod complete_cli_surface {
 
             // Cover babl-f backtest CLI parsing, defaults, value parsers, and flag conflicts
             let fix = "0123456789abcdef0123456789abcdef01234567";
+            prop_assert!(parse_cli_args([
+                "babl-f", "backtest", "--fix", fix, "--candidate", "clippy::unwrap_used",
+            ]).is_ok());
             prop_assert!(parse_cli_args([
                 "babl-f", "backtest", "--fix", fix, "--candidate", "clippy::unwrap_used",
                 "--signal-log", "s.jsonl",

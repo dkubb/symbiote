@@ -981,6 +981,7 @@ mod full_dispatch_and_adapters {
                 ));
                 let w_drain = Arc::new(symbiote_runtime::ManualDrainWait::new(Arc::clone(&w_clock)));
                 let mut w_ok_runner = symbiote_adapter_cli::FakeProcessRunner::new();
+                w_ok_runner.push_stdout(format!("{}\n", tmp.join("common-git").display()));
                 w_ok_runner.push_stdout("0123456789abcdef0123456789abcdef01234567\n");
                 w_ok_runner.push_stdout("");
                 w_ok_runner.push_stdout("ok");
@@ -997,6 +998,7 @@ mod full_dispatch_and_adapters {
                 prop_assert!(w_ok.is_ok());
 
                 let mut w_err_runner = symbiote_adapter_cli::FakeProcessRunner::new();
+                w_err_runner.push_stdout(format!("{}\n", tmp.join("common-git").display()));
                 w_err_runner.push_stdout("invalid-oid");
                 let w_err = execute_command_with_ports(
                     &w_cmd,

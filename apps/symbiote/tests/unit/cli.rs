@@ -2345,10 +2345,19 @@ mod review_flags {
         assert!(matches!(
             report,
             Ok(CliCommand::BablF(BablFCommand::Report(ref opts)))
-                if opts.signal_log.as_str() == "signals.jsonl"
+                if opts.signal_log.as_ref().map(crate::review::SignalLogPath::as_str)
+                    == Some("signals.jsonl")
                     && opts.preferences.as_ref().map(crate::review::PreferencesPath::as_str)
                         == Some("spec/PREFERENCES.md")
                     && opts.format == OutputFormat::Json
+        ));
+        let report_default = parse_cli_args(["babl-f", "report", "--repo", "/tmp/repo"]);
+        assert!(matches!(
+            report_default,
+            Ok(CliCommand::BablF(BablFCommand::Report(ref opts)))
+                if opts.signal_log.is_none()
+                    && opts.repo_path.as_str() == "/tmp/repo"
+                    && opts.format == OutputFormat::Text
         ));
         let report_text = parse_cli_args(["babl-f", "report", "--signal-log", "signals.jsonl"]);
         assert!(matches!(
@@ -2357,6 +2366,14 @@ mod review_flags {
                 if opts.format == OutputFormat::Text
         ));
 
+        let propose_default = parse_cli_args(["babl-f", "propose"]);
+        assert!(matches!(
+            propose_default,
+            Ok(CliCommand::BablF(BablFCommand::Propose(ref opts)))
+                if opts.signal_log.is_none()
+                    && opts.repo_path.as_str() == "."
+                    && opts.record_mode == BablFRecordMode::DryRun
+        ));
         let propose_dry = parse_cli_args(["babl-f", "propose", "--signal-log", "signals.jsonl"]);
         assert!(matches!(
             propose_dry,
@@ -2432,6 +2449,21 @@ mod review_flags {
                     && opts.trade_off.is_some()
                     && opts.retirement_gate.is_some()
                     && opts.supersedes_rule.is_some()
+        ));
+        let decide_default_log = parse_cli_args([
+            "babl-f",
+            "decide",
+            "--target",
+            "13:1",
+            "--verdict",
+            "reject",
+            "--rationale",
+            "Keep existing rule.",
+        ]);
+        assert!(matches!(
+            decide_default_log,
+            Ok(CliCommand::BablF(BablFCommand::Decide(ref opts)))
+                if opts.signal_log.is_none() && opts.repo_path.as_str() == "."
         ));
         let decide_min = parse_cli_args([
             "babl-f",
@@ -2716,6 +2748,19 @@ mod review_flags {
     #[test]
     fn parses_babl_f_backtest_options_and_rejects_flag_conflicts() {
         let fix = "0123456789abcdef0123456789abcdef01234567";
+        let minimal_default = parse_cli_args([
+            "babl-f",
+            "backtest",
+            "--fix",
+            fix,
+            "--candidate",
+            "clippy::unwrap_used",
+        ]);
+        assert!(matches!(
+            minimal_default,
+            Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Backtest(ref opts)))
+                if opts.signal_log.is_none()
+        ));
         let minimal = parse_cli_args([
             "babl-f",
             "backtest",

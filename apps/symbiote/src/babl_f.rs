@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 
-use symbiote_adapter_cli::ProcessRunner;
+use symbiote_adapter_cli::{CliTimeoutSecs, ProcessRunner};
 use symbiote_babl::{
     AffectedCrates, ClaimStatus, CompactionProposal, FormatVersion, GitOid, HumanVerdict,
     LinkedTags, MutationExitCheck, OrthogonalChallenge, PreferenceAlignmentFinding, PreferenceRule,
@@ -33,9 +33,12 @@ use crate::backtest::{
 use crate::cli::OutputFormat;
 use crate::review::{PreferencesPath, SignalLogPath};
 use crate::session::AppError;
-use crate::watch::SignalLogRecord as WatchSignalLogRecord;
 #[cfg(verus_keep_ghost)]
 use crate::watch::WATCH_PRODUCER_ID;
+use crate::watch::{
+    DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS, SignalLogRecord as WatchSignalLogRecord, WatchRepoPath,
+    resolve_signal_log_path,
+};
 
 verin::verus! {
     /// Dedicated `EventId` producer identifier when importing bare `sym review` signals (`12`).
@@ -125,8 +128,10 @@ verin::verus! {
 /// Validated options for `sym babl-f report`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BablFReportOptions {
-    /// Path to the append-only `babl-f` JSONL causal signal log.
-    pub signal_log: SignalLogPath,
+    /// Local Git repository path used when `--signal-log` is omitted (default `"."`).
+    pub repo_path: WatchRepoPath,
+    /// Optional explicit path to the append-only `babl-f` JSONL causal signal log.
+    pub signal_log: Option<SignalLogPath>,
     /// Optional path to a residual-preferences Markdown file (`spec/PREFERENCES.md`).
     pub preferences: Option<PreferencesPath>,
     /// Output formatting mode (`Text` or `Json`).
@@ -136,8 +141,10 @@ pub struct BablFReportOptions {
 /// Validated options for `sym babl-f propose`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BablFProposeOptions {
-    /// Path to the append-only `babl-f` JSONL causal signal log.
-    pub signal_log: SignalLogPath,
+    /// Local Git repository path used when `--signal-log` is omitted (default `"."`).
+    pub repo_path: WatchRepoPath,
+    /// Optional explicit path to the append-only `babl-f` JSONL causal signal log.
+    pub signal_log: Option<SignalLogPath>,
     /// Optional path to a residual-preferences Markdown file (`spec/PREFERENCES.md`).
     pub preferences: Option<PreferencesPath>,
     /// Optional explicit commit OID stamped on emitted proposals.
@@ -164,8 +171,10 @@ pub struct BablFTradeOffInput {
 /// Validated options for `sym babl-f decide`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BablFDecideOptions {
-    /// Path to the append-only `babl-f` JSONL causal signal log.
-    pub signal_log: SignalLogPath,
+    /// Local Git repository path used when `--signal-log` is omitted (default `"."`).
+    pub repo_path: WatchRepoPath,
+    /// Optional explicit path to the append-only `babl-f` JSONL causal signal log.
+    pub signal_log: Option<SignalLogPath>,
     /// Causal parent [`EventId`] targeted by this human ruling.
     pub target_event: EventId,
     /// Explicit [`HumanVerdict`] selected by the repository owner.
@@ -627,6 +636,12 @@ fn load_optional_preferences(
 }
 
 pub(crate) fn append_line_durably(path: &Path, line: &str) -> Result<(), AppError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|err| AppError::Io {
+            operation: "create babl-f signal log parent directory",
+            detail: err.to_string(),
+        })?;
+    }
     let mut file = OpenOptions::new().create(true).append(true).open(path).map_err(|err| {
         AppError::Io { operation: "open babl-f signal log for append", detail: err.to_string() }
     })?;
@@ -688,19 +703,38 @@ fn encode_ruling_record_json(event_id: EventId, depth: u16, event: &SignalEvent)
     .to_string()
 }
 
-/// Execute `sym babl-f report`: read the causal signal log and optional
+fn resolve_babl_f_signal_log(
+    explicit: Option<&SignalLogPath>,
+    repo_path: &WatchRepoPath,
+    runner: &mut dyn ProcessRunner,
+) -> Result<SignalLogPath, AppError> {
+    resolve_signal_log_path(
+        explicit,
+        runner,
+        repo_path,
+        CliTimeoutSecs::const_new::<DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS>(),
+    )
+}
+
+/// Execute `sym babl-f report`: read the causal signal log (defaulting to the
+/// repository common Git directory when `--signal-log` is omitted) and optional
 /// preferences file, emitting clusters, resolved preference states, alignment
 /// findings, compaction proposals, and orthogonal challenges read-only.
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] if reading or validating the signal log or preferences fails.
-pub fn execute_babl_f_report(opts: &BablFReportOptions) -> Result<BablFReportOutput, AppError> {
-    let (log, _) = load_signal_log_file(&opts.signal_log)?;
+/// Returns [`AppError`] if resolving, reading, or validating the signal log or
+/// preferences fails.
+pub fn execute_babl_f_report(
+    opts: &BablFReportOptions,
+    runner: &mut dyn ProcessRunner,
+) -> Result<BablFReportOutput, AppError> {
+    let signal_log = resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner)?;
+    let (log, _) = load_signal_log_file(&signal_log)?;
     let prefs = load_optional_preferences(opts.preferences.as_ref())?;
     let report = analyze_signal_log(&log, &prefs);
     let preference_counts = BablFPreferenceCounts::from_rules(&report.preferences);
-    Ok(BablFReportOutput { signal_log: opts.signal_log.clone(), preference_counts, report })
+    Ok(BablFReportOutput { signal_log, preference_counts, report })
 }
 
 fn proposal_already_recorded(log: &SignalLog, proposal: &PromotionProposal) -> bool {
@@ -714,16 +748,18 @@ fn proposal_already_recorded(log: &SignalLog, proposal: &PromotionProposal) -> b
 
 pub(crate) fn execute_babl_f_propose_with_fallback(
     opts: &BablFProposeOptions,
+    runner: &mut dyn ProcessRunner,
     fallback_hex: Option<&str>,
 ) -> Result<BablFProposeOutput, AppError> {
-    let (mut log, mut heads) = load_signal_log_file(&opts.signal_log)?;
+    let signal_log = resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner)?;
+    let (mut log, mut heads) = load_signal_log_file(&signal_log)?;
     let prefs = load_optional_preferences(opts.preferences.as_ref())?;
     let commit_oid = resolve_propose_commit_oid(opts.commit_oid.as_ref(), &log, fallback_hex)?;
     let plan = plan_promotions(&log, &prefs);
     let mut recorded_event_ids = Vec::new();
 
     if opts.record_mode.writes_to_log() {
-        let log_path = Path::new(opts.signal_log.as_str());
+        let log_path = Path::new(signal_log.as_str());
         let pending_events: Vec<SignalEvent> = plan
             .proposals
             .iter()
@@ -739,7 +775,7 @@ pub(crate) fn execute_babl_f_propose_with_fallback(
     }
 
     Ok(BablFProposeOutput {
-        signal_log: opts.signal_log.clone(),
+        signal_log,
         commit_oid,
         record_mode: opts.record_mode,
         recorded_event_ids,
@@ -754,9 +790,13 @@ pub(crate) fn execute_babl_f_propose_with_fallback(
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] if reading, validating, admitting, or syncing fails.
-pub fn execute_babl_f_propose(opts: &BablFProposeOptions) -> Result<BablFProposeOutput, AppError> {
-    execute_babl_f_propose_with_fallback(opts, Some(FALLBACK_COMMIT_OID_HEX))
+/// Returns [`AppError`] if resolving, reading, validating, admitting, or
+/// syncing fails.
+pub fn execute_babl_f_propose(
+    opts: &BablFProposeOptions,
+    runner: &mut dyn ProcessRunner,
+) -> Result<BablFProposeOutput, AppError> {
+    execute_babl_f_propose_with_fallback(opts, runner, Some(FALLBACK_COMMIT_OID_HEX))
 }
 
 /// Execute `sym babl-f decide`: validate causal parent linkage, `ClaimStatus`
@@ -765,11 +805,15 @@ pub fn execute_babl_f_propose(opts: &BablFProposeOptions) -> Result<BablFPropose
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] fail-closed without mutating `--signal-log` if target
-/// lookup, lifecycle transition, trade-off validation, preference transition,
-/// retirement gate, or file persistence fails.
-pub fn execute_babl_f_decide(opts: &BablFDecideOptions) -> Result<BablFDecideOutput, AppError> {
-    let (mut log, heads) = load_signal_log_file(&opts.signal_log)?;
+/// Returns [`AppError`] fail-closed without mutating `--signal-log` if
+/// resolution, target lookup, lifecycle transition, trade-off validation,
+/// preference transition, retirement gate, or file persistence fails.
+pub fn execute_babl_f_decide(
+    opts: &BablFDecideOptions,
+    runner: &mut dyn ProcessRunner,
+) -> Result<BablFDecideOutput, AppError> {
+    let signal_log = resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner)?;
+    let (mut log, heads) = load_signal_log_file(&signal_log)?;
     let raw_prefs = load_optional_preferences(opts.preferences.as_ref())?;
     let mut resolved_prefs = symbiote_babl::resolve_preference_states(&raw_prefs, &log);
 
@@ -817,10 +861,10 @@ pub fn execute_babl_f_decide(opts: &BablFDecideOptions) -> Result<BablFDecideOut
         target_depth.saturating_add(1),
         &outcome.event,
     );
-    append_line_durably(Path::new(opts.signal_log.as_str()), &encoded)?;
+    append_line_durably(Path::new(signal_log.as_str()), &encoded)?;
 
     Ok(BablFDecideOutput {
-        signal_log: opts.signal_log.clone(),
+        signal_log,
         event_id: outcome.accepted_event_id,
         target_event: outcome.target_event,
         verdict: outcome.verdict,
@@ -846,9 +890,11 @@ pub fn execute_babl_f_with_ports(
     temp_id: &dyn TempIdPort,
 ) -> Result<BablFOutput, AppError> {
     match command {
-        BablFCommand::Report(opts) => execute_babl_f_report(opts).map(BablFOutput::Report),
-        BablFCommand::Propose(opts) => execute_babl_f_propose(opts).map(BablFOutput::Propose),
-        BablFCommand::Decide(opts) => execute_babl_f_decide(opts).map(BablFOutput::Decide),
+        BablFCommand::Report(opts) => execute_babl_f_report(opts, runner).map(BablFOutput::Report),
+        BablFCommand::Propose(opts) => {
+            execute_babl_f_propose(opts, runner).map(BablFOutput::Propose)
+        }
+        BablFCommand::Decide(opts) => execute_babl_f_decide(opts, runner).map(BablFOutput::Decide),
         BablFCommand::Backtest(opts) => {
             execute_babl_f_backtest_with_ports(opts, runner, clock, temp_id)
                 .map(|out| BablFOutput::Backtest(Box::new(out)))

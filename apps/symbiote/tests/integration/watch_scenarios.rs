@@ -399,6 +399,8 @@ fn watch_04_mid_cycle_preemption_checkpoints_prior_signal_and_evaluates_newer_co
         let mut runner = PreemptRunner {
             clock: Arc::clone(&clock),
             queue: VecDeque::from([
+                // Common Git directory discovery
+                ok(".git\n"),
                 // Cycle 1: S1 pinned, pass 1 succeeds, rev-parse before pass 2 returns S2 -> PREEMPT!
                 ok(&format!("{OID_S1}\n")),
                 ok(""),
@@ -539,6 +541,7 @@ fn watch_05_golden_v1_json_report_and_jsonl_signal_log_match_and_fail_closed_on_
         let runner = PreemptRunner {
             clock: Arc::clone(&clock),
             queue: VecDeque::from([
+                ok(&format!("{}\n", root.join("common-git").to_string_lossy())),
                 ok(&format!("{OID_S1}\n")),
                 ok(""),
                 ok("verify ok"),
@@ -1068,14 +1071,63 @@ fn the_log_states_no_seed_that_the_simulator_does_not_use() {
     );
 }
 
-/// Known flaw: `T-BUG-WATCH-SIGNAL-LOG-IN-TEMP-DIR`. Remove `should_panic` with the fix.
+fn add_linked_worktree(repo_dir: &Path, worktree_dir: &Path) -> Option<()> {
+    let mut git = StdProcessRunner::with_clock(SystemClock::new());
+    let add_wt = CommandSpec {
+        program: symbiote_adapter_cli::ProgramName::try_new("git".to_owned()).ok()?,
+        args: symbiote_adapter_cli::CommandArgs::try_new(vec![
+            "-C".to_owned(),
+            repo_dir.to_string_lossy().into_owned(),
+            "worktree".to_owned(),
+            "add".to_owned(),
+            "-b".to_owned(),
+            "linked-branch".to_owned(),
+            worktree_dir.to_string_lossy().into_owned(),
+            "main".to_owned(),
+        ])
+        .ok()?,
+        stdin: symbiote_adapter_cli::CommandStdin::empty(),
+        working_dir: None,
+    };
+    let wt_out = git.run_with_timeout(&add_wt, CliTimeoutSecs::const_new::<30>()).ok()?;
+    wt_out.exit.is_success().then_some(())
+}
+
+fn run_babl_f_default_log_json(
+    subcommand: &str,
+    checkout: &Path,
+    clock: &Arc<ManualClock>,
+    temp_id: &ManualTempIdPort,
+    drain: &ManualDrainWait,
+) -> Option<Value> {
+    let checkout_str = checkout.to_string_lossy().into_owned();
+    let cmd = parse_cli_args(["babl-f", subcommand, "--repo", &checkout_str, "--json"]).ok()?;
+    let json = execute_command_with_ports(
+        &cmd,
+        StdProcessRunner::with_clock(SystemClock::new()),
+        |_| None,
+        clock,
+        temp_id,
+        drain,
+    )
+    .ok()?;
+    serde_json::from_str(&json).ok()
+}
+
+/// `@WATCH-09`: `sym watch` and `sym babl-f report` share one durable default
+/// signal log below the repository's common Git directory (shared across
+/// linked worktrees and outside the system temporary directory) while scratch
+/// worktrees stay temporary.
 #[test]
-#[should_panic(expected = "the default signal log is in the system temporary directory")]
 fn the_default_signal_log_is_durable() {
-    let root = temp_test_dir("default-log");
-    let repo_dir = root.join("repo");
-    let system_temp = root.join("system-temp");
-    let in_temp = init_local_git_repo(&repo_dir).and_then(|_| {
+    let checked = (|| -> Option<()> {
+        let root = temp_test_dir("default-log");
+        let repo_dir = root.join("repo");
+        let worktree_dir = root.join("linked-wt");
+        let system_temp = root.join("system-temp");
+        drop(init_local_git_repo(&repo_dir)?);
+        add_linked_worktree(&repo_dir, &worktree_dir)?;
+
         let mut opts = make_continuous_options(
             &repo_dir,
             &root,
@@ -1092,13 +1144,57 @@ fn the_default_signal_log_is_durable() {
         let temp_id = ManualTempIdPort::new(system_temp.clone(), NonZeroU32::MIN);
         let mut runner = RealGitStubCargoRunner::new(Arc::clone(&clock));
         let interrupt = AtomicBool::new(false);
-        execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
-            .ok()
-            .map(|report| Path::new(report.signal_log_path.as_str()).starts_with(&system_temp))
-    });
-    drop(fs::remove_dir_all(&root));
-    assert!(in_temp.is_some(), "the watch cycle did not complete");
-    assert_eq!(in_temp, Some(false), "the default signal log is in the system temporary directory");
+        let main_report =
+            execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+
+        let main_log_path = PathBuf::from(main_report.signal_log_path.as_str());
+        assert!(
+            !main_log_path.starts_with(&system_temp),
+            "the default signal log must not be in the system temporary directory"
+        );
+        assert!(
+            Path::new(main_report.scratch_dir.as_str()).starts_with(&system_temp),
+            "the default scratch directory must remain temporary"
+        );
+        assert_eq!(
+            main_log_path,
+            repo_dir.join(".git").join("symbiote").join("babl-f-signals.jsonl")
+        );
+        assert!(main_log_path.is_file());
+
+        // Linked Git worktree resolves to the exact same common-Git-dir signal log.
+        let mut wt_opts = opts;
+        wt_opts.repo_path =
+            WatchRepoPath::try_new(worktree_dir.to_string_lossy().into_owned()).ok()?;
+        let wt_report =
+            execute_watch_with_ports(&wt_opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+        let main_canon = fs::canonicalize(&main_log_path).ok()?;
+        assert_eq!(
+            fs::canonicalize(wt_report.signal_log_path.as_str()).ok(),
+            Some(main_canon.clone())
+        );
+
+        // `sym babl-f report` from either checkout and `sym babl-f propose` share the default log.
+        for checkout in [&repo_dir, &worktree_dir] {
+            let rep = run_babl_f_default_log_json("report", checkout, &clock, &temp_id, &drain)?;
+            assert_eq!(rep["format_version"].as_u64(), Some(1));
+            assert_eq!(rep["subcommand"].as_str(), Some("report"));
+            assert_eq!(rep["total_events"].as_u64(), Some(3));
+            assert_eq!(
+                fs::canonicalize(rep["signal_log"].as_str()?).ok(),
+                Some(main_canon.clone())
+            );
+        }
+        let prop = run_babl_f_default_log_json("propose", &repo_dir, &clock, &temp_id, &drain)?;
+        assert_eq!(prop["subcommand"].as_str(), Some("propose"));
+        assert_eq!(fs::canonicalize(prop["signal_log"].as_str()?).ok(), Some(main_canon));
+
+        drop(fs::remove_dir_all(&root));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }
 
 /// Known flaw: `T-EFF-WATCH-REUSE-COMMIT-BUILD`. Remove `should_panic` with the fix.
