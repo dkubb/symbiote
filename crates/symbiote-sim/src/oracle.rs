@@ -49,6 +49,14 @@ pub enum OracleError {
         /// Name of the first differing observable field.
         field: &'static str,
     },
+    /// A step with a real child process did not give the expected result.
+    #[error("real process step `{step}` failed: {detail}")]
+    ProcessStepFailed {
+        /// Name of the step.
+        step: &'static str,
+        /// What the step saw, cut to a fixed length.
+        detail: String,
+    },
     /// Loading an [`EventLogSnapshot`] from [`EventLogStore`] failed.
     #[error("event log store snapshot load failed: {0}")]
     StoreLoadFailed(StoreError),

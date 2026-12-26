@@ -4,6 +4,8 @@ use super::{
     EXPECTED_CONCURRENT_CONTEXT, run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos,
 };
 use crate::fault::FaultProfile;
+use crate::oracle::OracleError;
+use crate::scenario::SimError;
 
 mod run_concurrent_cli_adapter_chaos {
     use super::*;
@@ -406,4 +408,17 @@ fn simple_coord_driver_and_wait_spawned_handle_idle_and_timeout_edges() {
         Err(ProcessError::IoFailed(_))
     ));
     drop(err_child.kill());
+}
+
+#[test]
+fn a_failed_process_step_names_itself_and_keeps_a_bounded_text() {
+    let seen = "x".repeat(2 * super::MAX_STEP_DETAIL_CHARS);
+
+    let failed = super::process_step(false, "kill", &seen);
+
+    let detail = format!("\"{}", "x".repeat(super::MAX_STEP_DETAIL_CHARS - 1));
+    assert_eq!(
+        failed,
+        Err(SimError::Oracle(OracleError::ProcessStepFailed { step: "kill", detail }))
+    );
 }

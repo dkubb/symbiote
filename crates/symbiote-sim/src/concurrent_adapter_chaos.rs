@@ -5,6 +5,7 @@
 //! and context-verified replay confluence.
 
 use core::cell::RefCell;
+use core::fmt;
 use core::num::NonZeroU16;
 use core::str::FromStr;
 use core::sync::atomic::AtomicBool;
@@ -38,7 +39,9 @@ use symbiote_runtime::{
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
-use crate::oracle::{verify_producer_provenance, verify_replay_confluence_with_contexts};
+use crate::oracle::{
+    OracleError, verify_producer_provenance, verify_replay_confluence_with_contexts,
+};
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
@@ -822,8 +825,21 @@ fn verify_cli_runner_domain_boundaries() -> bool {
     ])
 }
 
-fn verify_std_process_runner_lifecycle() -> bool {
-    let boundaries_ok = verify_cli_runner_domain_boundaries();
+/// Most characters of what a failed process step saw that its error keeps.
+const MAX_STEP_DETAIL_CHARS: usize = 512;
+
+/// Fail with the name of `step` and what it saw when `ok` is false.
+fn process_step(ok: bool, step: &'static str, seen: &dyn fmt::Debug) -> Result<(), SimError> {
+    if ok {
+        Ok(())
+    } else {
+        let detail = format!("{seen:?}").chars().take(MAX_STEP_DETAIL_CHARS).collect();
+        Err(SimError::Oracle(OracleError::ProcessStepFailed { step, detail }))
+    }
+}
+
+fn verify_std_process_runner_lifecycle() -> Result<(), SimError> {
+    let boundaries = ensure_oracle(verify_cli_runner_domain_boundaries(), "std_process_boundaries");
     let setup = ProgramName::try_new("/bin/sh")
         .ok()
         .zip(CommandStdin::try_new("hello-stdin".to_owned()).ok())
@@ -837,7 +853,8 @@ fn verify_std_process_runner_lifecycle() -> bool {
         )
         .zip(CommandArgs::try_new(vec!["-c".to_owned(), "sleep 10".to_owned()]).ok())
         .zip(ProgramName::try_new("/nonexistent-symbiote-sim-bin").ok());
-    let lifecycle_ok = setup.is_some_and(
+    let lifecycle = setup.map_or(
+        ensure_oracle(false, "std_process_setup"),
         |(((((sh, stdin_val), tmp_dir), echo_args), sleep_args), missing_prog)| {
             let echo_spec = CommandSpec {
                 program: sh.clone(),
@@ -845,50 +862,74 @@ fn verify_std_process_runner_lifecycle() -> bool {
                 stdin: stdin_val,
                 working_dir: Some(tmp_dir.clone()),
             };
-            let mut runner = StdProcessRunner::new();
-            let echo_ok =
-                runner.run(&echo_spec).ok().zip(runner.spawn(&echo_spec).ok()).is_some_and(
-                    |(sync_out, mut handle)| {
-                        all_true(&[
-                            sync_out.exit.is_success(),
-                            sync_out.stdout == "hello-stdin",
-                            sync_out.stderr.trim() == "err-line",
-                            !format!("{handle:?}").is_empty(),
-                            wait_spawned_process(&mut handle).is_ok_and(|spawn_out| {
-                                all_true(&[spawn_out == sync_out, handle.try_wait().is_err()])
-                            }),
-                        ])
-                    },
-                );
-
             let sleep_spec = CommandSpec {
                 program: sh,
                 args: sleep_args,
                 stdin: CommandStdin::empty(),
                 working_dir: Some(tmp_dir),
             };
-            let sleep_ok = runner.spawn(&sleep_spec).is_ok_and(|mut sleeper| {
-                all_true(&[matches!(sleeper.try_wait(), Ok(None)), sleeper.kill().is_ok()])
-            });
-
             let missing_spec = CommandSpec {
                 program: missing_prog,
                 args: CommandArgs::empty(),
                 stdin: CommandStdin::empty(),
                 working_dir: None,
             };
-            let sync_missing = runner.run(&missing_spec);
+            let mut runner = StdProcessRunner::new();
+            let ran = runner.run(&echo_spec);
+            let spawned = runner.spawn(&echo_spec).map(|mut handle| {
+                let shown = format!("{handle:?}");
+                let ended = wait_spawned_process(&mut handle);
+                (shown, ended, handle.try_wait())
+            });
+            let slept =
+                runner.spawn(&sleep_spec).map(|mut sleeper| (sleeper.try_wait(), sleeper.kill()));
+            let run_missing = runner.run(&missing_spec);
             let spawn_missing = runner.spawn(&missing_spec);
-            let missing_ok = all_true(&[
-                matches!(&sync_missing, Err(ProcessError::SpawnFailed { .. })),
-                matches!(&spawn_missing, Err(ProcessError::SpawnFailed { .. })),
-                sync_missing.as_ref().is_err_and(|e| !e.to_string().is_empty()),
-            ]);
-
-            all_true(&[echo_ok, sleep_ok, missing_ok])
+            [
+                process_step(
+                    ran.as_ref().is_ok_and(|out| {
+                        all_true(&[
+                            out.exit.is_success(),
+                            out.stdout == "hello-stdin",
+                            out.stderr.trim() == "err-line",
+                        ])
+                    }),
+                    "run",
+                    &ran,
+                ),
+                process_step(
+                    spawned.as_ref().is_ok_and(|(shown, ended, again)| {
+                        all_true(&[
+                            !shown.is_empty(),
+                            ended.as_ref().ok() == ran.as_ref().ok(),
+                            again.is_err(),
+                        ])
+                    }),
+                    "spawn",
+                    &spawned,
+                ),
+                process_step(matches!(&slept, Ok((Ok(None), Ok(())))), "kill", &slept),
+                process_step(
+                    run_missing.as_ref().is_err_and(|err| {
+                        all_true(&[
+                            matches!(err, ProcessError::SpawnFailed { .. }),
+                            !err.to_string().is_empty(),
+                        ])
+                    }),
+                    "run_missing_program",
+                    &run_missing,
+                ),
+                process_step(
+                    matches!(&spawn_missing, Err(ProcessError::SpawnFailed { .. })),
+                    "spawn_missing_program",
+                    &spawn_missing,
+                ),
+            ]
+            .into_iter()
+            .collect()
         },
     );
-    all_true(&[boundaries_ok, lifecycle_ok])
+    boundaries.and(lifecycle)
 }
 
 fn verify_llm_config_and_header_boundaries() -> bool {
@@ -1401,11 +1442,7 @@ pub fn run_concurrent_cli_adapter_chaos(
             let threaded_ok = verify_threaded_cli_spawner(provider);
             ensure_oracle(threaded_ok, "threaded_cli_spawner")
                 .and_then(|()| {
-                    if seed % 10 == 1 {
-                        ensure_oracle(verify_std_process_runner_lifecycle(), "std_process_runner")
-                    } else {
-                        Ok(())
-                    }
+                    if seed % 10 == 1 { verify_std_process_runner_lifecycle() } else { Ok(()) }
                 })
                 .and_then(|()| {
                     drive_concurrent_loop(
