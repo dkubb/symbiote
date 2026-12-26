@@ -350,9 +350,9 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
         super::check_verus_obligation_floor(
             "symbiote",
             "verus",
-            "verification results:: 1082 verified, 0 errors\nverification results:: 0 verified, 0 errors\nverification results:: 0 verified, 0 errors\n"
+            "verification results:: 1115 verified, 0 errors\nverification results:: 0 verified, 0 errors\nverification results:: 0 verified, 0 errors\n"
         ),
-        Ok((1082, 1082))
+        Ok((1115, 1115))
     );
     // Feature-sensitive floor (`symbiote-atlas` with `routing` requires >= 223).
     assert_eq!(
@@ -731,7 +731,7 @@ fn run_verus_with_executes_packages_xtask_and_handles_all_failure_modes() -> Res
     let fake_cargo_verus = verus_dir.join("cargo-verus");
     write_verus_script(
         &fake_cargo_verus,
-        "#!/bin/sh\nprintf 'verification results:: 600 verified, 0 errors\\n'\nexit 0\n",
+        "#!/bin/sh\nprintf 'verification results:: 700 verified, 0 errors\\n'\nexit 0\n",
     )?;
 
     // Override dir path (sets PATH and VERUS_Z3_PATH).
@@ -807,7 +807,7 @@ fn run_verus_with_propagates_command_trigger_floor_clean_and_discovery_errors() 
     let trigger_stdout = dir.path.join("cv-trig-out");
     write_verus_script(
         &trigger_stdout,
-        "#!/bin/sh\nprintf 'note: automatically chose triggers\\nverification results:: 600 verified, 0 errors\\n'\n",
+        "#!/bin/sh\nprintf 'note: automatically chose triggers\\nverification results:: 700 verified, 0 errors\\n'\n",
     )?;
     assert!(
         super::run_verus_with(
@@ -825,7 +825,7 @@ fn run_verus_with_propagates_command_trigger_floor_clean_and_discovery_errors() 
     let trigger_stderr = dir.path.join("cv-trig-err");
     write_verus_script(
         &trigger_stderr,
-        "#!/bin/sh\nprintf 'automatically chose triggers\\n' >&2\nprintf 'verification results:: 600 verified, 0 errors\\n'\n",
+        "#!/bin/sh\nprintf 'automatically chose triggers\\n' >&2\nprintf 'verification results:: 700 verified, 0 errors\\n'\n",
     )?;
     assert!(
         super::run_verus_with(
@@ -879,7 +879,7 @@ fn run_verus_with_propagates_clean_find_and_discovery_errors() -> Result<(), Str
     let ok_bin = dir.path.join("cv-ok");
     write_verus_script(
         &ok_bin,
-        "#!/bin/sh\nprintf 'verification results:: 600 verified, 0 errors\\n'\nexit 0\n",
+        "#!/bin/sh\nprintf 'verification results:: 700 verified, 0 errors\\n'\nexit 0\n",
     )?;
     let fallback_str = ok_bin.to_str().ok_or("utf8")?;
     let fail_exit = dir.path.join("cv-exit");

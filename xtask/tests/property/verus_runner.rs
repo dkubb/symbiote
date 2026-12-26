@@ -516,7 +516,7 @@ proptest! {
                 .is_err()
             );
 
-            // Passing floor for `symbiote-sim` (>= 14) but failing floor for `xtask` (< 419)
+            // Passing floor for `symbiote-sim` (>= 14) but failing floor for `xtask` (< 674)
             // covers `check_verus_obligation_floor` error inside `run_verus_command` AND
             // `run_verus_for_manifest` error propagation inside `run_verus_with`.
             write_exec(
@@ -536,10 +536,10 @@ proptest! {
                 .is_err()
             );
 
-            // Passing floor for both `symbiote-sim` (>= 14) and `xtask` (>= 419) succeeds!
+            // Passing floor for both `symbiote-sim` (>= 14) and `xtask` (>= 674) succeeds!
             write_exec(
                 &fake_verus,
-                "#!/bin/sh\nprintf 'verification results:: 500 verified, 0 errors\\n'\n",
+                "#!/bin/sh\nprintf 'verification results:: 700 verified, 0 errors\\n'\n",
             )
             .map_err(TestCaseError::fail)?;
             prop_assert!(
