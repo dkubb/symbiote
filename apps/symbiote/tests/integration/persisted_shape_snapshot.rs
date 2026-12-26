@@ -771,7 +771,7 @@ fn watch_continuous_v2_and_legacy_v1_golden_fixtures_match_canonical_formatter_a
                 symbiote::WatchPassRecord {
                     commit_oid: oid,
                     pass: symbiote::WatchPassKind::DstMutantsProbe,
-                    outcome: symbiote::WatchPassOutcome::Failed,
+                    outcome: symbiote::WatchPassOutcome::OracleFailed,
                     elapsed_ms: 180,
                     event_id: Some(EventId::try_new(7, 5).ok()?),
                     seed_window: None,

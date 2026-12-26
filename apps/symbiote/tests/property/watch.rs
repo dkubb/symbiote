@@ -29,23 +29,26 @@ use super::{
     CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
     DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading, DstCovReadingError, DstFailureScope,
-    GitRefName, MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR, MAX_SIGNAL_SUMMARY_BYTES,
-    MAX_WATCH_CYCLES, MAX_WATCH_PASS_OUTPUT_BYTES, MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE,
-    MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef, SafeGitRefError, SeedWindow, SeedWindowError,
-    SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME, WATCH_DST_FAILURE_TAG,
-    WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME, WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX,
-    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchExplorationMode, WatchLogFormatVersion,
-    WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind,
-    WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchScratchDir, WatchSignalLogDecodeError,
-    WatchStopReason, WatchWindowBudgetMs, append_signal_line_with_io, bounded_output_split_budgets,
+    GitRefName, MAX_CONSECUTIVE_HARNESS_FAILURES, MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR,
+    MAX_SIGNAL_SUMMARY_BYTES, MAX_WATCH_CYCLES, MAX_WATCH_PASS_OUTPUT_BYTES, MAX_WATCH_PASSES,
+    MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef, SafeGitRefError, SeedWindow,
+    SeedWindowError, SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME,
+    WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME,
+    WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
+    WatchExplorationMode, WatchLogFormatVersion, WatchMaxCycles, WatchMaxPasses, WatchOptions,
+    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath,
+    WatchScratchDir, WatchSignalLogDecodeError, WatchStopReason, WatchWindowBudgetMs,
+    allows_harness_retry, append_signal_line_with_io, bounded_output_split_budgets,
     build_causal_parents, build_linked_tags, build_watch_command_spec,
-    collect_pass_artifacts_with_tag, emit_signal_record_from_parts, encode_observation_record_json,
-    encode_repro_witness_json, execute_watch_dyn_with_cargo, execute_watch_with_ports,
-    extract_mutant_crate_name_with_fallback, format_bounded_pass_output, format_pass_summary,
-    load_signal_log, next_watch_event_id, parse_and_replay_signal_log, parse_common_git_dir,
-    parse_dst_cov_reading, parse_dst_failure_line, parse_dst_failure_records,
-    parse_dst_failure_witnesses, parse_dst_failure_witnesses_with_tag, parse_signal_event_params,
-    parse_signal_log_path, parse_signal_summary, parse_surviving_mutant_witness,
+    classify_nonzero_pass_outcome, collect_pass_artifacts_with_tag, emit_signal_record_from_parts,
+    encode_observation_record_json, encode_repro_witness_json, execute_watch_dyn_with_cargo,
+    execute_watch_with_ports, extract_mutant_crate_name_with_fallback, format_bounded_pass_output,
+    format_pass_summary, has_dst_finished_window_receipt, load_signal_log,
+    next_harness_failure_streak, next_watch_event_id, parse_and_replay_signal_log,
+    parse_common_git_dir, parse_dst_cov_reading, parse_dst_failure_line, parse_dst_failure_records,
+    parse_dst_failure_witnesses, parse_dst_failure_witnesses_with_tag,
+    parse_dst_finished_window_receipt_line, parse_signal_event_params, parse_signal_log_path,
+    parse_signal_summary, parse_surviving_mutant_witness,
     parse_surviving_mutant_witness_with_fallback, parse_watch_scratch_dir, parse_watch_working_dir,
     persist_pass_output_artifact, persist_pass_output_artifact_with_io, plan_cycle_passes,
     rehydrate_commit_states, resolve_common_git_dir, resolve_default_signal_log_path,
@@ -266,7 +269,7 @@ proptest! {
         interrupted in any::<bool>(),
         ref_kind in 0u8..7,
         kind_idx in 0usize..4,
-        outcome_idx in 0usize..4,
+        outcome_idx in 0usize..5,
         stop_idx in 0usize..3,
         mode_idx in 0usize..2,
     ) {
@@ -407,12 +410,37 @@ proptest! {
         let _ = (kind.signal_source(), kind.work_stratum(), kind.prevention_layer());
 
         let outcome = WatchPassOutcome::members()[outcome_idx];
+        prop_assert_eq!(WatchPassOutcome::from_str(outcome.as_str()), Ok(outcome));
         prop_assert_eq!(outcome.emits_signal(), outcome != WatchPassOutcome::Preempted);
         prop_assert_eq!(outcome.is_passed(), outcome == WatchPassOutcome::Passed);
         prop_assert_eq!(
-            outcome.advances_seed_cursor(),
-            matches!(outcome, WatchPassOutcome::Passed | WatchPassOutcome::Failed)
+            outcome.is_failure(),
+            matches!(outcome, WatchPassOutcome::OracleFailed | WatchPassOutcome::HarnessFailed)
         );
+        prop_assert_eq!(
+            outcome.advances_seed_cursor(),
+            matches!(outcome, WatchPassOutcome::Passed | WatchPassOutcome::OracleFailed)
+        );
+        let streak = raw_passes.min(MAX_CONSECUTIVE_HARNESS_FAILURES + 1);
+        prop_assert_eq!(
+            allows_harness_retry(streak),
+            streak < MAX_CONSECUTIVE_HARNESS_FAILURES
+        );
+        let next_streak = next_harness_failure_streak(streak, outcome);
+        match outcome {
+            WatchPassOutcome::Passed | WatchPassOutcome::OracleFailed => prop_assert_eq!(next_streak, 0),
+            WatchPassOutcome::HarnessFailed => prop_assert_eq!(
+                next_streak,
+                if streak < MAX_CONSECUTIVE_HARNESS_FAILURES {
+                    streak + 1
+                } else {
+                    MAX_CONSECUTIVE_HARNESS_FAILURES
+                }
+            ),
+            WatchPassOutcome::TimedOut | WatchPassOutcome::Preempted => {
+                prop_assert_eq!(next_streak, streak);
+            }
+        }
 
         let stop = WatchStopReason::members()[stop_idx];
         prop_assert_eq!(WatchStopReason::from_str(stop.as_str()), Ok(stop));
@@ -862,11 +890,21 @@ proptest! {
                 let exhausted = CommitExplorationState {
                     next_seed: MAX_SEED_CURSOR + 1,
                     completed_windows: 1,
+                    consecutive_harness_failures: 0,
                     last_cov_reading: None,
                     static_verified: true,
                     last_event_id: None,
                 };
                 drop(plan_cycle_passes(&o_cont, &exhausted));
+                let halted = CommitExplorationState {
+                    next_seed: 0,
+                    completed_windows: 0,
+                    consecutive_harness_failures: MAX_CONSECUTIVE_HARNESS_FAILURES,
+                    last_cov_reading: None,
+                    static_verified: true,
+                    last_event_id: None,
+                };
+                prop_assert!(plan_cycle_passes(&o_cont, &halted).is_empty());
                 o_cont.max_passes = WatchMaxPasses::const_new::<2>();
                 o_cont.cov_probe_every = Some(WatchProbeCadence::const_new::<1>());
                 o_cont.mutants_probe_every = Some(WatchProbeCadence::const_new::<1>());
@@ -1345,10 +1383,10 @@ proptest! {
         }
 
         drop(format_pass_summary(WatchPassKind::StaticVerify, WatchPassOutcome::Passed, &oid, None));
-        drop(format_pass_summary(WatchPassKind::StaticVerify, WatchPassOutcome::Failed, &oid, Some("\x07")));
+        drop(format_pass_summary(WatchPassKind::StaticVerify, WatchPassOutcome::HarnessFailed, &oid, Some("\x07")));
         let long_sum = format_pass_summary(
             WatchPassKind::DstSweep,
-            WatchPassOutcome::Failed,
+            WatchPassOutcome::OracleFailed,
             &oid,
             Some(&"a".repeat(600)),
         );
@@ -1357,7 +1395,7 @@ proptest! {
         let mut st = CommitExplorationState::default();
         drop(collect_pass_artifacts_with_tag(
             WatchPassKind::DstSweep,
-            WatchPassOutcome::Failed,
+            WatchPassOutcome::OracleFailed,
             None,
             "",
             &single_line,
@@ -1368,7 +1406,7 @@ proptest! {
         ));
         drop(collect_pass_artifacts_with_tag(
             WatchPassKind::DstSweep,
-            WatchPassOutcome::Failed,
+            WatchPassOutcome::HarnessFailed,
             None,
             "",
             "no markers",
@@ -1377,6 +1415,85 @@ proptest! {
             WATCH_DST_FAILURE_TAG,
             &mut st,
         ));
+
+        // Finished-window receipt parser & non-zero outcome classifier
+        let receipt_line = format!(
+            "dst: all 32 seed-window tracks finished start_seed={seed} seeds={window_seeds} trials={trials} (failed: power_loss)"
+        );
+        prop_assert!(parse_dst_finished_window_receipt_line(&receipt_line).is_some());
+        for bad in [
+            "dst: incomplete start_seed=0 seeds=1 trials=1",
+            "dst: all 32 seed-window tracks passed start_seed=0 seeds=1 trials=1",
+            "dst: all 0 seed-window tracks finished start_seed=0 seeds=1 trials=1 (failed: a)",
+            "dst: all 32 seed-window tracks finished start_seed=0 seeds=1 trials=1",
+            "dst: all 32 seed-window tracks finished start_seed=0 seeds=1 trials=1 (failed: a",
+            "dst: all 32 seed-window tracks finished start_seed=0 seeds=1 trials=1 (failed: )",
+            "dst: all 32 seed-window tracks finished start_seed=0 seeds=1 trials=1 (failed: a\x07)",
+            "dst: all 32 seed-window tracks finished (failed: a)",
+            "dst: all 32 seed-window tracks finished  (failed: a)",
+            "dst: all 32 seed-window tracks finished bad=0 seeds=1 trials=1 (failed: a)",
+            "dst: all 32 seed-window tracks finished start_seed=x seeds=1 trials=1 (failed: a)",
+            "dst: all 32 seed-window tracks finished start_seed=0 (failed: a)",
+            "dst: all 32 seed-window tracks finished start_seed=0 bad=1 trials=1 (failed: a)",
+            "dst: all 32 seed-window tracks finished start_seed=0 seeds=0 trials=1 (failed: a)",
+            "dst: all 32 seed-window tracks finished start_seed=0 seeds=1 (failed: a)",
+            "dst: all 32 seed-window tracks finished start_seed=0 seeds=1 bad=1 (failed: a)",
+            "dst: all 32 seed-window tracks finished start_seed=0 seeds=1 trials=0 (failed: a)",
+            "dst: all 32 seed-window tracks finished start_seed=0 seeds=1 trials=1 extra (failed: a)",
+        ] {
+            prop_assert_eq!(parse_dst_finished_window_receipt_line(bad), None);
+        }
+        if let Some(nz_seeds) = NonZeroU32::new(window_seeds)
+            && let Ok(sc) = SeedCount::try_new(nz_seeds)
+            && let Some(win) = SeedWindow::try_new(seed, sc)
+        {
+            prop_assert!(has_dst_finished_window_receipt(&receipt_line, "", win));
+            prop_assert!(has_dst_finished_window_receipt("", &receipt_line, win));
+            if let Some(other_start) = SeedWindow::try_new(seed + 1, sc) {
+                prop_assert!(!has_dst_finished_window_receipt(&receipt_line, "", other_start));
+            }
+            if let Some(other_count) = SeedWindow::try_new(seed, SeedCount::const_new::<101>()) {
+                prop_assert!(!has_dst_finished_window_receipt(&receipt_line, "", other_count));
+            }
+            prop_assert!(!has_dst_finished_window_receipt("none", "", win));
+            prop_assert_eq!(
+                classify_nonzero_pass_outcome(WatchPassKind::DstSweep, Some(win), &receipt_line, &single_line),
+                WatchPassOutcome::OracleFailed
+            );
+            prop_assert_eq!(
+                classify_nonzero_pass_outcome(WatchPassKind::DstSweep, Some(win), &receipt_line, ""),
+                WatchPassOutcome::HarnessFailed
+            );
+            prop_assert_eq!(
+                classify_nonzero_pass_outcome(WatchPassKind::DstSweep, Some(win), "", &single_line),
+                WatchPassOutcome::HarnessFailed
+            );
+            prop_assert_eq!(
+                classify_nonzero_pass_outcome(WatchPassKind::DstSweep, None, &receipt_line, &single_line),
+                WatchPassOutcome::HarnessFailed
+            );
+        }
+        prop_assert_eq!(
+            classify_nonzero_pass_outcome(
+                WatchPassKind::DstMutantsProbe,
+                None,
+                "MISSED crates/symbiote-babl/src/lib.rs:1:1: op",
+                ""
+            ),
+            WatchPassOutcome::OracleFailed
+        );
+        prop_assert_eq!(
+            classify_nonzero_pass_outcome(WatchPassKind::DstMutantsProbe, None, "", "err"),
+            WatchPassOutcome::HarnessFailed
+        );
+        prop_assert_eq!(
+            classify_nonzero_pass_outcome(WatchPassKind::StaticVerify, None, "", "err"),
+            WatchPassOutcome::HarnessFailed
+        );
+        prop_assert_eq!(
+            classify_nonzero_pass_outcome(WatchPassKind::DstCovProbe, None, "", "err"),
+            WatchPassOutcome::HarnessFailed
+        );
 
         // End-to-end multi-failure DST sweep via execute_watch_with_ports.
         let scratch = dir.join("scratch");
@@ -1394,13 +1511,19 @@ proptest! {
             r.push_wt_add();
             r.push_ok("verify ok");
             r.push_ok(&format!("{OID_1}\n"));
-            r.push_fail(1, &both_lines);
+            r.steps.push_back(PropStep::Output {
+                exit: ProcessExit::Exited(ExitCode::new(1)),
+                stdout: "dst: all 32 seed-window tracks finished start_seed=0 seeds=25 trials=8 (failed: power_loss)\n".to_owned(),
+                stderr: both_lines,
+                create_wt_dir: false,
+            });
             r.push_ok("");
             r.push_ok("");
             let rep = execute_watch_with_ports(&opts, &mut r, &clock, &temp_id, &drain, &interrupt);
             prop_assert!(rep.is_ok());
             if let Ok(report) = rep {
                 prop_assert_eq!(report.signals_emitted, 3);
+                prop_assert_eq!(report.passes[1].outcome, WatchPassOutcome::OracleFailed);
             }
         }
 
