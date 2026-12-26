@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../support/worker_wait.rs"]
+mod worker_wait;
+
 use core::str::FromStr;
 use std::collections::VecDeque;
 use std::fs;
@@ -5868,23 +5871,15 @@ fn run_app_36_plan(
     opts: &RunPlanOptions,
     delay: std::time::Duration,
 ) -> Result<PlanExecutionOutput, AppError> {
-    execute_plan_with_spawner_and_clock(
-        opts,
-        ThreadedProcessSpawner::new(GitCommittingWorkerRunner {
-            commit_repo: fx.repo.clone(),
-            delay,
-        }),
-        Arc::new(ManualClock::new()),
-        std::thread::sleep,
-        |_| {},
-    )
+    let (spawner, sleep) = worker_wait::tracked_threaded_spawner(GitCommittingWorkerRunner {
+        commit_repo: fx.repo.clone(),
+        delay,
+    });
+    execute_plan_with_spawner_and_clock(opts, spawner, Arc::new(ManualClock::new()), sleep, |_| {})
 }
 
-/// Known flaw: `T-BUG-APP-36-WORKER-WAIT`. Remove `should_panic` with the fix.
-///
 /// On a busy machine the `git` commands of the worker of `app_36` are this slow.
 #[test]
-#[should_panic(expected = "the run stopped while its worker was running")]
 fn app_36_run_waits_for_a_slow_worker() {
     let result = setup_app_36_fixture("slow-worker").and_then(|fx| {
         let opts = app_36_options(&fx)?;
@@ -5896,9 +5891,12 @@ fn app_36_run_waits_for_a_slow_worker() {
     assert!(result.is_some(), "the fixture was not set up");
     assert!(
         !matches!(result, Some(Err(AppError::JobsInDoubt(_)))),
-        "the run stopped while its worker was running"
+        "the run stopped while its worker was running: {result:?}"
     );
-    assert!(matches!(result, Some(Ok(PlanExecutionOutput::Executed(_)))), "the run failed");
+    assert!(
+        matches!(result, Some(Ok(PlanExecutionOutput::Executed(_)))),
+        "the run failed: {result:?}"
+    );
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-36`).
@@ -5908,8 +5906,11 @@ fn app_36_run_plan_records_git_worktree_start_and_end_commits_and_status_detects
         let fx = setup_app_36_fixture("worktree-commits")?;
         let state_dir = StateDirPath::try_new(fx.state_path.to_str()?.to_owned()).ok()?;
         let opts = app_36_options(&fx)?;
-        let out = run_app_36_plan(&fx, &opts, std::time::Duration::ZERO).ok()?;
-        assert!(matches!(out, PlanExecutionOutput::Executed(_)));
+        let out = run_app_36_plan(&fx, &opts, std::time::Duration::ZERO);
+        assert!(
+            matches!(out, Ok(PlanExecutionOutput::Executed(_))),
+            "app_36 plan run failed: {out:?}"
+        );
 
         let end_oid = run_git_checked(&fx.repo, &["rev-parse", "HEAD"])?;
         assert_ne!(fx.start_oid, end_oid);
