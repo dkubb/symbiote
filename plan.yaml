@@ -165,8 +165,12 @@ tasks:
 - id: T-CHANGE-SIM-PROCESS-CHECK-NAMES-STEP
   title: Make the real process check of the simulator say which step failed
   description: 'Maturity: publishable. verify_std_process_runner_lifecycle in crates/symbiote-sim/src/concurrent_adapter_chaos.rs joins about ten steps with real children into one bool and drops every ProcessError. DST seed 3000551 (track continuous_sweep, 4 trials) failed once with StateMismatch { field: "std_process_runner" } on a loaded machine and did not repeat. 115200 later rounds of the same comparisons at a load of 60 to 90 passed, so the cause is unknown. Not proven: kill() gives up after about 230 ms (BOUNDED_REAP_ATTEMPTS), and the check calls it only once. Change the check so that a failure names the step and holds a bounded text of what was seen. Do not make the check weaker. Accept: a unit test shows the step name and the text for a failed step, and the check still passes. If a later DST run fails here again, open a bug task with that text.'
-  status: active
+  status: completed
   assignee: claude-code://primary/1
+  git_branch: dkubb/change/sim-process-check-names-step
+  git_base_revision: 1fdfd2ff55280e0f069e7930bc3a6cefbefa5972
+  git_head_revision: 54ab79a0a5118f3ac87f4fbb25c9b6db3e58d508
+  evidence: HEAD 54ab79a0a5118f3ac87f4fbb25c9b6db3e58d508, macOS (arm64). process_step names the failed step and keeps at most 512 characters of what it saw; one unit test and one property test cover both results. With BOUNDED_REAP_ATTEMPTS set to 0, seed 3000551 fails with step run and the message of the runner. Before the rebase, the fixed and the property suite each had 100 percent coverage on 4 axes. The failure of seed 3000551 was not reproduced in 115200 rounds and its cause is unknown.
 - id: T-CONTEXT
   title: Implement symbiote-context LCP Context join and EffectiveInput with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-context + spec/features/context.feature. Model ContextId, bounded Context<Item>, longest-common-prefix join in declared input-port order with bound enforcement, and content-addressed EffectiveInput key using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
