@@ -295,3 +295,14 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And a window of ten or more seeds in which the sweep fires too few faults fails with the command that replays the whole window
       And a partial, malformed, or out-of-range window stops the run before any seed runs
       And each track that passes records the window that it ran
+
+  Rule: Opening the logs of a Session never damages or replaces a file, whatever fails during the open
+
+    @SIM-31 @DST
+    Scenario: A failed open of the Session logs leaves the directory as it was
+      Given a Session directory where each log is absent, complete, or ends in a torn line
+      When a sync fails, another process replaces a log or the directory, or the caller refuses the open
+      Then the open fails with the error of its cause
+      And every earlier file keeps its bytes, except that the torn end of a line can be gone
+      And no new log or temporary file stays, and a file of another process is not changed
+      And after a fault without a replacement, the same directory opens with exactly its complete lines

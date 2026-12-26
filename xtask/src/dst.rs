@@ -41,6 +41,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "durable_artifact",
     "env_policy",
     "kernel_targeted_fuzz",
+    "log_creation",
     "multi_session",
     "ordered_reports",
     "plan_dag_context",

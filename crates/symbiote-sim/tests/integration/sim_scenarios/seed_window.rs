@@ -5,6 +5,7 @@
 //! With `SYMBIOTE_DST_RECEIPT_DIR` set, each passing track writes a receipt that
 //! states the window it ran, and `cargo xtask dst` refuses a run without them.
 
+use crate::log_creation::run_log_creation_chaos;
 use std::fmt::Debug;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -269,6 +270,7 @@ seed_tracks! {
             FaultProfile::chaos(),
         ))
     };
+    log_creation => |seed, _| check(run_log_creation_chaos(seed));
     kernel_targeted_fuzz => |seed, _| check(run_kernel_targeted_fuzz(seed));
     power_loss => |seed, _| check(run_power_loss_chaos_track(seed));
     durable_artifact => |seed, _| check(run_durable_artifact_and_hostile_fs_track(seed));

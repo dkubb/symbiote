@@ -23,6 +23,9 @@ mod fs_hostile;
 mod gemini_chaos;
 #[path = "sim_scenarios/kernel_fuzz.rs"]
 mod kernel_fuzz;
+#[cfg(all(feature = "file-store", unix))]
+#[path = "sim_scenarios/log_creation.rs"]
+mod log_creation;
 #[cfg(all(feature = "adapters", unix))]
 #[path = "sim_scenarios/runner_contract.rs"]
 mod runner_contract;
