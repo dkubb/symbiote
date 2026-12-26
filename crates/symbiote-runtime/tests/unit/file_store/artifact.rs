@@ -12,9 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use symbiote_kernel::ArtifactDigest;
 
 use super::{
-    ARTIFACTS_DIR_NAME, AdmittedArtifactUsage, ArtifactAdmissionError, FileArtifactStore,
-    PidLiveness, check_artifact_store_admission, parse_artifact_temp_file_name,
-    scan_directory_entries_with, scan_directory_usage, sweep_stale_temp_entries_with,
+    ARTIFACTS_DIR_NAME, AdmittedArtifactUsage, ArtifactAdmissionError, ArtifactPublishAccounting,
+    FileArtifactStore, PidLiveness, TempArtifactPublishOutcome, TempPublishPhase,
+    check_artifact_store_admission, parse_artifact_temp_file_name, scan_directory_entries_with,
+    scan_directory_usage, settle_artifact_publish_accounting, sweep_stale_temp_entries_with,
     sweep_stale_temp_files_with,
 };
 use crate::artifact_store::{ArtifactLookup, ArtifactStore, ArtifactStoreError};
@@ -175,11 +176,11 @@ mod file_artifact_store {
             fs::create_dir_all(&dir.path).ok()?;
             let target = dir.path.join("target-blob");
 
-            // 1. Write/sync failure unlinks temp file and returns Backend.
+            // 1. Write/sync failure unlinks temp file and returns NotPublished.
             let tmp_write = dir.path.join(".tmp-write-fail");
             let file_write =
                 OpenOptions::new().write(true).create_new(true).open(&tmp_write).ok()?;
-            let write_err = FileArtifactStore::publish_temp_artifact_with(
+            let write_outcome = FileArtifactStore::publish_temp_artifact_with(
                 file_write,
                 &tmp_write,
                 &target,
@@ -190,16 +191,17 @@ mod file_artifact_store {
                 &mut |_d| Ok(()),
             );
             assert!(matches!(
-                write_err,
-                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("failed to write temp artifact")
+                write_outcome,
+                TempArtifactPublishOutcome::NotPublished(ArtifactStoreError::Backend(ref msg))
+                    if msg.contains("failed to write temp artifact")
             ));
             assert!(!tmp_write.exists());
 
-            // 2. Rename failure unlinks temp file and returns Backend.
+            // 2. Rename failure unlinks temp file and returns NotPublished.
             let tmp_rename = dir.path.join(".tmp-rename-fail");
             let file_rename =
                 OpenOptions::new().write(true).create_new(true).open(&tmp_rename).ok()?;
-            let rename_err = FileArtifactStore::publish_temp_artifact_with(
+            let rename_outcome = FileArtifactStore::publish_temp_artifact_with(
                 file_rename,
                 &tmp_rename,
                 &target,
@@ -210,15 +212,16 @@ mod file_artifact_store {
                 &mut |_d| Ok(()),
             );
             assert!(matches!(
-                rename_err,
-                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("failed to publish artifact")
+                rename_outcome,
+                TempArtifactPublishOutcome::NotPublished(ArtifactStoreError::Backend(ref msg))
+                    if msg.contains("failed to publish artifact")
             ));
             assert!(!tmp_rename.exists());
 
-            // 3. Directory sync failure propagates Backend error.
+            // 3. Directory sync failure returns PublishedUnsynced.
             let tmp_sync = dir.path.join(".tmp-sync-fail");
             let file_sync = OpenOptions::new().write(true).create_new(true).open(&tmp_sync).ok()?;
-            let sync_err = FileArtifactStore::publish_temp_artifact_with(
+            let sync_outcome = FileArtifactStore::publish_temp_artifact_with(
                 file_sync,
                 &tmp_sync,
                 &target,
@@ -234,9 +237,93 @@ mod file_artifact_store {
                 },
             );
             assert!(matches!(
-                sync_err,
-                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("sync_directory")
+                sync_outcome,
+                TempArtifactPublishOutcome::PublishedUnsynced(ArtifactStoreError::Backend(ref msg))
+                    if msg.contains("sync_directory")
             ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn settle_artifact_publish_accounting_handles_all_three_publish_phases() {
+        use std::collections::BTreeSet;
+        use std::fs::OpenOptions;
+
+        let dir = TempDir::new("publish-accounting");
+        let checked = (|| -> Option<()> {
+            fs::create_dir_all(&dir.path).ok()?;
+            let digest = ArtifactDigest::from_bytes(b"abc").ok()?;
+            let usage = AdmittedArtifactUsage { next_files: 3, next_total_bytes: 13 };
+            let mut files = 2usize;
+            let mut total_bytes = 10u64;
+            let mut synced = BTreeSet::new();
+
+            let not_published = TempArtifactPublishOutcome::NotPublished(
+                ArtifactStoreError::Backend("write failed".to_owned()),
+            )
+            .settle(usage, digest.clone(), &mut files, &mut total_bytes, &mut synced);
+            assert!(not_published.is_err());
+            assert_eq!((files, total_bytes, synced.is_empty()), (2, 10, true));
+
+            let published_unsynced = TempArtifactPublishOutcome::PublishedUnsynced(
+                ArtifactStoreError::Backend("sync_directory failed".to_owned()),
+            )
+            .settle(usage, digest.clone(), &mut files, &mut total_bytes, &mut synced);
+            assert!(published_unsynced.is_err());
+            assert_eq!((files, total_bytes, synced.is_empty()), (3, 13, true));
+
+            let target_ok = dir.path.join("target-blob-ok");
+            let tmp_ok = dir.path.join(".tmp-ok");
+            let file_ok = OpenOptions::new().write(true).create_new(true).open(&tmp_ok).ok()?;
+            let ok_outcome = FileArtifactStore::publish_temp_artifact_with(
+                file_ok,
+                &tmp_ok,
+                &target_ok,
+                &dir.path,
+                b"abc",
+                &mut |_f, _b| Ok(()),
+                &mut |src, dst| fs::rename(src, dst),
+                &mut |_d| Ok(()),
+            );
+            assert_eq!(ok_outcome, TempArtifactPublishOutcome::PublishedSynced);
+            let mut ok_files = 2usize;
+            let mut ok_bytes = 10u64;
+            let settled_ok =
+                ok_outcome.settle(usage, digest.clone(), &mut ok_files, &mut ok_bytes, &mut synced);
+            assert_eq!(settled_ok, Ok(digest.clone()));
+            assert_eq!((ok_files, ok_bytes, synced.contains(&digest)), (3, 13, true));
+
+            assert_eq!(
+                settle_artifact_publish_accounting(2, 10, usage, TempPublishPhase::NotPublished),
+                ArtifactPublishAccounting {
+                    next_files: 2,
+                    next_total_bytes: 10,
+                    record_synced: false,
+                }
+            );
+            assert_eq!(
+                settle_artifact_publish_accounting(
+                    2,
+                    10,
+                    usage,
+                    TempPublishPhase::PublishedUnsynced,
+                ),
+                ArtifactPublishAccounting {
+                    next_files: 3,
+                    next_total_bytes: 13,
+                    record_synced: false,
+                }
+            );
+            assert_eq!(
+                settle_artifact_publish_accounting(2, 10, usage, TempPublishPhase::PublishedSynced),
+                ArtifactPublishAccounting {
+                    next_files: 3,
+                    next_total_bytes: 13,
+                    record_synced: true,
+                }
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -295,6 +382,8 @@ mod file_artifact_store {
             ));
             assert_eq!(fail_calls, 1);
             assert!(store.artifact_path(&expected).is_file());
+            assert_eq!(store.stored_artifacts(), 1);
+            assert_eq!(store.stored_total_bytes(), u64::try_from(payload.len()).ok()?);
 
             // 2. Retrying put hits existing == bytes, MUST still call sync_dir and fail closed.
             let second = store.put_with_sync_dir(payload, &mut |_| {
@@ -309,6 +398,8 @@ mod file_artifact_store {
                 Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("interrupted")
             ));
             assert_eq!(fail_calls, 2);
+            assert_eq!(store.stored_artifacts(), 1);
+            assert_eq!(store.stored_total_bytes(), u64::try_from(payload.len()).ok()?);
 
             // 3. Once sync_dir recovers, retry succeeds and records digest as verified-synced.
             let mut ok_calls = 0usize;
@@ -318,6 +409,8 @@ mod file_artifact_store {
             });
             assert_eq!(third, Ok(expected.clone()));
             assert_eq!(ok_calls, 1);
+            assert_eq!(store.stored_artifacts(), 1);
+            assert_eq!(store.stored_total_bytes(), u64::try_from(payload.len()).ok()?);
 
             // 4. Subsequent dedup hit on the same handle skips redundant directory fsync.
             let fourth = store.put_with_sync_dir(payload, &mut |_| {
@@ -366,10 +459,7 @@ mod file_artifact_store {
     }
 
     /// A blob whose directory sync failed is on disk, so it must count toward the file limit.
-    ///
-    /// Known flaw: `T-BUG-ARTIFACT-LIMIT-AFTER-FAILED-SYNC`. Remove `should_panic` with the fix.
     #[test]
-    #[should_panic(expected = "more blobs than the file limit")]
     fn a_failed_directory_sync_does_not_let_the_store_pass_its_file_limit() {
         let blobs = blobs_after_failed_syncs("file-limit-sync", 1, 100);
         assert!(blobs.is_some(), "set-up failed");
@@ -377,10 +467,7 @@ mod file_artifact_store {
     }
 
     /// The same blob must count toward the limit on total bytes.
-    ///
-    /// Known flaw: `T-BUG-ARTIFACT-LIMIT-AFTER-FAILED-SYNC`. Remove `should_panic` with the fix.
     #[test]
-    #[should_panic(expected = "more bytes than the total limit")]
     fn a_failed_directory_sync_does_not_let_the_store_pass_its_byte_limit() {
         let blobs = blobs_after_failed_syncs("byte-limit-sync", 100, 1);
         assert!(blobs.is_some(), "set-up failed");

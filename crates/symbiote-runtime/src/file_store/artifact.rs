@@ -106,6 +106,67 @@ verin::verus! {
             next_total_bytes: current_total_bytes + payload_bytes,
         })
     }
+
+    /// Closed classification of a single temporary-artifact publication step.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum TempPublishPhase {
+        NotPublished,
+        PublishedUnsynced,
+        PublishedSynced,
+    }
+
+    /// Verified post-publish aggregate counter and durability-cache update.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ArtifactPublishAccounting {
+        pub(crate) next_files: usize,
+        pub(crate) next_total_bytes: u64,
+        pub(crate) record_synced: bool,
+    }
+
+    /// Derive post-publish aggregate counters and durability-cache membership
+    /// from the pre-write usage, verified post-admission usage, and closed
+    /// publish phase.
+    pub(crate) const fn settle_artifact_publish_accounting(
+        current_files: usize,
+        current_total_bytes: u64,
+        admitted: AdmittedArtifactUsage,
+        phase: TempPublishPhase,
+    ) -> (out: ArtifactPublishAccounting)
+        ensures
+            phase == TempPublishPhase::NotPublished ==> (
+                out.next_files == current_files
+                    && out.next_total_bytes == current_total_bytes
+                    && !out.record_synced
+            ),
+            phase == TempPublishPhase::PublishedUnsynced ==> (
+                out.next_files == admitted.next_files
+                    && out.next_total_bytes == admitted.next_total_bytes
+                    && !out.record_synced
+            ),
+            phase == TempPublishPhase::PublishedSynced ==> (
+                out.next_files == admitted.next_files
+                    && out.next_total_bytes == admitted.next_total_bytes
+                    && out.record_synced
+            ),
+    {
+        match phase {
+            TempPublishPhase::NotPublished => ArtifactPublishAccounting {
+                next_files: current_files,
+                next_total_bytes: current_total_bytes,
+                record_synced: false,
+            },
+            TempPublishPhase::PublishedUnsynced => ArtifactPublishAccounting {
+                next_files: admitted.next_files,
+                next_total_bytes: admitted.next_total_bytes,
+                record_synced: false,
+            },
+            TempPublishPhase::PublishedSynced => ArtifactPublishAccounting {
+                next_files: admitted.next_files,
+                next_total_bytes: admitted.next_total_bytes,
+                record_synced: true,
+            },
+        }
+    }
 }
 
 const _: () = assert!(
@@ -121,6 +182,48 @@ const _: () = assert!(
 enum ArtifactStoreAccessMode {
     ReadWrite,
     ReadOnly,
+}
+
+/// Closed outcome of publishing one temporary artifact file into the store directory.
+///
+/// Separates pre-rename failures ([`Self::NotPublished`]) from post-rename directory-sync
+/// failures ([`Self::PublishedUnsynced`]) so callers cannot use `?` to skip aggregate
+/// counter updates after the blob is already on disk.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+enum TempArtifactPublishOutcome {
+    NotPublished(ArtifactStoreError),
+    PublishedUnsynced(ArtifactStoreError),
+    PublishedSynced,
+}
+
+impl TempArtifactPublishOutcome {
+    fn settle(
+        self,
+        usage: AdmittedArtifactUsage,
+        digest: ArtifactDigest,
+        stored_artifacts: &mut usize,
+        stored_total_bytes: &mut u64,
+        synced_digests: &mut BTreeSet<ArtifactDigest>,
+    ) -> Result<ArtifactDigest, ArtifactStoreError> {
+        let (phase, result) = match self {
+            Self::NotPublished(err) => (TempPublishPhase::NotPublished, Err(err)),
+            Self::PublishedUnsynced(err) => (TempPublishPhase::PublishedUnsynced, Err(err)),
+            Self::PublishedSynced => (TempPublishPhase::PublishedSynced, Ok(digest.clone())),
+        };
+        let settled = settle_artifact_publish_accounting(
+            *stored_artifacts,
+            *stored_total_bytes,
+            usage,
+            phase,
+        );
+        *stored_artifacts = settled.next_files;
+        *stored_total_bytes = settled.next_total_bytes;
+        if settled.record_synced {
+            let _ = synced_digests.insert(digest);
+        }
+        result
+    }
 }
 
 /// Durable content-addressed [`ArtifactStore`] storing immutable blobs at
@@ -256,11 +359,11 @@ impl FileArtifactStore<OsTempIdPort> {
         write_fn: &mut dyn FnMut(&mut File, &[u8]) -> io::Result<()>,
         rename_fn: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
         sync_dir_fn: &mut dyn FnMut(&Path) -> Result<(), StoreError>,
-    ) -> Result<(), ArtifactStoreError> {
+    ) -> TempArtifactPublishOutcome {
         if let Err(err) = write_fn(&mut tmp_file, bytes) {
             drop(tmp_file);
             drop(remove_path(tmp_path));
-            return Err(ArtifactStoreError::Backend(format!(
+            return TempArtifactPublishOutcome::NotPublished(ArtifactStoreError::Backend(format!(
                 "failed to write temp artifact `{}`: {err}",
                 tmp_path.display()
             )));
@@ -268,12 +371,17 @@ impl FileArtifactStore<OsTempIdPort> {
         drop(tmp_file);
         if let Err(err) = rename_fn(tmp_path, target) {
             drop(remove_path(tmp_path));
-            return Err(ArtifactStoreError::Backend(format!(
+            return TempArtifactPublishOutcome::NotPublished(ArtifactStoreError::Backend(format!(
                 "failed to publish artifact `{}`: {err}",
                 target.display()
             )));
         }
-        sync_dir_fn(dir).map_err(|err| ArtifactStoreError::Backend(err.to_string()))
+        match sync_dir_fn(dir) {
+            Ok(()) => TempArtifactPublishOutcome::PublishedSynced,
+            Err(err) => TempArtifactPublishOutcome::PublishedUnsynced(ArtifactStoreError::Backend(
+                err.to_string(),
+            )),
+        }
     }
 }
 
@@ -445,11 +553,14 @@ fn put_artifact_dyn(
         &mut |file, data| file.write_all(data).and_then(|()| crate::sync_probe::sync_all(file)),
         &mut |src, dst| fs::rename(src, dst),
         sync_dir_fn,
-    )?;
-    *state.stored_artifacts = usage.next_files;
-    *state.stored_total_bytes = usage.next_total_bytes;
-    let _ = state.synced_digests.insert(digest.clone());
-    Ok(digest)
+    )
+    .settle(
+        usage,
+        digest,
+        state.stored_artifacts,
+        state.stored_total_bytes,
+        state.synced_digests,
+    )
 }
 
 fn get_artifact_dyn(dir: &Path, max_bytes: usize, digest: &ArtifactDigest) -> ArtifactLookup {
