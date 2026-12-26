@@ -954,3 +954,73 @@ fn watch_08_cycle_window_budget_exhaustion_and_mid_exploration_preemption_clean_
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// What two continuous cycles on one commit did.
+struct TwoCycles {
+    /// The Cargo commands and environments of the DST sweeps.
+    sweeps: Vec<(CommandSpec, ChildEnvPolicy)>,
+}
+
+impl TwoCycles {
+    /// The `--start-seed` value of each sweep.
+    fn start_seeds(&self) -> Vec<&str> {
+        self.sweeps
+            .iter()
+            .filter_map(|(spec, _)| {
+                let args = spec.args.as_slice();
+                let flag = args.iter().position(|arg| arg == "--start-seed")?;
+                args.get(flag + 1).map(String::as_str)
+            })
+            .collect()
+    }
+}
+
+/// Run two continuous cycles on one commit. The first sweep returns `first_sweep`, and
+/// every other pass succeeds.
+fn sweep_twice(name: &str, first_sweep: ProcessOutput) -> Option<TwoCycles> {
+    let root = temp_test_dir(name);
+    let repo_dir = root.join("repo");
+    let log_file = root.join("signals.jsonl");
+    drop(init_local_git_repo(&repo_dir)?);
+    let opts = make_continuous_options(
+        &repo_dir,
+        &root.join("scratch"),
+        &log_file,
+        WatchMaxCycles::const_new::<2>(),
+        None,
+        None,
+        None,
+    )?;
+    let clock = Arc::new(ManualClock::new());
+    let drain = ManualDrainWait::new(Arc::clone(&clock));
+    let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::MIN);
+    let mut runner = RealGitStubCargoRunner::new(Arc::clone(&clock));
+    let verify = ProcessOutput::new(ProcessExit::SUCCESS, "", "");
+    runner.cargo_outcomes.extend([Ok(verify), Ok(first_sweep)]);
+    let interrupt = AtomicBool::new(false);
+    let report =
+        execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).ok();
+    drop(fs::remove_dir_all(&root));
+    drop(report?);
+    let mut sweeps = runner.cargo_specs;
+    sweeps.retain(|(spec, _)| spec.args.as_slice().iter().any(|arg| arg == "--start-seed"));
+    (sweeps.len() == 2).then_some(TwoCycles { sweeps })
+}
+
+/// Known flaw: `T-BUG-WATCH-CURSOR-SKIPS-UNRUN-SEEDS`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "seeds 0..10 never ran, but the next sweep does not start at 0")]
+fn a_sweep_that_does_not_build_keeps_its_seed_window() {
+    let failure = ProcessOutput::new(
+        ProcessExit::Exited(ExitCode::new(1)),
+        "",
+        "error: could not compile `symbiote-sim` (lib) due to 1 previous error",
+    );
+    let cycles = sweep_twice("cursor", failure);
+    assert!(cycles.is_some(), "the two watch cycles did not complete");
+    assert_eq!(
+        cycles.as_ref().map(TwoCycles::start_seeds),
+        Some(vec!["0", "0"]),
+        "seeds 0..10 never ran, but the next sweep does not start at 0"
+    );
+}
