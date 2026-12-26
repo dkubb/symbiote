@@ -927,3 +927,97 @@ mod apply_human_ruling {
         Ok(())
     }
 }
+
+/// What a ruling does at once must be what a replay of the log gives later.
+mod preference_changes {
+    use symbiote_babl::resolve_preference_states;
+
+    use super::*;
+
+    const WEAK: &str = "pref:weak";
+    const STRONG: &str = "pref:strong";
+
+    fn rules() -> Result<Vec<PreferenceRule>, String> {
+        let rule = |id, layer| make_pref(id, WorkStratum::L2, layer, "topic:t", &[], &[]);
+        Ok(vec![rule(STRONG, PreventionLayer::TypeShape)?, rule(WEAK, PreventionLayer::Guidance)?])
+    }
+
+    fn observe(log: &mut SignalLog, seq: u64, witness: Option<ReproWitness>) -> Result<(), String> {
+        let event = obs_event(
+            SignalSource::DstMutants,
+            WorkStratum::L2,
+            &["symbiote-babl"],
+            &[],
+            "seen",
+            None,
+            witness,
+        )?;
+        log.admit(ev_id(1, seq)?, event).map(drop).map_err(|e| format!("{e:?}"))
+    }
+
+    /// The states of the weak rule: at once after the ruling, and after a replay of the log.
+    fn rule_on_weak(
+        verdict: HumanVerdict,
+        text: &str,
+        supersedes: bool,
+    ) -> Result<[PreferenceStatus; 2], String> {
+        let mut log = SignalLog::with_defaults();
+        observe(&mut log, 1, None)?;
+        // An observation must be proposed before it can be accepted.
+        let request = |seq, verdict, text| -> Result<RulingRequest, String> {
+            Ok(RulingRequest {
+                event_id: ev_id(9, seq)?,
+                target_event: ev_id(1, 1)?,
+                verdict,
+                commit_oid: oid()?,
+                rationale: rationale(text)?,
+                trade_off: None,
+                supersedes_rule: None,
+                retirement_gate: None,
+            })
+        };
+        let mut live = rules()?;
+        apply_human_ruling(&mut log, &mut live, request(1, HumanVerdict::Deferred, "later")?)
+            .map(drop)
+            .map_err(|e| format!("{e:?}"))?;
+        let mut ruling = request(2, verdict, text)?;
+        if supersedes {
+            ruling.supersedes_rule = Some(rule_id(WEAK)?);
+        }
+        apply_human_ruling(&mut log, &mut live, ruling).map(drop).map_err(|e| format!("{e:?}"))?;
+        Ok([live[1].status, resolve_preference_states(&rules()?, &log)[1].status])
+    }
+
+    #[test]
+    fn an_accepted_ruling_supersedes_a_rule_now_and_after_a_replay() {
+        let superseded = Ok([PreferenceStatus::Superseded; 2]);
+        assert_eq!(rule_on_weak(HumanVerdict::Accepted, "short", true), superseded);
+    }
+
+    /// Known flaw: `T-BUG-BABL-RULE-CHANGE-KEPT-IN-TEXT`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "a rule change must survive a replay")]
+    fn a_ruling_with_a_long_rationale_keeps_its_rule_change() {
+        let states = rule_on_weak(HumanVerdict::Accepted, &"x".repeat(4096), true);
+        assert!(states.is_ok(), "the ruling must be recorded: {states:?}");
+        assert_eq!(
+            states,
+            Ok([PreferenceStatus::Superseded; 2]),
+            "a rule change must survive a replay"
+        );
+    }
+
+    /// Known flaw: `T-BUG-BABL-RULE-CHANGE-KEPT-IN-TEXT`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "the text of a rationale changes no rule")]
+    fn a_rationale_that_quotes_a_marker_changes_no_rule() {
+        let text = "This does not undo [retires=pref:weak].";
+        let states = rule_on_weak(HumanVerdict::Accepted, text, false);
+        assert!(states.is_ok(), "the ruling must be recorded: {states:?}");
+        assert_eq!(
+            states,
+            Ok([PreferenceStatus::Active; 2]),
+            "the text of a rationale changes no rule"
+        );
+    }
+}
