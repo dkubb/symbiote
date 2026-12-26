@@ -1,0 +1,27 @@
+{
+  "format_version": 1,
+  "source": "static_verify",
+  "stratum": "L3",
+  "status": "proposed",
+  "commit_oid": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+  "affected_crates": ["symbiote-babl"],
+  "linked_tags": ["@BABL-04"],
+  "causal_parents": [
+    { "producer": 1, "seq": 1 }
+  ],
+  "body": {
+    "kind": "proposal",
+    "rule_id": "babl:tighten-type-shape",
+    "target_layer": "type_shape",
+    "supersedes_layer": "guidance",
+    "summary": "Replace prose check with compile-time closed enum",
+    "rationale": "Compile-time closed enums remove the invalid state completely.",
+    "witness": {
+      "witness_kind": "historical_backtest",
+      "fix_commit": "abcdef0123456789abcdef0123456789abcdef01",
+      "pre_fix_caught": true,
+      "post_fix_false_positives": 0,
+      "detector_rule": "babl:tighten-type-shape"
+    }
+  }
+}

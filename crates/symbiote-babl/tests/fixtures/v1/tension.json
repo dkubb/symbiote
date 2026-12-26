@@ -1,0 +1,17 @@
+{
+  "format_version": 1,
+  "source": "cross_review",
+  "stratum": "L4",
+  "status": "contested",
+  "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+  "affected_crates": [],
+  "linked_tags": ["@BABL-04"],
+  "causal_parents": [],
+  "body": {
+    "kind": "preference_tension",
+    "first_rule": "pref:zero-nightly-abi",
+    "second_rule": "pref:type-resolved-autofix",
+    "stratum": "L4",
+    "context": "Foreign pack recommends dylint while local policy keeps dylint retired."
+  }
+}

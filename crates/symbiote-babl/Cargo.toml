@@ -16,16 +16,18 @@ verify = true
 
 [features]
 default  = ["serde"]
-verus    = ["verin/verus", "dep:vstd"]
-serde    = ["verin/serde", "dep:serde"]
-proptest = ["verin/proptest", "dep:proptest"]
+verus    = ["verin/verus", "symbiote-event-log/verus", "symbiote-kernel/verus", "dep:vstd"]
+serde    = ["verin/serde", "symbiote-event-log/serde", "symbiote-kernel/serde", "dep:serde"]
+proptest = ["verin/proptest", "symbiote-event-log/proptest", "symbiote-kernel/proptest", "dep:proptest"]
 
 [dependencies]
-proptest  = { version = "1.6", default-features = false, features = ["std"], optional = true }
-serde     = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
-thiserror = { workspace = true }
-verin     = { workspace = true }
-vstd      = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+proptest           = { version = "1.6", default-features = false, features = ["std"], optional = true }
+serde              = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
+symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
+symbiote-kernel    = { path = "../symbiote-kernel", default-features = false }
+thiserror          = { workspace = true }
+verin              = { workspace = true }
+vstd               = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 proptest   = { version = "1.6", default-features = false, features = ["std"] }

@@ -1,0 +1,25 @@
+{
+  "format_version": 1,
+  "source": "human_ruling",
+  "stratum": "L4",
+  "status": "accepted",
+  "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+  "affected_crates": ["symbiote-babl"],
+  "linked_tags": ["@BABL-06"],
+  "causal_parents": [
+    { "producer": 1, "seq": 2 }
+  ],
+  "body": {
+    "kind": "human_ruling",
+    "target_event": { "producer": 1, "seq": 2 },
+    "verdict": "accepted",
+    "rationale": "Keep dylint retired and encode durable rules in native Rust.",
+    "trade_off": {
+      "winning_rule": "pref:zero-nightly-abi",
+      "yielding_rule": "pref:type-resolved-autofix",
+      "stratum": "L4",
+      "why": "Stable Clippy and xtask verify avoid rustc_private ABI churn.",
+      "context": "Evaluated when closing T-Q-REOPEN-DYLINT-FOR-TYPED-AUTOLINTS."
+    }
+  }
+}

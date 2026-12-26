@@ -493,6 +493,8 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "symbiote-event-log",
+ "symbiote-kernel",
  "thiserror",
  "verin",
  "vstd",

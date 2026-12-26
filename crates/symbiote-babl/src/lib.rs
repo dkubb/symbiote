@@ -1,7 +1,8 @@
 //! Pure Sans-I/O causal signal, claim-lifecycle, and trade-off schema for Symbiote.
 //!
 //! This Tier 2 crate defines `verin`-bounded, Verus-verified closed sets,
-//! bounded domain identifiers, and claim-lifecycle transition laws over
+//! bounded domain identifiers, typed `SignalEvent` payloads, repro witnesses,
+//! trade-off case studies, and causal `SignalLog` admission over
 //! `symbiote-event-log` and `symbiote-kernel`.
 
 #![no_std]
@@ -10,6 +11,8 @@
 extern crate alloc;
 
 mod domain;
+mod event;
+mod log;
 mod proofs;
 
 pub use crate::domain::{
@@ -19,7 +22,15 @@ pub use crate::domain::{
     RequirementTagDigits, RequirementTagError, RequirementTagPrefix, RuleId, SignalSource,
     SignalSummary, UnsupportedFormatVersion, WorkStratum,
 };
+pub use crate::event::{
+    AffectedCrates, BoundedListError, BoundedUniqueList, CausalParents, HumanRulingPayload,
+    LinkedTags, ObservationPayload, PreferenceTension, PreferenceTensionError, ProposalPayload,
+    ProposalPayloadError, ReproWitness, SignalBody, SignalBodyKind, SignalEvent, SignalEventError,
+    SignalEventParams, TradeOffCaseStudy, TradeOffCaseStudyError,
+};
+pub use crate::log::{SignalAdmissionError, SignalLog};
 pub use crate::proofs::{
-    check_claim_transition, check_format_version_wire, check_human_verdict_status,
-    check_layer_supersedes, check_source_allows_status,
+    check_body_status_compatible, check_claim_transition, check_clean_backtest_catch,
+    check_format_version_wire, check_human_verdict_status, check_layer_supersedes,
+    check_source_allows_status,
 };

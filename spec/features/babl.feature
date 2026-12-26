@@ -30,3 +30,50 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Then WorkStratum ranks strictly decrease from L4 (4) to L1 (1)
       And PreventionLayer strength ranks strictly decrease from TypeShape (5) to Guidance (1)
       And PreventionLayer supersession succeeds iff the proposed layer is at least as strong as the older layer
+
+  Rule: SignalEvent enforces cross-field compatibility, distinct tension rules, and causal parent linkage
+
+    @BABL-04
+    Scenario: SignalEvent rejects unauthorized sources, incompatible bodies, self-tensions, and unparented rulings
+      Given Observation, Proposal, PreferenceTension, and HumanRuling payloads linking GitOid, AffectedCrates, LinkedTags, and CausalParents
+      When SignalEvent construction validates cross-field invariants
+      Then automated sources attempting Accepted fail with UnauthorizedSourceStatus
+      And mismatched body and ClaimStatus combinations fail with IncompatibleBodyStatus
+      And PreferenceTension and TradeOffCaseStudy reject identical competing rules
+      And ProposalPayload rejects superseding a strictly stronger PreventionLayer
+      And HumanRuling fails closed when source is not HumanRuling or target_event is absent from causal_parents
+
+  Rule: ReproWitness captures typed DST, mutant, historical backtest, and artifact evidence
+
+    @BABL-05
+    Scenario: ReproWitness preserves DST seed, surviving mutant, backtest clean-catch, and ArtifactDigest semantics
+      Given DstSeed, SurvivingMutant, HistoricalBacktest, and ArtifactEvidence witnesses
+      When clean-catch classification and JSON round-trip validation execute
+      Then HistoricalBacktest reports clean catch iff pre_fix_caught is true and post_fix_false_positives is zero
+      And every witness variant preserves its typed GitOid, RequirementTag, CrateName, MutantSpec, and ArtifactDigest fields across serialization
+
+  Rule: SignalLog enforces EventLog causal closure and ClaimStatus transition laws
+
+    @BABL-06
+    Scenario: SignalLog admits valid causal chains and refuses missing parents or illegal lifecycle transitions
+      Given a SignalLog backed by EventLog admitting Observed, Proposed, Contested, and HumanRuling SignalEvents
+      When causal admission and query filters execute
+      Then valid causal chains advance CausalDepth deterministically and expose crate, RequirementTag, PreferenceTension, and TradeOffCaseStudy queries
+      And missing causal parents fail closed with a missing-cause refusal
+      And HumanRuling transitions violating ClaimStatus lifecycle laws fail closed with a domain-rejected refusal
+
+  Rule: Wire compatibility enforces explicit FormatVersion discrimination across golden V1 fixtures
+
+    @BABL-07
+    Scenario: Golden V1 JSON fixtures decode cleanly and round-trip with identical SignalEvent values
+      Given checked-in V1 golden JSON fixtures for observation, proposal, preference_tension, and human_ruling payloads
+      When serde_json decodes and re-encodes each golden fixture
+      Then every fixture decodes with FormatVersion V1 and round-trips to an identical SignalEvent
+
+  Rule: Tampered wire payloads fail closed without bypassing FormatVersion or domain invariants
+
+    @BABL-08
+    Scenario: Tampered JSON payloads with unsupported FormatVersion or invariant violations fail closed
+      Given JSON payloads with omitted format_version, format_version 0, format_version 2, duplicate affected_crates, identical PreferenceTension rules, unparented HumanRuling targets, or unknown fields
+      When serde_json decodes each tampered payload into SignalEvent
+      Then every tampered payload fails closed without constructing a SignalEvent

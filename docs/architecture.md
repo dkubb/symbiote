@@ -73,6 +73,8 @@ flowchart TB
   end
 
   atlas --> petri
+  babl --> elog
+  babl --> kernel
   kernel --> petri
   kernel --> elog
   kernel --> ctx
@@ -207,8 +209,11 @@ exceptions:
     and trade-off domain schema (`FormatVersion`, `WorkStratum`, `ClaimStatus`,
     `PreventionLayer`, `SignalSource`, `HumanVerdict`, `GitOid`,
     `RequirementTag`, `CrateName`, `RuleId`, `SignalSummary`, `RationaleText`,
-    `MutantSpec`, and Verus-verified lifecycle, ladder-ordering, and
-    producer-authorization laws).
+    `MutantSpec`, `BoundedUniqueList`, `ReproWitness`, `PreferenceTension`,
+    `TradeOffCaseStudy`, `SignalBody`, `SignalEvent`, `SignalLog`, and
+    Verus-verified lifecycle, ladder-ordering, compatibility, and
+    producer-authorization laws). Depends only on `symbiote-event-log` and
+    `symbiote-kernel`.
 - **`symbiote-plan`:** Pure `#![no_std]` `dag-chart` `plan.yaml` parser,
     acyclic `TaskGraph` validator, `PlanFilter` selector, and `WorkflowNet`
     compiler emitting a `CompiledPlan` with deterministic `CapabilityId`-to-

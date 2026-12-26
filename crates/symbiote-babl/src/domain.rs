@@ -531,7 +531,7 @@ verin::verus! {
                 (self == ClaimStatus::Observed && next == ClaimStatus::Accepted) ==> !res,
                 (self == next) ==> !res,
         {
-            crate::proofs::check_claim_transition(self, next)
+            crate::proofs::verified_claim_transition(self, next)
         }
     }
 
@@ -594,7 +594,7 @@ verin::verus! {
             ensures
                 res == self.spec_can_supersede(older),
         {
-            crate::proofs::check_layer_supersedes(self, older)
+            crate::proofs::verified_layer_supersedes(self, older)
         }
     }
 
@@ -634,7 +634,7 @@ verin::verus! {
                 res == crate::proofs::spec_source_allows_status(self, target),
                 (self.spec_is_automated() && target.spec_requires_human_ruling()) ==> !res,
         {
-            crate::proofs::check_source_allows_status(self, target)
+            crate::proofs::verified_source_allows_status(self, target)
         }
     }
 
@@ -655,7 +655,7 @@ verin::verus! {
                 (self == HumanVerdict::Contested) ==> (res == ClaimStatus::Contested),
                 (self == HumanVerdict::Deferred) ==> (res == ClaimStatus::Proposed),
         {
-            crate::proofs::check_human_verdict_status(self)
+            crate::proofs::verified_human_verdict_status(self)
         }
 
         /// Return `true` iff this verdict decisively resolves the claim (`Accepted`, `Modified`, or `Rejected`).

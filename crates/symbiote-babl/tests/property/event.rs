@@ -1,0 +1,450 @@
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use proptest::prelude::*;
+use symbiote_event_log::{CausalRecord as _, EventId};
+use symbiote_kernel::ArtifactDigest;
+
+use super::{
+    AffectedCrates, BoundedListError, BoundedUniqueList, CausalParents, HumanRulingPayload,
+    LinkedTags, ObservationPayload, PreferenceTension, PreferenceTensionError, ProposalPayload,
+    ProposalPayloadError, ReproWitness, SignalBody, SignalBodyKind, SignalEvent, SignalEventError,
+    SignalEventParams, TradeOffCaseStudy, TradeOffCaseStudyError,
+};
+use crate::domain::{
+    ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MutantSpec, PreventionLayer,
+    RationaleText, RequirementTag, RuleId, SignalSource, SignalSummary, UnsupportedFormatVersion,
+    WorkStratum,
+};
+
+fn ev_id(producer: u16, seq: u64) -> Result<EventId, TestCaseError> {
+    EventId::try_new(producer, seq).map_err(|e| TestCaseError::fail(format!("{e:?}")))
+}
+
+proptest! {
+    #[test]
+    fn bounded_unique_list_accepts_unique_within_cap_and_rejects_overflow_or_dups(
+        xs in prop::collection::vec(0u8..20, 0..=4),
+    ) {
+        let empty = BoundedUniqueList::<u8, 3>::default();
+        prop_assert!(empty.is_empty());
+        prop_assert_eq!(empty.len(), 0);
+        prop_assert!(empty.as_slice().is_empty());
+
+        let has_dup = xs.iter().enumerate().any(|(i, x)| xs[..i].contains(x));
+        let res = BoundedUniqueList::<u8, 3>::try_new(xs.clone());
+        if xs.len() > 3 {
+            prop_assert_eq!(
+                res,
+                Err(BoundedListError::TooManyElements { found: xs.len(), max: 3 })
+            );
+        } else if has_dup {
+            let is_dup = matches!(res, Err(BoundedListError::DuplicateElement { .. }));
+            prop_assert!(is_dup);
+        } else {
+            prop_assert!(res.is_ok());
+            if let Ok(list) = res {
+                prop_assert_eq!(list.len(), xs.len());
+                prop_assert_eq!(list.is_empty(), xs.is_empty());
+                prop_assert_eq!(list.as_slice(), xs.as_slice());
+                for x in &xs {
+                    prop_assert!(list.contains(x));
+                }
+                #[cfg(feature = "serde")]
+                {
+                    let json = serde_json::to_string(&list);
+                    prop_assert!(json.is_ok());
+                    if let Ok(raw) = json {
+                        prop_assert_eq!(
+                            serde_json::from_str::<BoundedUniqueList<u8, 3>>(&raw).ok(),
+                            Some(list)
+                        );
+                    }
+                    prop_assert!(serde_json::from_str::<BoundedUniqueList<u8, 3>>("[1,1]").is_err());
+                    prop_assert!(serde_json::from_str::<BoundedUniqueList<u8, 3>>("42").is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn witnesses_tensions_trade_offs_and_proposals_enforce_distinctness_and_ladder_laws(
+        seed in any::<u64>(),
+        pre_caught in any::<bool>(),
+        post_fps in 0u32..4,
+        stratum in prop::sample::select(WorkStratum::members()),
+        target_layer in prop::sample::select(PreventionLayer::members()),
+        older_layer in prop::sample::select(PreventionLayer::members()),
+        a_tag in "[a-z]{2,6}",
+        b_tag in "[a-z]{2,6}",
+    ) {
+        let oid = GitOid::try_new("0123456789abcdef".repeat(4));
+        let tag = RequirementTag::parse("@BABL-05");
+        let cname = CrateName::try_new(String::from("symbiote-babl"));
+        let digest = ArtifactDigest::try_new(format!("sha256:{}", "b".repeat(64)));
+        let mutant = MutantSpec::try_new(String::from("src/lib.rs:1:1 mut"));
+        let r_a = RuleId::try_new(format!("ra:{a_tag}"));
+        let r_b = RuleId::try_new(format!("rb:{b_tag}"));
+        let summary = SignalSummary::try_new(String::from("prop summary"));
+        let why = RationaleText::try_new(String::from("prop why"));
+        let ctx = RationaleText::try_new(String::from("prop ctx"));
+
+        if let (
+            Ok(oid),
+            Ok(tag),
+            Ok(cname),
+            Ok(digest),
+            Ok(mutant),
+            Ok(r_a),
+            Ok(r_b),
+            Ok(summary),
+            Ok(why),
+            Ok(ctx),
+        ) = (oid, tag, cname, digest, mutant, r_a, r_b, summary, why, ctx)
+        {
+            let w_dst = ReproWitness::DstSeed { seed, scenario: tag, artifact_digest: Some(digest.clone()) };
+            let w_mut = ReproWitness::SurvivingMutant { mutant, target_crate: cname, artifact_digest: None };
+            let w_art = ReproWitness::ArtifactEvidence { digest };
+            let w_bt = ReproWitness::HistoricalBacktest {
+                fix_commit: oid,
+                pre_fix_caught: pre_caught,
+                post_fix_false_positives: post_fps,
+                detector_rule: r_a.clone(),
+            };
+            prop_assert!(!w_dst.is_clean_backtest_catch());
+            prop_assert!(!w_mut.is_clean_backtest_catch());
+            prop_assert!(!w_art.is_clean_backtest_catch());
+            prop_assert_eq!(w_bt.is_clean_backtest_catch(), pre_caught && post_fps == 0);
+
+            // PreferenceTension rejects identical rules and round-trips distinct rules
+            prop_assert_eq!(
+                PreferenceTension::try_new(r_a.clone(), r_a.clone(), stratum, ctx.clone()),
+                Err(PreferenceTensionError::IdenticalRules)
+            );
+            let ten = PreferenceTension::try_new(r_a.clone(), r_b.clone(), stratum, ctx.clone());
+            prop_assert!(ten.is_ok());
+            if let Ok(t) = ten {
+                prop_assert_eq!(t.first_rule(), &r_a);
+                prop_assert_eq!(t.second_rule(), &r_b);
+                prop_assert_eq!(t.stratum(), stratum);
+                prop_assert_eq!(t.context(), &ctx);
+                #[cfg(feature = "serde")]
+                {
+                    let enc = serde_json::to_string(&t);
+                    prop_assert!(enc.is_ok());
+                    if let Ok(raw) = enc {
+                        prop_assert_eq!(serde_json::from_str::<PreferenceTension>(&raw).ok(), Some(t));
+                    }
+                    let dup = r#"{"first_rule":"same","second_rule":"same","stratum":"L4","context":"c"}"#;
+                    prop_assert!(serde_json::from_str::<PreferenceTension>(dup).is_err());
+                }
+            }
+
+            // TradeOffCaseStudy rejects identical rules and round-trips distinct rules
+            prop_assert_eq!(
+                TradeOffCaseStudy::try_new(r_a.clone(), r_a.clone(), stratum, why.clone(), ctx.clone()),
+                Err(TradeOffCaseStudyError::IdenticalRules)
+            );
+            let st = TradeOffCaseStudy::try_new(r_a.clone(), r_b.clone(), stratum, why.clone(), ctx.clone());
+            prop_assert!(st.is_ok());
+            if let Ok(s) = st {
+                prop_assert_eq!(s.winning_rule(), &r_a);
+                prop_assert_eq!(s.yielding_rule(), &r_b);
+                prop_assert_eq!(s.stratum(), stratum);
+                prop_assert_eq!(s.why(), &why);
+                prop_assert_eq!(s.context(), &ctx);
+                #[cfg(feature = "serde")]
+                {
+                    let enc = serde_json::to_string(&s);
+                    prop_assert!(enc.is_ok());
+                    if let Ok(raw) = enc {
+                        prop_assert_eq!(serde_json::from_str::<TradeOffCaseStudy>(&raw).ok(), Some(s));
+                    }
+                    let dup = r#"{"winning_rule":"same","yielding_rule":"same","stratum":"L4","why":"w","context":"c"}"#;
+                    prop_assert!(serde_json::from_str::<TradeOffCaseStudy>(dup).is_err());
+                }
+            }
+
+            // ProposalPayload enforces non-regressing prevention-layer supersession
+            let prop_res = ProposalPayload::try_new(
+                r_a.clone(),
+                target_layer,
+                Some(older_layer),
+                summary.clone(),
+                why.clone(),
+                Some(w_bt.clone()),
+            );
+            if target_layer.can_supersede(older_layer) {
+                prop_assert!(prop_res.is_ok());
+                if let Ok(p) = prop_res {
+                    prop_assert_eq!(p.rule_id(), &r_a);
+                    prop_assert_eq!(p.target_layer(), target_layer);
+                    prop_assert_eq!(p.supersedes_layer(), Some(older_layer));
+                    prop_assert_eq!(p.summary(), &summary);
+                    prop_assert_eq!(p.rationale(), &why);
+                    prop_assert_eq!(p.witness(), Some(&w_bt));
+                    #[cfg(feature = "serde")]
+                    {
+                        let enc = serde_json::to_string(&p);
+                        prop_assert!(enc.is_ok());
+                        if let Ok(raw) = enc {
+                            prop_assert_eq!(serde_json::from_str::<ProposalPayload>(&raw).ok(), Some(p));
+                        }
+                    }
+                }
+            } else {
+                prop_assert_eq!(
+                    prop_res,
+                    Err(ProposalPayloadError::RegressesPreventionLayer {
+                        target: target_layer,
+                        older: older_layer,
+                    })
+                );
+            }
+            #[cfg(feature = "serde")]
+            {
+                let reg = r#"{"rule_id":"r:1","target_layer":"guidance","supersedes_layer":"type_shape","summary":"s","rationale":"r"}"#;
+                prop_assert!(serde_json::from_str::<ProposalPayload>(reg).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn signal_event_cross_field_validation_and_wire_format_version_enforced(
+        verdict in prop::sample::select(HumanVerdict::members()),
+        stratum in prop::sample::select(WorkStratum::members()),
+        bad_ver in prop_oneof![Just(0u8), 2u8..=u8::MAX],
+    ) {
+        for &kind in SignalBodyKind::members() {
+            prop_assert_eq!(SignalBodyKind::parse(kind.as_str()), Ok(kind));
+        }
+
+        let oid = GitOid::try_new("a".repeat(40));
+        let cname = CrateName::try_new(String::from("symbiote-babl"));
+        let tag = RequirementTag::parse("@BABL-04");
+        let r1 = RuleId::try_new(String::from("r:one"));
+        let r2 = RuleId::try_new(String::from("r:two"));
+        let summary = SignalSummary::try_new(String::from("sum"));
+        let rationale = RationaleText::try_new(String::from("rat"));
+        let parent = ev_id(1, 1)?;
+
+        if let (Ok(oid), Ok(cname), Ok(tag), Ok(r1), Ok(r2), Ok(summary), Ok(rationale)) =
+            (oid, cname, tag, r1, r2, summary, rationale)
+        {
+            let crates = AffectedCrates::try_new(vec![cname]).ok().unwrap_or_default();
+            let tags = LinkedTags::try_new(vec![tag]).ok().unwrap_or_default();
+            let parents = CausalParents::try_new(vec![parent]).ok().unwrap_or_default();
+
+            // 1) Valid observation + unauthorized status + incompatible body
+            let obs_body = SignalBody::Observation(ObservationPayload {
+                summary: summary.clone(),
+                target_layer: None,
+                witness: None,
+            });
+            prop_assert_eq!(obs_body.kind(), SignalBodyKind::Observation);
+            prop_assert_eq!(obs_body.human_verdict(), None);
+            let obs_ok = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::DstSweep,
+                stratum,
+                status: ClaimStatus::Observed,
+                commit_oid: oid.clone(),
+                affected_crates: crates.clone(),
+                linked_tags: tags.clone(),
+                causal_parents: CausalParents::empty(),
+                body: obs_body.clone(),
+            });
+            prop_assert!(obs_ok.is_ok());
+            if let Ok(ev) = obs_ok {
+                prop_assert_eq!(ev.format_version(), FormatVersion::V1);
+                prop_assert_eq!(ev.source(), SignalSource::DstSweep);
+                prop_assert_eq!(ev.stratum(), stratum);
+                prop_assert_eq!(ev.status(), ClaimStatus::Observed);
+                prop_assert_eq!(ev.commit_oid(), &oid);
+                prop_assert_eq!(ev.affected_crates(), &crates);
+                prop_assert_eq!(ev.linked_tags(), &tags);
+                prop_assert!(ev.causal_parents().is_empty());
+                prop_assert!(ev.causes().is_empty());
+                prop_assert_eq!(ev.body(), &obs_body);
+            }
+
+            prop_assert_eq!(
+                SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::DstSweep,
+                    stratum,
+                    status: ClaimStatus::Accepted,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: obs_body.clone(),
+                }),
+                Err(SignalEventError::UnauthorizedSourceStatus {
+                    signal_source: SignalSource::DstSweep,
+                    status: ClaimStatus::Accepted,
+                })
+            );
+            prop_assert_eq!(
+                SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::DstSweep,
+                    stratum,
+                    status: ClaimStatus::Proposed,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: obs_body,
+                }),
+                Err(SignalEventError::IncompatibleBodyStatus {
+                    body: SignalBodyKind::Observation,
+                    status: ClaimStatus::Proposed,
+                })
+            );
+
+            // 2) Proposal body
+            if let Ok(prop_payload) = ProposalPayload::try_new(
+                r1.clone(),
+                PreventionLayer::TypeShape,
+                None,
+                summary,
+                rationale.clone(),
+                None,
+            ) {
+                let prop_body = SignalBody::Proposal(prop_payload);
+                prop_assert_eq!(prop_body.kind(), SignalBodyKind::Proposal);
+                prop_assert_eq!(prop_body.human_verdict(), None);
+                let prop_ok = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::StaticVerify,
+                    stratum,
+                    status: ClaimStatus::Proposed,
+                    commit_oid: oid.clone(),
+                    affected_crates: crates,
+                    linked_tags: tags,
+                    causal_parents: parents.clone(),
+                    body: prop_body,
+                })
+                .is_ok();
+                prop_assert!(prop_ok);
+            }
+
+            // 3) PreferenceTension matching vs mismatched stratum
+            let other_stratum = if stratum == WorkStratum::L4 { WorkStratum::L1 } else { WorkStratum::L4 };
+            if let Ok(tension) = PreferenceTension::try_new(r1, r2, stratum, rationale.clone()) {
+                let t_body = SignalBody::PreferenceTension(tension);
+                prop_assert_eq!(t_body.kind(), SignalBodyKind::PreferenceTension);
+                prop_assert_eq!(t_body.human_verdict(), None);
+                prop_assert_eq!(
+                    SignalEvent::try_new(SignalEventParams {
+                        format_version: FormatVersion::V1,
+                        source: SignalSource::CrossReview,
+                        stratum: other_stratum,
+                        status: ClaimStatus::Contested,
+                        commit_oid: oid.clone(),
+                        affected_crates: AffectedCrates::empty(),
+                        linked_tags: LinkedTags::empty(),
+                        causal_parents: CausalParents::empty(),
+                        body: t_body.clone(),
+                    }),
+                    Err(SignalEventError::TensionStratumMismatch {
+                        signal_stratum: other_stratum,
+                        body_stratum: stratum,
+                    })
+                );
+                let ten_ok = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::CrossReview,
+                    stratum,
+                    status: ClaimStatus::Contested,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: t_body,
+                })
+                .is_ok();
+                prop_assert!(ten_ok);
+            }
+
+            // 4) HumanRuling: non-human source rejected, missing parent rejected, valid round-trips & rejects bad format_version
+            let r_body = SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: parent,
+                verdict,
+                rationale: rationale.clone(),
+                trade_off: None,
+            });
+            prop_assert_eq!(r_body.kind(), SignalBodyKind::HumanRuling);
+            prop_assert_eq!(r_body.human_verdict(), Some(verdict));
+
+            let defer_body = SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: parent,
+                verdict: HumanVerdict::Deferred,
+                rationale,
+                trade_off: None,
+            });
+            prop_assert_eq!(
+                SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::StaticVerify,
+                    stratum,
+                    status: ClaimStatus::Proposed,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: parents.clone(),
+                    body: defer_body,
+                }),
+                Err(SignalEventError::HumanRulingRequiresHumanSource {
+                    found: SignalSource::StaticVerify,
+                })
+            );
+
+            prop_assert_eq!(
+                SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::HumanRuling,
+                    stratum,
+                    status: verdict.resulting_claim_status(),
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: r_body.clone(),
+                }),
+                Err(SignalEventError::MissingRulingParent { target_event: parent })
+            );
+
+            let valid_ruling = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::HumanRuling,
+                stratum,
+                status: verdict.resulting_claim_status(),
+                commit_oid: oid,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: parents,
+                body: r_body,
+            });
+            prop_assert!(valid_ruling.is_ok());
+            #[cfg(feature = "serde")]
+            if let Ok(ev) = valid_ruling {
+                let encoded = serde_json::to_string(&ev);
+                prop_assert!(encoded.is_ok());
+                if let Ok(raw) = encoded {
+                    prop_assert_eq!(serde_json::from_str::<SignalEvent>(&raw).ok(), Some(ev));
+                    let bad_ver_field = format!("\"format_version\":{bad_ver}");
+                    let tampered = raw.replacen("\"format_version\":1", &bad_ver_field, 1);
+                    prop_assert!(serde_json::from_str::<SignalEvent>(&tampered).is_err());
+                }
+            }
+            let err_from: SignalEventError = UnsupportedFormatVersion { found: bad_ver }.into();
+            prop_assert!(matches!(err_from, SignalEventError::UnsupportedFormatVersion(_)));
+            let empty_ids: Vec<EventId> = Vec::new();
+            prop_assert!(CausalParents::try_new(empty_ids).is_ok());
+        }
+    }
+}

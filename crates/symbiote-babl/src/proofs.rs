@@ -3,6 +3,7 @@
 #[cfg(verus_keep_ghost)]
 use crate::domain::WorkStratum;
 use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource};
+use crate::event::SignalBodyKind;
 
 verin::verus! {
     /// Spec predicate for supported `symbiote-babl` wire format discriminators (`1`).
@@ -68,9 +69,9 @@ verin::verus! {
         }
     }
 
-    /// Verify whether a raw numeric `format_version` wire discriminator is supported (`1`).
+    /// Verus-verified implementation of [`check_format_version_wire`].
     #[must_use]
-    pub const fn check_format_version_wire(raw: u8) -> (res: bool)
+    pub(crate) const fn verified_format_version_wire(raw: u8) -> (res: bool)
         ensures
             res == spec_format_version_wire(raw),
             res <==> (raw == 1u8),
@@ -78,12 +79,9 @@ verin::verus! {
         raw == 1u8
     }
 
-    /// Verify whether transitioning a claim directly from `current` to `next` is permitted.
-    ///
-    /// Terminal states (`Superseded`, `Rejected`) are absorbing; raw `Observed` signals
-    /// may never auto-transition to `Accepted`; and self-transitions are forbidden.
+    /// Verus-verified implementation of [`check_claim_transition`].
     #[must_use]
-    pub const fn check_claim_transition(current: ClaimStatus, next: ClaimStatus) -> (res: bool)
+    pub(crate) const fn verified_claim_transition(current: ClaimStatus, next: ClaimStatus) -> (res: bool)
         ensures
             res == spec_claim_transition(current, next),
             current.spec_is_terminal() ==> !res,
@@ -120,24 +118,18 @@ verin::verus! {
         )
     }
 
-    /// Verify whether a guardrail at `proposed` may supersede an older guardrail at `older`
-    /// without regressing downward along the prevention ladder.
+    /// Verus-verified implementation of [`check_layer_supersedes`].
     #[must_use]
-    pub const fn check_layer_supersedes(proposed: PreventionLayer, older: PreventionLayer) -> (res: bool)
+    pub(crate) const fn verified_layer_supersedes(proposed: PreventionLayer, older: PreventionLayer) -> (res: bool)
         ensures
             res == proposed.spec_can_supersede(older),
     {
         proposed.strength_rank() >= older.strength_rank()
     }
 
-    /// Verify whether `source` is authorized to emit a signal carrying `target`.
-    ///
-    /// Automated producers may emit observations, inferences, proposals, and contested
-    /// tensions, but can never unilaterally mint `Accepted`, `Superseded`, or `Rejected`.
-    /// `HumanRuling` may emit rulings (`Accepted`, `Contested`, `Superseded`, `Rejected`,
-    /// or `Proposed` for deferred/modified proposals) but never raw `Observed`/`Inferred`.
+    /// Verus-verified implementation of [`check_source_allows_status`].
     #[must_use]
-    pub const fn check_source_allows_status(source: SignalSource, target: ClaimStatus) -> (res: bool)
+    pub(crate) const fn verified_source_allows_status(source: SignalSource, target: ClaimStatus) -> (res: bool)
         ensures
             res == spec_source_allows_status(source, target),
             (source.spec_is_automated() && target.spec_requires_human_ruling()) ==> !res,
@@ -157,9 +149,9 @@ verin::verus! {
         }
     }
 
-    /// Map a [`HumanVerdict`] totally to its resulting [`ClaimStatus`].
+    /// Verus-verified implementation of [`check_human_verdict_status`].
     #[must_use]
-    pub const fn check_human_verdict_status(verdict: HumanVerdict) -> (res: ClaimStatus)
+    pub(crate) const fn verified_human_verdict_status(verdict: HumanVerdict) -> (res: ClaimStatus)
         ensures
             res == spec_human_verdict_status(verdict),
             (verdict == HumanVerdict::Accepted) ==> (res == ClaimStatus::Accepted),
@@ -235,6 +227,82 @@ verin::verus! {
             ),
     {}
 
+    /// Spec predicate checking whether a `SignalBodyKind`, `ClaimStatus`, and optional
+    /// `HumanVerdict` form a valid signal payload state.
+    pub open spec fn spec_body_status_compatible(
+        kind: SignalBodyKind,
+        status: ClaimStatus,
+        verdict: Option<HumanVerdict>,
+    ) -> bool {
+        match kind {
+            SignalBodyKind::Observation => {
+                verdict is None
+                    && matches!(status, ClaimStatus::Observed | ClaimStatus::Inferred)
+            }
+            SignalBodyKind::Proposal => {
+                verdict is None
+                    && matches!(status, ClaimStatus::Proposed | ClaimStatus::Superseded)
+            }
+            SignalBodyKind::PreferenceTension => {
+                verdict is None && status == ClaimStatus::Contested
+            }
+            SignalBodyKind::HumanRuling => match verdict {
+                Some(v) => status == spec_human_verdict_status(v),
+                None => false,
+            },
+        }
+    }
+
+    /// Spec predicate checking whether a historical backtest achieved a clean catch
+    /// (caught pre-fix defect with zero post-fix false positives).
+    pub open spec fn spec_clean_backtest_catch(
+        pre_fix_caught: bool,
+        post_fix_false_positives: u32,
+    ) -> bool {
+        pre_fix_caught && post_fix_false_positives == 0u32
+    }
+
+    /// Verus-verified implementation of [`check_body_status_compatible`].
+    #[must_use]
+    pub(crate) const fn verified_body_status_compatible(
+        kind: SignalBodyKind,
+        status: ClaimStatus,
+        verdict: Option<HumanVerdict>,
+    ) -> (res: bool)
+        ensures
+            res == spec_body_status_compatible(kind, status, verdict),
+    {
+        match kind {
+            SignalBodyKind::Observation => {
+                verdict.is_none()
+                    && matches!(status, ClaimStatus::Observed | ClaimStatus::Inferred)
+            }
+            SignalBodyKind::Proposal => {
+                verdict.is_none()
+                    && matches!(status, ClaimStatus::Proposed | ClaimStatus::Superseded)
+            }
+            SignalBodyKind::PreferenceTension => {
+                verdict.is_none() && matches!(status, ClaimStatus::Contested)
+            }
+            SignalBodyKind::HumanRuling => match verdict {
+                Some(v) => verified_human_verdict_status(v) as u8 == status as u8,
+                None => false,
+            },
+        }
+    }
+
+    /// Verus-verified implementation of [`check_clean_backtest_catch`].
+    #[must_use]
+    pub(crate) const fn verified_clean_backtest_catch(
+        pre_fix_caught: bool,
+        post_fix_false_positives: u32,
+    ) -> (res: bool)
+        ensures
+            res == spec_clean_backtest_catch(pre_fix_caught, post_fix_false_positives),
+    {
+        pre_fix_caught && post_fix_false_positives == 0
+    }
+
     /// Proof that `FormatVersion` wire decoding fails closed on zero and all future values.
     #[cfg(verus_keep_ghost)]
     pub proof fn lemma_format_version_fail_closed(raw: u8)
@@ -242,6 +310,66 @@ verin::verus! {
             (raw == 0u8 || raw > 1u8) ==> !spec_format_version_wire(raw),
             spec_format_version_wire(1u8),
     {}
+}
+
+/// Verify whether a raw numeric `format_version` wire discriminator is supported (`1`).
+#[must_use]
+pub const fn check_format_version_wire(raw: u8) -> bool {
+    verified_format_version_wire(raw)
+}
+
+/// Verify whether transitioning a claim directly from `current` to `next` is permitted.
+///
+/// Terminal states (`Superseded`, `Rejected`) are absorbing; raw `Observed` signals
+/// may never auto-transition to `Accepted`; and self-transitions are forbidden.
+#[must_use]
+pub const fn check_claim_transition(current: ClaimStatus, next: ClaimStatus) -> bool {
+    verified_claim_transition(current, next)
+}
+
+/// Verify whether a guardrail at `proposed` may supersede an older guardrail at `older`
+/// without regressing downward along the prevention ladder.
+#[must_use]
+pub const fn check_layer_supersedes(proposed: PreventionLayer, older: PreventionLayer) -> bool {
+    verified_layer_supersedes(proposed, older)
+}
+
+/// Verify whether `source` is authorized to emit a signal carrying `target`.
+///
+/// Automated producers may emit observations, inferences, proposals, and contested
+/// tensions, but can never unilaterally mint `Accepted`, `Superseded`, or `Rejected`.
+/// `HumanRuling` may emit rulings (`Accepted`, `Contested`, `Superseded`, `Rejected`,
+/// or `Proposed` for deferred/modified proposals) but never raw `Observed`/`Inferred`.
+#[must_use]
+pub const fn check_source_allows_status(source: SignalSource, target: ClaimStatus) -> bool {
+    verified_source_allows_status(source, target)
+}
+
+/// Map a [`HumanVerdict`] totally to its resulting [`ClaimStatus`].
+#[must_use]
+pub const fn check_human_verdict_status(verdict: HumanVerdict) -> ClaimStatus {
+    verified_human_verdict_status(verdict)
+}
+
+/// Verify whether a `SignalBodyKind`, `ClaimStatus`, and optional `HumanVerdict`
+/// form a compatible signal state.
+#[must_use]
+pub const fn check_body_status_compatible(
+    kind: SignalBodyKind,
+    status: ClaimStatus,
+    verdict: Option<HumanVerdict>,
+) -> bool {
+    verified_body_status_compatible(kind, status, verdict)
+}
+
+/// Verify whether a historical backtest caught the pre-fix defect with zero post-fix
+/// false positives.
+#[must_use]
+pub const fn check_clean_backtest_catch(
+    pre_fix_caught: bool,
+    post_fix_false_positives: u32,
+) -> bool {
+    verified_clean_backtest_catch(pre_fix_caught, post_fix_false_positives)
 }
 
 #[cfg(test)]

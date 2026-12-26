@@ -1,0 +1,21 @@
+{
+  "format_version": 1,
+  "source": "dst_sweep",
+  "stratum": "L2",
+  "status": "observed",
+  "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+  "affected_crates": ["symbiote-kernel", "symbiote-babl"],
+  "linked_tags": ["@BABL-05", "@BABL-07"],
+  "causal_parents": [],
+  "body": {
+    "kind": "observation",
+    "summary": "Seed sweep observed boundary pressure under replay",
+    "target_layer": "boundary_proof",
+    "witness": {
+      "witness_kind": "dst_seed",
+      "seed": 42,
+      "scenario": "@BABL-05",
+      "artifact_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  }
+}
