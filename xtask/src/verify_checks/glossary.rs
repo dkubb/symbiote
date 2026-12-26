@@ -48,7 +48,7 @@ fn parse_glossary_scope_cell(raw: &str) -> Result<GlossaryScope, String> {
     let trimmed = raw.trim_matches('`').trim();
     GlossaryScope::parse(trimmed).map_err(|_| {
         format!(
-            "invalid glossary `Scope` `{trimmed}` (expected one of `core`, `runtime`, `adapter-cli`, `plan`, `atlas`)"
+            "invalid glossary `Scope` `{trimmed}` (expected one of `core`, `runtime`, `adapter-cli`, `plan`, `atlas`, `babl`)"
         )
     })
 }
@@ -265,10 +265,14 @@ fn extract_glossary_term_definition<'a>(
 fn scopes_for_feature_path(rel_path: &Path) -> &'static [GlossaryScope] {
     match rel_path.file_stem().and_then(|s| s.to_str()) {
         Some("atlas") => &[GlossaryScope::Atlas],
+        Some("babl") => &[GlossaryScope::Babl],
         Some("plan") => &[GlossaryScope::Plan],
-        Some("runtime" | "sim" | "adapter-llm") => &[GlossaryScope::Runtime],
+        Some("runtime" | "sim" | "review" | "watch") => {
+            &[GlossaryScope::Runtime, GlossaryScope::Babl]
+        }
+        Some("adapter-llm") => &[GlossaryScope::Runtime],
         Some("adapter-cli") => &[GlossaryScope::AdapterCli, GlossaryScope::Runtime],
-        Some("app") => &[GlossaryScope::Runtime, GlossaryScope::Plan],
+        Some("app") => &[GlossaryScope::Runtime, GlossaryScope::Plan, GlossaryScope::Babl],
         _ => &[GlossaryScope::Core],
     }
 }
@@ -277,20 +281,20 @@ fn scopes_for_source_path(rel_path: &Path) -> &'static [GlossaryScope] {
     let mut comps = rel_path.components().filter_map(|c| c.as_os_str().to_str());
     match (comps.next(), comps.next()) {
         (Some("crates"), Some("symbiote-atlas")) => &[GlossaryScope::Atlas],
+        (Some("crates"), Some("symbiote-babl")) => &[GlossaryScope::Babl],
         (Some("crates"), Some("symbiote-plan")) => &[GlossaryScope::Plan],
-        (
-            Some("crates"),
-            Some(
-                "symbiote-runtime"
-                | "symbiote-sim"
-                | "symbiote-adapter-llm"
-                | "symbiote-provider-contract",
-            ),
-        ) => &[GlossaryScope::Runtime],
+        (Some("crates"), Some("symbiote-runtime" | "symbiote-sim")) => {
+            &[GlossaryScope::Runtime, GlossaryScope::Babl]
+        }
+        (Some("crates"), Some("symbiote-adapter-llm" | "symbiote-provider-contract")) => {
+            &[GlossaryScope::Runtime]
+        }
         (Some("crates"), Some("symbiote-adapter-cli")) => {
             &[GlossaryScope::AdapterCli, GlossaryScope::Runtime]
         }
-        (Some("apps"), Some("symbiote")) => &[GlossaryScope::Runtime, GlossaryScope::Plan],
+        (Some("apps"), Some("symbiote")) => {
+            &[GlossaryScope::Runtime, GlossaryScope::Plan, GlossaryScope::Babl]
+        }
         _ => &[GlossaryScope::Core],
     }
 }

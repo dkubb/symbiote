@@ -58,7 +58,7 @@ proptest! {
         term_a in "[A-Z][a-z]{3,8}",
         term_b in "[A-Z][a-z]{3,8}",
         syn in "[a-z]{4,9}",
-        scope_idx in 0usize..5,
+        scope_idx in 0usize..6,
     ) {
         prop_assume!(term_a != term_b);
         let scope = GlossaryScope::members()[scope_idx];
@@ -178,9 +178,24 @@ proptest! {
 
         // Feature and source scope routing.
         prop_assert_eq!(scopes_for_feature_path(Path::new("spec/features/atlas.feature")), &[GlossaryScope::Atlas]);
+        prop_assert_eq!(scopes_for_feature_path(Path::new("spec/features/babl.feature")), &[GlossaryScope::Babl]);
         prop_assert_eq!(scopes_for_feature_path(Path::new("spec/features/plan.feature")), &[GlossaryScope::Plan]);
-        prop_assert_eq!(scopes_for_feature_path(Path::new("spec/features/runtime.feature")), &[GlossaryScope::Runtime]);
-        prop_assert_eq!(scopes_for_feature_path(Path::new("spec/features/sim.feature")), &[GlossaryScope::Runtime]);
+        prop_assert_eq!(
+            scopes_for_feature_path(Path::new("spec/features/runtime.feature")),
+            &[GlossaryScope::Runtime, GlossaryScope::Babl]
+        );
+        prop_assert_eq!(
+            scopes_for_feature_path(Path::new("spec/features/sim.feature")),
+            &[GlossaryScope::Runtime, GlossaryScope::Babl]
+        );
+        prop_assert_eq!(
+            scopes_for_feature_path(Path::new("spec/features/review.feature")),
+            &[GlossaryScope::Runtime, GlossaryScope::Babl]
+        );
+        prop_assert_eq!(
+            scopes_for_feature_path(Path::new("spec/features/watch.feature")),
+            &[GlossaryScope::Runtime, GlossaryScope::Babl]
+        );
         prop_assert_eq!(scopes_for_feature_path(Path::new("spec/features/adapter-llm.feature")), &[GlossaryScope::Runtime]);
         prop_assert_eq!(
             scopes_for_feature_path(Path::new("spec/features/adapter-cli.feature")),
@@ -188,14 +203,21 @@ proptest! {
         );
         prop_assert_eq!(
             scopes_for_feature_path(Path::new("spec/features/app.feature")),
-            &[GlossaryScope::Runtime, GlossaryScope::Plan]
+            &[GlossaryScope::Runtime, GlossaryScope::Plan, GlossaryScope::Babl]
         );
         prop_assert_eq!(scopes_for_feature_path(Path::new("spec/features/petri.feature")), &[GlossaryScope::Core]);
 
         prop_assert_eq!(scopes_for_source_path(Path::new("crates/symbiote-atlas/src/lib.rs")), &[GlossaryScope::Atlas]);
+        prop_assert_eq!(scopes_for_source_path(Path::new("crates/symbiote-babl/src/lib.rs")), &[GlossaryScope::Babl]);
         prop_assert_eq!(scopes_for_source_path(Path::new("crates/symbiote-plan/src/lib.rs")), &[GlossaryScope::Plan]);
-        prop_assert_eq!(scopes_for_source_path(Path::new("crates/symbiote-runtime/src/lib.rs")), &[GlossaryScope::Runtime]);
-        prop_assert_eq!(scopes_for_source_path(Path::new("crates/symbiote-sim/src/lib.rs")), &[GlossaryScope::Runtime]);
+        prop_assert_eq!(
+            scopes_for_source_path(Path::new("crates/symbiote-runtime/src/lib.rs")),
+            &[GlossaryScope::Runtime, GlossaryScope::Babl]
+        );
+        prop_assert_eq!(
+            scopes_for_source_path(Path::new("crates/symbiote-sim/src/lib.rs")),
+            &[GlossaryScope::Runtime, GlossaryScope::Babl]
+        );
         prop_assert_eq!(scopes_for_source_path(Path::new("crates/symbiote-adapter-llm/src/lib.rs")), &[GlossaryScope::Runtime]);
         prop_assert_eq!(scopes_for_source_path(Path::new("crates/symbiote-provider-contract/src/lib.rs")), &[GlossaryScope::Runtime]);
         prop_assert_eq!(
@@ -204,7 +226,7 @@ proptest! {
         );
         prop_assert_eq!(
             scopes_for_source_path(Path::new("apps/symbiote/src/main.rs")),
-            &[GlossaryScope::Runtime, GlossaryScope::Plan]
+            &[GlossaryScope::Runtime, GlossaryScope::Plan, GlossaryScope::Babl]
         );
         prop_assert_eq!(scopes_for_source_path(Path::new("crates/symbiote-petri/src/lib.rs")), &[GlossaryScope::Core]);
 

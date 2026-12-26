@@ -182,17 +182,58 @@ fn glossary_scope_rejects_dag_in_petri_and_accepts_dag_in_plan() -> Result<(), S
 | `PlanTask` | Noun | `plan` | Task. | `plan_item` |
 | `ChildEnvPolicy` | Noun | `adapter-cli` | Env policy. | `env_whitelist` |
 | `Runtime` | Noun | `runtime` | Runtime. | `engine` |
+| `SignalEvent` | Noun | `babl` | Signal. | `babl_record_raw` |
 ",
     )?;
     // `dag` is allowed in `symbiote-plan` and `plan.feature`; `prompt` is allowed in `adapter-cli`.
     dir.write("spec/features/plan.feature", "Feature: TaskGraph\n  Rule: Acyclic DAG\n")?;
+    dir.write("spec/features/babl.feature", "Feature: BABL\n  Scenario: Clean SignalEvent\n")?;
     dir.write("crates/symbiote-plan/src/lib.rs", "/// Validates an acyclic DAG.\npub struct G;\n")?;
+    dir.write("crates/symbiote-babl/src/lib.rs", "/// Clean SignalEvent doc.\npub struct S;\n")?;
     dir.write(
         "crates/symbiote-adapter-cli/src/lib.rs",
         "/// Builds a CLI prompt.\npub struct P;\n",
     )?;
     dir.write("crates/symbiote-petri/src/lib.rs", "/// Clean PetriNet doc.\npub struct N;\n")?;
     assert_eq!(check_glossary_forbidden_synonyms(&dir.path), Ok(()));
+
+    // `babl` synonym rejected in `symbiote-babl`, `symbiote-runtime`, `symbiote-sim`, `apps/symbiote`,
+    // and `babl.feature`, while allowed in `symbiote-petri` (`core`) and `symbiote-adapter-llm` (`runtime`).
+    dir.write(
+        "crates/symbiote-petri/src/lib.rs",
+        "/// Mentions babl_record_raw safely in core.\npub struct N;\n",
+    )?;
+    dir.write(
+        "crates/symbiote-adapter-llm/src/lib.rs",
+        "/// Mentions babl_record_raw safely in adapter-llm.\npub struct L;\n",
+    )?;
+    assert_eq!(check_glossary_forbidden_synonyms(&dir.path), Ok(()));
+    for babl_scoped in [
+        "crates/symbiote-babl/src/lib.rs",
+        "crates/symbiote-runtime/src/lib.rs",
+        "crates/symbiote-sim/src/lib.rs",
+        "apps/symbiote/src/lib.rs",
+    ] {
+        dir.write(babl_scoped, "/// Uses babl_record_raw.\npub struct Bad;\n")?;
+        assert!(
+            check_glossary_forbidden_synonyms(&dir.path).is_err(),
+            "expected `babl_record_raw` rejection in `{babl_scoped}`"
+        );
+        dir.write(babl_scoped, "/// Clean doc.\npub struct Ok;\n")?;
+    }
+    for babl_feature in [
+        "spec/features/babl.feature",
+        "spec/features/review.feature",
+        "spec/features/watch.feature",
+    ] {
+        dir.write(babl_feature, "Feature: BABL\n  Given a babl_record_raw\n")?;
+        assert!(
+            check_glossary_forbidden_synonyms(&dir.path).is_err(),
+            "expected `babl_record_raw` rejection in `{babl_feature}`"
+        );
+        dir.write(babl_feature, "Feature: BABL\n  Scenario: Clean SignalEvent\n")?;
+    }
+    dir.write("crates/symbiote-petri/src/lib.rs", "/// Clean PetriNet doc.\npub struct N;\n")?;
 
     // `dag` in `crates/symbiote-petri` doc comments must be rejected.
     dir.write("crates/symbiote-petri/src/lib.rs", "/// Builds a Petri DAG.\npub struct N;\n")?;
@@ -431,7 +472,11 @@ fn glossary_covers_all_scopes_word_boundaries_ast_edges_and_io_errors() -> Resul
     )?;
     scoped_dir.write("spec/features/notes.txt", "ledger\n")?;
     scoped_dir.write("spec/features/atlas.feature", "Feature: Atlas\n")?;
+    scoped_dir.write("spec/features/babl.feature", "Feature: Babl\n")?;
+    scoped_dir.write("spec/features/review.feature", "Feature: Review\n")?;
+    scoped_dir.write("spec/features/watch.feature", "Feature: Watch\n")?;
     scoped_dir.write("spec/features/runtime.feature", "Feature: Runtime\n")?;
+    scoped_dir.write("spec/features/adapter-llm.feature", "Feature: Llm\n")?;
     scoped_dir.write("spec/features/adapter-cli.feature", "Feature: Cli\n")?;
     scoped_dir.write("spec/features/app.feature", "Feature: App\n")?;
     scoped_dir.write("crates/symbiote-petri/README.md", "ledger\n")?;
