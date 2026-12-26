@@ -38,24 +38,36 @@ impl io::Write for FailOnLine {
 }
 
 /// Write a stand-in for Cargo. `sh nextest run ...` runs this file, which writes a
-/// receipt for each entry in `$RAN` (`track` or `track=ms`), with `$RAW_RECEIPT`
-/// overriding the whole line when set.
+/// passing receipt for each entry in `$RAN` (`track` or `track=ms`) and a failing
+/// receipt for each entry in `$FAILED`, with `$RAW_RECEIPT` overriding the whole
+/// line for `$RAN` when set, and exits with `$EXIT_CODE` (default `0`).
 fn write_fake_nextest(dir: &Path) -> io::Result<()> {
     fs::write(
         dir.join("nextest"),
-        r#"for item in $RAN; do
+        r#"seeds="start_seed=$SYMBIOTE_DST_START_SEED seeds=$SYMBIOTE_DST_SEED_COUNT"
+for item in $RAN; do
     track=${item%%=*}
     if [ "$track" = "$item" ]; then
         ms=${ELAPSED_MS:-1000}
     else
         ms=${item#*=}
     fi
-    seeds="start_seed=$SYMBIOTE_DST_START_SEED seeds=$SYMBIOTE_DST_SEED_COUNT"
-    default="$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS elapsed_ms=$ms"
+    default="$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS elapsed_ms=$ms status=passed"
     echo "${RAW_RECEIPT:-$default}" > "$SYMBIOTE_DST_RECEIPT_DIR/$track.receipt"
+done
+for item in $FAILED; do
+    track=${item%%=*}
+    if [ "$track" = "$item" ]; then
+        ms=${ELAPSED_MS:-1000}
+    else
+        ms=${item#*=}
+    fi
+    echo "$seeds trials=$SYMBIOTE_DST_CONFLUENCE_TRIALS elapsed_ms=$ms status=failed" \
+        > "$SYMBIOTE_DST_RECEIPT_DIR/$track.receipt"
 done
 [ -z "$EXTRA_ENTRY" ] || mkdir "$SYMBIOTE_DST_RECEIPT_DIR/directory"
 [ -z "$NO_DIR" ] || rm -r "$SYMBIOTE_DST_RECEIPT_DIR"
+exit "${EXIT_CODE:-0}"
 "#,
     )
 }
@@ -245,18 +257,22 @@ proptest! {
         let filtered: Vec<&str> = window.iter().copied().chain(["--filter=test(x)"]).collect();
         let every = SEED_WINDOW_TRACKS.join(" ");
         let mut some_vec = SEED_WINDOW_TRACKS.to_vec();
-        let _ = some_vec.remove(missing);
+        let failed_track = some_vec.remove(missing);
         let some = some_vec.join(" ");
         let timed = format!("app_power_loss={slow_ms} app_crash_and_resume=0");
-        let other = format!("start_seed={} seeds={seeds} trials={trials} elapsed_ms=10", start + 1);
+        let other = format!("start_seed={} seeds={seeds} trials={trials} elapsed_ms=10 status=passed", start + 1);
         let no_ms = format!("start_seed={start} seeds={seeds} trials={trials}");
-        let bad_ms = format!("start_seed={start} seeds={seeds} trials={trials} elapsed_ms=abc");
+        let no_status = format!("start_seed={start} seeds={seeds} trials={trials} elapsed_ms=10");
+        let bad_ms = format!("start_seed={start} seeds={seeds} trials={trials} elapsed_ms=abc status=passed");
+        let bad_status = format!("start_seed={start} seeds={seeds} trials={trials} elapsed_ms=10 status=unknown");
         let all = [("RAN", every.as_str())];
         let some_env = [("RAN", some.as_str())];
         let timed_env = [("RAN", timed.as_str())];
         let wrong = [all[0], ("RAW_RECEIPT", other.as_str())];
         let missing_ms = [all[0], ("RAW_RECEIPT", no_ms.as_str())];
+        let missing_status = [all[0], ("RAW_RECEIPT", no_status.as_str())];
         let malformed_ms = [all[0], ("RAW_RECEIPT", bad_ms.as_str())];
+        let malformed_status = [all[0], ("RAW_RECEIPT", bad_status.as_str())];
         let mut out = Vec::new();
 
         prop_assert_eq!(run_fake_nextest(&tmp, &window, &all, &mut out), Ok(()));
@@ -273,10 +289,21 @@ proptest! {
 
         prop_assert_eq!(run_fake_nextest(&tmp, &filtered[3..], &[("RAN", "")], &mut out), Ok(()));
         prop_assert!(run_fake_nextest(&tmp, &window, &some_env, &mut out).is_err());
+        prop_assert!(
+            run_fake_nextest(
+                &tmp,
+                &window,
+                &[some_env[0], ("FAILED", failed_track)],
+                &mut out,
+            )
+            .is_err()
+        );
         prop_assert!(run_fake_nextest(&tmp, &window, &[("RAN", "unknown")], &mut out).is_err());
         prop_assert!(run_fake_nextest(&tmp, &window, &wrong, &mut out).is_err());
         prop_assert!(run_fake_nextest(&tmp, &window, &missing_ms, &mut out).is_err());
+        prop_assert!(run_fake_nextest(&tmp, &window, &missing_status, &mut out).is_err());
         prop_assert!(run_fake_nextest(&tmp, &window, &malformed_ms, &mut out).is_err());
+        prop_assert!(run_fake_nextest(&tmp, &window, &malformed_status, &mut out).is_err());
         prop_assert!(run_fake_nextest(&tmp, &filtered, &[("RAN", "")], &mut out).is_err());
         for flag in &window {
             let one_flag = [*flag, "--filter=test(x)"];
@@ -285,6 +312,37 @@ proptest! {
         for broken in ["EXTRA_ENTRY", "NO_DIR"] {
             prop_assert!(run_fake_nextest(&tmp, &window, &[("RAN", ""), (broken, "1")], &mut out).is_err());
         }
+        // Failing nextest runs: all tracks finished with failure, all tracks passed, incomplete, receipt read err, and write err.
+        prop_assert!(
+            run_fake_nextest(
+                &tmp,
+                &window,
+                &[some_env[0], ("FAILED", failed_track), ("EXIT_CODE", "1")],
+                &mut out,
+            )
+            .is_err()
+        );
+        prop_assert!(
+            run_fake_nextest(&tmp, &window, &[all[0], ("EXIT_CODE", "1")], &mut out).is_err()
+        );
+        prop_assert!(
+            run_fake_nextest(&tmp, &window, &[("FAILED", failed_track), ("EXIT_CODE", "1")], &mut out)
+                .is_err()
+        );
+        prop_assert!(
+            run_fake_nextest(&tmp, &window, &[("NO_DIR", "1"), ("EXIT_CODE", "1")], &mut out)
+                .is_err()
+        );
+        let mut fail_summary_on_err = FailOnLine { fail_line: 1, lines_seen: 0 };
+        prop_assert!(
+            run_fake_nextest(
+                &tmp,
+                &window,
+                &[some_env[0], ("FAILED", failed_track), ("EXIT_CODE", "1")],
+                &mut fail_summary_on_err,
+            )
+            .is_err()
+        );
         let mut fail_summary = FailOnLine { fail_line: 1, lines_seen: 0 };
         prop_assert!(run_fake_nextest(&tmp, &window, &all, &mut fail_summary).is_err());
         prop_assert!(fs::remove_dir_all(tmp.join("target")).is_ok());

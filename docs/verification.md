@@ -139,13 +139,16 @@ or specialized mirror, bridged to runtime code via tests and DST).
     deeper multi-seed sweeps remain opt-in (`#[ignore]` / `cargo xtask dst`).
 - **Seed windows:** `cargo xtask dst --start-seed <S> --seeds <N> --trials <T>`
     runs each `seed_window` track in `symbiote-sim` (`sim_scenarios`) and
-    `symbiote` (`app_dst`) over seeds `S..S+N`. Each track that passes writes a
-    receipt recording the window and elapsed duration in milliseconds, and the
-    command fails if any track has no matching receipt for that window. Passing
-    runs report per-track throughput slowest first so slow tracks do not starve
-    fast ones unnoticed. A failed track prints a `DST-FAILURE` line for each of
-    its first eight failed seeds, with the command that replays the seed and
-    whether the seed fails again when it runs alone.
+    `symbiote` (`app_dst`) over seeds `S..S+N`. Each track that finishes the
+    requested window writes a receipt recording the window, elapsed duration in
+    milliseconds, and whether it passed or failed. On pass, the command fails
+    if any required track is missing or recorded failure, and reports per-track
+    throughput slowest first so slow tracks do not starve fast ones unnoticed.
+    On failure, the command still audits the receipts and reports whether every
+    track finished the requested window or whether the sweep was incomplete. A
+    failed track prints a `DST-FAILURE` line for each of its first eight failed
+    seeds, with the command that replays the seed and whether the seed fails
+    again when it runs alone.
 - **CI pinning:** GitHub Actions installs pinned `cargo-nextest@0.9.152` and
     runs with `NEXTEST_PROFILE=ci`.
 

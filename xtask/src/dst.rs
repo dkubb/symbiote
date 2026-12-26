@@ -8,11 +8,13 @@
 //! optimized speed with all debug and overflow assertions active without
 //! invalidating the main Cargo build cache.
 //!
-//! The seed-window tracks write one receipt each containing the proven window
-//! and measured elapsed milliseconds. A run that cannot prove that every track
-//! ran the requested window fails, so an ignored window cannot pass. Passing
-//! runs report per-track throughput slowest first so slow tracks cannot starve
-//! fast ones unnoticed.
+//! The seed-window tracks write one receipt each containing the proven window,
+//! measured elapsed milliseconds, and whether the finished window passed or
+//! failed. On pass, every required track must have a passing receipt and
+//! per-track throughput is reported slowest first so slow tracks cannot starve
+//! fast ones unnoticed; on failure, `cargo xtask dst` still audits and reports
+//! the receipts so callers such as `sym watch` can distinguish a completed
+//! oracle failure from a build error or partial run.
 //!
 //! This command is strictly opt-in / scheduled and is NEVER wired into
 //! `cargo xtask ci`.
@@ -84,6 +86,16 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
 /// Default starting seed for `cargo xtask dst`.
 pub(crate) const DEFAULT_START_SEED: u64 = 1;
 
+enum TrackReceiptStatus {
+    Passed,
+    Failed,
+}
+
+struct ParsedTrackReceipt {
+    elapsed_ms: u64,
+    status: TrackReceiptStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DstSweepConfig {
     profile: DstSweepProfile,
@@ -148,17 +160,33 @@ fn run_with_program(
     fs::create_dir_all(&isolated_dir)
         .and_then(|()| fs::create_dir(&receipts))
         .map_err(|err| format!("failed to create `{}`: {err}", receipts.display()))?;
-    let outcome =
-        run_command_spec(repo_root, &spec).and_then(|()| check_receipts(&receipts, &config));
+    let cmd_outcome = run_command_spec(repo_root, &spec);
+    let receipt_outcome = check_receipts(&receipts, &config, cmd_outcome.is_ok());
     drop(fs::remove_dir_all(&receipts));
-    let summary = outcome?;
-    writeln!(out, "dst: {summary}").map_err(|err| format!("failed to write dst summary: {err}"))
+    match (cmd_outcome, receipt_outcome) {
+        (Ok(()), Ok(summary)) => writeln!(out, "dst: {summary}")
+            .map_err(|err| format!("failed to write dst summary: {err}")),
+        (Ok(()), Err(err)) => Err(err),
+        (Err(cmd_err), Ok(summary)) => {
+            writeln!(out, "dst: {summary}")
+                .map_err(|err| format!("failed to write dst summary: {err}"))?;
+            Err(format!("{cmd_err} ({summary})"))
+        }
+        (Err(cmd_err), Err(receipt_err)) => Err(format!("{cmd_err} ({receipt_err})")),
+    }
 }
 
-fn parse_receipt_elapsed_ms(receipt: &str, expected_window: &str) -> Option<u64> {
+fn parse_receipt(receipt: &str, expected_window: &str) -> Option<ParsedTrackReceipt> {
     let rest = receipt.trim_end().strip_prefix(expected_window)?;
-    let raw_ms = rest.strip_prefix(" elapsed_ms=")?;
-    raw_ms.parse::<u64>().ok()
+    let after_ms = rest.strip_prefix(" elapsed_ms=")?;
+    let (raw_ms, raw_status) = after_ms.split_once(" status=")?;
+    let elapsed_ms = raw_ms.parse::<u64>().ok()?;
+    let status = match raw_status {
+        "passed" => TrackReceiptStatus::Passed,
+        "failed" => TrackReceiptStatus::Failed,
+        _ => return None,
+    };
+    Some(ParsedTrackReceipt { elapsed_ms, status })
 }
 
 fn format_track_throughput(track: &str, seeds: u32, elapsed_ms: u64) -> String {
@@ -170,8 +198,8 @@ fn format_track_throughput(track: &str, seeds: u32, elapsed_ms: u64) -> String {
     format!("  {track}: {seeds} seeds in {elapsed_ms}ms ({prefix}{whole}.{frac} seeds/s)")
 }
 
-fn format_throughput_report(ran: &BTreeMap<&str, u64>, seeds: u32) -> String {
-    let mut rows: Vec<(&str, u64)> = ran.iter().map(|(&track, &ms)| (track, ms)).collect();
+fn format_throughput_report(ran: &BTreeMap<&str, ParsedTrackReceipt>, seeds: u32) -> String {
+    let mut rows: Vec<(&str, u64)> = ran.iter().map(|(&track, r)| (track, r.elapsed_ms)).collect();
     rows.sort_by_key(|&(track, ms)| (Reverse(ms), track));
     let mut lines = Vec::with_capacity(1 + rows.len());
     lines.push("dst: throughput (slowest first):".to_owned());
@@ -184,9 +212,16 @@ fn format_throughput_report(ran: &BTreeMap<&str, u64>, seeds: u32) -> String {
 /// Check that the seed-window tracks ran the window in `config`, and describe
 /// the proof alongside per-track throughput.
 ///
-/// Without `--filter`, every track must have run. With `--filter`, at least one must
-/// have run if the command line names a window.
-fn check_receipts(dir: &Path, config: &DstSweepConfig) -> Result<String, String> {
+/// On a passing run without `--filter`, every track must have a passing receipt
+/// (with `--filter`, at least one must have run if the command line names a window).
+/// On a failing run, still inspects the receipts and reports whether every track
+/// finished the requested window (with at least one recorded failure) or whether
+/// the run was incomplete.
+fn check_receipts(
+    dir: &Path,
+    config: &DstSweepConfig,
+    tests_passed: bool,
+) -> Result<String, String> {
     let entries = fs::read_dir(dir)
         .and_then(Iterator::collect::<io::Result<Vec<_>>>)
         .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
@@ -196,43 +231,76 @@ fn check_receipts(dir: &Path, config: &DstSweepConfig) -> Result<String, String>
         config.seeds.as_u32(),
         config.trials.as_u8()
     );
-    let mut ran: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut ran: BTreeMap<&str, ParsedTrackReceipt> = BTreeMap::new();
     for path in entries.iter().map(fs::DirEntry::path) {
         let receipt = fs::read_to_string(&path)
             .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
-        let (track, elapsed_ms) = SEED_WINDOW_TRACKS
+        let (track, parsed) = SEED_WINDOW_TRACKS
             .iter()
             .copied()
             .find(|track| path.file_name() == Some(OsStr::new(&format!("{track}.receipt"))))
-            .and_then(|track| parse_receipt_elapsed_ms(&receipt, &window).map(|ms| (track, ms)))
+            .and_then(|track| parse_receipt(&receipt, &window).map(|parsed| (track, parsed)))
             .ok_or_else(|| {
                 format!("`{}` does not prove `{window}`: `{receipt}`", path.display())
             })?;
-        let _ = ran.insert(track, elapsed_ms);
+        let _ = ran.insert(track, parsed);
     }
+    let failed: Vec<&str> = ran
+        .iter()
+        .filter_map(|(&track, parsed)| {
+            matches!(parsed.status, TrackReceiptStatus::Failed).then_some(track)
+        })
+        .collect();
     let missing: Vec<&str> =
         SEED_WINDOW_TRACKS.iter().copied().filter(|track| !ran.contains_key(track)).collect();
-    if missing.is_empty() {
-        let throughput = format_throughput_report(&ran, config.seeds.as_u32());
-        return Ok(format!("all {} seed-window tracks ran {window}\n{throughput}", ran.len()));
-    }
-    match (&config.filter, ran.is_empty()) {
-        (Some(_), false) => {
-            let names: Vec<&str> = ran.keys().copied().collect();
+    if tests_passed {
+        if !failed.is_empty() {
+            return Err(format!(
+                "the tests passed, but these seed-window tracks recorded failure for {window}: {}",
+                failed.join(", ")
+            ));
+        }
+        if missing.is_empty() {
             let throughput = format_throughput_report(&ran, config.seeds.as_u32());
-            Ok(format!(
-                "only these seed-window tracks ran {window}: {}\n{throughput}",
-                names.join(", ")
-            ))
+            return Ok(format!("all {} seed-window tracks ran {window}\n{throughput}", ran.len()));
         }
-        (Some(_), _) if !config.window_requested => {
-            Ok("the filter selected no seed-window track, so no seed window ran".to_owned())
-        }
-        _ => Err(format!(
-            "the tests passed, but these seed-window tracks did not run {window}: {}",
-            missing.join(", ")
-        )),
+        return match (&config.filter, ran.is_empty()) {
+            (Some(_), false) => {
+                let names: Vec<&str> = ran.keys().copied().collect();
+                let throughput = format_throughput_report(&ran, config.seeds.as_u32());
+                Ok(format!(
+                    "only these seed-window tracks ran {window}: {}\n{throughput}",
+                    names.join(", ")
+                ))
+            }
+            (Some(_), _) if !config.window_requested => {
+                Ok("the filter selected no seed-window track, so no seed window ran".to_owned())
+            }
+            _ => Err(format!(
+                "the tests passed, but these seed-window tracks did not run {window}: {}",
+                missing.join(", ")
+            )),
+        };
     }
+    if missing.is_empty() && !failed.is_empty() {
+        return Ok(format!(
+            "all {} seed-window tracks finished {window} (failed: {})",
+            ran.len(),
+            failed.join(", ")
+        ));
+    }
+    if missing.is_empty() {
+        return Ok(format!(
+            "all {} seed-window tracks passed {window}, but the test command failed",
+            ran.len()
+        ));
+    }
+    Ok(format!(
+        "incomplete {window}: {}/{} seed-window tracks finished (missing: {})",
+        ran.len(),
+        SEED_WINDOW_TRACKS.len(),
+        missing.join(", ")
+    ))
 }
 
 fn parse_profile(raw: &str) -> Result<DstSweepProfile, String> {
