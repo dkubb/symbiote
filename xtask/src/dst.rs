@@ -76,6 +76,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "kernel_targeted_model",
     "log_creation",
     "multi_session",
+    "noisy_reports",
     "ordered_reports",
     "plan_dag_context",
     "plan_gate_loop",

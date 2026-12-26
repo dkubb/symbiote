@@ -350,3 +350,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And a document from a later version is reported as unsupported, and each other bad document as invalid
       And the strict decoder accepts exactly the good documents that are written in the canonical form
       And a digest with an algorithm label is refused before format version 2
+
+  Rule: A worker that sends many refused reports cannot fill the log or lose a good report
+
+    @SIM-36 @DST
+    Scenario: Refusals past a limit are dropped and told, and every good report is recorded
+      Given a worker that sends reports with or without numbers, many of them refused, and a log with room for few or many refusals
+      When the refusals of a Job or of the whole log reach their limit, and the coordinator dies between reports
+      Then each report is settled one time and in order, and no good report is dropped
+      And a refusal is stored while there is room for it, and the last one of a Job says that later ones are not stored
+      And each dropped report is told with its Job, its reason, and the limit that it met
