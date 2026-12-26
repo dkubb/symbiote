@@ -865,8 +865,21 @@ mod child_output_stream {
 
             #[test]
             fn constructs_reader_stream_for_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..=32)) {
-                let stream = ChildOutputStream::from_reader(std::io::Cursor::new(bytes));
+                let stream = ChildOutputStream::from_reader(std::io::Cursor::new(bytes.clone()));
                 prop_assert!(stream.is_ok());
+                if let Ok(stream) = stream {
+                    let mut slot = stream.into_slot();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while slot.poll("stdout") == Ok(false) {
+                        prop_assert!(
+                            std::time::Instant::now() < deadline,
+                            "timed out reading cursor stream"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    prop_assert_eq!(slot.poll("stdout"), Ok(true));
+                    prop_assert_eq!(slot.into_bytes(), bytes);
+                }
             }
         }
     }
