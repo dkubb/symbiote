@@ -130,6 +130,12 @@ pub(in crate::verify_checks) const CONCRETE_REAL_WORLD_PORTS: &[ConcreteRealWorl
     },
     ConcreteRealWorldPort {
         crate_name: "symbiote-runtime",
+        type_name: "EventLogSoftLimitObserver",
+        defining_file: "crates/symbiote-runtime/src/babl_signal.rs",
+        implemented_ports: &["SoftLimitObserver"],
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
         type_name: "FileArtifactStore",
         defining_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
         implemented_ports: &["ArtifactStore"],
@@ -145,6 +151,13 @@ pub(in crate::verify_checks) const CONCRETE_REAL_WORLD_PORTS: &[ConcreteRealWorl
         type_name: "FileEventLogStore",
         defining_file: "crates/symbiote-runtime/src/file_store.rs",
         implemented_ports: &["EventLogStore"],
+    },
+    // Concrete filesystem persistence facade appending `symbiote-babl` JSONL signal logs.
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "FileSignalLog",
+        defining_file: "crates/symbiote-runtime/src/babl_signal.rs",
+        implemented_ports: &[],
     },
     ConcreteRealWorldPort {
         crate_name: "symbiote-runtime",

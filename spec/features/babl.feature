@@ -77,3 +77,21 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Given JSON payloads with omitted format_version, format_version 0, format_version 2, duplicate affected_crates, identical PreferenceTension rules, unparented HumanRuling targets, or unknown fields
       When serde_json decodes each tampered payload into SignalEvent
       Then every tampered payload fails closed without constructing a SignalEvent
+
+  Rule: EventLogSoftLimitObserver persists 1x soft-limit crossings as subgraph-bound Observed signals
+
+    @BABL-09
+    Scenario: EventLogSoftLimitObserver records 1x soft-limit crossings into a durable causal signal log
+      Given an EventLogSoftLimitObserver bound to a local append-only babl JSONL causal log and a validated GitOid
+      When bounded Tier 0 resources cross their 1x expected worst-case soft limits ahead of 2x ceilings
+      Then every crossing is emitted with SignalSource SoftLimit, ClaimStatus Observed, explicit format_version 1, and owning affected crates and requirement tags
+      And reopening the JSONL log replays identical causal depths and continues sequence numbers monotonically
+
+  Rule: Append-only babl JSONL logs enforce explicit format_version 1 compatibility and fail-closed replay
+
+    @BABL-11
+    Scenario: Golden V1 babl JSONL fixtures replay cleanly and tampered or future-format lines fail closed
+      Given checked-in golden V1 babl JSONL fixtures covering soft-limit and operational telemetry observations plus an unsupported format_version 2 fixture
+      When the append-only JSONL decoder replays the golden fixtures and tampered variants
+      Then every golden V1 line decodes with FormatVersion V1, preserves causal depth, and round-trips to an identical record
+      And unsupported format_version 2 lines, tampered depths, duplicate EventIds, unknown fields, and over-length lines fail closed

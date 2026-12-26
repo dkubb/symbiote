@@ -594,6 +594,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symbiote-atlas",
+ "symbiote-babl",
  "symbiote-context",
  "symbiote-event-log",
  "symbiote-kernel",

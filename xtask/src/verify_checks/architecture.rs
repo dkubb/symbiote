@@ -471,12 +471,16 @@ fn parse_architecture_trait_inventory(
 
 /// Intentional intra-tier dependency edges that belong to the target architecture.
 ///
-/// `origin_task`: `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`, `T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE`.
-/// `Revisit when:` `symbiote-scheduler`/`symbiote-kernel` or
-/// `symbiote-provider-contract`/`symbiote-runtime` move to distinct
-/// architectural tiers in `docs/architecture.md` or merge.
+/// `origin_task`: `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`,
+/// `T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE`,
+/// `T-ADD-LIVE-TELEMETRY-SIGNAL-EMITTER`.
+/// `Revisit when:` `symbiote-scheduler`/`symbiote-kernel`,
+/// `symbiote-provider-contract`/`symbiote-runtime`, or
+/// `symbiote-runtime`/`symbiote-babl` move to distinct architectural tiers in
+/// `docs/architecture.md` or merge.
 pub(super) const ALLOWED_INTRA_TIER_DESIGN_EDGES: &[StaticCrateEdge] = &[
     StaticCrateEdge::new("symbiote-provider-contract", "symbiote-runtime"),
+    StaticCrateEdge::new("symbiote-runtime", "symbiote-babl"),
     StaticCrateEdge::new("symbiote-scheduler", "symbiote-kernel"),
 ];
 
