@@ -26,6 +26,9 @@ mod kernel_fuzz;
 #[cfg(all(feature = "file-store", unix))]
 #[path = "sim_scenarios/log_creation.rs"]
 mod log_creation;
+#[cfg(feature = "adapters")]
+#[path = "sim_scenarios/response_stream.rs"]
+mod response_stream;
 #[cfg(all(feature = "adapters", unix))]
 #[path = "sim_scenarios/runner_contract.rs"]
 mod runner_contract;

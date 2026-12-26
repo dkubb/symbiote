@@ -367,7 +367,7 @@ fn a_run_passes_only_with_proof_of_the_requested_window_and_reports_throughput()
     let every = SEED_WINDOW_TRACKS.join(" ");
     let all_but_one = SEED_WINDOW_TRACKS[1..].join(" ");
 
-    // All 34 tracks pass and report throughput.
+    // All 35 tracks pass and report throughput.
     let mut all_out = Vec::new();
     run_fake_nextest(
         &temp.path,
@@ -378,7 +378,7 @@ fn a_run_passes_only_with_proof_of_the_requested_window_and_reports_throughput()
     let all_text = String::from_utf8(all_out).map_err(|e| e.to_string())?;
     assert!(
         all_text.contains(
-            "dst: all 34 seed-window tracks ran start_seed=5000 seeds=25 trials=8\ndst: throughput (slowest first):\n"
+            "dst: all 35 seed-window tracks ran start_seed=5000 seeds=25 trials=8\ndst: throughput (slowest first):\n"
         ),
         "{all_text}"
     );
