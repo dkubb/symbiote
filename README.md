@@ -19,12 +19,13 @@ the full dependency DAG and injectable port inventory.
 | 1 | `crates/symbiote-atlas` | Externalized `WorkflowNet` `Pattern` catalog, combinators, JSON Schema export, and optional `routing`. |
 | 1 | `crates/symbiote-kernel` | Witnessed state-transition kernel, replay-derived `ExecutionState`, scoped composites, and retry safety. |
 | 1 | `crates/symbiote-scheduler` | Pure read-only capacity planner, deterministic `(rank, causal_depth, job_id)` ordering, and `SessionDisposition`. |
+| 2 | `crates/symbiote-babl` | Pure `#![no_std]` causal signal, claim-lifecycle, backtest, preference, and trade-off schema. |
 | 2 | `crates/symbiote-plan` | Pure `dag-chart` `plan.yaml` parser, acyclic `TaskGraph` validator, and `WorkflowNet` compiler. |
 | 2 | `crates/symbiote-runtime` | Steppable `Coordinator`, durable persistence stores, `ProducerDescriptor` provenance, and injectable effect ports. |
 | 2 | `crates/symbiote-provider-contract` | Shared provider wire DTOs, strict JSON Schema rendering, prompt bounds, and fail-closed ACL validation. |
 | 3 | `crates/symbiote-adapter-cli` | Local CLI provider adapter (`agy`, `codex`) behind injectable process and cgroup v2 containment seams. |
 | 3 | `crates/symbiote-adapter-llm` | `OpenResponses` `/responses` HTTP provider adapter behind injectable HTTP transport seams. |
-| 4 | `crates/symbiote-sim` | Seeded Deterministic Simulation Testing (DST) world implementing all 16 injectable `Port` traits. |
+| 4 | `crates/symbiote-sim` | Seeded Deterministic Simulation Testing (DST) world implementing every injectable `Port` trait in [docs/architecture.md](docs/architecture.md#4-injectable-port-and-domain-trait-inventory). |
 | 5 | `apps/symbiote` (`sym`, `symbiote`) | Application composition root, CLI parser, durable `Session` runner, status inspection, and reconciliation. |
 
 ## CLI Usage
@@ -87,9 +88,10 @@ organized into tiered verification commands:
     - `cargo xtask ci` — run `fmt-check`, `lint`, the isolated feature builds
         from `check`, `test`, `docs`, `doc-build`, `verify`, `commit-msg`, and
         `verus`.
-    - `cargo xtask verus` — run Verus formal verification across all 14
-        verified packages with per-package verified-obligation minimum floors
-        and core `ensures` snapshot checks.
+    - `cargo xtask verus` — run Verus formal verification across every
+        Verus-enabled package listed in
+        [docs/verification.md](docs/verification.md) with per-package
+        verified-obligation minimum floors and core `ensures` snapshot checks.
     - `cargo xtask coverage --floor` — run 4-axis LLVM-cov coverage (regions,
         functions, lines, branches) against checked-in regression floors.
     - `cargo xtask deny` — verify supply-chain licenses, advisories, and bans.
