@@ -3,6 +3,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
+#[cfg(all(feature = "file-store", unix))]
+#[path = "sim_scenarios/artifact_damage.rs"]
+mod artifact_damage;
 #[cfg(feature = "file-store")]
 #[path = "sim_scenarios/atlas_contracts.rs"]
 mod atlas_contracts;

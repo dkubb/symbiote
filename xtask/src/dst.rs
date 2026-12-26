@@ -56,6 +56,7 @@ pub(crate) const SEED_WINDOW_TRACKS_FILTER: &str = "test(/^seed_window::[^:]+$/)
 pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "app_crash_and_resume",
     "app_power_loss",
+    "artifact_damage",
     "atlas_routing",
     "atlas_routing_contract",
     "atlas_worlds",

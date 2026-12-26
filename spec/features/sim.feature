@@ -327,3 +327,15 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And a process with new output or a heartbeat inside the inactivity limit runs until the hard limit
       And a Job stays owned and unreported while the kill of its process is refused
       And the telemetry gives the exact output bytes, elapsed time, and idle time of each Job
+
+  Rule: A durable artifact is given back whole or with the reason why it is not
+
+    @SIM-34 @DST
+    Scenario: Damaged artifacts and failed syncs are never hidden
+      Given an artifact directory with limits on the size of an artifact, the number of files, and their total size
+      When artifacts are stored, damaged, linked, locked, stored again, and opened again in any order
+      Then each artifact is given back whole, or as missing, invalid, or not readable at this time, as its damage says
+      And an artifact is accepted only after its file and its directory are synced
+      And a damaged artifact is never replaced, and an artifact that is missing can be stored again
+      And a store never counts fewer files than its directory has, and accepts nothing past its limits
+      And an open removes only the temporary files of processes that ended, and a store opened to read writes nothing
