@@ -6,23 +6,17 @@ use proptest::prelude::*;
 use symbiote_event_log::EventId;
 use verin::ClosedSet as _;
 
-use super::{
-    AutofixToolKind, BacktestEventParams, BacktestVerdict, BurndownGateStatus, BurndownMode,
-    CandidateDetectorKind, CandidateSpec, DraftBranchSafety, FootprintBytes, FootprintDepsCount,
-    FootprintLines, FootprintRuntimeMs, MAX_FOOTPRINT_BYTES, MAX_FOOTPRINT_DEPS,
-    MAX_FOOTPRINT_LINES, MAX_FOOTPRINT_RUNTIME_MS, MaintenanceFootprint,
-    build_backtest_signal_event, classify_draft_branch_name, effective_rule_status,
+use symbiote_babl::{
+    AffectedCrates, AutofixToolKind, BacktestEventParams, BacktestVerdict, BurndownGateStatus,
+    BurndownMode, CandidateDetectorKind, CandidateSpec, CausalParents, ClaimStatus,
+    DraftBranchSafety, FootprintBytes, FootprintDepsCount, FootprintLines, FootprintRuntimeMs,
+    FormatVersion, GitOid, HumanRulingPayload, HumanVerdict, LinkedTags, MAX_FOOTPRINT_BYTES,
+    MAX_FOOTPRINT_DEPS, MAX_FOOTPRINT_LINES, MAX_FOOTPRINT_RUNTIME_MS, MaintenanceFootprint,
+    ObservationPayload, PreventionLayer, ProposalPayload, RationaleText, ReproWitness, RuleId,
+    SignalBody, SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary,
+    WorkStratum, build_backtest_signal_event, classify_draft_branch_name, effective_rule_status,
     evaluate_burndown_gate, format_backtest_summary_text,
 };
-use crate::domain::{
-    ClaimStatus, FormatVersion, GitOid, HumanVerdict, PreventionLayer, RationaleText, RuleId,
-    SignalSource, SignalSummary, WorkStratum,
-};
-use crate::event::{
-    AffectedCrates, CausalParents, HumanRulingPayload, LinkedTags, ObservationPayload,
-    ProposalPayload, ReproWitness, SignalBody, SignalEvent, SignalEventParams,
-};
-use crate::log::SignalLog;
 
 fn oid_from_byte(b: u8) -> Option<GitOid> {
     let hex_digit = char::from_digit(u32::from(b % 16), 16)?;

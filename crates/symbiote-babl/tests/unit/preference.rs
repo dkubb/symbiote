@@ -4,23 +4,17 @@ use alloc::vec;
 
 use symbiote_event_log::EventId;
 
+use symbiote_babl::{
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid,
+    HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec, MutationExitCheck,
+    ObservationPayload, PreferenceAlignmentKind, PreferenceRule, PreferenceStatus,
+    PreferenceTension, PreventionLayer, ProposalPayload, RationaleText, ReproWitness,
+    RetirementGateStatus, RuleId, SignalBody, SignalEvent, SignalEventParams, SignalLog,
+    SignalSource, SignalSummary, TradeOffCaseStudy, WorkStratum, check_cross_preference_alignment,
+    resolve_preference_states,
+};
 #[cfg(feature = "serde")]
-use super::{CompactionProposal, PreferenceAlignmentFinding};
-use super::{
-    MutationExitCheck, PreferenceAlignmentKind, PreferenceRule, PreferenceStatus,
-    RetirementGateStatus, bounded_rationale, bounded_rule_id, bounded_summary,
-    check_cross_preference_alignment, extract_ruling_rule_markers, resolve_preference_states,
-};
-use crate::domain::{
-    ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MutantSpec, PreventionLayer,
-    RationaleText, RuleId, SignalSource, SignalSummary, WorkStratum,
-};
-use crate::event::{
-    AffectedCrates, CausalParents, HumanRulingPayload, LinkedTags, ObservationPayload,
-    PreferenceTension, ProposalPayload, ReproWitness, SignalBody, SignalEvent, SignalEventParams,
-    TradeOffCaseStudy,
-};
-use crate::log::SignalLog;
+use symbiote_babl::{CompactionProposal, PreferenceAlignmentFinding};
 
 fn oid() -> Result<GitOid, String> {
     GitOid::try_new("a".repeat(40)).map_err(|e| format!("{e:?}"))
@@ -112,42 +106,71 @@ fn preference_status_and_retirement_gate_methods_cover_all_variants() {
 }
 
 #[test]
-fn bounded_helpers_and_ruling_markers_handle_edge_cases() -> Result<(), String> {
-    assert_eq!(
-        bounded_rule_id("", "fallback:id").map(|r| String::from(r.as_str())).as_deref(),
-        Some("fallback:id")
-    );
-    assert_eq!(
-        bounded_rule_id("bad space!@#", "f").map(|r| String::from(r.as_str())).as_deref(),
-        Some("bad-space---")
-    );
-    let long = "a".repeat(200);
-    assert_eq!(bounded_rule_id(&long, "f").map(|r| r.as_str().len()), Some(128));
+fn long_rule_ids_and_ruling_markers_are_bounded_through_public_apis() -> Result<(), String> {
+    let mut log = SignalLog::with_defaults();
+    let prop_id = ev_id(8, 1)?;
+    admit_proposal(
+        &mut log,
+        prop_id,
+        WorkStratum::L2,
+        "rule:driver",
+        PreventionLayer::TypeShape,
+        None,
+        None,
+    )?;
+    let ruling = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::HumanRuling,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Accepted,
+        commit_oid: oid()?,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::try_new(vec![prop_id]).unwrap_or_default(),
+        body: SignalBody::HumanRuling(HumanRulingPayload {
+            target_event: prop_id,
+            verdict: HumanVerdict::Accepted,
+            rationale: rationale(
+                "Adopted [supersedes=rule:old] [retires=rule:legacy] [retires=] [supersedes=unclosed",
+            )?,
+            trade_off: None,
+        }),
+    })
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(ev_id(8, 2)?, ruling).is_ok());
 
-    assert_eq!(
-        bounded_summary("   \n\t  ").map(|s| String::from(s.as_str())).as_deref(),
-        Some("babl signal")
-    );
-    let long_sum = "x".repeat(600);
-    assert_eq!(bounded_summary(&long_sum).map(|s| s.as_str().len()), Some(512));
+    let rules = vec![
+        make_rule("rule:old", WorkStratum::L2, PreventionLayer::Guidance, "topic:m", &[], None)?,
+        make_rule(
+            "rule:legacy",
+            WorkStratum::L2,
+            PreventionLayer::Evaluation,
+            "topic:m2",
+            &[],
+            None,
+        )?,
+    ];
+    let resolved = resolve_preference_states(&rules, &log);
+    assert_eq!(resolved[0].status, PreferenceStatus::Superseded);
+    assert_eq!(resolved[1].status, PreferenceStatus::Retired);
 
-    assert_eq!(
-        bounded_rationale("   ").map(|r| String::from(r.as_str())).as_deref(),
-        Some("babl rationale")
-    );
-    let long_rat = "y".repeat(5000);
-    assert_eq!(bounded_rationale(&long_rat).map(|r| r.as_str().len()), Some(4096));
-
-    let markers = extract_ruling_rule_markers(
-        "Adopted [supersedes=rule:old] [retires=rule:legacy] [retires=] [supersedes=unclosed",
-    );
-    assert_eq!(
-        markers,
-        vec![
-            (rule_id("rule:old")?, PreferenceStatus::Superseded),
-            (rule_id("rule:legacy")?, PreferenceStatus::Retired),
-        ]
-    );
+    let long_strong = format!("rule:{}", "a".repeat(80));
+    let long_weak = format!("rule:{}", "b".repeat(80));
+    let long_rules = vec![
+        make_rule(
+            &long_strong,
+            WorkStratum::L3,
+            PreventionLayer::TypeShape,
+            "topic:long",
+            &[],
+            None,
+        )?,
+        make_rule(&long_weak, WorkStratum::L2, PreventionLayer::Guidance, "topic:long", &[], None)?,
+    ];
+    let (_, compactions) =
+        check_cross_preference_alignment(&long_rules, &SignalLog::with_defaults());
+    assert_eq!(compactions.len(), 1);
+    assert_eq!(compactions[0].proposal_id.as_str().len(), 128);
     Ok(())
 }
 

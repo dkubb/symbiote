@@ -537,10 +537,8 @@ fn build_clusters(log: &SignalLog) -> Vec<WeaknessCluster> {
             let affected_crates = AffectedCrates::try_new(crate_vec).unwrap_or_default();
             let linked_tags = LinkedTags::try_new(tag_vec).unwrap_or_default();
             let causal_parents = CausalParents::try_new(parent_vec).unwrap_or_default();
-            let cluster_id = bounded_rule_id(
-                &format!("cluster:{}:{}", acc.failure_class.as_str(), acc.anchor),
-                "cluster:weakness",
-            );
+            let cluster_id =
+                bounded_rule_id(&format!("cluster:{}:{}", acc.failure_class.as_str(), acc.anchor));
 
             cluster_id.map(|cluster_id| WeaknessCluster {
                 cluster_id,
@@ -705,14 +703,11 @@ fn find_paired_compaction(
                 witness: cluster.representative_witness.clone(),
             };
             let gate_status = check.gate_status();
-            let proposal_id = bounded_rule_id(
-                &format!(
-                    "compact:{}:retires:{}",
-                    cluster.cluster_id.as_str(),
-                    rule.rule_id.as_str()
-                ),
-                "compact:cluster",
-            );
+            let proposal_id = bounded_rule_id(&format!(
+                "compact:{}:retires:{}",
+                cluster.cluster_id.as_str(),
+                rule.rule_id.as_str()
+            ));
             let summary = bounded_summary(&format!(
                 "Retire `{}` ({}) once `{}` ({}) passes mutation exit checks",
                 rule.rule_id.as_str(),
@@ -765,8 +760,7 @@ fn build_promotion_proposal(
         cluster.stratum,
         has_clean_backtest,
     );
-    let rule_id =
-        bounded_rule_id(&format!("promote:{}", cluster.cluster_id.as_str()), "promote:rule");
+    let rule_id = bounded_rule_id(&format!("promote:{}", cluster.cluster_id.as_str()));
     let summary = bounded_summary(&format!(
         "Promote `{}` ({}x) from `{}` to `{}`: {}",
         cluster.failure_class.as_str(),

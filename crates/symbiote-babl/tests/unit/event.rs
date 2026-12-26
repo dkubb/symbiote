@@ -6,15 +6,13 @@ use alloc::vec::Vec;
 use symbiote_event_log::{CausalRecord as _, EventId};
 use symbiote_kernel::ArtifactDigest;
 
-use super::{
-    AffectedCrates, BoundedListError, BoundedUniqueList, CausalParents, HumanRulingPayload,
-    LinkedTags, ObservationPayload, PreferenceTension, PreferenceTensionError, ProposalPayload,
-    ProposalPayloadError, ReproWitness, SignalBody, SignalBodyKind, SignalEvent, SignalEventError,
-    SignalEventParams, TradeOffCaseStudy, TradeOffCaseStudyError,
-};
-use crate::domain::{
-    ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MutantSpec, PreventionLayer,
-    RationaleText, RequirementTag, RuleId, SignalSource, SignalSummary, UnsupportedFormatVersion,
+use symbiote_babl::{
+    AffectedCrates, BoundedListError, BoundedUniqueList, CausalParents, ClaimStatus, CrateName,
+    FormatVersion, GitOid, HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec,
+    ObservationPayload, PreferenceTension, PreferenceTensionError, PreventionLayer,
+    ProposalPayload, ProposalPayloadError, RationaleText, ReproWitness, RequirementTag, RuleId,
+    SignalBody, SignalBodyKind, SignalEvent, SignalEventError, SignalEventParams, SignalSource,
+    SignalSummary, TradeOffCaseStudy, TradeOffCaseStudyError, UnsupportedFormatVersion,
     WorkStratum,
 };
 

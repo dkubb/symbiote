@@ -4,7 +4,7 @@ use core::str::FromStr as _;
 
 use verin::Predicate as _;
 
-use super::{
+use symbiote_babl::{
     ClaimStatus, CrateName, FormatVersion, GitOid, GitOidError, GitSha1, GitSha256, HumanVerdict,
     LeadingLowercaseAscii, LeadingLowercaseError, MutantSpec, PreventionLayer, RationaleText,
     RequirementTag, RequirementTagDigits, RequirementTagError, RequirementTagPrefix, RuleId,

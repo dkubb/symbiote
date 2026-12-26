@@ -5,25 +5,18 @@ use alloc::vec::Vec;
 
 use symbiote_event_log::EventId;
 
-use super::{
-    FailureClass, OrthogonalChallengeKind, RulingError, RulingRequest, SignalLane,
-    analyze_signal_log, apply_human_ruling, classify_observation_failure_class,
-    effective_claim_status, plan_promotions,
+use symbiote_babl::{
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FailureClass, FormatVersion, GitOid,
+    HumanVerdict, LinkedTags, MutantSpec, MutationExitCheck, ObservationPayload,
+    OrthogonalChallengeKind, PreferenceRule, PreferenceStatus, PreferenceTension, PreventionLayer,
+    ProposalPayload, RationaleText, ReproWitness, RequirementTag, RetirementGateStatus, RuleId,
+    RulingError, RulingRequest, SignalBody, SignalEvent, SignalEventParams, SignalLane, SignalLog,
+    SignalSource, SignalSummary, TradeOffCaseStudy, WorkStratum, analyze_signal_log,
+    apply_human_ruling, classify_observation_failure_class, effective_claim_status,
+    plan_promotions,
 };
 #[cfg(feature = "serde")]
-use super::{PromotionPlan, PromotionReport};
-use crate::domain::{
-    ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MutantSpec, PreventionLayer,
-    RationaleText, RequirementTag, RuleId, SignalSource, SignalSummary, WorkStratum,
-};
-use crate::event::{
-    AffectedCrates, CausalParents, LinkedTags, ObservationPayload, PreferenceTension,
-    ProposalPayload, ReproWitness, SignalBody, SignalEvent, SignalEventParams, TradeOffCaseStudy,
-};
-use crate::log::SignalLog;
-use crate::preference::{
-    MutationExitCheck, PreferenceRule, PreferenceStatus, RetirementGateStatus,
-};
+use symbiote_babl::{PromotionPlan, PromotionReport};
 
 fn oid() -> Result<GitOid, String> {
     GitOid::try_new("a".repeat(40)).map_err(|e| format!("{e:?}"))
@@ -339,7 +332,7 @@ fn seed_engine_fixture() -> Result<(SignalLog, Vec<PreferenceRule>), String> {
                 target_event: ev_id(1, 9)?,
                 verdict: HumanVerdict::Contested,
                 commit_oid: oid()?,
-                rationale: rationale("needs more evidence")?,
+                rationale: rationale(&format!("needs\nmore\tevidence {}", "x".repeat(600)))?,
                 trade_off: None,
                 supersedes_rule: None,
                 retirement_gate: None,
@@ -881,7 +874,8 @@ mod apply_human_ruling {
             })
         );
 
-        // Satisfied retirement gate supersedes the accepted proposal and retires the rule.
+        // Satisfied retirement gate supersedes the accepted proposal and retires the rule
+        // (using a 4096-byte rationale so marker appending exercises bounded truncation).
         let outcome = apply_human_ruling(
             &mut log,
             &mut prefs,
@@ -890,7 +884,7 @@ mod apply_human_ruling {
                 target_event: prop_id,
                 verdict: HumanVerdict::Superseded,
                 commit_oid: oid()?,
-                rationale: rationale("superseded by stronger rule")?,
+                rationale: rationale(&"r".repeat(4096))?,
                 trade_off: None,
                 supersedes_rule: Some(rule_id("pref:boundary-prose")?),
                 retirement_gate: Some(MutationExitCheck {

@@ -4,21 +4,17 @@ use alloc::vec;
 use proptest::prelude::*;
 use symbiote_event_log::EventId;
 
-use super::{
-    MutationExitCheck, PreferenceAlignmentKind, PreferenceRule, PreferenceStatus,
-    RetirementGateStatus, bounded_rationale, bounded_rule_id, bounded_summary,
-    check_cross_preference_alignment, extract_ruling_rule_markers, resolve_preference_states,
+use symbiote_babl::{
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid,
+    HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec, MutationExitCheck,
+    ObservationPayload, PreferenceAlignmentKind, PreferenceRule, PreferenceStatus,
+    PreferenceTension, PreventionLayer, ProposalPayload, RationaleText, ReproWitness,
+    RetirementGateStatus, RuleId, SignalBody, SignalEvent, SignalEventParams, SignalLog,
+    SignalSource, SignalSummary, TradeOffCaseStudy, WorkStratum, check_cross_preference_alignment,
+    resolve_preference_states,
 };
-use crate::domain::{
-    ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MutantSpec, PreventionLayer,
-    RationaleText, RuleId, SignalSource, SignalSummary, WorkStratum,
-};
-use crate::event::{
-    AffectedCrates, CausalParents, HumanRulingPayload, LinkedTags, ObservationPayload,
-    PreferenceTension, ProposalPayload, ReproWitness, SignalBody, SignalEvent, SignalEventParams,
-    TradeOffCaseStudy,
-};
-use crate::log::SignalLog;
+#[cfg(feature = "serde")]
+use symbiote_babl::{CompactionProposal, PreferenceAlignmentFinding};
 
 fn rule(
     id: &str,
@@ -92,29 +88,82 @@ proptest! {
     }
 
     #[test]
-    fn bounded_helpers_and_markers_never_violate_bounds(
-        raw in "[a-zA-Z0-9 _!\\n\\t\\[\\]=:-]{0,160}",
-        mode in 0u8..4,
+    fn long_rule_ids_and_ruling_markers_stay_bounded_via_public_apis(
+        raw in "[a-zA-Z0-9 _!\\n\\t:-]{1,32}",
+        pad_len in 64usize..96,
     ) {
-        let input = match mode {
-            0 => String::new(),
-            1 => String::from("   \n\t  "),
-            2 => format!("{raw}{}", "x".repeat(4200)),
-            _ => raw.clone(),
-        };
-        let rid = bounded_rule_id(&input, "fb:rule");
-        prop_assert!(rid.is_some());
-        if let Some(r) = rid {
-            prop_assert!((1..=128).contains(&r.as_str().len()));
-        }
-        let sum = bounded_summary(&input);
-        prop_assert!(sum.is_some());
-        let rat = bounded_rationale(&input);
-        prop_assert!(rat.is_some());
+        let oid = GitOid::try_new("d".repeat(40))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let mut log = SignalLog::with_defaults();
+        let prop_id = EventId::try_new(9, 1)
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let ruling_id = EventId::try_new(9, 2)
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let prop_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Proposed,
+            commit_oid: oid.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Proposal(
+                ProposalPayload::try_new(
+                    RuleId::try_new(String::from("r:drv"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    PreventionLayer::TypeShape,
+                    None,
+                    SignalSummary::try_new(String::from("drv"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    RationaleText::try_new(String::from("drv"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    None,
+                )
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            ),
+        })
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert!(log.admit(prop_id, prop_ev).is_ok());
 
         let marked = format!("{raw} [supersedes=r:1] [retires=r:2] [supersedes=] [supersedes=unclosed");
-        let parsed = extract_ruling_rule_markers(&marked);
-        prop_assert!(parsed.len() >= 2);
+        let ruling_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Accepted,
+            commit_oid: oid,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![prop_id]).unwrap_or_default(),
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: prop_id,
+                verdict: HumanVerdict::Accepted,
+                rationale: RationaleText::try_new(marked)
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                trade_off: None,
+            }),
+        })
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert!(log.admit(ruling_id, ruling_ev).is_ok());
+
+        let rules = vec![
+            rule("r:1", WorkStratum::L2, PreventionLayer::Guidance, "t:m1", &[], None)?,
+            rule("r:2", WorkStratum::L2, PreventionLayer::Evaluation, "t:m2", &[], None)?,
+        ];
+        let resolved = resolve_preference_states(&rules, &log);
+        prop_assert_eq!(resolved[0].status, PreferenceStatus::Superseded);
+        prop_assert_eq!(resolved[1].status, PreferenceStatus::Retired);
+
+        let long_strong = format!("r:{}", "a".repeat(pad_len));
+        let long_weak = format!("r:{}", "b".repeat(pad_len));
+        let long_rules = vec![
+            rule(&long_strong, WorkStratum::L3, PreventionLayer::TypeShape, "t:long", &[], None)?,
+            rule(&long_weak, WorkStratum::L2, PreventionLayer::Guidance, "t:long", &[], None)?,
+        ];
+        let (_, compactions) = check_cross_preference_alignment(&long_rules, &SignalLog::with_defaults());
+        prop_assert_eq!(compactions.len(), 1);
+        prop_assert_eq!(compactions[0].proposal_id.as_str().len(), 128);
     }
 
     #[test]
@@ -348,12 +397,12 @@ proptest! {
             prop_assert_eq!(d_r, resolved.clone());
             let j_f = serde_json::to_string(&findings)
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
-            let d_f: alloc::vec::Vec<super::PreferenceAlignmentFinding> =
+            let d_f: alloc::vec::Vec<PreferenceAlignmentFinding> =
                 serde_json::from_str(&j_f).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             prop_assert_eq!(d_f, findings.clone());
             let j_c = serde_json::to_string(&compactions)
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
-            let d_c: alloc::vec::Vec<super::CompactionProposal> =
+            let d_c: alloc::vec::Vec<CompactionProposal> =
                 serde_json::from_str(&j_c).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             prop_assert_eq!(d_c, compactions.clone());
         }

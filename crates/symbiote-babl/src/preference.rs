@@ -324,7 +324,7 @@ pub fn resolve_preference_states(rules: &[PreferenceRule], log: &SignalLog) -> V
     resolved
 }
 
-pub(crate) fn bounded_rule_id(raw: &str, fallback: &str) -> Option<RuleId> {
+pub(crate) fn bounded_rule_id(raw: &str) -> Option<RuleId> {
     let mut cleaned = String::new();
     for ch in raw.chars() {
         if cleaned.len() >= 128 {
@@ -336,8 +336,7 @@ pub(crate) fn bounded_rule_id(raw: &str, fallback: &str) -> Option<RuleId> {
             cleaned.push('-');
         }
     }
-    let candidate = if cleaned.is_empty() { String::from(fallback) } else { cleaned };
-    RuleId::try_new(candidate).ok()
+    RuleId::try_new(cleaned).ok()
 }
 
 pub(crate) fn bounded_summary(raw: &str) -> Option<SignalSummary> {
@@ -349,9 +348,7 @@ pub(crate) fn bounded_summary(raw: &str) -> Option<SignalSummary> {
         }
         cleaned.push(normalized);
     }
-    let trimmed = cleaned.trim();
-    let candidate = if trimmed.is_empty() { "babl signal" } else { trimmed };
-    SignalSummary::try_new(String::from(candidate)).ok()
+    SignalSummary::try_new(String::from(cleaned.trim())).ok()
 }
 
 pub(crate) fn bounded_rationale(raw: &str) -> Option<RationaleText> {
@@ -362,9 +359,7 @@ pub(crate) fn bounded_rationale(raw: &str) -> Option<RationaleText> {
         }
         out.push(ch);
     }
-    let trimmed = out.trim();
-    let candidate = if trimmed.is_empty() { "babl rationale" } else { trimmed };
-    RationaleText::try_new(String::from(candidate)).ok()
+    RationaleText::try_new(String::from(out.trim())).ok()
 }
 
 fn build_compaction_proposal(
@@ -424,10 +419,11 @@ fn build_compaction_proposal(
     let parent_vec: Vec<_> =
         parent_ids.into_iter().take(crate::domain::MAX_CAUSAL_PARENTS).collect();
     let causal_parents = CausalParents::try_new(parent_vec).unwrap_or_default();
-    let proposal_id = bounded_rule_id(
-        &format!("compact:{}:retires:{}", stronger.rule_id.as_str(), weaker.rule_id.as_str()),
-        "compact:rule",
-    );
+    let proposal_id = bounded_rule_id(&format!(
+        "compact:{}:retires:{}",
+        stronger.rule_id.as_str(),
+        weaker.rule_id.as_str()
+    ));
     let summary = bounded_summary(&format!(
         "Retire `{}` ({}) superseded by `{}` ({})",
         weaker.rule_id.as_str(),

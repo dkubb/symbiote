@@ -1,4 +1,7 @@
-use super::{
+use symbiote_babl::{
+    BacktestVerdict, BurndownGateStatus, BurndownMode, CandidateDetectorKind, ClaimStatus,
+    DraftBranchSafety, FailureClass, HumanVerdict, OrthogonalChallengeKind, PreferenceStatus,
+    PreventionLayer, RetirementGateStatus, SignalBodyKind, SignalLane, SignalSource, WorkStratum,
     check_alignment_score, check_backtest_verdict, check_body_status_compatible,
     check_burndown_gate, check_candidate_signal_source, check_candidate_target_layer,
     check_challenge_lane, check_claim_transition, check_clean_backtest_catch,
@@ -7,13 +10,6 @@ use super::{
     check_preference_transition, check_promote_one_layer, check_retirement_gate,
     check_route_prevention_layer, check_source_allows_status,
 };
-use crate::backtest::{
-    BacktestVerdict, BurndownGateStatus, BurndownMode, CandidateDetectorKind, DraftBranchSafety,
-};
-use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource, WorkStratum};
-use crate::engine::{FailureClass, OrthogonalChallengeKind, SignalLane};
-use crate::event::SignalBodyKind;
-use crate::preference::{PreferenceStatus, RetirementGateStatus};
 
 mod check_format_version_wire {
     use super::*;

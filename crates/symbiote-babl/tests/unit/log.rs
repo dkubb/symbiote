@@ -5,15 +5,12 @@ use alloc::vec::Vec;
 
 use symbiote_event_log::{Accepted, CausalDepth, EventCapacity, EventId, Refusal};
 
-use super::{SignalAdmissionError, SignalLog};
-use crate::domain::{
-    ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, PreventionLayer, RationaleText,
-    RequirementTag, RuleId, SignalSource, SignalSummary, WorkStratum,
-};
-use crate::event::{
-    AffectedCrates, CausalParents, HumanRulingPayload, LinkedTags, ObservationPayload,
-    PreferenceTension, ProposalPayload, SignalBody, SignalEvent, SignalEventParams,
-    TradeOffCaseStudy,
+use symbiote_babl::{
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid,
+    HumanRulingPayload, HumanVerdict, LinkedTags, ObservationPayload, PreferenceTension,
+    PreventionLayer, ProposalPayload, RationaleText, RequirementTag, RuleId, SignalAdmissionError,
+    SignalBody, SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary,
+    TradeOffCaseStudy, WorkStratum,
 };
 
 fn ev_id(producer: u16, seq: u64) -> Result<EventId, String> {

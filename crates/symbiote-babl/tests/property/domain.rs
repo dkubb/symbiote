@@ -5,7 +5,7 @@ use core::str::FromStr as _;
 use proptest::prelude::*;
 use verin::Predicate as _;
 
-use super::{
+use symbiote_babl::{
     ClaimStatus, CrateName, FormatVersion, GitOid, GitOidError, HumanVerdict,
     LeadingLowercaseAscii, LeadingLowercaseError, MutantSpec, PreventionLayer, RationaleText,
     RequirementTag, RequirementTagError, RuleId, SignalSource, SignalSummary,

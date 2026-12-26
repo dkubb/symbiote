@@ -4,21 +4,17 @@ use alloc::vec;
 use proptest::prelude::*;
 use symbiote_event_log::EventId;
 
-use super::{
-    FailureClass, OrthogonalChallengeKind, RulingError, RulingRequest, SignalLane,
-    analyze_signal_log, apply_human_ruling, classify_observation_failure_class,
-    effective_claim_status, plan_promotions,
+use symbiote_babl::{
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FailureClass, FormatVersion, GitOid,
+    HumanVerdict, LinkedTags, MutantSpec, MutationExitCheck, ObservationPayload,
+    OrthogonalChallengeKind, PreferenceRule, PreferenceStatus, PreferenceTension, PreventionLayer,
+    ProposalPayload, RationaleText, ReproWitness, RequirementTag, RuleId, RulingError,
+    RulingRequest, SignalBody, SignalEvent, SignalEventParams, SignalLane, SignalLog, SignalSource,
+    SignalSummary, TradeOffCaseStudy, WorkStratum, analyze_signal_log, apply_human_ruling,
+    classify_observation_failure_class, effective_claim_status, plan_promotions,
 };
-use crate::domain::{
-    ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MutantSpec, PreventionLayer,
-    RationaleText, RequirementTag, RuleId, SignalSource, SignalSummary, WorkStratum,
-};
-use crate::event::{
-    AffectedCrates, CausalParents, LinkedTags, ObservationPayload, PreferenceTension,
-    ProposalPayload, ReproWitness, SignalBody, SignalEvent, SignalEventParams, TradeOffCaseStudy,
-};
-use crate::log::SignalLog;
-use crate::preference::{MutationExitCheck, PreferenceRule, PreferenceStatus};
+#[cfg(feature = "serde")]
+use symbiote_babl::{PromotionPlan, PromotionReport};
 
 fn oid() -> Result<GitOid, TestCaseError> {
     GitOid::try_new("c".repeat(40)).map_err(|e| TestCaseError::fail(format!("{e:?}")))
@@ -528,7 +524,7 @@ proptest! {
                 target_event: p_only_id,
                 verdict: HumanVerdict::Contested,
                 commit_oid: oid()?,
-                rationale: RationaleText::try_new(String::from("disputed prop"))
+                rationale: RationaleText::try_new(format!("disputed\nprop\t{}", "x".repeat(600)))
                     .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                 trade_off: None,
                 supersedes_rule: None,
@@ -578,12 +574,12 @@ proptest! {
         {
             let j_r = serde_json::to_string(&report)
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
-            let d_r: super::PromotionReport =
+            let d_r: PromotionReport =
                 serde_json::from_str(&j_r).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             prop_assert_eq!(d_r, report);
             let j_p = serde_json::to_string(&final_plan)
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
-            let d_p: super::PromotionPlan =
+            let d_p: PromotionPlan =
                 serde_json::from_str(&j_p).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             prop_assert_eq!(d_p, final_plan);
         }
@@ -809,7 +805,7 @@ mod apply_human_ruling {
                     target_event: prop_id,
                     verdict,
                     commit_oid: oid()?,
-                    rationale: RationaleText::try_new(String::from("decide")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    rationale: RationaleText::try_new("r".repeat(4096)).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                     trade_off: trade_off.clone(),
                     supersedes_rule: Some(p2.clone()),
                     retirement_gate: Some(gate.clone()),
