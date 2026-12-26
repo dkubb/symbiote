@@ -9445,6 +9445,727 @@ fn babl_11_golden_v1_jsonl_fixtures_replay_cleanly_and_tampered_lines_fail_close
     }
 }
 
+mod report_protocol_and_cancel_regressions {
+    use std::collections::{BTreeSet, VecDeque};
+
+    use symbiote_atlas::{InMemoryPatternCatalog, sequence};
+    use symbiote_context::{Context, ContextStore};
+    use symbiote_kernel::{CapabilityId, EpochMillis, JobId, JobPhase, JobRecord, SessionId};
+    use symbiote_petri::GuardTag;
+    use symbiote_runtime::{
+        CancelSignal, Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore,
+        JobDeadlineTarget, JobReportCursor, JobReportSeq, MAX_CANCEL_TERMINAL_WAIT_MILLIS,
+        OrderedWorkerPort, ProducerProvenance, RuntimeError, SequencedWorkerReport, SessionBinding,
+        SteeringGuidance, TickKind, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+        WorkerRetentionState, WorkerSessionError, verify_worker_session_binding,
+        verify_worker_session_context_match,
+    };
+    use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+    #[derive(Debug, Default)]
+    struct BoundDurableWorker {
+        now: Option<EpochMillis>,
+        binding: Option<SessionBinding>,
+        initial_context: Option<Context<String>>,
+        in_flight: BTreeSet<JobId>,
+        reports: VecDeque<WorkerReport<String>>,
+        unacked: Option<WorkerReport<String>>,
+    }
+
+    impl WorkerPort<String> for BoundDurableWorker {
+        fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+            let _ = self.in_flight.insert(job.job_id);
+            Ok(())
+        }
+
+        fn send_cancel(&mut self, _job: JobId, _signal: CancelSignal) {}
+
+        fn producer_provenance(&self, _job: &DispatchedJob<String>) -> ProducerProvenance {
+            ProducerProvenance::Synthetic
+        }
+
+        fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+            self.reports.pop_front()
+        }
+
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+            if let Some(report) = &self.unacked {
+                return Some(report.clone());
+            }
+            let report = self.reports.pop_front()?;
+            self.unacked = Some(report.clone());
+            Some(report)
+        }
+
+        fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
+            None
+        }
+
+        fn acknowledge_report(&mut self, job: JobId) {
+            if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
+                self.unacked = None;
+            }
+        }
+
+        fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+            self.unacked.clone()
+        }
+
+        fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+            None
+        }
+
+        fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+            if self.in_flight.contains(&job) {
+                WorkerJobOwnership::Owned
+            } else {
+                WorkerJobOwnership::Unknown
+            }
+        }
+
+        fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
+            None
+        }
+
+        fn current_epoch_millis(&self) -> Option<EpochMillis> {
+            self.now
+        }
+
+        fn session_binding(&self) -> Option<SessionBinding> {
+            self.binding
+        }
+
+        fn retention_state(&self) -> WorkerRetentionState {
+            if self.in_flight.is_empty() && self.reports.is_empty() && self.unacked.is_none() {
+                WorkerRetentionState::Clean
+            } else {
+                WorkerRetentionState::RetainingWork
+            }
+        }
+
+        fn verify_session_binding(
+            &self,
+            expected: SessionBinding,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_binding(self.session_binding(), self.retention_state(), expected)
+        }
+
+        fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+            self.verify_session_binding(binding)?;
+            self.binding = Some(binding);
+            Ok(())
+        }
+
+        fn session_initial_context(&self) -> Option<&Context<String>> {
+            self.initial_context.as_ref()
+        }
+
+        fn verify_session_binding_with_context(
+            &self,
+            expected: SessionBinding,
+            initial_context: &Context<String>,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+
+        fn bind_session_with_context(
+            &mut self,
+            binding: SessionBinding,
+            initial_context: &Context<String>,
+        ) -> Result<(), WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.binding = Some(binding);
+            self.initial_context = Some(initial_context.clone());
+            Ok(())
+        }
+
+        fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+        fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
+    }
+
+    #[test]
+    fn clockless_worker_stays_blocked_in_cancel_observed_without_recording_cancelled() {
+        let checked = (|| -> Option<()> {
+            let j1 = JobId::const_new::<1>();
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                BoundDurableWorker { now: None, ..BoundDurableWorker::default() },
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(SessionId::const_new::<516>(), wf, Context::empty(), tag)
+                    .ok()?,
+            );
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let cancel_ev = coord.request_cancel(j1).ok()?.id();
+            coord
+                .worker_mut()
+                .reports
+                .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event: cancel_ev });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::CancelObserved));
+            let events_before = coord.view().event_log().accepted().len();
+
+            for _ in 0..3 {
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                assert_eq!(coord.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Blocked));
+            }
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::CancelObserved));
+            assert_eq!(coord.view().event_log().accepted().len(), events_before);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn dropped_sequenced_report_does_not_hide_overdue_cancel() {
+        let checked = (|| -> Option<()> {
+            let j1 = JobId::const_new::<1>();
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let s1 = JobReportSeq::INITIAL;
+            let s2 = JobReportSeq::const_new::<2>();
+            let inner = BoundDurableWorker {
+                now: Some(EpochMillis::from_millis(1_000)),
+                ..BoundDurableWorker::default()
+            };
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                OrderedWorkerPort::new(inner),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(SessionId::const_new::<517>(), wf, Context::empty(), tag)
+                    .ok()?,
+            );
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(
+                coord.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: s1,
+                    report: WorkerReport::Started { job: j1 },
+                }),
+                Ok(())
+            );
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let cancel_ev = coord.request_cancel(j1).ok()?.id();
+            assert_eq!(
+                coord.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: s2,
+                    report: WorkerReport::CancelAcknowledged { job: j1, cancel_event: cancel_ev },
+                }),
+                Ok(())
+            );
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::CancelObserved));
+
+            // Swap in a clocked worker past the cancel terminal wait holding a conflicting seq 1.
+            let binding = coord.session_binding()?;
+            let swapped_inner = BoundDurableWorker {
+                now: Some(EpochMillis::from_millis(1_000 + MAX_CANCEL_TERMINAL_WAIT_MILLIS)),
+                ..BoundDurableWorker::default()
+            };
+            let mut swapped = OrderedWorkerPort::new(swapped_inner);
+            assert!(swapped.bind_session_with_context(binding, &Context::empty()).is_ok());
+            let _ = swapped.inner_mut().in_flight.insert(j1);
+            swapped.restore_job_seq(j1, s1);
+            assert_eq!(
+                swapped.enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: s1,
+                    report: WorkerReport::InDoubt { job: j1 },
+                }),
+                Ok(())
+            );
+            assert_eq!(swapped.poll_durable_report(), Some(WorkerReport::InDoubt { job: j1 }));
+            *coord.worker_mut() = swapped;
+
+            // Dropping the conflicting reused-sequence report must not mask CancelTerminalOverdue.
+            assert_eq!(coord.tick(), Err(RuntimeError::CancelTerminalOverdue(j1)));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::CancelObserved));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(feature = "serde")]
+    mod file_store {
+        use std::fs;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use symbiote_kernel::{RetrySafetyEvidence, RetryWitnessId};
+        use symbiote_runtime::{
+            EVENT_LOG_FILE_NAME, EventLogStore as _, FileEventLogStore,
+            MAX_STORED_REFUSALS_PER_JOB, RefusalLimit, ReportDropCause, TickOutcome,
+        };
+
+        use super::*;
+
+        static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        struct ScopedDir(PathBuf);
+
+        impl ScopedDir {
+            fn new(label: &str) -> Option<Self> {
+                let id = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("symbiote-int-file-proto-{label}-{}-{id}", std::process::id()));
+                drop(fs::remove_dir_all(&path));
+                fs::create_dir_all(&path).ok()?;
+                Some(Self(path))
+            }
+        }
+
+        impl Drop for ScopedDir {
+            fn drop(&mut self) {
+                drop(fs::remove_dir_all(&self.0));
+            }
+        }
+
+        type FileCoord<W> = Coordinator<
+            String,
+            FileEventLogStore,
+            InMemoryPatternCatalog<CapabilityId, GuardTag>,
+            W,
+            DeterministicEnv,
+            CausalFifoRanker,
+        >;
+
+        fn recover_file_coord<W: WorkerPort<String>>(
+            dir: &std::path::Path,
+            worker: W,
+            contexts: ContextStore<String>,
+        ) -> Option<FileCoord<W>> {
+            Coordinator::recover(
+                FileEventLogStore::open(dir).ok()?,
+                InMemoryPatternCatalog::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                contexts,
+            )
+            .ok()
+        }
+
+        #[test]
+        fn file_store_numbered_takeover_and_live_swap_preserve_sequence_cursors() {
+            let checked = (|| -> Option<()> {
+                let dir = ScopedDir::new("numbered-takeover")?;
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let (s1, s2, s3) = (
+                    JobReportSeq::INITIAL,
+                    JobReportSeq::const_new::<2>(),
+                    JobReportSeq::const_new::<3>(),
+                );
+
+                let mut coord = Coordinator::new(
+                    FileEventLogStore::open(&dir.0).ok()?,
+                    InMemoryPatternCatalog::new(),
+                    BoundDurableWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<580>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // Three unnumbered reports must not advance the numbered sequence cursor.
+                for report in [
+                    WorkerReport::Started { job: j1 },
+                    WorkerReport::InDoubt { job: j1 },
+                    WorkerReport::Reconciled { job: j1 },
+                ] {
+                    coord.worker_mut().reports.push_back(report);
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                let binding = coord.session_binding()?;
+                let contexts = coord.contexts().clone();
+                drop(coord);
+
+                // Reopen with a numbered worker: seq 1 must be preserved, not skipped.
+                let mut numbered = OrderedWorkerPort::new(BoundDurableWorker::default());
+                assert!(numbered.bind_session_with_context(binding, &Context::empty()).is_ok());
+                let mut rec = recover_file_coord(&dir.0, numbered, contexts.clone())?;
+                assert_eq!(rec.store().job_report_cursor(j1), None);
+                assert_eq!(
+                    rec.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: s1,
+                        report: WorkerReport::InDoubt { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(rec.store().job_report_cursor(j1), Some(JobReportCursor::Next(s2)));
+                drop(rec);
+
+                // Reopen with an unnumbered worker: unnumbered reports keep cursor Next(2).
+                let mut unnumbered = BoundDurableWorker::default();
+                assert!(unnumbered.bind_session_with_context(binding, &Context::empty()).is_ok());
+                let mut rec_un = recover_file_coord(&dir.0, unnumbered, contexts.clone())?;
+                rec_un.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+                assert_eq!(rec_un.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(rec_un.store().job_report_cursor(j1), Some(JobReportCursor::Next(s2)));
+                drop(rec_un);
+
+                // Live-swap a fresh numbered worker via worker_mut(): cursor Next(2) is restored.
+                let mut live_a = OrderedWorkerPort::new(BoundDurableWorker::default());
+                assert!(live_a.bind_session_with_context(binding, &Context::empty()).is_ok());
+                let mut rec_live = recover_file_coord(&dir.0, live_a, contexts)?;
+                let mut live_b = OrderedWorkerPort::new(BoundDurableWorker::default());
+                assert!(live_b.bind_session_with_context(binding, &Context::empty()).is_ok());
+                let _ = live_b.inner_mut().in_flight.insert(j1);
+                *rec_live.worker_mut() = live_b;
+                assert_eq!(rec_live.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                assert_eq!(
+                    rec_live.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: s2,
+                        report: WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: Vec::new(),
+                            expansion: None,
+                        },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(rec_live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(rec_live.store().job_report_cursor(j1), Some(JobReportCursor::Next(s3)));
+                assert_eq!(rec_live.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn file_store_repeated_unsequenced_worker_in_doubt_is_acknowledged_across_reopen_and_live_swap()
+         {
+            let checked = (|| -> Option<()> {
+                let dir = ScopedDir::new("repeat-doubt")?;
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let ev_evidence =
+                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+
+                let mut coord = Coordinator::new(
+                    FileEventLogStore::open(&dir.0).ok()?,
+                    InMemoryPatternCatalog::new(),
+                    BoundDurableWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<600>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let _ = coord.worker_mut().in_flight.remove(&j1);
+                drop(coord.record_retry_evidence(j1, ev_evidence).ok()?);
+
+                let binding = coord.session_binding()?;
+                let contexts = coord.contexts().clone();
+                let accepted_before = coord.view().event_log().accepted().len();
+                let rejected_before = coord.store().load_snapshot().ok()?.rejected.len();
+
+                // Live swap holding repeated worker InDoubt acknowledges with zero new events.
+                let mut live_worker = BoundDurableWorker::default();
+                assert!(live_worker.bind_session_with_context(binding, &Context::empty()).is_ok());
+                live_worker.reports.push_back(WorkerReport::InDoubt { job: j1 });
+                assert_eq!(
+                    live_worker.poll_durable_report(),
+                    Some(WorkerReport::InDoubt { job: j1 })
+                );
+                *coord.worker_mut() = live_worker;
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                assert_eq!(coord.worker().unacknowledged_report(), None);
+                assert_eq!(coord.view().event_log().accepted().len(), accepted_before);
+                assert_eq!(coord.store().load_snapshot().ok()?.rejected.len(), rejected_before);
+                drop(coord);
+
+                // Crash reopen with FileEventLogStore acknowledges repeated worker InDoubt cleanly.
+                let mut reopened_worker = BoundDurableWorker::default();
+                assert!(
+                    reopened_worker.bind_session_with_context(binding, &Context::empty()).is_ok()
+                );
+                reopened_worker.reports.push_back(WorkerReport::InDoubt { job: j1 });
+                assert_eq!(
+                    reopened_worker.poll_durable_report(),
+                    Some(WorkerReport::InDoubt { job: j1 })
+                );
+                let rec = Coordinator::recover(
+                    FileEventLogStore::open(&dir.0).ok()?,
+                    InMemoryPatternCatalog::new(),
+                    reopened_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    contexts,
+                )
+                .ok()?;
+                assert_eq!(rec.worker().unacknowledged_report(), None);
+                assert_eq!(rec.view().event_log().accepted().len(), accepted_before);
+                assert_eq!(rec.store().load_snapshot().ok()?.rejected.len(), rejected_before);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn file_store_duplicate_sequenced_report_across_worker_swap_is_dropped_on_reopen() {
+            let checked = (|| -> Option<()> {
+                let dir = ScopedDir::new("dup-seq")?;
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let s1 = JobReportSeq::INITIAL;
+
+                let mut coord = Coordinator::new(
+                    FileEventLogStore::open(&dir.0).ok()?,
+                    InMemoryPatternCatalog::new(),
+                    OrderedWorkerPort::new(BoundDurableWorker::default()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<660>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(
+                    coord.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: s1,
+                        report: WorkerReport::Started { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let binding = coord.session_binding()?;
+                let contexts = coord.contexts().clone();
+                drop(coord);
+
+                // Reopen with a swapped worker holding a different report under reused seq 1.
+                let mut swapped = OrderedWorkerPort::new(BoundDurableWorker::default());
+                assert!(swapped.bind_session_with_context(binding, &Context::empty()).is_ok());
+                swapped.restore_job_seq(j1, s1);
+                assert_eq!(
+                    swapped.enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: s1,
+                        report: WorkerReport::InDoubt { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(swapped.poll_durable_report(), Some(WorkerReport::InDoubt { job: j1 }));
+
+                let mut rec = Coordinator::recover(
+                    FileEventLogStore::open(&dir.0).ok()?,
+                    InMemoryPatternCatalog::new(),
+                    swapped,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    contexts,
+                )
+                .ok()?;
+                assert_eq!(
+                    rec.tick().ok()?,
+                    TickOutcome::ReportDropped {
+                        job: j1,
+                        cause: ReportDropCause::NumberUsed { seq: s1, other_recorded: true },
+                    }
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn file_store_per_job_refusal_cap_notes_truncation_and_records_valid_report_across_reopen()
+        {
+            let checked = (|| -> Option<()> {
+                let dir = ScopedDir::new("refusal-cap")?;
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+
+                let mut coord = Coordinator::new(
+                    FileEventLogStore::open(&dir.0).ok()?,
+                    InMemoryPatternCatalog::new(),
+                    OrderedWorkerPort::new(BoundDurableWorker::default()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<670>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                let mut seq = 1u64;
+                for _ in 0..MAX_STORED_REFUSALS_PER_JOB {
+                    let s = JobReportSeq::try_from_u64(seq)?;
+                    seq += 1;
+                    assert_eq!(
+                        coord.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                            seq: s,
+                            report: WorkerReport::Reconciled { job: j1 },
+                        }),
+                        Ok(())
+                    );
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                }
+
+                // The 32nd stored refusal on disk must record the truncation notice.
+                let raw_log = fs::read_to_string(dir.0.join(EVENT_LOG_FILE_NAME)).ok()?;
+                assert!(raw_log.contains("later ones are not stored"));
+
+                // The 33rd refused report is dropped with RefusalLimit::Job and persists cursor.
+                let s33 = JobReportSeq::try_from_u64(seq)?;
+                seq += 1;
+                assert_eq!(
+                    coord.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: s33,
+                        report: WorkerReport::Reconciled { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert!(matches!(
+                    coord.tick().ok()?,
+                    TickOutcome::ReportDropped {
+                        job,
+                        cause: ReportDropCause::RefusalNotStored { limit: RefusalLimit::Job, .. },
+                    } if job == j1
+                ));
+
+                let binding = coord.session_binding()?;
+                let contexts = coord.contexts().clone();
+                drop(coord);
+
+                // Reopen FileEventLogStore and deliver Started + Succeeded behind capped refusals.
+                let mut resumed_worker = OrderedWorkerPort::new(BoundDurableWorker::default());
+                assert!(
+                    resumed_worker.bind_session_with_context(binding, &Context::empty()).is_ok()
+                );
+                let mut rec = Coordinator::recover(
+                    FileEventLogStore::open(&dir.0).ok()?,
+                    InMemoryPatternCatalog::new(),
+                    resumed_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    contexts,
+                )
+                .ok()?;
+                let s34 = JobReportSeq::try_from_u64(seq)?;
+                let s35 = JobReportSeq::try_from_u64(seq + 1)?;
+                assert_eq!(
+                    rec.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: s34,
+                        report: WorkerReport::Started { job: j1 },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(
+                    rec.worker_mut().enqueue_sequenced_report(SequencedWorkerReport {
+                        seq: s35,
+                        report: WorkerReport::Succeeded {
+                            job: j1,
+                            outcome: tag,
+                            context_delta: Vec::new(),
+                            expansion: None,
+                        },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(all(unix, feature = "sync-probe"))]
+        #[test]
+        fn file_context_log_open_syncs_descriptor_before_reading() {
+            use std::cell::RefCell;
+            use std::io::{self, Seek as _};
+            use std::os::unix::fs::MetadataExt as _;
+            use std::rc::Rc;
+
+            use symbiote_context::ContextId;
+            use symbiote_runtime::sync_probe::{SyncFn, with_sync};
+            use symbiote_runtime::{
+                CONTEXT_LOG_FILE_NAME, ContextStoreSink as _, FileContextLog, SessionPersistence,
+            };
+
+            let checked = (|| -> Option<()> {
+                let dir = ScopedDir::new("ctx-sync-order")?;
+                let persistence = SessionPersistence::open(&dir.0).ok()?;
+                let (ev_log, mut ctx_log, _contexts) =
+                    persistence.open_session_logs::<String>().ok()?;
+                let ctx_id = ContextId::const_new::<1>();
+                let ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+                ctx_log.persist_context(ctx_id, &ctx).ok()?;
+                drop((ev_log, ctx_log));
+
+                let ctx_ino = fs::metadata(dir.0.join(CONTEXT_LOG_FILE_NAME)).ok()?.ino();
+                let synced_inos = Rc::new(RefCell::new(Vec::new()));
+                let seen = Rc::clone(&synced_inos);
+                let seek_ctx_on_sync: SyncFn = Rc::new(move |mut file: &fs::File| {
+                    let ino = file.metadata()?.ino();
+                    seen.borrow_mut().push(ino);
+                    if ino == ctx_ino {
+                        let _ = file.seek(io::SeekFrom::End(0))?;
+                    }
+                    Ok(())
+                });
+                let reopened =
+                    with_sync(seek_ctx_on_sync, || FileContextLog::<String>::open(&dir.0)).ok()?;
+                assert!(synced_inos.borrow().contains(&ctx_ino));
+                assert_eq!(reopened.1.get(ctx_id), None);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+}
+
 #[cfg(feature = "serde")]
 mod proptests {
     use std::fs;
