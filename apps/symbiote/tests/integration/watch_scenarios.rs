@@ -959,6 +959,8 @@ fn watch_08_cycle_window_budget_exhaustion_and_mid_exploration_preemption_clean_
 struct TwoCycles {
     /// The Cargo commands and environments of the DST sweeps.
     sweeps: Vec<(CommandSpec, ChildEnvPolicy)>,
+    /// The JSONL signal log.
+    log: String,
 }
 
 impl TwoCycles {
@@ -1000,11 +1002,12 @@ fn sweep_twice(name: &str, first_sweep: ProcessOutput) -> Option<TwoCycles> {
     let interrupt = AtomicBool::new(false);
     let report =
         execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).ok();
+    let log = fs::read_to_string(&log_file).ok();
     drop(fs::remove_dir_all(&root));
     drop(report?);
     let mut sweeps = runner.cargo_specs;
     sweeps.retain(|(spec, _)| spec.args.as_slice().iter().any(|arg| arg == "--start-seed"));
-    (sweeps.len() == 2).then_some(TwoCycles { sweeps })
+    (sweeps.len() == 2).then_some(TwoCycles { sweeps, log: log? })
 }
 
 /// Known flaw: `T-BUG-WATCH-CURSOR-SKIPS-UNRUN-SEEDS`. Remove `should_panic` with the fix.
@@ -1023,4 +1026,28 @@ fn a_sweep_that_does_not_build_keeps_its_seed_window() {
         Some(vec!["0", "0"]),
         "seeds 0..10 never ran, but the next sweep does not start at 0"
     );
+}
+
+/// Known flaw: `T-BUG-WATCH-DST-FAILURE-WITNESS`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the signal log has no witness for failing seed 3")]
+fn a_failed_sweep_records_the_failing_seed() {
+    let stderr = format!(
+        "{}DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cargo xtask dst \
+         --profile bounded --start-seed 3 --seeds 1 --trials 8 --filter \
+         'test(=seed_window::power_loss)'\" error=Oracle\n",
+        "   Compiling symbiote-sim v0.0.0\n".repeat(20)
+    );
+    let failure = ProcessOutput::new(ProcessExit::Exited(ExitCode::new(1)), "", &stderr);
+    let cycles = sweep_twice("witness", failure);
+    assert!(cycles.is_some(), "the two watch cycles did not complete");
+    let records = cycles.and_then(|cycles| parse_and_replay_signal_log(&cycles.log).ok());
+    assert!(records.is_some(), "the signal log does not decode");
+    let recorded = records.is_some_and(|(records, _)| {
+        records.iter().any(|record| {
+            matches!(record.event.body(), SignalBody::Observation(observation)
+                if matches!(observation.witness, Some(ReproWitness::DstSeed { seed: 3, .. })))
+        })
+    });
+    assert!(recorded, "the signal log has no witness for failing seed 3");
 }
