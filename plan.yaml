@@ -77,10 +77,12 @@ tasks:
 - id: T-ADD-DST-HUNT-BRANCH-TRACKS
   title: Add the remaining DST hunt tracks and oracles to symbiote-sim
   description: 'Maturity: publishable. Reference-only source: local branch dkubb/add/dst-hunt-claude at 49154cf93. Compare its simulator tracks with main by behavior, not by name (about 30 public track functions exist only there, including real OS processes, log creation, liveness, mixed and noisy reports, runner contract, responses stream, ENOSPC, extra arguments, cgroup teardown, and app damage), then: (1) record for each track whether main already covers it, with the DST coverage or mutation evidence; (2) reimplement each missing track on main in its own atomic commit with an independent oracle and a negative control; (3) register it with the shared seed window. Split into follow-up tasks per subsystem when the comparison shows more than one session of work. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
-  assignee: https://github.com/dkubb
+  status: active
+  assignee: claude-code://primary/1
   depends_on:
   - T-BUG-DST-SEED-WINDOW-IGNORED
+  git_branch: dkubb/add/dst-hunt-branch-tracks
+  git_base_revision: d329d2164253f0b50b90a0b21be460db4d3215c5
 - id: T-BUG-LINUX-CI-PROCESS-GROUP-ID-AND-DRAIN-TIMING
   title: Bound POSIX PID/PGID domain and replace yield-only drain spin to restore green Linux CI
   description: 'Fix two Linux CI failures on main (run 49706469104): (1) introduce a Verus-verified bounded PosixPid domain (1..=i32::MAX, NonZeroU32) in symbiote-adapter-cli so out-of-range PIDs/PGIDs cannot wrap to signed pid_t values under Linux procps kill, parse Child::id() and schema-dir PIDs at the boundary, extract pure kill output classifiers, and update runner unit tests to avoid OS-dependent u32::MAX kill probes; (2) replace the 1,000-iteration yield_now spin loop in apps/symbiote/tests/unit/plan_runner.rs::drain_spawned_handle with a bounded deadline wait; (3) update skills/symbiote-sdlc/references/gates.md to require checking remote Linux CI status and recording platform/CI run in completion evidence before starting the next wave.'
@@ -1806,13 +1808,6 @@ tasks:
   evidence: 74cacd495
   git_base_revision: a7019d7c3a13e5f2beb8ca1db78fd7de361d7df5
   git_head_revision: 52b75c67f359059dc6e8ea075b9c2e20171cb6ab
-- id: T-BUG-SIM-ORACLE-RETRY-EVIDENCE-COUNT-CLAMP
-  title: Clamp expected retry_evidence_count in symbiote-sim oracle for replayed logs
-  description: 'Maturity: publishable. ExecutionState::replay accepts historical logs with more than MAX_RETRY_EVIDENCE_PER_JOB (16) RetryEvidenceRecorded facts in one doubt and saturates ExecutionView::retry_evidence_count to MAX_RETRY_EVIDENCE_PER_JOB. In crates/symbiote-sim/src/oracle.rs (verify_view_projection_against_facts), expected_retry_counts uses expected.current_retry_evidence.get(&job).map_or(0, BTreeMap::len) without clamping to MAX_RETRY_EVIDENCE_PER_JOB, causing check_step_invariants to fail with OracleError::StateMismatch { field: "retry_evidence_count" }. Repro: crates/symbiote-sim/tests/integration/sim_scenarios.rs::accepts_a_replayed_doubt_with_more_evidence_than_the_limit (expected-fail should_panic test). Clamp expected_retry_counts with .min(MAX_RETRY_EVIDENCE_PER_JOB), remove the should_panic marker from the repro test, and pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
-  assignee: https://github.com/dkubb
-  depends_on:
-  - T-VERIFY-DST-HUNT-REPROS-ON-MAIN
 - id: T-VERIFY-DST-HUNT-REPROS-ON-MAIN
   title: Verify every DST hunt bug repro against main
   description: 'Maturity: publishable. The hunt handed off 37 product bugs, each with a repro test that failed on a7ae9467f. Main has since changed most of that code. (1) Run or port each repro from local branch dkubb/add/dst-hunt-claude against current main; (2) record per bug: fixed with the main test that guards it, still failing, or not applicable with the reason; (3) add a pending plan task for each bug that still fails; (4) add a regression test for each fixed bug that has no guard on main. Pass cargo xtask ci, cargo xtask verify, and diff-scoped cargo xtask rti.'
@@ -1822,6 +1817,13 @@ tasks:
   git_base_revision: 0051ff6ccb0978e6d4513f423659ee79ee686eab
   git_head_revision: 8baf6c5dfcc6f85178b0482767a5e7db38481cc2
   evidence: 'Audited all 38 handed-off product bug repros plus 1 ignored unsequenced-worker repro (39 total) empirically against main (ab12cf1af..8baf6c5df): 31 already fixed and guarded on main; 6 fixed but missing full integration guards — added 7 black-box regression tests in crates/symbiote-runtime/tests/integration/runtime_scenarios.rs (clockless worker blocked in CancelObserved, dropped sequenced report not hiding CancelTerminalOverdue, FileEventLogStore reopen and live-swap cursor/ack/duplicate/refusal-cap guards, and FileContextLog::open EOF-seek sync-before-read); 1 intentionally N/A (unsequenced out-of-order Succeeded refused fail-closed per @RT-13; ordered delivery handled by OrderedWorkerPort); 1 still failing sub-case in symbiote-sim oracle (expected_retry_counts missing .min(MAX_RETRY_EVIDENCE_PER_JOB) on replayed doubts > 16) — added expected-fail repro accepts_a_replayed_doubt_with_more_evidence_than_the_limit in crates/symbiote-sim/tests/integration/sim_scenarios.rs and queued pending follow-up T-BUG-SIM-ORACLE-RETRY-EVIDENCE-COUNT-CLAMP. Verified: cargo test runtime_scenarios (7/7), sim_scenarios expected-fail repro PASS, clippy (--all-targets, --all-features), cargo xtask ci (4,628 workspace + 550 xtask tests, fmt-check, lint, docs, doc-build, verify, commit-msg), cargo xtask verus (all crates + xtask, 0 errors), and cargo xtask deny PASS (rti N/A for integration-test-only diff).'
+- id: T-BUG-SIM-ORACLE-RETRY-EVIDENCE-COUNT-CLAMP
+  title: Clamp expected retry_evidence_count in symbiote-sim oracle for replayed logs
+  description: 'Maturity: publishable. ExecutionState::replay accepts historical logs with more than MAX_RETRY_EVIDENCE_PER_JOB (16) RetryEvidenceRecorded facts in one doubt and saturates ExecutionView::retry_evidence_count to MAX_RETRY_EVIDENCE_PER_JOB. In crates/symbiote-sim/src/oracle.rs (verify_view_projection_against_facts), expected_retry_counts uses expected.current_retry_evidence.get(&job).map_or(0, BTreeMap::len) without clamping to MAX_RETRY_EVIDENCE_PER_JOB, causing check_step_invariants to fail with OracleError::StateMismatch { field: "retry_evidence_count" }. Repro: crates/symbiote-sim/tests/integration/sim_scenarios.rs::accepts_a_replayed_doubt_with_more_evidence_than_the_limit (expected-fail should_panic test). Clamp expected_retry_counts with .min(MAX_RETRY_EVIDENCE_PER_JOB), remove the should_panic marker from the repro test, and pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-VERIFY-DST-HUNT-REPROS-ON-MAIN
 - id: T-VERIFY-DST-HUNTER-CANARY
   title: Add an end-to-end planted-defect check for the DST hunter
   description: 'Maturity: publishable. A bug hunter that reports only passes looks the same as one that tests nothing. Add an opt-in check, never wired into cargo xtask ci, that builds a disposable worktree with a defect reachable only at chosen seeds, runs sym watch in continuous mode through the shared seed window, and requires that it finds the defect in the correct window, logs a DstSeed witness, replays to the same failure from the logged command, and appears in sym babl-f report. Include defects in at least one kernel, file store, and app track. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
