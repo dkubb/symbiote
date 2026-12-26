@@ -1919,11 +1919,15 @@ tasks:
 - id: T-VERIFY-DST-HUNTER-CANARY
   title: Add an end-to-end planted-defect check for the DST hunter
   description: 'Maturity: publishable. A bug hunter that reports only passes looks the same as one that tests nothing. Add an opt-in check, never wired into cargo xtask ci, that builds a disposable worktree with a defect reachable only at chosen seeds, runs sym watch in continuous mode through the shared seed window, and requires that it finds the defect in the correct window, logs a DstSeed witness, replays to the same failure from the logged command, and appears in sym babl-f report. Include defects in at least one kernel, file store, and app track. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-WATCH-DST-FAILURE-WITNESS
   - T-ADD-DST-APP-SEED-WINDOWS
+  git_branch: dkubb/add/dst-hunter-canary
+  git_base_revision: 131afe3b4c7521fa89c1e68498e5536e0fc5f385
+  git_head_revision: ab73d13cfbbeb63c96fc5f52b635e63dace4bbbb
+  evidence: 'Added strictly opt-in cargo xtask dst-canary (excluded from cargo xtask ci, guarded by unit test) with Verus-verified DstCanaryTarget/DstCanarySelection/CanaryWindowSize/CanaryPassBudgetSecs (xtask Verus floor raised 674 -> 745, 0 errors/escapes/auto-triggers), @SIM-37 spec + executable bindings across symbiote-sim and apps/symbiote, docs/verification.md, justfile, and AGENTS.md. Executed live end-to-end canaries across all three planted-defect tracks (kernel_commands, durable_worlds, app_crash_and_resume at seed 3 in window 2 [2..4), plus live post-PR-#83 kernel canary in 5m11s): all three passed window 1 [0..2), failed window 2 (oracle_failed) with DstSeed ReproWitness + SHA-256 artifact, reproduced identically via logged replay command, surfaced in sym babl-f report --json (clusters + orthogonal_challenges), and cleaned up unconditionally. Verified fmt-check, clippy, nextest, 100.00% independent 4-axis fixed & seed-0 property coverage across xtask, 54/54 viable mutants caught (0 missed) in dst_canary.rs and 0 missed in domain.rs, docs, doc-build, verify, deny, and commit-msg.'
 - id: T-SDLC-DST-HUNT-OPERATING-LOOP
   title: Add the DST hunt operating loop to symbiote-sdlc
   description: 'Maturity: publishable. SDLC-only change. Document how to start, observe, and stop the hunter, and what happens to a finding: deduplicate by failure signature, replay on current main, add a plan task through dag-chart, then fix it with the bug-to-class rules. State the coverage reading to compare each round, the limits on CPU and disk, and that a hunt starts or restarts only on an explicit instruction from Dan. Pass cargo xtask docs and cargo xtask verify.'
