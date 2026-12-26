@@ -278,3 +278,9 @@ fn enospc_full_disk_truncation_rollback_poisoning_and_snapshot_atomicity() {
     assert!(stopped > 0, "expected failed-repair poisoned logs across seeds");
     assert_eq!(snapshots, 16);
 }
+
+/// Check one full-disk seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_seed(seed: u64) -> Result<(), SimError> {
+    run_enospc_track(seed).map(drop)
+}

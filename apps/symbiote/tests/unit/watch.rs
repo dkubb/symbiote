@@ -13,33 +13,44 @@ use symbiote_adapter_cli::{
 };
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, LinkedTags,
-    MutantSpec, ObservationPayload, PreventionLayer, ReproWitness, SignalBody, SignalEventParams,
-    SignalSource, SignalSummary, WorkStratum,
+    MutantSpec, ObservationPayload, PreventionLayer, ReproWitness, RequirementTag, RuleId,
+    SignalBody, SignalEventParams, SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_event_log::EventId;
-use symbiote_runtime::{ManualClock, ManualDrainWait, ManualTempIdPort};
+use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
+use symbiote_runtime::{
+    ArtifactLookup, ArtifactStore, FileArtifactStore, ManualClock, ManualDrainWait,
+    ManualTempIdPort,
+};
 use verin::Predicate as _;
 
 use super::{
     CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
     DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading,
-    DstCovReadingError, FAULT_SEED_OFFSET, GitRefName, MAX_SEED_CURSOR, MAX_WATCH_CYCLES,
-    MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SCHEDULE_SEED_OFFSET,
-    SafeGitRef, SafeGitRefError, SeedWindow, SeedWindowError, SignalLogPath, SignalLogRecord,
-    WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME, WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX,
-    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchExplorationMode, WatchMaxCycles, WatchMaxPasses,
-    WatchOptions, WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchProbeCadence,
-    WatchRepoPath, WatchScratchDir, WatchStopReason, WatchWindowBudgetMs,
-    append_signal_line_with_io, build_causal_parents, build_watch_command_spec,
-    emit_signal_record_from_parts, encode_observation_record_json, execute_watch_dyn_with_cargo,
-    execute_watch_with_ports, extract_mutant_crate_name_with_fallback, load_signal_log,
-    next_watch_event_id, parse_and_replay_signal_log, parse_common_git_dir, parse_dst_cov_reading,
-    parse_signal_event_params, parse_signal_log_path, parse_signal_summary,
-    parse_surviving_mutant_witness, parse_surviving_mutant_witness_with_fallback,
-    parse_watch_scratch_dir, parse_watch_working_dir, plan_cycle_passes, rehydrate_commit_states,
-    resolve_common_git_dir, resolve_default_signal_log_path, resolve_signal_log_path,
-    run_git_command_with_program, write_signal_line, write_signal_line_file,
+    DstCovReadingError, DstFailureScope, DstFailureWitness, FAULT_SEED_OFFSET, GitRefName,
+    MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR, MAX_SIGNAL_SUMMARY_BYTES, MAX_WATCH_CYCLES,
+    MAX_WATCH_PASS_OUTPUT_BYTES, MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE,
+    MAX_WATCH_WINDOW_BUDGET_MS, SCHEDULE_SEED_OFFSET, SafeGitRef, SafeGitRefError, SeedWindow,
+    SeedWindowError, SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME,
+    WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME,
+    WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
+    WatchExplorationMode, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
+    WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchScratchDir,
+    WatchStopReason, WatchWindowBudgetMs, append_signal_line_with_io, bounded_output_split_budgets,
+    build_causal_parents, build_linked_tags, build_watch_command_spec,
+    collect_pass_artifacts_with_tag, emit_signal_record_from_parts, encode_observation_record_json,
+    encode_repro_witness_json, execute_watch_dyn_with_cargo, execute_watch_with_ports,
+    extract_mutant_crate_name_with_fallback, format_bounded_pass_output, format_pass_summary,
+    load_signal_log, next_watch_event_id, parse_and_replay_signal_log, parse_common_git_dir,
+    parse_dst_cov_reading, parse_dst_failure_line, parse_dst_failure_records,
+    parse_dst_failure_witnesses, parse_dst_failure_witnesses_with_tag, parse_signal_event_params,
+    parse_signal_log_path, parse_signal_summary, parse_surviving_mutant_witness,
+    parse_surviving_mutant_witness_with_fallback, parse_watch_scratch_dir, parse_watch_working_dir,
+    persist_pass_output_artifact, persist_pass_output_artifact_with_io, plan_cycle_passes,
+    rehydrate_commit_states, resolve_common_git_dir, resolve_default_signal_log_path,
+    resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
+    write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
 };
 use crate::cli::{OutputFormat, PollIntervalMs, SeedCount};
 use crate::session::AppError;
@@ -526,84 +537,46 @@ fn emit_signal_record_from_parts_rejects_every_invalid_field() {
         let log_file = dir.join("emit.jsonl");
         let e1 = EventId::try_new(WATCH_PRODUCER_ID, 1).ok()?;
         let oid = GitOid::try_new(OID_A).ok()?;
-        let mut seq_max = i64::MAX as u64;
+        let sim_tag = RequirementTag::parse(WATCH_DST_FAILURE_TAG).ok()?;
         let k = WatchPassKind::StaticVerify;
-        assert!(
+        let emit_err = |path: &Path,
+                        seq: &mut u64,
+                        status: ClaimStatus,
+                        summary: &str,
+                        parents: Vec<EventId>,
+                        tags: Vec<RequirementTag>| {
             emit_signal_record_from_parts(
-                &log_file,
-                &mut seq_max,
+                path,
+                seq,
                 &oid,
                 k,
-                ClaimStatus::Observed,
-                "ok".to_owned(),
-                vec![],
+                status,
+                summary.to_owned(),
+                parents,
+                tags,
                 None,
                 None,
                 None,
             )
             .is_err()
-        );
+        };
+        let mut seq_max = i64::MAX as u64;
+        assert!(emit_err(&log_file, &mut seq_max, ClaimStatus::Observed, "ok", vec![], vec![]));
         let mut seq0 = 0u64;
-        assert!(
-            emit_signal_record_from_parts(
-                &log_file,
-                &mut seq0,
-                &oid,
-                k,
-                ClaimStatus::Observed,
-                String::new(),
-                vec![],
-                None,
-                None,
-                None,
-            )
-            .is_err()
-        );
-        assert!(
-            emit_signal_record_from_parts(
-                &log_file,
-                &mut seq0,
-                &oid,
-                k,
-                ClaimStatus::Observed,
-                "ok".to_owned(),
-                vec![e1, e1],
-                None,
-                None,
-                None,
-            )
-            .is_err()
-        );
-        assert!(
-            emit_signal_record_from_parts(
-                &log_file,
-                &mut seq0,
-                &oid,
-                k,
-                ClaimStatus::Accepted,
-                "ok".to_owned(),
-                vec![],
-                None,
-                None,
-                None,
-            )
-            .is_err()
-        );
-        assert!(
-            emit_signal_record_from_parts(
-                Path::new(""),
-                &mut seq0,
-                &oid,
-                k,
-                ClaimStatus::Observed,
-                "ok".to_owned(),
-                vec![],
-                None,
-                None,
-                None,
-            )
-            .is_err()
-        );
+        assert!(emit_err(&log_file, &mut seq0, ClaimStatus::Observed, "", vec![], vec![]));
+        assert!(emit_err(&log_file, &mut seq0, ClaimStatus::Observed, "ok", vec![e1, e1], vec![]));
+        assert!(emit_err(
+            &log_file,
+            &mut seq0,
+            ClaimStatus::Observed,
+            "ok",
+            vec![],
+            vec![sim_tag.clone(), sim_tag.clone()],
+        ));
+        assert!(build_linked_tags(vec![sim_tag.clone()]).is_ok());
+        assert!(build_linked_tags(vec![sim_tag.clone(), sim_tag]).is_err());
+        assert!(emit_err(&log_file, &mut seq0, ClaimStatus::Accepted, "ok", vec![], vec![]));
+        assert!(emit_err(Path::new(""), &mut seq0, ClaimStatus::Observed, "ok", vec![], vec![]));
         drop(fs::remove_dir_all(&dir));
         Some(())
     })();
@@ -1298,7 +1271,8 @@ fn seed_window_cov_reading_mutant_parsers_and_rehydration_enforce_invariants() {
         assert!(parse_surviving_mutant_witness("MISSED \x07", "").is_none());
         assert!(parse_surviving_mutant_witness("CAUGHT all", "").is_none());
         assert!(
-            parse_surviving_mutant_witness_with_fallback("MISSED generic.rs:1:1", "", "").is_none()
+            parse_surviving_mutant_witness_with_fallback("MISSED generic.rs:1:1", "", "", None)
+                .is_none()
         );
         assert!(extract_mutant_crate_name_with_fallback("crates/symbiote-babl", "").is_some());
         assert!(extract_mutant_crate_name_with_fallback("crates/BAD/src/lib.rs", "").is_none());
@@ -1543,6 +1517,458 @@ fn execute_watch_enforces_cycle_budget_and_propagates_timeout_log_errors() {
                 &interrupt,
             )
             .is_err()
+        );
+
+        drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn exhaustive_witness_encoding_round_trips_every_variant_and_metadata_list() {
+    let checked = (|| -> Option<()> {
+        let e1 = EventId::try_new(WATCH_PRODUCER_ID, 1).ok()?;
+        let oid = GitOid::try_new(OID_A).ok()?;
+        let summary = SignalSummary::try_new("witness round trip".to_owned()).ok()?;
+        let sim_tag = RequirementTag::parse(WATCH_DST_FAILURE_TAG).ok()?;
+        let crate_name = CrateName::try_new("symbiote-sim".to_owned()).ok()?;
+        let digest = ArtifactDigest::sha256_from_bytes(b"watch output bytes").ok()?;
+        let mutant =
+            MutantSpec::try_new("crates/symbiote-sim/src/lib.rs:9:1: op".to_owned()).ok()?;
+        let rule_id = RuleId::try_new("R-WATCH-01".to_owned()).ok()?;
+
+        let witnesses = [
+            ReproWitness::DstSeed { seed: 3, scenario: sim_tag.clone(), artifact_digest: None },
+            ReproWitness::DstSeed {
+                seed: 42,
+                scenario: sim_tag.clone(),
+                artifact_digest: Some(digest.clone()),
+            },
+            ReproWitness::SurvivingMutant {
+                mutant: mutant.clone(),
+                target_crate: crate_name.clone(),
+                artifact_digest: None,
+            },
+            ReproWitness::SurvivingMutant {
+                mutant,
+                target_crate: crate_name.clone(),
+                artifact_digest: Some(digest.clone()),
+            },
+            ReproWitness::HistoricalBacktest {
+                fix_commit: oid.clone(),
+                pre_fix_caught: true,
+                post_fix_false_positives: 0,
+                detector_rule: rule_id,
+            },
+            ReproWitness::ArtifactEvidence { digest },
+        ];
+
+        for witness in &witnesses {
+            let witness_json = encode_repro_witness_json(witness);
+            let round_tripped_witness: ReproWitness = serde_json::from_value(witness_json).ok()?;
+            assert_eq!(&round_tripped_witness, witness);
+
+            let event = parse_signal_event_params(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::DstSweep,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Observed,
+                commit_oid: oid.clone(),
+                affected_crates: AffectedCrates::try_new(vec![crate_name.clone()]).ok()?,
+                linked_tags: LinkedTags::try_new(vec![sim_tag.clone()]).ok()?,
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: summary.clone(),
+                    target_layer: Some(PreventionLayer::Evaluation),
+                    witness: Some(witness.clone()),
+                }),
+            })
+            .ok()?;
+
+            let encoded = encode_observation_record_json(
+                e1,
+                &event,
+                &summary,
+                PreventionLayer::Evaluation,
+                Some(witness),
+                None,
+                None,
+            );
+            let expected_record = SignalLogRecord {
+                format_version: FormatVersion::V1,
+                event_id: e1,
+                event: event.clone(),
+                seed_window: None,
+                coverage_reading: None,
+            };
+            let encoded_val: serde_json::Value = serde_json::from_str(&encoded).ok()?;
+            let expected_val = serde_json::to_value(&expected_record).ok()?;
+            assert_eq!(encoded_val, expected_val);
+
+            let (replayed, log) = parse_and_replay_signal_log(&encoded).ok()?;
+            assert_eq!(replayed.len(), 1);
+            assert_eq!(log.len(), 1);
+            assert_eq!(replayed[0], expected_record);
+        }
+
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn dst_failure_parser_handles_single_seed_whole_window_bounds_and_malformed_lines() {
+    let checked = (|| -> Option<()> {
+        let single_line = "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true \
+            replay=\"cargo xtask dst --profile bounded --start-seed 3 --seeds 1 --trials 8\" \
+            error=Oracle";
+        let single = parse_dst_failure_line(single_line)?;
+        assert_eq!(single.track, "power_loss");
+        assert_eq!(single.scope, DstFailureScope::SingleSeed { seed: 3, repeats: true });
+        assert_eq!(single.trials.get(), 8);
+        assert_eq!(single.seed(), 3);
+        assert!(single.format_summary_detail(None).contains("seed=3"));
+        let digest = ArtifactDigest::sha256_from_bytes(b"dst log").ok()?;
+        let single_detail = single.format_summary_detail(Some(&digest));
+        assert!(single_detail.contains(digest.as_str()));
+        assert!(single.to_repro_witness(Some(digest.clone())).is_some());
+        assert!(single.to_repro_witness_with_tag("not-a-tag", None).is_none());
+
+        let window_line = "  DST-FAILURE track=continuous_sweep start_seed=5000 seeds=25 trials=4 \
+            replay=\"cargo xtask dst --profile bounded --start-seed 5000 --seeds 25 --trials 4\" \
+            error=MinFaults";
+        let window = parse_dst_failure_line(window_line)?;
+        assert_eq!(window.track, "continuous_sweep");
+        assert_eq!(
+            window.scope,
+            DstFailureScope::WholeWindow { start_seed: 5000, seeds: NonZeroU32::new(25)? }
+        );
+        assert_eq!(window.seed(), 5000);
+        let window_detail = window.format_summary_detail(Some(&digest));
+        assert!(window_detail.contains("start_seed=5000 seeds=25"));
+        assert!(window_detail.contains(digest.as_str()));
+
+        // Reject every malformed variation cleanly.
+        for bad in [
+            "Compiling symbiote-sim v0.0.0",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true error=Oracle",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"unclosed error=Oracle",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"   \" error=Oracle",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cmd\x07\" error=Oracle",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cmd\" missing_err",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cmd\" error=\x07",
+            "DST-FAILURE badtoken seed=3 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track= seed=3 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=bad\x07 seed=3 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=bad trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t start_seed=bad seeds=5 trials=8 replay=\"cmd\" error=E",
+            "DST-FAILURE track=t start_seed=1 seeds=0 trials=8 replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=1 trials=0 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=1 trials=8 repeats=maybe replay=\"cmd\" error=E",
+            "DST-FAILURE track=t extra=1 seed=1 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=1 start_seed=1 seeds=2 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=1 trials=8 replay=\"cmd\" error=E",
+            "DST-FAILURE seed=1 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=1 repeats=true replay=\"cmd\" error=E",
+        ] {
+            assert_eq!(parse_dst_failure_line(bad), None, "unexpectedly parsed: {bad}");
+        }
+
+        // Deduplication across stdout and stderr, plus MAX_PARSED_DST_FAILURES cap.
+        let combined = format!("{single_line}\n{window_line}\n");
+        let parsed = parse_dst_failure_records(&combined, single_line);
+        assert_eq!(parsed.len(), 2);
+        let witnesses = parse_dst_failure_witnesses(&combined, single_line);
+        assert_eq!(witnesses.len(), 2);
+        assert_eq!(parse_dst_failure_witnesses_with_tag(&combined, "", "invalid", None), []);
+
+        let mut many = String::new();
+        for seed in 0..=(MAX_PARSED_DST_FAILURES + 5) {
+            let line = format!(
+                "DST-FAILURE track=t seed={seed} trials=1 repeats=true replay=\"cmd {seed}\" error=E\n"
+            );
+            many.push_str(&line);
+        }
+        assert_eq!(parse_dst_failure_records(&many, "").len(), MAX_PARSED_DST_FAILURES);
+
+        let witness_check: DstFailureWitness = single;
+        assert_eq!(witness_check.seed(), 3);
+
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn pass_output_bounding_preserves_head_and_tail_diagnostics() {
+    let checked = (|| -> Option<()> {
+        let oid = GitOid::try_new(OID_A).ok()?;
+
+        assert_eq!(bounded_output_split_budgets(10, 20), None);
+        assert_eq!(bounded_output_split_budgets(20, 20), None);
+        let (h, t) = bounded_output_split_budgets(100, 20)?;
+        assert_eq!(h + 20 + t, 100);
+        assert!(t >= h);
+
+        assert_eq!(
+            watch_artifacts_dir(Path::new("signals.jsonl")),
+            PathBuf::from(".").join(WATCH_ARTIFACTS_DIR_NAME)
+        );
+
+        let both = format_bounded_pass_output(
+            WatchPassKind::DstSweep,
+            &oid,
+            "stdout text",
+            "stderr text",
+            Some("ignored detail"),
+            MAX_WATCH_PASS_OUTPUT_BYTES,
+        );
+        let both_str = String::from_utf8(both).ok()?;
+        assert!(both_str.contains("=== stdout ==="));
+        assert!(both_str.contains("=== stderr ==="));
+
+        let detail_only = format_bounded_pass_output(
+            WatchPassKind::StaticVerify,
+            &oid,
+            "",
+            "",
+            Some("spawn failed"),
+            MAX_WATCH_PASS_OUTPUT_BYTES,
+        );
+        assert!(String::from_utf8(detail_only).ok()?.contains("=== detail ==="));
+
+        let empty_all = format_bounded_pass_output(
+            WatchPassKind::StaticVerify,
+            &oid,
+            "",
+            "",
+            None,
+            MAX_WATCH_PASS_OUTPUT_BYTES,
+        );
+        assert!(!String::from_utf8(empty_all).ok()?.contains("=== detail ==="));
+
+        let huge_stderr = format!("{}DST-FAILURE-TAIL", "x".repeat(500));
+        let bounded =
+            format_bounded_pass_output(WatchPassKind::DstSweep, &oid, "", &huge_stderr, None, 128);
+        assert!(bounded.len() <= 128);
+        let bounded_str = String::from_utf8(bounded).ok()?;
+        assert!(bounded_str.contains("...[truncated]..."));
+        assert!(bounded_str.contains("DST-FAILURE-TAIL"));
+
+        let tiny = format_bounded_pass_output(WatchPassKind::DstSweep, &oid, "", "abcdef", None, 8);
+        assert!(tiny.len() <= 8);
+
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn pass_output_artifact_persistence_enforces_atomic_sha256_contracts() {
+    let checked = (|| -> Option<()> {
+        let dir = fresh_temp_dir("pass-output-artifacts");
+        let log_file = dir.join("signals.jsonl");
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(111)?);
+        assert_eq!(watch_artifacts_dir(&log_file), dir.join(WATCH_ARTIFACTS_DIR_NAME));
+
+        let payload = b"=== stderr ===\nDST-FAILURE track=power_loss\n".to_vec();
+        let digest = persist_pass_output_artifact(&log_file, &temp_id, &payload).ok()?;
+        assert!(digest.as_str().starts_with("sha256:"));
+        assert_eq!(
+            persist_pass_output_artifact(&log_file, &temp_id, &payload).ok(),
+            Some(digest.clone())
+        );
+        let readonly = FileArtifactStore::open_readonly(watch_artifacts_dir(&log_file));
+        assert_eq!(readonly.get(&digest), ArtifactLookup::Available(payload));
+
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, "not a dir").ok()?;
+        assert!(persist_pass_output_artifact(&blocker.join("s.jsonl"), &temp_id, b"hi").is_err());
+        let oversized = vec![b'a'; MAX_WATCH_PASS_OUTPUT_BYTES + 1];
+        assert!(persist_pass_output_artifact(&log_file, &temp_id, &oversized).is_err());
+
+        let mut ok_art_w = FailWriter(false);
+        assert!(write_artifact_bytes(&mut ok_art_w, b"ok").is_ok());
+        let mut bad_art_w = FailWriter(true);
+        assert!(write_artifact_bytes(&mut bad_art_w, b"ok").is_err());
+        assert!(
+            persist_pass_output_artifact_with_io(
+                &log_file,
+                &temp_id,
+                b"dig",
+                MAX_WATCH_PASS_OUTPUT_BYTES,
+                |_| Err(ArtifactDigestError::InvalidHex),
+                write_artifact_bytes_file,
+                |_| Ok(()),
+            )
+            .is_err()
+        );
+        let pinned_tmp = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(113)?);
+        let d_col = ArtifactDigest::sha256_from_bytes(b"collide").ok()?;
+        let col_tmp = watch_artifacts_dir(&log_file)
+            .join(format!(".{}-113-1.tmp", d_col.storage_file_name()));
+        fs::write(&col_tmp, "exists").ok()?;
+        assert!(persist_pass_output_artifact(&log_file, &pinned_tmp, b"collide").is_err());
+        assert!(
+            persist_pass_output_artifact_with_io(
+                &log_file,
+                &temp_id,
+                b"wf",
+                MAX_WATCH_PASS_OUTPUT_BYTES,
+                ArtifactDigest::sha256_from_bytes,
+                |_, _| Err(AppError::Io { operation: "w", detail: "fail".to_owned() }),
+                |_| Ok(()),
+            )
+            .is_err()
+        );
+        assert!(
+            persist_pass_output_artifact_with_io(
+                &log_file,
+                &temp_id,
+                b"sf",
+                MAX_WATCH_PASS_OUTPUT_BYTES,
+                ArtifactDigest::sha256_from_bytes,
+                write_artifact_bytes_file,
+                |_| Err(io::Error::other("sync")),
+            )
+            .is_err()
+        );
+        let d_ren = ArtifactDigest::sha256_from_bytes(b"rename-fail").ok()?;
+        fs::create_dir_all(watch_artifacts_dir(&log_file).join(d_ren.storage_file_name())).ok()?;
+        assert!(persist_pass_output_artifact(&log_file, &temp_id, b"rename-fail").is_err());
+
+        drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn pass_summary_clamping_and_artifact_collection_fallbacks_enforce_invariants() {
+    let checked = (|| -> Option<()> {
+        let oid = GitOid::try_new(OID_A).ok()?;
+        let digest = ArtifactDigest::sha256_from_bytes(b"fallback bytes").ok()?;
+
+        // Summary formatting: None, control-only, and >512-byte clamping.
+        let s_none =
+            format_pass_summary(WatchPassKind::StaticVerify, WatchPassOutcome::Passed, &oid, None);
+        let s_ctrl = format_pass_summary(
+            WatchPassKind::StaticVerify,
+            WatchPassOutcome::Failed,
+            &oid,
+            Some("\x07"),
+        );
+        assert_eq!(s_none.replace("passed", "failed"), s_ctrl);
+        let long_detail = "é".repeat(400);
+        let s_long = format_pass_summary(
+            WatchPassKind::DstSweep,
+            WatchPassOutcome::Failed,
+            &oid,
+            Some(&long_detail),
+        );
+        assert!(s_long.len() <= MAX_SIGNAL_SUMMARY_BYTES);
+
+        // Pure artifact collection edge cases (invalid tag fallback, failed with None detail & None digest).
+        let mut state = CommitExplorationState::default();
+        let dst_line =
+            "DST-FAILURE track=power_loss seed=9 trials=2 repeats=false replay=\"cmd\" error=E";
+        let fallback_art = collect_pass_artifacts_with_tag(
+            WatchPassKind::DstSweep,
+            WatchPassOutcome::Failed,
+            None,
+            "",
+            dst_line,
+            None,
+            Some(&digest),
+            "invalid-tag",
+            &mut state,
+        );
+        assert_eq!(fallback_art.signals.len(), 1);
+        assert!(matches!(
+            fallback_art.signals[0].witness,
+            Some(ReproWitness::ArtifactEvidence { .. })
+        ));
+
+        let no_digest_art = collect_pass_artifacts_with_tag(
+            WatchPassKind::DstSweep,
+            WatchPassOutcome::Failed,
+            None,
+            "",
+            "build failed",
+            None,
+            None,
+            WATCH_DST_FAILURE_TAG,
+            &mut state,
+        );
+        assert_eq!(no_digest_art.signals.len(), 1);
+        assert_eq!(no_digest_art.signals[0].witness, None);
+
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn execute_watch_emits_multiple_dst_failure_witnesses_and_propagates_artifact_store_errors() {
+    let checked = (|| -> Option<()> {
+        let dir = fresh_temp_dir("dst-multi-witness");
+        let scratch = dir.join("scratch");
+        let log_file = dir.join("signals.jsonl");
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(112)?);
+        let interrupt = AtomicBool::new(false);
+
+        let mut opts = make_watch_options(
+            Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
+            Some(SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?),
+        )?;
+        opts.cycle_limit = WatchCycleLimit::Once;
+
+        let dst_stderr = concat!(
+            "   Compiling symbiote-sim v0.0.0\n",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cmd 3\" error=Oracle\n",
+            "DST-FAILURE track=continuous_sweep start_seed=0 seeds=25 trials=8 replay=\"cmd win\" error=MinFaults\n",
+        );
+        let mut runner = ScriptedWatchRunner::new(Arc::clone(&clock));
+        runner.push_ok(&format!("{OID_A}\n"));
+        runner.push_worktree_add_ok();
+        runner.push_ok("verify ok");
+        runner.push_ok(&format!("{OID_A}\n"));
+        runner.push_fail(1, dst_stderr);
+        runner.push_ok("");
+        runner.push_ok("");
+
+        let rep =
+            execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+        assert_eq!(rep.signals_emitted, 3);
+        let (records, log) = load_signal_log(&log_file).ok()?;
+        assert_eq!(records.len(), 3);
+        assert_eq!(log.len(), 3);
+        assert!(records[1].seed_window.is_some());
+        assert!(records[2].seed_window.is_none());
+
+        // Artifact store failure (log parent is a regular file) propagates cleanly on Failed pass.
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, "not a dir").ok()?;
+        let opts_err = make_watch_options(
+            Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
+            Some(
+                SignalLogPath::try_new(blocker.join("s.jsonl").to_string_lossy().into_owned())
+                    .ok()?,
+            ),
+        )?;
+        let mut r_err = ScriptedWatchRunner::new(Arc::clone(&clock));
+        r_err.push_ok(&format!("{OID_A}\n"));
+        r_err.push_worktree_add_ok();
+        r_err.push_fail(1, "verify failed");
+        r_err.push_ok("");
+        r_err.push_ok("");
+        assert!(
+            execute_watch_with_ports(&opts_err, &mut r_err, &clock, &temp_id, &drain, &interrupt)
+                .is_err()
         );
 
         drop(fs::remove_dir_all(&dir));

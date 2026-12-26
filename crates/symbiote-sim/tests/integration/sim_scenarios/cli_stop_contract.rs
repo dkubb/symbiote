@@ -442,3 +442,9 @@ fn cli_stop_contract_seeded_sweep() {
     assert!(total.confirmed_by_status > 0);
     assert!(total.confirmed_by_kill > 0);
 }
+
+/// Check one CLI stop contract seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_seed(seed: u64) -> Result<(), SimError> {
+    run_cli_stop_contract_chaos(seed).map(drop)
+}

@@ -1,5 +1,5 @@
 //! Lockstep Gherkin scenario integration tests for `spec/features/watch.feature`
-//! (`@WATCH-01`..`@WATCH-08`).
+//! (`@WATCH-01`..`@WATCH-08`, `@WATCH-10`).
 
 #![forbid(unsafe_code)]
 
@@ -20,7 +20,7 @@ use symbiote::{
     WatchOptions, WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchPassRecord,
     WatchProbeCadence, WatchRepoPath, WatchReport, WatchScratchDir, WatchStopReason,
     WatchWindowBudgetMs, execute_command_with_ports, execute_watch_with_ports, format_watch_report,
-    load_signal_log, parse_and_replay_signal_log, parse_cli_args,
+    load_signal_log, parse_and_replay_signal_log, parse_cli_args, watch_artifacts_dir,
 };
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
@@ -28,7 +28,10 @@ use symbiote_adapter_cli::{
 };
 use symbiote_babl::{ClaimStatus, FormatVersion, GitOid, ReproWitness, SignalBody, SignalSource};
 use symbiote_event_log::EventId;
-use symbiote_runtime::{ManualClock, ManualDrainWait, ManualTempIdPort, SystemClock};
+use symbiote_runtime::{
+    ArtifactLookup, ArtifactStore, FileArtifactStore, ManualClock, ManualDrainWait,
+    ManualTempIdPort, SystemClock,
+};
 
 const OID_S1: &str = "0123456789abcdef0123456789abcdef01234567";
 const OID_S2: &str = "fedcba9876543210fedcba9876543210fedcba98";
@@ -1031,9 +1034,8 @@ fn a_sweep_that_does_not_build_keeps_its_seed_window() {
     );
 }
 
-/// Known flaw: `T-BUG-WATCH-DST-FAILURE-WITNESS`. Remove `should_panic` with the fix.
+/// Regression test for `T-BUG-WATCH-DST-FAILURE-WITNESS`.
 #[test]
-#[should_panic(expected = "the signal log has no witness for failing seed 3")]
 fn a_failed_sweep_records_the_failing_seed() {
     let stderr = format!(
         "{}DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cargo xtask dst \
@@ -1053,6 +1055,118 @@ fn a_failed_sweep_records_the_failing_seed() {
         })
     });
     assert!(recorded, "the signal log has no witness for failing seed 3");
+}
+
+fn assert_dst_seed_witness(
+    rec: &symbiote::SignalLogRecord,
+    expected_seed: u64,
+) -> Option<symbiote_kernel::ArtifactDigest> {
+    assert_eq!(rec.event.source(), SignalSource::DstSweep);
+    assert_eq!(rec.event.status(), ClaimStatus::Observed);
+    assert_eq!(rec.event.linked_tags().len(), 1);
+    assert_eq!(rec.event.linked_tags().as_slice()[0].to_string(), "@SIM-30");
+    let SignalBody::Observation(obs) = rec.event.body() else {
+        return None;
+    };
+    let Some(ReproWitness::DstSeed { seed, ref scenario, ref artifact_digest }) = obs.witness
+    else {
+        return None;
+    };
+    assert_eq!(seed, expected_seed);
+    assert_eq!(scenario.to_string(), "@SIM-30");
+    let digest = artifact_digest.as_ref()?;
+    assert!(digest.as_str().starts_with("sha256:"));
+    assert!(obs.summary.as_str().contains(digest.as_str()));
+    Some(digest.clone())
+}
+
+// @WATCH-10
+#[test]
+fn watch_10_failed_dst_sweep_emits_seed_and_window_witnesses_persists_bounded_artifact_and_matches_golden_v1()
+ {
+    let checked = (|| -> Option<()> {
+        let root = temp_test_dir("watch10");
+        let scratch = root.join("scratch");
+        let log_file = root.join("signals.jsonl");
+        let opts = make_continuous_options(
+            &root,
+            &scratch,
+            &log_file,
+            WatchMaxCycles::const_new::<1>(),
+            None,
+            None,
+            None,
+        )?;
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::new(1010)?);
+        let interrupt = AtomicBool::new(false);
+        let ok = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
+
+        let dst_stderr = concat!(
+            "   Compiling symbiote-sim v0.0.0\n",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true ",
+            "replay=\"cargo xtask dst --profile bounded --start-seed 3 --seeds 1 ",
+            "--trials 8 --filter 'test(=seed_window::power_loss)'\" error=Oracle\n",
+            "DST-FAILURE track=continuous_sweep start_seed=0 seeds=10 trials=8 ",
+            "replay=\"cargo xtask dst --profile bounded --start-seed 0 --seeds 10 ",
+            "--trials 8 --filter 'test(=seed_window::continuous_sweep)'\" error=MinFaults",
+        );
+        let dst_fail = ProcessOutput::new(ProcessExit::Exited(ExitCode::new(1)), "", dst_stderr);
+        let mut runner = RecordingPreemptRunner::new(
+            Arc::clone(&clock),
+            20,
+            vec![
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                ok("verify ok"),
+                ok(&format!("{OID_S1}\n")),
+                dst_fail,
+                ok(""),
+                ok(""),
+            ],
+        );
+
+        let report =
+            execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+        assert_eq!((report.signals_emitted, report.cleaned_worktrees), (3, 1));
+        for entry in fs::read_dir(&scratch).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(WATCH_WORKTREE_PREFIX));
+            assert!(!name.starts_with(WATCH_TARGET_PREFIX));
+        }
+
+        let log_text = fs::read_to_string(&log_file).ok()?;
+        let golden = include_str!("../fixtures/watch_dst_failure_witness_v1.jsonl");
+        let parse_lines = |s: &str| {
+            s.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>().ok()
+        };
+        assert_eq!(parse_lines(&log_text)?, parse_lines(golden)?);
+
+        let (records, log) = parse_and_replay_signal_log(&log_text).ok()?;
+        assert_eq!((records.len(), log.len()), (3, 3));
+        let d1 = assert_dst_seed_witness(&records[1], 3)?;
+        let d2 = assert_dst_seed_witness(&records[2], 0)?;
+        assert_eq!(d1, d2);
+
+        let store = FileArtifactStore::open_readonly(watch_artifacts_dir(&log_file));
+        let ArtifactLookup::Available(bytes) = store.get(&d1) else {
+            return None;
+        };
+        let persisted = String::from_utf8(bytes).ok()?;
+        assert!(persisted.contains("DST-FAILURE track=power_loss seed=3"));
+        assert!(persisted.contains("DST-FAILURE track=continuous_sweep start_seed=0 seeds=10"));
+
+        let (golden_records, golden_log) = parse_and_replay_signal_log(golden).ok()?;
+        assert_eq!((golden_records.len(), golden_log.len()), (3, 3));
+        let tampered = golden.replacen("\"format_version\":1", "\"format_version\":2", 1);
+        assert!(parse_and_replay_signal_log(&tampered).is_err());
+
+        drop(fs::remove_dir_all(&root));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }
 
 /// Known flaw: `T-BUG-WATCH-SEED-TRIPLE-MISMATCH`. Remove `should_panic` with the fix.

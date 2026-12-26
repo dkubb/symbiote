@@ -5,6 +5,7 @@
 //! With `SYMBIOTE_DST_RECEIPT_DIR` set, each passing track writes a receipt that
 //! states the window it ran, and `cargo xtask dst` refuses a run without them.
 
+use crate::log_creation::run_log_creation_chaos;
 use std::fmt::Debug;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -269,6 +270,21 @@ seed_tracks! {
             FaultProfile::chaos(),
         ))
     };
+    log_creation => |seed, _| check(run_log_creation_chaos(seed));
+    atlas_routing_contract => |seed, _| check(crate::atlas_contracts::check_routing_seed(seed));
+    atlas_worlds => |seed, _| check(crate::atlas_contracts::check_world_seed(seed));
+    cli_stop_contract => |seed, _| check(crate::cli_stop_contract::check_seed(seed));
+    durable_worlds => |seed, _| check(crate::durable_world::check_seed(seed));
+    full_disk => |seed, _| check(crate::enospc::check_seed(seed));
+    gemini_wire => |seed, _| check(crate::gemini_chaos::check_seed(seed));
+    http_transport => |seed, _| check(crate::transport_contract::check_seed(seed));
+    kernel_commands => |seed, _| check(crate::kernel_fuzz::check_command_seed(seed));
+    kernel_targeted_model => |seed, _| check(crate::kernel_fuzz::check_targeted_seed(seed));
+    runner_contract => |seed, _| check(crate::runner_contract::check_seed(seed));
+    tier0_context => |seed, _| check(crate::tier0_reference_models::check_context_seed(seed));
+    tier0_event_log => |seed, _| check(crate::tier0_reference_models::check_event_log_seed(seed));
+    tier0_petri => |seed, _| check(crate::tier0_reference_models::check_petri_seed(seed));
+    tier0_scheduler => |seed, _| check(crate::tier0_reference_models::check_scheduler_seed(seed));
     kernel_targeted_fuzz => |seed, _| check(run_kernel_targeted_fuzz(seed));
     power_loss => |seed, _| check(run_power_loss_chaos_track(seed));
     durable_artifact => |seed, _| check(run_durable_artifact_and_hostile_fs_track(seed));

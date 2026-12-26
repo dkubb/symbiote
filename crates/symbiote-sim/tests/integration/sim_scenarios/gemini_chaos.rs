@@ -593,3 +593,9 @@ fn gemini_streaming_worker_accumulates_usage_across_jobs() -> Result<(), SimErro
     }
     Ok(())
 }
+
+/// Check one Gemini wire seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_seed(seed: u64) -> Result<(), SimError> {
+    run_gemini_chaos(seed)
+}

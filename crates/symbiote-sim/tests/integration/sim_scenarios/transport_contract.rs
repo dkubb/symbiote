@@ -269,3 +269,9 @@ fn transport_contract_rejects_wrong_header_text_and_disclosed_secret() {
     assert!(redacted("<redacted> fake-token-1", "fake-token-1").is_err(), "seed=1 case=leak");
     assert!(redacted("", "fake-token-1").is_err(), "seed=1 case=missing marker");
 }
+
+/// Check one HTTP transport contract seed for the seed-window sweep.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+pub(crate) fn check_seed(seed: u64) -> Check {
+    script(seed)
+}
