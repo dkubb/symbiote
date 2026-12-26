@@ -307,6 +307,28 @@ stratum rubric plus compact hard constraints:
       CLI tests) (`active`).
     - `Revisit when:` the `symbiote` alias is retired after deprecation or
       package distribution renames the primary executable.
+- **Black-box unit and property tests (public-API-only imports):** Write unit
+    and property tests under `crates/*/tests/{unit,property}/` and
+    `apps/*/tests/{unit,property}/` strictly against each crate's public API
+    (`use <crate_name>::...;`, using
+    `#[cfg(test)] extern crate self as <crate_name>;` in `src/lib.rs` while
+    `#[path]` test mounts remain active). Exercise and mutation-kill
+    `pub(crate)` helpers through public APIs rather than importing private
+    internals via escaping `super::`, `crate::`, or
+    `<crate_name>::<private_item>`. Existing legacy white-box test files live
+    in the finite shrinking allowlist `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST`
+    (`crates/symbiote-babl` holds zero entries) until the workspace migrates to
+    standalone external `[[test]]` binaries
+    (`planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)`).
+    - `stratum`: `L1 Concrete Execution and Triage`.
+    - `origin_task`: `T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS`.
+    - `enforcement_owner`: `xtask verify` (`check_blackbox_unit_prop_imports`)
+      (`active`), `prose/rubric` (`active`), and external `[[test]]`
+      migration (`planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)`).
+    - `Revisit when:` `rust-test-isolator` supports external `[[test]]` unit
+      and property binaries for `TargetKind::Library` and
+      `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` migrates the workspace off
+      `#[path]`.
 
 ## 4. Planning and Task Prioritization
 

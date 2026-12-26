@@ -10,7 +10,7 @@ commit, PR handoff, or periodic drift audit.
 | --- | --- | --- |
 | **Inner edit loop** (rapid iteration on one type or function) | Narrowest targeted check: `cargo xtask check`, targeted `cargo nextest run` (or `cargo test --doc` for doctests), or single-function RTI (`--function <REL_FILE_PATH> <MOD_PATH::FN_NAME>`). | `cargo xtask ci`, full `coverage`, `rti-all`, `dst-cov`. |
 | **`provisional` / `[WIP]` / convergence `fixup!` checkpoint** (exploratory or intermediate review-loop commit on an unshared task branch) | Fast dev loop only: `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, targeted `cargo xtask test`, `cargo xtask docs` (if Markdown changed). | `coverage`, `rti --mutate`, `rti-all`, `dst-cov`. |
-| **`publishable` commit / hardening closure** (every retained atomic commit and every `publishable` `T-SWEEP-*`, `T-ARCH-*`, or `T-RATCHET-*` task closure) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint` (including exhaustive enum matching in `symbiote-sim`), `cargo xtask verify` (port parity, composition-root isolation, and `@DST` tag linkage), `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped isolated RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed public functions (each function reaches 100.00% 4-axis coverage and 0 survivors under its own unit suite alone and its own property suite alone). | Full-workspace `rti-all`, `dst-cov`, `dst-mutants` (unless explicitly requested). |
+| **`publishable` commit / hardening closure** (every retained atomic commit and every `publishable` `T-SWEEP-*`, `T-ARCH-*`, or `T-RATCHET-*` task closure) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint` (including exhaustive enum matching in `symbiote-sim`), `cargo xtask verify` (port parity, composition-root isolation, `@DST` tag linkage, and `check_blackbox_unit_prop_imports` public-API test import enforcement), `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped isolated RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed public functions (each function reaches 100.00% 4-axis coverage and 0 survivors under its own unit suite alone and its own property suite alone). | Full-workspace `rti-all`, `dst-cov`, `dst-mutants` (unless explicitly requested). |
 | **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci` (including bounded `symbiote-sim` tracks under `.config/nextest.toml` seed windows), `cargo xtask coverage` (enforcing strict 100.00% 4-axis coverage across both the workspace and standalone `xtask`), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` or `fixup!` commits, valid `Task:` trailers, reconciled `plan.yaml`, and back-to-back dual-adversarial `CLEAN` convergence with unshared-branch `PRE_TREE == POST_TREE` normalization (converged pre-rewrite `HEAD` vs. post-rewrite `HEAD`) on high-criticality surfaces (`recursive-ratchet.md` §5). Push verified branches to `dkubb/${verb}/${slug}` and watch hosted Linux CI without blocking downstream fan-out; fast-forward `main` once CI is green. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
 | **Periodic / explicit deep audit** (drift check, DST plateau check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask dst` (isolated `target/dst-sweep` deep multi-seed sweep runner with `--profile`, `--seeds`, `--filter`, `--confluence`), `cargo xtask dst-cov` (isolated target dir running `sim_scenarios` via `cargo llvm-cov nextest` to measure DST coverage plateaus), `cargo xtask dst-mutants` (diff-scoped `cargo mutants` against `sim_scenarios` in isolated `target/dst-mutants`), `cargo xtask primitive-audit`. | Never run on every edit or wire into ordinary `cargo xtask ci`. |
 
@@ -209,6 +209,21 @@ unit tests and its own property tests. Both suites must reach 100.00% coverage
   ad-hoc `*_test.rs` siblings) — **only after verifying that `rti` discovers
   method-scoped unit and property tests in that layout**, and migrate **across
   the entire workspace (never halfway)** so every crate follows one convention.
+- **Public-API-only imports in `tests/unit/` and `tests/property/`
+  (`cargo xtask verify` `check_blackbox_unit_prop_imports`, `active`):** while
+  `#[path]` test mounting remains in place awaiting external `[[test]]`
+  library-contract discovery in `rti`
+  (`planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)`), all new unit and
+  property tests under `crates/*/tests/{unit,property}/` and
+  `apps/*/tests/{unit,property}/` must import strictly through the owning
+  crate's public API (`use <crate_name>::...;`, enabled inside `--lib` via
+  `#[cfg(test)] extern crate self as <crate_name>;`) with zero escaping
+  `super::`, `crate::`, or crate-private root imports. Existing legacy
+  white-box test files are tracked in the finite shrinking allowlist
+  `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST` in
+  `xtask/src/verify_checks/blackbox_imports.rs` (zero entries for
+  `crates/symbiote-babl`), which fails closed whenever an allowlisted file is
+  cleaned or removed.
 
 ## 5. RTI Commands `[L1]`
 
