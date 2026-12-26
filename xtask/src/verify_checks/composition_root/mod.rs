@@ -430,6 +430,11 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
         rel_file: "apps/symbiote/src/status.rs",
         allowed_ports: &["SessionPersistence"],
     },
+    // CLI operational telemetry composition-root boundary persisting `babl-f` JSONL signals.
+    CompositionRootAllowance {
+        rel_file: "apps/symbiote/src/telemetry.rs",
+        allowed_ports: &["EventLogSoftLimitObserver", "FileSignalLog"],
+    },
     // Linux cgroup leaf preparation convenience helper defaulting to `OsTempIdPort`.
     CompositionRootAllowance {
         rel_file: "crates/symbiote-adapter-cli/src/cgroup.rs",

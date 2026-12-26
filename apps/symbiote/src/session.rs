@@ -1021,15 +1021,7 @@ pub(crate) fn log_execution_soft_limits(
     contexts: &ContextStore<String>,
     sink: &mut dyn std::io::Write,
 ) {
-    let mut observer = symbiote_runtime::RecordingSoftLimitObserver::new();
-    symbiote_runtime::observe_execution_soft_limits(
-        &mut observer,
-        view,
-        contexts.len(),
-        contexts.max_payload_bytes(),
-    );
-    symbiote_adapter_cli::observe_orphans(&mut observer);
-    write_soft_limit_warnings(&observer.crossings(), sink);
+    crate::telemetry::observe_execution_soft_limits_with_log(None, view, contexts, sink);
 }
 
 /// Warn if any single `Job` exceeded the `1x` stored-refusal soft limit.
@@ -1037,13 +1029,7 @@ pub(crate) fn log_refusal_soft_limit(
     max_stored_refusals_of_job: usize,
     sink: &mut dyn std::io::Write,
 ) {
-    let mut observer = symbiote_runtime::RecordingSoftLimitObserver::new();
-    symbiote_runtime::observe_resource_soft_limit(
-        &mut observer,
-        symbiote_runtime::BoundedResourceKind::StoredRefusalsOfJob,
-        max_stored_refusals_of_job,
-    );
-    write_soft_limit_warnings(&observer.crossings(), sink);
+    crate::telemetry::observe_refusal_soft_limit_with_log(None, max_stored_refusals_of_job, sink);
 }
 
 pub(crate) fn derive_final_context(

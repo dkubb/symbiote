@@ -16,6 +16,7 @@ mod provenance;
 mod reconcile;
 mod session;
 mod status;
+mod telemetry;
 
 pub use crate::entry::run_main;
 
@@ -388,6 +389,13 @@ pub use crate::status::{
     CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, JobProducerProvenance,
     JobStatusList, JobStatusSummary, MAX_STATUS_JOBS, ProvenanceLogTailHealth, SessionRecordList,
     SessionStatusSummary, StatusDiagnostic, StatusDisposition, inspect_session_status,
+};
+pub use crate::telemetry::{
+    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,
+    LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter, TelemetryBudget,
+    TokenBudgetLimit, build_operational_signal_event, is_provider_parse_rejection,
+    operational_signal_stratum, operational_signal_subgraph, operational_signal_subgraph_spec,
+    operational_signal_target_layer, resolve_telemetry_commit_oid, sanitize_signal_summary,
 };
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through

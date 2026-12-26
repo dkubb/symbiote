@@ -118,6 +118,7 @@ flowchart TB
   app --> elog
   app --> ctx
   app --> atlas
+  app --> babl
   app --> kernel
   app --> sched
   app --> plan

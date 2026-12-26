@@ -151,6 +151,10 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
         self.cli_worker.inner()
     }
 
+    pub(crate) const fn clock(&self) -> &Clk {
+        &self.clock
+    }
+
     fn enqueue_gate_report(&mut self, report: WorkerReport<String>) {
         let job = report.job_id();
         self.gate_orderer.register_job(job);
