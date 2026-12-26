@@ -346,6 +346,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then every artifact within bounds persists cleanly and deduplication hits for already-stored bytes still succeed at exact capacity
       And any fresh artifact exceeding the per-artifact byte ceiling fails closed with payload-too-large without creating files
       And any fresh artifact exceeding the aggregate file-count or total-byte ceiling fails closed without creating files, including after reopening a populated artifact directory
+      And a fresh artifact whose directory sync fails still counts toward the aggregate file-count and total-byte ceilings
 
   Rule: Durable ArtifactStore sweeps stale temporary crash leftovers safely on writable open
 

@@ -157,6 +157,86 @@ mod file_artifact_store {
         }
 
         #[test]
+        fn counters_match_reopened_store_across_mixed_puts_and_failed_directory_syncs(
+            max_bytes in 4usize..=24,
+            max_artifacts in 1usize..=4,
+            max_total_bytes in 4u64..=64,
+            payload_pool in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..=28), 2..=6),
+            steps in prop::collection::vec((0usize..6, any::<bool>()), 1..=12),
+        ) {
+            let dir = PropTempDir::new();
+            let opened =
+                FileArtifactStore::open_with_limits(&dir.path, max_bytes, max_artifacts, max_total_bytes);
+            prop_assert!(opened.is_ok());
+            if let Ok(mut store) = opened {
+                let mut on_disk = std::collections::BTreeSet::new();
+                let mut synced = std::collections::BTreeSet::new();
+                for (idx, fail_sync) in steps {
+                    let payload = &payload_pool[idx % payload_pool.len()];
+                    let digest = ArtifactDigest::from_bytes(payload).ok();
+                    let was_on_disk = digest.as_ref().is_some_and(|d| on_disk.contains(d));
+                    let was_synced = digest.as_ref().is_some_and(|d| synced.contains(d));
+                    let before_files = store.stored_artifacts();
+                    let before_bytes = store.stored_total_bytes();
+                    let can_admit = super::super::check_artifact_store_admission(
+                        before_files,
+                        before_bytes,
+                        u64::try_from(payload.len()).unwrap_or(u64::MAX),
+                        u64::try_from(max_bytes).unwrap_or(u64::MAX),
+                        max_artifacts,
+                        max_total_bytes,
+                    )
+                    .is_ok();
+
+                    let res = store.put_with_sync_dir(payload, &mut |_| {
+                        if fail_sync {
+                            Err(crate::event_store::StoreError::Io {
+                                op: crate::StoreIoOp::SyncDirectory,
+                                kind: crate::StoreIoErrorKind::TimedOut,
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    });
+
+                    let expected_ok = if payload.len() > max_bytes {
+                        false
+                    } else if was_on_disk {
+                        was_synced || !fail_sync
+                    } else {
+                        can_admit && !fail_sync
+                    };
+                    prop_assert_eq!(res.is_ok(), expected_ok);
+
+                    if payload.len() <= max_bytes
+                        && !was_on_disk
+                        && can_admit
+                        && let Some(d) = digest.clone()
+                    {
+                        let _ = on_disk.insert(d);
+                    }
+                    if let Ok(d) = res {
+                        let _ = synced.insert(d);
+                    }
+
+                    prop_assert!(store.stored_artifacts() <= max_artifacts);
+                    prop_assert!(store.stored_total_bytes() <= max_total_bytes);
+                    let reopened = FileArtifactStore::open_with_limits(
+                        &dir.path,
+                        max_bytes,
+                        max_artifacts,
+                        max_total_bytes,
+                    );
+                    prop_assert!(reopened.is_ok());
+                    if let Ok(fresh) = reopened {
+                        prop_assert_eq!(store.stored_artifacts(), fresh.stored_artifacts());
+                        prop_assert_eq!(store.stored_total_bytes(), fresh.stored_total_bytes());
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn temp_file_name_parser_round_trips_valid_names_and_rejects_unrelated_names(
             payload in prop::collection::vec(any::<u8>(), 0..=64),
             pid in 1u32..=u32::MAX,
@@ -261,11 +341,12 @@ mod file_artifact_store {
         use crate::domain::{StoreIoOp, StorePathError};
         use crate::event_store::StoreError;
         use crate::file_store::artifact::{
-            ArtifactAdmissionError, PidLiveness, check_artifact_directory_health_path,
+            AdmittedArtifactUsage, ArtifactAdmissionError, ArtifactPublishAccounting, PidLiveness,
+            TempArtifactPublishOutcome, TempPublishPhase, check_artifact_directory_health_path,
             check_artifact_store_admission, liveness_from_signal_zero, open_artifact_read_dir,
             parse_artifact_temp_file_name, probe_pid_liveness_with, read_bounded_artifact_file,
-            scan_directory_entries_with, scan_directory_usage, sweep_stale_temp_entries_with,
-            sweep_stale_temp_files,
+            scan_directory_entries_with, scan_directory_usage, settle_artifact_publish_accounting,
+            sweep_stale_temp_entries_with, sweep_stale_temp_files,
         };
         use crate::temp_id::ManualTempIdPort;
 
@@ -415,6 +496,54 @@ mod file_artifact_store {
                 );
 
                 let target_pub = dir.path.join("pub_target");
+                let pub_usage = AdmittedArtifactUsage { next_files: 2, next_total_bytes: 20 };
+                let Some(pub_digest) = ArtifactDigest::from_bytes(&payload).ok() else {
+                    return Err(TestCaseError::fail("digest"));
+                };
+                let mut settle_files = 1usize;
+                let mut settle_bytes = 10u64;
+                let mut settle_synced = std::collections::BTreeSet::new();
+
+                prop_assert_eq!(
+                    settle_artifact_publish_accounting(
+                        1,
+                        10,
+                        pub_usage,
+                        TempPublishPhase::NotPublished,
+                    ),
+                    ArtifactPublishAccounting {
+                        next_files: 1,
+                        next_total_bytes: 10,
+                        record_synced: false,
+                    }
+                );
+                prop_assert_eq!(
+                    settle_artifact_publish_accounting(
+                        1,
+                        10,
+                        pub_usage,
+                        TempPublishPhase::PublishedUnsynced,
+                    ),
+                    ArtifactPublishAccounting {
+                        next_files: 2,
+                        next_total_bytes: 20,
+                        record_synced: false,
+                    }
+                );
+                prop_assert_eq!(
+                    settle_artifact_publish_accounting(
+                        1,
+                        10,
+                        pub_usage,
+                        TempPublishPhase::PublishedSynced,
+                    ),
+                    ArtifactPublishAccounting {
+                        next_files: 2,
+                        next_total_bytes: 20,
+                        record_synced: true,
+                    }
+                );
+
                 let tmp_w = dir.path.join("pub_w.tmp");
                 if let Ok(f_w) = OpenOptions::new().create_new(true).write(true).open(&tmp_w) {
                     let res_w = FileArtifactStore::publish_temp_artifact_with(
@@ -427,7 +556,23 @@ mod file_artifact_store {
                         &mut |_, _| Ok(()),
                         &mut |_| Ok(()),
                     );
-                    prop_assert!(matches!(res_w, Err(ArtifactStoreError::Backend(_))));
+                    prop_assert!(matches!(
+                        res_w,
+                        TempArtifactPublishOutcome::NotPublished(ArtifactStoreError::Backend(_))
+                    ));
+                    prop_assert!(
+                        res_w
+                            .settle(
+                                pub_usage,
+                                pub_digest.clone(),
+                                &mut settle_files,
+                                &mut settle_bytes,
+                                &mut settle_synced,
+                            )
+                            .is_err()
+                    );
+                    prop_assert_eq!((settle_files, settle_bytes), (1, 10));
+                    prop_assert!(settle_synced.is_empty());
                 }
                 let tmp_r = dir.path.join("pub_r.tmp");
                 if let Ok(f_r) = OpenOptions::new().create_new(true).write(true).open(&tmp_r) {
@@ -441,7 +586,23 @@ mod file_artifact_store {
                         &mut |_, _| Err(io::Error::new(io::ErrorKind::BrokenPipe, "r")),
                         &mut |_| Ok(()),
                     );
-                    prop_assert!(matches!(res_r, Err(ArtifactStoreError::Backend(_))));
+                    prop_assert!(matches!(
+                        res_r,
+                        TempArtifactPublishOutcome::NotPublished(ArtifactStoreError::Backend(_))
+                    ));
+                    prop_assert!(
+                        res_r
+                            .settle(
+                                pub_usage,
+                                pub_digest.clone(),
+                                &mut settle_files,
+                                &mut settle_bytes,
+                                &mut settle_synced,
+                            )
+                            .is_err()
+                    );
+                    prop_assert_eq!((settle_files, settle_bytes), (1, 10));
+                    prop_assert!(settle_synced.is_empty());
                 }
                 let tmp_s = dir.path.join("pub_s.tmp");
                 if let Ok(f_s) = OpenOptions::new().create_new(true).write(true).open(&tmp_s) {
@@ -455,8 +616,51 @@ mod file_artifact_store {
                         &mut |_, _| Ok(()),
                         &mut |_| Err(StoreError::LockHeld),
                     );
-                    prop_assert!(matches!(res_s, Err(ArtifactStoreError::Backend(_))));
+                    prop_assert!(matches!(
+                        res_s,
+                        TempArtifactPublishOutcome::PublishedUnsynced(ArtifactStoreError::Backend(_))
+                    ));
+                    prop_assert!(
+                        res_s
+                            .settle(
+                                pub_usage,
+                                pub_digest.clone(),
+                                &mut settle_files,
+                                &mut settle_bytes,
+                                &mut settle_synced,
+                            )
+                            .is_err()
+                    );
+                    prop_assert_eq!((settle_files, settle_bytes), (2, 20));
+                    prop_assert!(settle_synced.is_empty());
                     drop(fs::remove_file(&tmp_s));
+                }
+                let tmp_ok = dir.path.join("pub_ok.tmp");
+                if let Ok(f_ok) = OpenOptions::new().create_new(true).write(true).open(&tmp_ok) {
+                    let res_ok = FileArtifactStore::publish_temp_artifact_with(
+                        f_ok,
+                        &tmp_ok,
+                        &target_pub,
+                        &dir.path,
+                        &payload,
+                        &mut |_, _| Ok(()),
+                        &mut |_, _| Ok(()),
+                        &mut |_| Ok(()),
+                    );
+                    prop_assert_eq!(&res_ok, &TempArtifactPublishOutcome::PublishedSynced);
+                    let mut ok_files = 1usize;
+                    let mut ok_bytes = 10u64;
+                    let settled = res_ok.settle(
+                        pub_usage,
+                        pub_digest.clone(),
+                        &mut ok_files,
+                        &mut ok_bytes,
+                        &mut settle_synced,
+                    );
+                    prop_assert_eq!(settled, Ok(pub_digest.clone()));
+                    prop_assert_eq!((ok_files, ok_bytes), (2, 20));
+                    prop_assert!(settle_synced.contains(&pub_digest));
+                    drop(fs::remove_file(&tmp_ok));
                 }
 
                 // check_artifact_directory_health_path & read_bounded_artifact_file error arms.

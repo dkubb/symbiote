@@ -349,9 +349,6 @@ impl World {
         check(names(&self.dir)? == expected, "artifact_damage_files_after_put")?;
         if is_new && trouble == Trouble::DirectorySync {
             self.report.failed_directory_syncs += 1;
-            // Known flaw: `T-BUG-ARTIFACT-LIMIT-AFTER-FAILED-SYNC`. The store does not count this
-            // blob until it is opened again. Remove the open with the fix.
-            self.reopen()?;
         }
         Ok(())
     }
