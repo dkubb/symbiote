@@ -325,5 +325,34 @@ proptest! {
         prop_assert_eq!(WorkStratum::parse_flexible("L1"), Ok(WorkStratum::L1ConcreteExecutionAndTriage));
         let bad_stratum = format!("L9-{pkg_a}");
         prop_assert!(WorkStratum::parse_flexible(&bad_stratum).is_err());
+
+        // DstTrackSelectionMode & DstTrackSelection predicates
+        for &mode in super::DstTrackSelectionMode::members() {
+            prop_assert_eq!(super::DstTrackSelectionMode::parse(mode.as_str()), Ok(mode));
+            prop_assert_eq!(
+                mode.requires_all_seed_tracks(),
+                mode != super::DstTrackSelectionMode::Filtered
+            );
+            prop_assert_eq!(
+                mode.is_seed_tracks_only(),
+                mode == super::DstTrackSelectionMode::SeedTracksOnly
+            );
+        }
+        prop_assert!(super::DstTrackSelectionMode::parse("invalid").is_err());
+
+        let all_sel = super::DstTrackSelection::AllTests;
+        let seed_sel = super::DstTrackSelection::SeedTracksOnly;
+        prop_assert_eq!(all_sel.mode(), super::DstTrackSelectionMode::AllTests);
+        prop_assert_eq!(seed_sel.mode(), super::DstTrackSelectionMode::SeedTracksOnly);
+        prop_assert!(all_sel.requires_all_seed_tracks());
+        prop_assert!(!all_sel.is_seed_tracks_only());
+        prop_assert!(seed_sel.requires_all_seed_tracks());
+        prop_assert!(seed_sel.is_seed_tracks_only());
+        if let Ok(expr) = super::DstFilterExpr::try_new(format!("test({pkg_a})")) {
+            let filtered_sel = super::DstTrackSelection::Filtered(expr);
+            prop_assert_eq!(filtered_sel.mode(), super::DstTrackSelectionMode::Filtered);
+            prop_assert!(!filtered_sel.requires_all_seed_tracks());
+            prop_assert!(!filtered_sel.is_seed_tracks_only());
+        }
     }
 }

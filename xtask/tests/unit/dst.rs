@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     DEFAULT_START_SEED, DST_APP_PACKAGE, DST_APP_TEST_TARGET, DST_TEST_PACKAGE, DstSweepConfig,
-    ISOLATED_TARGET_SUBDIR, SEED_WINDOW_TRACKS, build_dst_command_spec, format_command_spec,
-    parse_args, run, run_with_program,
+    ISOLATED_TARGET_SUBDIR, SEED_WINDOW_TEST_TARGET, SEED_WINDOW_TRACKS, SEED_WINDOW_TRACKS_FILTER,
+    build_dst_command_spec, format_command_spec, parse_args, run, run_with_program,
 };
-use crate::domain::{DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile};
+use crate::domain::{
+    DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile, DstTrackSelection,
+};
 
 fn s(raw: &str) -> String {
     raw.to_owned()
@@ -79,7 +81,7 @@ fn parses_defaults_and_all_supported_flag_forms() -> Result<(), String> {
             start_seed: DEFAULT_START_SEED,
             seeds: DstSweepProfile::Deep.default_seed_count(),
             trials: DstConfluenceTrials::default_trials(),
-            filter: None,
+            selection: DstTrackSelection::AllTests,
             window_requested: false,
             dry_run: false,
         }
@@ -105,7 +107,9 @@ fn parses_defaults_and_all_supported_flag_forms() -> Result<(), String> {
             start_seed: 42,
             seeds: DstSeedCount::from_u32(128).ok_or("128 valid")?,
             trials: DstConfluenceTrials::from_u8(16).ok_or("16 valid")?,
-            filter: Some(DstFilterExpr::try_new(s("test(sim_23)")).map_err(|e| e.to_string())?),
+            selection: DstTrackSelection::Filtered(
+                DstFilterExpr::try_new(s("test(sim_23)")).map_err(|e| e.to_string())?
+            ),
             window_requested: true,
             dry_run: true,
         }
@@ -122,8 +126,23 @@ fn parses_defaults_and_all_supported_flag_forms() -> Result<(), String> {
     assert_eq!(eq_args.start_seed, 99);
     assert_eq!(eq_args.seeds.as_u32(), 2048);
     assert_eq!(eq_args.trials.as_u8(), 32);
-    assert_eq!(eq_args.filter.as_ref().map(DstFilterExpr::as_str), Some("test(tier0)"));
+    assert_eq!(
+        eq_args.selection,
+        DstTrackSelection::Filtered(
+            DstFilterExpr::try_new(s("test(tier0)")).map_err(|e| e.to_string())?
+        )
+    );
     assert!(!eq_args.dry_run);
+
+    let seed_tracks_only_args = parse_args(&[
+        s("--profile=bounded"),
+        s("--start-seed=10"),
+        s("--seeds=25"),
+        s("--seed-tracks-only"),
+    ])?;
+    assert_eq!(seed_tracks_only_args.selection, DstTrackSelection::SeedTracksOnly);
+    assert!(seed_tracks_only_args.selection.requires_all_seed_tracks());
+    assert!(seed_tracks_only_args.selection.is_seed_tracks_only());
     Ok(())
 }
 
@@ -150,6 +169,9 @@ fn rejects_missing_duplicate_invalid_and_unsupported_arguments() {
         (&["--filter="], "invalid `--filter`"),
         (&["--filter=--release"], "invalid `--filter`"),
         (&["--filter=a", "--filter=b"], "duplicate `--filter`"),
+        (&["--seed-tracks-only", "--seed-tracks-only"], "duplicate `--seed-tracks-only`"),
+        (&["--seed-tracks-only", "--filter=test(x)"], "cannot combine `--seed-tracks-only`"),
+        (&["--filter=test(x)", "--seed-tracks-only"], "cannot combine `--seed-tracks-only`"),
         (&["--profilex"], "unsupported dst argument"),
         (&["--unknown"], "unsupported dst argument"),
         (&["positional"], "unsupported dst argument"),
@@ -227,6 +249,29 @@ fn builds_isolated_dst_verification_profile_command_spec() -> Result<(), String>
             .contains("cargo nextest run -p symbiote-sim -p symbiote --release --profile dst -E")
     );
     assert!(formatted.contains("--run-ignored all"));
+
+    let seed_tracks_cfg = parse_args(&[s("--profile=bounded"), s("--seed-tracks-only")])?;
+    let seed_tracks_spec =
+        build_dst_command_spec(OsStr::new("cargo"), &isolated_dir, receipts, &seed_tracks_cfg, &[]);
+    let expected_seed_filter = format!(
+        "((package(={DST_TEST_PACKAGE}) & binary(={SEED_WINDOW_TEST_TARGET})) | (package(={DST_APP_PACKAGE}) & binary(={DST_APP_TEST_TARGET}))) & {SEED_WINDOW_TRACKS_FILTER}"
+    );
+    assert_eq!(
+        seed_tracks_spec.args,
+        vec![
+            OsString::from("nextest"),
+            OsString::from("run"),
+            OsString::from("-p"),
+            OsString::from(DST_TEST_PACKAGE),
+            OsString::from("-p"),
+            OsString::from(DST_APP_PACKAGE),
+            OsString::from("--release"),
+            OsString::from("--profile"),
+            OsString::from("dst"),
+            OsString::from("-E"),
+            OsString::from(expected_seed_filter),
+        ]
+    );
     Ok(())
 }
 
@@ -371,6 +416,7 @@ fn a_run_passes_only_with_proof_of_the_requested_window_and_reports_throughput()
     let temp = TempDir::new("receipts")?;
     write_fake_nextest(&temp.path).map_err(|e| e.to_string())?;
     let window = ["--start-seed=5000", "--seeds=25", "--trials=8"];
+    let seed_tracks = ["--start-seed=5000", "--seeds=25", "--trials=8", "--seed-tracks-only"];
     let filtered = ["--start-seed=5000", "--seeds=25", "--trials=8", "--filter=test(x)"];
 
     assert!(SEED_WINDOW_TRACKS.contains(&"app_crash_and_resume"));
@@ -378,23 +424,25 @@ fn a_run_passes_only_with_proof_of_the_requested_window_and_reports_throughput()
 
     let every = SEED_WINDOW_TRACKS.join(" ");
 
-    // All 34 tracks pass and report throughput.
-    let mut all_out = Vec::new();
-    run_fake_nextest(
-        &temp.path,
-        &window,
-        &[("RAN", &every), ("ELAPSED_MS", "2500")],
-        &mut all_out,
-    )?;
-    let all_text = String::from_utf8(all_out).map_err(|e| e.to_string())?;
-    assert!(
-        all_text.contains(
-            "dst: all 34 seed-window tracks ran start_seed=5000 seeds=25 trials=8\ndst: throughput (slowest first):\n"
-        ),
-        "{all_text}"
-    );
-    assert!(all_text.contains("  app_crash_and_resume: 25 seeds in 2500ms (10.0 seeds/s)\n"));
-    assert!(all_text.contains("  app_power_loss: 25 seeds in 2500ms (10.0 seeds/s)\n"));
+    // All 34 tracks pass and report throughput for both full and --seed-tracks-only modes.
+    for run_args in [&window[..], &seed_tracks[..]] {
+        let mut all_out = Vec::new();
+        run_fake_nextest(
+            &temp.path,
+            run_args,
+            &[("RAN", &every), ("ELAPSED_MS", "2500")],
+            &mut all_out,
+        )?;
+        let all_text = String::from_utf8(all_out).map_err(|e| e.to_string())?;
+        assert!(
+            all_text.contains(
+                "dst: all 34 seed-window tracks ran start_seed=5000 seeds=25 trials=8\ndst: throughput (slowest first):\n"
+            ),
+            "{all_text}"
+        );
+        assert!(all_text.contains("  app_crash_and_resume: 25 seeds in 2500ms (10.0 seeds/s)\n"));
+        assert!(all_text.contains("  app_power_loss: 25 seeds in 2500ms (10.0 seeds/s)\n"));
+    }
 
     // Filtered run orders throughput slowest first, breaks equal ties alphabetically, and
     // formats 0ms honestly as `>=`.
@@ -431,12 +479,15 @@ fn a_passing_run_rejects_missing_malformed_or_failed_receipts_and_io_errors() ->
     let temp = TempDir::new("receipts-reject")?;
     write_fake_nextest(&temp.path).map_err(|e| e.to_string())?;
     let window = ["--start-seed=5000", "--seeds=25", "--trials=8"];
+    let seed_tracks = ["--start-seed=5000", "--seeds=25", "--trials=8", "--seed-tracks-only"];
     let filtered = ["--start-seed=5000", "--seeds=25", "--trials=8", "--filter=test(x)"];
     let every = SEED_WINDOW_TRACKS.join(" ");
     let all_but_one = SEED_WINDOW_TRACKS[1..].join(" ");
 
-    let failing: [ReceiptCase<'_>; 15] = [
+    let failing: [ReceiptCase<'_>; 17] = [
         (&window, &[("RAN", "")], "tracks did not run"),
+        (&seed_tracks, &[("RAN", "")], "tracks did not run"),
+        (&seed_tracks, &[("RAN", &all_but_one)], "seeds=25 trials=8: app_crash_and_resume"),
         (&filtered, &[("RAN", "")], "tracks did not run"),
         (&["--trials=8", "--filter=test(x)"], &[("RAN", "")], "tracks did not run"),
         (&["--seeds=25", "--filter=test(x)"], &[("RAN", "")], "tracks did not run"),

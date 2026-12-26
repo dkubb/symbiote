@@ -649,6 +649,66 @@ const _: () = assert!(std::mem::size_of::<DstConfluenceTrials>() == std::mem::si
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DstFilterExpr(String);
 
+/// Closed selection mode for `cargo xtask dst` test execution and receipt enforcement.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DstTrackSelectionMode {
+    /// Run all `symbiote-sim` and `symbiote` (`app_dst`) tests and require a receipt from every `SEED_WINDOW_TRACKS` track.
+    #[verin(wire = "all_tests")]
+    AllTests,
+    /// Run only the `SEED_WINDOW_TRACKS` tests in `sim_scenarios` and `app_dst` (`--seed-tracks-only`)
+    /// and still require a receipt from every `SEED_WINDOW_TRACKS` track.
+    #[verin(wire = "seed_tracks_only")]
+    SeedTracksOnly,
+    /// Run an operator-supplied `nextest` filter expression (`--filter <EXPR>`), allowing
+    /// a non-empty subset of tracks (or zero tracks when no window flag was requested).
+    #[verin(wire = "filtered")]
+    Filtered,
+}
+
+/// Data-carrying selection for `cargo xtask dst` test execution and receipt enforcement.
+///
+/// Encoding `--seed-tracks-only` and `--filter <EXPR>` as mutually exclusive variants
+/// makes combining the two flags unrepresentable by construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DstTrackSelection {
+    /// Run all `symbiote-sim` and `symbiote` (`app_dst`) tests and require a receipt from every `SEED_WINDOW_TRACKS` track.
+    AllTests,
+    /// Run only the `SEED_WINDOW_TRACKS` tests in `sim_scenarios` and `app_dst` (`--seed-tracks-only`)
+    /// and still require a receipt from every `SEED_WINDOW_TRACKS` track.
+    SeedTracksOnly,
+    /// Run an operator-supplied `nextest` filter expression (`--filter <EXPR>`), allowing
+    /// a non-empty subset of tracks (or zero tracks when no window flag was requested).
+    Filtered(DstFilterExpr),
+}
+
+impl DstTrackSelection {
+    /// Return the Verus-verified [`DstTrackSelectionMode`] for this selection.
+    #[inline]
+    #[must_use]
+    pub const fn mode(&self) -> DstTrackSelectionMode {
+        match self {
+            Self::AllTests => DstTrackSelectionMode::AllTests,
+            Self::SeedTracksOnly => DstTrackSelectionMode::SeedTracksOnly,
+            Self::Filtered(_) => DstTrackSelectionMode::Filtered,
+        }
+    }
+
+    /// Return `true` when every `SEED_WINDOW_TRACKS` track must produce a receipt.
+    #[inline]
+    #[must_use]
+    pub const fn requires_all_seed_tracks(&self) -> bool {
+        self.mode().requires_all_seed_tracks()
+    }
+
+    /// Return `true` when only the `SEED_WINDOW_TRACKS` tests in `sim_scenarios` and `app_dst` execute.
+    #[inline]
+    #[must_use]
+    pub const fn is_seed_tracks_only(&self) -> bool {
+        self.mode().is_seed_tracks_only()
+    }
+}
+
 /// Validated positive GitHub pull request number (`1..=u32::MAX`) for
 /// `cargo xtask merge-pr <PR>`.
 ///
@@ -1986,6 +2046,34 @@ verin::verus! {
                 Self::Deep => DstSeedCount::const_new::<DEFAULT_DST_SEED_COUNT>(),
                 Self::Full => DstSeedCount::const_new::<FULL_DST_SEED_COUNT>(),
             }
+        }
+    }
+
+    impl DstTrackSelectionMode {
+        /// Specification predicate: `true` when every `SEED_WINDOW_TRACKS` track must produce a receipt.
+        pub open spec fn spec_requires_all_seed_tracks(self) -> bool {
+            !matches!(self, DstTrackSelectionMode::Filtered)
+        }
+
+        /// Return `true` when every `SEED_WINDOW_TRACKS` track must produce a receipt
+        /// (`AllTests` and `SeedTracksOnly`, never `Filtered`).
+        #[inline]
+        #[must_use]
+        pub const fn requires_all_seed_tracks(self) -> (out: bool)
+            ensures
+                out == self.spec_requires_all_seed_tracks(),
+        {
+            !matches!(self, Self::Filtered)
+        }
+
+        /// Return `true` when only the `SEED_WINDOW_TRACKS` tests in `sim_scenarios` execute.
+        #[inline]
+        #[must_use]
+        pub const fn is_seed_tracks_only(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, Self::SeedTracksOnly),
+        {
+            matches!(self, Self::SeedTracksOnly)
         }
     }
 

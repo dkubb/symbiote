@@ -27,8 +27,8 @@ use std::process::Command;
 use std::{fs, io, process};
 
 use crate::domain::{
-    DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile, MAX_DST_CONFLUENCE_TRIALS,
-    MAX_DST_SEED_COUNT, MIN_DST_CONFLUENCE_TRIALS, MIN_DST_SEED_COUNT,
+    DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile, DstTrackSelection,
+    MAX_DST_CONFLUENCE_TRIALS, MAX_DST_SEED_COUNT, MIN_DST_CONFLUENCE_TRIALS, MIN_DST_SEED_COUNT,
 };
 
 /// Subdirectory under `<repo_root>/target/` isolating `dst` sweep artifacts
@@ -41,8 +41,15 @@ pub(crate) const DST_TEST_PACKAGE: &str = "symbiote-sim";
 /// Fixed Cargo package providing the in-process application DST tracks.
 pub(crate) const DST_APP_PACKAGE: &str = "symbiote";
 
+/// Fixed integration test target inside [`DST_TEST_PACKAGE`] providing core simulator DST tracks.
+pub(crate) const SEED_WINDOW_TEST_TARGET: &str = "sim_scenarios";
+
 /// Fixed integration test target inside [`DST_APP_PACKAGE`] providing app DST tracks.
 pub(crate) const DST_APP_TEST_TARGET: &str = "app_dst";
+
+/// `nextest` filter expression matching every top-level `seed_window::<track>` test
+/// while excluding nested meta-tests under `seed_window::requested_window::*`.
+pub(crate) const SEED_WINDOW_TRACKS_FILTER: &str = "test(/^seed_window::[^:]+$/)";
 
 /// Seed-window tracks in `sim_scenarios/seed_window.rs` and `apps/symbiote/tests/integration/app_dst.rs`.
 /// A run must have a receipt from each, so a track that is added or removed on one side only fails the run.
@@ -102,7 +109,7 @@ struct DstSweepConfig {
     start_seed: u64,
     seeds: DstSeedCount,
     trials: DstConfluenceTrials,
-    filter: Option<DstFilterExpr>,
+    selection: DstTrackSelection,
     /// Whether the command line names a seed window (`--start-seed`, `--seeds`, or `--trials`).
     window_requested: bool,
     dry_run: bool,
@@ -264,23 +271,25 @@ fn check_receipts(
             let throughput = format_throughput_report(&ran, config.seeds.as_u32());
             return Ok(format!("all {} seed-window tracks ran {window}\n{throughput}", ran.len()));
         }
-        return match (&config.filter, ran.is_empty()) {
-            (Some(_), false) => {
+        if !config.selection.requires_all_seed_tracks() {
+            if !ran.is_empty() {
                 let names: Vec<&str> = ran.keys().copied().collect();
                 let throughput = format_throughput_report(&ran, config.seeds.as_u32());
-                Ok(format!(
+                return Ok(format!(
                     "only these seed-window tracks ran {window}: {}\n{throughput}",
                     names.join(", ")
-                ))
+                ));
             }
-            (Some(_), _) if !config.window_requested => {
-                Ok("the filter selected no seed-window track, so no seed window ran".to_owned())
+            if !config.window_requested {
+                return Ok(
+                    "the filter selected no seed-window track, so no seed window ran".to_owned()
+                );
             }
-            _ => Err(format!(
-                "the tests passed, but these seed-window tracks did not run {window}: {}",
-                missing.join(", ")
-            )),
-        };
+        }
+        return Err(format!(
+            "the tests passed, but these seed-window tracks did not run {window}: {}",
+            missing.join(", ")
+        ));
     }
     if missing.is_empty() && !failed.is_empty() {
         return Ok(format!(
@@ -376,6 +385,7 @@ fn parse_args(extra_args: &[String]) -> Result<DstSweepConfig, String> {
     let mut seeds: Option<DstSeedCount> = None;
     let mut trials: Option<DstConfluenceTrials> = None;
     let mut filter: Option<DstFilterExpr> = None;
+    let mut seed_tracks_only: Option<()> = None;
     let mut dry_run = false;
 
     let mut iter = extra_args.iter();
@@ -390,14 +400,28 @@ fn parse_args(extra_args: &[String]) -> Result<DstSweepConfig, String> {
             set_once(&mut trials, "--trials", parse_trials(val)?)?;
         } else if let Some(val) = take_opt_value("--filter", arg, &mut iter)? {
             set_once(&mut filter, "--filter", parse_filter(val)?)?;
+        } else if arg == "--seed-tracks-only" {
+            set_once(&mut seed_tracks_only, "--seed-tracks-only", ())?;
         } else if arg == "--dry-run" {
             dry_run = true;
         } else {
             return Err(format!(
-                "unsupported dst argument `{arg}`; expected `[--profile <bounded|deep|full>] [--start-seed <U64>] [--seeds <COUNT>] [--trials <COUNT>] [--filter <EXPR>] [--dry-run]`"
+                "unsupported dst argument `{arg}`; expected `[--profile <bounded|deep|full>] [--start-seed <U64>] [--seeds <COUNT>] [--trials <COUNT>] [--seed-tracks-only|--filter <EXPR>] [--dry-run]`"
             ));
         }
     }
+
+    let selection = match (seed_tracks_only, filter) {
+        (Some(()), Some(_)) => {
+            return Err(
+                "cannot combine `--seed-tracks-only` with `--filter`; use one or the other"
+                    .to_owned(),
+            );
+        }
+        (Some(()), None) => DstTrackSelection::SeedTracksOnly,
+        (None, Some(expr)) => DstTrackSelection::Filtered(expr),
+        (None, None) => DstTrackSelection::AllTests,
+    };
 
     let resolved_profile = profile.unwrap_or(DstSweepProfile::Deep);
     let window_requested = start_seed.is_some() || seeds.is_some() || trials.is_some();
@@ -406,7 +430,7 @@ fn parse_args(extra_args: &[String]) -> Result<DstSweepConfig, String> {
         start_seed: start_seed.unwrap_or(DEFAULT_START_SEED),
         seeds: seeds.unwrap_or_else(|| resolved_profile.default_seed_count()),
         trials: trials.unwrap_or_else(DstConfluenceTrials::default_trials),
-        filter,
+        selection,
         window_requested,
         dry_run,
     })
@@ -419,12 +443,18 @@ fn build_dst_command_spec(
     config: &DstSweepConfig,
     extra_envs: &[(OsString, OsString)],
 ) -> CommandSpec {
-    let base_filter = format!(
-        "package(={DST_TEST_PACKAGE}) | (package(={DST_APP_PACKAGE}) & binary(={DST_APP_TEST_TARGET}))"
-    );
-    let effective_filter = match &config.filter {
-        Some(expr) => format!("({base_filter}) & ({})", expr.as_str()),
-        None => base_filter,
+    let base_filter = if config.selection.is_seed_tracks_only() {
+        format!(
+            "((package(={DST_TEST_PACKAGE}) & binary(={SEED_WINDOW_TEST_TARGET})) | (package(={DST_APP_PACKAGE}) & binary(={DST_APP_TEST_TARGET}))) & {SEED_WINDOW_TRACKS_FILTER}"
+        )
+    } else {
+        format!(
+            "package(={DST_TEST_PACKAGE}) | (package(={DST_APP_PACKAGE}) & binary(={DST_APP_TEST_TARGET}))"
+        )
+    };
+    let effective_filter = match &config.selection {
+        DstTrackSelection::AllTests | DstTrackSelection::SeedTracksOnly => base_filter,
+        DstTrackSelection::Filtered(expr) => format!("({base_filter}) & ({})", expr.as_str()),
     };
     let mut args = vec![
         OsString::from("nextest"),

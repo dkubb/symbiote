@@ -7,11 +7,12 @@ use proptest::prelude::*;
 
 use super::{
     DEFAULT_START_SEED, DST_APP_PACKAGE, DST_APP_TEST_TARGET, DST_TEST_PACKAGE,
-    ISOLATED_TARGET_SUBDIR, SEED_WINDOW_TRACKS, build_dst_command_spec, format_command_spec,
-    parse_args, run, run_with_program,
+    ISOLATED_TARGET_SUBDIR, SEED_WINDOW_TEST_TARGET, SEED_WINDOW_TRACKS, SEED_WINDOW_TRACKS_FILTER,
+    build_dst_command_spec, format_command_spec, parse_args, run, run_with_program,
 };
 use crate::domain::{
-    DstConfluenceTrials, DstSweepProfile, MAX_DST_CONFLUENCE_TRIALS, MAX_DST_SEED_COUNT,
+    DstConfluenceTrials, DstSweepProfile, DstTrackSelection, MAX_DST_CONFLUENCE_TRIALS,
+    MAX_DST_SEED_COUNT,
 };
 
 struct FailOnLine {
@@ -93,7 +94,7 @@ proptest! {
         seeds in 1u32..=MAX_DST_SEED_COUNT,
         trials in 1u8..=MAX_DST_CONFLUENCE_TRIALS,
         use_equals in any::<bool>(),
-        with_filter in any::<bool>(),
+        selection_mode in 0u8..3,
         dry_run in any::<bool>(),
     ) {
         let profile = DstSweepProfile::members()[profile_idx];
@@ -106,7 +107,7 @@ proptest! {
             prop_assert_eq!(cfg.start_seed, DEFAULT_START_SEED);
             prop_assert_eq!(cfg.seeds, DstSweepProfile::Deep.default_seed_count());
             prop_assert_eq!(cfg.trials, DstConfluenceTrials::default_trials());
-            prop_assert!(cfg.filter.is_none());
+            prop_assert_eq!(cfg.selection, DstTrackSelection::AllTests);
             prop_assert!(!cfg.dry_run);
         }
 
@@ -117,7 +118,9 @@ proptest! {
             args.push(format!("--start-seed={start_seed}"));
             args.push(format!("--seeds={seeds}"));
             args.push(format!("--trials={trials}"));
-            if with_filter {
+            if selection_mode == 1 {
+                args.push("--seed-tracks-only".to_owned());
+            } else if selection_mode == 2 {
                 args.push("--filter=test(oracle)".to_owned());
             }
         } else {
@@ -131,7 +134,9 @@ proptest! {
                 "--trials".to_owned(),
                 trials.to_string(),
             ]);
-            if with_filter {
+            if selection_mode == 1 {
+                args.push("--seed-tracks-only".to_owned());
+            } else if selection_mode == 2 {
                 args.extend(["--filter".to_owned(), "test(oracle)".to_owned()]);
             }
         }
@@ -146,7 +151,8 @@ proptest! {
             prop_assert_eq!(cfg.start_seed, start_seed);
             prop_assert_eq!(cfg.seeds.as_u32(), seeds);
             prop_assert_eq!(cfg.trials.as_u8(), trials);
-            prop_assert_eq!(cfg.filter.is_some(), with_filter);
+            prop_assert_eq!(cfg.selection.is_seed_tracks_only(), selection_mode == 1);
+            prop_assert_eq!(cfg.selection.requires_all_seed_tracks(), selection_mode != 2);
             prop_assert_eq!(cfg.dry_run, dry_run);
 
             let isolated = Path::new("/tmp/repo/target").join(ISOLATED_TARGET_SUBDIR);
@@ -162,11 +168,19 @@ proptest! {
             prop_assert!(formatted.contains(DST_APP_PACKAGE));
             prop_assert!(formatted.contains(DST_APP_TEST_TARGET));
             prop_assert_eq!(formatted.contains("--run-ignored all"), profile.runs_ignored());
-            prop_assert_eq!(formatted.contains("& (test(oracle))"), with_filter);
+            prop_assert_eq!(
+                formatted.contains(&format!("binary(={SEED_WINDOW_TEST_TARGET})")),
+                selection_mode == 1
+            );
+            prop_assert_eq!(
+                formatted.contains(&format!("& {SEED_WINDOW_TRACKS_FILTER}")),
+                selection_mode == 1
+            );
+            prop_assert_eq!(formatted.contains("& (test(oracle))"), selection_mode == 2);
             prop_assert!(spec.envs.iter().any(|(k, v)| k == "EXTRA" && v == "1"));
         }
 
-        // Invalid values, missing values, duplicates, and unknown flags all fail closed
+        // Invalid values, missing values, duplicates, conflicting flags, and unknown flags all fail closed
         let invalid_cases: &[&[&str]] = &[
             &["--profile", "nope"],
             &["--profile"],
@@ -187,6 +201,9 @@ proptest! {
             &["--filter", "-bad"],
             &["--filter"],
             &["--filter=a", "--filter=b"],
+            &["--seed-tracks-only", "--seed-tracks-only"],
+            &["--seed-tracks-only", "--filter=test(x)"],
+            &["--filter=test(x)", "--seed-tracks-only"],
             &["--unknown"],
         ];
         for case in invalid_cases {
@@ -254,6 +271,8 @@ proptest! {
         let flags =
             [format!("--start-seed={start}"), format!("--seeds={seeds}"), format!("--trials={trials}")];
         let window: Vec<&str> = flags.iter().map(String::as_str).collect();
+        let seed_tracks: Vec<&str> =
+            window.iter().copied().chain(["--seed-tracks-only"]).collect();
         let filtered: Vec<&str> = window.iter().copied().chain(["--filter=test(x)"]).collect();
         let every = SEED_WINDOW_TRACKS.join(" ");
         let mut some_vec = SEED_WINDOW_TRACKS.to_vec();
@@ -280,6 +299,11 @@ proptest! {
         prop_assert!(all_rendered.contains("dst: throughput (slowest first):"));
 
         out.clear();
+        prop_assert_eq!(run_fake_nextest(&tmp, &seed_tracks, &all, &mut out), Ok(()));
+        let seed_tracks_rendered = String::from_utf8(out.clone()).unwrap_or_default();
+        prop_assert!(seed_tracks_rendered.contains("dst: throughput (slowest first):"));
+
+        out.clear();
         prop_assert_eq!(run_fake_nextest(&tmp, &filtered, &timed_env, &mut out), Ok(()));
         let timed_rendered = String::from_utf8(out.clone()).unwrap_or_default();
         let slow_pos = timed_rendered.find("  app_power_loss:");
@@ -289,6 +313,8 @@ proptest! {
 
         prop_assert_eq!(run_fake_nextest(&tmp, &filtered[3..], &[("RAN", "")], &mut out), Ok(()));
         prop_assert!(run_fake_nextest(&tmp, &window, &some_env, &mut out).is_err());
+        prop_assert!(run_fake_nextest(&tmp, &seed_tracks, &some_env, &mut out).is_err());
+        prop_assert!(run_fake_nextest(&tmp, &seed_tracks, &[("RAN", "")], &mut out).is_err());
         prop_assert!(
             run_fake_nextest(
                 &tmp,

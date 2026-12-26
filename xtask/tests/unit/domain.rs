@@ -537,5 +537,30 @@ fn merge_pr_domain_types_enforce_bounds_and_wire_names() -> Result<(), String> {
     }
     assert!(PrReviewDecision::parse("COMMENTED").is_err());
     assert_eq!(super::AxisCounts::default(), super::AxisCounts::zero());
+
+    for &mode in super::DstTrackSelectionMode::members() {
+        assert_eq!(super::DstTrackSelectionMode::parse(mode.as_str()), Ok(mode));
+        assert_eq!(mode.requires_all_seed_tracks(), mode != super::DstTrackSelectionMode::Filtered);
+        assert_eq!(
+            mode.is_seed_tracks_only(),
+            mode == super::DstTrackSelectionMode::SeedTracksOnly
+        );
+    }
+    assert!(super::DstTrackSelectionMode::parse("invalid").is_err());
+
+    let filter_expr =
+        super::DstFilterExpr::try_new("test(sim)".to_owned()).map_err(|e| e.to_string())?;
+    let all_sel = super::DstTrackSelection::AllTests;
+    let seed_sel = super::DstTrackSelection::SeedTracksOnly;
+    let filtered_sel = super::DstTrackSelection::Filtered(filter_expr);
+    assert_eq!(all_sel.mode(), super::DstTrackSelectionMode::AllTests);
+    assert_eq!(seed_sel.mode(), super::DstTrackSelectionMode::SeedTracksOnly);
+    assert_eq!(filtered_sel.mode(), super::DstTrackSelectionMode::Filtered);
+    assert!(all_sel.requires_all_seed_tracks());
+    assert!(!all_sel.is_seed_tracks_only());
+    assert!(seed_sel.requires_all_seed_tracks());
+    assert!(seed_sel.is_seed_tracks_only());
+    assert!(!filtered_sel.requires_all_seed_tracks());
+    assert!(!filtered_sel.is_seed_tracks_only());
     Ok(())
 }

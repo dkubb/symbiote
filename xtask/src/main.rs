@@ -168,7 +168,7 @@ fn print_usage() {
             eprintln!("  commit-msg [RANGE]");
         } else if variant == TaskCommand::Dst {
             eprintln!(
-                "  dst [--profile <bounded|deep|full>] [--start-seed <U64>] [--seeds <COUNT>] [--trials <COUNT>] [--filter <EXPR>] [--dry-run]"
+                "  dst [--profile <bounded|deep|full>] [--start-seed <U64>] [--seeds <COUNT>] [--trials <COUNT>] [--seed-tracks-only|--filter <EXPR>] [--dry-run]"
             );
         } else if variant == TaskCommand::DstMutants {
             eprintln!(
