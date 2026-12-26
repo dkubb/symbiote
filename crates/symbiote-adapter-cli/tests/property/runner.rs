@@ -6766,16 +6766,25 @@ mod batch_c3_runner_core_contracts {
 
             let mut sp = ThreadedProcessSpawner::with_clock(tr, Arc::clone(&wclock));
             prop_assert!(sp.spawn_inner_with_thread_spawner(&cat_spec, None, None, None, None, &mut |_| Err(io::Error::other("t1"))).is_err());
+            let (jtx_err, jrx_err) = mpsc::sync_channel(1);
             let mut spawn_n = 0usize;
-            let second_spawn_err = sp.spawn_inner_with_thread_spawner(&cat_spec, None, None, None, None, &mut |task| {
-                spawn_n += 1;
-                if spawn_n == 1 {
-                    std::thread::Builder::new().spawn(task)
-                } else {
-                    Err(io::Error::other("t2"))
-                }
-            });
+            let second_spawn_err = sp.spawn_inner_with_thread_spawner(
+                &cat_spec,
+                None,
+                None,
+                None,
+                Some(jtx_err),
+                &mut |task| {
+                    spawn_n += 1;
+                    if spawn_n == 1 {
+                        std::thread::Builder::new().spawn(task)
+                    } else {
+                        Err(io::Error::other("t2"))
+                    }
+                },
+            );
             prop_assert!(second_spawn_err.is_err());
+            prop_assert_eq!(jrx_err.recv_timeout(std::time::Duration::from_secs(5)), Ok(()));
 
             // spawn, spawn_with_timeout, spawn_with_budget, spawn_with_stop_handle, spawn_with_env_policy, spawn_with_join_signal!
             let (jtx, jrx) = mpsc::sync_channel(1);
@@ -6799,6 +6808,28 @@ mod batch_c3_runner_core_contracts {
                     _ => sp.spawn_with_env_policy(&cat_spec, &ChildEnvPolicy::minimal(), None, None).map_err(adopt_failure_stop_handle),
                 };
                 prop_assert!(h_res.is_ok());
+                if let Ok(mut h) = h_res {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    loop {
+                        match h.try_wait() {
+                            Ok(Some(out)) => {
+                                prop_assert_eq!(out.stdout, "ok");
+                                break;
+                            }
+                            Ok(None) => {
+                                prop_assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "timed out waiting for threaded worker"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            Err(err) => {
+                                prop_assert!(false, "unexpected threaded worker error: {err:?}");
+                                break;
+                            }
+                        }
+                    }
+                }
             }
 
             // Worker returning Ok(None) (exited without output), Worker panicking (Unconfirmed without stop handle),
