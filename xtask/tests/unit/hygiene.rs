@@ -495,10 +495,12 @@ fn rust_hygiene_token_scanner_covers_namespaces_admit_verifier_trait_and_spec_ed
         ");\n",
         "m!(Foo::admit());\n",
         "m!(::Foo::admit());\n",
+        "mod admit { fn ok() {} }\n",
     );
     assert_eq!(find_rust_hygiene_violations(clean_ns)?, Vec::<String>::new());
 
-    // Unmatched `>` before `::admit()`, nested `<<T, U>>`, punct/ident admit prefixes, and numeric prefix.
+    // Unmatched `>` before `::admit()`, nested `<<T, U>>`, punct/ident admit prefixes, numeric prefix,
+    // and `mod admit` inside macro arguments (such as `verus!`).
     let bad_admits = concat!(
         "macro_rules! m { ($($t:tt)*) => {}; }\n",
         "m!(a > ::admit());\n",
@@ -507,10 +509,12 @@ fn rust_hygiene_token_scanner_covers_namespaces_admit_verifier_trait_and_spec_ed
         "m!(a + : admit());\n",
         "m!(a : + admit());\n",
         "m!(let admit = 1;);\n",
+        "m!(mod admit {});\n",
+        "fn non_macro_ident() { let admit = 1; let _ = admit; }\n",
         "m!(Foo::<Bar<Baz, Qux>>::admit());\n",
     );
     let admit_violations = find_rust_hygiene_violations(bad_admits)?;
-    assert_eq!(admit_violations.len(), 6, "expected 6 admit violations: {admit_violations:?}");
+    assert_eq!(admit_violations.len(), 9, "expected 9 admit violations: {admit_violations:?}");
 
     // `spec(checked) fn foo();` triggers bodiless non-trait spec fn violation.
     let bad_spec = "macro_rules! m { ($($t:tt)*) => {}; }\nm!(spec(checked) fn foo(););\n";
