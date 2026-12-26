@@ -996,6 +996,7 @@ mod complete_text_and_json_formatters {
                             outcome: crate::watch::WatchPassOutcome::Passed,
                             elapsed_ms: 50,
                             event_id: Some(ev1),
+                            seed_window: None,
                         },
                         crate::watch::WatchPassRecord {
                             commit_oid: oid,
@@ -1003,8 +1004,26 @@ mod complete_text_and_json_formatters {
                             outcome: crate::watch::WatchPassOutcome::Preempted,
                             elapsed_ms: 0,
                             event_id: None,
+                            seed_window: if has_warning {
+                                crate::watch::SeedWindow::try_new(
+                                    0,
+                                    crate::cli::SeedCount::const_new::<10>(),
+                                )
+                            } else {
+                                None
+                            },
                         },
                     ],
+                    exploration: if has_warning {
+                        Some(crate::watch::WatchExplorationSummary {
+                            mode: crate::watch::WatchExplorationMode::Continuous,
+                            seed_windows_executed: 1,
+                            coverage_plateaus_detected: 1,
+                            surviving_mutants_detected: 0,
+                        })
+                    } else {
+                        None
+                    },
                 };
                 let w_json = crate::format_watch_report(&watch, OutputFormat::Json);
                 let parsed = serde_json::from_str::<Value>(&w_json);

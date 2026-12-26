@@ -1,4 +1,4 @@
-use core::num::{NonZeroU8, NonZeroU32};
+use core::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 use core::str::FromStr;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::VecDeque;
@@ -13,31 +13,66 @@ use symbiote_adapter_cli::{
     ProcessFailure, ProcessOutput, ProcessRunner,
 };
 use symbiote_babl::{
-    AffectedCrates, CausalParents, ClaimStatus, FormatVersion, GitOid, LinkedTags,
-    ObservationPayload, PreventionLayer, SignalBody, SignalEventParams, SignalSource,
-    SignalSummary, WorkStratum,
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, LinkedTags,
+    MutantSpec, ObservationPayload, PreventionLayer, ReproWitness, SignalBody, SignalEventParams,
+    SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_event_log::EventId;
 use symbiote_runtime::{ManualClock, ManualDrainWait, ManualTempIdPort};
 use verin::Predicate as _;
 
 use super::{
-    DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
-    DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, GitRefName, MAX_WATCH_CYCLES, SafeGitRef,
-    SafeGitRefError, SignalLogPath, SignalLogRecord, WATCH_PRODUCER_ID, WATCH_TARGET_PREFIX,
-    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchMaxCycles, WatchMaxPasses, WatchOptions,
-    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchRepoPath, WatchScratchDir,
-    WatchStopReason, append_signal_line_with_io, build_causal_parents, build_watch_command_spec,
-    emit_signal_record_from_parts, encode_observation_record_json, execute_watch_dyn_with_cargo,
-    execute_watch_with_ports, load_signal_log, next_watch_event_id, parse_and_replay_signal_log,
-    parse_signal_event_params, parse_signal_log_path, parse_signal_summary,
-    parse_watch_scratch_dir, parse_watch_working_dir, run_git_command_with_program,
-    write_signal_line, write_signal_line_file,
+    CommitExplorationState, DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_PASS_BUDGET_SECS,
+    DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading,
+    DstCovReadingError, FAULT_SEED_OFFSET, GitRefName, MAX_SEED_CURSOR, MAX_WATCH_CYCLES,
+    MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SCHEDULE_SEED_OFFSET,
+    SafeGitRef, SafeGitRefError, SeedWindow, SeedWindowError, SignalLogPath, SignalLogRecord,
+    WATCH_PRODUCER_ID, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
+    WatchExplorationMode, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
+    WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchScratchDir,
+    WatchStopReason, WatchWindowBudgetMs, append_signal_line_with_io, build_causal_parents,
+    build_watch_command_spec, emit_signal_record_from_parts, encode_observation_record_json,
+    execute_watch_dyn_with_cargo, execute_watch_with_ports,
+    extract_mutant_crate_name_with_fallback, load_signal_log, next_watch_event_id,
+    parse_and_replay_signal_log, parse_dst_cov_reading, parse_signal_event_params,
+    parse_signal_log_path, parse_signal_summary, parse_surviving_mutant_witness,
+    parse_surviving_mutant_witness_with_fallback, parse_watch_scratch_dir, parse_watch_working_dir,
+    plan_cycle_passes, rehydrate_commit_states, run_git_command_with_program, write_signal_line,
+    write_signal_line_file,
 };
 use crate::cli::{OutputFormat, PollIntervalMs, SeedCount};
 
 const OID_1: &str = "0123456789abcdef0123456789abcdef01234567";
 const OID_2: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+struct PropSwapRunner {
+    inner: PropWatchRunner,
+    swap_path: PathBuf,
+    swapped: bool,
+}
+
+impl ProcessRunner for PropSwapRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let out = self.inner.run(spec)?;
+        if !self.swapped && self.swap_path.is_file() {
+            drop(fs::remove_file(&self.swap_path));
+            drop(fs::create_dir_all(&self.swap_path));
+            self.swapped = true;
+        }
+        Ok(out)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        self.inner.run_with_env_policy(spec, env_policy, timeout, budget_ms, cancelled)
+    }
+}
 
 struct PropWriter(bool);
 
@@ -197,6 +232,10 @@ fn build_opts(
         dst_seeds: SeedCount::const_new::<DEFAULT_WATCH_DST_SEEDS>(),
         max_passes,
         cycle_limit,
+        exploration_mode: WatchExplorationMode::SinglePass,
+        cov_probe_every: None,
+        mutants_probe_every: None,
+        max_window_budget_ms: None,
         format: OutputFormat::Json,
     })
 }
@@ -206,14 +245,18 @@ proptest! {
 
     #[test]
     fn domain_and_closed_set_invariants_hold(
-        raw_passes in 0u8..=4,
+        raw_passes in 0u8..=6,
         raw_cycles in 0u32..=100_005,
+        raw_cadence in 0u16..=10_005,
+        raw_window_budget in 0u32..=86_400_005,
+        elapsed_ms in 0u64..=10_000,
         completed in 0u32..=4,
         interrupted in any::<bool>(),
         ref_kind in 0u8..7,
-        kind_idx in 0usize..2,
+        kind_idx in 0usize..4,
         outcome_idx in 0usize..4,
         stop_idx in 0usize..3,
+        mode_idx in 0usize..2,
     ) {
         let candidate_ref = match ref_kind {
             0 => "main",
@@ -234,14 +277,16 @@ proptest! {
         }
 
         let mp_str = WatchMaxPasses::from_str(&raw_passes.to_string());
-        prop_assert_eq!(mp_str.is_ok(), (1..=2).contains(&raw_passes));
+        prop_assert_eq!(mp_str.is_ok(), (1..=MAX_WATCH_PASSES).contains(&raw_passes));
         prop_assert!(WatchMaxPasses::from_str("abc").is_err());
         if let Some(nz) = NonZeroU8::new(raw_passes) {
             let parsed = WatchMaxPasses::try_new(nz);
-            if raw_passes <= 2 {
+            if raw_passes <= MAX_WATCH_PASSES {
                 if let Ok(mp) = parsed {
                     prop_assert_eq!(mp.as_u8(), raw_passes);
-                    prop_assert_eq!(mp.includes_dst(), raw_passes == 2);
+                    prop_assert_eq!(mp.includes_dst(), raw_passes >= 2);
+                    prop_assert_eq!(mp.includes_cov_probe(), raw_passes >= 3);
+                    prop_assert_eq!(mp.includes_mutants_probe(), raw_passes == 4);
                 } else {
                     prop_assert!(false);
                 }
@@ -266,6 +311,61 @@ proptest! {
             }
         }
 
+        let cad_str = WatchProbeCadence::from_str(&raw_cadence.to_string());
+        prop_assert_eq!(cad_str.is_ok(), (1..=MAX_WATCH_PROBE_CADENCE).contains(&raw_cadence));
+        prop_assert!(WatchProbeCadence::from_str("abc").is_err());
+        if let Some(nz) = NonZeroU16::new(raw_cadence) {
+            let parsed = WatchProbeCadence::try_new(nz);
+            if raw_cadence <= MAX_WATCH_PROBE_CADENCE {
+                if let Ok(cad) = parsed {
+                    prop_assert_eq!(cad.as_u16(), raw_cadence);
+                    prop_assert!(!cad.triggers_on_window(0));
+                    prop_assert!(cad.triggers_on_window(u32::from(raw_cadence)));
+                    let _ = cad.triggers_on_window(completed);
+                } else {
+                    prop_assert!(false);
+                }
+            } else {
+                prop_assert!(parsed.is_err());
+            }
+        }
+
+        let wb_str = WatchWindowBudgetMs::from_str(&raw_window_budget.to_string());
+        prop_assert_eq!(
+            wb_str.is_ok(),
+            (1..=MAX_WATCH_WINDOW_BUDGET_MS).contains(&raw_window_budget)
+        );
+        prop_assert!(WatchWindowBudgetMs::from_str("abc").is_err());
+        if let Some(nz) = NonZeroU32::new(raw_window_budget) {
+            let parsed = WatchWindowBudgetMs::try_new(nz);
+            if raw_window_budget <= MAX_WATCH_WINDOW_BUDGET_MS {
+                if let Ok(wb) = parsed {
+                    prop_assert_eq!(wb.as_u32(), raw_window_budget);
+                    prop_assert_eq!(wb.as_u64(), u64::from(raw_window_budget));
+                    let _ = wb.remaining_ms(elapsed_ms);
+                    let _ = wb.effective_pass_budget_ms(
+                        elapsed_ms,
+                        WatchPassBudgetSecs::const_new::<1>(),
+                    );
+                } else {
+                    prop_assert!(false);
+                }
+            } else {
+                prop_assert!(parsed.is_err());
+            }
+        }
+        // Cover both remaining < pass_ms, remaining >= pass_ms, and remaining == 0 explicitly
+        let wb500 = WatchWindowBudgetMs::const_new::<500>();
+        let pb1 = WatchPassBudgetSecs::const_new::<1>();
+        prop_assert_eq!(wb500.effective_pass_budget_ms(100, pb1), Some(400));
+        prop_assert_eq!(wb500.effective_pass_budget_ms(500, pb1), None);
+        prop_assert_eq!(WatchWindowBudgetMs::const_new::<2_000>().effective_pass_budget_ms(0, pb1), Some(1_000));
+
+        let _ = WatchExplorationMode::default();
+        let emode = WatchExplorationMode::members()[mode_idx];
+        prop_assert_eq!(WatchExplorationMode::from_str(emode.as_str()), Ok(emode));
+        prop_assert_eq!(emode.is_continuous(), emode == WatchExplorationMode::Continuous);
+
         let kind = WatchPassKind::members()[kind_idx];
         prop_assert_eq!(WatchPassKind::from_str(kind.as_str()), Ok(kind));
         prop_assert!(kind.authorizes_observed());
@@ -274,6 +374,10 @@ proptest! {
         let outcome = WatchPassOutcome::members()[outcome_idx];
         prop_assert_eq!(outcome.emits_signal(), outcome != WatchPassOutcome::Preempted);
         prop_assert_eq!(outcome.is_passed(), outcome == WatchPassOutcome::Passed);
+        prop_assert_eq!(
+            outcome.advances_seed_cursor(),
+            matches!(outcome, WatchPassOutcome::Passed | WatchPassOutcome::Failed)
+        );
 
         let stop = WatchStopReason::members()[stop_idx];
         prop_assert_eq!(WatchStopReason::from_str(stop.as_str()), Ok(stop));
@@ -354,12 +458,12 @@ proptest! {
 
             let emit_path = dir.join("emit.jsonl");
             let mut max_seq = i64::MAX as u64;
-            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut max_seq, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, "ok".to_owned(), vec![]).is_err());
+            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut max_seq, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, "ok".to_owned(), vec![], None, None, None).is_err());
             let mut s0 = 0u64;
-            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, String::new(), vec![]).is_err());
-            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, "ok".to_owned(), vec![e1, e1]).is_err());
-            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Accepted, "ok".to_owned(), vec![]).is_err());
-            prop_assert!(emit_signal_record_from_parts(Path::new(""), &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, "ok".to_owned(), vec![]).is_err());
+            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, String::new(), vec![], None, None, None).is_err());
+            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, "ok".to_owned(), vec![e1, e1], None, None, None).is_err());
+            prop_assert!(emit_signal_record_from_parts(&emit_path, &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Accepted, "ok".to_owned(), vec![], None, None, None).is_err());
+            prop_assert!(emit_signal_record_from_parts(Path::new(""), &mut s0, &oid, WatchPassKind::StaticVerify, ClaimStatus::Observed, "ok".to_owned(), vec![], None, None, None).is_err());
 
             let status = if valid { ClaimStatus::Observed } else { ClaimStatus::Accepted };
             let ev = parse_signal_event_params(SignalEventParams {
@@ -379,14 +483,34 @@ proptest! {
             });
             prop_assert_eq!(ev.is_ok(), valid);
             if let Ok(event) = ev {
+                let w_opt = if valid { SeedWindow::try_new(0, SeedCount::const_new::<10>()) } else { None };
+                let r_opt = if valid { DstCovReading::try_new(10, 20) } else { None };
+                let witness_opt = if valid {
+                    MutantSpec::try_new("crates/symbiote-babl/src/lib.rs:1:1: x".to_owned())
+                        .ok()
+                        .zip(CrateName::try_new("symbiote-babl".to_owned()).ok())
+                        .map(|(mutant, target_crate)| ReproWitness::SurvivingMutant {
+                            mutant,
+                            target_crate,
+                            artifact_digest: None,
+                        })
+                } else {
+                    None
+                };
                 let line = encode_observation_record_json(
                     e1,
                     &event,
                     &summary,
                     PreventionLayer::DeterministicTool,
+                    witness_opt.as_ref(),
+                    w_opt,
+                    r_opt,
                 );
                 let decoded: Result<SignalLogRecord, _> = serde_json::from_str(&line);
                 prop_assert!(decoded.is_ok());
+                if let Ok(rec) = decoded {
+                    prop_assert!(serde_json::to_string(&rec).is_ok());
+                }
                 let input = match err_kind {
                     0 => format!("\n{line}\n"),
                     1 => {
@@ -401,6 +525,70 @@ proptest! {
                 let replayed = parse_and_replay_signal_log(&input);
                 prop_assert_eq!(replayed.is_ok(), err_kind == 0);
             }
+        }
+
+        // SeedWindow, DstCovReading, parsers, and rehydration
+        let count10 = SeedCount::const_new::<10>();
+        if let Some(w0) = SeedWindow::try_new(0, count10) {
+            prop_assert_eq!(w0.workflow_seed(), 0);
+            prop_assert_eq!(w0.schedule_seed(), SCHEDULE_SEED_OFFSET);
+            prop_assert_eq!(w0.fault_seed(), FAULT_SEED_OFFSET);
+            prop_assert_eq!(w0.next_seed(), 10);
+            if let Ok(s) = serde_json::to_string(&w0) {
+                prop_assert_eq!(serde_json::from_str::<SeedWindow>(&s).ok(), Some(w0));
+                let empty_obj = "{}";
+                prop_assert!(serde_json::from_str::<SeedWindow>(empty_obj).is_err());
+                let bad_oob = s.replacen("\"start_seed\":0", "\"start_seed\":1000000001", 1);
+                prop_assert!(serde_json::from_str::<SeedWindow>(&bad_oob).is_err());
+                let bad_der = s.replacen("\"next_seed\":10", "\"next_seed\":11", 1);
+                prop_assert!(serde_json::from_str::<SeedWindow>(&bad_der).is_err());
+            }
+        }
+        prop_assert!(SeedWindow::try_new(MAX_SEED_CURSOR + 1, count10).is_none());
+        drop(SeedWindowError::StartOutOfBounds { start_seed: 1 }.to_string());
+        drop(SeedWindowError::InconsistentDerivedSeeds.to_string());
+
+        if let (Some(r0), Some(r1), Some(r_full)) = (
+            DstCovReading::try_new(150, 200),
+            DstCovReading::try_new(160, 200),
+            DstCovReading::try_new(200, 200),
+        ) {
+            prop_assert!(r0.is_plateau_after(r0));
+            prop_assert!(!r1.is_plateau_after(r0));
+            prop_assert!(!r_full.is_plateau_after(r_full));
+            if let Ok(s) = serde_json::to_string(&r0) {
+                prop_assert_eq!(serde_json::from_str::<DstCovReading>(&s).ok(), Some(r0));
+            }
+        }
+        prop_assert!(DstCovReading::try_new(201, 200).is_none());
+        let empty_cov = "{}";
+        prop_assert!(serde_json::from_str::<DstCovReading>(empty_cov).is_err());
+        let bad_cov_json = r#"{"covered_lines":201,"total_lines":200}"#;
+        prop_assert!(serde_json::from_str::<DstCovReading>(bad_cov_json).is_err());
+        drop(DstCovReadingError { covered_lines: 201, total_lines: 200 }.to_string());
+
+        prop_assert!(parse_dst_cov_reading("head\nTOTAL 75% (lines: 150/200)").is_some());
+        prop_assert!(parse_dst_cov_reading("none").is_none());
+        prop_assert!(parse_dst_cov_reading("TOTAL nope").is_none());
+        prop_assert!(parse_dst_cov_reading("TOTAL (lines: 1/2").is_none());
+        prop_assert!(parse_dst_cov_reading("TOTAL (lines: 1)").is_none());
+        prop_assert!(parse_dst_cov_reading("TOTAL (lines: x/2)").is_none());
+        prop_assert!(parse_dst_cov_reading("TOTAL (lines: 1/y)").is_none());
+        prop_assert!(parse_dst_cov_reading("TOTAL (lines: 3/2)").is_none());
+
+        prop_assert!(parse_surviving_mutant_witness("CAUGHT\nMISSED   \nMISSED crates/symbiote-babl/src/lib.rs:1:1: op", "").is_some());
+        prop_assert!(parse_surviving_mutant_witness("", "MISSED apps/symbiote/src/watch.rs:1:1: op").is_some());
+        prop_assert!(parse_surviving_mutant_witness("MISSED root.rs:1:1: op", "").is_some());
+        prop_assert!(parse_surviving_mutant_witness("MISSED \x07", "").is_none());
+        prop_assert!(parse_surviving_mutant_witness("CAUGHT", "").is_none());
+        prop_assert!(parse_surviving_mutant_witness_with_fallback("MISSED root.rs:1:1", "", "").is_none());
+        prop_assert!(extract_mutant_crate_name_with_fallback("crates/symbiote-babl", "").is_some());
+        prop_assert!(extract_mutant_crate_name_with_fallback("crates/BAD/src/x.rs", "").is_none());
+
+        if let Ok((recs, _)) = parse_and_replay_signal_log(include_str!("../fixtures/watch_continuous_signal_log_v1.jsonl")) {
+            drop(rehydrate_commit_states(&recs));
+            let rev: Vec<SignalLogRecord> = recs.into_iter().rev().collect();
+            drop(rehydrate_commit_states(&rev));
         }
 
         let mut w = PropWriter(fail_write);
@@ -439,7 +627,7 @@ proptest! {
 
     #[test]
     fn execute_watch_lifecycle_and_preemption_properties_hold(
-        mode in 0u8..4,
+        mode in 0u8..6,
         case_id in 0u32..1000,
     ) {
         let dir = prop_temp_dir("life", case_id);
@@ -528,7 +716,7 @@ proptest! {
                 runner.push_ok("");
                 prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_ok());
             }
-            _ => {
+            3 => {
                 // Pre-interrupt, mid-pass cancel, and post-pass-1 interrupt
                 interrupt.store(true, Ordering::Release);
                 prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_ok());
@@ -551,6 +739,118 @@ proptest! {
                 r_p1.push_ok("");
                 r_p1.push_ok("");
                 prop_assert!(execute_watch_with_ports(&opts, &mut r_p1, &clock, &temp_id, &drain, &flag).is_ok());
+            }
+            4 => {
+                // Continuous mode: probes, plateau, surviving mutant, no-missed mutant, unparseable cov, and empty plan
+                let mut o_cont = opts.clone();
+                o_cont.exploration_mode = WatchExplorationMode::Continuous;
+                o_cont.max_passes = WatchMaxPasses::const_new::<4>();
+                drop(plan_cycle_passes(&o_cont, &CommitExplorationState::default()));
+                let exhausted = CommitExplorationState {
+                    next_seed: MAX_SEED_CURSOR + 1,
+                    completed_windows: 1,
+                    last_cov_reading: None,
+                    static_verified: true,
+                    last_event_id: None,
+                };
+                drop(plan_cycle_passes(&o_cont, &exhausted));
+                o_cont.max_passes = WatchMaxPasses::const_new::<2>();
+                o_cont.cov_probe_every = Some(WatchProbeCadence::const_new::<1>());
+                o_cont.mutants_probe_every = Some(WatchProbeCadence::const_new::<1>());
+                o_cont.max_window_budget_ms = Some(WatchWindowBudgetMs::const_new::<500>());
+                o_cont.cycle_limit = WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<4>());
+                // Cycle 1: verify + dst + cov unparseable + mutants fail (no MISSED)
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_wt_add();
+                runner.push_ok("verify");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_ok("dst");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_ok("no cov");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_fail(2, "generic");
+                runner.push_ok("");
+                runner.push_ok("");
+                // Cycle 2: dst + cov baseline + mutants MISSED
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_wt_add();
+                runner.push_ok("dst");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_ok("TOTAL 75% (lines: 150/200)\n");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.steps.push_back(PropStep::Output {
+                    exit: ProcessExit::Exited(ExitCode::new(2)),
+                    stdout: "MISSED crates/symbiote-babl/src/lib.rs:1:1: x\n".to_owned(),
+                    stderr: String::new(),
+                    create_wt_dir: false,
+                });
+                runner.push_ok("");
+                runner.push_ok("");
+                // Cycle 3: dst + cov improving (160/200) + mutants pass
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_wt_add();
+                runner.push_ok("dst");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_ok("TOTAL 80% (lines: 160/200)\n");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_ok("caught");
+                runner.push_ok("");
+                runner.push_ok("");
+                // Cycle 4: dst + cov plateau (160/200) + mutants pass
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_wt_add();
+                runner.push_ok("dst");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_ok("TOTAL 80% (lines: 160/200)\n");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_ok("caught");
+                runner.push_ok("");
+                runner.push_ok("");
+                prop_assert!(execute_watch_with_ports(&o_cont, &mut runner, &clock, &temp_id, &drain, &interrupt).is_ok());
+
+                // Continuous with max_passes=1 -> empty planned pass list on cycle 2
+                let mut o_idle = opts;
+                o_idle.exploration_mode = WatchExplorationMode::Continuous;
+                o_idle.max_passes = WatchMaxPasses::const_new::<1>();
+                o_idle.cycle_limit = WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<2>());
+                o_idle.signal_log_path = SignalLogPath::try_new(
+                    dir.join("idle.jsonl").to_string_lossy().into_owned(),
+                )
+                .ok();
+                let mut r_idle = PropWatchRunner::new(Arc::clone(&clock));
+                r_idle.push_ok(&format!("{OID_1}\n"));
+                r_idle.push_wt_add();
+                r_idle.push_ok("verify");
+                r_idle.push_ok("");
+                r_idle.push_ok("");
+                r_idle.push_ok(&format!("{OID_1}\n"));
+                prop_assert!(execute_watch_with_ports(&o_idle, &mut r_idle, &clock, &temp_id, &drain, &interrupt).is_ok());
+            }
+            _ => {
+                // Cycle budget exhaustion (both Ok and log write Err on pass 2) + single-pass max_passes=4
+                let mut o_b = opts.clone();
+                o_b.max_window_budget_ms = Some(WatchWindowBudgetMs::const_new::<5>());
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_wt_add();
+                runner.push_ok("verify");
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_ok("");
+                runner.push_ok("");
+                prop_assert!(execute_watch_with_ports(&o_b, &mut runner, &clock, &temp_id, &drain, &interrupt).is_ok());
+
+                let swap_log = dir.join("swap.jsonl");
+                let mut o_sw = opts;
+                o_sw.max_window_budget_ms = Some(WatchWindowBudgetMs::const_new::<5>());
+                o_sw.signal_log_path = SignalLogPath::try_new(swap_log.to_string_lossy().into_owned()).ok();
+                let mut r_in = PropWatchRunner::new(Arc::clone(&clock));
+                r_in.push_ok(&format!("{OID_1}\n"));
+                r_in.push_wt_add();
+                r_in.push_ok("verify");
+                r_in.push_ok(&format!("{OID_1}\n"));
+                r_in.push_ok("");
+                r_in.push_ok("");
+                let mut r_sw = PropSwapRunner { inner: r_in, swap_path: swap_log, swapped: false };
+                prop_assert!(execute_watch_with_ports(&o_sw, &mut r_sw, &clock, &temp_id, &drain, &interrupt).is_err());
             }
         }
         drop(fs::remove_dir_all(&dir));

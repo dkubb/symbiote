@@ -1,5 +1,5 @@
 //! Lockstep Gherkin scenario integration tests for `spec/features/watch.feature`
-//! (`@WATCH-01`..`@WATCH-05`).
+//! (`@WATCH-01`..`@WATCH-08`).
 
 #![forbid(unsafe_code)]
 
@@ -14,18 +14,19 @@ use serde_json::Value;
 use symbiote::{
     CliCommand, CliOutputFormatVersion, CliParseError, DEFAULT_WATCH_DST_SEEDS,
     DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
-    DEFAULT_WATCH_REF, GitRefName, OutputFormat, PollIntervalMs, SeedCount, SignalLogPath,
-    WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchMaxCycles, WatchMaxPasses,
+    DEFAULT_WATCH_REF, FAULT_SEED_OFFSET, GitRefName, OutputFormat, PollIntervalMs,
+    SCHEDULE_SEED_OFFSET, SeedCount, SeedWindow, SignalLogPath, WATCH_TARGET_PREFIX,
+    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchExplorationMode, WatchMaxCycles, WatchMaxPasses,
     WatchOptions, WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchPassRecord,
-    WatchRepoPath, WatchReport, WatchScratchDir, WatchStopReason, execute_command_with_ports,
-    execute_watch_with_ports, format_watch_report, load_signal_log, parse_and_replay_signal_log,
-    parse_cli_args,
+    WatchProbeCadence, WatchRepoPath, WatchReport, WatchScratchDir, WatchStopReason,
+    WatchWindowBudgetMs, execute_command_with_ports, execute_watch_with_ports, format_watch_report,
+    load_signal_log, parse_and_replay_signal_log, parse_cli_args,
 };
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
     ProcessFailure, ProcessOutput, ProcessRunner, SharedBuildCacheMode, StdProcessRunner,
 };
-use symbiote_babl::{ClaimStatus, FormatVersion, GitOid};
+use symbiote_babl::{ClaimStatus, FormatVersion, GitOid, ReproWitness, SignalBody, SignalSource};
 use symbiote_event_log::EventId;
 use symbiote_runtime::{ManualClock, ManualDrainWait, ManualTempIdPort, SystemClock};
 
@@ -211,6 +212,10 @@ fn watch_02_real_git_detached_worktree_isolates_target_dir_and_cleans_up() {
             dst_seeds: SeedCount::const_new::<5>(),
             max_passes: WatchMaxPasses::const_new::<2>(),
             cycle_limit: WatchCycleLimit::Once,
+            exploration_mode: WatchExplorationMode::SinglePass,
+            cov_probe_every: None,
+            mutants_probe_every: None,
+            max_window_budget_ms: None,
             format: OutputFormat::Json,
         };
 
@@ -277,6 +282,10 @@ fn watch_03_budgeted_passes_emit_format_version_1_observed_signals_admitted_by_s
             dst_seeds: SeedCount::const_new::<7>(),
             max_passes: WatchMaxPasses::const_new::<2>(),
             cycle_limit: WatchCycleLimit::Once,
+            exploration_mode: WatchExplorationMode::SinglePass,
+            cov_probe_every: None,
+            mutants_probe_every: None,
+            max_window_budget_ms: None,
             format: OutputFormat::Json,
         };
 
@@ -374,6 +383,10 @@ fn watch_04_mid_cycle_preemption_checkpoints_prior_signal_and_evaluates_newer_co
             dst_seeds: SeedCount::const_new::<10>(),
             max_passes: WatchMaxPasses::const_new::<2>(),
             cycle_limit: WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<2>()),
+            exploration_mode: WatchExplorationMode::SinglePass,
+            cov_probe_every: None,
+            mutants_probe_every: None,
+            max_window_budget_ms: None,
             format: OutputFormat::Json,
         };
 
@@ -470,6 +483,7 @@ fn watch_05_golden_v1_json_report_and_jsonl_signal_log_match_and_fail_closed_on_
                     outcome: WatchPassOutcome::Passed,
                     elapsed_ms: 120,
                     event_id: Some(EventId::try_new(7, 1).ok()?),
+                    seed_window: None,
                 },
                 WatchPassRecord {
                     commit_oid: oid,
@@ -477,8 +491,10 @@ fn watch_05_golden_v1_json_report_and_jsonl_signal_log_match_and_fail_closed_on_
                     outcome: WatchPassOutcome::Passed,
                     elapsed_ms: 340,
                     event_id: Some(EventId::try_new(7, 2).ok()?),
+                    seed_window: None,
                 },
             ],
+            exploration: None,
         };
 
         let rendered: Value =
@@ -538,6 +554,402 @@ fn watch_05_golden_v1_json_report_and_jsonl_signal_log_match_and_fail_closed_on_
         assert_eq!(parsed_cli["stop_reason"].as_str(), Some("completed_once"));
         drop(fs::remove_dir_all(&root));
 
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+struct RecordingPreemptRunner {
+    queue: VecDeque<ProcessOutput>,
+    cargo_specs: Vec<(CommandSpec, Option<u64>)>,
+    clock: Arc<ManualClock>,
+    advance_ms: u64,
+}
+
+impl RecordingPreemptRunner {
+    fn new(clock: Arc<ManualClock>, advance_ms: u64, outputs: Vec<ProcessOutput>) -> Self {
+        Self { queue: VecDeque::from(outputs), cargo_specs: Vec::new(), clock, advance_ms }
+    }
+}
+
+impl ProcessRunner for RecordingPreemptRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let out = self
+            .queue
+            .pop_front()
+            .unwrap_or_else(|| ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
+        if spec.program.as_str() == "git"
+            && spec.args.as_slice().get(2).map(String::as_str) == Some("worktree")
+            && spec.args.as_slice().get(3).map(String::as_str) == Some("add")
+            && let Some(wt_path) = spec.args.as_slice().get(5)
+        {
+            drop(fs::create_dir_all(wt_path));
+        }
+        Ok(out)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        _env_policy: &ChildEnvPolicy,
+        _timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        _cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        self.cargo_specs.push((spec.clone(), budget_ms));
+        let _ = self.clock.advance_millis(self.advance_ms);
+        self.run(spec).map(Some).map_err(ProcessFailure::from_error)
+    }
+}
+
+fn make_continuous_options(
+    root: &Path,
+    scratch: &Path,
+    log_file: &Path,
+    max_cycles: WatchMaxCycles,
+    cov_probe_every: Option<WatchProbeCadence>,
+    mutants_probe_every: Option<WatchProbeCadence>,
+    max_window_budget_ms: Option<WatchWindowBudgetMs>,
+) -> Option<WatchOptions> {
+    Some(WatchOptions {
+        git_ref: GitRefName::try_new("main".to_owned()).ok()?,
+        repo_path: WatchRepoPath::try_new(root.to_string_lossy().into_owned()).ok()?,
+        scratch_dir: Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
+        signal_log_path: Some(
+            SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?,
+        ),
+        poll_ms: PollIntervalMs::const_new::<10>(),
+        pass_budget_secs: WatchPassBudgetSecs::const_new::<60>(),
+        dst_seeds: SeedCount::const_new::<10>(),
+        max_passes: WatchMaxPasses::const_new::<2>(),
+        cycle_limit: WatchCycleLimit::Bounded(max_cycles),
+        exploration_mode: WatchExplorationMode::Continuous,
+        cov_probe_every,
+        mutants_probe_every,
+        max_window_budget_ms,
+        format: OutputFormat::Json,
+    })
+}
+
+// @WATCH-06
+#[test]
+fn watch_06_continuous_idle_exploration_persists_non_overlapping_seed_cursors_across_restarts() {
+    let checked = (|| -> Option<()> {
+        let root = temp_test_dir("watch06");
+        let scratch = root.join("scratch");
+        let log_file = scratch.join("babl-f-signals.jsonl");
+        let opts = make_continuous_options(
+            &root,
+            &scratch,
+            &log_file,
+            WatchMaxCycles::const_new::<2>(),
+            None,
+            None,
+            None,
+        )?;
+
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::new(606)?);
+        let interrupt = AtomicBool::new(false);
+        let ok = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
+
+        // Process 1: 2 continuous cycles on S1 -> StaticVerify + DstSweep[0..10) then DstSweep[10..20)
+        let mut runner1 = RecordingPreemptRunner::new(
+            Arc::clone(&clock),
+            20,
+            vec![
+                // Cycle 1: S1 rev-parse, wt add, static_verify, rev-parse S1, dst[0..10), wt remove, wt prune
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                ok("verify ok"),
+                ok(&format!("{OID_S1}\n")),
+                ok("dst 0..10 ok"),
+                ok(""),
+                ok(""),
+                // Cycle 2: S1 rev-parse, wt add, dst[10..20), wt remove, wt prune
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                ok("dst 10..20 ok"),
+                ok(""),
+                ok(""),
+            ],
+        );
+        let rep1 =
+            execute_watch_with_ports(&opts, &mut runner1, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+        assert_eq!(rep1.exploration.as_ref().map(|e| e.seed_windows_executed), Some(2));
+        assert_eq!(rep1.passes.len(), 3);
+        let w0 = rep1.passes[1].seed_window?;
+        let w1 = rep1.passes[2].seed_window?;
+        assert_eq!(w0, SeedWindow::try_new(0, SeedCount::const_new::<10>())?);
+        assert_eq!(w1, SeedWindow::try_new(10, SeedCount::const_new::<10>())?);
+        assert_eq!(w0.workflow_seed(), 0);
+        assert_eq!(w0.schedule_seed(), SCHEDULE_SEED_OFFSET);
+        assert_eq!(w0.fault_seed(), FAULT_SEED_OFFSET);
+        assert_eq!(w1.workflow_seed(), 10);
+        assert_eq!(w1.schedule_seed(), SCHEDULE_SEED_OFFSET + 10);
+        assert_eq!(w1.fault_seed(), FAULT_SEED_OFFSET + 10);
+        assert!(runner1.cargo_specs[1].0.args.as_slice().contains(&"--start-seed".to_owned()));
+        assert!(runner1.cargo_specs[1].0.args.as_slice().contains(&"0".to_owned()));
+        assert!(runner1.cargo_specs[2].0.args.as_slice().contains(&"10".to_owned()));
+
+        // Process 2 (restart against the same signal log): Cycle 1 on S1 resumes at [20..30),
+        // Cycle 2 sees new commit S2 and starts S2 cleanly at [0..10).
+        let mut runner2 = RecordingPreemptRunner::new(
+            Arc::clone(&clock),
+            20,
+            vec![
+                // Cycle 1: S1 rev-parse, wt add, dst[20..30) (static_verify skipped!), wt remove, wt prune
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                ok("dst 20..30 ok"),
+                ok(""),
+                ok(""),
+                // Cycle 2: S2 rev-parse, wt add, static_verify, rev-parse S2, dst[0..10), wt remove, wt prune
+                ok(&format!("{OID_S2}\n")),
+                ok(""),
+                ok("verify s2 ok"),
+                ok(&format!("{OID_S2}\n")),
+                ok("dst s2 0..10 ok"),
+                ok(""),
+                ok(""),
+            ],
+        );
+        let rep2 =
+            execute_watch_with_ports(&opts, &mut runner2, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+        assert_eq!(rep2.passes.len(), 3);
+        assert_eq!(rep2.passes[0].pass, WatchPassKind::DstSweep);
+        assert_eq!(rep2.passes[0].commit_oid.as_str(), OID_S1);
+        assert_eq!(rep2.passes[0].seed_window?.start_seed(), 20);
+        assert_eq!(rep2.passes[0].seed_window?.next_seed(), 30);
+        assert_eq!(rep2.passes[1].pass, WatchPassKind::StaticVerify);
+        assert_eq!(rep2.passes[1].commit_oid.as_str(), OID_S2);
+        assert_eq!(rep2.passes[2].pass, WatchPassKind::DstSweep);
+        assert_eq!(rep2.passes[2].commit_oid.as_str(), OID_S2);
+        assert_eq!(rep2.passes[2].seed_window?.start_seed(), 0);
+        assert_eq!(rep2.passes[2].seed_window?.next_seed(), 10);
+
+        let (records, log) = load_signal_log(&log_file).ok()?;
+        assert_eq!(records.len(), 6);
+        assert_eq!(log.len(), 6);
+
+        drop(fs::remove_dir_all(&root));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+// @WATCH-07
+#[test]
+fn watch_07_periodic_dst_cov_plateau_and_dst_mutants_surviving_mutant_emit_observed_signals() {
+    let checked = (|| -> Option<()> {
+        let root = temp_test_dir("watch07");
+        let scratch = root.join("scratch");
+        let log_file = scratch.join("babl-f-signals.jsonl");
+        let opts = make_continuous_options(
+            &root,
+            &scratch,
+            &log_file,
+            WatchMaxCycles::const_new::<2>(),
+            Some(WatchProbeCadence::const_new::<1>()),
+            Some(WatchProbeCadence::const_new::<2>()),
+            None,
+        )?;
+
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::new(707)?);
+        let interrupt = AtomicBool::new(false);
+        let ok = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
+        let cov_table = "TOTAL  75.00%  80.00%  75.00%  (lines: 150/200)\n";
+        let mutant_out = ProcessOutput::new(
+            ProcessExit::Exited(ExitCode::new(2)),
+            "MISSED   crates/symbiote-kernel/src/proofs.rs:42:5: replace == with !=\n",
+            "dst-mutants found surviving mutants",
+        );
+
+        let mut runner = RecordingPreemptRunner::new(
+            Arc::clone(&clock),
+            20,
+            vec![
+                // Cycle 1: StaticVerify + DstSweep[0..10) + DstCovProbe (baseline 150/200)
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                ok("verify ok"),
+                ok(&format!("{OID_S1}\n")),
+                ok("dst 0..10 ok"),
+                ok(&format!("{OID_S1}\n")),
+                ok(cov_table),
+                ok(""),
+                ok(""),
+                // Cycle 2: DstSweep[10..20) + DstCovProbe (plateau 150/200) + DstMutantsProbe (MISSED)
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                ok("dst 10..20 ok"),
+                ok(&format!("{OID_S1}\n")),
+                ok(cov_table),
+                ok(&format!("{OID_S1}\n")),
+                mutant_out,
+                ok(""),
+                ok(""),
+            ],
+        );
+
+        let rep =
+            execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+        let exp = rep.exploration.as_ref()?;
+        assert_eq!(exp.seed_windows_executed, 2);
+        assert_eq!(exp.coverage_plateaus_detected, 1);
+        assert_eq!(exp.surviving_mutants_detected, 1);
+
+        // Verify diff-scoped `--base <S1>~1` passed to `cargo xtask dst-mutants`.
+        let mutants_args = runner
+            .cargo_specs
+            .iter()
+            .find(|(spec, _)| {
+                spec.args.as_slice().get(1).map(String::as_str) == Some("dst-mutants")
+            })
+            .map(|(spec, _)| spec.args.as_slice())?;
+        assert_eq!(mutants_args, &["xtask", "dst-mutants", "--base", &format!("{OID_S1}~1")]);
+
+        let (records, log) = load_signal_log(&log_file).ok()?;
+        assert_eq!(records.len(), 6);
+        assert_eq!(log.len(), 6);
+
+        let plateau_rec = &records[4];
+        assert_eq!(plateau_rec.event.source(), SignalSource::DstCov);
+        assert_eq!(plateau_rec.event.status(), ClaimStatus::Observed);
+        if let SignalBody::Observation(obs) = plateau_rec.event.body() {
+            assert!(obs.summary.as_str().contains("uncovered plateau detected"));
+        } else {
+            return None;
+        }
+
+        let mutant_rec = &records[5];
+        assert_eq!(mutant_rec.event.source(), SignalSource::DstMutants);
+        assert_eq!(mutant_rec.event.status(), ClaimStatus::Observed);
+        if let SignalBody::Observation(obs) = mutant_rec.event.body() {
+            let Some(ReproWitness::SurvivingMutant { ref mutant, ref target_crate, .. }) =
+                obs.witness
+            else {
+                return None;
+            };
+            assert!(mutant.as_str().contains("replace == with !="));
+            assert_eq!(target_crate.as_str(), "symbiote-kernel");
+        } else {
+            return None;
+        }
+
+        drop(fs::remove_dir_all(&root));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+// @WATCH-08
+#[test]
+fn watch_08_cycle_window_budget_exhaustion_and_mid_exploration_preemption_clean_worktrees() {
+    let checked = (|| -> Option<()> {
+        let root = temp_test_dir("watch08");
+        let scratch = root.join("scratch");
+        let log_file = scratch.join("babl-f-signals.jsonl");
+        let opts = WatchOptions {
+            git_ref: GitRefName::try_new("main".to_owned()).ok()?,
+            repo_path: WatchRepoPath::try_new(root.to_string_lossy().into_owned()).ok()?,
+            scratch_dir: Some(
+                WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?,
+            ),
+            signal_log_path: Some(
+                SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?,
+            ),
+            poll_ms: PollIntervalMs::const_new::<10>(),
+            pass_budget_secs: WatchPassBudgetSecs::const_new::<60>(),
+            dst_seeds: SeedCount::const_new::<10>(),
+            max_passes: WatchMaxPasses::const_new::<2>(),
+            cycle_limit: WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<3>()),
+            exploration_mode: WatchExplorationMode::Continuous,
+            cov_probe_every: Some(WatchProbeCadence::const_new::<1>()),
+            mutants_probe_every: None,
+            max_window_budget_ms: Some(WatchWindowBudgetMs::const_new::<50>()),
+            format: OutputFormat::Json,
+        };
+
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::new(808)?);
+        let interrupt = AtomicBool::new(false);
+        let ok = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
+
+        // Each cargo pass advances ManualClock by 50ms -> Cycle 1 StaticVerify consumes all 50ms
+        // so DstSweep is timed out by cycle budget (0ms, NOT spawned, seed cursor stays at 0!).
+        // Cycle 2 runs DstSweep[0..10), then rev-parse sees S2 -> DstCovProbe PREEMPTED!
+        // Cycle 3 pins S2 cleanly (StaticVerify consumes 50ms, DstSweep budget-timed-out).
+        let mut runner = RecordingPreemptRunner::new(
+            Arc::clone(&clock),
+            50,
+            vec![
+                // Cycle 1: S1 StaticVerify (50ms) -> rev-parse S1 -> cycle budget exhausted before DstSweep
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                ok("verify s1 ok"),
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                ok(""),
+                // Cycle 2: S1 DstSweep[0..10) (50ms) -> rev-parse S2 -> PREEMPT DstCovProbe!
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                ok("dst s1 0..10 ok"),
+                ok(&format!("{OID_S2}\n")),
+                ok(""),
+                ok(""),
+                // Cycle 3: pending S2 StaticVerify (50ms) -> rev-parse S2 -> cycle budget exhausted before DstSweep
+                ok(""),
+                ok("verify s2 ok"),
+                ok(&format!("{OID_S2}\n")),
+                ok(""),
+                ok(""),
+            ],
+        );
+
+        let rep =
+            execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+        assert_eq!(rep.stop_reason, WatchStopReason::MaxCyclesReached);
+        assert_eq!(rep.preemptions, 1);
+        assert_eq!(rep.cleaned_worktrees, 3);
+        assert_eq!(rep.passes[0].pass, WatchPassKind::StaticVerify);
+        assert_eq!(rep.passes[0].outcome, WatchPassOutcome::Passed);
+        assert_eq!(rep.passes[1].pass, WatchPassKind::DstSweep);
+        assert_eq!(rep.passes[1].outcome, WatchPassOutcome::TimedOut);
+        assert_eq!(rep.passes[1].seed_window, None);
+        // Cycle 2 resumed S1 at start_seed=0 because Cycle 1's DstSweep was never run!
+        assert_eq!(rep.passes[2].pass, WatchPassKind::DstSweep);
+        assert_eq!(rep.passes[2].seed_window?.start_seed(), 0);
+        assert_eq!(rep.passes[3].pass, WatchPassKind::DstCovProbe);
+        assert_eq!(rep.passes[3].outcome, WatchPassOutcome::Preempted);
+        assert_eq!(rep.passes[4].commit_oid.as_str(), OID_S2);
+        assert_eq!(rep.passes[4].pass, WatchPassKind::StaticVerify);
+        assert_eq!(rep.passes[5].commit_oid.as_str(), OID_S2);
+        assert_eq!(rep.passes[5].outcome, WatchPassOutcome::TimedOut);
+
+        // First spawned cargo command received clamped budget_ms == 50.
+        assert_eq!(runner.cargo_specs[0].1, Some(50));
+        assert_eq!(runner.cargo_specs.len(), 3);
+
+        // Zero leftover scratch worktrees or target directories.
+        for entry in fs::read_dir(&scratch).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(WATCH_WORKTREE_PREFIX));
+            assert!(!name.starts_with(WATCH_TARGET_PREFIX));
+        }
+
+        let (_, log) = load_signal_log(&log_file).ok()?;
+        assert_eq!(log.len(), 5);
+
+        drop(fs::remove_dir_all(&root));
         Some(())
     })();
     assert_eq!(checked, Some(()));

@@ -665,15 +665,18 @@ fn watch_v1_golden_fixtures_match_canonical_formatter_and_signal_log_replay() {
                     outcome: symbiote::WatchPassOutcome::Passed,
                     elapsed_ms: 120,
                     event_id: Some(EventId::try_new(7, 1).ok()?),
+                    seed_window: None,
                 },
                 symbiote::WatchPassRecord {
-                    commit_oid: oid,
+                    commit_oid: oid.clone(),
                     pass: symbiote::WatchPassKind::DstSweep,
                     outcome: symbiote::WatchPassOutcome::Passed,
                     elapsed_ms: 340,
                     event_id: Some(EventId::try_new(7, 2).ok()?),
+                    seed_window: None,
                 },
             ],
+            exploration: None,
         };
         assert_eq!(
             symbiote::format_watch_report(&report, OutputFormat::Json),
@@ -685,6 +688,95 @@ fn watch_v1_golden_fixtures_match_canonical_formatter_and_signal_log_replay() {
         .ok()?;
         assert_eq!(records.len(), 2);
         assert_eq!(log.len(), 2);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn watch_continuous_v1_golden_fixtures_match_canonical_formatter_and_signal_log_replay() {
+    let checked = (|| -> Option<()> {
+        let oid =
+            symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
+        let w0 = symbiote::SeedWindow::try_new(0, symbiote::SeedCount::const_new::<10>())?;
+        let w1 = symbiote::SeedWindow::try_new(10, symbiote::SeedCount::const_new::<10>())?;
+        let cont_report = symbiote::WatchReport {
+            git_ref: symbiote::GitRefName::try_new("main".to_owned()).ok()?,
+            repo_path: symbiote::WatchRepoPath::try_new(".".to_owned()).ok()?,
+            scratch_dir: symbiote::WatchScratchDir::try_new(
+                "/tmp/symbiote-watch-continuous-golden".to_owned(),
+            )
+            .ok()?,
+            signal_log_path: symbiote::SignalLogPath::try_new(
+                "/tmp/symbiote-watch-continuous-golden/babl-f-signals.jsonl".to_owned(),
+            )
+            .ok()?,
+            stop_reason: symbiote::WatchStopReason::MaxCyclesReached,
+            cycles_executed: 2,
+            commits_evaluated: 2,
+            preemptions: 0,
+            signals_emitted: 5,
+            cleaned_worktrees: 2,
+            last_completed_commit: Some(oid.clone()),
+            passes: vec![
+                symbiote::WatchPassRecord {
+                    commit_oid: oid.clone(),
+                    pass: symbiote::WatchPassKind::StaticVerify,
+                    outcome: symbiote::WatchPassOutcome::Passed,
+                    elapsed_ms: 100,
+                    event_id: Some(EventId::try_new(7, 1).ok()?),
+                    seed_window: None,
+                },
+                symbiote::WatchPassRecord {
+                    commit_oid: oid.clone(),
+                    pass: symbiote::WatchPassKind::DstSweep,
+                    outcome: symbiote::WatchPassOutcome::Passed,
+                    elapsed_ms: 200,
+                    event_id: Some(EventId::try_new(7, 2).ok()?),
+                    seed_window: Some(w0),
+                },
+                symbiote::WatchPassRecord {
+                    commit_oid: oid.clone(),
+                    pass: symbiote::WatchPassKind::DstSweep,
+                    outcome: symbiote::WatchPassOutcome::Passed,
+                    elapsed_ms: 210,
+                    event_id: Some(EventId::try_new(7, 3).ok()?),
+                    seed_window: Some(w1),
+                },
+                symbiote::WatchPassRecord {
+                    commit_oid: oid.clone(),
+                    pass: symbiote::WatchPassKind::DstCovProbe,
+                    outcome: symbiote::WatchPassOutcome::Passed,
+                    elapsed_ms: 150,
+                    event_id: Some(EventId::try_new(7, 4).ok()?),
+                    seed_window: None,
+                },
+                symbiote::WatchPassRecord {
+                    commit_oid: oid,
+                    pass: symbiote::WatchPassKind::DstMutantsProbe,
+                    outcome: symbiote::WatchPassOutcome::Failed,
+                    elapsed_ms: 180,
+                    event_id: Some(EventId::try_new(7, 5).ok()?),
+                    seed_window: None,
+                },
+            ],
+            exploration: Some(symbiote::WatchExplorationSummary {
+                mode: symbiote::WatchExplorationMode::Continuous,
+                seed_windows_executed: 2,
+                coverage_plateaus_detected: 1,
+                surviving_mutants_detected: 1,
+            }),
+        };
+        assert_eq!(
+            symbiote::format_watch_report(&cont_report, OutputFormat::Json),
+            include_str!("../fixtures/watch_continuous_output_v1.json").trim_end()
+        );
+        let (cont_records, cont_log) = symbiote::parse_and_replay_signal_log(include_str!(
+            "../fixtures/watch_continuous_signal_log_v1.jsonl"
+        ))
+        .ok()?;
+        assert_eq!(cont_records.len(), 6);
+        assert_eq!(cont_log.len(), 6);
         Some(())
     })();
     assert_eq!(checked, Some(()));

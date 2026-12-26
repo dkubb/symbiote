@@ -1,0 +1,73 @@
+{
+  "cleaned_worktrees": 2,
+  "commits_evaluated": 2,
+  "cycles_executed": 2,
+  "exploration": {
+    "coverage_plateaus_detected": 1,
+    "mode": "continuous",
+    "seed_windows_executed": 2,
+    "surviving_mutants_detected": 1
+  },
+  "format_version": 1,
+  "git_ref": "main",
+  "last_completed_commit": "0123456789abcdef0123456789abcdef01234567",
+  "passes": [
+    {
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "elapsed_ms": 100,
+      "event_id": "7:1",
+      "outcome": "passed",
+      "pass": "static_verify"
+    },
+    {
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "elapsed_ms": 200,
+      "event_id": "7:2",
+      "outcome": "passed",
+      "pass": "dst_sweep",
+      "seed_window": {
+        "fault_seed": 2000000000000,
+        "next_seed": 10,
+        "schedule_seed": 1000000000000,
+        "seed_count": 10,
+        "start_seed": 0,
+        "workflow_seed": 0
+      }
+    },
+    {
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "elapsed_ms": 210,
+      "event_id": "7:3",
+      "outcome": "passed",
+      "pass": "dst_sweep",
+      "seed_window": {
+        "fault_seed": 2000000000010,
+        "next_seed": 20,
+        "schedule_seed": 1000000000010,
+        "seed_count": 10,
+        "start_seed": 10,
+        "workflow_seed": 10
+      }
+    },
+    {
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "elapsed_ms": 150,
+      "event_id": "7:4",
+      "outcome": "passed",
+      "pass": "dst_cov_probe"
+    },
+    {
+      "commit_oid": "0123456789abcdef0123456789abcdef01234567",
+      "elapsed_ms": 180,
+      "event_id": "7:5",
+      "outcome": "failed",
+      "pass": "dst_mutants_probe"
+    }
+  ],
+  "preemptions": 0,
+  "repo_path": ".",
+  "scratch_dir": "/tmp/symbiote-watch-continuous-golden",
+  "signal_log_path": "/tmp/symbiote-watch-continuous-golden/babl-f-signals.jsonl",
+  "signals_emitted": 5,
+  "stop_reason": "max_cycles_reached"
+}

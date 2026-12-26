@@ -2089,7 +2089,14 @@ mod requested_output_format_os {
             "--dst-seeds",
             "5",
             "--max-passes",
-            "1",
+            "4",
+            "--continuous",
+            "--cov-probe-every",
+            "2",
+            "--mutants-probe-every",
+            "3",
+            "--max-window-budget-ms",
+            "5000",
             "--max-cycles",
             "3",
             "--json",
@@ -2098,7 +2105,12 @@ mod requested_output_format_os {
             bounded,
             Ok(CliCommand::Watch(ref opts))
                 if opts.git_ref.as_str() == "refs/heads/main"
-                    && opts.max_passes.as_u8() == 1
+                    && opts.max_passes.as_u8() == 4
+                    && opts.exploration_mode == crate::WatchExplorationMode::Continuous
+                    && opts.cov_probe_every == Some(crate::WatchProbeCadence::const_new::<2>())
+                    && opts.mutants_probe_every == Some(crate::WatchProbeCadence::const_new::<3>())
+                    && opts.max_window_budget_ms
+                        == Some(crate::WatchWindowBudgetMs::const_new::<5_000>())
                     && opts.cycle_limit
                         == crate::WatchCycleLimit::Bounded(crate::WatchMaxCycles::const_new::<3>())
                     && opts.format == OutputFormat::Json
@@ -2107,12 +2119,21 @@ mod requested_output_format_os {
         let once = parse_cli_args(["watch", "--once"]);
         assert!(matches!(
             once,
-            Ok(CliCommand::Watch(ref opts)) if opts.cycle_limit == crate::WatchCycleLimit::Once
+            Ok(CliCommand::Watch(ref opts))
+                if opts.cycle_limit == crate::WatchCycleLimit::Once
+                    && opts.exploration_mode == crate::WatchExplorationMode::SinglePass
         ));
+    }
 
+    #[test]
+    fn rejects_invalid_and_conflicting_watch_flags() {
         assert_eq!(
             parse_cli_args(["watch", "--once", "--max-cycles", "2"]),
             Err(CliParseError::ConflictingFlags { first: "--once", second: "--max-cycles" })
+        );
+        assert_eq!(
+            parse_cli_args(["watch", "--once", "--continuous"]),
+            Err(CliParseError::ConflictingFlags { first: "--once", second: "--continuous" })
         );
         assert!(matches!(
             parse_cli_args(["watch", "--ref", "a..b"]),
@@ -2139,7 +2160,7 @@ mod requested_output_format_os {
             Err(CliParseError::InvalidFlagValue { flag: "--dst-seeds", .. })
         ));
         assert!(matches!(
-            parse_cli_args(["watch", "--max-passes", "3"]),
+            parse_cli_args(["watch", "--max-passes", "5"]),
             Err(CliParseError::InvalidFlagValue { flag: "--max-passes", .. })
         ));
         assert!(matches!(
@@ -2150,6 +2171,18 @@ mod requested_output_format_os {
             parse_cli_args(["watch", "--max-passes", "0"]),
             Err(CliParseError::InvalidFlagValue { flag: "--max-passes", .. })
         ));
+        assert!(matches!(
+            parse_cli_args(["watch", "--cov-probe-every", "0"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--cov-probe-every", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["watch", "--mutants-probe-every", "0"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--mutants-probe-every", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["watch", "--max-window-budget-ms", "0"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--max-window-budget-ms", .. })
+        ));
 
         for flag in [
             "--ref",
@@ -2159,6 +2192,10 @@ mod requested_output_format_os {
             "--pass-budget-secs",
             "--dst-seeds",
             "--max-passes",
+            "--continuous",
+            "--cov-probe-every",
+            "--mutants-probe-every",
+            "--max-window-budget-ms",
             "--once",
             "--max-cycles",
         ] {

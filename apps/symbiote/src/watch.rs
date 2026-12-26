@@ -1,18 +1,22 @@
-//! Local post-push `sym watch` listener over immutable detached Git worktrees.
+//! Local post-push and continuous-exploration `sym watch` listener over immutable detached Git worktrees.
 //!
 //! Polls a configured local Git ref (default `main`) using injectable
 //! [`ProcessRunner`], [`ClockPort`], [`TempIdPort`], and [`DrainWaitPort`]
-//! seams. For each new commit OID, pins an immutable detached worktree with an
-//! isolated `CARGO_TARGET_DIR`, executes budgeted v0 verification passes
-//! (`cargo xtask verify` and bounded `cargo xtask dst`), appends typed
-//! [`symbiote_babl::SignalEvent`] observations to a local `babl-f` JSONL signal
-//! log, preempts cleanly when a newer commit arrives mid-cycle, and removes
-//! scratch worktrees deterministically on startup, preemption, and exit.
+//! seams. For each commit OID, pins an immutable detached worktree with an
+//! isolated `CARGO_TARGET_DIR`, executes budgeted verification and continuous
+//! exploration passes (`cargo xtask verify`, windowed `cargo xtask dst`,
+//! periodic `cargo xtask dst-cov` plateau probes, and diff-scoped
+//! `cargo xtask dst-mutants`), persists per-commit seed cursors and coverage
+//! readings inside the append-only `babl-f` JSONL signal log, enforces strict
+//! per-pass and per-cycle wall-clock budgets, preempts cleanly when a newer
+//! commit arrives mid-cycle, and removes scratch worktrees deterministically on
+//! startup, preemption, and exit.
 
 use core::fmt::Write as _;
-use core::num::{NonZeroU8, NonZeroU32};
+use core::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,9 +27,10 @@ use symbiote_adapter_cli::{
     ProcessFailure, ProcessRunner, ProgramName, SharedBuildCacheMode, WorkingDir,
 };
 use symbiote_babl::{
-    AffectedCrates, CausalParents, ClaimStatus, FormatVersion, GitOid, LinkedTags,
-    ObservationPayload, PreventionLayer, SignalBody, SignalEvent, SignalEventParams, SignalLog,
-    SignalSource, SignalSummary, UnsupportedFormatVersion, WorkStratum,
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, LinkedTags,
+    MutantSpec, ObservationPayload, PreventionLayer, ReproWitness, SignalBody, SignalEvent,
+    SignalEventParams, SignalLog, SignalSource, SignalSummary, UnsupportedFormatVersion,
+    WorkStratum,
 };
 use symbiote_event_log::EventId;
 use symbiote_runtime::sync_probe::sync_data;
@@ -68,17 +73,33 @@ verin::verus! {
     /// Default verification passes executed per commit (`2`: static verify and bounded DST).
     pub const DEFAULT_WATCH_MAX_PASSES: u8 = 2;
 
-    /// Maximum verification passes executed per commit (`2`).
-    pub const MAX_WATCH_PASSES: u8 = 2;
+    /// Maximum verification passes executed per commit (`4`: verify, DST, coverage probe, mutants probe).
+    pub const MAX_WATCH_PASSES: u8 = 4;
 
     /// Maximum bounded poll cycles (`100_000`).
     pub const MAX_WATCH_CYCLES: u32 = 100_000;
+
+    /// Maximum exploration-window cadence for periodic coverage and mutation probes (`10_000`).
+    pub const MAX_WATCH_PROBE_CADENCE: u16 = 10_000;
+
+    /// Maximum per-cycle wall-clock exploration budget in milliseconds (`86_400_000`, 24 hours).
+    pub const MAX_WATCH_WINDOW_BUDGET_MS: u32 = 86_400_000;
+
+    /// Maximum persisted starting seed cursor per commit (`1_000_000_000`).
+    pub const MAX_SEED_CURSOR: u64 = 1_000_000_000;
+
+    /// Deterministic disjoint offset deriving `schedule_seed` from a commit's seed cursor (`10^12`).
+    pub const SCHEDULE_SEED_OFFSET: u64 = 1_000_000_000_000;
+
+    /// Deterministic disjoint offset deriving `fault_seed` from a commit's seed cursor (`2 * 10^12`).
+    pub const FAULT_SEED_OFFSET: u64 = 2_000_000_000_000;
 
     /// Dedicated `EventLog` producer identifier for local `sym watch` signals (`7`).
     pub const WATCH_PRODUCER_ID: u16 = 7;
 
     /// Formal proof that every `sym watch` default constant lies strictly within
-    /// its corresponding `verin` domain bound.
+    /// its corresponding `verin` domain bound and that derived workflow, schedule,
+    /// and fault seed spaces are mutually disjoint without `u64` wraparound.
     pub(crate) proof fn lemma_watch_defaults_in_bounds()
         ensures
             1 <= DEFAULT_WATCH_POLL_MS && DEFAULT_WATCH_POLL_MS <= 60_000,
@@ -87,7 +108,12 @@ verin::verus! {
             1 <= DEFAULT_WATCH_DST_SEEDS && DEFAULT_WATCH_DST_SEEDS <= 100_000,
             1 <= DEFAULT_WATCH_MAX_PASSES && DEFAULT_WATCH_MAX_PASSES <= MAX_WATCH_PASSES,
             1 <= MAX_WATCH_CYCLES && MAX_WATCH_CYCLES <= 100_000,
+            1 <= MAX_WATCH_PROBE_CADENCE && MAX_WATCH_PROBE_CADENCE <= 10_000,
+            1 <= MAX_WATCH_WINDOW_BUDGET_MS && MAX_WATCH_WINDOW_BUDGET_MS <= 86_400_000,
             1 <= WATCH_PRODUCER_ID && WATCH_PRODUCER_ID <= 65_535,
+            MAX_SEED_CURSOR + 100_000 < SCHEDULE_SEED_OFFSET,
+            SCHEDULE_SEED_OFFSET + MAX_SEED_CURSOR + 100_000 < FAULT_SEED_OFFSET,
+            FAULT_SEED_OFFSET + MAX_SEED_CURSOR + 100_000 <= u64::MAX,
     {
     }
 }
@@ -144,11 +170,11 @@ pub struct WatchScratchDir(String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SignalLogPath(String);
 
-/// Bounded verification pass count executed per commit (`1..=2`).
+/// Bounded verification pass count executed per commit (`1..=4`).
 ///
 /// Backed by [`NonZeroU8`] so `0` is unrepresentable in layout and
 /// `Option<WatchMaxPasses>` carries zero size overhead.
-#[verin::domain(1..=2)]
+#[verin::domain(1..=4)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WatchMaxPasses(NonZeroU8);
 
@@ -165,7 +191,42 @@ pub struct WatchMaxCycles(NonZeroU32);
 const _: () =
     assert!(core::mem::size_of::<Option<WatchMaxCycles>>() == core::mem::size_of::<u32>());
 
-/// Closed two-variant classification of v0 `sym watch` verification passes.
+/// Bounded positive exploration-window cadence (`1..=10_000`) for periodic probes.
+///
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// `Option<WatchProbeCadence>` carries zero size overhead.
+#[verin::domain(1..=10_000)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WatchProbeCadence(NonZeroU16);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<WatchProbeCadence>>() == core::mem::size_of::<u16>());
+
+/// Bounded positive per-cycle wall-clock exploration budget in milliseconds (`1..=86_400_000`).
+///
+/// Backed by [`NonZeroU32`] so `0` is unrepresentable in layout and
+/// `Option<WatchWindowBudgetMs>` carries zero size overhead.
+#[verin::domain(1..=86_400_000)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WatchWindowBudgetMs(NonZeroU32);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<WatchWindowBudgetMs>>() == core::mem::size_of::<u32>());
+
+/// Closed two-state exploration policy for `sym watch` on consecutive idle cycles.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WatchExplorationMode {
+    /// Evaluate each new commit once and sleep while the watched ref stays unchanged (v0 default).
+    #[default]
+    #[verin(wire = "single_pass")]
+    SinglePass,
+    /// Continuously hunt non-overlapping DST seed windows and periodic probes while idle.
+    #[verin(wire = "continuous")]
+    Continuous,
+}
+
+/// Closed four-variant classification of `sym watch` verification and exploration passes.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WatchPassKind {
@@ -175,6 +236,12 @@ pub enum WatchPassKind {
     /// Bounded Deterministic Simulation Testing sweep (`cargo xtask dst --profile bounded`).
     #[verin(wire = "dst_sweep")]
     DstSweep,
+    /// Periodic DST-only production coverage plateau probe (`cargo xtask dst-cov`).
+    #[verin(wire = "dst_cov_probe")]
+    DstCovProbe,
+    /// Periodic diff-scoped DST mutation oracle-strength check (`cargo xtask dst-mutants`).
+    #[verin(wire = "dst_mutants_probe")]
+    DstMutantsProbe,
 }
 
 /// Closed four-state outcome of one `sym watch` verification pass.
@@ -210,6 +277,30 @@ pub enum WatchStopReason {
     Interrupted,
 }
 
+/// Validation error returned when decoding or constructing a [`SeedWindow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum SeedWindowError {
+    /// Starting seed exceeded [`MAX_SEED_CURSOR`].
+    #[error("seed window start_seed {start_seed} exceeds maximum {MAX_SEED_CURSOR}")]
+    StartOutOfBounds {
+        /// Rejected starting seed.
+        start_seed: u64,
+    },
+    /// Derived seed coordinates on the wire did not match `(start_seed, seed_count)`.
+    #[error("seed window derived seeds do not match start_seed and seed_count")]
+    InconsistentDerivedSeeds,
+}
+
+/// Validation error returned when decoding or constructing a [`DstCovReading`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("dst-cov covered_lines ({covered_lines}) exceeds total_lines ({total_lines})")]
+pub struct DstCovReadingError {
+    /// Covered production line count supplied.
+    pub covered_lines: u64,
+    /// Total production line count supplied.
+    pub total_lines: u64,
+}
+
 verin::verus! {
     /// Closed cycle termination policy for `sym watch`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -222,8 +313,22 @@ verin::verus! {
         UntilInterrupted,
     }
 
+    /// Validated monotonic non-overlapping DST exploration seed window for one commit.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct SeedWindow {
+        start_seed: u64,
+        seed_count: SeedCount,
+    }
+
+    /// Validated `cargo xtask dst-cov` total production line coverage reading (`covered <= total`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct DstCovReading {
+        covered_lines: u64,
+        total_lines: u64,
+    }
+
     impl WatchMaxPasses {
-        /// Return the underlying pass count as `u8` (`1..=2`).
+        /// Return the underlying pass count as `u8` (`1..=4`).
         #[inline]
         #[must_use]
         pub const fn as_u8(self) -> (out: u8)
@@ -239,9 +344,29 @@ verin::verus! {
         #[must_use]
         pub const fn includes_dst(self) -> (out: bool)
             ensures
-                out <==> self@ == 2,
+                out <==> self@ >= 2,
         {
-            self.as_u8() == 2
+            self.as_u8() >= 2
+        }
+
+        /// Return `true` iff the pass budget includes `dst-cov` coverage plateau probing.
+        #[inline]
+        #[must_use]
+        pub const fn includes_cov_probe(self) -> (out: bool)
+            ensures
+                out <==> self@ >= 3,
+        {
+            self.as_u8() >= 3
+        }
+
+        /// Return `true` iff the pass budget includes diff-scoped `dst-mutants` checking.
+        #[inline]
+        #[must_use]
+        pub const fn includes_mutants_probe(self) -> (out: bool)
+            ensures
+                out <==> self@ == 4,
+        {
+            self.as_u8() == 4
         }
     }
 
@@ -258,6 +383,328 @@ verin::verus! {
         }
     }
 
+    impl WatchProbeCadence {
+        /// Return the underlying probe cadence in exploration windows (`1..=10_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                1 <= out && out <= MAX_WATCH_PROBE_CADENCE,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return `true` iff a 1-based `window_index` triggers this periodic probe cadence.
+        #[inline]
+        #[must_use]
+        #[expect(
+            clippy::manual_is_multiple_of,
+            reason = "Verus verifies integer remainder directly without std::u32::is_multiple_of spec"
+        )]
+        pub const fn triggers_on_window(self, window_index: u32) -> (out: bool)
+            ensures
+                out <==> (window_index > 0 && window_index % (self@ as u32) == 0),
+        {
+            window_index > 0 && window_index % (self.as_u16() as u32) == 0
+        }
+    }
+
+    impl WatchWindowBudgetMs {
+        /// Return the underlying cycle window budget in milliseconds as `u32` (`1..=86_400_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                1 <= out && out <= MAX_WATCH_WINDOW_BUDGET_MS,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the underlying cycle window budget in milliseconds widened to `u64`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                1 <= out && out <= MAX_WATCH_WINDOW_BUDGET_MS,
+        {
+            self.as_u32() as u64
+        }
+
+        /// Return remaining milliseconds in this cycle after `elapsed_ms` have elapsed.
+        #[inline]
+        #[must_use]
+        #[expect(
+            clippy::implicit_saturating_sub,
+            reason = "Verus verifies explicit comparison and subtraction directly"
+        )]
+        pub const fn remaining_ms(self, elapsed_ms: u64) -> (out: u64)
+            ensures
+                elapsed_ms >= self@ ==> out == 0,
+                elapsed_ms < self@ ==> out == (self@ as u64) - elapsed_ms,
+        {
+            let total = self.as_u64();
+            if elapsed_ms >= total {
+                0
+            } else {
+                total - elapsed_ms
+            }
+        }
+
+        /// Compute the clamped millisecond budget for the next pass, or `None` when
+        /// the cycle budget is already exhausted.
+        #[inline]
+        #[must_use]
+        pub const fn effective_pass_budget_ms(
+            self,
+            elapsed_ms: u64,
+            pass_budget: WatchPassBudgetSecs,
+        ) -> (out: Option<u64>)
+            ensures
+                elapsed_ms >= self@ ==> out is None,
+                elapsed_ms < self@ ==> match out {
+                    Some(ms) => 1 <= ms
+                        && ms <= (self@ as u64) - elapsed_ms
+                        && ms <= (pass_budget@ as u64) * 1_000,
+                    None => false,
+                },
+        {
+            let rem = self.remaining_ms(elapsed_ms);
+            if rem == 0 {
+                return None;
+            }
+            let pass_ms = pass_budget.as_millis();
+            if rem < pass_ms {
+                Some(rem)
+            } else {
+                Some(pass_ms)
+            }
+        }
+    }
+
+    impl WatchExplorationMode {
+        /// Return `true` iff continuous idle exploration is enabled.
+        #[inline]
+        #[must_use]
+        pub const fn is_continuous(self) -> (out: bool)
+            ensures
+                out <==> self == Self::Continuous,
+        {
+            matches!(self, Self::Continuous)
+        }
+    }
+
+    impl SeedWindow {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.start_seed <= MAX_SEED_CURSOR
+        }
+
+        /// Ghost specification accessor for the inclusive starting seed.
+        pub closed spec fn spec_start_seed(self) -> u64 {
+            self.start_seed
+        }
+
+        /// Ghost specification accessor for the bounded seed count.
+        pub closed spec fn spec_seed_count(self) -> SeedCount {
+            self.seed_count
+        }
+
+        /// Construct a validated [`SeedWindow`] if `start_seed <= MAX_SEED_CURSOR`.
+        #[inline]
+        #[must_use]
+        pub const fn try_new(start_seed: u64, seed_count: SeedCount) -> (out: Option<Self>)
+            ensures
+                (start_seed <= MAX_SEED_CURSOR) <==> out is Some,
+                out matches Some(w) ==> (w.spec_start_seed() == start_seed
+                    && w.spec_seed_count() == seed_count),
+        {
+            if start_seed <= MAX_SEED_CURSOR {
+                Some(Self { start_seed, seed_count })
+            } else {
+                None
+            }
+        }
+
+        /// Return the inclusive starting seed (`0..=MAX_SEED_CURSOR`).
+        #[inline]
+        #[must_use]
+        pub const fn start_seed(self) -> (out: u64)
+            ensures
+                out == self.spec_start_seed(),
+                out <= MAX_SEED_CURSOR,
+        {
+            #[cfg(verus_keep_ghost)]
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.start_seed
+        }
+
+        /// Return the bounded seed count (`1..=100_000`).
+        #[inline]
+        #[must_use]
+        pub const fn seed_count(self) -> (out: SeedCount)
+            ensures
+                out == self.spec_seed_count(),
+                1 <= out@ && out@ <= 100_000,
+        {
+            let _ = self.seed_count.as_u32();
+            self.seed_count
+        }
+
+        /// Return the deterministic workflow seed starting this window.
+        #[inline]
+        #[must_use]
+        pub const fn workflow_seed(self) -> (out: u64)
+            ensures
+                out == self.spec_start_seed(),
+                out <= MAX_SEED_CURSOR,
+        {
+            self.start_seed()
+        }
+
+        /// Return the deterministic schedule seed starting this window.
+        #[inline]
+        #[must_use]
+        pub const fn schedule_seed(self) -> (out: u64)
+            ensures
+                out == self.spec_start_seed() + SCHEDULE_SEED_OFFSET,
+        {
+            self.start_seed() + SCHEDULE_SEED_OFFSET
+        }
+
+        /// Return the deterministic fault seed starting this window.
+        #[inline]
+        #[must_use]
+        pub const fn fault_seed(self) -> (out: u64)
+            ensures
+                out == self.spec_start_seed() + FAULT_SEED_OFFSET,
+        {
+            self.start_seed() + FAULT_SEED_OFFSET
+        }
+
+        /// Return the exclusive end seed (`start_seed + seed_count`), persisted as the next cursor.
+        #[inline]
+        #[must_use]
+        pub const fn next_seed(self) -> (out: u64)
+            ensures
+                out == self.spec_start_seed() + self.spec_seed_count()@ as u64,
+                out > self.spec_start_seed(),
+        {
+            self.start_seed() + self.seed_count.as_u64()
+        }
+    }
+
+    /// Formal proof that consecutive seed windows (`w1.next_seed <= w2.start_seed`)
+    /// have strictly disjoint workflow, schedule, and fault seed coordinates.
+    pub(crate) proof fn lemma_consecutive_seed_windows_disjoint(
+        w1: SeedWindow,
+        w2: SeedWindow,
+        i: u64,
+        j: u64,
+    )
+        requires
+            w1.spec_start_seed() <= MAX_SEED_CURSOR,
+            w2.spec_start_seed() <= MAX_SEED_CURSOR,
+            w1.spec_start_seed() + (w1.spec_seed_count()@ as u64) <= w2.spec_start_seed(),
+            i < (w1.spec_seed_count()@ as u64),
+            j < (w2.spec_seed_count()@ as u64),
+        ensures
+            w1.spec_start_seed() + i < w2.spec_start_seed() + j,
+            (w1.spec_start_seed() + SCHEDULE_SEED_OFFSET) + i
+                < (w2.spec_start_seed() + SCHEDULE_SEED_OFFSET) + j,
+            (w1.spec_start_seed() + FAULT_SEED_OFFSET) + i
+                < (w2.spec_start_seed() + FAULT_SEED_OFFSET) + j,
+    {
+    }
+
+    impl DstCovReading {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.covered_lines <= self.total_lines
+        }
+
+        /// Ghost specification accessor for covered production lines.
+        pub closed spec fn spec_covered_lines(self) -> u64 {
+            self.covered_lines
+        }
+
+        /// Ghost specification accessor for total production lines.
+        pub closed spec fn spec_total_lines(self) -> u64 {
+            self.total_lines
+        }
+
+        /// Construct a validated [`DstCovReading`] enforcing `covered_lines <= total_lines`.
+        #[inline]
+        #[must_use]
+        pub const fn try_new(covered_lines: u64, total_lines: u64) -> (out: Option<Self>)
+            ensures
+                (covered_lines <= total_lines) <==> out is Some,
+                out matches Some(r) ==> (r.spec_covered_lines() == covered_lines
+                    && r.spec_total_lines() == total_lines),
+        {
+            if covered_lines <= total_lines {
+                Some(Self { covered_lines, total_lines })
+            } else {
+                None
+            }
+        }
+
+        /// Return the covered production line count.
+        #[inline]
+        #[must_use]
+        pub const fn covered_lines(self) -> (out: u64)
+            ensures
+                out == self.spec_covered_lines(),
+                out <= self.spec_total_lines(),
+        {
+            #[cfg(verus_keep_ghost)]
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.covered_lines
+        }
+
+        /// Return the total production line count.
+        #[inline]
+        #[must_use]
+        pub const fn total_lines(self) -> (out: u64)
+            ensures
+                out == self.spec_total_lines(),
+                self.spec_covered_lines() <= out,
+        {
+            #[cfg(verus_keep_ghost)]
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.total_lines
+        }
+
+        /// Return the uncovered production line count (`total_lines - covered_lines`).
+        #[inline]
+        #[must_use]
+        pub const fn uncovered_lines(self) -> (out: u64)
+            ensures
+                out == self.spec_total_lines() - self.spec_covered_lines(),
+        {
+            self.total_lines() - self.covered_lines()
+        }
+
+        /// Return `true` iff `self` stagnated on uncovered lines compared to `previous`.
+        #[inline]
+        #[must_use]
+        pub const fn is_plateau_after(self, previous: Self) -> (out: bool)
+            ensures
+                out <==> (self.spec_covered_lines() < self.spec_total_lines()
+                    && self.spec_covered_lines() <= previous.spec_covered_lines()),
+        {
+            self.uncovered_lines() > 0 && self.covered_lines() <= previous.covered_lines()
+        }
+    }
+
     impl WatchPassKind {
         /// Map this verification pass to its authorized [`SignalSource`].
         #[inline]
@@ -266,11 +713,15 @@ verin::verus! {
             ensures
                 self == Self::StaticVerify <==> out == SignalSource::StaticVerify,
                 self == Self::DstSweep <==> out == SignalSource::DstSweep,
+                self == Self::DstCovProbe <==> out == SignalSource::DstCov,
+                self == Self::DstMutantsProbe <==> out == SignalSource::DstMutants,
                 out.spec_is_automated(),
         {
             match self {
                 Self::StaticVerify => SignalSource::StaticVerify,
                 Self::DstSweep => SignalSource::DstSweep,
+                Self::DstCovProbe => SignalSource::DstCov,
+                Self::DstMutantsProbe => SignalSource::DstMutants,
             }
         }
 
@@ -280,11 +731,11 @@ verin::verus! {
         pub const fn work_stratum(self) -> (out: WorkStratum)
             ensures
                 self == Self::StaticVerify <==> out == WorkStratum::L3,
-                self == Self::DstSweep <==> out == WorkStratum::L2,
+                self != Self::StaticVerify <==> out == WorkStratum::L2,
         {
             match self {
                 Self::StaticVerify => WorkStratum::L3,
-                Self::DstSweep => WorkStratum::L2,
+                Self::DstSweep | Self::DstCovProbe | Self::DstMutantsProbe => WorkStratum::L2,
             }
         }
 
@@ -294,11 +745,13 @@ verin::verus! {
         pub const fn prevention_layer(self) -> (out: PreventionLayer)
             ensures
                 self == Self::StaticVerify <==> out == PreventionLayer::DeterministicTool,
-                self == Self::DstSweep <==> out == PreventionLayer::Evaluation,
+                self != Self::StaticVerify <==> out == PreventionLayer::Evaluation,
         {
             match self {
                 Self::StaticVerify => PreventionLayer::DeterministicTool,
-                Self::DstSweep => PreventionLayer::Evaluation,
+                Self::DstSweep | Self::DstCovProbe | Self::DstMutantsProbe => {
+                    PreventionLayer::Evaluation
+                }
             }
         }
 
@@ -332,6 +785,16 @@ verin::verus! {
                 out <==> self == Self::Passed,
         {
             matches!(self, Self::Passed)
+        }
+
+        /// Return `true` iff a completed `DstSweep` outcome advances the commit seed cursor.
+        #[inline]
+        #[must_use]
+        pub const fn advances_seed_cursor(self) -> (out: bool)
+            ensures
+                out <==> (self == Self::Passed || self == Self::Failed),
+        {
+            matches!(self, Self::Passed | Self::Failed)
         }
     }
 
@@ -393,6 +856,99 @@ impl Default for WatchCycleLimit {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedWindowWireDto {
+    start_seed: u64,
+    seed_count: SeedCount,
+    workflow_seed: u64,
+    schedule_seed: u64,
+    fault_seed: u64,
+    next_seed: u64,
+}
+
+impl From<SeedWindow> for SeedWindowWireDto {
+    fn from(window: SeedWindow) -> Self {
+        Self {
+            start_seed: window.start_seed(),
+            seed_count: window.seed_count(),
+            workflow_seed: window.workflow_seed(),
+            schedule_seed: window.schedule_seed(),
+            fault_seed: window.fault_seed(),
+            next_seed: window.next_seed(),
+        }
+    }
+}
+
+impl TryFrom<SeedWindowWireDto> for SeedWindow {
+    type Error = SeedWindowError;
+
+    fn try_from(dto: SeedWindowWireDto) -> Result<Self, Self::Error> {
+        let Some(window) = Self::try_new(dto.start_seed, dto.seed_count) else {
+            return Err(SeedWindowError::StartOutOfBounds { start_seed: dto.start_seed });
+        };
+        let expected = (
+            window.workflow_seed(),
+            window.schedule_seed(),
+            window.fault_seed(),
+            window.next_seed(),
+        );
+        let actual = (dto.workflow_seed, dto.schedule_seed, dto.fault_seed, dto.next_seed);
+        if actual != expected {
+            return Err(SeedWindowError::InconsistentDerivedSeeds);
+        }
+        Ok(window)
+    }
+}
+
+impl serde::Serialize for SeedWindow {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SeedWindowWireDto::from(*self).serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SeedWindow {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let dto = SeedWindowWireDto::deserialize(deserializer)?;
+        Self::try_from(dto).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DstCovReadingWireDto {
+    covered_lines: u64,
+    total_lines: u64,
+}
+
+impl TryFrom<DstCovReadingWireDto> for DstCovReading {
+    type Error = DstCovReadingError;
+
+    fn try_from(dto: DstCovReadingWireDto) -> Result<Self, Self::Error> {
+        Self::try_new(dto.covered_lines, dto.total_lines).ok_or(DstCovReadingError {
+            covered_lines: dto.covered_lines,
+            total_lines: dto.total_lines,
+        })
+    }
+}
+
+impl serde::Serialize for DstCovReading {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        DstCovReadingWireDto {
+            covered_lines: self.covered_lines(),
+            total_lines: self.total_lines(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DstCovReading {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let dto = DstCovReadingWireDto::deserialize(deserializer)?;
+        Self::try_from(dto).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Validated options for the `sym watch` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchOptions {
@@ -410,10 +966,18 @@ pub struct WatchOptions {
     pub pass_budget_secs: WatchPassBudgetSecs,
     /// Bounded DST seed count passed to `cargo xtask dst --profile bounded --seeds <N>`.
     pub dst_seeds: SeedCount,
-    /// Maximum verification passes executed per commit (`1` = verify only, `2` = verify + dst).
+    /// Maximum verification passes executed per commit (`1..=4`).
     pub max_passes: WatchMaxPasses,
     /// Cycle stop policy (`Once`, `Bounded`, or `UntilInterrupted`).
     pub cycle_limit: WatchCycleLimit,
+    /// Idle exploration policy (`SinglePass` v0 default or `Continuous`).
+    pub exploration_mode: WatchExplorationMode,
+    /// Optional periodic `dst-cov` plateau probe cadence in exploration windows.
+    pub cov_probe_every: Option<WatchProbeCadence>,
+    /// Optional periodic diff-scoped `dst-mutants` probe cadence in exploration windows.
+    pub mutants_probe_every: Option<WatchProbeCadence>,
+    /// Optional total per-cycle wall-clock/compute budget in milliseconds.
+    pub max_window_budget_ms: Option<WatchWindowBudgetMs>,
     /// Output formatting mode (`Text` or `Json`).
     pub format: OutputFormat,
 }
@@ -428,6 +992,12 @@ pub struct SignalLogRecord {
     pub event_id: EventId,
     /// Validated `symbiote-babl` [`SignalEvent`] payload (`format_version: 1`).
     pub event: SignalEvent,
+    /// Optional persisted DST seed window advancing this commit's exploration cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_window: Option<SeedWindow>,
+    /// Optional persisted `dst-cov` production line coverage reading for plateau detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_reading: Option<DstCovReading>,
 }
 
 #[derive(serde::Deserialize)]
@@ -436,6 +1006,10 @@ struct SignalLogRecordWireDto {
     format_version: u8,
     event_id: EventId,
     event: SignalEvent,
+    #[serde(default)]
+    seed_window: Option<SeedWindow>,
+    #[serde(default)]
+    coverage_reading: Option<DstCovReading>,
 }
 
 impl TryFrom<SignalLogRecordWireDto> for SignalLogRecord {
@@ -443,7 +1017,13 @@ impl TryFrom<SignalLogRecordWireDto> for SignalLogRecord {
 
     fn try_from(dto: SignalLogRecordWireDto) -> Result<Self, Self::Error> {
         let format_version = FormatVersion::decode_wire(dto.format_version)?;
-        Ok(Self { format_version, event_id: dto.event_id, event: dto.event })
+        Ok(Self {
+            format_version,
+            event_id: dto.event_id,
+            event: dto.event,
+            seed_window: dto.seed_window,
+            coverage_reading: dto.coverage_reading,
+        })
     }
 }
 
@@ -452,7 +1032,7 @@ impl TryFrom<SignalLogRecordWireDto> for SignalLogRecord {
 pub struct WatchPassRecord {
     /// Exact immutable Git commit OID evaluated by this pass.
     pub commit_oid: GitOid,
-    /// Verification pass kind (`StaticVerify` or `DstSweep`).
+    /// Verification pass kind (`StaticVerify`, `DstSweep`, `DstCovProbe`, or `DstMutantsProbe`).
     pub pass: WatchPassKind,
     /// Outcome of this verification pass (`Passed`, `Failed`, `TimedOut`, or `Preempted`).
     pub outcome: WatchPassOutcome,
@@ -460,6 +1040,21 @@ pub struct WatchPassRecord {
     pub elapsed_ms: u64,
     /// Causal [`EventId`] emitted to the `babl-f` JSONL signal log, if any.
     pub event_id: Option<EventId>,
+    /// Persisted DST seed window covered by this pass, if any.
+    pub seed_window: Option<SeedWindow>,
+}
+
+/// Continuous exploration telemetry summary attached to [`WatchReport`] in continuous mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchExplorationSummary {
+    /// Active exploration policy (`Continuous`).
+    pub mode: WatchExplorationMode,
+    /// Total non-overlapping DST seed windows executed across all commits.
+    pub seed_windows_executed: u32,
+    /// Total uncovered coverage plateaus detected by periodic `dst-cov` probes.
+    pub coverage_plateaus_detected: u32,
+    /// Total surviving-mutant witnesses detected by diff-scoped `dst-mutants` probes.
+    pub surviving_mutants_detected: u32,
 }
 
 /// Observable summary returned when `sym watch` exits cleanly.
@@ -489,6 +1084,8 @@ pub struct WatchReport {
     pub last_completed_commit: Option<GitOid>,
     /// Ordered list of executed or preempted pass records.
     pub passes: Vec<WatchPassRecord>,
+    /// Optional continuous exploration summary (populated when `--continuous` is active).
+    pub exploration: Option<WatchExplorationSummary>,
 }
 
 /// Active detached scratch worktree and isolated Cargo target directory pair.
@@ -499,11 +1096,24 @@ struct ActiveScratchWorktree {
     target_dir: WorkingDir,
 }
 
+/// Rehydrated per-commit exploration cursor and probe state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CommitExplorationState {
+    pub(crate) next_seed: u64,
+    pub(crate) completed_windows: u32,
+    pub(crate) last_cov_reading: Option<DstCovReading>,
+    pub(crate) static_verified: bool,
+    pub(crate) last_event_id: Option<EventId>,
+}
+
 /// Outcome of running planned verification passes inside one pinned worktree.
 struct CommitPassesOutcome {
     completed: bool,
     preempted_by: Option<GitOid>,
     emitted: u32,
+    seed_windows_executed: u32,
+    coverage_plateaus_detected: u32,
+    surviving_mutants_detected: u32,
     records: Vec<WatchPassRecord>,
 }
 
@@ -567,6 +1177,9 @@ pub(crate) fn encode_observation_record_json(
     event: &SignalEvent,
     summary: &SignalSummary,
     target_layer: PreventionLayer,
+    witness: Option<&ReproWitness>,
+    seed_window: Option<SeedWindow>,
+    coverage_reading: Option<DstCovReading>,
 ) -> String {
     let parents: Vec<serde_json::Value> = event
         .causal_parents()
@@ -574,29 +1187,160 @@ pub(crate) fn encode_observation_record_json(
         .iter()
         .map(|parent| json!({ "producer": *parent.producer(), "seq": *parent.seq() }))
         .collect();
-    let value = json!({
-        "format_version": FormatVersion::V1.as_inner().get(),
-        "event_id": {
-            "producer": *event_id.producer(),
-            "seq": *event_id.seq(),
-        },
-        "event": {
-            "format_version": event.format_version().as_inner().get(),
-            "source": event.source().as_str(),
-            "stratum": event.stratum().as_str(),
-            "status": event.status().as_str(),
-            "commit_oid": event.commit_oid().as_str(),
-            "affected_crates": [],
-            "linked_tags": [],
-            "causal_parents": parents,
-            "body": {
-                "kind": "observation",
-                "summary": summary.as_str(),
-                "target_layer": target_layer.as_str(),
-            },
-        },
-    });
-    value.to_string()
+    let mut body = serde_json::Map::from_iter([
+        ("kind".to_owned(), serde_json::Value::from("observation")),
+        ("summary".to_owned(), serde_json::Value::from(summary.as_str())),
+        ("target_layer".to_owned(), serde_json::Value::from(target_layer.as_str())),
+    ]);
+    if let Some(ReproWitness::SurvivingMutant { mutant, target_crate, .. }) = witness {
+        drop(body.insert(
+            "witness".to_owned(),
+            json!({
+                "witness_kind": "surviving_mutant",
+                "mutant": mutant.as_str(),
+                "target_crate": target_crate.as_str(),
+            }),
+        ));
+    }
+    let mut root = serde_json::Map::from_iter([
+        ("format_version".to_owned(), serde_json::Value::from(FormatVersion::V1.as_inner().get())),
+        (
+            "event_id".to_owned(),
+            json!({
+                "producer": *event_id.producer(),
+                "seq": *event_id.seq(),
+            }),
+        ),
+        (
+            "event".to_owned(),
+            json!({
+                "format_version": event.format_version().as_inner().get(),
+                "source": event.source().as_str(),
+                "stratum": event.stratum().as_str(),
+                "status": event.status().as_str(),
+                "commit_oid": event.commit_oid().as_str(),
+                "affected_crates": [],
+                "linked_tags": [],
+                "causal_parents": parents,
+                "body": serde_json::Value::Object(body),
+            }),
+        ),
+    ]);
+    if let Some(window) = seed_window {
+        drop(root.insert(
+            "seed_window".to_owned(),
+            json!({
+                "start_seed": window.start_seed(),
+                "seed_count": window.seed_count().as_u32(),
+                "workflow_seed": window.workflow_seed(),
+                "schedule_seed": window.schedule_seed(),
+                "fault_seed": window.fault_seed(),
+                "next_seed": window.next_seed(),
+            }),
+        ));
+    }
+    if let Some(reading) = coverage_reading {
+        drop(root.insert(
+            "coverage_reading".to_owned(),
+            json!({
+                "covered_lines": reading.covered_lines(),
+                "total_lines": reading.total_lines(),
+            }),
+        ));
+    }
+    serde_json::Value::Object(root).to_string()
+}
+
+/// Parse the total production line coverage summary (`TOTAL ... (lines: C/T)`)
+/// emitted by `cargo xtask dst-cov`.
+#[must_use]
+pub fn parse_dst_cov_reading(stdout: &str) -> Option<DstCovReading> {
+    for line in stdout.lines() {
+        if !line.trim_ascii_start().starts_with("TOTAL") {
+            continue;
+        }
+        let (_, after_prefix) = line.split_once("(lines: ")?;
+        let (pair, _) = after_prefix.split_once(')')?;
+        let (cov_raw, total_raw) = pair.split_once('/')?;
+        let covered = cov_raw.trim_ascii().parse::<u64>().ok()?;
+        let total = total_raw.trim_ascii().parse::<u64>().ok()?;
+        return DstCovReading::try_new(covered, total);
+    }
+    None
+}
+
+pub(crate) fn extract_mutant_crate_name_with_fallback(
+    descriptor: &str,
+    fallback_crate: &str,
+) -> Option<CrateName> {
+    if let Some((_, tail)) =
+        descriptor.split_once("crates/").or_else(|| descriptor.split_once("apps/"))
+    {
+        let raw = tail.split_once('/').map_or(tail, |(head, _)| head);
+        if let Ok(parsed) = CrateName::try_new(raw.to_owned()) {
+            return Some(parsed);
+        }
+    }
+    CrateName::try_new(fallback_crate.to_owned()).ok()
+}
+
+pub(crate) fn parse_surviving_mutant_witness_with_fallback(
+    stdout: &str,
+    stderr: &str,
+    fallback_crate: &str,
+) -> Option<ReproWitness> {
+    for line in stdout.lines().chain(stderr.lines()) {
+        let trimmed = line.trim_ascii();
+        let Some(rest) = trimmed.strip_prefix("MISSED") else {
+            continue;
+        };
+        let descriptor = rest.trim_ascii();
+        if descriptor.is_empty() {
+            continue;
+        }
+        let target_crate = extract_mutant_crate_name_with_fallback(descriptor, fallback_crate)?;
+        let clean: String = descriptor.chars().filter(|ch| !ch.is_control()).take(256).collect();
+        if let Ok(mutant) = MutantSpec::try_new(clean) {
+            return Some(ReproWitness::SurvivingMutant {
+                mutant,
+                target_crate,
+                artifact_digest: None,
+            });
+        }
+    }
+    None
+}
+
+/// Parse the first surviving mutant line (`MISSED ...`) emitted by
+/// `cargo xtask dst-mutants` into a validated [`ReproWitness::SurvivingMutant`].
+#[must_use]
+pub fn parse_surviving_mutant_witness(stdout: &str, stderr: &str) -> Option<ReproWitness> {
+    parse_surviving_mutant_witness_with_fallback(stdout, stderr, "symbiote")
+}
+
+pub(crate) fn rehydrate_commit_states(
+    records: &[SignalLogRecord],
+) -> BTreeMap<GitOid, CommitExplorationState> {
+    let mut states: BTreeMap<GitOid, CommitExplorationState> = BTreeMap::new();
+    for rec in records {
+        let state = states.entry(rec.event.commit_oid().clone()).or_default();
+        if *rec.event_id.producer() == WATCH_PRODUCER_ID {
+            state.last_event_id = Some(rec.event_id);
+            if rec.event.source() == SignalSource::StaticVerify {
+                state.static_verified = true;
+            }
+        }
+        if let Some(window) = rec.seed_window {
+            if window.next_seed() > state.next_seed {
+                state.next_seed = window.next_seed();
+            }
+            state.completed_windows = state.completed_windows.saturating_add(1);
+        }
+        if let Some(reading) = rec.coverage_reading {
+            state.last_cov_reading = Some(reading);
+        }
+    }
+    states
 }
 
 pub(crate) fn write_signal_line(writer: &mut dyn io::Write, line: &str) -> Result<(), AppError> {
@@ -881,7 +1625,12 @@ fn pin_detached_worktree(
     Ok(ActiveScratchWorktree { worktree_path, worktree_dir, target_path, target_dir })
 }
 
-fn pass_command_args(pass: WatchPassKind, dst_seeds: SeedCount) -> CommandArgs {
+fn pass_command_args(
+    pass: WatchPassKind,
+    commit_oid: &GitOid,
+    start_seed: u64,
+    dst_seeds: SeedCount,
+) -> CommandArgs {
     match pass {
         WatchPassKind::StaticVerify => {
             CommandArgs::from_array(["xtask".to_owned(), "verify".to_owned()])
@@ -891,8 +1640,19 @@ fn pass_command_args(pass: WatchPassKind, dst_seeds: SeedCount) -> CommandArgs {
             "dst".to_owned(),
             "--profile".to_owned(),
             "bounded".to_owned(),
+            "--start-seed".to_owned(),
+            start_seed.to_string(),
             "--seeds".to_owned(),
             dst_seeds.as_u32().to_string(),
+        ]),
+        WatchPassKind::DstCovProbe => {
+            CommandArgs::from_array(["xtask".to_owned(), "dst-cov".to_owned()])
+        }
+        WatchPassKind::DstMutantsProbe => CommandArgs::from_array([
+            "xtask".to_owned(),
+            "dst-mutants".to_owned(),
+            "--base".to_owned(),
+            format!("{}~1", commit_oid.as_str()),
         ]),
     }
 }
@@ -916,18 +1676,25 @@ fn format_pass_summary(
     summary
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal helper driving one verification pass with explicit seed cursor and clamped cycle budget"
+)]
 fn run_verification_pass(
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
     cargo_program: &ProgramName,
     active: &ActiveScratchWorktree,
     pass: WatchPassKind,
+    commit_oid: &GitOid,
+    start_seed: u64,
     options: &WatchOptions,
+    effective_budget_ms: u64,
     interrupt: &AtomicBool,
-) -> (WatchPassOutcome, u64, Option<String>) {
+) -> (WatchPassOutcome, u64, String, Option<String>) {
     let spec = CommandSpec {
         program: cargo_program.clone(),
-        args: pass_command_args(pass, options.dst_seeds),
+        args: pass_command_args(pass, commit_oid, start_seed, options.dst_seeds),
         stdin: CommandStdin::empty(),
         working_dir: Some(active.worktree_dir.clone()),
     };
@@ -939,36 +1706,43 @@ fn run_verification_pass(
         &spec,
         &env_policy,
         Some(options.pass_budget_secs),
-        Some(options.pass_budget_secs.as_millis()),
+        Some(effective_budget_ms),
         Some(interrupt),
     );
     let elapsed_ms = clock.now().saturating_duration_since(started);
 
-    let (outcome, detail) = match run_result {
-        Ok(None) => (WatchPassOutcome::Preempted, None),
-        Ok(Some(output)) if output.exit.is_success() => (WatchPassOutcome::Passed, None),
+    let (outcome, stdout, detail) = match run_result {
+        Ok(None) => (WatchPassOutcome::Preempted, String::new(), None),
+        Ok(Some(output)) if output.exit.is_success() => {
+            (WatchPassOutcome::Passed, output.stdout, None)
+        }
         Ok(Some(output)) => {
             let excerpt = if output.stderr.trim_ascii().is_empty() {
                 format!("exited with {}", output.exit)
             } else {
                 output.stderr
             };
-            (WatchPassOutcome::Failed, Some(excerpt))
+            (WatchPassOutcome::Failed, output.stdout, Some(excerpt))
         }
         Err(failure) => match failure {
             ProcessFailure::Terminal(ProcessError::TimedOut { timeout })
             | ProcessFailure::Unconfirmed { error: ProcessError::TimedOut { timeout }, .. } => (
                 WatchPassOutcome::TimedOut,
+                String::new(),
                 Some(format!("exceeded pass budget of {}s", timeout.as_u16())),
             ),
             ProcessFailure::Terminal(err) | ProcessFailure::Unconfirmed { error: err, .. } => {
-                (WatchPassOutcome::Failed, Some(err.to_string()))
+                (WatchPassOutcome::Failed, String::new(), Some(err.to_string()))
             }
         },
     };
-    (outcome, elapsed_ms, detail)
+    (outcome, elapsed_ms, stdout, detail)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal helper assembling and appending one FormatVersion::V1 SignalLogRecord"
+)]
 pub(crate) fn emit_signal_record_from_parts(
     signal_log_path: &Path,
     last_seq: &mut u64,
@@ -977,6 +1751,9 @@ pub(crate) fn emit_signal_record_from_parts(
     status: ClaimStatus,
     summary_raw: String,
     parent_ids: Vec<EventId>,
+    witness: Option<&ReproWitness>,
+    seed_window: Option<SeedWindow>,
+    coverage_reading: Option<DstCovReading>,
 ) -> Result<EventId, AppError> {
     let event_id = next_watch_event_id(*last_seq)?;
     let summary = parse_signal_summary(summary_raw)?;
@@ -994,15 +1771,27 @@ pub(crate) fn emit_signal_record_from_parts(
         body: SignalBody::Observation(ObservationPayload {
             summary: summary.clone(),
             target_layer: Some(target_layer),
-            witness: None,
+            witness: witness.cloned(),
         }),
     })?;
-    let line = encode_observation_record_json(event_id, &event, &summary, target_layer);
+    let line = encode_observation_record_json(
+        event_id,
+        &event,
+        &summary,
+        target_layer,
+        witness,
+        seed_window,
+        coverage_reading,
+    );
     append_signal_line_with_io(signal_log_path, &line, write_signal_line_file, sync_data)?;
     *last_seq = *event_id.seq();
     Ok(event_id)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal helper emitting one watch pass signal with optional witness, seed window, and coverage reading"
+)]
 fn emit_pass_signal(
     signal_log_path: &Path,
     last_seq: &mut u64,
@@ -1011,6 +1800,9 @@ fn emit_pass_signal(
     outcome: WatchPassOutcome,
     detail: Option<&str>,
     causal_parent: Option<EventId>,
+    witness: Option<&ReproWitness>,
+    seed_window: Option<SeedWindow>,
+    coverage_reading: Option<DstCovReading>,
 ) -> Result<EventId, AppError> {
     let summary_raw = format_pass_summary(pass, outcome, commit_oid, detail);
     emit_signal_record_from_parts(
@@ -1021,7 +1813,221 @@ fn emit_pass_signal(
         ClaimStatus::Observed,
         summary_raw,
         causal_parent.into_iter().collect(),
+        witness,
+        seed_window,
+        coverage_reading,
     )
+}
+
+pub(crate) fn plan_cycle_passes(
+    options: &WatchOptions,
+    state: &CommitExplorationState,
+) -> Vec<WatchPassKind> {
+    let mut planned = Vec::with_capacity(4);
+    let window_idx = state.completed_windows.saturating_add(1);
+    let is_initial = !options.exploration_mode.is_continuous() || !state.static_verified;
+
+    if is_initial {
+        planned.push(WatchPassKind::StaticVerify);
+    }
+    if options.max_passes.includes_dst()
+        && SeedWindow::try_new(state.next_seed, options.dst_seeds).is_some()
+    {
+        planned.push(WatchPassKind::DstSweep);
+    }
+
+    let run_cov = match options.cov_probe_every {
+        Some(cadence) => cadence.triggers_on_window(window_idx),
+        None => is_initial && options.max_passes.includes_cov_probe(),
+    };
+    if run_cov {
+        planned.push(WatchPassKind::DstCovProbe);
+    }
+
+    let run_mutants = match options.mutants_probe_every {
+        Some(cadence) => cadence.triggers_on_window(window_idx),
+        None => is_initial && options.max_passes.includes_mutants_probe(),
+    };
+    if run_mutants {
+        planned.push(WatchPassKind::DstMutantsProbe);
+    }
+
+    planned
+}
+
+struct PassArtifacts {
+    detail: Option<String>,
+    persisted_window: Option<SeedWindow>,
+    persisted_cov_reading: Option<DstCovReading>,
+    witness: Option<ReproWitness>,
+    plateau_detected: bool,
+    surviving_mutant_detected: bool,
+}
+
+fn collect_pass_artifacts(
+    pass: WatchPassKind,
+    outcome: WatchPassOutcome,
+    active_window: Option<SeedWindow>,
+    stdout: &str,
+    mut detail: Option<String>,
+    commit_state: &mut CommitExplorationState,
+) -> PassArtifacts {
+    let persisted_window = if pass == WatchPassKind::DstSweep && outcome.advances_seed_cursor() {
+        active_window
+    } else {
+        None
+    };
+    let mut persisted_cov_reading = None;
+    let mut plateau_detected = false;
+    if pass == WatchPassKind::DstCovProbe
+        && let Some(reading) = parse_dst_cov_reading(stdout)
+    {
+        if let Some(prev) = commit_state.last_cov_reading
+            && reading.is_plateau_after(prev)
+        {
+            plateau_detected = true;
+            detail = Some(format!(
+                "uncovered plateau detected: {}/{} lines covered ({} uncovered, prior {}/{})",
+                reading.covered_lines(),
+                reading.total_lines(),
+                reading.uncovered_lines(),
+                prev.covered_lines(),
+                prev.total_lines(),
+            ));
+        } else {
+            detail = Some(format!(
+                "coverage reading {}/{} lines covered ({} uncovered)",
+                reading.covered_lines(),
+                reading.total_lines(),
+                reading.uncovered_lines(),
+            ));
+        }
+        commit_state.last_cov_reading = Some(reading);
+        persisted_cov_reading = Some(reading);
+    }
+    let witness = if pass == WatchPassKind::DstMutantsProbe && outcome == WatchPassOutcome::Failed {
+        parse_surviving_mutant_witness(stdout, detail.as_deref().unwrap_or(""))
+    } else {
+        None
+    };
+    let surviving_mutant_detected = witness.is_some();
+    PassArtifacts {
+        detail,
+        persisted_window,
+        persisted_cov_reading,
+        witness,
+        plateau_detected,
+        surviving_mutant_detected,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal helper recording a cycle-budget timeout signal without spawning a pass"
+)]
+fn record_cycle_budget_timeout(
+    log_path: &Path,
+    last_seq: &mut u64,
+    commit_oid: &GitOid,
+    pass: WatchPassKind,
+    prior_pass_event: Option<EventId>,
+    budget_ms: u32,
+    commit_state: &mut CommitExplorationState,
+    out: &mut CommitPassesOutcome,
+) -> Result<(), AppError> {
+    let detail = format!("exceeded cycle window budget of {budget_ms}ms");
+    let id = emit_pass_signal(
+        log_path,
+        last_seq,
+        commit_oid,
+        pass,
+        WatchPassOutcome::TimedOut,
+        Some(&detail),
+        prior_pass_event,
+        None,
+        None,
+        None,
+    )?;
+    out.emitted = out.emitted.saturating_add(1);
+    commit_state.last_event_id = Some(id);
+    out.records.push(WatchPassRecord {
+        commit_oid: commit_oid.clone(),
+        pass,
+        outcome: WatchPassOutcome::TimedOut,
+        elapsed_ms: 0,
+        event_id: Some(id),
+        seed_window: None,
+    });
+    out.completed = false;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal helper recording artifacts, signal emission, and commit state updates for one executed pass"
+)]
+fn finalize_executed_pass(
+    log_path: &Path,
+    last_seq: &mut u64,
+    commit_oid: &GitOid,
+    pass: WatchPassKind,
+    outcome: WatchPassOutcome,
+    elapsed_ms: u64,
+    active_window: Option<SeedWindow>,
+    stdout: &str,
+    detail: Option<String>,
+    prior_pass_event: &mut Option<EventId>,
+    commit_state: &mut CommitExplorationState,
+    out: &mut CommitPassesOutcome,
+) -> Result<(), AppError> {
+    let mut persisted_window = None;
+    let event_id = if outcome.emits_signal() {
+        let artifacts =
+            collect_pass_artifacts(pass, outcome, active_window, stdout, detail, commit_state);
+        persisted_window = artifacts.persisted_window;
+        out.coverage_plateaus_detected =
+            out.coverage_plateaus_detected.saturating_add(u32::from(artifacts.plateau_detected));
+        out.surviving_mutants_detected = out
+            .surviving_mutants_detected
+            .saturating_add(u32::from(artifacts.surviving_mutant_detected));
+        let id = emit_pass_signal(
+            log_path,
+            last_seq,
+            commit_oid,
+            pass,
+            outcome,
+            artifacts.detail.as_deref(),
+            *prior_pass_event,
+            artifacts.witness.as_ref(),
+            persisted_window,
+            artifacts.persisted_cov_reading,
+        )?;
+        out.emitted = out.emitted.saturating_add(1);
+        *prior_pass_event = Some(id);
+        commit_state.last_event_id = Some(id);
+        if pass == WatchPassKind::StaticVerify {
+            commit_state.static_verified = true;
+        }
+        if let Some(window) = persisted_window {
+            commit_state.next_seed = window.next_seed();
+            commit_state.completed_windows = commit_state.completed_windows.saturating_add(1);
+            out.seed_windows_executed = out.seed_windows_executed.saturating_add(1);
+        }
+        Some(id)
+    } else {
+        out.completed = false;
+        None
+    };
+
+    out.records.push(WatchPassRecord {
+        commit_oid: commit_oid.clone(),
+        pass,
+        outcome,
+        elapsed_ms,
+        event_id,
+        seed_window: persisted_window,
+    });
+    Ok(())
 }
 
 #[expect(
@@ -1034,27 +2040,29 @@ fn run_commit_passes(
     cargo_program: &ProgramName,
     active: &ActiveScratchWorktree,
     commit_oid: &GitOid,
+    planned: Vec<WatchPassKind>,
+    commit_state: &mut CommitExplorationState,
     options: &WatchOptions,
     log_path: &Path,
     last_seq: &mut u64,
     interrupt: &AtomicBool,
 ) -> Result<CommitPassesOutcome, AppError> {
-    let mut planned = Vec::with_capacity(2);
-    planned.push(WatchPassKind::StaticVerify);
-    if options.max_passes.includes_dst() {
-        planned.push(WatchPassKind::DstSweep);
-    }
-
-    let mut completed = true;
-    let mut preempted_by = None;
-    let mut emitted = 0u32;
-    let mut prior_pass_event: Option<EventId> = None;
-    let mut records = Vec::with_capacity(planned.len());
+    let cycle_started = clock.now();
+    let mut out = CommitPassesOutcome {
+        completed: true,
+        preempted_by: None,
+        emitted: 0,
+        seed_windows_executed: 0,
+        coverage_plateaus_detected: 0,
+        surviving_mutants_detected: 0,
+        records: Vec::with_capacity(planned.len()),
+    };
+    let mut prior_pass_event: Option<EventId> = commit_state.last_event_id;
 
     for (pass_idx, pass) in planned.into_iter().enumerate() {
         if pass_idx > 0 {
             if interrupt.load(Ordering::Acquire) {
-                completed = false;
+                out.completed = false;
                 break;
             }
             let latest_oid = resolve_ref_commit_oid(
@@ -1064,54 +2072,77 @@ fn run_commit_passes(
                 options.pass_budget_secs,
             )?;
             if latest_oid != *commit_oid {
-                records.push(WatchPassRecord {
+                out.records.push(WatchPassRecord {
                     commit_oid: commit_oid.clone(),
                     pass,
                     outcome: WatchPassOutcome::Preempted,
                     elapsed_ms: 0,
                     event_id: None,
+                    seed_window: None,
                 });
-                preempted_by = Some(latest_oid);
-                completed = false;
+                out.preempted_by = Some(latest_oid);
+                out.completed = false;
                 break;
             }
         }
 
-        let (outcome, elapsed_ms, detail) =
-            run_verification_pass(runner, clock, cargo_program, active, pass, options, interrupt);
+        let cycle_elapsed_ms = clock.now().saturating_duration_since(cycle_started);
+        let budget_opt = match options.max_window_budget_ms {
+            Some(wb) => wb.effective_pass_budget_ms(cycle_elapsed_ms, options.pass_budget_secs),
+            None => Some(options.pass_budget_secs.as_millis()),
+        };
 
-        let event_id = if outcome.emits_signal() {
-            let id = emit_pass_signal(
+        let Some(effective_budget_ms) = budget_opt else {
+            let budget_ms = options.max_window_budget_ms.map_or(0, WatchWindowBudgetMs::as_u32);
+            record_cycle_budget_timeout(
                 log_path,
                 last_seq,
                 commit_oid,
                 pass,
-                outcome,
-                detail.as_deref(),
                 prior_pass_event,
+                budget_ms,
+                commit_state,
+                &mut out,
             )?;
-            emitted = emitted.saturating_add(1);
-            prior_pass_event = Some(id);
-            Some(id)
-        } else {
-            completed = false;
-            None
+            break;
         };
 
-        records.push(WatchPassRecord {
-            commit_oid: commit_oid.clone(),
+        let active_window = (pass == WatchPassKind::DstSweep)
+            .then(|| SeedWindow::try_new(commit_state.next_seed, options.dst_seeds))
+            .flatten();
+        let (outcome, elapsed_ms, stdout, detail) = run_verification_pass(
+            runner,
+            clock,
+            cargo_program,
+            active,
+            pass,
+            commit_oid,
+            commit_state.next_seed,
+            options,
+            effective_budget_ms,
+            interrupt,
+        );
+
+        finalize_executed_pass(
+            log_path,
+            last_seq,
+            commit_oid,
             pass,
             outcome,
             elapsed_ms,
-            event_id,
-        });
-
+            active_window,
+            &stdout,
+            detail,
+            &mut prior_pass_event,
+            commit_state,
+            &mut out,
+        )?;
         if !outcome.emits_signal() {
             break;
         }
     }
 
-    Ok(CommitPassesOutcome { completed, preempted_by, emitted, records })
+    Ok(out)
 }
 
 /// Execute `sym watch` using injectable [`ProcessRunner`], [`ClockPort`],
@@ -1152,6 +2183,8 @@ fn evaluate_pinned_commit(
     scratch_path: &Path,
     log_path: &Path,
     commit_oid: &GitOid,
+    planned: Vec<WatchPassKind>,
+    commit_state: &mut CommitExplorationState,
     last_seq: &mut u64,
     interrupt: &AtomicBool,
 ) -> Result<CommitPassesOutcome, AppError> {
@@ -1169,6 +2202,8 @@ fn evaluate_pinned_commit(
         cargo_program,
         &active,
         commit_oid,
+        planned,
+        commit_state,
         options,
         log_path,
         last_seq,
@@ -1182,6 +2217,89 @@ fn evaluate_pinned_commit(
         options.pass_budget_secs,
     );
     eval_result
+}
+
+struct WatchRunAccum {
+    cycles_executed: u32,
+    commits_evaluated: u32,
+    preemptions: u32,
+    signals_emitted: u32,
+    cleaned_worktrees: u32,
+    seed_windows_executed: u32,
+    coverage_plateaus_detected: u32,
+    surviving_mutants_detected: u32,
+    last_completed_commit: Option<GitOid>,
+    passes: Vec<WatchPassRecord>,
+    pending_commit: Option<GitOid>,
+}
+
+impl WatchRunAccum {
+    fn new(cleaned_worktrees: u32) -> Self {
+        Self {
+            cycles_executed: 0,
+            commits_evaluated: 0,
+            preemptions: 0,
+            signals_emitted: 0,
+            cleaned_worktrees,
+            seed_windows_executed: 0,
+            coverage_plateaus_detected: 0,
+            surviving_mutants_detected: 0,
+            last_completed_commit: None,
+            passes: Vec::new(),
+            pending_commit: None,
+        }
+    }
+
+    fn record_evaluation(&mut self, commit_oid: GitOid, eval: CommitPassesOutcome) {
+        self.commits_evaluated = self.commits_evaluated.saturating_add(1);
+        self.cleaned_worktrees = self.cleaned_worktrees.saturating_add(1);
+        self.signals_emitted = self.signals_emitted.saturating_add(eval.emitted);
+        self.seed_windows_executed =
+            self.seed_windows_executed.saturating_add(eval.seed_windows_executed);
+        self.coverage_plateaus_detected =
+            self.coverage_plateaus_detected.saturating_add(eval.coverage_plateaus_detected);
+        self.surviving_mutants_detected =
+            self.surviving_mutants_detected.saturating_add(eval.surviving_mutants_detected);
+        self.passes.extend(eval.records);
+        if let Some(newer) = eval.preempted_by {
+            self.preemptions = self.preemptions.saturating_add(1);
+            self.pending_commit = Some(newer);
+        }
+        if eval.completed {
+            self.last_completed_commit = Some(commit_oid);
+        }
+    }
+
+    fn into_report(
+        self,
+        options: &WatchOptions,
+        scratch_dir: WatchScratchDir,
+        signal_log_path: SignalLogPath,
+        stop_reason: WatchStopReason,
+    ) -> WatchReport {
+        let exploration =
+            options.exploration_mode.is_continuous().then_some(WatchExplorationSummary {
+                mode: options.exploration_mode,
+                seed_windows_executed: self.seed_windows_executed,
+                coverage_plateaus_detected: self.coverage_plateaus_detected,
+                surviving_mutants_detected: self.surviving_mutants_detected,
+            });
+        WatchReport {
+            git_ref: options.git_ref.clone(),
+            repo_path: options.repo_path.clone(),
+            scratch_dir,
+            signal_log_path,
+            stop_reason,
+            cycles_executed: self.cycles_executed,
+            commits_evaluated: self.commits_evaluated,
+            preemptions: self.preemptions,
+            signals_emitted: self.signals_emitted,
+            cleaned_worktrees: self.cleaned_worktrees,
+            last_completed_commit: self.last_completed_commit,
+            passes: self.passes,
+            exploration,
+        }
+    }
 }
 
 pub(crate) fn execute_watch_dyn_with_cargo(
@@ -1208,27 +2326,20 @@ pub(crate) fn execute_watch_dyn_with_cargo(
         .map(|rec| *rec.event_id.seq())
         .max()
         .unwrap_or(0);
-
-    let mut cleaned_worktrees = cleanup_stale_scratch_worktrees(
+    let mut commit_states = rehydrate_commit_states(&existing_records);
+    let cleaned_worktrees = cleanup_stale_scratch_worktrees(
         runner,
         &options.repo_path,
         scratch_path,
         options.pass_budget_secs,
     )?;
-
-    let mut cycles_executed = 0u32;
-    let mut commits_evaluated = 0u32;
-    let mut preemptions = 0u32;
-    let mut signals_emitted = 0u32;
-    let mut last_completed_commit: Option<GitOid> = None;
-    let mut passes = Vec::new();
-    let mut pending_commit: Option<GitOid> = None;
+    let mut acc = WatchRunAccum::new(cleaned_worktrees);
 
     let stop_reason = loop {
         if interrupt.load(Ordering::Acquire) {
             break WatchStopReason::Interrupted;
         }
-        let commit_oid = match pending_commit.take() {
+        let commit_oid = match acc.pending_commit.take() {
             Some(preempted_oid) => preempted_oid,
             None => resolve_ref_commit_oid(
                 runner,
@@ -1237,60 +2348,45 @@ pub(crate) fn execute_watch_dyn_with_cargo(
                 options.pass_budget_secs,
             )?,
         };
-        cycles_executed = cycles_executed.saturating_add(1);
+        acc.cycles_executed = acc.cycles_executed.saturating_add(1);
 
-        if last_completed_commit.as_ref() != Some(&commit_oid) {
-            commits_evaluated = commits_evaluated.saturating_add(1);
-            let eval = evaluate_pinned_commit(
-                options,
-                runner,
-                clock,
-                temp_id,
-                &cargo_program,
-                scratch_path,
-                log_path,
-                &commit_oid,
-                &mut last_seq,
-                interrupt,
-            )?;
-            cleaned_worktrees = cleaned_worktrees.saturating_add(1);
-            signals_emitted = signals_emitted.saturating_add(eval.emitted);
-            passes.extend(eval.records);
-            if let Some(newer) = eval.preempted_by {
-                preemptions = preemptions.saturating_add(1);
-                pending_commit = Some(newer);
-            }
-            if eval.completed {
-                last_completed_commit = Some(commit_oid);
+        let should_evaluate = options.exploration_mode.is_continuous()
+            || acc.last_completed_commit.as_ref() != Some(&commit_oid);
+        if should_evaluate {
+            let commit_state = commit_states.entry(commit_oid.clone()).or_default();
+            let planned = plan_cycle_passes(options, commit_state);
+            if !planned.is_empty() {
+                let eval = evaluate_pinned_commit(
+                    options,
+                    runner,
+                    clock,
+                    temp_id,
+                    &cargo_program,
+                    scratch_path,
+                    log_path,
+                    &commit_oid,
+                    planned,
+                    commit_state,
+                    &mut last_seq,
+                    interrupt,
+                )?;
+                acc.record_evaluation(commit_oid, eval);
             }
         }
 
         if let Some(reason) = options
             .cycle_limit
-            .stop_reason_after_cycle(cycles_executed, interrupt.load(Ordering::Acquire))
+            .stop_reason_after_cycle(acc.cycles_executed, interrupt.load(Ordering::Acquire))
         {
             break reason;
         }
-        if pending_commit.is_none() {
+        if acc.pending_commit.is_none() {
             drain_wait
                 .wait(DrainWaitKind::BlockedPoll, Duration::from_millis(options.poll_ms.as_u64()));
         }
     };
 
-    Ok(WatchReport {
-        git_ref: options.git_ref.clone(),
-        repo_path: options.repo_path.clone(),
-        scratch_dir,
-        signal_log_path,
-        stop_reason,
-        cycles_executed,
-        commits_evaluated,
-        preemptions,
-        signals_emitted,
-        cleaned_worktrees,
-        last_completed_commit,
-        passes,
-    })
+    Ok(acc.into_report(options, scratch_dir, signal_log_path, stop_reason))
 }
 
 pub(crate) fn execute_watch_dyn(

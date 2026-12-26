@@ -35,8 +35,9 @@ use crate::review::{
 use crate::watch::{
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
     DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, GitRefName,
-    SignalLogPath as WatchSignalLogPath, WatchCycleLimit, WatchMaxCycles, WatchMaxPasses,
-    WatchOptions, WatchPassBudgetSecs, WatchRepoPath, WatchScratchDir,
+    SignalLogPath as WatchSignalLogPath, WatchCycleLimit, WatchExplorationMode, WatchMaxCycles,
+    WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchProbeCadence, WatchRepoPath,
+    WatchScratchDir, WatchWindowBudgetMs,
 };
 
 verin::verus! {
@@ -942,7 +943,7 @@ pub const fn usage_text() -> &'static str {
             "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
             "  status    <state-dir> [--json]\n",
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
-            "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=2>] [--once | --max-cycles <1..=100000>] [--json]\n",
+            "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=4>] [--continuous] [--cov-probe-every <1..=10000>] [--mutants-probe-every <1..=10000>] [--max-window-budget-ms <1..=86400000>] [--once | --max-cycles <1..=100000>] [--json]\n",
             "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]",
         )
     }
@@ -956,7 +957,7 @@ pub const fn usage_text() -> &'static str {
             "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
             "  status    <state-dir> [--json]\n",
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
-            "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=2>] [--once | --max-cycles <1..=100000>] [--json]\n",
+            "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=4>] [--continuous] [--cov-probe-every <1..=10000>] [--mutants-probe-every <1..=10000>] [--max-window-budget-ms <1..=86400000>] [--once | --max-cycles <1..=100000>] [--json]\n",
             "  review    --pack <PATH> --rev <BASE..HEAD> --stratum <L1|L2|L3|L4> [--output-log <PATH>] [--preferences <PATH>] [--json]",
         )
     }
@@ -1206,9 +1207,21 @@ struct ClapWatchArgs {
     /// Bounded DST seed count passed to cargo xtask dst --profile bounded (1..=100000).
     #[arg(long = "dst-seeds", value_parser = parse_seed_count_value)]
     dst_seeds: Option<SeedCount>,
-    /// Maximum verification passes per commit (1 = verify only, 2 = verify + dst).
+    /// Maximum verification passes per commit (1..=4: verify, dst, dst-cov, dst-mutants).
     #[arg(long = "max-passes", value_parser = parse_watch_max_passes_clap)]
     max_passes: Option<WatchMaxPasses>,
+    /// Enable continuous idle state-space exploration across non-overlapping seed windows.
+    #[arg(long, action = ArgAction::SetTrue)]
+    continuous: bool,
+    /// Periodic dst-cov plateau probe cadence in exploration windows (1..=10000).
+    #[arg(long = "cov-probe-every", value_parser = parse_watch_probe_cadence_clap)]
+    cov_probe_every: Option<WatchProbeCadence>,
+    /// Periodic diff-scoped dst-mutants probe cadence in exploration windows (1..=10000).
+    #[arg(long = "mutants-probe-every", value_parser = parse_watch_probe_cadence_clap)]
+    mutants_probe_every: Option<WatchProbeCadence>,
+    /// Maximum total wall-clock budget in milliseconds per exploration cycle (1..=86400000).
+    #[arg(long = "max-window-budget-ms", value_parser = parse_watch_window_budget_ms_clap)]
+    max_window_budget_ms: Option<WatchWindowBudgetMs>,
     /// Evaluate the current ref tip once and exit cleanly.
     #[arg(long, action = ArgAction::SetTrue)]
     once: bool,
@@ -1384,6 +1397,14 @@ fn parse_watch_max_cycles_clap(raw: &str) -> Result<WatchMaxCycles, String> {
     WatchMaxCycles::from_str(raw).map_err(|err| err.to_string())
 }
 
+fn parse_watch_probe_cadence_clap(raw: &str) -> Result<WatchProbeCadence, String> {
+    WatchProbeCadence::from_str(raw).map_err(|err| err.to_string())
+}
+
+fn parse_watch_window_budget_ms_clap(raw: &str) -> Result<WatchWindowBudgetMs, String> {
+    WatchWindowBudgetMs::from_str(raw).map_err(|err| err.to_string())
+}
+
 fn parse_pack_manifest_path_value(raw: &str) -> Result<PackManifestPath, String> {
     PackManifestPath::try_new(raw.to_owned()).map_err(|err| err.to_string())
 }
@@ -1464,6 +1485,10 @@ fn canonical_flag_name(raw: &str) -> &'static str {
         "--pass-budget-secs" => "--pass-budget-secs",
         "--dst-seeds" => "--dst-seeds",
         "--max-passes" => "--max-passes",
+        "--continuous" => "--continuous",
+        "--cov-probe-every" => "--cov-probe-every",
+        "--mutants-probe-every" => "--mutants-probe-every",
+        "--max-window-budget-ms" => "--max-window-budget-ms",
         "--once" => "--once",
         "--max-cycles" => "--max-cycles",
         "--pack" => "--pack",
@@ -1529,6 +1554,9 @@ fn value_taking_flag_name(token: &str) -> Option<&'static str> {
         "--pass-budget-secs" => Some("--pass-budget-secs"),
         "--dst-seeds" => Some("--dst-seeds"),
         "--max-passes" => Some("--max-passes"),
+        "--cov-probe-every" => Some("--cov-probe-every"),
+        "--mutants-probe-every" => Some("--mutants-probe-every"),
+        "--max-window-budget-ms" => Some("--max-window-budget-ms"),
         "--max-cycles" => Some("--max-cycles"),
         "--pack" => Some("--pack"),
         "--rev" => Some("--rev"),
@@ -1898,6 +1926,9 @@ fn build_reconcile_options(args: ClapReconcileArgs) -> Result<ReconcileOptions, 
 }
 
 fn build_watch_options(args: ClapWatchArgs) -> Result<WatchOptions, CliParseError> {
+    if args.once && args.continuous {
+        return Err(CliParseError::ConflictingFlags { first: "--once", second: "--continuous" });
+    }
     let cycle_limit = match (args.once, args.max_cycles) {
         (true, Some(_)) => {
             return Err(CliParseError::ConflictingFlags {
@@ -1908,6 +1939,11 @@ fn build_watch_options(args: ClapWatchArgs) -> Result<WatchOptions, CliParseErro
         (true, None) => WatchCycleLimit::Once,
         (false, Some(limit)) => WatchCycleLimit::Bounded(limit),
         (false, None) => WatchCycleLimit::UntilInterrupted,
+    };
+    let exploration_mode = if args.continuous {
+        WatchExplorationMode::Continuous
+    } else {
+        WatchExplorationMode::SinglePass
     };
     Ok(WatchOptions {
         git_ref: args.git_ref,
@@ -1923,6 +1959,10 @@ fn build_watch_options(args: ClapWatchArgs) -> Result<WatchOptions, CliParseErro
             .max_passes
             .unwrap_or(WatchMaxPasses::const_new::<DEFAULT_WATCH_MAX_PASSES>()),
         cycle_limit,
+        exploration_mode,
+        cov_probe_every: args.cov_probe_every,
+        mutants_probe_every: args.mutants_probe_every,
+        max_window_budget_ms: args.max_window_budget_ms,
         format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
     })
 }

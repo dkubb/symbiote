@@ -45,3 +45,30 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       When format_watch_report renders the report and parse_and_replay_signal_log decodes valid and tampered logs
       Then the rendered watch JSON matches the checked-in V1 golden fixture with explicit format_version 1
       And the golden JSONL signal log replays cleanly into SignalLog while zero or future format_version discriminators fail closed
+
+  Rule: Continuous idle exploration persists per-commit seed cursors in the signal log and resumes non-overlapping seed windows across restarts
+
+    @WATCH-06
+    Scenario: Consecutive idle cycles and process restart advance non-overlapping seed windows per commit
+      Given a watched local repository in continuous mode with a persistent JSONL signal log
+      When consecutive idle cycles evaluate commit S, the listener restarts against the same signal log, and a newer commit S2 later arrives
+      Then consecutive sweeps on S execute strictly non-overlapping workflow, schedule, and fault seed windows across restarts
+      And S2 begins cleanly from its own seed cursor without repeating covered windows for S
+
+  Rule: Periodic coverage plateau probes and diff-scoped mutation audits emit Observed signals with reproducible witnesses
+
+    @WATCH-07
+    Scenario: Coverage plateau detection and surviving mutant discovery append typed Observed signals to the causal log
+      Given a watched commit evaluated with periodic coverage and diff-scoped mutation probe cadences
+      When consecutive coverage probes stagnate with uncovered lines and the diff-scoped mutation audit reports a surviving mutant
+      Then the signal log appends a coverage plateau Observed signal linked to the commit OID
+      And the signal log appends a surviving mutant Observed signal carrying a reproducible surviving mutant witness that replays cleanly into SignalLog
+
+  Rule: Strict cycle window budgets and mid-exploration preemption bound compute and remove scratch worktrees cleanly
+
+    @WATCH-08
+    Scenario: Exhausted cycle budget halts further passes and newer commit arrival preempts idle exploration cleanly
+      Given a watched repository configured with an explicit cycle window millisecond budget in continuous mode
+      When one cycle exhausts its millisecond budget before the next pass and a later cycle observes a newer commit OID mid-exploration
+      Then no pass spawns after the cycle budget is exhausted and the timed-out boundary is logged without advancing the uncovered seed cursor
+      And mid-exploration preemption removes the superseded detached scratch worktree and switches cleanly to the newer commit OID

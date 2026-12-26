@@ -821,13 +821,27 @@ fn watch_passes_json(passes: &[WatchPassRecord]) -> Vec<Value> {
     passes
         .iter()
         .map(|rec| {
-            json!({
-                "commit_oid": rec.commit_oid.as_str(),
-                "pass": rec.pass.as_str(),
-                "outcome": rec.outcome.as_str(),
-                "elapsed_ms": rec.elapsed_ms,
-                "event_id": rec.event_id.map(|id| id.to_string()),
-            })
+            let mut obj = Map::from_iter([
+                ("commit_oid".to_owned(), Value::from(rec.commit_oid.as_str())),
+                ("pass".to_owned(), Value::from(rec.pass.as_str())),
+                ("outcome".to_owned(), Value::from(rec.outcome.as_str())),
+                ("elapsed_ms".to_owned(), Value::from(rec.elapsed_ms)),
+                ("event_id".to_owned(), json!(rec.event_id.map(|id| id.to_string()))),
+            ]);
+            if let Some(window) = rec.seed_window {
+                drop(obj.insert(
+                    "seed_window".to_owned(),
+                    json!({
+                        "start_seed": window.start_seed(),
+                        "seed_count": window.seed_count().as_u32(),
+                        "workflow_seed": window.workflow_seed(),
+                        "schedule_seed": window.schedule_seed(),
+                        "fault_seed": window.fault_seed(),
+                        "next_seed": window.next_seed(),
+                    }),
+                ));
+            }
+            Value::Object(obj)
         })
         .collect()
 }
@@ -836,24 +850,36 @@ fn watch_passes_json(passes: &[WatchPassRecord]) -> Vec<Value> {
 #[must_use]
 pub fn format_watch_report(report: &WatchReport, format: OutputFormat) -> String {
     if format == OutputFormat::Json {
-        let value = json!({
-            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
-            "git_ref": report.git_ref.as_str(),
-            "repo_path": report.repo_path.as_str(),
-            "scratch_dir": report.scratch_dir.as_str(),
-            "signal_log_path": report.signal_log_path.as_str(),
-            "stop_reason": report.stop_reason.as_str(),
-            "cycles_executed": report.cycles_executed,
-            "commits_evaluated": report.commits_evaluated,
-            "preemptions": report.preemptions,
-            "signals_emitted": report.signals_emitted,
-            "cleaned_worktrees": report.cleaned_worktrees,
-            "last_completed_commit": report
-                .last_completed_commit
-                .as_ref()
-                .map(symbiote_babl::GitOid::as_str),
-            "passes": watch_passes_json(&report.passes),
-        });
+        let mut obj = Map::from_iter([
+            ("format_version".to_owned(), Value::from(CliOutputFormatVersion::CURRENT.as_u8())),
+            ("git_ref".to_owned(), Value::from(report.git_ref.as_str())),
+            ("repo_path".to_owned(), Value::from(report.repo_path.as_str())),
+            ("scratch_dir".to_owned(), Value::from(report.scratch_dir.as_str())),
+            ("signal_log_path".to_owned(), Value::from(report.signal_log_path.as_str())),
+            ("stop_reason".to_owned(), Value::from(report.stop_reason.as_str())),
+            ("cycles_executed".to_owned(), Value::from(report.cycles_executed)),
+            ("commits_evaluated".to_owned(), Value::from(report.commits_evaluated)),
+            ("preemptions".to_owned(), Value::from(report.preemptions)),
+            ("signals_emitted".to_owned(), Value::from(report.signals_emitted)),
+            ("cleaned_worktrees".to_owned(), Value::from(report.cleaned_worktrees)),
+            (
+                "last_completed_commit".to_owned(),
+                json!(report.last_completed_commit.as_ref().map(symbiote_babl::GitOid::as_str)),
+            ),
+            ("passes".to_owned(), Value::Array(watch_passes_json(&report.passes))),
+        ]);
+        if let Some(exp) = &report.exploration {
+            drop(obj.insert(
+                "exploration".to_owned(),
+                json!({
+                    "mode": exp.mode.as_str(),
+                    "seed_windows_executed": exp.seed_windows_executed,
+                    "coverage_plateaus_detected": exp.coverage_plateaus_detected,
+                    "surviving_mutants_detected": exp.surviving_mutants_detected,
+                }),
+            ));
+        }
+        let value = Value::Object(obj);
         return format!("{value:#}");
     }
 
@@ -872,6 +898,16 @@ pub fn format_watch_report(report: &WatchReport, format: OutputFormat) -> String
     let last_commit =
         report.last_completed_commit.as_ref().map_or("none", symbiote_babl::GitOid::as_str);
     let _ = writeln!(out, "last_completed_commit: {last_commit}");
+    if let Some(exp) = &report.exploration {
+        let _ = writeln!(
+            out,
+            "exploration: mode={} seed_windows={} coverage_plateaus={} surviving_mutants={}",
+            exp.mode.as_str(),
+            exp.seed_windows_executed,
+            exp.coverage_plateaus_detected,
+            exp.surviving_mutants_detected,
+        );
+    }
     let _ = write!(out, "passes: {}", report.passes.len());
     for rec in &report.passes {
         let event_label = rec.event_id.map_or_else(|| "none".to_owned(), |id| id.to_string());
@@ -883,6 +919,9 @@ pub fn format_watch_report(report: &WatchReport, format: OutputFormat) -> String
             rec.outcome.as_str(),
             rec.elapsed_ms,
         );
+        if let Some(window) = rec.seed_window {
+            let _ = write!(out, " seed_window={}..{}", window.start_seed(), window.next_seed());
+        }
     }
     out
 }

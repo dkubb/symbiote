@@ -1,4 +1,4 @@
-use core::num::{NonZeroU8, NonZeroU32};
+use core::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 use core::str::FromStr;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::VecDeque;
@@ -12,26 +12,32 @@ use symbiote_adapter_cli::{
     ProcessFailure, ProcessOutput, ProcessRunner, SharedBuildCacheMode,
 };
 use symbiote_babl::{
-    AffectedCrates, CausalParents, ClaimStatus, FormatVersion, GitOid, LinkedTags,
-    ObservationPayload, PreventionLayer, SignalBody, SignalEventParams, SignalSource,
-    SignalSummary, WorkStratum,
+    AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, LinkedTags,
+    MutantSpec, ObservationPayload, PreventionLayer, ReproWitness, SignalBody, SignalEventParams,
+    SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_event_log::EventId;
 use symbiote_runtime::{ManualClock, ManualDrainWait, ManualTempIdPort};
 use verin::Predicate as _;
 
 use super::{
-    DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
-    DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, GitRefName, MAX_WATCH_CYCLES,
-    MAX_WATCH_PASSES, SafeGitRef, SafeGitRefError, SignalLogPath, SignalLogRecord,
-    WATCH_PRODUCER_ID, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchMaxCycles,
-    WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome,
-    WatchRepoPath, WatchScratchDir, WatchStopReason, append_signal_line_with_io,
+    CommitExplorationState, DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES,
+    DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO,
+    DstCovReading, DstCovReadingError, FAULT_SEED_OFFSET, GitRefName, MAX_SEED_CURSOR,
+    MAX_WATCH_CYCLES, MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS,
+    SCHEDULE_SEED_OFFSET, SafeGitRef, SafeGitRefError, SeedWindow, SeedWindowError, SignalLogPath,
+    SignalLogRecord, WATCH_PRODUCER_ID, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX,
+    WatchCycleLimit, WatchExplorationMode, WatchMaxCycles, WatchMaxPasses, WatchOptions,
+    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath,
+    WatchScratchDir, WatchStopReason, WatchWindowBudgetMs, append_signal_line_with_io,
     build_causal_parents, build_watch_command_spec, emit_signal_record_from_parts,
     encode_observation_record_json, execute_watch_dyn_with_cargo, execute_watch_with_ports,
-    load_signal_log, next_watch_event_id, parse_and_replay_signal_log, parse_signal_event_params,
-    parse_signal_log_path, parse_signal_summary, parse_watch_scratch_dir, parse_watch_working_dir,
-    run_git_command_with_program, write_signal_line, write_signal_line_file,
+    extract_mutant_crate_name_with_fallback, load_signal_log, next_watch_event_id,
+    parse_and_replay_signal_log, parse_dst_cov_reading, parse_signal_event_params,
+    parse_signal_log_path, parse_signal_summary, parse_surviving_mutant_witness,
+    parse_surviving_mutant_witness_with_fallback, parse_watch_scratch_dir, parse_watch_working_dir,
+    plan_cycle_passes, rehydrate_commit_states, run_git_command_with_program, write_signal_line,
+    write_signal_line_file,
 };
 use crate::cli::{OutputFormat, PollIntervalMs, SeedCount};
 use crate::session::AppError;
@@ -187,6 +193,35 @@ impl ProcessRunner for ScriptedWatchRunner {
     }
 }
 
+struct SwapToDirRunner {
+    inner: ScriptedWatchRunner,
+    swap_path: PathBuf,
+    swapped: bool,
+}
+
+impl ProcessRunner for SwapToDirRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let out = self.inner.run(spec)?;
+        if !self.swapped && self.swap_path.is_file() {
+            drop(fs::remove_file(&self.swap_path));
+            drop(fs::create_dir_all(&self.swap_path));
+            self.swapped = true;
+        }
+        Ok(out)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        self.inner.run_with_env_policy(spec, env_policy, timeout, budget_ms, cancelled)
+    }
+}
+
 struct FailWriter(bool);
 
 impl io::Write for FailWriter {
@@ -225,6 +260,10 @@ fn make_watch_options(
         dst_seeds: SeedCount::const_new::<DEFAULT_WATCH_DST_SEEDS>(),
         max_passes: WatchMaxPasses::const_new::<DEFAULT_WATCH_MAX_PASSES>(),
         cycle_limit: WatchCycleLimit::Once,
+        exploration_mode: WatchExplorationMode::SinglePass,
+        cov_probe_every: None,
+        mutants_probe_every: None,
+        max_window_budget_ms: None,
         format: OutputFormat::Json,
     })
 }
@@ -249,15 +288,23 @@ fn domain_types_closed_sets_and_cycle_limit_laws_hold() {
 
         let p1 = WatchMaxPasses::try_new(NonZeroU8::new(1)?).ok()?;
         let p2 = WatchMaxPasses::try_new(NonZeroU8::new(2)?).ok()?;
+        let p3 = WatchMaxPasses::try_new(NonZeroU8::new(3)?).ok()?;
+        let p4 = WatchMaxPasses::try_new(NonZeroU8::new(4)?).ok()?;
         assert_eq!(p1.as_u8(), 1);
         assert!(!p1.includes_dst());
-        assert_eq!(p2.as_u8(), MAX_WATCH_PASSES);
+        assert!(!p1.includes_cov_probe());
+        assert!(!p1.includes_mutants_probe());
         assert!(p2.includes_dst());
-        assert!(WatchMaxPasses::try_new(NonZeroU8::new(3)?).is_err());
+        assert!(!p2.includes_cov_probe());
+        assert!(p3.includes_cov_probe());
+        assert!(!p3.includes_mutants_probe());
+        assert_eq!(p4.as_u8(), MAX_WATCH_PASSES);
+        assert!(p4.includes_mutants_probe());
+        assert!(WatchMaxPasses::try_new(NonZeroU8::new(5)?).is_err());
         assert_eq!(WatchMaxPasses::from_str("1"), Ok(p1));
         assert!(WatchMaxPasses::from_str("0").is_err());
         assert!(WatchMaxPasses::from_str("abc").is_err());
-        assert!(WatchMaxPasses::from_str("3").is_err());
+        assert!(WatchMaxPasses::from_str("5").is_err());
 
         let c1 = WatchMaxCycles::try_new(NonZeroU32::new(1)?).ok()?;
         let cmax = WatchMaxCycles::try_new(NonZeroU32::new(MAX_WATCH_CYCLES)?).ok()?;
@@ -269,9 +316,58 @@ fn domain_types_closed_sets_and_cycle_limit_laws_hold() {
         assert!(WatchMaxCycles::from_str("abc").is_err());
         assert!(WatchMaxCycles::from_str("100001").is_err());
 
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn continuous_cadence_budget_mode_and_pass_kind_laws_hold() {
+    let checked = (|| -> Option<()> {
+        let cad2 = WatchProbeCadence::try_new(NonZeroU16::new(2)?).ok()?;
+        assert_eq!(cad2.as_u16(), 2);
+        assert!(!cad2.triggers_on_window(0));
+        assert!(!cad2.triggers_on_window(1));
+        assert!(cad2.triggers_on_window(2));
+        assert!(WatchProbeCadence::try_new(NonZeroU16::new(MAX_WATCH_PROBE_CADENCE)?).is_ok());
+        assert!(WatchProbeCadence::try_new(NonZeroU16::new(MAX_WATCH_PROBE_CADENCE + 1)?).is_err());
+        assert_eq!(WatchProbeCadence::from_str("2"), Ok(cad2));
+        assert!(WatchProbeCadence::from_str("0").is_err());
+        assert!(WatchProbeCadence::from_str("abc").is_err());
+
+        let wb = WatchWindowBudgetMs::try_new(NonZeroU32::new(500)?).ok()?;
+        assert_eq!(wb.as_u32(), 500);
+        assert_eq!(wb.as_u64(), 500);
+        assert_eq!(wb.remaining_ms(200), 300);
+        assert_eq!(wb.remaining_ms(500), 0);
+        let pass_b = WatchPassBudgetSecs::const_new::<1>();
+        assert_eq!(wb.effective_pass_budget_ms(200, pass_b), Some(300));
+        assert_eq!(wb.effective_pass_budget_ms(500, pass_b), None);
+        let wb_big = WatchWindowBudgetMs::try_new(NonZeroU32::new(5_000)?).ok()?;
+        assert_eq!(wb_big.effective_pass_budget_ms(0, pass_b), Some(1_000));
+        assert!(WatchWindowBudgetMs::try_new(NonZeroU32::new(MAX_WATCH_WINDOW_BUDGET_MS)?).is_ok());
+        assert!(
+            WatchWindowBudgetMs::try_new(NonZeroU32::new(MAX_WATCH_WINDOW_BUDGET_MS + 1)?).is_err()
+        );
+        assert_eq!(WatchWindowBudgetMs::from_str("500"), Ok(wb));
+        assert!(WatchWindowBudgetMs::from_str("0").is_err());
+        assert!(WatchWindowBudgetMs::from_str("abc").is_err());
+
+        assert_eq!(WatchExplorationMode::default(), WatchExplorationMode::SinglePass);
+        assert!(!WatchExplorationMode::SinglePass.is_continuous());
+        assert!(WatchExplorationMode::Continuous.is_continuous());
+        for &mode in WatchExplorationMode::members() {
+            assert_eq!(WatchExplorationMode::from_str(mode.as_str()), Ok(mode));
+        }
+
         assert_eq!(
             WatchPassKind::members(),
-            &[WatchPassKind::StaticVerify, WatchPassKind::DstSweep]
+            &[
+                WatchPassKind::StaticVerify,
+                WatchPassKind::DstSweep,
+                WatchPassKind::DstCovProbe,
+                WatchPassKind::DstMutantsProbe,
+            ]
         );
         for &kind in WatchPassKind::members() {
             assert_eq!(WatchPassKind::from_str(kind.as_str()), Ok(kind));
@@ -279,18 +375,28 @@ fn domain_types_closed_sets_and_cycle_limit_laws_hold() {
         }
         assert_eq!(WatchPassKind::StaticVerify.signal_source(), SignalSource::StaticVerify);
         assert_eq!(WatchPassKind::DstSweep.signal_source(), SignalSource::DstSweep);
+        assert_eq!(WatchPassKind::DstCovProbe.signal_source(), SignalSource::DstCov);
+        assert_eq!(WatchPassKind::DstMutantsProbe.signal_source(), SignalSource::DstMutants);
         assert_eq!(WatchPassKind::StaticVerify.work_stratum(), WorkStratum::L3);
         assert_eq!(WatchPassKind::DstSweep.work_stratum(), WorkStratum::L2);
+        assert_eq!(WatchPassKind::DstCovProbe.work_stratum(), WorkStratum::L2);
+        assert_eq!(WatchPassKind::DstMutantsProbe.work_stratum(), WorkStratum::L2);
         assert_eq!(
             WatchPassKind::StaticVerify.prevention_layer(),
             PreventionLayer::DeterministicTool
         );
         assert_eq!(WatchPassKind::DstSweep.prevention_layer(), PreventionLayer::Evaluation);
+        assert_eq!(WatchPassKind::DstCovProbe.prevention_layer(), PreventionLayer::Evaluation);
+        assert_eq!(WatchPassKind::DstMutantsProbe.prevention_layer(), PreventionLayer::Evaluation);
 
         assert!(WatchPassOutcome::Passed.is_passed());
         assert!(!WatchPassOutcome::Failed.is_passed());
         assert!(WatchPassOutcome::Passed.emits_signal());
         assert!(!WatchPassOutcome::Preempted.emits_signal());
+        assert!(WatchPassOutcome::Passed.advances_seed_cursor());
+        assert!(WatchPassOutcome::Failed.advances_seed_cursor());
+        assert!(!WatchPassOutcome::TimedOut.advances_seed_cursor());
+        assert!(!WatchPassOutcome::Preempted.advances_seed_cursor());
 
         assert_eq!(WatchCycleLimit::default(), WatchCycleLimit::UntilInterrupted);
         assert_eq!(
@@ -380,7 +486,10 @@ fn emit_signal_record_from_parts_rejects_every_invalid_field() {
                 k,
                 ClaimStatus::Observed,
                 "ok".to_owned(),
-                vec![]
+                vec![],
+                None,
+                None,
+                None,
             )
             .is_err()
         );
@@ -393,7 +502,10 @@ fn emit_signal_record_from_parts_rejects_every_invalid_field() {
                 k,
                 ClaimStatus::Observed,
                 String::new(),
-                vec![]
+                vec![],
+                None,
+                None,
+                None,
             )
             .is_err()
         );
@@ -405,7 +517,10 @@ fn emit_signal_record_from_parts_rejects_every_invalid_field() {
                 k,
                 ClaimStatus::Observed,
                 "ok".to_owned(),
-                vec![e1, e1]
+                vec![e1, e1],
+                None,
+                None,
+                None,
             )
             .is_err()
         );
@@ -417,7 +532,10 @@ fn emit_signal_record_from_parts_rejects_every_invalid_field() {
                 k,
                 ClaimStatus::Accepted,
                 "ok".to_owned(),
-                vec![]
+                vec![],
+                None,
+                None,
+                None,
             )
             .is_err()
         );
@@ -429,7 +547,10 @@ fn emit_signal_record_from_parts_rejects_every_invalid_field() {
                 k,
                 ClaimStatus::Observed,
                 "ok".to_owned(),
-                vec![]
+                vec![],
+                None,
+                None,
+                None,
             )
             .is_err()
         );
@@ -466,11 +587,63 @@ fn signal_record_encoding_writer_sync_and_replay_enforce_contracts() {
             &event,
             &summary,
             PreventionLayer::DeterministicTool,
+            None,
+            None,
+            None,
         );
         let decoded: SignalLogRecord = serde_json::from_str(&encoded).ok()?;
         assert_eq!(decoded.event_id, e1);
         assert_eq!(decoded.event, event);
+        assert!(serde_json::to_string(&decoded).is_ok());
 
+        let w = SeedWindow::try_new(0, SeedCount::const_new::<10>())?;
+        let r = DstCovReading::try_new(80, 100)?;
+        let witness = ReproWitness::SurvivingMutant {
+            mutant: MutantSpec::try_new("crates/symbiote-kernel/src/lib.rs:1:1: x".to_owned())
+                .ok()?,
+            target_crate: CrateName::try_new("symbiote-kernel".to_owned()).ok()?,
+            artifact_digest: None,
+        };
+        let rich_event = parse_signal_event_params(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::DstMutants,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Observed,
+            commit_oid: GitOid::try_new(OID_A).ok()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Observation(ObservationPayload {
+                summary: summary.clone(),
+                target_layer: Some(PreventionLayer::Evaluation),
+                witness: Some(witness.clone()),
+            }),
+        })
+        .ok()?;
+        let rich_encoded = encode_observation_record_json(
+            e1,
+            &rich_event,
+            &summary,
+            PreventionLayer::Evaluation,
+            Some(&witness),
+            Some(w),
+            Some(r),
+        );
+        let rich_decoded: SignalLogRecord = serde_json::from_str(&rich_encoded).ok()?;
+        assert_eq!(rich_decoded.seed_window, Some(w));
+        assert_eq!(rich_decoded.coverage_reading, Some(r));
+        assert!(serde_json::to_string(&rich_decoded).is_ok());
+
+        drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn signal_writer_sync_and_replay_enforce_fail_closed_contracts() {
+    let checked = (|| -> Option<()> {
+        let dir = fresh_temp_dir("writer-sync-replay");
         let mut ok_writer = FailWriter(false);
         assert!(write_signal_line(&mut ok_writer, "{}").is_ok());
         let mut bad_writer = FailWriter(true);
@@ -967,6 +1140,336 @@ fn execute_watch_propagates_pin_target_and_log_io_errors() {
                 &pinned_temp,
                 &drain,
                 &interrupt
+            )
+            .is_err()
+        );
+
+        drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn seed_window_cov_reading_mutant_parsers_and_rehydration_enforce_invariants() {
+    let checked = (|| -> Option<()> {
+        let count10 = SeedCount::const_new::<10>();
+        let w0 = SeedWindow::try_new(0, count10)?;
+        assert_eq!(w0.start_seed(), 0);
+        assert_eq!(w0.seed_count(), count10);
+        assert_eq!(w0.workflow_seed(), 0);
+        assert_eq!(w0.schedule_seed(), SCHEDULE_SEED_OFFSET);
+        assert_eq!(w0.fault_seed(), FAULT_SEED_OFFSET);
+        assert_eq!(w0.next_seed(), 10);
+        assert!(SeedWindow::try_new(MAX_SEED_CURSOR + 1, count10).is_none());
+
+        let w_json = serde_json::to_string(&w0).ok()?;
+        assert_eq!(serde_json::from_str::<SeedWindow>(&w_json).ok(), Some(w0));
+        assert!(serde_json::from_str::<SeedWindow>("{}").is_err());
+        let bad_oob = w_json.replacen("\"start_seed\":0", "\"start_seed\":1000000001", 1);
+        assert!(serde_json::from_str::<SeedWindow>(&bad_oob).is_err());
+        let bad_derived = w_json.replacen("\"next_seed\":10", "\"next_seed\":11", 1);
+        assert!(serde_json::from_str::<SeedWindow>(&bad_derived).is_err());
+        assert!(
+            SeedWindowError::StartOutOfBounds { start_seed: MAX_SEED_CURSOR + 1 }
+                .to_string()
+                .contains("exceeds maximum")
+        );
+        assert!(SeedWindowError::InconsistentDerivedSeeds.to_string().contains("do not match"));
+
+        let r0 = DstCovReading::try_new(150, 200)?;
+        let r1 = DstCovReading::try_new(160, 200)?;
+        let r_full = DstCovReading::try_new(200, 200)?;
+        assert_eq!(r0.covered_lines(), 150);
+        assert_eq!(r0.total_lines(), 200);
+        assert_eq!(r0.uncovered_lines(), 50);
+        assert!(r0.is_plateau_after(r0));
+        assert!(!r1.is_plateau_after(r0));
+        assert!(!r_full.is_plateau_after(r_full));
+        assert!(DstCovReading::try_new(201, 200).is_none());
+        let r_json = serde_json::to_string(&r0).ok()?;
+        assert_eq!(serde_json::from_str::<DstCovReading>(&r_json).ok(), Some(r0));
+        assert!(serde_json::from_str::<DstCovReading>("{}").is_err());
+        assert!(
+            serde_json::from_str::<DstCovReading>(r#"{"covered_lines":201,"total_lines":200}"#)
+                .is_err()
+        );
+        assert!(
+            DstCovReadingError { covered_lines: 201, total_lines: 200 }
+                .to_string()
+                .contains("exceeds")
+        );
+
+        assert_eq!(
+            parse_dst_cov_reading("header\nTOTAL  75%  80%  75%  (lines: 150/200)\n"),
+            Some(r0)
+        );
+        assert_eq!(parse_dst_cov_reading("no total line"), None);
+        assert_eq!(parse_dst_cov_reading("TOTAL no prefix"), None);
+        assert_eq!(parse_dst_cov_reading("TOTAL (lines: 150/200"), None);
+        assert_eq!(parse_dst_cov_reading("TOTAL (lines: 150)"), None);
+        assert_eq!(parse_dst_cov_reading("TOTAL (lines: bad/200)"), None);
+        assert_eq!(parse_dst_cov_reading("TOTAL (lines: 150/bad)"), None);
+        assert_eq!(parse_dst_cov_reading("TOTAL (lines: 201/200)"), None);
+
+        assert!(
+            parse_surviving_mutant_witness(
+                "CAUGHT ok\nMISSED   \nMISSED crates/symbiote-kernel/src/lib.rs:1:1: x\n",
+                ""
+            )
+            .is_some()
+        );
+        assert!(
+            parse_surviving_mutant_witness("", "MISSED apps/symbiote/src/watch.rs:2:2: y")
+                .is_some()
+        );
+        assert!(parse_surviving_mutant_witness("MISSED generic.rs:1:1: z", "").is_some());
+        assert!(parse_surviving_mutant_witness("MISSED \x07", "").is_none());
+        assert!(parse_surviving_mutant_witness("CAUGHT all", "").is_none());
+        assert!(
+            parse_surviving_mutant_witness_with_fallback("MISSED generic.rs:1:1", "", "").is_none()
+        );
+        assert!(extract_mutant_crate_name_with_fallback("crates/symbiote-babl", "").is_some());
+        assert!(extract_mutant_crate_name_with_fallback("crates/BAD/src/lib.rs", "").is_none());
+
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn plan_cycle_passes_and_rehydration_handle_continuous_states() {
+    let checked = (|| -> Option<()> {
+        let r0 = DstCovReading::try_new(150, 200)?;
+        // Plan cycle passes across single-pass, continuous, exhausted cursor, and max_passes=4
+        let mut opts = make_watch_options(None, None)?;
+        opts.max_passes = WatchMaxPasses::const_new::<4>();
+        let fresh_state = CommitExplorationState::default();
+        assert_eq!(
+            plan_cycle_passes(&opts, &fresh_state),
+            vec![
+                WatchPassKind::StaticVerify,
+                WatchPassKind::DstSweep,
+                WatchPassKind::DstCovProbe,
+                WatchPassKind::DstMutantsProbe,
+            ]
+        );
+        opts.exploration_mode = WatchExplorationMode::Continuous;
+        opts.max_passes = WatchMaxPasses::const_new::<2>();
+        let verified_state = CommitExplorationState {
+            next_seed: MAX_SEED_CURSOR + 1,
+            completed_windows: 1,
+            last_cov_reading: Some(r0),
+            static_verified: true,
+            last_event_id: None,
+        };
+        assert_eq!(plan_cycle_passes(&opts, &verified_state), []);
+        opts.max_passes = WatchMaxPasses::const_new::<1>();
+        assert_eq!(plan_cycle_passes(&opts, &verified_state), []);
+
+        let (cont_records, _) = parse_and_replay_signal_log(include_str!(
+            "../fixtures/watch_continuous_signal_log_v1.jsonl"
+        ))
+        .ok()?;
+        let states = rehydrate_commit_states(&cont_records);
+        let oid = GitOid::try_new(OID_A).ok()?;
+        let s = states.get(&oid)?;
+        assert_eq!(s.next_seed, 20);
+        assert_eq!(s.completed_windows, 2);
+        assert!(s.static_verified);
+        assert_eq!(s.last_cov_reading, Some(r0));
+        let reversed: Vec<SignalLogRecord> = cont_records.into_iter().rev().collect();
+        let rev_states = rehydrate_commit_states(&reversed);
+        assert_eq!(rev_states.get(&oid)?.next_seed, 20);
+
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn execute_watch_continuous_empty_idle_plan_skips_pinning() {
+    let checked = (|| -> Option<()> {
+        let dir = fresh_temp_dir("continuous-empty");
+        let scratch = dir.join("scratch");
+        let log_file = dir.join("cont.jsonl");
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(87)?);
+        let interrupt = AtomicBool::new(false);
+
+        let mut opts_empty = make_watch_options(
+            Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
+            Some(SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?),
+        )?;
+        opts_empty.exploration_mode = WatchExplorationMode::Continuous;
+        opts_empty.max_passes = WatchMaxPasses::const_new::<1>();
+        opts_empty.cycle_limit = WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<2>());
+        let mut r_empty = ScriptedWatchRunner::new(Arc::clone(&clock));
+        r_empty.push_ok(&format!("{OID_A}\n"));
+        r_empty.push_worktree_add_ok();
+        r_empty.push_ok("verify ok");
+        r_empty.push_ok("");
+        r_empty.push_ok("");
+        r_empty.push_ok(&format!("{OID_A}\n"));
+        let rep_empty = execute_watch_with_ports(
+            &opts_empty,
+            &mut r_empty,
+            &clock,
+            &temp_id,
+            &drain,
+            &interrupt,
+        )
+        .ok()?;
+        assert_eq!(rep_empty.commits_evaluated, 1);
+        assert_eq!(rep_empty.cycles_executed, 2);
+
+        drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn execute_watch_continuous_probes_detect_plateaus_and_surviving_mutants() {
+    let checked = (|| -> Option<()> {
+        let dir = fresh_temp_dir("continuous-probes");
+        let scratch = dir.join("scratch");
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(88)?);
+        let interrupt = AtomicBool::new(false);
+
+        let log_file2 = dir.join("cont2.jsonl");
+        let mut opts_probes = make_watch_options(
+            Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
+            Some(SignalLogPath::try_new(log_file2.to_string_lossy().into_owned()).ok()?),
+        )?;
+        opts_probes.exploration_mode = WatchExplorationMode::Continuous;
+        opts_probes.max_passes = WatchMaxPasses::const_new::<2>();
+        opts_probes.cov_probe_every = Some(WatchProbeCadence::const_new::<1>());
+        opts_probes.mutants_probe_every = Some(WatchProbeCadence::const_new::<1>());
+        opts_probes.max_window_budget_ms = Some(WatchWindowBudgetMs::const_new::<500>());
+        opts_probes.cycle_limit = WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<4>());
+
+        let mut r_probes = ScriptedWatchRunner::new(Arc::clone(&clock));
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_worktree_add_ok();
+        r_probes.push_ok("verify ok");
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_ok("dst ok");
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_ok("cov unparseable");
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_fail(2, "generic mutant failure");
+        r_probes.push_ok("");
+        r_probes.push_ok("");
+
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_worktree_add_ok();
+        r_probes.push_ok("dst ok");
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_ok("TOTAL 75% 80% 75% (lines: 150/200)\n");
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_step(ScriptedStep::Output {
+            exit: ProcessExit::Exited(ExitCode::new(2)),
+            stdout: "MISSED crates/symbiote-babl/src/lib.rs:5:1: op\n".to_owned(),
+            stderr: String::new(),
+            create_wt_dir: false,
+        });
+        r_probes.push_ok("");
+        r_probes.push_ok("");
+
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_worktree_add_ok();
+        r_probes.push_ok("dst ok");
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_ok("TOTAL 80% 80% 80% (lines: 160/200)\n");
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_ok("all mutants caught");
+        r_probes.push_ok("");
+        r_probes.push_ok("");
+
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_worktree_add_ok();
+        r_probes.push_ok("dst ok");
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_ok("TOTAL 80% 80% 80% (lines: 160/200)\n");
+        r_probes.push_ok(&format!("{OID_A}\n"));
+        r_probes.push_ok("all mutants caught");
+        r_probes.push_ok("");
+        r_probes.push_ok("");
+
+        let rep_probes = execute_watch_with_ports(
+            &opts_probes,
+            &mut r_probes,
+            &clock,
+            &temp_id,
+            &drain,
+            &interrupt,
+        )
+        .ok()?;
+        let exp = rep_probes.exploration.as_ref()?;
+        assert_eq!(exp.seed_windows_executed, 4);
+        assert_eq!(exp.coverage_plateaus_detected, 1);
+        assert_eq!(exp.surviving_mutants_detected, 1);
+
+        drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn execute_watch_enforces_cycle_budget_and_propagates_timeout_log_errors() {
+    let checked = (|| -> Option<()> {
+        let dir = fresh_temp_dir("budget-exhaustion");
+        let scratch = dir.join("scratch");
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(89)?);
+        let interrupt = AtomicBool::new(false);
+
+        let mut opts_budget = make_watch_options(
+            Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
+            Some(SignalLogPath::try_new(dir.join("b.jsonl").to_string_lossy().into_owned()).ok()?),
+        )?;
+        opts_budget.max_window_budget_ms = Some(WatchWindowBudgetMs::const_new::<20>());
+        let mut r_b = ScriptedWatchRunner::new(Arc::clone(&clock));
+        r_b.push_ok(&format!("{OID_A}\n"));
+        r_b.push_worktree_add_ok();
+        r_b.push_ok("verify ok");
+        r_b.push_ok(&format!("{OID_A}\n"));
+        r_b.push_ok("");
+        r_b.push_ok("");
+        let rep_b =
+            execute_watch_with_ports(&opts_budget, &mut r_b, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+        assert_eq!(rep_b.passes[1].outcome, WatchPassOutcome::TimedOut);
+
+        let budget_err_log = dir.join("budget_err.jsonl");
+        let mut opts_budget_err = make_watch_options(
+            Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
+            Some(SignalLogPath::try_new(budget_err_log.to_string_lossy().into_owned()).ok()?),
+        )?;
+        opts_budget_err.max_window_budget_ms = Some(WatchWindowBudgetMs::const_new::<20>());
+        let mut inner_b = ScriptedWatchRunner::new(Arc::clone(&clock));
+        inner_b.push_ok(&format!("{OID_A}\n"));
+        inner_b.push_worktree_add_ok();
+        inner_b.push_ok("verify ok");
+        inner_b.push_ok(&format!("{OID_A}\n"));
+        inner_b.push_ok("");
+        inner_b.push_ok("");
+        let mut swap_runner =
+            SwapToDirRunner { inner: inner_b, swap_path: budget_err_log, swapped: false };
+        assert!(
+            execute_watch_with_ports(
+                &opts_budget_err,
+                &mut swap_runner,
+                &clock,
+                &temp_id,
+                &drain,
+                &interrupt,
             )
             .is_err()
         );

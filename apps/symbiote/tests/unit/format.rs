@@ -1065,9 +1065,11 @@ mod format_cli_error {
 
 mod format_watch_report_tests {
     use super::*;
+    use crate::cli::SeedCount;
     use crate::watch::{
-        GitRefName, SignalLogPath, WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchRepoPath,
-        WatchReport, WatchScratchDir, WatchStopReason,
+        GitRefName, SeedWindow, SignalLogPath, WatchExplorationMode, WatchExplorationSummary,
+        WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchRepoPath, WatchReport,
+        WatchScratchDir, WatchStopReason,
     };
 
     #[test]
@@ -1098,6 +1100,7 @@ mod format_watch_report_tests {
                         outcome: WatchPassOutcome::Passed,
                         elapsed_ms: 120,
                         event_id: Some(symbiote_event_log::EventId::try_new(7, 1).ok()?),
+                        seed_window: None,
                     },
                     WatchPassRecord {
                         commit_oid: oid.clone(),
@@ -1105,8 +1108,10 @@ mod format_watch_report_tests {
                         outcome: WatchPassOutcome::Passed,
                         elapsed_ms: 340,
                         event_id: Some(symbiote_event_log::EventId::try_new(7, 2).ok()?),
+                        seed_window: None,
                     },
                 ],
+                exploration: None,
             };
 
             let json_out = super::super::format_watch_report(&report, OutputFormat::Json);
@@ -1120,10 +1125,24 @@ mod format_watch_report_tests {
             preempted_report.last_completed_commit = None;
             preempted_report.passes[1].outcome = WatchPassOutcome::Preempted;
             preempted_report.passes[1].event_id = None;
+            preempted_report.passes[1].seed_window =
+                SeedWindow::try_new(0, SeedCount::const_new::<10>());
+            preempted_report.exploration = Some(WatchExplorationSummary {
+                mode: WatchExplorationMode::Continuous,
+                seed_windows_executed: 1,
+                coverage_plateaus_detected: 1,
+                surviving_mutants_detected: 1,
+            });
+            let json_cont =
+                super::super::format_watch_report(&preempted_report, OutputFormat::Json);
+            assert!(json_cont.contains("\"exploration\""));
+            assert!(json_cont.contains("\"seed_window\""));
             let text_none =
                 super::super::format_watch_report(&preempted_report, OutputFormat::Text);
             assert!(text_none.contains("last_completed_commit: none"));
             assert!(text_none.contains("event_id=none"));
+            assert!(text_none.contains("exploration: mode=continuous"));
+            assert!(text_none.contains("seed_window=0..10"));
 
             Some(())
         })();
