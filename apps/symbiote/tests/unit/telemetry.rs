@@ -17,8 +17,8 @@ use symbiote_kernel::{
 };
 use symbiote_petri::GuardTag;
 use symbiote_runtime::{
-    BABL_SIGNAL_LOG_FILE_NAME, BablSignalLogError, BoundedResourceKind, FileSignalLog, ManualClock,
-    MonotonicInstant, SoftLimitCrossing, resolve_commit_oid,
+    BABL_SIGNAL_LOG_FILE_NAME, BablSignalLogError, BoundedResourceKind, FileSignalLogStore,
+    ManualClock, MonotonicInstant, SoftLimitCrossing, resolve_commit_oid,
 };
 
 use super::{
@@ -381,7 +381,15 @@ mod run_plan_telemetry_emitter {
         assert_eq!(lazy.signal_log().len(), 1);
         assert!(dir.join(BABL_SIGNAL_LOG_FILE_NAME).is_file());
 
-        // 3. Direct RunPlanTelemetryEmitter::open replays existing signal and continues.
+        // 3. Concurrent writer fails closed with LockHeld until `lazy` drops; then open replays and continues.
+        let contended = RunPlanTelemetryEmitter::open(
+            dir.join(BABL_SIGNAL_LOG_FILE_NAME),
+            oid.clone(),
+            tight_budget(),
+        );
+        assert!(matches!(contended, Err(BablSignalLogError::LockHeld)));
+        drop(lazy);
+
         let reopened = RunPlanTelemetryEmitter::open(
             dir.join(BABL_SIGNAL_LOG_FILE_NAME),
             oid.clone(),
@@ -413,9 +421,9 @@ mod run_plan_telemetry_emitter {
         assert!(matches!(bad_lazy.last_persist_error(), Some(BablSignalLogError::Io { .. })));
         assert_eq!(bad_lazy.signal_log().len(), 1);
 
-        // 5. Capacity-1 durable FileSignalLog captures CausalAdmission on 2nd event.
+        // 5. Capacity-1 durable FileSignalLogStore captures CausalAdmission on 2nd event.
         let cap_path = dir.join("cap1.jsonl");
-        if let Ok(flog) = FileSignalLog::open_with_capacity(
+        if let Ok(flog) = FileSignalLogStore::open_with_capacity(
             &cap_path,
             EventCapacity::const_new::<1>(),
             EventCapacity::const_new::<1>(),
@@ -489,7 +497,7 @@ mod soft_limit_wiring {
             &mut exec_buf,
         );
         assert_ne!(exec_buf.len(), 0);
-        let replayed = FileSignalLog::load_readonly(exec_dir.join(BABL_SIGNAL_LOG_FILE_NAME));
+        let replayed = FileSignalLogStore::load_readonly(exec_dir.join(BABL_SIGNAL_LOG_FILE_NAME));
         assert!(replayed.is_ok());
         if let Ok(log) = replayed {
             assert_eq!(log.len(), 1);

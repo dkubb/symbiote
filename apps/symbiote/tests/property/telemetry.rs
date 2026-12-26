@@ -15,8 +15,8 @@ use symbiote_kernel::{
 };
 use symbiote_petri::GuardTag;
 use symbiote_runtime::{
-    BABL_SIGNAL_LOG_FILE_NAME, BablSignalLogError, BoundedResourceKind, FileSignalLog, ManualClock,
-    MonotonicInstant, SoftLimitCrossing, resolve_commit_oid,
+    BABL_SIGNAL_LOG_FILE_NAME, BablSignalLogError, BoundedResourceKind, FileSignalLogStore,
+    ManualClock, MonotonicInstant, SoftLimitCrossing, resolve_commit_oid,
 };
 
 use super::{
@@ -311,6 +311,14 @@ mod telemetry {
                 None,
             );
             prop_assert_eq!(lazy.signal_log().len(), 1);
+            let contended = RunPlanTelemetryEmitter::open(
+                dir.join(BABL_SIGNAL_LOG_FILE_NAME),
+                oid.clone(),
+                budget,
+            );
+            let lock_held = matches!(contended, Err(BablSignalLogError::LockHeld));
+            prop_assert!(lock_held);
+            drop(lazy);
             let opened =
                 RunPlanTelemetryEmitter::open(dir.join(BABL_SIGNAL_LOG_FILE_NAME), oid.clone(), budget);
             prop_assert!(opened.is_ok());
@@ -329,7 +337,7 @@ mod telemetry {
                 matches!(bad_lazy.last_persist_error(), Some(BablSignalLogError::Io { .. }));
             prop_assert!(bad_lazy_io);
 
-            if let Ok(flog) = FileSignalLog::open_with_capacity(
+            if let Ok(flog) = FileSignalLogStore::open_with_capacity(
                 dir.join("cap1.jsonl"),
                 EventCapacity::const_new::<1>(),
                 EventCapacity::const_new::<1>(),

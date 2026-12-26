@@ -31,7 +31,7 @@ workflow nets on demand to accomplish a goal.
 - **Sans-I/O core and DST seams:** Tiers 0, 1, and 2 (`symbiote-plan` and
     the core `Coordinator` in `symbiote-runtime`) keep state transitions pure
     and clock-free. All external effects enter through injectable `Port` traits
-    tracked in `PUBLIC_TRAIT_MANIFEST` (19 `Port` traits and 5 `DomainTrait`
+    tracked in `PUBLIC_TRAIT_MANIFEST` (20 `Port` traits and 5 `DomainTrait`
     abstractions across `scheduler`, `runtime`, `adapter-cli`, and
     `adapter-llm`), making single-threaded Deterministic Simulation Testing
     (DST) first-class.
@@ -228,10 +228,11 @@ exceptions:
     `tick`), bounded `ProducerDescriptor` provenance records (`ProviderName`,
     canonical `ModelName`, `instruction_digest`, optional `ProducerPatternRef`),
     optional `serde`-gated durable on-disk stores (`FileEventLogStore`,
-    `FileContextLog`, `FileArtifactStore`, `SessionPersistence`), and nine
-    injectable effect ports (`EventLogStore`, `ContextStoreSink`, `WorkerPort`,
-    `RuntimeEnv`, `ClockPort`, `DrainWaitPort`, `TempIdPort`, `ArtifactStore`,
-    and `SoftLimitObserver`, plus re-exported `PatternCatalog` from
+    `FileContextLog`, `FileArtifactStore`, `FileSignalLogStore`,
+    `SessionPersistence`), and ten injectable effect ports (`EventLogStore`,
+    `ContextStoreSink`, `WorkerPort`, `RuntimeEnv`, `ClockPort`,
+    `DrainWaitPort`, `TempIdPort`, `ArtifactStore`, `SoftLimitObserver`, and
+    `SignalLogStore`, plus re-exported `PatternCatalog` from
     `symbiote-atlas`). `Coordinator` persists canonical
     `ProducerDescriptor` payloads through `ArtifactStore` before admitting
     `Fact::JobSubmitted` with `producer_descriptor_id`, and `apps/symbiote`
@@ -316,6 +317,7 @@ against both `crates/symbiote-sim/src/` (`check_port_parity`) and this table
 | `symbiote-runtime` | `DrainWaitPort` | `Port` | Injectable deterministic wait seam for blocked-poll, worker-draining, and orphan-cleanup loops. |
 | `symbiote-runtime` | `EventLogStore` | `Port` | Durable persistence boundary for `Accepted` facts, rejected `EventId`s, and snapshots. |
 | `symbiote-runtime` | `RuntimeEnv` | `Port` | Injectable ID/salt allocator and diagnostic environment boundary for `Coordinator`. |
+| `symbiote-runtime` | `SignalLogStore` | `Port` | Single-writer append-only causal `SignalEvent` persistence boundary with exclusive locking, atomic rollback, and torn-tail recovery. |
 | `symbiote-runtime` | `SoftLimitObserver` | `Port` | Injectable telemetry observer recording `1x` expected worst-case crossings ahead of `2x` bounded Tier 0 ceilings. |
 | `symbiote-runtime` | `TempIdPort` | `Port` | Injectable temporary directory, owner ID, sequence, and nonce allocator for deterministic temp naming. |
 | `symbiote-runtime` | `WorkerPort` | `Port` | Provider dispatch, cancellation, ownership-query, and report-polling boundary. |

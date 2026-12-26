@@ -207,3 +207,30 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Then unratified rules and protected base branches fail closed without modifying the repository, plan file, or signal log
       And ratified QueuePlanTask runs the plan tracker and ratified DraftBranch runs the configured AutofixToolKind in an isolated draft worktree without mutating main
       And versioned JSON output carries format_version 1 matching the checked-in V1 burn-down golden fixture
+
+  Rule: SignalLogStore recovers cleanly from uncommitted torn trailing writes on reopen
+
+    @BABL-23 @DST
+    Scenario: SignalLogStore ignores and truncates uncommitted torn trailing writes without losing committed signals
+      Given a causal signal log containing committed Observed SignalEvents followed by an incomplete trailing line without a newline
+      When read-only replay inspects the log and a single-writer SignalLogStore reopens and appends a subsequent SignalEvent
+      Then read-only inspection ignores the incomplete tail and reports torn tail recovery while preserving every committed SignalEvent
+      And reopening truncates the incomplete tail durably so subsequent appends continue sequence numbers and causal depth cleanly
+
+  Rule: SignalLogStore refuses failed writes without mutating committed state and poisons on rollback failure
+
+    @BABL-24 @DST
+    Scenario: SignalLogStore preserves committed causal state on transient write failure and fails closed if rollback fails
+      Given a single-writer SignalLogStore with committed Observed SignalEvents under seeded write and rollback fault injection
+      When an append fails transiently with clean rollback and later another append fails with a failed rollback
+      Then transient write failure returns an error without mutating the committed causal log or advancing sequence numbers so retry succeeds
+      And rollback failure poisons the store so every subsequent append fails closed while preserving all previously committed signals
+
+  Rule: SignalLogStore enforces exclusive single-writer access against concurrent writers
+
+    @BABL-25 @DST
+    Scenario: Concurrent SignalLogStore writer attempts fail closed while an active writer holds the exclusive lock
+      Given an active single-writer SignalLogStore holding exclusive write access over a causal signal log
+      When a second concurrent writer attempts to open or append to the same signal log before the active writer releases the lock
+      Then the concurrent writer fails closed with lock contention without mutating committed signals or corrupting causal sequence heads
+      And once the active writer releases the exclusive lock a subsequent writer opens and appends monotonically

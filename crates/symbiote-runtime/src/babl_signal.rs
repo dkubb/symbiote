@@ -1,12 +1,12 @@
 //! Causal `symbiote-babl` `Observed` signal emission, subgraph binding,
-//! [`EventLogSoftLimitObserver`], and durable append-only JSONL persistence.
+//! injectable [`SignalLogStore`] port, [`EventLogSoftLimitObserver`], and
+//! durable single-writer append-only JSONL persistence.
 
-#[cfg(feature = "serde")]
 use std::collections::BTreeMap;
 #[cfg(feature = "serde")]
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 #[cfg(feature = "serde")]
-use std::io::Read as _;
+use std::io;
 #[cfg(feature = "serde")]
 use std::path::{Path, PathBuf};
 
@@ -15,10 +15,11 @@ use symbiote_babl::{
     GitOid, LinkedTags, ObservationPayload, PreventionLayer, RequirementTag, SignalBody,
     SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
-use symbiote_event_log::EventId;
 #[cfg(feature = "serde")]
-use symbiote_event_log::{Accepted, CausalDepth, EventCapacity};
+use symbiote_event_log::CausalDepth;
+use symbiote_event_log::{Accepted, EventCapacity, EventId};
 
+use crate::domain::LogTailHealth;
 use crate::soft_limit::{
     BoundedResourceKind, RecordingSoftLimitObserver, SoftLimitCrossing, SoftLimitObserver,
 };
@@ -121,8 +122,7 @@ pub fn build_soft_limit_signal_event(
     })
 }
 
-/// Fail-closed error returned when persisting or replaying a `babl-f` JSONL signal log.
-#[cfg(feature = "serde")]
+/// Fail-closed error returned when persisting or replaying a `babl-f` causal signal log.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BablSignalLogError {
     /// A JSONL line exceeded the bounded line-byte ceiling.
@@ -159,14 +159,167 @@ pub enum BablSignalLogError {
         /// View-independent depth computed during replay.
         computed: u16,
     },
-    /// Filesystem I/O failed while opening, reading, appending, or syncing the JSONL log.
+    /// Another active writer currently holds the exclusive single-writer lock.
+    #[error("exclusive babl signal log lock is held by another writer")]
+    LockHeld,
+    /// Store was poisoned after an append and its rollback truncation both failed.
+    #[error("babl signal log store is poisoned after failed write rollback")]
+    Poisoned,
+    /// Filesystem or simulated persistence I/O failed while opening, reading, appending, or syncing.
     #[error("babl signal log I/O error ({op}): {detail}")]
     Io {
         /// Operation that failed.
         op: &'static str,
-        /// Underlying OS error text.
+        /// Underlying OS or simulated error text.
         detail: String,
     },
+}
+
+type ProducerHeads = BTreeMap<u16, (u64, EventId)>;
+
+/// Validate and allocate the next monotonic [`EventId`] for `producer` against
+/// a signal log of `current_len` events and `next_seq` sequence head.
+///
+/// # Errors
+///
+/// Returns [`BablSignalLogError::CausalAdmission`] when `producer` is zero or
+/// `next_seq` violates [`EventId`] bounds.
+pub fn allocate_next_signal_id(
+    current_len: usize,
+    next_seq: u64,
+    producer: u16,
+) -> Result<EventId, BablSignalLogError> {
+    EventId::try_new(producer, next_seq).map_err(|err| BablSignalLogError::CausalAdmission {
+        line: current_len + 1,
+        detail: format!("{err:?}"),
+    })
+}
+
+/// Injectable durable persistence boundary for append-only `symbiote-babl`
+/// causal [`SignalEvent`] logs.
+///
+/// Implementations enforce single-writer exclusive access, monotonic
+/// per-producer `EventId` sequencing, causal admission through [`SignalLog`],
+/// atomic append-and-sync durability (or rollback/poisoning on failure), and
+/// deterministic torn-tail recovery on reopen.
+pub trait SignalLogStore: core::fmt::Debug {
+    /// Borrow the validated in-memory causal [`SignalLog`] mirror.
+    fn signal_log(&self) -> &SignalLog;
+
+    /// Return the next monotonic `LocalSeq` that will be allocated for `producer`.
+    fn next_seq_for(&self, producer: u16) -> u64;
+
+    /// Return the most recent admitted [`EventId`] for `producer`, if any.
+    fn last_event_for(&self, producer: u16) -> Option<EventId>;
+
+    /// Return the [`LogTailHealth`] observed when the store was opened or recovered.
+    fn tail_health(&self) -> LogTailHealth;
+
+    /// Admit `(id, event)` into the causal [`SignalLog`] and persist it durably.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BablSignalLogError`] on causal refusal, lock contention,
+    /// poisoned-store refusal, or persistence I/O failure without mutating
+    /// [`Self::signal_log`] when persistence fails.
+    fn append_event(
+        &mut self,
+        id: EventId,
+        event: SignalEvent,
+    ) -> Result<Accepted<SignalEvent>, BablSignalLogError>;
+
+    /// Allocate the next monotonic [`EventId`] for `producer` and durably persist `event`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BablSignalLogError`] if `producer` is zero, causal admission
+    /// fails, or persistence fails.
+    fn append_next(
+        &mut self,
+        producer: u16,
+        event: SignalEvent,
+    ) -> Result<Accepted<SignalEvent>, BablSignalLogError>;
+}
+
+/// Pure deterministic in-memory [`SignalLogStore`] with zero filesystem I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InMemorySignalLogStore {
+    log: SignalLog,
+    producer_heads: ProducerHeads,
+    tail_health: LogTailHealth,
+}
+
+impl Default for InMemorySignalLogStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InMemorySignalLogStore {
+    /// Construct an empty [`InMemorySignalLogStore`] with default capacities.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_log(SignalLog::with_defaults())
+    }
+
+    /// Construct an empty [`InMemorySignalLogStore`] with explicit [`EventCapacity`] limits.
+    #[must_use]
+    pub fn with_capacity(max_events: EventCapacity, max_rejected: EventCapacity) -> Self {
+        Self::with_log(SignalLog::new(max_events, max_rejected))
+    }
+
+    /// Wrap an existing validated [`SignalLog`], deriving per-producer sequence heads.
+    #[must_use]
+    pub fn with_log(log: SignalLog) -> Self {
+        let mut producer_heads = ProducerHeads::new();
+        for accepted in log.accepted() {
+            let id = accepted.id();
+            let _ = producer_heads.insert(*id.producer(), (*id.seq(), id));
+        }
+        Self { log, producer_heads, tail_health: LogTailHealth::Clean }
+    }
+}
+
+impl SignalLogStore for InMemorySignalLogStore {
+    fn signal_log(&self) -> &SignalLog {
+        &self.log
+    }
+
+    fn next_seq_for(&self, producer: u16) -> u64 {
+        self.producer_heads.get(&producer).map_or(1, |(seq, _)| seq.saturating_add(1))
+    }
+
+    fn last_event_for(&self, producer: u16) -> Option<EventId> {
+        self.producer_heads.get(&producer).map(|(_, id)| *id)
+    }
+
+    fn tail_health(&self) -> LogTailHealth {
+        self.tail_health
+    }
+
+    fn append_event(
+        &mut self,
+        id: EventId,
+        event: SignalEvent,
+    ) -> Result<Accepted<SignalEvent>, BablSignalLogError> {
+        let line_no = self.log.len() + 1;
+        let accepted = self.log.admit(id, event).map_err(|err| {
+            BablSignalLogError::CausalAdmission { line: line_no, detail: format!("{err:?}") }
+        })?;
+        let admitted_id = accepted.id();
+        let _ =
+            self.producer_heads.insert(*admitted_id.producer(), (*admitted_id.seq(), admitted_id));
+        Ok(accepted)
+    }
+
+    fn append_next(
+        &mut self,
+        producer: u16,
+        event: SignalEvent,
+    ) -> Result<Accepted<SignalEvent>, BablSignalLogError> {
+        allocate_next_signal_id(self.log.len(), self.next_seq_for(producer), producer)
+            .and_then(|id| self.append_event(id, event))
+    }
 }
 
 /// Explicit `format_version: 1` JSONL line wrapping one admitted causal [`SignalEvent`].
@@ -279,7 +432,34 @@ pub fn decode_babl_signal_log(content: &str) -> Result<SignalLog, BablSignalLogE
 }
 
 #[cfg(feature = "serde")]
-type ProducerHeads = BTreeMap<u16, (u64, EventId)>;
+fn replay_complete_signal_line(
+    raw_line: &str,
+    line_no: usize,
+    max_line_bytes: usize,
+    log: &mut SignalLog,
+    heads: &mut ProducerHeads,
+) -> Result<(), BablSignalLogError> {
+    if raw_line.trim().is_empty() {
+        return Ok(());
+    }
+    if raw_line.len() > max_line_bytes {
+        return Err(BablSignalLogError::LineTooLong { line: line_no, max: max_line_bytes });
+    }
+    let record = decode_babl_signal_record(raw_line, line_no)?;
+    let accepted = log.admit(record.event_id(), record.event().clone()).map_err(|err| {
+        BablSignalLogError::CausalAdmission { line: line_no, detail: format!("{err:?}") }
+    })?;
+    if accepted.depth() != record.depth() {
+        return Err(BablSignalLogError::DepthMismatch {
+            line: line_no,
+            recorded: record.depth().as_u16(),
+            computed: accepted.depth().as_u16(),
+        });
+    }
+    let id = accepted.id();
+    let _ = heads.insert(*id.producer(), (*id.seq(), id));
+    Ok(())
+}
 
 /// Replay a `babl-f` JSONL string into a validated [`SignalLog`] with explicit
 /// line-byte and [`EventCapacity`] bounds, returning the latest `(seq, EventId)`
@@ -299,33 +479,60 @@ pub fn decode_babl_signal_log_with_limits(
     let mut log = SignalLog::new(max_events, max_rejected);
     let mut heads: ProducerHeads = BTreeMap::new();
     for (idx, raw_line) in content.lines().enumerate() {
-        let line_no = idx + 1;
-        if raw_line.trim().is_empty() {
-            continue;
-        }
-        if raw_line.len() > max_line_bytes {
-            return Err(BablSignalLogError::LineTooLong { line: line_no, max: max_line_bytes });
-        }
-        let record = decode_babl_signal_record(raw_line, line_no)?;
-        let accepted = log.admit(record.event_id(), record.event().clone()).map_err(|err| {
-            BablSignalLogError::CausalAdmission { line: line_no, detail: format!("{err:?}") }
-        })?;
-        if accepted.depth() != record.depth() {
-            return Err(BablSignalLogError::DepthMismatch {
-                line: line_no,
-                recorded: record.depth().as_u16(),
-                computed: accepted.depth().as_u16(),
-            });
-        }
-        let id = accepted.id();
-        let _ = heads.insert(*id.producer(), (*id.seq(), id));
+        replay_complete_signal_line(raw_line, idx + 1, max_line_bytes, &mut log, &mut heads)?;
     }
     Ok((log, heads))
 }
 
 #[cfg(feature = "serde")]
-fn io_signal_err(op: &'static str, err: &std::io::Error) -> BablSignalLogError {
+struct ReplayedSignalBytes {
+    log: SignalLog,
+    heads: ProducerHeads,
+    committed_len: u64,
+    tail_health: LogTailHealth,
+}
+
+#[cfg(feature = "serde")]
+fn decode_babl_signal_log_bytes_with_limits(
+    bytes: &[u8],
+    max_line_bytes: usize,
+    max_events: EventCapacity,
+    max_rejected: EventCapacity,
+) -> Result<ReplayedSignalBytes, BablSignalLogError> {
+    let mut log = SignalLog::new(max_events, max_rejected);
+    let mut heads: ProducerHeads = BTreeMap::new();
+    let mut offset = 0usize;
+    let mut line_no = 0usize;
+
+    while let Some(rel_nl) = bytes[offset..].iter().position(|&b| b == b'\n') {
+        line_no += 1;
+        let line_end = offset + rel_nl;
+        let line_bytes =
+            bytes[offset..line_end].strip_suffix(b"\r").unwrap_or(&bytes[offset..line_end]);
+        let raw_line = core::str::from_utf8(line_bytes).map_err(|err| {
+            BablSignalLogError::InvalidLine { line: line_no, detail: err.to_string() }
+        })?;
+        replay_complete_signal_line(raw_line, line_no, max_line_bytes, &mut log, &mut heads)?;
+        offset = line_end + 1;
+    }
+
+    let committed_len = u64::try_from(offset).unwrap_or(u64::MAX);
+    let tail_health =
+        if offset < bytes.len() { LogTailHealth::TornTrailingLine } else { LogTailHealth::Clean };
+    Ok(ReplayedSignalBytes { log, heads, committed_len, tail_health })
+}
+
+#[cfg(feature = "serde")]
+fn io_signal_err(op: &'static str, err: &io::Error) -> BablSignalLogError {
     BablSignalLogError::Io { op, detail: err.to_string() }
+}
+
+#[cfg(feature = "serde")]
+fn map_signal_try_lock_error(err: TryLockError) -> BablSignalLogError {
+    match err {
+        TryLockError::WouldBlock => BablSignalLogError::LockHeld,
+        TryLockError::Error(io_err) => io_signal_err("lock", &io_err),
+    }
 }
 
 #[cfg(feature = "serde")]
@@ -340,44 +547,111 @@ fn ensure_signal_parent_dir(path: &Path) -> Result<(), BablSignalLogError> {
 }
 
 #[cfg(feature = "serde")]
+fn map_sync_err(res: io::Result<()>) -> Result<(), BablSignalLogError> {
+    res.map_err(|err| io_signal_err("sync", &err))
+}
+
+#[cfg(feature = "serde")]
+fn sync_signal_file(file: &File) -> Result<(), BablSignalLogError> {
+    map_sync_err(crate::sync_probe::sync_data(file))
+}
+
+#[cfg(feature = "serde")]
+fn decode_babl_signal_reader_with_limits(
+    reader: &mut dyn io::Read,
+    max_line_bytes: usize,
+    max_events: EventCapacity,
+    max_rejected: EventCapacity,
+) -> Result<ReplayedSignalBytes, BablSignalLogError> {
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).map_err(|err| io_signal_err("read", &err))?;
+    decode_babl_signal_log_bytes_with_limits(&bytes, max_line_bytes, max_events, max_rejected)
+}
+
+#[cfg(feature = "serde")]
+fn truncate_signal_tail(file: &mut File, committed_len: u64) -> Result<(), BablSignalLogError> {
+    crate::sync_probe::truncate_and_sync_file(file, committed_len)
+        .map(|_| ())
+        .map_err(|err| io_signal_err("truncate", &err))
+}
+
+#[cfg(feature = "serde")]
 fn append_bytes_and_sync(file: &mut File, bytes: &[u8]) -> Result<(), BablSignalLogError> {
     crate::sync_probe::write_and_sync_file(file, bytes)
         .map(|_| ())
         .map_err(|err| io_signal_err("write", &err))
 }
 
-/// Durable append-only `babl-f` JSONL causal signal log backed by a local file.
-///
-/// Every persisted line carries explicit `format_version: 1` (`BablFormatVersion::V1`),
-/// causal `EventId`, view-independent `CausalDepth`, and validated [`SignalEvent`].
 #[cfg(feature = "serde")]
 #[derive(Debug)]
-pub struct FileSignalLog {
+struct SignalFileLock(File);
+
+#[cfg(feature = "serde")]
+impl SignalFileLock {
+    fn lock_exclusive(file: File) -> Result<Self, BablSignalLogError> {
+        file.try_lock().map_err(map_signal_try_lock_error).map(|()| Self(file))
+    }
+
+    const fn as_file(&self) -> &File {
+        &self.0
+    }
+
+    const fn as_file_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Drop for SignalFileLock {
+    fn drop(&mut self) {
+        drop(self.0.unlock());
+    }
+}
+
+/// Durable single-writer append-only `babl-f` JSONL [`SignalLogStore`] backed by a local file.
+///
+/// Holds an exclusive OS file lock for its lifetime so concurrent writers fail
+/// closed with [`BablSignalLogError::LockHeld`]. Every persisted line carries
+/// explicit `format_version: 1` (`BablFormatVersion::V1`), causal `EventId`,
+/// view-independent `CausalDepth`, and validated [`SignalEvent`]. Reopening
+/// truncates and syncs any uncommitted trailing line without `\n`, and a failed
+/// append rolls back to the last durable length (poisoning the store if rollback
+/// itself fails).
+#[cfg(feature = "serde")]
+#[derive(Debug)]
+pub struct FileSignalLogStore {
     path: PathBuf,
-    file: File,
+    file: SignalFileLock,
+    committed_len: u64,
+    tail_health: LogTailHealth,
+    poisoned: bool,
     log: SignalLog,
     producer_heads: ProducerHeads,
 }
 
 #[cfg(feature = "serde")]
-impl FileSignalLog {
-    /// Open or create a durable [`FileSignalLog`] at `path`, replaying and validating
-    /// any existing JSONL lines fail-closed.
+type SignalWriteOp<'a> = &'a mut dyn FnMut(&mut File, &[u8]) -> Result<(), BablSignalLogError>;
+
+#[cfg(feature = "serde")]
+impl FileSignalLogStore {
+    /// Open or create a durable [`FileSignalLogStore`] at `path`, acquiring an
+    /// exclusive single-writer OS lock, syncing pre-existing bytes, replaying
+    /// complete lines fail-closed, and truncating any incomplete torn tail.
     ///
     /// # Errors
     ///
-    /// Returns [`BablSignalLogError`] if directory setup, file open/read, or
-    /// existing log replay fails.
+    /// Returns [`BablSignalLogError`] if directory setup, file open/lock/sync/read,
+    /// existing log replay, or torn-tail truncation fails.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, BablSignalLogError> {
         Self::open_path_with_capacity(path.as_ref(), EventCapacity::MAX, EventCapacity::MAX)
     }
 
-    /// Open or create a durable [`FileSignalLog`] with explicit [`EventCapacity`] limits.
+    /// Open or create a durable [`FileSignalLogStore`] with explicit [`EventCapacity`] limits.
     ///
     /// # Errors
     ///
-    /// Returns [`BablSignalLogError`] if directory setup, file open/read, or
-    /// existing log replay fails.
+    /// Returns [`BablSignalLogError`] if directory setup, file open/lock/sync/read,
+    /// existing log replay, or torn-tail truncation fails.
     pub fn open_with_capacity(
         path: impl AsRef<Path>,
         max_events: EventCapacity,
@@ -391,135 +665,201 @@ impl FileSignalLog {
         max_events: EventCapacity,
         max_rejected: EventCapacity,
     ) -> Result<Self, BablSignalLogError> {
+        Self::open_path_with_ops(
+            path,
+            max_events,
+            max_rejected,
+            &mut sync_signal_file,
+            &mut truncate_signal_tail,
+        )
+    }
+
+    fn open_path_with_ops(
+        path: &Path,
+        max_events: EventCapacity,
+        max_rejected: EventCapacity,
+        sync_op: &mut dyn FnMut(&File) -> Result<(), BablSignalLogError>,
+        truncate_op: &mut dyn FnMut(&mut File, u64) -> Result<(), BablSignalLogError>,
+    ) -> Result<Self, BablSignalLogError> {
         let path = path.to_path_buf();
         ensure_signal_parent_dir(&path)?;
-        let mut file = OpenOptions::new()
+        let raw_file = OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
             .open(&path)
             .map_err(|err| io_signal_err("open", &err))?;
-        let mut content = String::new();
-        file.read_to_string(&mut content).map_err(|err| io_signal_err("read", &err))?;
-        let (log, producer_heads) = decode_babl_signal_log_with_limits(
-            &content,
+        let mut locked = SignalFileLock::lock_exclusive(raw_file)?;
+        sync_op(locked.as_file())?;
+        let replayed = decode_babl_signal_reader_with_limits(
+            locked.as_file_mut(),
             MAX_BABL_SIGNAL_LINE_BYTES,
             max_events,
             max_rejected,
         )?;
-        Ok(Self { path, file, log, producer_heads })
+        if replayed.tail_health.is_torn() {
+            truncate_op(locked.as_file_mut(), replayed.committed_len)?;
+        }
+        Ok(Self {
+            path,
+            file: locked,
+            committed_len: replayed.committed_len,
+            tail_health: replayed.tail_health,
+            poisoned: false,
+            log: replayed.log,
+            producer_heads: replayed.heads,
+        })
     }
 
-    /// Replay an existing `babl-f` JSONL signal log strictly read-only.
+    /// Replay an existing `babl-f` JSONL signal log strictly read-only without
+    /// acquiring the writer lock, ignoring any uncommitted trailing partial line.
     ///
     /// # Errors
     ///
-    /// Returns [`BablSignalLogError`] if reading or replaying `path` fails.
+    /// Returns [`BablSignalLogError`] if reading or replaying complete lines fails.
     pub fn load_readonly(path: impl AsRef<Path>) -> Result<SignalLog, BablSignalLogError> {
-        Self::load_readonly_path(path.as_ref())
+        Self::load_readonly_with_health(path).map(|(log, _)| log)
     }
 
-    fn load_readonly_path(path: &Path) -> Result<SignalLog, BablSignalLogError> {
-        let content = fs::read_to_string(path).map_err(|err| io_signal_err("read", &err))?;
-        decode_babl_signal_log(&content)
-    }
-
-    /// Admit `(id, event)` into the causal [`SignalLog`] and append its JSONL line durably.
+    /// Replay an existing `babl-f` JSONL signal log strictly read-only without
+    /// acquiring the writer lock, returning both the validated [`SignalLog`] and
+    /// observed [`LogTailHealth`].
     ///
     /// # Errors
     ///
-    /// Returns [`BablSignalLogError::CausalAdmission`] if admission fails before
-    /// any bytes are written, or [`BablSignalLogError::Io`] if writing or syncing fails.
-    pub fn append_event(
-        &mut self,
-        id: EventId,
-        event: SignalEvent,
-    ) -> Result<Accepted<SignalEvent>, BablSignalLogError> {
-        let line_no = self.log.len() + 1;
-        let accepted = self.log.admit(id, event).map_err(|err| {
-            BablSignalLogError::CausalAdmission { line: line_no, detail: format!("{err:?}") }
-        })?;
-        let mut line = encode_babl_signal_record(&accepted);
-        line.push('\n');
-        append_bytes_and_sync(&mut self.file, line.as_bytes())?;
-        let admitted_id = accepted.id();
-        let _ =
-            self.producer_heads.insert(*admitted_id.producer(), (*admitted_id.seq(), admitted_id));
-        Ok(accepted)
+    /// Returns [`BablSignalLogError`] if reading or replaying complete lines fails.
+    pub fn load_readonly_with_health(
+        path: impl AsRef<Path>,
+    ) -> Result<(SignalLog, LogTailHealth), BablSignalLogError> {
+        Self::load_readonly_path_with_health(path.as_ref())
     }
 
-    /// Allocate the next monotonic [`EventId`] for `producer` and durably append `event`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BablSignalLogError`] if `producer` is zero, causal admission fails,
-    /// or writing/syncing fails.
-    pub fn append_next(
-        &mut self,
-        producer: u16,
-        event: SignalEvent,
-    ) -> Result<Accepted<SignalEvent>, BablSignalLogError> {
-        let next_seq = self.next_seq_for(producer);
-        let id = EventId::try_new(producer, next_seq).map_err(|err| {
-            BablSignalLogError::CausalAdmission {
-                line: self.log.len() + 1,
-                detail: format!("{err:?}"),
-            }
-        })?;
-        self.append_event(id, event)
+    fn load_readonly_path_with_health(
+        path: &Path,
+    ) -> Result<(SignalLog, LogTailHealth), BablSignalLogError> {
+        let bytes = fs::read(path).map_err(|err| io_signal_err("read", &err))?;
+        decode_babl_signal_log_bytes_with_limits(
+            &bytes,
+            MAX_BABL_SIGNAL_LINE_BYTES,
+            EventCapacity::MAX,
+            EventCapacity::MAX,
+        )
+        .map(|replayed| (replayed.log, replayed.tail_health))
     }
 
-    /// Return the next monotonic `LocalSeq` number that will be allocated for `producer`.
-    #[must_use]
-    pub fn next_seq_for(&self, producer: u16) -> u64 {
-        self.producer_heads.get(&producer).map_or(1, |(seq, _)| seq.saturating_add(1))
-    }
-
-    /// Return the most recent admitted [`EventId`] for `producer`, if any.
-    #[must_use]
-    pub fn last_event_for(&self, producer: u16) -> Option<EventId> {
-        self.producer_heads.get(&producer).map(|(_, id)| *id)
-    }
-
-    /// Borrow the validated in-memory causal [`SignalLog`] mirror.
-    #[must_use]
-    pub const fn signal_log(&self) -> &SignalLog {
-        &self.log
-    }
-
-    /// Return the filesystem path backing this [`FileSignalLog`].
+    /// Return the filesystem path backing this [`FileSignalLogStore`].
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// Return `true` when a failed write rollback poisoned this store against further mutations.
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    fn append_event_with_write_op(
+        &mut self,
+        id: EventId,
+        event: SignalEvent,
+        write_op: SignalWriteOp<'_>,
+    ) -> Result<Accepted<SignalEvent>, BablSignalLogError> {
+        if self.poisoned {
+            return Err(BablSignalLogError::Poisoned);
+        }
+        let line_no = self.log.len() + 1;
+        let mut candidate = self.log.clone();
+        let accepted = candidate.admit(id, event).map_err(|err| {
+            BablSignalLogError::CausalAdmission { line: line_no, detail: format!("{err:?}") }
+        })?;
+        let mut line = encode_babl_signal_record(&accepted);
+        line.push('\n');
+        let write_result = write_op(self.file.as_file_mut(), line.as_bytes());
+        match write_result {
+            Ok(()) => {
+                let line_len = u64::try_from(line.len()).unwrap_or(u64::MAX);
+                self.committed_len = self.committed_len.saturating_add(line_len);
+                let admitted_id = accepted.id();
+                let _ = self
+                    .producer_heads
+                    .insert(*admitted_id.producer(), (*admitted_id.seq(), admitted_id));
+                self.log = candidate;
+                Ok(accepted)
+            }
+            Err(write_err) => {
+                if truncate_signal_tail(self.file.as_file_mut(), self.committed_len).is_ok() {
+                    Err(write_err)
+                } else {
+                    self.poisoned = true;
+                    Err(BablSignalLogError::Poisoned)
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     fn replace_file(&mut self, file: File) {
-        self.file = file;
+        self.file = SignalFileLock(file);
+    }
+
+    #[cfg(test)]
+    fn append_event_by(
+        &mut self,
+        id: EventId,
+        event: SignalEvent,
+        mut write_op: impl FnMut(&mut File, &[u8]) -> Result<(), BablSignalLogError>,
+    ) -> Result<Accepted<SignalEvent>, BablSignalLogError> {
+        self.append_event_with_write_op(id, event, &mut write_op)
     }
 }
 
-#[derive(Debug)]
-enum SoftLimitSignalSink {
-    InMemory {
-        log: SignalLog,
-        next_seq: u64,
-        last_event_id: Option<EventId>,
-    },
-    #[cfg(feature = "serde")]
-    Durable(FileSignalLog),
+#[cfg(feature = "serde")]
+impl SignalLogStore for FileSignalLogStore {
+    fn signal_log(&self) -> &SignalLog {
+        &self.log
+    }
+
+    fn next_seq_for(&self, producer: u16) -> u64 {
+        self.producer_heads.get(&producer).map_or(1, |(seq, _)| seq.saturating_add(1))
+    }
+
+    fn last_event_for(&self, producer: u16) -> Option<EventId> {
+        self.producer_heads.get(&producer).map(|(_, id)| *id)
+    }
+
+    fn tail_health(&self) -> LogTailHealth {
+        self.tail_health
+    }
+
+    fn append_event(
+        &mut self,
+        id: EventId,
+        event: SignalEvent,
+    ) -> Result<Accepted<SignalEvent>, BablSignalLogError> {
+        self.append_event_with_write_op(id, event, &mut append_bytes_and_sync)
+    }
+
+    fn append_next(
+        &mut self,
+        producer: u16,
+        event: SignalEvent,
+    ) -> Result<Accepted<SignalEvent>, BablSignalLogError> {
+        allocate_next_signal_id(self.log.len(), self.next_seq_for(producer), producer)
+            .and_then(|id| self.append_event(id, event))
+    }
 }
 
-/// Durable or in-memory [`SoftLimitObserver`] recording `1x` [`SoftLimitCrossing`]
+/// Injectable [`SoftLimitObserver`] recording `1x` [`SoftLimitCrossing`]
 /// events as `ClaimStatus::Observed`, `SignalSource::SoftLimit` [`SignalEvent`]s
-/// bound to their owning [`AffectedCrates`] and [`LinkedTags`] subgraph.
+/// bound to their owning [`AffectedCrates`] and [`LinkedTags`] subgraph through
+/// any [`SignalLogStore`].
 #[derive(Debug)]
 pub struct EventLogSoftLimitObserver {
     commit_oid: GitOid,
     producer: u16,
     recording: RecordingSoftLimitObserver,
-    sink: SoftLimitSignalSink,
-    #[cfg(feature = "serde")]
+    store: Box<dyn SignalLogStore>,
     last_persist_error: Option<BablSignalLogError>,
 }
 
@@ -527,47 +867,23 @@ impl EventLogSoftLimitObserver {
     /// Construct an in-memory [`EventLogSoftLimitObserver`] with default capacities.
     #[must_use]
     pub fn in_memory(commit_oid: GitOid) -> Self {
-        Self::in_memory_with_log(commit_oid, SignalLog::with_defaults())
+        Self::from_store(Box::new(InMemorySignalLogStore::new()), commit_oid)
     }
 
     /// Construct an in-memory [`EventLogSoftLimitObserver`] writing into an existing [`SignalLog`].
     #[must_use]
     pub fn in_memory_with_log(commit_oid: GitOid, log: SignalLog) -> Self {
-        Self {
-            commit_oid,
-            producer: SOFT_LIMIT_PRODUCER_ID,
-            recording: RecordingSoftLimitObserver::new(),
-            sink: SoftLimitSignalSink::InMemory { log, next_seq: 1, last_event_id: None },
-            #[cfg(feature = "serde")]
-            last_persist_error: None,
-        }
+        Self::from_store(Box::new(InMemorySignalLogStore::with_log(log)), commit_oid)
     }
 
-    /// Open a durable [`EventLogSoftLimitObserver`] appending to a local `babl-f` JSONL file.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BablSignalLogError`] if opening or replaying `path` fails.
-    #[cfg(feature = "serde")]
-    pub fn open(path: impl AsRef<Path>, commit_oid: GitOid) -> Result<Self, BablSignalLogError> {
-        Self::open_path(path.as_ref(), commit_oid)
-    }
-
-    #[cfg(feature = "serde")]
-    fn open_path(path: &Path, commit_oid: GitOid) -> Result<Self, BablSignalLogError> {
-        FileSignalLog::open_path_with_capacity(path, EventCapacity::MAX, EventCapacity::MAX)
-            .map(|file_log| Self::from_file_log(file_log, commit_oid))
-    }
-
-    /// Construct a durable [`EventLogSoftLimitObserver`] from an already-opened [`FileSignalLog`].
-    #[cfg(feature = "serde")]
+    /// Construct an [`EventLogSoftLimitObserver`] backed by an injected [`SignalLogStore`].
     #[must_use]
-    pub const fn from_file_log(file_log: FileSignalLog, commit_oid: GitOid) -> Self {
+    pub fn from_store(store: Box<dyn SignalLogStore>, commit_oid: GitOid) -> Self {
         Self {
             commit_oid,
             producer: SOFT_LIMIT_PRODUCER_ID,
             recording: RecordingSoftLimitObserver::new(),
-            sink: SoftLimitSignalSink::Durable(file_log),
+            store,
             last_persist_error: None,
         }
     }
@@ -598,48 +914,26 @@ impl EventLogSoftLimitObserver {
 
     /// Borrow the underlying causal [`SignalLog`].
     #[must_use]
-    pub const fn signal_log(&self) -> &SignalLog {
-        match &self.sink {
-            SoftLimitSignalSink::InMemory { log, .. } => log,
-            #[cfg(feature = "serde")]
-            SoftLimitSignalSink::Durable(file_log) => file_log.signal_log(),
-        }
+    pub fn signal_log(&self) -> &SignalLog {
+        self.store.signal_log()
     }
 
-    /// Return the most recent durable persistence error captured during
+    /// Return the [`LogTailHealth`] reported by the underlying [`SignalLogStore`].
+    #[must_use]
+    pub fn tail_health(&self) -> LogTailHealth {
+        self.store.tail_health()
+    }
+
+    /// Return the most recent persistence error captured during
     /// [`SoftLimitObserver::observe_soft_limit`], if any.
-    #[cfg(feature = "serde")]
     #[must_use]
     pub const fn last_persist_error(&self) -> Option<&BablSignalLogError> {
         self.last_persist_error.as_ref()
     }
 
     fn current_parents(&self) -> CausalParents {
-        let last = match &self.sink {
-            SoftLimitSignalSink::InMemory { last_event_id, .. } => *last_event_id,
-            #[cfg(feature = "serde")]
-            SoftLimitSignalSink::Durable(file_log) => file_log.last_event_for(self.producer),
-        };
+        let last = self.store.last_event_for(self.producer);
         CausalParents::try_new(last.into_iter().collect()).unwrap_or_default()
-    }
-
-    fn admit_observed_event(&mut self, event: SignalEvent) {
-        match &mut self.sink {
-            SoftLimitSignalSink::InMemory { log, next_seq, last_event_id } => {
-                let _ = EventId::try_new(self.producer, *next_seq).ok().and_then(|id| {
-                    log.admit(id, event).ok().map(|accepted| {
-                        *last_event_id = Some(accepted.id());
-                        *next_seq = next_seq.saturating_add(1);
-                    })
-                });
-            }
-            #[cfg(feature = "serde")]
-            SoftLimitSignalSink::Durable(file_log) => {
-                if let Err(err) = file_log.append_next(self.producer, event) {
-                    self.last_persist_error = Some(err);
-                }
-            }
-        }
     }
 }
 
@@ -647,8 +941,13 @@ impl SoftLimitObserver for EventLogSoftLimitObserver {
     fn observe_soft_limit(&mut self, crossing: SoftLimitCrossing) {
         self.recording.observe_soft_limit(crossing);
         let parents = self.current_parents();
-        let _ = build_soft_limit_signal_event(crossing, self.commit_oid.clone(), parents)
-            .map(|event| self.admit_observed_event(event));
+        let _ = build_soft_limit_signal_event(crossing, self.commit_oid.clone(), parents).map(
+            |event| {
+                if let Err(err) = self.store.append_next(self.producer, event) {
+                    self.last_persist_error = Some(err);
+                }
+            },
+        );
     }
 }
 

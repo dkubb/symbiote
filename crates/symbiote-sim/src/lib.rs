@@ -82,7 +82,10 @@ pub use crate::concurrent_adapter_chaos::{
     run_concurrent_cli_adapter_chaos, run_concurrent_llm_adapter_chaos,
 };
 
-pub use crate::babl_telemetry::{BablTelemetrySimReport, run_babl_telemetry_observation_scenario};
+pub use crate::babl_telemetry::{
+    BablSignalStoreFaultReport, BablTelemetrySimReport, SimSignalLogFaultConfig, SimSignalLogStore,
+    run_babl_signal_store_fault_scenario, run_babl_telemetry_observation_scenario,
+};
 pub use crate::boundary_chaos::{
     BoundaryCompositeOverflowScenario, BoundaryContextJoinScenario,
     BoundaryLoopAndRetryChaosScenario, BoundarySpliceRaceScenario, CAP_BND_CTX_ATOM_JOIN,

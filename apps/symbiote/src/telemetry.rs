@@ -26,9 +26,10 @@ use symbiote_event_log::EventId;
 use symbiote_kernel::{ExecutionView, Fact, FailureKind, JobId};
 use symbiote_runtime::{
     BABL_SIGNAL_LOG_FILE_NAME, BablSignalLogError, BoundedResourceKind, ClockPort,
-    EventLogSoftLimitObserver, FileSignalLog, MonotonicInstant, RUN_PLAN_TELEMETRY_PRODUCER_ID,
-    SoftLimitCrossing, SoftLimitObserver as _, build_signal_subgraph,
-    observe_execution_soft_limits, observe_resource_soft_limit, resolve_commit_oid,
+    EventLogSoftLimitObserver, FileSignalLogStore, MonotonicInstant,
+    RUN_PLAN_TELEMETRY_PRODUCER_ID, SignalLogStore as _, SoftLimitCrossing, SoftLimitObserver as _,
+    build_signal_subgraph, observe_execution_soft_limits, observe_resource_soft_limit,
+    resolve_commit_oid,
 };
 
 use crate::plan_runner::WorkerTelemetryEvent;
@@ -329,7 +330,7 @@ pub fn resolve_telemetry_commit_oid(dir: Option<&Path>) -> Option<GitOid> {
 enum TelemetrySignalSink {
     InMemory { log: SignalLog, next_seq: u64, last_event_id: Option<EventId> },
     LazyDurable { path: PathBuf, log: SignalLog, next_seq: u64, last_event_id: Option<EventId> },
-    Durable(FileSignalLog),
+    Durable(FileSignalLogStore),
 }
 
 /// Operational telemetry emitter recording `run-plan` latency excursions, token/cost
@@ -373,13 +374,14 @@ impl RunPlanTelemetryEmitter {
         commit_oid: GitOid,
         budget: TelemetryBudget,
     ) -> Result<Self, BablSignalLogError> {
-        FileSignalLog::open(path).map(|file_log| Self::from_file_log(file_log, commit_oid, budget))
+        FileSignalLogStore::open(path)
+            .map(|file_log| Self::from_file_log(file_log, commit_oid, budget))
     }
 
-    /// Construct a durable [`RunPlanTelemetryEmitter`] from an already-opened [`FileSignalLog`].
+    /// Construct a durable [`RunPlanTelemetryEmitter`] from an already-opened [`FileSignalLogStore`].
     #[must_use]
     pub const fn from_file_log(
-        file_log: FileSignalLog,
+        file_log: FileSignalLogStore,
         commit_oid: GitOid,
         budget: TelemetryBudget,
     ) -> Self {
@@ -427,7 +429,7 @@ impl RunPlanTelemetryEmitter {
 
     /// Borrow the underlying causal [`SignalLog`].
     #[must_use]
-    pub const fn signal_log(&self) -> &SignalLog {
+    pub fn signal_log(&self) -> &SignalLog {
         match &self.sink {
             TelemetrySignalSink::InMemory { log, .. }
             | TelemetrySignalSink::LazyDurable { log, .. } => log,
@@ -580,7 +582,7 @@ impl RunPlanTelemetryEmitter {
             TelemetrySignalSink::InMemory { .. } | TelemetrySignalSink::Durable(_) => None,
         };
         if let Some(path) = path_opt {
-            match FileSignalLog::open(&path) {
+            match FileSignalLogStore::open(&path) {
                 Ok(file_log) => {
                     self.sink = TelemetrySignalSink::Durable(file_log);
                 }
@@ -626,7 +628,8 @@ pub(crate) fn persist_soft_limit_crossings(
     if crossings.is_empty() {
         return Ok(());
     }
-    let mut observer = EventLogSoftLimitObserver::open(path, commit_oid)?;
+    let store = FileSignalLogStore::open(path)?;
+    let mut observer = EventLogSoftLimitObserver::from_store(Box::new(store), commit_oid);
     for &crossing in crossings {
         observer.observe_soft_limit(crossing);
     }

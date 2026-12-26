@@ -691,8 +691,10 @@ fn finish_budget_stop_dyn(
     params: &PlanLoopParams<'_>,
     trigger: BudgetTrigger,
     counts: LoopProgress,
+    telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
+    telemetry.release_signal_emitter();
     let view = coord.view();
     match classify_budget_stop(
         view,
@@ -749,6 +751,10 @@ impl TelemetryEmissionTracker {
             )
         });
         Self { last_emitted: BTreeMap::new(), signal_emitter }
+    }
+
+    pub(super) fn release_signal_emitter(&mut self) {
+        self.signal_emitter = None;
     }
 
     pub(super) fn observe_fact(
@@ -1104,20 +1110,23 @@ fn step_plan_tick_dyn(
             )
             .and_then(|step| match step {
                 None => Ok(None),
-                Some(Err(trigger)) => {
-                    finish_budget_stop_dyn(coord, session_id, params, trigger, *counts, progress)
-                        .map(Some)
-                }
-                Some(Ok(exit_tokens)) => finalize_plan_summary_dyn(
-                    params,
-                    session_id,
-                    coord,
-                    counts.ticks,
-                    counts.blocked_polls,
-                    &exit_tokens,
-                    progress,
+                Some(Err(trigger)) => finish_budget_stop_dyn(
+                    coord, session_id, params, trigger, *counts, telemetry, progress,
                 )
                 .map(Some),
+                Some(Ok(exit_tokens)) => {
+                    telemetry.release_signal_emitter();
+                    finalize_plan_summary_dyn(
+                        params,
+                        session_id,
+                        coord,
+                        counts.ticks,
+                        counts.blocked_polls,
+                        &exit_tokens,
+                        progress,
+                    )
+                    .map(Some)
+                }
             })
         })
     })
@@ -1165,7 +1174,13 @@ fn drive_plan_coordinator_dyn(
                     continue;
                 }
                 return finish_budget_stop_dyn(
-                    coord, session_id, params, trigger, counts, progress,
+                    coord,
+                    session_id,
+                    params,
+                    trigger,
+                    counts,
+                    &mut telemetry,
+                    progress,
                 );
             }
             LoopMode::Normal => step_synthetic_in_doubt_recovery_dyn(coord, params.compiled)
@@ -1192,7 +1207,13 @@ fn drive_plan_coordinator_dyn(
                 })?,
             LoopMode::Draining(trigger) if !has_drain_work(coord.view(), params.compiled) => {
                 return finish_budget_stop_dyn(
-                    coord, session_id, params, trigger, counts, progress,
+                    coord,
+                    session_id,
+                    params,
+                    trigger,
+                    counts,
+                    &mut telemetry,
+                    progress,
                 );
             }
             LoopMode::Draining(_) => step_plan_tick_dyn(

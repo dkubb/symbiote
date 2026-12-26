@@ -6806,7 +6806,7 @@ fn babl_10_run_plan_telemetry_emitter_records_excursions_parse_rejections_and_re
         );
         drop(emitter);
 
-        let replayed = symbiote_runtime::FileSignalLog::load_readonly(&log_path).ok()?;
+        let replayed = symbiote_runtime::FileSignalLogStore::load_readonly(&log_path).ok()?;
         assert_eq!(replayed.len(), 4);
         for (idx, accepted) in replayed.accepted().iter().enumerate() {
             assert_eq!(usize::from(accepted.depth().as_u16()), idx);

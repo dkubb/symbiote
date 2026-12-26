@@ -137,6 +137,11 @@ pub(super) const PUBLIC_TRAIT_MANIFEST: &[PublicTraitManifestEntry] = &[
     },
     PublicTraitManifestEntry {
         crate_name: "symbiote-runtime",
+        trait_name: "SignalLogStore",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
         trait_name: "SoftLimitObserver",
         kind: PublicTraitKind::Port,
     },

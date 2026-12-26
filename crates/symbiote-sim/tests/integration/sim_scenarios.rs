@@ -2228,6 +2228,19 @@ fn sim_babl_telemetry_observer_and_observed_only_boundary() {
     assert!(report.durable_replay_matched);
 }
 
+/// Bound to `spec/features/babl.feature` (`@BABL-23`, `@BABL-24`, `@BABL-25`).
+#[test]
+fn sim_babl_signal_store_torn_tail_write_fault_poison_and_single_writer_locking() {
+    for seed in [1u64, 7, 42] {
+        let rep = symbiote_sim::run_babl_signal_store_fault_scenario(seed);
+        assert_eq!(rep.write_failures_recovered, 2);
+        assert_eq!(rep.lock_refusals_enforced, 1);
+        assert!(rep.torn_tail_recovered);
+        assert!(rep.rollback_poison_enforced);
+        assert!(rep.file_store_parity_passed);
+    }
+}
+
 /// Verify that `check_step_invariants` accepts a replayed doubt whose
 /// `RetryEvidenceRecorded` count exceeds `MAX_RETRY_EVIDENCE_PER_JOB` and
 /// saturates `ExecutionView::retry_evidence_count`.
