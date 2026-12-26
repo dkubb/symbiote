@@ -130,6 +130,12 @@ pub(in crate::verify_checks) const CONCRETE_REAL_WORLD_PORTS: &[ConcreteRealWorl
     },
     ConcreteRealWorldPort {
         crate_name: "symbiote-runtime",
+        type_name: "EventLogSoftLimitObserver",
+        defining_file: "crates/symbiote-runtime/src/babl_signal.rs",
+        implemented_ports: &["SoftLimitObserver"],
+    },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
         type_name: "FileArtifactStore",
         defining_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
         implemented_ports: &["ArtifactStore"],
@@ -145,6 +151,13 @@ pub(in crate::verify_checks) const CONCRETE_REAL_WORLD_PORTS: &[ConcreteRealWorl
         type_name: "FileEventLogStore",
         defining_file: "crates/symbiote-runtime/src/file_store.rs",
         implemented_ports: &["EventLogStore"],
+    },
+    // Concrete filesystem persistence facade appending `symbiote-babl` JSONL signal logs.
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "FileSignalLog",
+        defining_file: "crates/symbiote-runtime/src/babl_signal.rs",
+        implemented_ports: &[],
     },
     ConcreteRealWorldPort {
         crate_name: "symbiote-runtime",
@@ -417,6 +430,11 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
         rel_file: "apps/symbiote/src/status.rs",
         allowed_ports: &["SessionPersistence"],
     },
+    // CLI operational telemetry composition-root boundary persisting `babl-f` JSONL signals.
+    CompositionRootAllowance {
+        rel_file: "apps/symbiote/src/telemetry.rs",
+        allowed_ports: &["EventLogSoftLimitObserver", "FileSignalLog"],
+    },
     // Linux cgroup leaf preparation convenience helper defaulting to `OsTempIdPort`.
     CompositionRootAllowance {
         rel_file: "crates/symbiote-adapter-cli/src/cgroup.rs",
@@ -463,6 +481,11 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
     CompositionRootAllowance {
         rel_file: "crates/symbiote-runtime/src/file_store/snapshot.rs",
         allowed_ports: &["OsTempIdPort"],
+    },
+    // Dedicated `symbiote-babl` soft-limit and telemetry observation simulator harness.
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-sim/src/babl_telemetry.rs",
+        allowed_ports: &["EventLogSoftLimitObserver"],
     },
     // Dedicated real-adapter lifecycle and threaded-spawner parity harness in `symbiote-sim`.
     CompositionRootAllowance {

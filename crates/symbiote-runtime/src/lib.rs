@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 mod artifact_store;
+mod babl_signal;
 mod clock;
 mod coordinator;
 mod domain;
@@ -51,6 +52,17 @@ pub use symbiote_scheduler::BlockedCounts;
 pub use crate::artifact_store::{
     ArtifactLookup, ArtifactStore, ArtifactStoreError, DEFAULT_MAX_ARTIFACT_BYTES,
     InMemoryArtifactStore,
+};
+pub use crate::babl_signal::{
+    BABL_SIGNAL_LOG_FILE_NAME, EventLogSoftLimitObserver, FALLBACK_COMMIT_OID_HEX,
+    MAX_BABL_SIGNAL_LINE_BYTES, RUN_PLAN_TELEMETRY_PRODUCER_ID, SOFT_LIMIT_PRODUCER_ID,
+    build_signal_subgraph, build_soft_limit_signal_event, resolve_commit_oid, soft_limit_subgraph,
+    soft_limit_subgraph_spec,
+};
+#[cfg(feature = "serde")]
+pub use crate::babl_signal::{
+    BablSignalLogError, BablSignalLogRecord, FileSignalLog, decode_babl_signal_log,
+    decode_babl_signal_log_with_limits, decode_babl_signal_record, encode_babl_signal_record,
 };
 pub use crate::clock::{ClockPort, ManualClock, MonotonicInstant, SystemClock};
 pub use crate::coordinator::{

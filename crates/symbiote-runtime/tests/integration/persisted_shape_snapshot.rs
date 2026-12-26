@@ -1458,3 +1458,35 @@ fn producer_descriptor_fixtures_preserve_v0_v1_v2_compatibility_and_support_sha2
     })();
     assert_eq!(checked, Some(()));
 }
+
+const BABL_SIGNAL_LOG_V1_FIXTURE: &str = include_str!("../fixtures/babl_signal_log_v1.jsonl");
+const BABL_SIGNAL_LOG_V2_UNSUPPORTED_FIXTURE: &str =
+    include_str!("../fixtures/babl_signal_log_v2_unsupported.jsonl");
+
+#[test]
+fn babl_signal_log_v1_golden_fixture_locks_shape_and_rejects_v2() {
+    let checked = (|| -> Option<()> {
+        let log = symbiote_runtime::decode_babl_signal_log(BABL_SIGNAL_LOG_V1_FIXTURE).ok()?;
+        assert_eq!(log.len(), 5);
+        for (line, accepted) in BABL_SIGNAL_LOG_V1_FIXTURE.lines().zip(log.accepted().iter()) {
+            let val: Value = serde_json::from_str(line).ok()?;
+            assert_eq!(
+                sorted_object_keys(&val),
+                vec!["depth", "event", "event_id", "format_version"]
+            );
+            assert_eq!(val["format_version"], Value::from(1));
+            assert_eq!(val["event"]["format_version"], Value::from(1));
+            assert_eq!(val["event"]["status"], Value::from("observed"));
+            let reencoded = symbiote_runtime::encode_babl_signal_record(accepted);
+            let reparsed = symbiote_runtime::decode_babl_signal_record(&reencoded, 1).ok()?;
+            assert_eq!(reparsed.event(), accepted.payload());
+            assert_eq!(reparsed.depth(), accepted.depth());
+        }
+        assert!(
+            symbiote_runtime::decode_babl_signal_log(BABL_SIGNAL_LOG_V2_UNSUPPORTED_FIXTURE)
+                .is_err()
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

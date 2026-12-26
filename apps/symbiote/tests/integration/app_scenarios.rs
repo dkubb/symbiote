@@ -6701,6 +6701,197 @@ fn app_41_multi_session_status_and_reconcile_report_and_isolate_concurrent_sessi
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/babl.feature` (`@BABL-10`).
+#[test]
+fn babl_10_run_plan_telemetry_emitter_records_excursions_parse_rejections_and_retry_episodes() {
+    let checked = (|| -> Option<()> {
+        let dir = std::env::temp_dir().join(format!("symbiote-app-babl-10-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let log_path = dir.join(symbiote_runtime::BABL_SIGNAL_LOG_FILE_NAME);
+        let oid =
+            symbiote_runtime::resolve_commit_oid(Some("0123456789abcdef0123456789abcdef01234567"))?;
+        let budget = symbiote::TelemetryBudget {
+            max_latency_ms: symbiote::LatencyBudgetMs::const_new::<100>(),
+            max_total_tokens: symbiote::TokenBudgetLimit::const_new::<1_000>(),
+            max_cost_micros: symbiote::CostBudgetMicros::const_new::<5_000>(),
+        };
+        let clock = ManualClock::new();
+        let mut emitter = symbiote::RunPlanTelemetryEmitter::open(&log_path, oid, budget).ok()?;
+
+        // 1. Latency excursion measured deterministically via injected ManualClock.
+        let j1 = JobId::const_new::<1>();
+        emitter.observe_fact_with_clock(
+            &clock,
+            &symbiote_kernel::Fact::JobSubmitted {
+                job: j1,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+                consumed_guidance_count: None,
+                causes: vec![],
+            },
+            None,
+            None,
+        );
+        let _ = clock.advance(core::time::Duration::from_millis(250));
+        emitter.observe_fact_with_clock(
+            &clock,
+            &symbiote_kernel::Fact::JobSucceeded {
+                job: j1,
+                outcome: GuardTag::const_new::<1>(),
+                output_context_id: symbiote_context::ContextId::const_new::<1>(),
+                proposed_expansion: None,
+                causes: vec![],
+            },
+            None,
+            None,
+        );
+
+        // 2. Token / cost excursion.
+        let usage = symbiote_adapter_llm::TokenUsage::try_new(
+            symbiote_adapter_llm::TokenCount::const_new::<800>(),
+            symbiote_adapter_llm::TokenCount::const_new::<0>(),
+            symbiote_adapter_llm::TokenCount::const_new::<400>(),
+            symbiote_adapter_llm::TokenCount::const_new::<0>(),
+        )
+        .ok()?;
+        emitter.observe_worker_telemetry(&symbiote::WorkerTelemetryEvent {
+            job_id: j1,
+            elapsed_ms: 20,
+            bytes_observed: 0,
+            token_usage: Some(usage),
+            cost_micros: Some(symbiote_adapter_llm::CostMicros::const_new::<9_000>()),
+        });
+
+        // 3. Provider parse rejection.
+        let diag = symbiote_adapter_cli::CliFailureDiagnostic::try_new(
+            symbiote_adapter_cli::CliFailureClass::MalformedOutput,
+            None,
+            None,
+        )
+        .ok()?;
+        emitter.observe_fact_with_clock(
+            &clock,
+            &symbiote_kernel::Fact::JobFailed {
+                job: JobId::const_new::<2>(),
+                reason: FailureKind::ValidationRejected,
+                causes: vec![],
+            },
+            Some(&diag),
+            None,
+        );
+
+        // 4. Retry / InDoubt episode.
+        emitter.observe_fact_with_clock(
+            &clock,
+            &symbiote_kernel::Fact::JobInDoubt { job: JobId::const_new::<3>(), causes: vec![] },
+            None,
+            None,
+        );
+        drop(emitter);
+
+        let replayed = symbiote_runtime::FileSignalLog::load_readonly(&log_path).ok()?;
+        assert_eq!(replayed.len(), 4);
+        for (idx, accepted) in replayed.accepted().iter().enumerate() {
+            assert_eq!(usize::from(accepted.depth().as_u16()), idx);
+            assert_eq!(accepted.payload().format_version(), symbiote_babl::FormatVersion::V1);
+            assert_eq!(accepted.payload().source(), symbiote_babl::SignalSource::RunPlanTelemetry);
+            assert_eq!(accepted.payload().status(), symbiote_babl::ClaimStatus::Observed);
+            assert!(!accepted.payload().affected_crates().is_empty());
+            assert!(!accepted.payload().linked_tags().is_empty());
+        }
+        drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/babl.feature` (`@BABL-12`).
+#[test]
+fn babl_12_raw_telemetry_cannot_auto_accept_or_mutate_policy_without_human_ruling() {
+    let checked = (|| -> Option<()> {
+        let oid =
+            symbiote_runtime::resolve_commit_oid(Some("0123456789abcdef0123456789abcdef01234567"))?;
+        let summary = symbiote_babl::SignalSummary::try_new(
+            "automated telemetry cannot self-ratify policy".to_owned(),
+        )
+        .ok()?;
+        let body = symbiote_babl::SignalBody::Observation(symbiote_babl::ObservationPayload {
+            summary,
+            target_layer: Some(symbiote_babl::PreventionLayer::BoundaryProof),
+            witness: None,
+        });
+
+        for source in
+            [symbiote_babl::SignalSource::SoftLimit, symbiote_babl::SignalSource::RunPlanTelemetry]
+        {
+            let attempt = symbiote_babl::SignalEvent::try_new(symbiote_babl::SignalEventParams {
+                format_version: symbiote_babl::FormatVersion::V1,
+                source,
+                stratum: symbiote_babl::WorkStratum::L2,
+                status: symbiote_babl::ClaimStatus::Accepted,
+                commit_oid: oid.clone(),
+                affected_crates: symbiote_babl::AffectedCrates::empty(),
+                linked_tags: symbiote_babl::LinkedTags::empty(),
+                causal_parents: symbiote_babl::CausalParents::empty(),
+                body: body.clone(),
+            });
+            assert_eq!(
+                attempt,
+                Err(symbiote_babl::SignalEventError::UnauthorizedSourceStatus {
+                    signal_source: source,
+                    status: symbiote_babl::ClaimStatus::Accepted,
+                })
+            );
+        }
+
+        // Direct Observed -> Accepted transition is refused even when issued as HumanRuling.
+        let mut emitter = symbiote::RunPlanTelemetryEmitter::in_memory(
+            oid.clone(),
+            symbiote::TelemetryBudget::default(),
+        );
+        emitter.observe_fact_at(
+            symbiote_runtime::MonotonicInstant::from_millis(0),
+            &symbiote_kernel::Fact::JobInDoubt { job: JobId::const_new::<1>(), causes: vec![] },
+            None,
+            None,
+        );
+        let mut log = emitter.signal_log().clone();
+        let obs_id = log.accepted()[0].id();
+        let ruling_id = symbiote_event_log::EventId::try_new(99, 1).ok()?;
+        let rationale = symbiote_babl::RationaleText::try_new("skip proposal".to_owned()).ok()?;
+        let direct_accept = symbiote_babl::SignalEvent::try_new(symbiote_babl::SignalEventParams {
+            format_version: symbiote_babl::FormatVersion::V1,
+            source: symbiote_babl::SignalSource::HumanRuling,
+            stratum: symbiote_babl::WorkStratum::L4,
+            status: symbiote_babl::ClaimStatus::Accepted,
+            commit_oid: oid,
+            affected_crates: symbiote_babl::AffectedCrates::empty(),
+            linked_tags: symbiote_babl::LinkedTags::empty(),
+            causal_parents: symbiote_babl::CausalParents::try_new(vec![obs_id]).ok()?,
+            body: symbiote_babl::SignalBody::HumanRuling(symbiote_babl::HumanRulingPayload {
+                target_event: obs_id,
+                verdict: symbiote_babl::HumanVerdict::Accepted,
+                rationale,
+                trade_off: None,
+            }),
+        })
+        .ok()?;
+        assert_eq!(
+            log.admit(ruling_id, direct_accept),
+            Err(symbiote_event_log::Refusal::DomainRejected(
+                symbiote_babl::SignalAdmissionError::InvalidLifecycleTransition {
+                    target: obs_id,
+                    from: symbiote_babl::ClaimStatus::Observed,
+                    to: symbiote_babl::ClaimStatus::Accepted,
+                }
+            ))
+        );
+        assert_eq!(log.len(), 1);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 mod proptests {
     use proptest::prelude::*;
 

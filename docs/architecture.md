@@ -85,6 +85,7 @@ flowchart TB
   runtime --> elog
   runtime --> ctx
   runtime --> atlas
+  runtime --> babl
   runtime --> kernel
   runtime --> sched
   pcontract --> petri
@@ -107,6 +108,7 @@ flowchart TB
   sim --> elog
   sim --> ctx
   sim --> atlas
+  sim --> babl
   sim --> kernel
   sim --> sched
   sim --> plan
@@ -136,9 +138,11 @@ exceptions:
 
 - **Intentional intra-tier design edges:** `symbiote-scheduler` ->
     `symbiote-kernel` (Tier 1c read-only capacity policy over Tier 1b
-    `ExecutionView`), and `symbiote-provider-contract` -> `symbiote-runtime`
-    (Tier 2b shared provider wire DTOs and prompt rendering over Tier 2a
-    `DispatchedJob` and `ExpansionProposal`).
+    `ExecutionView`), `symbiote-runtime` -> `symbiote-babl` (Tier 2a runtime
+    `EventLogSoftLimitObserver` and durable `babl-f` JSONL signal log over Tier
+    2 pure causal signal schema), and `symbiote-provider-contract` ->
+    `symbiote-runtime` (Tier 2b shared provider wire DTOs and prompt rendering
+    over Tier 2a `DispatchedJob` and `ExpansionProposal`).
 - **Tracked lateral debt allowlist:** `symbiote-adapter-llm` ->
     `symbiote-adapter-cli` (narrowed solely to `CurlHttpTransport`'s
     `ProcessRunner`/`ChildEnvPolicy` seam after

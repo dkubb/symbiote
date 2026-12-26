@@ -77,3 +77,39 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Given JSON payloads with omitted format_version, format_version 0, format_version 2, duplicate affected_crates, identical PreferenceTension rules, unparented HumanRuling targets, or unknown fields
       When serde_json decodes each tampered payload into SignalEvent
       Then every tampered payload fails closed without constructing a SignalEvent
+
+  Rule: EventLogSoftLimitObserver persists 1x soft-limit crossings as subgraph-bound Observed signals
+
+    @BABL-09
+    Scenario: EventLogSoftLimitObserver records 1x soft-limit crossings into a durable causal signal log
+      Given an EventLogSoftLimitObserver bound to a local append-only babl JSONL causal log and a validated GitOid
+      When bounded Tier 0 resources cross their 1x expected worst-case soft limits ahead of 2x ceilings
+      Then every crossing is emitted with SignalSource SoftLimit, ClaimStatus Observed, explicit format_version 1, and owning affected crates and requirement tags
+      And reopening the JSONL log replays identical causal depths and continues sequence numbers monotonically
+
+  Rule: Operational run-plan telemetry records excursions, parse rejections, and retry or in-doubt episodes
+
+    @BABL-10
+    Scenario: Operational telemetry emitter records latency, token, cost, parse rejection, and retry or in-doubt observations
+      Given a RunPlanTelemetryEmitter with an injected ClockPort and bounded latency, token, and cost thresholds
+      When execution experiences a latency excursion, a token or cost excursion, a provider parse rejection, and retry or in-doubt episodes
+      Then each operational event is appended to the babl JSONL causal log as ClaimStatus Observed under SignalSource RunPlanTelemetry with explicit format_version 1
+      And every observation carries its owning affected crates and requirement tags for selective invalidation
+
+  Rule: Append-only babl JSONL logs enforce explicit format_version 1 compatibility and fail-closed replay
+
+    @BABL-11
+    Scenario: Golden V1 babl JSONL fixtures replay cleanly and tampered or future-format lines fail closed
+      Given checked-in golden V1 babl JSONL fixtures covering soft-limit and operational telemetry observations plus an unsupported format_version 2 fixture
+      When the append-only JSONL decoder replays the golden fixtures and tampered variants
+      Then every golden V1 line decodes with FormatVersion V1, preserves causal depth, and round-trips to an identical record
+      And unsupported format_version 2 lines, tampered depths, duplicate EventIds, unknown fields, and over-length lines fail closed
+
+  Rule: Raw telemetry observations cannot mutate specifications or advance claims to Accepted automatically
+
+    @BABL-12
+    Scenario: Raw telemetry sources stay confined to Observed and fail closed on auto-acceptance attempts
+      Given observations emitted under SignalSource SoftLimit and SignalSource RunPlanTelemetry into a causal SignalLog
+      When an automated telemetry source attempts to emit ClaimStatus Accepted or a direct Observed to Accepted transition is proposed without HumanRuling
+      Then SignalEvent construction rejects automated acceptance with UnauthorizedSourceStatus
+      And SignalLog admission refuses direct Observed to Accepted transitions without mutating existing claims or specifications

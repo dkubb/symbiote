@@ -621,6 +621,7 @@ trait PlanCoordinatorOps: SyntheticInDoubtRecoveryOps {
         &self,
         job_id: JobId,
     ) -> Option<symbiote_adapter_cli::WorkerProgressTelemetry>;
+    fn clock_now(&self) -> symbiote_runtime::MonotonicInstant;
 }
 
 impl<S, C, SP, Clk, T, A> PlanCoordinatorOps for PlanCoordinator<S, C, SP, Clk, T, A>
@@ -678,6 +679,10 @@ where
     ) -> Option<symbiote_adapter_cli::WorkerProgressTelemetry> {
         self.worker().cli_inner().completed_job_telemetry(job_id)
     }
+
+    fn clock_now(&self) -> symbiote_runtime::MonotonicInstant {
+        self.worker().clock().now()
+    }
 }
 
 fn finish_budget_stop_dyn(
@@ -731,9 +736,33 @@ fn finish_budget_stop_dyn(
 #[derive(Default)]
 pub(super) struct TelemetryEmissionTracker {
     last_emitted: BTreeMap<JobId, (u64, u64)>,
+    signal_emitter: Option<crate::telemetry::RunPlanTelemetryEmitter>,
 }
 
 impl TelemetryEmissionTracker {
+    pub(super) fn for_state_dir(state_dir: Option<&Path>) -> Self {
+        let signal_emitter = crate::telemetry::resolve_telemetry_commit_oid(state_dir).map(|oid| {
+            crate::telemetry::RunPlanTelemetryEmitter::for_state_dir(
+                state_dir,
+                oid,
+                crate::telemetry::TelemetryBudget::default(),
+            )
+        });
+        Self { last_emitted: BTreeMap::new(), signal_emitter }
+    }
+
+    pub(super) fn observe_fact(
+        &mut self,
+        now: symbiote_runtime::MonotonicInstant,
+        fact: &Fact,
+        failure_diagnostic: Option<&symbiote_adapter_cli::CliFailureDiagnostic>,
+        completed_telemetry: Option<symbiote_adapter_cli::WorkerProgressTelemetry>,
+    ) {
+        let _ = self.signal_emitter.as_mut().map(|emitter| {
+            emitter.observe_fact_at(now, fact, failure_diagnostic, completed_telemetry);
+        });
+    }
+
     pub(super) fn emit_active(
         &mut self,
         snapshots: &[symbiote_adapter_cli::WorkerProgressTelemetry],
@@ -746,6 +775,9 @@ impl TelemetryEmissionTracker {
             {
                 let _ = self.last_emitted.insert(snapshot.job_id, current);
                 let event = WorkerTelemetryEvent::from_worker_progress(snapshot);
+                let _ = self.signal_emitter.as_mut().map(|emitter| {
+                    emitter.observe_worker_telemetry(&event);
+                });
                 progress(&format_worker_telemetry_ndjson(&event));
             }
         }
@@ -762,6 +794,9 @@ impl TelemetryEmissionTracker {
             let current = (snapshot.elapsed_ms, snapshot.bytes_observed);
             if (snapshot.elapsed_ms > 0 || prior.is_some()) && prior != Some(current) {
                 let event = WorkerTelemetryEvent::from_worker_progress(snapshot);
+                let _ = self.signal_emitter.as_mut().map(|emitter| {
+                    emitter.observe_worker_telemetry(&event);
+                });
                 progress(&format_worker_telemetry_ndjson(&event));
             }
         }
@@ -802,6 +837,12 @@ fn emit_progressed_fact_dyn(
         | Fact::JobCancelled { job, .. } => coord.completed_job_telemetry(*job),
         _ => None,
     };
+    telemetry.observe_fact(
+        coord.clock_now(),
+        accepted.payload(),
+        failure_diagnostic,
+        completed_telemetry,
+    );
     emit_progressed_fact_inner(
         accepted,
         compiled,
@@ -1096,7 +1137,9 @@ fn drive_plan_coordinator_dyn(
     let mut mode = LoopMode::Normal;
     let mut counts = LoopProgress::default();
     let mut consecutive_blocked: usize = 0;
-    let mut telemetry = TelemetryEmissionTracker::default();
+    let mut telemetry = TelemetryEmissionTracker::for_state_dir(
+        params.options.state_dir.as_ref().map(|s| Path::new(s.as_str())),
+    );
 
     loop {
         if interrupt.load(Ordering::Acquire) {
@@ -1130,6 +1173,7 @@ fn drive_plan_coordinator_dyn(
                     Some(accepted) => {
                         counts.ticks += 1;
                         consecutive_blocked = 0;
+                        telemetry.observe_fact(coord.clock_now(), accepted.payload(), None, None);
                         progress(&format_fact_progress_ndjson(&accepted, params.compiled));
                         Ok(None)
                     }
@@ -1219,7 +1263,12 @@ fn build_plan_run_summary(
         .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
         .count();
 
-    crate::session::log_execution_soft_limits(view, contexts, &mut std::io::stderr());
+    crate::telemetry::observe_execution_soft_limits_with_log(
+        params.options.state_dir.as_ref().map(|s| Path::new(s.as_str())),
+        view,
+        contexts,
+        &mut std::io::stderr(),
+    );
     let scope_rollup = ScopeRollupList::from_proven_bounded(view.scope_rollup());
     derive_final_context(contexts, exit_tokens).and_then(|final_context| {
         checked_event_count("ticks", progress_ticks).and_then(|ticks| {
@@ -1278,7 +1327,8 @@ pub(super) fn finalize_plan_summary_dyn(
     exit_tokens: &[symbiote_kernel::KernelToken],
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
-    crate::session::log_refusal_soft_limit(
+    crate::telemetry::observe_refusal_soft_limit_with_log(
+        params.options.state_dir.as_ref().map(|s| Path::new(s.as_str())),
         coord.max_stored_refusals_of_job(),
         &mut std::io::stderr(),
     );

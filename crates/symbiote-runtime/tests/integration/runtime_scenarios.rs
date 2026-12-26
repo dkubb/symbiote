@@ -9335,6 +9335,116 @@ fn reopens_file_event_log_store_ignoring_torn_trailing_line() {
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/babl.feature` (`@BABL-09`).
+#[test]
+fn babl_09_event_log_soft_limit_observer_persists_subgraph_bound_observed_signals() {
+    let checked = (|| -> Option<()> {
+        let oid =
+            symbiote_runtime::resolve_commit_oid(Some("0123456789abcdef0123456789abcdef01234567"))?;
+        let c1 = symbiote_runtime::SoftLimitCrossing::check(
+            symbiote_runtime::BoundedResourceKind::AcceptedEvents,
+            32_769,
+        )?;
+        let c2 = symbiote_runtime::SoftLimitCrossing::check(
+            symbiote_runtime::BoundedResourceKind::TransitionOutputs,
+            33,
+        )?;
+
+        let mut mem_obs = symbiote_runtime::EventLogSoftLimitObserver::in_memory(oid.clone());
+        symbiote_runtime::SoftLimitObserver::observe_soft_limit(&mut mem_obs, c1);
+        symbiote_runtime::SoftLimitObserver::observe_soft_limit(&mut mem_obs, c2);
+        assert_eq!(mem_obs.signal_log().len(), 2);
+
+        #[cfg(feature = "serde")]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("symbiote-rt-babl-09-{}", std::process::id()));
+            drop(std::fs::remove_dir_all(&dir));
+            let path = dir.join(symbiote_runtime::BABL_SIGNAL_LOG_FILE_NAME);
+            let mut obs =
+                symbiote_runtime::EventLogSoftLimitObserver::open(&path, oid.clone()).ok()?;
+            symbiote_runtime::SoftLimitObserver::observe_soft_limit(&mut obs, c1);
+            symbiote_runtime::SoftLimitObserver::observe_soft_limit(&mut obs, c2);
+            assert_eq!(obs.last_persist_error(), None);
+            assert_eq!(obs.signal_log().len(), 2);
+            drop(obs);
+
+            let replayed = symbiote_runtime::FileSignalLog::load_readonly(&path).ok()?;
+            assert_eq!(replayed.len(), 2);
+            assert_eq!(replayed.accepted()[0].depth().as_u16(), 0);
+            assert_eq!(replayed.accepted()[1].depth().as_u16(), 1);
+            for acc in replayed.accepted() {
+                assert_eq!(acc.payload().format_version(), symbiote_babl::FormatVersion::V1);
+                assert_eq!(acc.payload().source(), symbiote_babl::SignalSource::SoftLimit);
+                assert_eq!(acc.payload().status(), symbiote_babl::ClaimStatus::Observed);
+                assert!(!acc.payload().affected_crates().is_empty());
+                assert!(!acc.payload().linked_tags().is_empty());
+            }
+
+            let mut obs2 = symbiote_runtime::EventLogSoftLimitObserver::open(&path, oid).ok()?;
+            let c3 = symbiote_runtime::SoftLimitCrossing::check(
+                symbiote_runtime::BoundedResourceKind::StoredRefusalsOfJob,
+                17,
+            )?;
+            symbiote_runtime::SoftLimitObserver::observe_soft_limit(&mut obs2, c3);
+            assert_eq!(obs2.signal_log().len(), 3);
+            assert_eq!(obs2.signal_log().accepted()[2].depth().as_u16(), 2);
+            drop(obs2);
+            drop(std::fs::remove_dir_all(&dir));
+        }
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/babl.feature` (`@BABL-11`).
+#[test]
+fn babl_11_golden_v1_jsonl_fixtures_replay_cleanly_and_tampered_lines_fail_closed() {
+    #[cfg(feature = "serde")]
+    {
+        let v1 = include_str!("../fixtures/babl_signal_log_v1.jsonl");
+        let v2 = include_str!("../fixtures/babl_signal_log_v2_unsupported.jsonl");
+
+        let decoded = symbiote_runtime::decode_babl_signal_log(v1);
+        assert!(decoded.is_ok());
+        if let Ok(log) = decoded {
+            assert_eq!(log.len(), 5);
+            for accepted in log.accepted() {
+                assert_eq!(accepted.payload().format_version(), symbiote_babl::FormatVersion::V1);
+                let line = symbiote_runtime::encode_babl_signal_record(accepted);
+                let reparsed = symbiote_runtime::decode_babl_signal_record(&line, 1);
+                assert!(reparsed.is_ok());
+                if let Ok(rec) = reparsed {
+                    assert_eq!(rec.format_version(), symbiote_babl::FormatVersion::V1);
+                    assert_eq!(rec.event(), accepted.payload());
+                    assert_eq!(rec.depth(), accepted.depth());
+                }
+            }
+        }
+
+        assert!(symbiote_runtime::decode_babl_signal_log(v2).is_err());
+        let bad_depth = v1.replacen("\"depth\":0", "\"depth\":4", 1);
+        assert!(symbiote_runtime::decode_babl_signal_log(&bad_depth).is_err());
+        let extra_field =
+            v1.replacen("\"format_version\":1,", "\"format_version\":1,\"unknown_extra\":true,", 1);
+        assert!(symbiote_runtime::decode_babl_signal_log(&extra_field).is_err());
+        let first_line = v1.lines().next().unwrap_or_default();
+        assert!(
+            symbiote_runtime::decode_babl_signal_log(&format!("{first_line}\n{first_line}\n"))
+                .is_err()
+        );
+        assert!(
+            symbiote_runtime::decode_babl_signal_log_with_limits(
+                v1,
+                32,
+                symbiote_event_log::EventCapacity::MAX,
+                symbiote_event_log::EventCapacity::MAX,
+            )
+            .is_err()
+        );
+    }
+}
+
 #[cfg(feature = "serde")]
 mod proptests {
     use std::fs;

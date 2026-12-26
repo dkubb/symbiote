@@ -16,6 +16,7 @@ mod provenance;
 mod reconcile;
 mod session;
 mod status;
+mod telemetry;
 mod watch;
 
 pub use crate::entry::run_main;
@@ -410,6 +411,7 @@ pub use crate::status::{
     JobStatusList, JobStatusSummary, MAX_STATUS_JOBS, ProvenanceLogTailHealth, SessionRecordList,
     SessionStatusSummary, StatusDiagnostic, StatusDisposition, inspect_session_status,
 };
+<<<<<<< HEAD
 pub use crate::watch::{
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
     DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, GitRefName, MAX_WATCH_CYCLES,
@@ -419,6 +421,14 @@ pub use crate::watch::{
     WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchRepoPath,
     WatchReport, WatchScratchDir, WatchStopReason, execute_watch_with_ports, load_signal_log,
     parse_and_replay_signal_log,
+=======
+pub use crate::telemetry::{
+    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,
+    LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter, TelemetryBudget,
+    TokenBudgetLimit, build_operational_signal_event, is_provider_parse_rejection,
+    operational_signal_stratum, operational_signal_subgraph, operational_signal_subgraph_spec,
+    operational_signal_target_layer, resolve_telemetry_commit_oid, sanitize_signal_summary,
+>>>>>>> dkubb/add/live-telemetry-signal-emitter
 };
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through

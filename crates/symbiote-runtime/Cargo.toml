@@ -24,6 +24,7 @@ verus      = [
     "symbiote-event-log/verus",
     "symbiote-context/verus",
     "symbiote-atlas/verus",
+    "symbiote-babl/verus",
     "symbiote-kernel/verus",
     "symbiote-scheduler/verus",
     "dep:vstd",
@@ -34,6 +35,7 @@ serde   = [
     "symbiote-event-log/serde",
     "symbiote-context/serde",
     "symbiote-atlas/serde",
+    "symbiote-babl/serde",
     "symbiote-kernel/serde",
     "symbiote-scheduler/serde",
     "dep:serde",
@@ -45,6 +47,7 @@ serde   = [
 serde              = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
 serde_json         = { version = "1.0", default-features = false, features = ["alloc"], optional = true }
 symbiote-atlas     = { path = "../symbiote-atlas", default-features = false }
+symbiote-babl      = { path = "../symbiote-babl", default-features = false }
 symbiote-context   = { path = "../symbiote-context", default-features = false }
 symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
 symbiote-kernel    = { path = "../symbiote-kernel", default-features = false }
