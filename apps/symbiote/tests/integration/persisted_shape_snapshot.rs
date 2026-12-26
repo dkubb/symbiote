@@ -7,6 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../support/worker_wait.rs"]
+mod worker_wait;
+
 use core::str::FromStr;
 use std::collections::BTreeSet;
 use std::fs;
@@ -108,15 +111,18 @@ fn run_diamond_plan_for_snapshot(dir: &std::path::Path) -> Option<std::path::Pat
         );
     }
 
+    let (spawner, sleep) = worker_wait::tracked_threaded_spawner(runner);
     let out = execute_plan_with_spawner_and_clock(
         &opts,
-        ThreadedProcessSpawner::new(runner),
+        spawner,
         Arc::new(ManualClock::new()),
-        std::thread::sleep,
+        sleep,
         |_| {},
-    )
-    .ok()?;
-    assert!(matches!(out, PlanExecutionOutput::Executed(_)));
+    );
+    assert!(
+        matches!(out, Ok(PlanExecutionOutput::Executed(_))),
+        "snapshot diamond plan run failed: {out:?}"
+    );
     Some(state_path.join("plan_bindings.json"))
 }
 

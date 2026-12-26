@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../support/worker_wait.rs"]
+mod worker_wait;
+
 use core::str::FromStr;
 use std::collections::VecDeque;
 use std::fs;
@@ -46,6 +49,36 @@ use symbiote_sim::{EXPECTED_DEMO_CONTEXT, SimChildScript, SimClock, SimProcessCo
 #[cfg(feature = "sim")]
 fn canonical_context() -> Vec<String> {
     EXPECTED_DEMO_CONTEXT.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn assert_executed(
+    res: Result<PlanExecutionOutput, AppError>,
+    label: &str,
+) -> Option<PlanExecutionOutput> {
+    assert!(matches!(res, Ok(PlanExecutionOutput::Executed(_))), "{label} failed: {res:?}");
+    res.ok()
+}
+
+fn run_tracked_plan_with_manual_clock<R>(
+    opts: &RunPlanOptions,
+    runner: R,
+    on_line: impl FnMut(&str),
+    label: &str,
+) -> Option<PlanExecutionOutput>
+where
+    R: ProcessRunner + Clone + Send + 'static,
+{
+    let (spawner, sleep) = worker_wait::tracked_threaded_spawner(runner);
+    assert_executed(
+        execute_plan_with_spawner_and_clock(
+            opts,
+            spawner,
+            Arc::new(ManualClock::new()),
+            sleep,
+            on_line,
+        ),
+        label,
+    )
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-01`).
@@ -1449,14 +1482,15 @@ fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() 
             ..part1_opts
         };
         let mut resume_events = Vec::new();
-        let resumed = execute_plan_with_spawner(
-            &resume_opts,
-            ThreadedProcessSpawner::new(runner),
-            std::thread::sleep,
-            |line| resume_events.push(line.to_owned()),
-        )
-        .ok()?;
-        let PlanExecutionOutput::Executed(summary) = resumed else {
+        let (spawner, sleep) = worker_wait::tracked_threaded_spawner(runner);
+        let resumed = execute_plan_with_spawner(&resume_opts, spawner, sleep, |line| {
+            resume_events.push(line.to_owned());
+        });
+        assert!(
+            matches!(resumed, Ok(PlanExecutionOutput::Executed(_))),
+            "synthetic plan fork resume failed: {resumed:?}"
+        );
+        let Ok(PlanExecutionOutput::Executed(summary)) = resumed else {
             return None;
         };
         assert_eq!(summary.resume, ResumeMode::Resume);
@@ -2192,13 +2226,12 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
         // 5. Resuming the reconciled state directory completes the Session to Completed!
         let mut ok_runner = FakeProcessRunner::new();
         ok_runner.push_stdout(agy_success_stdout("reconciled-complete"));
-        let completed = execute_plan_with_spawner(
-            &opts,
-            ThreadedProcessSpawner::new(ok_runner),
-            std::thread::sleep,
-            |_| {},
+        let (spawner, sleep) = worker_wait::tracked_threaded_spawner(ok_runner);
+        let completed = execute_plan_with_spawner(&opts, spawner, sleep, |_| {});
+        assert!(
+            matches!(completed, Ok(PlanExecutionOutput::Executed(_))),
+            "reconciled resume failed: {completed:?}"
         );
-        assert!(matches!(completed, Ok(PlanExecutionOutput::Executed(_))));
         assert_eq!(
             inspect_session_status(&state_dir).ok()?.disposition,
             StatusDisposition::Completed
@@ -2789,13 +2822,9 @@ tasks:
             gate_config: None,
             format: OutputFormat::Json,
         };
+        let (spawner, sleep) = worker_wait::tracked_threaded_spawner(FakeProcessRunner::new());
         assert_eq!(
-            execute_plan_with_spawner(
-                &opts,
-                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                std::thread::sleep,
-                |_| {},
-            ),
+            execute_plan_with_spawner(&opts, spawner, sleep, |_| {}),
             Err(AppError::TickBudgetExceeded {
                 limit: MaxTicks::const_new::<7>(),
                 resumability: symbiote::BudgetStopResumability::Resumable,
@@ -2881,13 +2910,9 @@ tasks:
             gate_config: None,
             format: OutputFormat::Json,
         };
+        let (spawner, sleep) = worker_wait::tracked_threaded_spawner(runner);
         assert_eq!(
-            execute_plan_with_spawner(
-                &opts,
-                ThreadedProcessSpawner::new(runner),
-                std::thread::sleep,
-                |_| {},
-            ),
+            execute_plan_with_spawner(&opts, spawner, sleep, |_| {}),
             Err(AppError::TickBudgetExceeded {
                 limit: MaxTicks::const_new::<4>(),
                 resumability: symbiote::BudgetStopResumability::Resumable,
@@ -3370,13 +3395,12 @@ fn run_plan_forwards_scoped_child_env_policies_through_sync_and_pinned_spawners(
                 gate_config: None,
                 format: OutputFormat::Json,
             };
-            let out = execute_plan_with_spawner(
-                &opts,
-                ThreadedProcessSpawner::new(shared.clone()),
-                std::thread::sleep,
-                |_| {},
+            let (spawner, sleep) = worker_wait::tracked_threaded_spawner(shared.clone());
+            let out = execute_plan_with_spawner(&opts, spawner, sleep, |_| {});
+            assert!(
+                matches!(out, Ok(PlanExecutionOutput::Executed(_))),
+                "app_22 env passthrough run failed: {out:?}"
             );
-            assert!(matches!(out, Ok(PlanExecutionOutput::Executed(_))));
             let recorded = shared
                 .inspect(|r| r.control().recorded_env_policies().to_vec())
                 .unwrap_or_default();
@@ -3689,15 +3713,12 @@ fn app_24_durable_run_plan_persists_producer_descriptor_and_status_resolves_it()
             .to_string(),
         );
         let mut ndjson_events = Vec::new();
-        let out = execute_plan_with_spawner_and_clock(
+        let _out = run_tracked_plan_with_manual_clock(
             &options,
-            ThreadedProcessSpawner::new(runner),
-            Arc::new(ManualClock::new()),
-            std::thread::sleep,
+            runner,
             |line| ndjson_events.push(line.to_owned()),
-        )
-        .ok()?;
-        assert!(matches!(out, PlanExecutionOutput::Executed(_)));
+            "app_24 plan run",
+        )?;
 
         // NDJSON job_submitted carries a non-null 32-hex producer_descriptor_id.
         let submitted_ndjson: Value = ndjson_events
@@ -3796,16 +3817,7 @@ fn setup_app_25_durable_run()
         })
         .to_string(),
     );
-    drop(
-        execute_plan_with_spawner_and_clock(
-            &options,
-            ThreadedProcessSpawner::new(runner),
-            Arc::new(ManualClock::new()),
-            std::thread::sleep,
-            |_| {},
-        )
-        .ok()?,
-    );
+    let _out = run_tracked_plan_with_manual_clock(&options, runner, |_| {}, "app_25 durable run")?;
     Some((dir, state_path, state_dir, options))
 }
 
@@ -4279,14 +4291,12 @@ fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_f
             format: OutputFormat::Json,
         };
         let mut live_ndjson = Vec::new();
-        let output = execute_plan_with_spawner_and_clock(
+        let output = run_tracked_plan_with_manual_clock(
             &opts,
-            ThreadedProcessSpawner::new(runner),
-            Arc::new(ManualClock::new()),
-            std::thread::sleep,
+            runner,
             |line| live_ndjson.push(line.to_owned()),
-        )
-        .ok()?;
+            "app_26 live run",
+        )?;
         assert_ne!(live_ndjson.len(), 0);
         for line in &live_ndjson {
             let val: Value = serde_json::from_str(line).ok()?;
@@ -4322,15 +4332,12 @@ fn assert_app_27_admitted_variants(tmp_dir: &Path, base_opts: &RunPlanOptions) -
     ro_fake.push_stdout(agy_success_stdout("ro-1"));
     ro_fake.push_stdout(agy_success_stdout("ro-2"));
     let ro_opts = RunPlanOptions { worker_mode: CliExecutionMode::ReadOnly, ..base_opts.clone() };
-    assert!(matches!(
-        execute_plan_with_spawner(
-            &ro_opts,
-            ThreadedProcessSpawner::new(ro_fake),
-            std::thread::sleep,
-            |_| {},
-        ),
-        Ok(PlanExecutionOutput::Executed(_))
-    ));
+    let (ro_spawner, ro_sleep) = worker_wait::tracked_threaded_spawner(ro_fake);
+    let ro_res = execute_plan_with_spawner(&ro_opts, ro_spawner, ro_sleep, |_| {});
+    assert!(
+        matches!(ro_res, Ok(PlanExecutionOutput::Executed(_))),
+        "app_27 read-only run failed: {ro_res:?}"
+    );
 
     let mut cap1_fake = FakeProcessRunner::new();
     cap1_fake.push_stdout(agy_success_stdout("cap1-1"));
@@ -4339,15 +4346,12 @@ fn assert_app_27_admitted_variants(tmp_dir: &Path, base_opts: &RunPlanOptions) -
         capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
         ..base_opts.clone()
     };
-    assert!(matches!(
-        execute_plan_with_spawner(
-            &cap1_opts,
-            ThreadedProcessSpawner::new(cap1_fake),
-            std::thread::sleep,
-            |_| {},
-        ),
-        Ok(PlanExecutionOutput::Executed(_))
-    ));
+    let (cap1_spawner, cap1_sleep) = worker_wait::tracked_threaded_spawner(cap1_fake);
+    let cap1_res = execute_plan_with_spawner(&cap1_opts, cap1_spawner, cap1_sleep, |_| {});
+    assert!(
+        matches!(cap1_res, Ok(PlanExecutionOutput::Executed(_))),
+        "app_27 capacity-1 run failed: {cap1_res:?}"
+    );
 
     let ordered_file = tmp_dir.join("ordered.yaml");
     fs::write(
@@ -4377,15 +4381,12 @@ fn assert_app_27_admitted_variants(tmp_dir: &Path, base_opts: &RunPlanOptions) -
         plan_path: PlanPath::from_str(ordered_file.to_str()?).ok()?,
         ..base_opts.clone()
     };
-    assert!(matches!(
-        execute_plan_with_spawner(
-            &ordered_opts,
-            ThreadedProcessSpawner::new(ord_fake),
-            std::thread::sleep,
-            |_| {},
-        ),
-        Ok(PlanExecutionOutput::Executed(_))
-    ));
+    let (ord_spawner, ord_sleep) = worker_wait::tracked_threaded_spawner(ord_fake);
+    let ord_res = execute_plan_with_spawner(&ordered_opts, ord_spawner, ord_sleep, |_| {});
+    assert!(
+        matches!(ord_res, Ok(PlanExecutionOutput::Executed(_))),
+        "app_27 ordered run failed: {ord_res:?}"
+    );
 
     let isolated_file = tmp_dir.join("isolated.yaml");
     fs::write(
@@ -4408,15 +4409,12 @@ fn assert_app_27_admitted_variants(tmp_dir: &Path, base_opts: &RunPlanOptions) -
         plan_path: PlanPath::from_str(isolated_file.to_str()?).ok()?,
         ..base_opts.clone()
     };
-    assert!(matches!(
-        execute_plan_with_spawner(
-            &isolated_opts,
-            ThreadedProcessSpawner::new(iso_fake),
-            std::thread::sleep,
-            |_| {},
-        ),
-        Ok(PlanExecutionOutput::Executed(_))
-    ));
+    let (iso_spawner, iso_sleep) = worker_wait::tracked_threaded_spawner(iso_fake);
+    let iso_res = execute_plan_with_spawner(&isolated_opts, iso_spawner, iso_sleep, |_| {});
+    assert!(
+        matches!(iso_res, Ok(PlanExecutionOutput::Executed(_))),
+        "app_27 isolated run failed: {iso_res:?}"
+    );
     Some(())
 }
 
@@ -4514,13 +4512,10 @@ fn assert_app_28_synthetic_plan_fork_status_and_resume(tmp_dir: &Path) -> Option
         gate_config: None,
         format: OutputFormat::Json,
     };
+    let (fresh_spawner, fresh_sleep) =
+        worker_wait::tracked_threaded_spawner(FakeProcessRunner::new());
     assert_eq!(
-        execute_plan_with_spawner(
-            &fresh_opts,
-            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-            std::thread::sleep,
-            |_| {},
-        ),
+        execute_plan_with_spawner(&fresh_opts, fresh_spawner, fresh_sleep, |_| {}),
         Err(AppError::TickBudgetExceeded {
             limit: MaxTicks::const_new::<1>(),
             resumability: symbiote::BudgetStopResumability::Resumable,
@@ -4562,16 +4557,16 @@ fn assert_app_28_synthetic_plan_fork_status_and_resume(tmp_dir: &Path) -> Option
         max_ticks: MaxTicks::const_new::<64>(),
         ..fresh_opts
     };
-    assert!(matches!(
-        execute_plan_with_spawner(
-            &resume_opts,
-            ThreadedProcessSpawner::new(resume_fake),
-            std::thread::sleep,
-            |_| {},
+    let (resume_spawner, resume_sleep) = worker_wait::tracked_threaded_spawner(resume_fake);
+    let resume_res = execute_plan_with_spawner(&resume_opts, resume_spawner, resume_sleep, |_| {});
+    assert!(
+        matches!(
+            resume_res,
+            Ok(PlanExecutionOutput::Executed(ref summary))
+                if summary.capacity == Capacity::const_new::<2>()
         ),
-        Ok(PlanExecutionOutput::Executed(summary))
-            if summary.capacity == Capacity::const_new::<2>()
-    ));
+        "app_28 synthetic fork resume failed: {resume_res:?}"
+    );
     Some(())
 }
 
@@ -4680,13 +4675,10 @@ fn app_28_plain_resume_persisted_capacity_quiescence_and_synthetic_status_parity
             gate_config: None,
             format: OutputFormat::Json,
         };
+        let (fresh_spawner, fresh_sleep) =
+            worker_wait::tracked_threaded_spawner(FakeProcessRunner::new());
         assert_eq!(
-            execute_plan_with_spawner(
-                &fresh_opts,
-                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                std::thread::sleep,
-                |_| {},
-            ),
+            execute_plan_with_spawner(&fresh_opts, fresh_spawner, fresh_sleep, |_| {}),
             Err(AppError::TickBudgetExceeded {
                 limit: MaxTicks::const_new::<7>(),
                 resumability: symbiote::BudgetStopResumability::Resumable,
@@ -4721,12 +4713,9 @@ fn app_28_plain_resume_persisted_capacity_quiescence_and_synthetic_status_parity
             max_ticks: MaxTicks::const_new::<1>(),
             ..fresh_opts
         };
-        let res = execute_plan_with_spawner(
-            &plain_resume,
-            ThreadedProcessSpawner::new(resume_shared.clone()),
-            std::thread::sleep,
-            |_| {},
-        );
+        let (resume_spawner, resume_sleep) =
+            worker_wait::tracked_threaded_spawner(resume_shared.clone());
+        let res = execute_plan_with_spawner(&plain_resume, resume_spawner, resume_sleep, |_| {});
         assert!(matches!(
             res,
             Err(AppError::JobsInDoubt(ref jobs))
@@ -4831,13 +4820,9 @@ fn setup_app_29_two_step_session()
     };
     let mut first_runner = FakeProcessRunner::new();
     first_runner.push_stdout(agy_success_stdout("step-1-done"));
+    let (spawner, sleep) = worker_wait::tracked_threaded_spawner(first_runner);
     assert_eq!(
-        execute_plan_with_spawner(
-            &fresh_opts,
-            ThreadedProcessSpawner::new(first_runner),
-            std::thread::sleep,
-            |_| {},
-        ),
+        execute_plan_with_spawner(&fresh_opts, spawner, sleep, |_| {}),
         Err(AppError::TickBudgetExceeded {
             limit: MaxTicks::const_new::<4>(),
             resumability: symbiote::BudgetStopResumability::Resumable,
@@ -4889,12 +4874,8 @@ fn assert_status_corrupt_and_resume_refuses(
 fn assert_resume_completes_second_step(resume_opts: &RunPlanOptions) {
     let mut runner = FakeProcessRunner::new();
     runner.push_stdout(agy_success_stdout("step-2-done"));
-    let resumed = execute_plan_with_spawner(
-        resume_opts,
-        ThreadedProcessSpawner::new(runner),
-        std::thread::sleep,
-        |_| {},
-    );
+    let (spawner, sleep) = worker_wait::tracked_threaded_spawner(runner);
+    let resumed = execute_plan_with_spawner(resume_opts, spawner, sleep, |_| {});
     assert!(matches!(resumed, Ok(PlanExecutionOutput::Executed(_))), "{resumed:?}");
 }
 
@@ -5297,13 +5278,9 @@ fn app_31_typed_session_run_config_enforces_structural_resume_and_shared_validat
         };
         let mut first_runner = FakeProcessRunner::new();
         first_runner.push_stdout(agy_success_stdout("step-1-done"));
+        let (first_spawner, first_sleep) = worker_wait::tracked_threaded_spawner(first_runner);
         assert_eq!(
-            execute_plan_with_spawner(
-                &fresh_opts,
-                ThreadedProcessSpawner::new(first_runner),
-                std::thread::sleep,
-                |_| {},
-            ),
+            execute_plan_with_spawner(&fresh_opts, first_spawner, first_sleep, |_| {}),
             Err(AppError::TickBudgetExceeded {
                 limit: MaxTicks::const_new::<4>(),
                 resumability: symbiote::BudgetStopResumability::Resumable,
@@ -5321,14 +5298,14 @@ fn app_31_typed_session_run_config_enforces_structural_resume_and_shared_validat
 
         let mut second_runner = FakeProcessRunner::new();
         second_runner.push_stdout(agy_success_stdout("step-2-done"));
-        let resumed = execute_plan_with_spawner(
-            &plain_resume,
-            ThreadedProcessSpawner::new(second_runner),
-            std::thread::sleep,
-            |_| {},
-        )
-        .ok()?;
-        let PlanExecutionOutput::Executed(summary) = resumed else {
+        let (second_spawner, second_sleep) = worker_wait::tracked_threaded_spawner(second_runner);
+        let resumed =
+            execute_plan_with_spawner(&plain_resume, second_spawner, second_sleep, |_| {});
+        assert!(
+            matches!(resumed, Ok(PlanExecutionOutput::Executed(_))),
+            "app_31 resumed run failed: {resumed:?}"
+        );
+        let Ok(PlanExecutionOutput::Executed(summary)) = resumed else {
             return None;
         };
         assert_eq!(summary.capacity, Capacity::const_new::<3>());
@@ -5415,13 +5392,12 @@ fn app_32_shared_read_only_validation_aligns_status_corrupt_and_resume_refusal_w
 
         let mut second_runner = FakeProcessRunner::new();
         second_runner.push_stdout(agy_success_stdout("step-2-done"));
-        let completed = execute_plan_with_spawner(
-            &resume_opts,
-            ThreadedProcessSpawner::new(second_runner),
-            std::thread::sleep,
-            |_| {},
+        let (spawner, sleep) = worker_wait::tracked_threaded_spawner(second_runner);
+        let completed = execute_plan_with_spawner(&resume_opts, spawner, sleep, |_| {});
+        assert!(
+            matches!(completed, Ok(PlanExecutionOutput::Executed(_))),
+            "app_32 resumed run failed: {completed:?}"
         );
-        assert!(matches!(completed, Ok(PlanExecutionOutput::Executed(_))));
         assert_eq!(
             inspect_session_status(&state_dir).ok()?.disposition,
             StatusDisposition::Completed
@@ -5868,23 +5844,15 @@ fn run_app_36_plan(
     opts: &RunPlanOptions,
     delay: std::time::Duration,
 ) -> Result<PlanExecutionOutput, AppError> {
-    execute_plan_with_spawner_and_clock(
-        opts,
-        ThreadedProcessSpawner::new(GitCommittingWorkerRunner {
-            commit_repo: fx.repo.clone(),
-            delay,
-        }),
-        Arc::new(ManualClock::new()),
-        std::thread::sleep,
-        |_| {},
-    )
+    let (spawner, sleep) = worker_wait::tracked_threaded_spawner(GitCommittingWorkerRunner {
+        commit_repo: fx.repo.clone(),
+        delay,
+    });
+    execute_plan_with_spawner_and_clock(opts, spawner, Arc::new(ManualClock::new()), sleep, |_| {})
 }
 
-/// Known flaw: `T-BUG-APP-36-WORKER-WAIT`. Remove `should_panic` with the fix.
-///
 /// On a busy machine the `git` commands of the worker of `app_36` are this slow.
 #[test]
-#[should_panic(expected = "the run stopped while its worker was running")]
 fn app_36_run_waits_for_a_slow_worker() {
     let result = setup_app_36_fixture("slow-worker").and_then(|fx| {
         let opts = app_36_options(&fx)?;
@@ -5896,9 +5864,12 @@ fn app_36_run_waits_for_a_slow_worker() {
     assert!(result.is_some(), "the fixture was not set up");
     assert!(
         !matches!(result, Some(Err(AppError::JobsInDoubt(_)))),
-        "the run stopped while its worker was running"
+        "the run stopped while its worker was running: {result:?}"
     );
-    assert!(matches!(result, Some(Ok(PlanExecutionOutput::Executed(_)))), "the run failed");
+    assert!(
+        matches!(result, Some(Ok(PlanExecutionOutput::Executed(_)))),
+        "the run failed: {result:?}"
+    );
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-36`).
@@ -5908,8 +5879,11 @@ fn app_36_run_plan_records_git_worktree_start_and_end_commits_and_status_detects
         let fx = setup_app_36_fixture("worktree-commits")?;
         let state_dir = StateDirPath::try_new(fx.state_path.to_str()?.to_owned()).ok()?;
         let opts = app_36_options(&fx)?;
-        let out = run_app_36_plan(&fx, &opts, std::time::Duration::ZERO).ok()?;
-        assert!(matches!(out, PlanExecutionOutput::Executed(_)));
+        let out = run_app_36_plan(&fx, &opts, std::time::Duration::ZERO);
+        assert!(
+            matches!(out, Ok(PlanExecutionOutput::Executed(_))),
+            "app_36 plan run failed: {out:?}"
+        );
 
         let end_oid = run_git_checked(&fx.repo, &["rev-parse", "HEAD"])?;
         assert_ne!(fx.start_oid, end_oid);

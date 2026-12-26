@@ -1,3 +1,6 @@
+#[path = "../support/worker_wait.rs"]
+mod worker_wait;
+
 use core::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -1373,12 +1376,8 @@ mod execute_plan_with_spawner_and_clock {
                 })
                 .to_string(),
             );
-            let first = execute_plan_with_spawner(
-                &fresh,
-                ThreadedProcessSpawner::new(r1),
-                std::thread::sleep,
-                |_| {},
-            );
+            let (first_spawner, first_sleep) = worker_wait::tracked_threaded_spawner(r1);
+            let first = execute_plan_with_spawner(&fresh, first_spawner, first_sleep, |_| {});
             let is_resumable = matches!(
                 first,
                 Err(crate::session::AppError::TickBudgetExceeded {
@@ -1386,7 +1385,7 @@ mod execute_plan_with_spawner_and_clock {
                     ..
                 })
             );
-            prop_assert!(is_resumable);
+            prop_assert!(is_resumable, "unexpected first outcome: {first:?}");
 
             let ctx_path = state_path.join(CONTEXT_LOG_FILE_NAME);
             let Ok(orig_ctx) = fs::read_to_string(&ctx_path) else {
@@ -1438,12 +1437,10 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<32>(),
                 ..fresh
             };
-            let resumed = execute_plan_with_spawner(
-                &resume_opts,
-                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                std::thread::sleep,
-                |_| {},
-            );
+            let (resume_spawner, resume_sleep) =
+                worker_wait::tracked_threaded_spawner(FakeProcessRunner::new());
+            let resumed =
+                execute_plan_with_spawner(&resume_opts, resume_spawner, resume_sleep, |_| {});
             prop_assert!(resumed.is_err());
         }
 
