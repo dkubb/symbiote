@@ -6,11 +6,15 @@
 //! isolated `CARGO_TARGET_DIR`, executes budgeted verification and continuous
 //! exploration passes (`cargo xtask verify`, windowed `cargo xtask dst`,
 //! periodic `cargo xtask dst-cov` plateau probes, and diff-scoped
-//! `cargo xtask dst-mutants`), persists per-commit seed cursors and coverage
-//! readings inside the append-only `babl-f` JSONL signal log, enforces strict
-//! per-pass and per-cycle wall-clock budgets, preempts cleanly when a newer
-//! commit arrives mid-cycle, and removes scratch worktrees deterministically on
-//! startup, preemption, and exit.
+//! `cargo xtask dst-mutants`), persists per-commit seed cursors (attaching
+//! `seed_window` strictly to the final emitted signal of a completed sweep so
+//! a mid-sweep kill, power loss, or failed append re-executes the window on
+//! restart—harmlessly re-logging any earlier flushed failure witnesses rather
+//! than silently losing remaining failures) and coverage readings inside the
+//! append-only `babl-f` JSONL signal log, enforces strict per-pass and
+//! per-cycle wall-clock budgets, preempts cleanly when a newer commit arrives
+//! mid-cycle, and removes scratch worktrees deterministically on startup,
+//! preemption, and exit.
 
 use core::fmt::Write as _;
 use core::num::{NonZeroU8, NonZeroU16, NonZeroU32};
@@ -841,6 +845,46 @@ verin::verus! {
     {
     }
 
+    /// Verified final-signal window selector: attaches `persisted_window` strictly to the
+    /// final signal (`sig_idx + 1 == signal_count`) of a pass so no strict prefix of emitted
+    /// signals can advance a commit's durable seed cursor before every failure witness commits.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn seed_window_for_pass_signal_verified(
+        sig_idx: usize,
+        signal_count: usize,
+        persisted_window: Option<SeedWindow>,
+    ) -> (out: Option<SeedWindow>)
+        ensures
+            (signal_count > 0 && sig_idx + 1 == signal_count) ==> out == persisted_window,
+            !(signal_count > 0 && sig_idx + 1 == signal_count) ==> out is None,
+    {
+        if signal_count > 0 && sig_idx == signal_count - 1 {
+            persisted_window
+        } else {
+            None
+        }
+    }
+
+    /// Formal proof that for any non-empty pass signal batch of length `signal_count`
+    /// and any strict prefix length `prefix_len < signal_count`, no signal index in
+    /// `0..prefix_len` satisfies the final-signal persistence condition, whereas the
+    /// final index `signal_count - 1` does.
+    pub(crate) proof fn lemma_strict_prefix_never_persists_seed_window(
+        signal_count: usize,
+        prefix_len: usize,
+        sig_idx: usize,
+    )
+        requires
+            signal_count > 0,
+            prefix_len < signal_count,
+            sig_idx < prefix_len,
+        ensures
+            !(signal_count > 0 && sig_idx + 1 == signal_count),
+            signal_count > 0 && ((signal_count - 1) as usize) + 1 == signal_count,
+    {
+    }
+
     impl DstCovReading {
         #[verifier::type_invariant]
         closed spec fn inv(self) -> bool {
@@ -1147,6 +1191,24 @@ impl Default for WatchCycleLimit {
     fn default() -> Self {
         Self::UntilInterrupted
     }
+}
+
+/// Attach `persisted_window` strictly to the final signal (`sig_idx + 1 == signal_count`)
+/// of a pass so no strict prefix of emitted signals can advance a commit's durable seed
+/// cursor before every failure witness of the sweep is persisted.
+///
+/// If `sym watch` is killed, loses power, or encounters a failed append before the final
+/// signal commits, [`rehydrate_commit_states`] leaves the window uncompleted so the next run
+/// re-executes it; any already-flushed earlier failure witnesses may be logged again as
+/// harmless duplicate witnesses while no remaining failure is lost.
+#[inline]
+#[must_use]
+pub const fn seed_window_for_pass_signal(
+    sig_idx: usize,
+    signal_count: usize,
+    persisted_window: Option<SeedWindow>,
+) -> Option<SeedWindow> {
+    seed_window_for_pass_signal_verified(sig_idx, signal_count, persisted_window)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3280,9 +3342,11 @@ fn finalize_executed_pass(
             commit_state,
         );
         persisted_window = artifacts.persisted_window;
+        let signal_count = artifacts.signals.len();
         let mut last_emitted_id = None;
         for (sig_idx, sig) in artifacts.signals.into_iter().enumerate() {
-            let window_for_sig = if sig_idx == 0 { persisted_window } else { None };
+            let window_for_sig =
+                seed_window_for_pass_signal(sig_idx, signal_count, persisted_window);
             let cov_for_sig = if sig_idx == 0 { artifacts.persisted_cov_reading } else { None };
             let id = emit_pass_signal(
                 log_path,

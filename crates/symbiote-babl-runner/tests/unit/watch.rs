@@ -55,8 +55,9 @@ use symbiote_babl_runner::watch::{
     parse_watch_scratch_dir, parse_watch_working_dir, persist_pass_output_artifact,
     persist_pass_output_artifact_with_io, plan_build_cache_action, plan_cycle_passes,
     rehydrate_commit_states, resolve_common_git_dir, resolve_default_signal_log_path,
-    resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
-    write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
+    resolve_signal_log_path, run_git_command_with_program, seed_window_for_pass_signal,
+    watch_artifacts_dir, write_artifact_bytes, write_artifact_bytes_file, write_signal_line,
+    write_signal_line_file,
 };
 
 const OID_A: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -2193,8 +2194,8 @@ fn execute_watch_emits_multiple_dst_failure_witnesses_and_propagates_artifact_st
         let (records, log) = load_signal_log(&log_file).ok()?;
         assert_eq!(records.len(), 3);
         assert_eq!(log.len(), 3);
-        assert!(records[1].seed_window.is_some());
-        assert!(records[2].seed_window.is_none());
+        assert!(records[1].seed_window.is_none());
+        assert_eq!(records[2].seed_window, SeedWindow::try_new(0, SeedCount::const_new::<25>()));
 
         // Artifact store failure (log parent is a regular file) propagates cleanly on Failed pass.
         let blocker = dir.join("blocker");
@@ -3269,19 +3270,138 @@ mod execute_watch_with_ports {
 
     /// The log has the first of two failures of one sweep. The sweep must run again, because the
     /// second failure is nowhere.
-    ///
-    /// Known flaw: `T-BUG-WATCH-KILL-LOSES-FAILURES`. Remove `should_panic` with the fix.
     #[test]
-    #[should_panic(expected = "the sweep counts as done")]
     fn sweep_with_a_failure_that_is_not_in_the_log_runs_again() {
         let (ended, after) = run_over("lost-failure", "", &[(0, 3), (0, 8)]).expect("a run");
         assert_eq!(ended.map(|report| report.signals_emitted), Ok(3));
         let lines: Vec<&str> = after.lines().take(2).collect();
-        let (records, _) =
+        let (partial_records, _) =
             parse_and_replay_signal_log(&format!("{}\n", lines.join("\n"))).expect("two signals");
-        let states = rehydrate_commit_states(&records);
-        let next: Vec<u64> = states.values().map(|state| state.next_seed).collect();
-        assert_eq!(next, [0], "the sweep counts as done");
+        assert!(partial_records[1].seed_window.is_none());
+        let partial_states = rehydrate_commit_states(&partial_records);
+        let partial_next: Vec<u64> = partial_states.values().map(|state| state.next_seed).collect();
+        assert_eq!(partial_next, [0], "the sweep counts as done");
+
+        let (full_records, _) = parse_and_replay_signal_log(&after).expect("three signals");
+        assert!(full_records[1].seed_window.is_none());
+        assert_eq!(
+            full_records[2].seed_window,
+            SeedWindow::try_new(0, SeedCount::const_new::<25>())
+        );
+        let full_states = rehydrate_commit_states(&full_records);
+        let full_next: Vec<u64> = full_states.values().map(|state| state.next_seed).collect();
+        assert_eq!(full_next, [25]);
+    }
+
+    /// A failed append in the middle of a multi-failure sweep leaves the seed cursor unchanged
+    /// on disk and in memory so the next run re-executes the window (re-logging the earlier
+    /// flushed witness harmlessly) and persists every failure with `seed_window` on the last one.
+    #[test]
+    fn mid_sweep_append_failure_leaves_seed_cursor_unchanged_and_reruns_window() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("mid-sweep-append-fail");
+            let scratch = dir.join("scratch");
+            let log = dir.join("signals.jsonl");
+            let mut options = make_watch_options(
+                Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
+                Some(SignalLogPath::try_new(log.to_string_lossy().into_owned()).ok()?),
+            )?;
+            options.exploration_mode = WatchExplorationMode::Continuous;
+            options.cycle_limit = WatchCycleLimit::Once;
+
+            let mut sweep_out = String::new();
+            sweep_out.push_str(
+                "DST-FAILURE track=t0 seed=3 trials=1 repeats=true replay=\"r 3\" error=E\n",
+            );
+            sweep_out.push_str(
+                "DST-FAILURE track=t0 seed=8 trials=1 repeats=true replay=\"r 8\" error=E\n",
+            );
+            sweep_out.push_str(
+                "dst: all 9 seed-window tracks finished start_seed=0 seeds=25 trials=1 (failed: t0)\n",
+            );
+
+            let clock = Arc::new(ManualClock::new());
+            let mut runner1 = ScriptedWatchRunner::new(Arc::clone(&clock));
+            runner1.push_ok(&format!("{OID_A}\n"));
+            runner1.push_worktree_add_ok();
+            runner1.push_ok("");
+            runner1.push_ok(&format!("{OID_A}\n"));
+            runner1.push_fail(1, &sweep_out);
+            runner1.push_ok("");
+            runner1.push_ok("");
+
+            let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+            let wait = ManualDrainWait::new(Arc::clone(&clock));
+            let go_on = AtomicBool::new(false);
+
+            // Sync calls: 1 = static_verify signal, 2 = artifact sync_all, 3 = failure #1 signal,
+            // 4 = failure #2 signal (injected failure), 5 = rollback sync_data (succeeds).
+            let sync_calls = std::cell::Cell::new(0u32);
+            let failed_run = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(move |_| {
+                    let n = sync_calls.get() + 1;
+                    sync_calls.set(n);
+                    if n == 4 {
+                        Err(io::Error::other("injected mid-sweep signal sync failure"))
+                    } else {
+                        Ok(())
+                    }
+                }),
+                || execute_watch_with_ports(&options, &mut runner1, &clock, &ids, &wait, &go_on),
+            );
+            assert!(matches!(
+                failed_run,
+                Err(RunnerError::Io { operation: "sync watch signal log", ref detail })
+                    if detail.contains("injected mid-sweep signal sync failure")
+            ));
+
+            let (after_fail, _) = load_signal_log(&log).ok()?;
+            assert_eq!(after_fail.len(), 2);
+            assert!(after_fail[0].seed_window.is_none());
+            assert!(after_fail[1].seed_window.is_none());
+            let states_after_fail = rehydrate_commit_states(&after_fail);
+            let oid = GitOid::try_new(OID_A).ok()?;
+            let st_fail = states_after_fail.get(&oid)?;
+            assert_eq!(st_fail.next_seed, 0);
+            assert_eq!(st_fail.completed_windows, 0);
+
+            // Restart in continuous mode: static_verify already persisted, so it re-runs the
+            // uncompleted DST sweep at --start-seed 0 and commits both witnesses with seed_window
+            // on the last signal.
+            let mut runner2 = ScriptedWatchRunner::new(Arc::clone(&clock));
+            runner2.push_ok(&format!("{OID_A}\n"));
+            runner2.push_worktree_add_ok();
+            runner2.push_fail(1, &sweep_out);
+            runner2.push_ok("");
+            runner2.push_ok("");
+
+            let rerun =
+                execute_watch_with_ports(&options, &mut runner2, &clock, &ids, &wait, &go_on)
+                    .ok()?;
+            assert_eq!(rerun.signals_emitted, 2);
+            assert_eq!(
+                rerun.passes[0].seed_window,
+                SeedWindow::try_new(0, SeedCount::const_new::<25>())
+            );
+            let dst_call = runner2.calls.iter().find(|c| c.spec.program.as_str() == "cargo")?;
+            assert!(dst_call.spec.args.as_slice().windows(2).any(|w| w == ["--start-seed", "0"]));
+
+            let (after_rerun, _) = load_signal_log(&log).ok()?;
+            assert_eq!(after_rerun.len(), 4);
+            assert!(after_rerun[2].seed_window.is_none());
+            assert_eq!(
+                after_rerun[3].seed_window,
+                SeedWindow::try_new(0, SeedCount::const_new::<25>())
+            );
+            let states_after_rerun = rehydrate_commit_states(&after_rerun);
+            let st_rerun = states_after_rerun.get(&oid)?;
+            assert_eq!(st_rerun.next_seed, 25);
+            assert_eq!(st_rerun.completed_windows, 1);
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 
     /// More failures than the watch takes from one sweep: nine tracks with the eight that a track
@@ -3513,5 +3633,38 @@ mod execute_watch_with_ports {
         assert!(ruled.is_ok(), "{ruled:?}");
         let (ended, _) = run_over("after-ruling", &log.expect("a log"), &[]).expect("a run");
         assert!(ended.is_ok(), "the watch does not start after a ruling: {ended:?}");
+    }
+}
+
+mod seed_window_for_pass_signal {
+    use super::*;
+
+    #[test]
+    fn attaches_seed_window_strictly_to_final_signal() {
+        let checked = (|| -> Option<()> {
+            let window = SeedWindow::try_new(10, SeedCount::const_new::<25>())?;
+
+            // Empty batch never persists a window and never underflows.
+            assert_eq!(seed_window_for_pass_signal(0, 0, Some(window)), None);
+            assert_eq!(seed_window_for_pass_signal(1, 0, Some(window)), None);
+
+            // Single-signal batch attaches window at index 0 (and preserves None).
+            assert_eq!(seed_window_for_pass_signal(0, 1, Some(window)), Some(window));
+            assert_eq!(seed_window_for_pass_signal(0, 1, None), None);
+            assert_eq!(seed_window_for_pass_signal(1, 1, Some(window)), None);
+
+            // Multi-signal batches omit window on every strict prefix and attach only on final index.
+            assert_eq!(seed_window_for_pass_signal(0, 2, Some(window)), None);
+            assert_eq!(seed_window_for_pass_signal(1, 2, Some(window)), Some(window));
+            assert_eq!(seed_window_for_pass_signal(2, 2, Some(window)), None);
+
+            assert_eq!(seed_window_for_pass_signal(0, 3, Some(window)), None);
+            assert_eq!(seed_window_for_pass_signal(1, 3, Some(window)), None);
+            assert_eq!(seed_window_for_pass_signal(2, 3, Some(window)), Some(window));
+            assert_eq!(seed_window_for_pass_signal(2, 3, None), None);
+            assert_eq!(seed_window_for_pass_signal(3, 3, Some(window)), None);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }

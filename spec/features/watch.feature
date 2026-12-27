@@ -89,7 +89,8 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
     Scenario: Failed DST sweeps emit per-failure seed witnesses and persist bounded SHA-256 output artifacts
       Given a watched local repository where a bounded DST sweep finishes every seed-window track with verbose build output and reports both single-seed and whole-window oracle failures
       When sym watch executes the sweep, emits the failure signals, and cleans up the detached scratch worktree
-      Then the signal log appends one FormatVersion 2 watch record carrying a FormatVersion 1 Observed SignalEvent with a DstSeed ReproWitness linked to the DST seed-window requirement tag for each reported failure with track, trial, repeatability or window size, replay command, and SHA-256 ArtifactDigest details and advances the commit seed cursor
+      Then the signal log appends one FormatVersion 2 watch record carrying a FormatVersion 1 Observed SignalEvent with a DstSeed ReproWitness linked to the DST seed-window requirement tag for each reported failure with track, trial, repeatability or window size, replay command, and SHA-256 ArtifactDigest details and attaches the persisted seed window only to the final failure signal so the commit seed cursor advances only after every failure signal commits
+      And if a kill, power loss, or failed append interrupts a multi-failure sweep before its final signal commits, the commit seed cursor stays unchanged so the next run re-executes the seed window and harmlessly re-logs any earlier flushed failure witnesses rather than losing remaining failures
       And the bounded pass output containing the failing lines remains persisted in the content-addressed artifacts directory next to the signal log after scratch worktree cleanup
       And replaying the signal log, the checked-in V2 golden fixture, and the legacy V1 golden fixture admits every SignalEvent cleanly into SignalLog with intact witnesses and causal parent links
 

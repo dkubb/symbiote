@@ -19,9 +19,8 @@
 //! - the report tells each command and each one that was left out, and counts them;
 //! - a run that ends leaves no worktree and no target directory, also none of a killed run.
 //!
-//! Two known flaws are left out until they are fixed: a kill leaves no torn line
-//! (`T-BUG-WATCH-TORN-LINE-STOPS-IT`), and may lose the failures of a sweep that it splits
-//! (`T-BUG-WATCH-KILL-LOSES-FAILURES`).
+//! One known flaw is left out until it is fixed: a kill leaves no torn line
+//! (`T-BUG-WATCH-TORN-LINE-STOPS-IT`).
 
 use core::fmt::Write as _;
 use core::num::{NonZeroU16, NonZeroU32};
@@ -806,9 +805,9 @@ fn kill(
     if let Some(effect) = moment.effect.as_ref().filter(|_| whole > moment.log_len) {
         let is_split = effect.window.is_some() && whole < end;
         report.split += usize::from(is_split);
-        // Known flaw: `T-BUG-WATCH-KILL-LOSES-FAILURES`. With the fix, a split sweep counts for
-        // nothing, so that it runs again.
-        known.take(effect);
+        if !is_split {
+            known.take(effect);
+        }
     }
     for path in moment.worktrees.keys() {
         let target = path.to_string_lossy().replace("watch-wt-", "watch-target-");
