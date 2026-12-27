@@ -750,11 +750,3 @@ impl proptest::arbitrary::Arbitrary for RequirementTag {
             .boxed()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/domain.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/domain.rs"]
-mod proptests;

@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use proptest::prelude::*;
 
-use super::{
+use symbiote_context::{
     BoundedSlices, BoundedStaticStr, Context, ContextError, ContextId, ContextItemBytes,
     ContextStore, ContextStoreError, EffectiveInput, MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES,
     MAX_CONTEXT_TOTAL_BYTES, check_slices_byte_limit, common_prefix_len,
@@ -41,6 +41,54 @@ impl ContextItemBytes for PropSyntheticBytes {
 
     fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
         self.0.feed_canonical_bytes(sink);
+    }
+}
+
+mod bounded_static_str {
+    use std::sync::LazyLock;
+
+    use super::*;
+
+    const EXPECTED_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    static STATIC_ASCII_SAMPLE: LazyLock<String> =
+        LazyLock::new(|| "a".repeat(EXPECTED_MAX_BYTES + 64));
+    static STATIC_UTF8_SAMPLE: LazyLock<String> =
+        LazyLock::new(|| "é".repeat(EXPECTED_MAX_BYTES / 2 + 32));
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_iff_byte_len_within_two_mib_across_ascii_and_multibyte_utf8(
+                ascii_len in prop_oneof![
+                    4 => (EXPECTED_MAX_BYTES - 8)..=(EXPECTED_MAX_BYTES + 64),
+                    1 => 0usize..=EXPECTED_MAX_BYTES,
+                ],
+                utf8_chars in prop_oneof![
+                    4 => (EXPECTED_MAX_BYTES / 2 - 4)..=(EXPECTED_MAX_BYTES / 2 + 32),
+                    1 => 0usize..=(EXPECTED_MAX_BYTES / 2),
+                ],
+            ) {
+                let ascii_slice: &'static str = &STATIC_ASCII_SAMPLE[..ascii_len];
+                let ascii_res = BoundedStaticStr::try_new(ascii_slice);
+                if ascii_len <= EXPECTED_MAX_BYTES {
+                    prop_assert_eq!(ascii_res.map(BoundedStaticStr::as_str), Some(ascii_slice));
+                } else {
+                    prop_assert_eq!(ascii_res, None);
+                }
+
+                let utf8_bytes = utf8_chars * 2;
+                let utf8_slice: &'static str = &STATIC_UTF8_SAMPLE[..utf8_bytes];
+                let utf8_res = BoundedStaticStr::try_new(utf8_slice);
+                if utf8_bytes <= EXPECTED_MAX_BYTES {
+                    prop_assert_eq!(utf8_res.map(BoundedStaticStr::as_str), Some(utf8_slice));
+                } else {
+                    prop_assert_eq!(utf8_res, None);
+                }
+            }
+        }
     }
 }
 
@@ -719,7 +767,7 @@ mod context_store {
                 for _ in 0..clone_hops {
                     chained = chained.clone();
                 }
-                let expected = clone_hops < crate::MAX_STORE_LINEAGE_DEPTH;
+                let expected = clone_hops < 16usize;
                 prop_assert_eq!(chained.is_monotonic_extension_of(&w_left), expected);
             }
         }
@@ -998,11 +1046,6 @@ mod context_id_and_item_bytes {
             prop_assert_eq!(ContextId::try_from_u64(0), None);
             prop_assert_eq!(BoundedStaticStr::empty().as_str(), "");
             prop_assert_eq!(common_prefix_len::<u8>(&[]), 0);
-            prop_assert_eq!(crate::checked_total_payload_bytes(&[]), Ok(0));
-            prop_assert_eq!(
-                crate::checked_total_payload_bytes(&[MAX_CONTEXT_TOTAL_BYTES, 1]),
-                Err(ContextError::ByteLimitExceeded)
-            );
             if let Some(static_label) = BoundedStaticStr::try_new("symbiote") {
                 let from_static = Context::from_static_str(static_label);
                 prop_assert_eq!(from_static.items(), &[String::from("symbiote")]);

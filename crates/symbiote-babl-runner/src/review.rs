@@ -3766,11 +3766,3 @@ pub fn execute_review_with_runner(
         Some(Path::new(DEFAULT_PREFERENCES_REL_PATH)),
     )
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/review.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/review.rs"]
-mod proptests;

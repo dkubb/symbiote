@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use proptest::prelude::*;
 
 #[cfg(any(feature = "serde", feature = "proptest"))]
-use super::EffectiveInput;
-use super::{
+use symbiote_context::EffectiveInput;
+use symbiote_context::{
     BoundedSlices, BoundedStaticStr, Context, ContextError, ContextId, ContextItemBytes,
     ContextStore, ContextStoreError, EXPECTED_MAX_CONTEXT_ITEMS,
     EXPECTED_MAX_CONTEXT_STORE_ENTRIES, EXPECTED_MAX_CONTEXT_TOTAL_BYTES, MAX_CONTEXT_ITEMS,
@@ -135,99 +135,6 @@ fn context_store_hash_buckets_rehash_and_compare_by_value() {
         )
         .ok()?;
         assert_ne!(diff_key, same_next);
-        Some(())
-    })();
-    assert_eq!(checked, Some(()));
-}
-
-#[test]
-fn context_store_hash_mixing_spreads_uniform_byte_family_without_spurious_eq() {
-    use core::hash::{Hash, Hasher};
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Debug)]
-    struct EqCountedByte {
-        byte: u8,
-        eq_calls: alloc::sync::Arc<AtomicUsize>,
-    }
-
-    impl Clone for EqCountedByte {
-        fn clone(&self) -> Self {
-            Self { byte: self.byte, eq_calls: alloc::sync::Arc::clone(&self.eq_calls) }
-        }
-    }
-
-    impl PartialEq for EqCountedByte {
-        fn eq(&self, other: &Self) -> bool {
-            let _ = self.eq_calls.fetch_add(1, Ordering::Relaxed);
-            self.byte == other.byte
-        }
-    }
-
-    impl Eq for EqCountedByte {}
-
-    impl Hash for EqCountedByte {
-        fn hash<H: Hasher>(&self, state: &mut H) {
-            self.byte.hash(state);
-        }
-    }
-
-    impl ContextItemBytes for EqCountedByte {
-        fn context_item_bytes(&self) -> usize {
-            1
-        }
-
-        fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
-            self.byte.feed_canonical_bytes(sink);
-        }
-    }
-
-    let checked = (|| -> Option<()> {
-        let eq_calls = alloc::sync::Arc::new(AtomicUsize::new(0));
-        let make_ctx = |byte: u8| {
-            let items: Vec<EqCountedByte> = (0..256)
-                .map(|_| EqCountedByte { byte, eq_calls: alloc::sync::Arc::clone(&eq_calls) })
-                .collect();
-            Context::try_new(items).ok()
-        };
-
-        let mut store: ContextStore<EqCountedByte> = ContextStore::new();
-        let mut entries = Vec::with_capacity(192);
-        for i in 0u8..192 {
-            let ctx = make_ctx(i)?;
-            let id = store.intern(ctx.clone()).ok()?;
-            entries.push((id, ctx));
-        }
-
-        // 192 distinct repeated-byte contexts must spread across many buckets and
-        // require zero full-context equality comparisons during insertion.
-        assert_eq!(store.by_hash.buckets.len(), 256);
-        let non_empty_buckets =
-            store.by_hash.buckets.iter().filter(|bucket| !bucket.is_empty()).count();
-        let max_bucket_len = store.by_hash.buckets.iter().map(Vec::len).max().unwrap_or(0);
-        assert!(
-            non_empty_buckets >= 100,
-            "expected well-spread buckets, got only {non_empty_buckets} non-empty"
-        );
-        assert!(max_bucket_len <= 8, "expected small max bucket depth, got {max_bucket_len}");
-        assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
-
-        // Absent 193rd repeated-byte context compares hashes only (0 eq calls).
-        let absent = make_ctx(192)?;
-        assert_eq!(store.find_id(&absent), None);
-        assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
-
-        // Reconstructing via from_entries also avoids spurious equality comparisons.
-        let rebuilt = ContextStore::from_entries(entries).ok()?;
-        assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(rebuilt.len(), 192);
-        assert_eq!(rebuilt.find_id(&absent), None);
-        assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
-
-        // Looking up one present entry checks equality only against its own matching slot.
-        let present = make_ctx(7)?;
-        assert_eq!(store.find_id(&present), Some(ContextId::const_new::<8>()));
-        assert_eq!(eq_calls.load(Ordering::Relaxed), 256);
         Some(())
     })();
     assert_eq!(checked, Some(()));
@@ -560,20 +467,6 @@ mod check_slices_byte_limit {
         // Streaming exits immediately on item index 1 without visiting later items or slices.
         assert_eq!(first_reads.load(Ordering::Relaxed), 2);
         assert_eq!(trailing_reads.load(Ordering::Relaxed), 0);
-
-        // Also exercise checked_total_payload_bytes directly across ok and overflow bounds.
-        assert_eq!(crate::checked_total_payload_bytes(&[]), Ok(0));
-        assert_eq!(
-            crate::checked_total_payload_bytes(&[
-                MAX_CONTEXT_TOTAL_BYTES / 2,
-                MAX_CONTEXT_TOTAL_BYTES / 2
-            ]),
-            Ok(MAX_CONTEXT_TOTAL_BYTES)
-        );
-        assert_eq!(
-            crate::checked_total_payload_bytes(&[MAX_CONTEXT_TOTAL_BYTES, 1]),
-            Err(ContextError::ByteLimitExceeded)
-        );
     }
 }
 
@@ -594,6 +487,32 @@ mod bounded_static_str {
             let oversized: &'static str =
                 alloc::boxed::Box::leak("x".repeat(MAX_CONTEXT_TOTAL_BYTES + 1).into_boxed_str());
             assert_eq!(BoundedStaticStr::try_new(oversized), None);
+        }
+
+        #[test]
+        fn enforces_exact_two_mib_byte_limit_for_ascii_and_multibyte_utf8() {
+            let exact_ascii: &'static str =
+                alloc::boxed::Box::leak("x".repeat(2_097_152).into_boxed_str());
+            assert_eq!(
+                BoundedStaticStr::try_new(exact_ascii).map(|s| s.as_str().len()),
+                Some(2_097_152)
+            );
+            let oversized_ascii: &'static str =
+                alloc::boxed::Box::leak("x".repeat(2_097_153).into_boxed_str());
+            assert_eq!(BoundedStaticStr::try_new(oversized_ascii), None);
+
+            // Multibyte UTF-8 enforces byte length (2 bytes per `é`), not char count.
+            let exact_utf8: &'static str =
+                alloc::boxed::Box::leak("é".repeat(1_048_576).into_boxed_str());
+            assert_eq!(exact_utf8.len(), 2_097_152);
+            assert_eq!(
+                BoundedStaticStr::try_new(exact_utf8).map(|s| s.as_str().len()),
+                Some(2_097_152)
+            );
+            let oversized_utf8: &'static str =
+                alloc::boxed::Box::leak("é".repeat(1_048_577).into_boxed_str());
+            assert_eq!(oversized_utf8.len(), 2_097_154);
+            assert_eq!(BoundedStaticStr::try_new(oversized_utf8), None);
         }
     }
 }
@@ -992,7 +911,7 @@ mod context_store {
         fn enforces_store_capacity_and_resolves_hash_collisions() {
             let checked = (|| -> Option<()> {
                 // Capacity limit fails closed without advancing next_id.
-                let entries = measured_entries(crate::MAX_CONTEXT_STORE_ENTRIES);
+                let entries = measured_entries(MAX_CONTEXT_STORE_ENTRIES);
                 let mut full_store = ContextStore::from_entries(entries).ok()?;
                 let next_before = full_store.next_id();
                 let extra =
@@ -1012,6 +931,94 @@ mod context_store {
                 assert_eq!(col.intern(a), Ok(id_a));
                 assert_eq!(col.intern(b), Ok(id_b));
                 assert_eq!(col.next_id(), Some(ContextId::const_new::<3>()));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn avoids_spurious_eq_checks_for_uniform_byte_family() {
+            use core::hash::{Hash, Hasher};
+            use core::sync::atomic::{AtomicUsize, Ordering};
+
+            #[derive(Debug)]
+            struct EqCountedByte {
+                byte: u8,
+                eq_calls: alloc::sync::Arc<AtomicUsize>,
+            }
+
+            impl Clone for EqCountedByte {
+                fn clone(&self) -> Self {
+                    Self { byte: self.byte, eq_calls: alloc::sync::Arc::clone(&self.eq_calls) }
+                }
+            }
+
+            impl PartialEq for EqCountedByte {
+                fn eq(&self, other: &Self) -> bool {
+                    let _ = self.eq_calls.fetch_add(1, Ordering::Relaxed);
+                    self.byte == other.byte
+                }
+            }
+
+            impl Eq for EqCountedByte {}
+
+            impl Hash for EqCountedByte {
+                fn hash<H: Hasher>(&self, state: &mut H) {
+                    self.byte.hash(state);
+                }
+            }
+
+            impl ContextItemBytes for EqCountedByte {
+                fn context_item_bytes(&self) -> usize {
+                    1
+                }
+
+                fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+                    self.byte.feed_canonical_bytes(sink);
+                }
+            }
+
+            let checked = (|| -> Option<()> {
+                let eq_calls = alloc::sync::Arc::new(AtomicUsize::new(0));
+                let make_ctx = |byte: u8| {
+                    let items: Vec<EqCountedByte> = (0..256)
+                        .map(|_| EqCountedByte {
+                            byte,
+                            eq_calls: alloc::sync::Arc::clone(&eq_calls),
+                        })
+                        .collect();
+                    Context::try_new(items).ok()
+                };
+
+                let mut store: ContextStore<EqCountedByte> = ContextStore::new();
+                let mut entries = Vec::with_capacity(192);
+                for i in 0u8..192 {
+                    let ctx = make_ctx(i)?;
+                    let id = store.intern(ctx.clone()).ok()?;
+                    entries.push((id, ctx));
+                }
+
+                // 192 distinct repeated-byte contexts intern without spurious
+                // full-context equality comparisons during insertion or resize.
+                assert_eq!(store.len(), 192);
+                assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
+
+                // Absent 193rd repeated-byte context compares hashes only (0 eq calls).
+                let absent = make_ctx(192)?;
+                assert_eq!(store.find_id(&absent), None);
+                assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
+
+                // Reconstructing via from_entries also avoids spurious equality comparisons.
+                let rebuilt = ContextStore::from_entries(entries).ok()?;
+                assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(rebuilt.len(), 192);
+                assert_eq!(rebuilt.find_id(&absent), None);
+                assert_eq!(eq_calls.load(Ordering::Relaxed), 0);
+
+                // Looking up one present entry checks equality only against its own matching slot.
+                let present = make_ctx(7)?;
+                assert_eq!(store.find_id(&present), Some(ContextId::const_new::<8>()));
+                assert_eq!(eq_calls.load(Ordering::Relaxed), 256);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -1128,7 +1135,7 @@ mod context_store {
                 );
                 assert_eq!(max_store.next_id(), None);
 
-                let entries = measured_entries(crate::MAX_CONTEXT_STORE_ENTRIES);
+                let entries = measured_entries(MAX_CONTEXT_STORE_ENTRIES);
                 let mut full_store = ContextStore::from_entries(entries).ok()?;
                 let full_next = full_store.next_id();
                 let extra_ctx =
@@ -1263,13 +1270,12 @@ mod context_store {
                     Err(ContextStoreError::DuplicateContext { .. })
                 ));
 
-                let mut entries = measured_entries(crate::MAX_CONTEXT_STORE_ENTRIES);
+                let mut entries = measured_entries(MAX_CONTEXT_STORE_ENTRIES);
                 assert!(ContextStore::from_entries(entries.clone()).is_ok());
                 let extra_ctx =
                     Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }]).ok()?;
-                let extra_id = ContextId::try_from_u64(
-                    u64::try_from(crate::MAX_CONTEXT_STORE_ENTRIES + 1).ok()?,
-                )?;
+                let extra_id =
+                    ContextId::try_from_u64(u64::try_from(MAX_CONTEXT_STORE_ENTRIES + 1).ok()?)?;
                 entries.push((extra_id, extra_ctx));
                 assert!(matches!(
                     ContextStore::from_entries(entries),
@@ -1388,12 +1394,11 @@ mod context_store {
                 );
 
                 // CapacityExceeded fails closed.
-                let mut entries = measured_entries(crate::MAX_CONTEXT_STORE_ENTRIES);
+                let mut entries = measured_entries(MAX_CONTEXT_STORE_ENTRIES);
                 let extra_ctx =
                     Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }]).ok()?;
-                let extra_id = ContextId::try_from_u64(
-                    u64::try_from(crate::MAX_CONTEXT_STORE_ENTRIES + 1).ok()?,
-                )?;
+                let extra_id =
+                    ContextId::try_from_u64(u64::try_from(MAX_CONTEXT_STORE_ENTRIES + 1).ok()?)?;
                 entries.push((extra_id, extra_ctx));
                 assert!(matches!(
                     ContextStore::from_entries_with_next_id(entries, None),
@@ -1440,9 +1445,9 @@ mod context_store {
                 assert!(!independent.is_monotonic_extension_of(&w0_one));
                 assert!(!independent.is_monotonic_extension_of(&w0_two));
 
-                // Deep clone chain past MAX_STORE_LINEAGE_DEPTH resets cleanly and fails closed.
+                // Deep clone chain past the 16-hop lineage depth resets cleanly and fails closed.
                 let mut deep = s0.clone();
-                for _ in 0..=crate::MAX_STORE_LINEAGE_DEPTH {
+                for _ in 0..=16usize {
                     deep = deep.clone();
                 }
                 assert!(!deep.is_monotonic_extension_of(&w0_one));

@@ -1015,11 +1015,3 @@ pub fn apply_human_ruling(
         event,
     })
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/engine.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/engine.rs"]
-mod proptests;

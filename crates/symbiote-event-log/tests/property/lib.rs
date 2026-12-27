@@ -1,8 +1,11 @@
 use proptest::prelude::*;
-
-use super::{
+use symbiote_event_log::{
     CausalDepth, DiagnosticTimestamp, EventCapacity, EventId, LocalSeq, ProducerId, Proposal,
 };
+
+#[cfg(feature = "serde")]
+#[path = "../common/compact_serializer.rs"]
+mod compact_serializer;
 
 proptest! {
     #[test]
@@ -34,6 +37,11 @@ proptest! {
         if let Some(seq) = parsed {
             prop_assert_eq!(seq.as_u64(), raw);
             prop_assert_eq!(raw.to_string().parse::<LocalSeq>().ok(), Some(seq));
+            if raw < 9_223_372_036_854_775_807 {
+                prop_assert_eq!(seq.next().map(LocalSeq::as_u64), Some(raw + 1));
+            } else {
+                prop_assert_eq!(seq.next(), None);
+            }
         } else {
             prop_assert!(raw.to_string().parse::<LocalSeq>().is_err());
         }
@@ -43,13 +51,18 @@ proptest! {
 
     #[test]
     fn causal_depth_and_event_capacity_enforce_bounds_and_from_str(
-        depth_raw in 0u16..=u16::MAX,
-        cap_raw in prop_oneof![0u32..=128, 65_530u32..=65_542u32],
+        depth_raw in prop_oneof![Just(0u16), Just(65_535u16), 1u16..=65_534u16],
+        cap_raw in prop_oneof![Just(0u32), 1u32..=128, 65_530u32..=65_542u32],
     ) {
         let depth = CausalDepth::try_new(depth_raw);
         prop_assert!(depth.is_ok());
         if let Ok(d) = depth {
             prop_assert_eq!(depth_raw.to_string().parse::<CausalDepth>().ok(), Some(d));
+            if depth_raw < 65_535 {
+                prop_assert_eq!(d.increment().map(CausalDepth::as_u16), Some(depth_raw + 1));
+            } else {
+                prop_assert_eq!(d.increment(), None);
+            }
         }
         let bad_depth = format!("d{depth_raw}");
         prop_assert!(bad_depth.parse::<CausalDepth>().is_err());
@@ -57,6 +70,7 @@ proptest! {
         let expected_cap = (1..=65_536u32).contains(&cap_raw);
         let cap = EventCapacity::try_from_u32(cap_raw);
         prop_assert_eq!(cap.is_some(), expected_cap);
+        prop_assert_eq!(EventCapacity::try_from_usize(cap_raw as usize), cap);
         prop_assert_eq!(cap_raw.to_string().parse::<EventCapacity>().is_ok(), expected_cap);
         let bad_cap = format!("c{cap_raw}");
         prop_assert!(bad_cap.parse::<EventCapacity>().is_err());
@@ -75,6 +89,8 @@ proptest! {
         let other = EventId::try_new(other_producer, other_seq);
         prop_assert!(built.is_ok() && other.is_ok());
         if let (Ok(id), Ok(other_id)) = (built, other) {
+            prop_assert_eq!(id.producer_id().as_u16(), producer);
+            prop_assert_eq!(id.local_seq().as_u64(), seq);
             prop_assert_eq!(id.same_producer(other_id), producer == other_producer);
             prop_assert_eq!(
                 id.precedes_same_producer(other_id),
@@ -108,13 +124,13 @@ proptest! {
                 prop_assert!(serde_json::from_str::<EventId>(&bad_json).is_err());
                 let compact_ok = serde::Serialize::serialize(
                     &id,
-                    super::tests::CompactSerializer { fail_at: None },
+                    compact_serializer::CompactSerializer { fail_at: None },
                 );
                 prop_assert!(compact_ok.is_ok());
                 for fail in [0, 1, usize::MAX] {
                     let compact_err = serde::Serialize::serialize(
                         &id,
-                        super::tests::CompactSerializer { fail_at: Some(fail) },
+                        compact_serializer::CompactSerializer { fail_at: Some(fail) },
                     );
                     prop_assert!(compact_err.is_err());
                 }

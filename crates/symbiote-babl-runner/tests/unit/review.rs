@@ -2345,8 +2345,9 @@ mod derive_affected_crates {
     use symbiote_babl::MAX_AFFECTED_CRATES;
     use symbiote_babl_runner::review::{DiffFileChange, DiffFileStatus, derive_affected_crates};
 
-    fn mod_change(path: impl Into<String>) -> DiffFileChange {
-        DiffFileChange::try_new(DiffFileStatus::Modified, None, path.into()).expect("valid change")
+    fn mod_change(path: impl Into<String>) -> Result<DiffFileChange, String> {
+        DiffFileChange::try_new(DiffFileStatus::Modified, None, path.into())
+            .map_err(|e| e.to_string())
     }
 
     #[test]
@@ -2411,27 +2412,30 @@ mod derive_affected_crates {
     }
 
     #[test]
-    fn deduplicates_sorts_and_caps_crates_with_exact_omission_count() {
+    fn deduplicates_sorts_and_caps_crates_with_exact_omission_count() -> Result<(), String> {
         let exact: Vec<DiffFileChange> = (0..MAX_AFFECTED_CRATES)
             .map(|i| mod_change(format!("crates/crate-{i:03}/src/lib.rs")))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let exact_res = derive_affected_crates(&exact);
         assert_eq!(exact_res.crates.len(), MAX_AFFECTED_CRATES);
         assert_eq!(exact_res.omitted, 0);
 
-        let mut many: Vec<DiffFileChange> =
-            (0..70).rev().map(|i| mod_change(format!("crates/crate-{i:03}/src/lib.rs"))).collect();
-        many.push(mod_change("apps/symbiote/src/lib.rs"));
-        many.push(mod_change("xtask/src/main.rs"));
-        many.push(mod_change("crates/crate-000/src/other.rs"));
-        many.push(mod_change("crates/BAD_UPPER/src/lib.rs"));
-        many.push(mod_change("README.md"));
+        let mut many: Vec<DiffFileChange> = (0..70)
+            .rev()
+            .map(|i| mod_change(format!("crates/crate-{i:03}/src/lib.rs")))
+            .collect::<Result<_, _>>()?;
+        many.push(mod_change("apps/symbiote/src/lib.rs")?);
+        many.push(mod_change("xtask/src/main.rs")?);
+        many.push(mod_change("crates/crate-000/src/other.rs")?);
+        many.push(mod_change("crates/BAD_UPPER/src/lib.rs")?);
+        many.push(mod_change("README.md")?);
 
         let capped = derive_affected_crates(&many);
         assert_eq!(capped.crates.len(), MAX_AFFECTED_CRATES);
         assert_eq!(capped.omitted, 72 - MAX_AFFECTED_CRATES);
         assert_eq!(capped.crates.as_slice()[0].as_str(), "crate-000");
         assert_eq!(capped.crates.as_slice()[MAX_AFFECTED_CRATES - 1].as_str(), "crate-063");
+        Ok(())
     }
 }
 

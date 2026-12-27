@@ -1,6 +1,7 @@
 //! Native `syn` AST ratchet enforcing public-API-only (`use <crate_name>::...;`)
-//! imports inside `crates/*/tests/{unit,property}/` and `apps/*/tests/{unit,property}/`,
-//! paired with an explicit shrinking allowlist for existing legacy white-box test files.
+//! imports inside `crates/*/tests/{unit,property,common}/` and
+//! `apps/*/tests/{unit,property,common}/`, paired with an explicit shrinking
+//! allowlist for existing legacy white-box test files.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -124,13 +125,6 @@ pub(super) const BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST: &[&str] = &[
     "crates/symbiote-atlas/tests/unit/routing.rs",
     "crates/symbiote-atlas/tests/unit/sdlc.rs",
     "crates/symbiote-atlas/tests/unit/sdlc_test_support.rs",
-    "crates/symbiote-context/tests/property/lib.rs",
-    "crates/symbiote-context/tests/unit/lib.rs",
-    "crates/symbiote-event-log/tests/property/lib.rs",
-    "crates/symbiote-event-log/tests/property/log.rs",
-    "crates/symbiote-event-log/tests/unit/causal_index.rs",
-    "crates/symbiote-event-log/tests/unit/lib.rs",
-    "crates/symbiote-event-log/tests/unit/log.rs",
     "crates/symbiote-kernel/tests/property/contributions.rs",
     "crates/symbiote-kernel/tests/property/domain.rs",
     "crates/symbiote-kernel/tests/property/proofs.rs",
@@ -177,10 +171,6 @@ pub(super) const BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST: &[&str] = &[
     "crates/symbiote-plan/tests/unit/net_size.rs",
     "crates/symbiote-plan/tests/unit/parser.rs",
     "crates/symbiote-plan/tests/unit/proofs.rs",
-    "crates/symbiote-provider-contract/tests/property/envelope.rs",
-    "crates/symbiote-provider-contract/tests/property/prompt.rs",
-    "crates/symbiote-provider-contract/tests/unit/envelope.rs",
-    "crates/symbiote-provider-contract/tests/unit/prompt.rs",
     "crates/symbiote-runtime/tests/property/artifact_store.rs",
     "crates/symbiote-runtime/tests/property/babl_signal.rs",
     "crates/symbiote-runtime/tests/property/clock.rs",
@@ -247,14 +237,6 @@ pub(super) const BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST: &[&str] = &[
     "crates/symbiote-runtime/tests/unit/sync_probe.rs",
     "crates/symbiote-runtime/tests/unit/temp_id.rs",
     "crates/symbiote-runtime/tests/unit/worker.rs",
-    "crates/symbiote-scheduler/tests/property/domain.rs",
-    "crates/symbiote-scheduler/tests/property/plan.rs",
-    "crates/symbiote-scheduler/tests/property/policy.rs",
-    "crates/symbiote-scheduler/tests/property/proofs.rs",
-    "crates/symbiote-scheduler/tests/unit/domain.rs",
-    "crates/symbiote-scheduler/tests/unit/plan.rs",
-    "crates/symbiote-scheduler/tests/unit/policy.rs",
-    "crates/symbiote-scheduler/tests/unit/proofs.rs",
     "crates/symbiote-sim/tests/property/adapter_chaos.rs",
     "crates/symbiote-sim/tests/property/babl_telemetry.rs",
     "crates/symbiote-sim/tests/property/boundary_chaos.rs",
@@ -323,7 +305,7 @@ struct ImportCheckCtx<'a> {
 }
 
 /// Enforce public-API-only imports across every `.rs` file under
-/// `crates/*/tests/{unit,property}/` and `apps/*/tests/{unit,property}/`,
+/// `crates/*/tests/{unit,property,common}/` and `apps/*/tests/{unit,property,common}/`,
 /// permitting only legacy files recorded in [`BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST`]
 /// and failing closed whenever an allowlisted file is clean or missing so the
 /// allowlist strictly shrinks over time.
@@ -348,7 +330,7 @@ pub(super) fn check_blackbox_unit_prop_imports_with(
             let private_lib_items = collect_private_lib_root_items(&pkg_dir)?;
             let ctx =
                 ImportCheckCtx { crate_ident: &crate_ident, private_lib_items: &private_lib_items };
-            for subdir in ["unit", "property"] {
+            for subdir in ["unit", "property", "common"] {
                 let test_dir = pkg_dir.join("tests").join(subdir);
                 if !test_dir.is_dir() {
                     continue;
@@ -400,14 +382,14 @@ pub(super) fn check_blackbox_unit_prop_imports_with(
             && !stale.iter().any(|msg| msg.contains(&format!("`{entry}`")))
         {
             stale.push(format!(
-                "stale `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST` entry `{entry}` does not match any existing `tests/{{unit,property}}/` file and must be removed"
+                "stale `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST` entry `{entry}` does not match any existing `tests/{{unit,property,common}}/` file and must be removed"
             ));
         }
     }
 
     if !violations.is_empty() {
         return Err(format!(
-            "white-box imports found in `tests/{{unit,property}}/` (use public `<crate_name>::...;` imports):\n  {}",
+            "white-box imports found in `tests/{{unit,property,common}}/` (use public `<crate_name>::...;` imports):\n  {}",
             violations.join("\n  ")
         ));
     }
@@ -479,13 +461,17 @@ fn collect_private_lib_root_items(pkg_dir: &Path) -> Result<BTreeSet<String>, St
 }
 
 #[cfg(test)]
-pub(super) fn find_whitebox_import(
-    source: &str,
-    crate_ident: &str,
-    private_lib_items: &BTreeSet<String>,
-) -> Result<Option<WhiteBoxImportViolation>, String> {
-    let ctx = ImportCheckCtx { crate_ident, private_lib_items };
-    find_whitebox_import_in_source(source, &ctx)
+pub(super) mod test_support {
+    use super::*;
+
+    pub(in crate::verify_checks) fn find_whitebox_import(
+        source: &str,
+        crate_ident: &str,
+        private_lib_items: &BTreeSet<String>,
+    ) -> Result<Option<WhiteBoxImportViolation>, String> {
+        let ctx = ImportCheckCtx { crate_ident, private_lib_items };
+        find_whitebox_import_in_source(source, &ctx)
+    }
 }
 
 fn find_whitebox_import_in_source(

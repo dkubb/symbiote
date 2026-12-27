@@ -39,5 +39,13 @@ symbiote-petri     = { path = "../symbiote-petri", default-features = false }
 workspace = true
 
 [[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+
+[[test]]
+name = "property"
+path = "tests/property/main.rs"
+
+[[test]]
 name = "scheduler_scenarios"
 path = "tests/integration/scheduler_scenarios.rs"

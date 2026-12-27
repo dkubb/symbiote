@@ -6,16 +6,23 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, PlaceId, TransitionId};
 
-use super::test_support::{
-    apply_all, build_enlarged_created_state, build_parallel_state, build_ready_work_state,
-    guarded_with_sibling, single_atomic_workflow,
+use symbiote_scheduler::{
+    AdmissionCount, BlockedCounts, CapabilityPriorityRanker, Capacity, CausalFifoRanker,
+    CreatedJobCount, DiagnosisDisposition, DispositionKind, MAX_SELECTED_BATCH, Ranker,
+    SchedulerPolicy, SelectedBatch, SelectedBatchError, SessionDisposition, SessionPriorityRanker,
+    UnmatchedTokenBatch, UnmatchedTokenBatchError, plan_diagnosis, plan_session_submissions,
+    plan_submissions, rank_created_jobs, verify_ranked_prefix,
 };
-use super::{
-    MAX_SELECTED_BATCH, SelectedBatch, SelectedBatchError, SessionDisposition, UnmatchedTokenBatch,
-    UnmatchedTokenBatchError, plan_submissions, rank_created_jobs, verify_ranked_prefix,
+
+#[path = "../common/plan_test_support.rs"]
+mod common_support;
+#[path = "plan_test_support.rs"]
+mod unit_support;
+
+use common_support::{
+    apply_all, build_parallel_state, build_ready_work_state, single_atomic_workflow,
 };
-use crate::domain::{AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind};
-use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
+use unit_support::{build_enlarged_created_state, guarded_with_sibling};
 
 fn summary(job_id: u64, capability: u16, depth: u16) -> CreatedJobSummary {
     let job_res = JobId::try_from_u64(job_id);
@@ -295,6 +302,47 @@ mod rank_created_jobs {
                 jobs[2].job_id,
                 jobs[4].job_id,
             ]
+        );
+    }
+
+    #[test]
+    fn resolves_rank_depth_job_id_and_equal_entry_comparisons() {
+        let rank_low = summary(2, 1, 1);
+        let rank_high = summary(1, 2, 0);
+        assert_eq!(
+            rank_created_jobs(&[rank_high, rank_low], &CapabilityPriorityRanker),
+            vec![rank_low.job_id, rank_high.job_id]
+        );
+        assert_eq!(
+            rank_created_jobs(&[rank_low, rank_high], &CapabilityPriorityRanker),
+            vec![rank_low.job_id, rank_high.job_id]
+        );
+
+        let depth_low = summary(2, 1, 0);
+        let depth_high = summary(1, 1, 1);
+        assert_eq!(
+            rank_created_jobs(&[depth_high, depth_low], &CapabilityPriorityRanker),
+            vec![depth_low.job_id, depth_high.job_id]
+        );
+        assert_eq!(
+            rank_created_jobs(&[depth_low, depth_high], &CapabilityPriorityRanker),
+            vec![depth_low.job_id, depth_high.job_id]
+        );
+
+        let id_low = summary(1, 1, 1);
+        let id_high = summary(2, 1, 1);
+        assert_eq!(
+            rank_created_jobs(&[id_high, id_low], &CapabilityPriorityRanker),
+            vec![id_low.job_id, id_high.job_id]
+        );
+        assert_eq!(
+            rank_created_jobs(&[id_low, id_high], &CapabilityPriorityRanker),
+            vec![id_low.job_id, id_high.job_id]
+        );
+
+        assert_eq!(
+            rank_created_jobs(&[id_low, id_low], &CapabilityPriorityRanker),
+            vec![id_low.job_id, id_low.job_id]
         );
     }
 }
@@ -679,8 +727,6 @@ mod verify_ranked_prefix {
 }
 
 mod plan_diagnosis {
-    use crate::{DiagnosisDisposition, plan_diagnosis};
-
     use super::*;
 
     #[test]
@@ -728,8 +774,6 @@ mod plan_session_submissions {
     use symbiote_petri::{
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
     };
-
-    use crate::{SessionPriorityRanker, plan_session_submissions};
 
     use super::*;
 

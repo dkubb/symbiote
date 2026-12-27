@@ -6,17 +6,20 @@ use std::path::Path;
 use proptest::prelude::*;
 use serde_json::json;
 
+use super::test_support::{
+    build_command_specs, build_xtask_command_specs, evaluate_gate, evaluate_gate_with_floor,
+    evaluate_gate_with_floor_and_slack, format_report, format_report_with_floor,
+    parse_llvm_cov_totals,
+};
 use super::{
     CoverageConfig, CoverageFloor, CoverageMode, CoverageSlackCap, CoverageSuite,
     CoverageToolchain, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, LlvmCovAxisDto,
     WORKSPACE_COVERAGE_FLOOR, WORKSPACE_COVERAGE_SLACK_CAP, WORKSPACE_PROPERTY_COVERAGE_FLOOR,
     WORKSPACE_PROPERTY_COVERAGE_SLACK_CAP, XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP,
     XTASK_PROPERTY_COVERAGE_FLOOR, XTASK_PROPERTY_COVERAGE_SLACK_CAP, append_uncovered_files,
-    build_command_specs, build_xtask_command_specs, decode_report_stdout, evaluate_gate,
-    evaluate_gate_with_floor, evaluate_gate_with_floor_and_slack, format_report,
-    format_report_with_floor, parse_args, parse_axis_dto, parse_llvm_cov_report,
-    parse_llvm_cov_totals, resolve_coverage_toolchain, resolve_coverage_toolchain_with, run,
-    run_command_stdout, run_with_cargo, workspace_floor_for_suite, xtask_floor_for_suite,
+    decode_report_stdout, parse_args, parse_axis_dto, parse_llvm_cov_report,
+    resolve_coverage_toolchain, resolve_coverage_toolchain_with, run, run_command_stdout,
+    run_with_cargo, workspace_floor_for_suite, xtask_floor_for_suite,
 };
 use crate::domain::{AxisCounts, CoverageAxis};
 
@@ -89,15 +92,25 @@ proptest! {
             )
         );
 
-        // Specs builders across all suites
-        let (c1, t1, r1) = build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, suite);
-        let (c2, t2, r2) = build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, suite);
-        prop_assert_eq!(c1.args.contains(&OsString::from("--workspace")), true);
-        prop_assert_eq!(t1.args.contains(&OsString::from("-E")), suite != CoverageSuite::Combined);
-        prop_assert_eq!(r1.args.contains(&OsString::from("--summary-only")), true);
-        prop_assert_eq!(c2.args.contains(&OsString::from("xtask/Cargo.toml")), true);
-        prop_assert_eq!(t2.args.contains(&OsString::from("-E")), suite != CoverageSuite::Combined);
-        prop_assert_eq!(r2.args.contains(&OsString::from("xtask/Cargo.toml")), true);
+        // Specs builders across all suites and external-binary modes
+        for has_prop_bin in [false, true] {
+            let (c1, t1, r1) =
+                build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, suite, has_prop_bin);
+            let (c2, t2, r2) =
+                build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, suite, has_prop_bin);
+            prop_assert_eq!(c1.args.contains(&OsString::from("--workspace")), true);
+            prop_assert_eq!(
+                t1.args.contains(&OsString::from("-E")),
+                suite != CoverageSuite::Combined
+            );
+            prop_assert_eq!(r1.args.contains(&OsString::from("--summary-only")), true);
+            prop_assert_eq!(c2.args.contains(&OsString::from("xtask/Cargo.toml")), true);
+            prop_assert_eq!(
+                t2.args.contains(&OsString::from("-E")),
+                suite != CoverageSuite::Combined
+            );
+            prop_assert_eq!(r2.args.contains(&OsString::from("xtask/Cargo.toml")), true);
+        }
 
         // parse_args: every valid mode & suite flag + duplicates + missing value + unknown flag
         prop_assert!(parse_args(&[]).is_ok());
@@ -262,6 +275,9 @@ proptest! {
         let mut buf = Vec::new();
         prop_assert!(run_with_cargo(&tmp, &["--bad".to_owned()], None, OsStr::new("cargo"), &[], &mut buf).is_err());
         prop_assert!(run_with_cargo(&tmp, &[], Some(OsStr::new("bad!")), OsStr::new("cargo"), &[], &mut buf).is_err());
+        // Missing root Cargo.toml fails closed before spawning cargo.
+        prop_assert!(run_with_cargo(&tmp, &[], None, OsStr::new("cargo"), &[], &mut buf).is_err());
+        prop_assert!(fs::write(tmp.join("Cargo.toml"), "[workspace]\nmembers = []\n").is_ok());
         prop_assert!(
             run_with_cargo(
                 &tmp,
@@ -273,7 +289,8 @@ proptest! {
             )
             .is_err()
         );
-        let (_, _, miss_rep_spec) = build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Combined);
+        let (_, _, miss_rep_spec) =
+            build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Combined, false);
         let mut missing_spec = miss_rep_spec;
         missing_spec.program = OsString::from("/nonexistent/symbiote-missing-cargo");
         prop_assert!(run_command_stdout(&tmp, &missing_spec).is_err());
@@ -298,10 +315,12 @@ proptest! {
             prop_assert!(fs::write(&miss_f, &miss_json).is_ok());
 
             // Script that checks env `FAIL_STEP` (`clean`, `nextest`, `report`, `x_clean`, `x_nextest`, `x_report`, `bad_json`, `ws_miss`)
+            let args_log = tmp.join("args.log");
             let script = tmp.join("fake_cargo.sh");
             let body = format!(
                 "#!/bin/sh\n\
                 sub=\"$2\"\n\
+                printf '%s\\n' \"$*\" >> \"{}\"\n\
                 is_xtask=0\n\
                 for a in \"$@\"; do [ \"$a\" = \"xtask/Cargo.toml\" ] && is_xtask=1; done\n\
                 if [ \"$is_xtask\" = \"0\" ] && [ \"$FAIL_STEP\" = \"$sub\" ]; then echo \"fail $sub\" >&2; exit 1; fi\n\
@@ -314,6 +333,7 @@ proptest! {
                   cat \"{}\"\n\
                 fi\n\
                 exit 0\n",
+                args_log.display(),
                 miss_f.display(),
                 clean_f.display(),
             );
@@ -370,6 +390,106 @@ proptest! {
                     .is_err()
                 );
             }
+            // 3) Manifest detection for external `[[test]] name = "property"` with exact emitted filters + parse errors
+            prop_assert!(fs::create_dir_all(tmp.join("crates/demo/tests/property")).is_ok());
+            prop_assert!(fs::create_dir_all(tmp.join("crates/later")).is_ok());
+            prop_assert!(
+                fs::write(tmp.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/demo\"]\n")
+                    .is_ok()
+            );
+            prop_assert!(
+                fs::write(
+                    tmp.join("crates/demo/Cargo.toml"),
+                    "[package]\nname = \"demo\"\n[[test]]\nname = \"unit\"\npath = \"tests/unit/main.rs\"\n",
+                )
+                .is_ok()
+            );
+            prop_assert!(fs::write(tmp.join("crates/demo/tests/property/main.rs"), "").is_ok());
+            prop_assert!(fs::write(&args_log, "").is_ok());
+            prop_assert!(
+                run_with_cargo(&tmp, &["--property".to_owned()], None, script.as_os_str(), &[], &mut buf)
+                    .is_ok()
+            );
+            let undeclared_ok = fs::read_to_string(&args_log).is_ok_and(|s| {
+                s.contains("-E test(/(^|::)proptests::/)") && !s.contains("binary(=property)")
+            });
+            prop_assert!(undeclared_ok);
+
+            // Asymmetric: workspace declares `property`, xtask does not.
+            prop_assert!(
+                fs::write(
+                    tmp.join("crates/demo/Cargo.toml"),
+                    "[package]\nname = \"demo\"\n[[test]]\nname = \"property\"\npath = \"tests/custom.rs\"\n",
+                )
+                .is_ok()
+            );
+            prop_assert!(fs::write(&args_log, "").is_ok());
+            prop_assert!(
+                run_with_cargo(&tmp, &["--fixed".to_owned()], None, script.as_os_str(), &[], &mut buf)
+                    .is_ok()
+            );
+            let asym_ok = fs::read_to_string(&args_log).is_ok_and(|s| {
+                s.contains("--workspace --all-targets --branch --no-report -E not (binary(=property) | test(/(^|::)proptests::/))")
+                    && s.contains("--manifest-path xtask/Cargo.toml --config-file .config/nextest.toml --all-targets --branch --no-report -E not test(/(^|::)proptests::/)")
+            });
+            prop_assert!(asym_ok);
+
+            // Symmetric: xtask also declares `property`.
+            prop_assert!(
+                fs::write(
+                    tmp.join("xtask/Cargo.toml"),
+                    "[package]\nname = \"xtask\"\n[[test]]\nname = \"property\"\npath = \"tests/custom_x.rs\"\n",
+                )
+                .is_ok()
+            );
+            prop_assert!(fs::write(&args_log, "").is_ok());
+            prop_assert!(
+                run_with_cargo(&tmp, &["--fixed".to_owned()], None, script.as_os_str(), &[], &mut buf)
+                    .is_ok()
+            );
+            let sym_ok = fs::read_to_string(&args_log).is_ok_and(|s| {
+                s.matches("not (binary(=property) | test(/(^|::)proptests::/))").count() == 2
+            });
+            prop_assert!(sym_ok);
+
+            // Later malformed member manifest must still error after an earlier match.
+            prop_assert!(
+                fs::write(
+                    tmp.join("Cargo.toml"),
+                    "[workspace]\nmembers = [\"crates/demo\", \"crates/later\"]\n",
+                )
+                .is_ok()
+            );
+            prop_assert!(fs::write(tmp.join("crates/later/Cargo.toml"), "bad = [toml").is_ok());
+            prop_assert!(
+                run_with_cargo(&tmp, &[], None, script.as_os_str(), &[], &mut buf).is_err()
+            );
+
+            prop_assert!(
+                fs::write(
+                    tmp.join("Cargo.toml"),
+                    "[package]\nname = \"root-only\"\n[[test]]\nname = \"property\"\npath = \"tests/p.rs\"\n",
+                )
+                .is_ok()
+            );
+            prop_assert!(run_with_cargo(&tmp, &[], None, script.as_os_str(), &[], &mut buf).is_ok());
+            prop_assert!(fs::write(tmp.join("xtask/Cargo.toml"), "bad = [toml").is_ok());
+            prop_assert!(
+                run_with_cargo(&tmp, &[], None, script.as_os_str(), &[], &mut buf).is_err()
+            );
+            drop(fs::remove_file(tmp.join("xtask/Cargo.toml")));
+            prop_assert!(
+                fs::write(tmp.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/demo\"]\n")
+                    .is_ok()
+            );
+            prop_assert!(fs::write(tmp.join("crates/demo/Cargo.toml"), "bad = [toml").is_ok());
+            prop_assert!(
+                run_with_cargo(&tmp, &[], None, script.as_os_str(), &[], &mut buf).is_err()
+            );
+            prop_assert!(fs::write(tmp.join("Cargo.toml"), "[package]\nname = \"no-ws\"\n").is_ok());
+            prop_assert!(
+                run_with_cargo(&tmp, &[], None, script.as_os_str(), &[], &mut buf).is_err()
+            );
         }
 
         drop(fs::remove_dir_all(&tmp));

@@ -4753,11 +4753,3 @@ pub fn execute_watch_dyn(
 ) -> Result<WatchReport, RunnerError> {
     execute_watch_dyn_with_cargo(options, runner, clock, temp_id, drain_wait, interrupt, "cargo")
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/watch.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/watch.rs"]
-mod proptests;

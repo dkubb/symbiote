@@ -9,15 +9,18 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, PlaceId, TransitionId};
 
-use super::test_support::{build_parallel_state, build_ready_work_state};
-use super::{
-    DiagnosisDisposition, MAX_SELECTED_BATCH, SelectedBatch, SelectedBatchError,
-    SessionDisposition, UnmatchedTokenBatch, UnmatchedTokenBatchError, plan_diagnosis,
-    plan_submissions, rank_created_jobs, verify_ranked_prefix,
+use symbiote_scheduler::{
+    AdmissionCount, BlockedCounts, CapabilityPriorityRanker, Capacity, CausalFifoRanker,
+    CreatedJobCount, DiagnosisDisposition, DispositionKind, MAX_SELECTED_BATCH, SchedulerPolicy,
+    SelectedBatch, SelectedBatchError, SessionDisposition, SessionPriorityRanker,
+    UnmatchedTokenBatch, UnmatchedTokenBatchError, plan_diagnosis, plan_session_submissions,
+    plan_submissions, rank_created_jobs, selected_count, verify_ranked_prefix,
 };
-use crate::domain::{AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind};
-use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, SchedulerPolicy};
-use crate::proofs::selected_count;
+
+#[path = "../common/plan_test_support.rs"]
+mod common_support;
+
+use common_support::{build_parallel_state, build_ready_work_state};
 
 mod selected_batch {
     use std::collections::BTreeSet;
@@ -299,6 +302,78 @@ mod rank_created_jobs {
                 prop_assert!(ordered);
             }
         }
+
+        #[test]
+        fn orders_distinct_pairs_by_rank_depth_job_id_and_preserves_equal_entries(
+            lhs_cap in 1u16..=3,
+            lhs_depth in 0u16..=3,
+            lhs_id_raw in 1u64..=4,
+            rhs_cap in 1u16..=3,
+            rhs_depth in 0u16..=3,
+            rhs_id_delta in 1u64..=4,
+        ) {
+            let rhs_id_raw = lhs_id_raw + rhs_id_delta;
+            let lhs_id = JobId::try_from_u64(lhs_id_raw);
+            let rhs_id = JobId::try_from_u64(rhs_id_raw);
+            let lhs_cap_id = CapabilityId::try_from_u16(lhs_cap);
+            let rhs_cap_id = CapabilityId::try_from_u16(rhs_cap);
+            let lhs_depth_val = CausalDepth::try_new(lhs_depth).ok();
+            let rhs_depth_val = CausalDepth::try_new(rhs_depth).ok();
+            prop_assert!(
+                lhs_id.is_some()
+                    && rhs_id.is_some()
+                    && lhs_cap_id.is_some()
+                    && rhs_cap_id.is_some()
+                    && lhs_depth_val.is_some()
+                    && rhs_depth_val.is_some()
+            );
+            if let (
+                Some(lhs_id),
+                Some(rhs_id),
+                Some(lhs_cap_id),
+                Some(rhs_cap_id),
+                Some(lhs_depth_val),
+                Some(rhs_depth_val),
+            ) = (lhs_id, rhs_id, lhs_cap_id, rhs_cap_id, lhs_depth_val, rhs_depth_val)
+            {
+                let lhs = CreatedJobSummary {
+                    job_id: lhs_id,
+                    session_id: symbiote_kernel::SessionId::const_new::<1>(),
+                    scope: ROOT_SCOPE_ID,
+                    revision: INITIAL_REVISION_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: lhs_cap_id,
+                    causal_depth: lhs_depth_val,
+                };
+                let rhs = CreatedJobSummary {
+                    job_id: rhs_id,
+                    session_id: symbiote_kernel::SessionId::const_new::<1>(),
+                    scope: ROOT_SCOPE_ID,
+                    revision: INITIAL_REVISION_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: rhs_cap_id,
+                    causal_depth: rhs_depth_val,
+                };
+                let expected = if (lhs_cap, lhs_depth, lhs_id_raw) < (rhs_cap, rhs_depth, rhs_id_raw)
+                {
+                    [lhs_id, rhs_id]
+                } else {
+                    [rhs_id, lhs_id]
+                };
+                prop_assert_eq!(
+                    rank_created_jobs(&[lhs, rhs], &CapabilityPriorityRanker),
+                    expected.to_vec()
+                );
+                prop_assert_eq!(
+                    rank_created_jobs(&[rhs, lhs], &CapabilityPriorityRanker),
+                    expected.to_vec()
+                );
+                prop_assert_eq!(
+                    rank_created_jobs(&[lhs, lhs], &CapabilityPriorityRanker),
+                    vec![lhs_id, lhs_id]
+                );
+            }
+        }
     }
 }
 
@@ -451,8 +526,6 @@ mod plan_session_submissions {
     use symbiote_petri::{
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
     };
-
-    use crate::{SessionPriorityRanker, plan_session_submissions};
 
     use super::*;
 
@@ -664,7 +737,7 @@ mod plan_session_submissions {
     }
 }
 
-mod plan_diagnosis_props {
+mod plan_diagnosis {
     use super::*;
 
     proptest! {
@@ -685,6 +758,7 @@ mod plan_diagnosis_props {
                 } else {
                     build_ready_work_state(ready_mode)
                 };
+                prop_assert!(state.is_some());
                 if let Some(state) = state {
                     let view = state.view();
                     let sub = plan_submissions(&view, &policy);

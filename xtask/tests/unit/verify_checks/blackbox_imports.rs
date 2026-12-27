@@ -240,3 +240,16 @@ fn blackbox_unit_prop_imports_enforces_shrinking_allowlist_and_fails_closed() ->
 
     Ok(())
 }
+
+#[test]
+fn rejects_whitebox_imports_in_tests_common() -> Result<(), String> {
+    let dir = TempDir::new("blackbox-common")?;
+    dir.write("crates/demo-pkg/Cargo.toml", "[package]\nname = \"demo-pkg\"\n")?;
+    dir.write("crates/demo-pkg/src/lib.rs", "mod priv_mod;\npub fn ok() {}\n")?;
+    dir.write("crates/demo-pkg/tests/common/helper.rs", "use crate::priv_mod;\n")?;
+    let common_err = check_blackbox_unit_prop_imports_with(&dir.path, &[])
+        .err()
+        .ok_or("expected white-box import in tests/common/ to fail")?;
+    assert!(common_err.contains("crates/demo-pkg/tests/common/helper.rs"), "{common_err}");
+    Ok(())
+}

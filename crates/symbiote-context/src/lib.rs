@@ -614,30 +614,6 @@ verin::verus! {
         }
         Ok(total + item_bytes)
     }
-    /// Spec sum of item payload byte sizes over `sizes[0..n]`.
-    pub open spec fn spec_sum_bytes(sizes: Seq<usize>, n: nat) -> nat
-        decreases n,
-    {
-        if n == 0 {
-            0
-        } else {
-            spec_sum_bytes(sizes, (n - 1) as nat) + sizes[(n - 1) as int] as nat
-        }
-    }
-
-    /// Monotonicity lemma: a prefix byte sum never exceeds the full byte sum.
-    proof fn lemma_sum_bytes_monotone(sizes: Seq<usize>, k: nat, n: nat)
-        requires
-            k <= n,
-            n <= sizes.len(),
-        ensures
-            spec_sum_bytes(sizes, k) <= spec_sum_bytes(sizes, n),
-        decreases n - k,
-    {
-        if k < n {
-            lemma_sum_bytes_monotone(sizes, k, (n - 1) as nat);
-        }
-    }
 
     /// Verified streaming payload-byte accumulator bounded by [`MAX_CONTEXT_TOTAL_BYTES`].
     pub(crate) struct PayloadByteAccumulator {
@@ -706,56 +682,6 @@ verin::verus! {
             }
             self.total
         }
-    }
-
-    /// Accumulates all item payload byte sizes against [`MAX_CONTEXT_TOTAL_BYTES`]
-    /// without overflowing `usize`, accepting iff the exact sum does not exceed
-    /// [`MAX_CONTEXT_TOTAL_BYTES`].
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Verus-verified helper pinned in xtask CORE_HELPER_ENSURES_MANIFEST and exercised by tests"
-        )
-    )]
-    pub(crate) fn checked_total_payload_bytes(
-        sizes: &[usize],
-    ) -> (out: Result<usize, ContextError>)
-        ensures
-            out matches Ok(total) ==> (
-                total as nat == spec_sum_bytes(sizes@, sizes@.len())
-                && total <= MAX_CONTEXT_TOTAL_BYTES
-            ),
-            out matches Err(err) ==> (
-                err == ContextError::ByteLimitExceeded
-                && spec_sum_bytes(sizes@, sizes@.len()) > MAX_CONTEXT_TOTAL_BYTES
-            ),
-    {
-        let mut acc = PayloadByteAccumulator::new();
-        let mut i: usize = 0;
-        while i < sizes.len()
-            invariant
-                i <= sizes@.len(),
-                acc.spec_total() == spec_sum_bytes(sizes@, i as nat),
-            decreases sizes@.len() - i,
-        {
-            let item_bytes = sizes[i];
-            match acc.add_item_bytes(item_bytes) {
-                Ok(()) => {}
-                Err(err) => {
-                    proof {
-                        assert(
-                            spec_sum_bytes(sizes@, (i + 1) as nat)
-                                == acc.spec_total() + item_bytes as nat
-                        );
-                        lemma_sum_bytes_monotone(sizes@, (i + 1) as nat, sizes@.len());
-                    }
-                    return Err(err);
-                }
-            }
-            i += 1;
-        }
-        Ok(acc.total())
     }
 
     /// `true` when the contract of `size_of` allows only `size(item)` as the result for `item`.
@@ -2592,11 +2518,3 @@ where
             .boxed()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/lib.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/lib.rs"]
-mod proptests;

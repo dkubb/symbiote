@@ -615,11 +615,3 @@ pub fn persist_soft_limit_crossings_with_store(
     }
     observer.last_persist_error().cloned().map_or(Ok(()), Err)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/telemetry.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/telemetry.rs"]
-mod proptests;

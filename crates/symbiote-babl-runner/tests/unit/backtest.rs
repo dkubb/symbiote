@@ -2175,30 +2175,34 @@ mod execute_babl_f_backtest_with_programs {
         ) -> Result<Option<ProcessOutput>, ProcessFailure> {
             if !self.written {
                 self.written = true;
-                let mut seed_log = symbiote_babl::SignalLog::with_defaults();
-                let ev = symbiote_babl::build_backtest_signal_event(
-                    symbiote_babl::BacktestEventParams {
-                        fix_commit: GitOid::try_new(FIX_OID).expect("oid"),
-                        detector_kind: CandidateDetectorKind::ClippyConfig,
-                        rule_id: RuleId::try_new("backtest:other".to_owned()).expect("rule"),
-                        stratum: WorkStratum::L2,
-                        pre_fix_caught: true,
-                        post_fix_false_positives: 0,
-                        summary: symbiote_babl::SignalSummary::try_new(
-                            "concurrent backtest 15:1".to_owned(),
-                        )
-                        .expect("summary"),
-                        affected_crates: AffectedCrates::empty(),
-                        linked_tags: LinkedTags::empty(),
-                        causal_parents: CausalParents::empty(),
-                    },
-                );
-                let id = EventId::try_new(symbiote_babl_runner::BABLF_BACKTEST_PRODUCER_ID, 1)
-                    .expect("id");
-                let acc = seed_log.admit(id, ev).expect("admit");
-                let line = symbiote_runtime::encode_babl_signal_record(&acc);
-                symbiote_babl_runner::babl_f::append_line_durably(&self.log_path, &line)
-                    .expect("concurrent write");
+                let write_res: Result<(), String> = (|| {
+                    let mut seed_log = symbiote_babl::SignalLog::with_defaults();
+                    let ev = symbiote_babl::build_backtest_signal_event(
+                        symbiote_babl::BacktestEventParams {
+                            fix_commit: GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?,
+                            detector_kind: CandidateDetectorKind::ClippyConfig,
+                            rule_id: RuleId::try_new("backtest:other".to_owned())
+                                .map_err(|e| e.to_string())?,
+                            stratum: WorkStratum::L2,
+                            pre_fix_caught: true,
+                            post_fix_false_positives: 0,
+                            summary: symbiote_babl::SignalSummary::try_new(
+                                "concurrent backtest 15:1".to_owned(),
+                            )
+                            .map_err(|e| e.to_string())?,
+                            affected_crates: AffectedCrates::empty(),
+                            linked_tags: LinkedTags::empty(),
+                            causal_parents: CausalParents::empty(),
+                        },
+                    );
+                    let id = EventId::try_new(symbiote_babl_runner::BABLF_BACKTEST_PRODUCER_ID, 1)
+                        .map_err(|e| e.to_string())?;
+                    let acc = seed_log.admit(id, ev).map_err(|e| format!("{e:?}"))?;
+                    let line = symbiote_runtime::encode_babl_signal_record(&acc);
+                    symbiote_babl_runner::babl_f::append_line_durably(&self.log_path, &line)
+                        .map_err(|e| e.to_string())
+                })();
+                assert_eq!(write_res, Ok(()));
             }
             self.inner.run_with_env_policy(spec, policy, timeout, inactivity, cancel)
         }
@@ -2228,7 +2232,7 @@ mod execute_babl_f_backtest_with_programs {
         ) -> Result<Option<ProcessOutput>, ProcessFailure> {
             if !self.revoked {
                 self.revoked = true;
-                fs::write(&self.log_path, "").expect("clear log");
+                assert_eq!(fs::write(&self.log_path, "").map_err(|e| e.to_string()), Ok(()));
             }
             self.inner.run_with_env_policy(spec, policy, timeout, inactivity, cancel)
         }

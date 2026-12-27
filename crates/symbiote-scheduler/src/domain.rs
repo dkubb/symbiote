@@ -370,11 +370,3 @@ verin::verus! {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/domain.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/domain.rs"]
-mod proptests;

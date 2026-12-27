@@ -547,7 +547,6 @@ pub fn lock_exclusive_file(
         .map_err(|err| RunnerError::Io { operation, detail: err.to_string() })
         .map(|()| ExclusiveFileGuard(file))
 }
-
 /// Map a non-blocking exclusive signal-log lock failure into
 /// [`RunnerError::SignalLogLocked`] on lock contention (`WouldBlock`) or
 /// [`RunnerError::Io`] on underlying OS locking errors.
@@ -584,11 +583,3 @@ pub fn lock_signal_log_file(
     ExclusiveFileGuard::try_lock(file)
         .map_err(|err| map_signal_log_lock_error(&label, operation, err))
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/types.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/types.rs"]
-mod proptests;

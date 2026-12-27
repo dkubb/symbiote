@@ -565,11 +565,3 @@ pub fn build_backtest_signal_event(params: BacktestEventParams) -> SignalEvent {
         observation,
     )
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/backtest.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/backtest.rs"]
-mod proptests;

@@ -25,6 +25,7 @@ pub use crate::policy::{
     CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy, SessionPriorityRanker,
 };
 pub use crate::proofs::{
-    classify_disposition, compare_tie_break, plan_disposition_action_with_eligible,
-    remaining_capacity, selected_batch_limit, selected_count,
+    EligibleQueueCounts, PlannedDisposition, SelectedDisposition, classify_disposition,
+    compare_tie_break, plan_disposition_action_with_eligible, remaining_capacity,
+    selected_batch_limit, selected_count,
 };

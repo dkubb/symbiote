@@ -296,7 +296,3 @@ impl Clone for CausalIndex {
         Self { entries: self.entries.clone() }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/causal_index.rs"]
-mod tests;

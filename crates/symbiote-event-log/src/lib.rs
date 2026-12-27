@@ -480,11 +480,3 @@ verin::verus! {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/lib.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/lib.rs"]
-mod proptests;

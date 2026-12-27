@@ -33,9 +33,10 @@ pub(crate) use architecture::{check_architecture_doc_parity, check_crate_tier_de
 use architecture::{check_architecture_doc_parity_with, check_crate_tier_dependencies_with};
 pub(crate) use blackbox_imports::check_blackbox_unit_prop_imports;
 #[cfg(test)]
+use blackbox_imports::test_support::find_whitebox_import;
+#[cfg(test)]
 use blackbox_imports::{
     BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST, check_blackbox_unit_prop_imports_with,
-    find_whitebox_import,
 };
 #[cfg(test)]
 use cfg_resolver::{CfgExpr, Satisfiability, parse_cfg_expr_tokens};
@@ -112,6 +113,7 @@ use verin_verus::source_uses_verin_macros;
 pub(crate) use workflows::check_github_workflows_pinned;
 #[cfg(test)]
 use workflows::find_workflow_pinning_violation;
+pub(crate) use workspace::{discover_workspace_member_manifests, read_manifest_table};
 pub(crate) use xtask_docs::{
     check_xtask_command_doc_parity, is_closing_fence, is_markdown_separator_cell,
     parse_opening_fence,
@@ -204,7 +206,7 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
     VerifyCheckDescriptor {
         name: "check_blackbox_unit_prop_imports",
         stratum: WorkStratum::L1ConcreteExecutionAndTriage,
-        rule: "Require public-API-only `use <crate_name>::...;` imports in `tests/unit/` and `tests/property/`, forbidding new `super::`, `crate::`, and crate-private root imports outside the shrinking legacy allowlist.",
+        rule: "Require public-API-only `use <crate_name>::...;` imports in `tests/unit/`, `tests/property/`, and `tests/common/`, forbidding new `super::`, `crate::`, and crate-private root imports outside the shrinking legacy allowlist.",
         distinction: "Bridges #[path]-mounted unit and property tests toward external black-box [[test]] binaries so new tests cannot depend on private internals.",
         origin_task: "T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/blackbox_imports.rs::check_blackbox_unit_prop_imports) (active)",

@@ -1446,11 +1446,3 @@ impl CausalRecord for SignalEvent {
         self.causal_parents.as_slice()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/event.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/event.rs"]
-mod proptests;

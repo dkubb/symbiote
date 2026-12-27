@@ -952,11 +952,3 @@ pub fn check_cross_preference_alignment(
     compactions.sort_by_key(|c| c.proposal_id.clone());
     (findings, compactions)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/preference.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/preference.rs"]
-mod proptests;

@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::prelude::*;
 
+use super::test_support::find_whitebox_import;
 use super::{
     BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST, check_blackbox_unit_prop_imports,
-    check_blackbox_unit_prop_imports_with, find_whitebox_import,
+    check_blackbox_unit_prop_imports_with,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -244,6 +245,11 @@ proptest! {
             )
             .is_err()
         );
+
+        let common_rel = format!("{pkg_dir}/tests/common/helper.rs");
+        dir.write(&common_rel, "use crate::priv_mod;\n")?;
+        prop_assert!(check_blackbox_unit_prop_imports_with(&dir.path, &allow).is_err());
+        dir.remove(&common_rel)?;
 
         let bad_rel = format!("{pkg_dir}/tests/unit/bad.rs");
         dir.write(&bad_rel, "fn broken(\n")?;
