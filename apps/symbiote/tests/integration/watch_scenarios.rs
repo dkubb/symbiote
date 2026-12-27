@@ -2143,3 +2143,100 @@ fn watch_13_per_repo_default_scratch_isolation_and_exclusive_lock_contention() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+// @WATCH-14
+#[test]
+fn watch_14_failed_dst_sweep_over_limit_selects_round_robin_emits_overflow_notice_and_advances_cursor()
+ {
+    use core::fmt::Write as _;
+
+    let checked = (|| -> Option<()> {
+        let root = temp_test_dir("watch14");
+        let scratch = root.join("scratch");
+        let log_file = root.join("signals.jsonl");
+        let opts = make_continuous_options(
+            &root,
+            &scratch,
+            &log_file,
+            WatchMaxCycles::const_new::<1>(),
+            None,
+            None,
+            None,
+        )?;
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::new(1014)?);
+        let interrupt = AtomicBool::new(false);
+        let ok = |s: &str| ProcessOutput::new(ProcessExit::SUCCESS, s, "");
+
+        let mut dst_stderr = String::new();
+        for track in 0..9u8 {
+            for seed in 0..8u64 {
+                let _ = writeln!(
+                    dst_stderr,
+                    "DST-FAILURE track=track_{track} seed={seed} trials=4 repeats=true \
+                     replay=\"cargo xtask dst --profile bounded --start-seed {seed} --seeds 1 \
+                     --trials 4 --filter 'test(=seed_window::track_{track})'\" error=Oracle"
+                );
+            }
+        }
+        let dst_stdout = "dst: all 9 seed-window tracks finished start_seed=0 seeds=10 trials=4 (failed: track_0, track_1, track_2, track_3, track_4, track_5, track_6, track_7, track_8)\n";
+        let dst_fail =
+            ProcessOutput::new(ProcessExit::Exited(ExitCode::new(1)), dst_stdout, dst_stderr);
+        let mut runner = RecordingPreemptRunner::new(
+            Arc::clone(&clock),
+            20,
+            vec![
+                ok(&format!("{OID_S1}\n")),
+                ok(""),
+                ok("verify ok"),
+                ok(&format!("{OID_S1}\n")),
+                dst_fail,
+                ok(""),
+                ok(""),
+            ],
+        );
+
+        let report =
+            execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+        assert_eq!(report.signals_emitted, 1 + 64 + 1);
+        assert_eq!(report.passes[1].outcome, WatchPassOutcome::OracleFailed);
+        assert_eq!(
+            report.passes[1].seed_window,
+            SeedWindow::try_new(0, SeedCount::const_new::<10>())
+        );
+
+        let log_text = fs::read_to_string(&log_file).ok()?;
+        let (records, log) = parse_and_replay_signal_log(&log_text).ok()?;
+        assert_eq!((records.len(), log.len()), (66, 66));
+
+        for track in 0..9u8 {
+            let needle = format!("track=track_{track} ");
+            let count = records[1..=64]
+                .iter()
+                .filter(|rec| {
+                    matches!(
+                        rec.event.body(),
+                        SignalBody::Observation(obs) if obs.summary.as_str().contains(&needle)
+                    )
+                })
+                .count();
+            assert_eq!(count, if track == 0 { 8 } else { 7 });
+        }
+
+        let SignalBody::Observation(overflow_obs) = records[65].event.body() else {
+            return None;
+        };
+        assert!(matches!(overflow_obs.witness, Some(ReproWitness::ArtifactEvidence { .. })));
+        let summary = overflow_obs.summary.as_str();
+        assert!(summary.contains("72 printed DST failures (64 recorded, 8 omitted)"));
+        assert!(summary.contains(
+            "omitted_tracks(8)=track_1,track_2,track_3,track_4,track_5,track_6,track_7,track_8"
+        ));
+
+        drop(fs::remove_dir_all(&root));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

@@ -20,10 +20,13 @@ use core::fmt::Write as _;
 use core::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, int, nat};
 
 use serde_json::json;
 use symbiote_adapter_cli::{
@@ -183,6 +186,535 @@ verin::verus! {
             MAX_SEED_CURSOR + 100_000 <= u64::MAX,
     {
     }
+
+    /// Result of bounded round-robin selection across per-track printed failure counts.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RoundRobinSelection {
+        /// Ordered `(track_index, failure_index_within_track)` picks selected round-robin.
+        pub picks: Vec<(usize, usize)>,
+        /// Number of failures selected from each track (`taken_per_track.len() == track_counts.len()`).
+        pub taken_per_track: Vec<usize>,
+        /// Total printed failures across all tracks (saturated at `usize::MAX`).
+        pub total_printed: usize,
+        /// Printed failures omitted beyond the selection limit (`total_printed - picks.len()`).
+        pub omitted_count: usize,
+    }
+
+    /// Exact natural-number sum of the first `n` elements of `counts`.
+    pub open spec fn spec_sum_counts(counts: Seq<usize>, n: int) -> nat
+        decreases n,
+    {
+        if n <= 0 {
+            0
+        } else {
+            spec_sum_counts(counts, n - 1) + counts[n - 1] as nat
+        }
+    }
+
+    /// Saturated `usize` sum of the first `n` elements of `counts`.
+    pub open spec fn spec_saturated_sum_counts(counts: Seq<usize>, n: int) -> usize {
+        let total = spec_sum_counts(counts, n);
+        if total <= usize::MAX as nat {
+            total as usize
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Number of failures selected from a track with `count` printed failures after
+    /// `full_rounds` completed rounds plus an optional visit in round `full_rounds`.
+    pub open spec fn spec_round_robin_taken_at(
+        count: usize,
+        full_rounds: nat,
+        visited_in_partial: bool,
+    ) -> nat {
+        let rounds = if visited_in_partial { full_rounds + 1 } else { full_rounds };
+        if (count as nat) < rounds {
+            count as nat
+        } else {
+            rounds
+        }
+    }
+
+    /// Exact count of picks emitted across tracks `0..n` after `full_rounds` completed
+    /// rounds plus tracks `0..partial_cursor` in round `full_rounds`.
+    pub open spec fn spec_round_robin_prefix_sum(
+        counts: Seq<usize>,
+        full_rounds: nat,
+        partial_cursor: int,
+        n: int,
+    ) -> nat
+        decreases n,
+    {
+        if n <= 0 {
+            0
+        } else {
+            spec_round_robin_prefix_sum(counts, full_rounds, partial_cursor, n - 1)
+                + spec_round_robin_taken_at(
+                    counts[n - 1],
+                    full_rounds,
+                    (n - 1) < partial_cursor,
+                )
+        }
+    }
+
+    proof fn lemma_round_robin_prefix_sum_zero(counts: Seq<usize>, n: int)
+        requires
+            0 <= n <= counts.len(),
+        ensures
+            spec_round_robin_prefix_sum(counts, 0, 0, n) == 0,
+        decreases n,
+    {
+        if n > 0 {
+            lemma_round_robin_prefix_sum_zero(counts, n - 1);
+        }
+    }
+
+    proof fn lemma_round_robin_prefix_sum_cursor_ge_n(
+        counts: Seq<usize>,
+        full_rounds: nat,
+        c1: int,
+        c2: int,
+        n: int,
+    )
+        requires
+            0 <= n <= counts.len(),
+            n <= c1,
+            n <= c2,
+        ensures
+            spec_round_robin_prefix_sum(counts, full_rounds, c1, n)
+                == spec_round_robin_prefix_sum(counts, full_rounds, c2, n),
+        decreases n,
+    {
+        if n > 0 {
+            lemma_round_robin_prefix_sum_cursor_ge_n(counts, full_rounds, c1, c2, n - 1);
+        }
+    }
+
+    proof fn lemma_round_robin_prefix_sum_advance_cursor(
+        counts: Seq<usize>,
+        full_rounds: nat,
+        t: int,
+        n: int,
+    )
+        requires
+            0 <= t < n <= counts.len(),
+        ensures
+            spec_round_robin_prefix_sum(counts, full_rounds, t + 1, n)
+                == spec_round_robin_prefix_sum(counts, full_rounds, t, n)
+                    + if full_rounds < counts[t] as nat { 1nat } else { 0nat },
+        decreases n,
+    {
+        if n > t + 1 {
+            lemma_round_robin_prefix_sum_advance_cursor(counts, full_rounds, t, n - 1);
+        } else {
+            lemma_round_robin_prefix_sum_cursor_ge_n(counts, full_rounds, t + 1, t, t);
+        }
+    }
+
+    proof fn lemma_round_robin_prefix_sum_roll_round(
+        counts: Seq<usize>,
+        full_rounds: nat,
+        n: int,
+    )
+        requires
+            0 <= n <= counts.len(),
+        ensures
+            spec_round_robin_prefix_sum(counts, full_rounds, n, n)
+                == spec_round_robin_prefix_sum(counts, full_rounds + 1, 0, n),
+        decreases n,
+    {
+        if n > 0 {
+            lemma_round_robin_prefix_sum_cursor_ge_n(counts, full_rounds, n, n - 1, n - 1);
+            lemma_round_robin_prefix_sum_roll_round(counts, full_rounds, n - 1);
+        }
+    }
+
+    proof fn lemma_sum_counts_ext_prefix(a: Seq<usize>, b: Seq<usize>, n: int)
+        requires
+            0 <= n <= a.len(),
+            n <= b.len(),
+            forall|i: int| 0 <= i < n ==> (#[trigger] a[i]) == (#[trigger] b[i]),
+        ensures
+            spec_sum_counts(a, n) == spec_sum_counts(b, n),
+        decreases n,
+    {
+        if n > 0 {
+            lemma_sum_counts_ext_prefix(a, b, n - 1);
+        }
+    }
+
+    proof fn lemma_round_robin_prefix_sum_le_total(
+        counts: Seq<usize>,
+        full_rounds: nat,
+        partial_cursor: int,
+        n: int,
+    )
+        requires
+            0 <= n <= counts.len(),
+        ensures
+            spec_round_robin_prefix_sum(counts, full_rounds, partial_cursor, n)
+                <= spec_sum_counts(counts, n),
+        decreases n,
+    {
+        if n > 0 {
+            lemma_round_robin_prefix_sum_le_total(counts, full_rounds, partial_cursor, n - 1);
+        }
+    }
+
+    proof fn lemma_round_robin_prefix_sum_strict_progress(
+        counts: Seq<usize>,
+        full_rounds: nat,
+        n: int,
+    )
+        requires
+            0 <= n <= counts.len(),
+            spec_round_robin_prefix_sum(counts, full_rounds, 0, n)
+                < spec_sum_counts(counts, n),
+        ensures
+            spec_round_robin_prefix_sum(counts, full_rounds + 1, 0, n)
+                > spec_round_robin_prefix_sum(counts, full_rounds, 0, n),
+        decreases n,
+    {
+        if n > 0 {
+            lemma_round_robin_prefix_sum_le_total(counts, full_rounds, 0, n - 1);
+            if spec_round_robin_prefix_sum(counts, full_rounds, 0, n - 1)
+                < spec_sum_counts(counts, n - 1)
+            {
+                lemma_round_robin_prefix_sum_strict_progress(counts, full_rounds, n - 1);
+            } else {
+                // Element `n - 1` must be strictly below `counts[n - 1]`.
+                lemma_round_robin_prefix_sum_monotone_rounds(counts, full_rounds, n - 1);
+            }
+        }
+    }
+
+    proof fn lemma_round_robin_prefix_sum_monotone_rounds(
+        counts: Seq<usize>,
+        full_rounds: nat,
+        n: int,
+    )
+        requires
+            0 <= n <= counts.len(),
+        ensures
+            spec_round_robin_prefix_sum(counts, full_rounds + 1, 0, n)
+                >= spec_round_robin_prefix_sum(counts, full_rounds, 0, n),
+        decreases n,
+    {
+        if n > 0 {
+            lemma_round_robin_prefix_sum_monotone_rounds(counts, full_rounds, n - 1);
+        }
+    }
+
+    proof fn lemma_sum_counts_le_and_eq_iff(a: Seq<usize>, b: Seq<usize>, n: int)
+        requires
+            0 <= n <= a.len(),
+            n <= b.len(),
+            forall|k: int| 0 <= k < n ==> (#[trigger] a[k]) <= (#[trigger] b[k]),
+        ensures
+            spec_sum_counts(a, n) <= spec_sum_counts(b, n),
+            spec_sum_counts(a, n) == spec_sum_counts(b, n)
+                <==> (forall|k: int| 0 <= k < n ==> (#[trigger] a[k]) == (#[trigger] b[k])),
+        decreases n,
+    {
+        if n > 0 {
+            lemma_sum_counts_le_and_eq_iff(a, b, n - 1);
+        }
+    }
+
+    proof fn lemma_sum_counts_bounded_by_prefix(taken: Seq<usize>, cutoff: int, n: int)
+        requires
+            0 <= cutoff <= n <= taken.len(),
+            forall|k: int| 0 <= k < cutoff ==> (#[trigger] taken[k]) <= 1,
+            forall|k: int| cutoff <= k < n ==> (#[trigger] taken[k]) == 0,
+        ensures
+            spec_sum_counts(taken, n) <= cutoff as nat,
+        decreases n,
+    {
+        if n > 0 {
+            if n <= cutoff {
+                lemma_sum_counts_bounded_by_prefix(taken, n - 1, n - 1);
+            } else {
+                lemma_sum_counts_bounded_by_prefix(taken, cutoff, n - 1);
+            }
+        }
+    }
+
+    /// Formal proof that round-robin selection gives every failing track at least
+    /// one witness whenever every track count is positive and `track_counts.len() <= limit`.
+    pub(crate) proof fn lemma_round_robin_gives_every_failing_track_a_witness(
+        counts: Seq<usize>,
+        taken: Seq<usize>,
+        limit: usize,
+    )
+        requires
+            taken.len() == counts.len(),
+            counts.len() <= limit as int,
+            forall|k: int| 0 <= k < counts.len() ==> (#[trigger] counts[k]) >= 1,
+            forall|k: int| 0 <= k < counts.len() ==> (#[trigger] taken[k]) <= counts[k],
+            spec_sum_counts(taken, taken.len() as int) == {
+                let total = spec_saturated_sum_counts(counts, counts.len() as int);
+                if total <= limit { total as nat } else { limit as nat }
+            },
+            forall|a: int, b: int|
+                0 <= a < counts.len()
+                    && 0 <= b < counts.len()
+                    && (#[trigger] taken[a]) < counts[a]
+                ==> (#[trigger] taken[b]) <= taken[a] + if b < a { 1int } else { 0int },
+        ensures
+            forall|k: int| 0 <= k < counts.len() ==> (#[trigger] taken[k]) >= 1,
+    {
+        assert forall|a: int| 0 <= a < counts.len() implies (#[trigger] taken[a]) >= 1 by {
+            if taken[a] == 0 {
+                assert(taken[a] < counts[a]);
+                assert forall|b: int| 0 <= b < a implies (#[trigger] taken[b]) <= 1 by {
+                    assert(taken[b] <= taken[a] + 1int);
+                }
+                assert forall|b: int| a <= b < counts.len() implies (#[trigger] taken[b]) == 0 by {
+                    assert(taken[b] <= taken[a] + 0int);
+                }
+                lemma_sum_counts_bounded_by_prefix(taken, a, counts.len() as int);
+                lemma_sum_counts_le_and_eq_iff(taken, counts, counts.len() as int);
+                assert(spec_sum_counts(taken, counts.len() as int) <= a as nat);
+                assert(spec_sum_counts(taken, counts.len() as int) < limit as nat);
+                assert(spec_sum_counts(taken, counts.len() as int) < spec_sum_counts(counts, counts.len() as int));
+            }
+        }
+    }
+
+    /// Formal proof that when the exact total printed failures fits in `usize`,
+    /// `omitted_count > 0` holds iff at least one track had a printed failure omitted.
+    pub(crate) proof fn lemma_round_robin_omitted_iff_some_track_omitted(
+        counts: Seq<usize>,
+        taken: Seq<usize>,
+        omitted_count: usize,
+    )
+        requires
+            taken.len() == counts.len(),
+            spec_sum_counts(counts, counts.len() as int) <= usize::MAX as nat,
+            forall|k: int| 0 <= k < counts.len() ==> (#[trigger] taken[k]) <= counts[k],
+            omitted_count as nat + spec_sum_counts(taken, taken.len() as int)
+                == spec_sum_counts(counts, counts.len() as int),
+        ensures
+            (omitted_count > 0)
+                <==> (exists|k: int| 0 <= k < counts.len() && (#[trigger] taken[k]) < counts[k]),
+    {
+        lemma_sum_counts_le_and_eq_iff(taken, counts, counts.len() as int);
+    }
+
+    /// Verus-verified round-robin selection over per-track printed failure counts
+    /// bounded by `limit`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verus proof blocks and specification clauses expand the source line span"
+    )]
+    pub(crate) fn plan_round_robin_selection_verified(
+        track_counts: &[usize],
+        limit: usize,
+    ) -> (out: RoundRobinSelection)
+        ensures
+            out.total_printed == spec_saturated_sum_counts(track_counts@, track_counts@.len() as int),
+            out.picks@.len() <= limit,
+            out.picks@.len() == if out.total_printed <= limit {
+                out.total_printed
+            } else {
+                limit
+            },
+            out.omitted_count == out.total_printed - out.picks@.len(),
+            (out.omitted_count > 0) <==> (out.total_printed > limit),
+            out.taken_per_track@.len() == track_counts@.len(),
+            spec_sum_counts(out.taken_per_track@, out.taken_per_track@.len() as int)
+                == out.picks@.len() as nat,
+            forall|k: int|
+                0 <= k < track_counts@.len()
+                ==> (#[trigger] out.taken_per_track@[k]) <= track_counts@[k],
+            forall|p: int|
+                0 <= p < out.picks@.len()
+                ==> {
+                    let (ti, fi) = #[trigger] out.picks@[p];
+                    ti < track_counts@.len() && fi < out.taken_per_track@[ti as int]
+                },
+            forall|a: int, b: int|
+                0 <= a < track_counts@.len()
+                    && 0 <= b < track_counts@.len()
+                    && (#[trigger] out.taken_per_track@[a]) < track_counts@[a]
+                ==> (#[trigger] out.taken_per_track@[b])
+                    <= out.taken_per_track@[a] + if b < a { 1int } else { 0int },
+    {
+        let mut total_printed: usize = 0;
+        let mut idx: usize = 0;
+        while idx < track_counts.len()
+            invariant
+                idx <= track_counts@.len(),
+                total_printed == spec_saturated_sum_counts(track_counts@, idx as int),
+            decreases track_counts@.len() - idx,
+        {
+            let c = track_counts[idx];
+            if c > usize::MAX - total_printed {
+                total_printed = usize::MAX;
+            } else {
+                total_printed += c;
+            }
+            idx += 1;
+        }
+
+        let target = if total_printed <= limit { total_printed } else { limit };
+        let mut picks: Vec<(usize, usize)> = Vec::with_capacity(target);
+        let mut full_rounds: usize = 0;
+        let mut partial_cursor: usize = 0;
+
+        #[cfg(verus_keep_ghost)]
+        proof {
+            lemma_round_robin_prefix_sum_zero(track_counts@, track_counts@.len() as int);
+        }
+
+        while picks.len() < target
+            invariant
+                total_printed
+                    == spec_saturated_sum_counts(track_counts@, track_counts@.len() as int),
+                target == if total_printed <= limit { total_printed } else { limit },
+                target as nat <= spec_sum_counts(track_counts@, track_counts@.len() as int),
+                picks@.len() <= target,
+                partial_cursor <= track_counts@.len(),
+                picks@.len() < target ==> partial_cursor == 0,
+                partial_cursor > 0 ==> full_rounds < target,
+                full_rounds <= picks@.len(),
+                picks@.len() as nat
+                    == spec_round_robin_prefix_sum(
+                        track_counts@,
+                        full_rounds as nat,
+                        partial_cursor as int,
+                        track_counts@.len() as int,
+                    ),
+                forall|p: int|
+                    0 <= p < picks@.len()
+                    ==> {
+                        let (ti, fi) = #[trigger] picks@[p];
+                        ti < track_counts@.len()
+                            && (fi as nat)
+                                < spec_round_robin_taken_at(
+                                    track_counts@[ti as int],
+                                    full_rounds as nat,
+                                    (ti as int) < (partial_cursor as int),
+                                )
+                    },
+            decreases target - picks@.len(),
+        {
+            let mut t: usize = 0;
+            while t < track_counts.len() && picks.len() < target
+                invariant
+                    t <= track_counts@.len(),
+                    total_printed
+                        == spec_saturated_sum_counts(track_counts@, track_counts@.len() as int),
+                    target == if total_printed <= limit { total_printed } else { limit },
+                    target as nat <= spec_sum_counts(track_counts@, track_counts@.len() as int),
+                    picks@.len() <= target,
+                    full_rounds < target,
+                    picks@.len() as nat
+                        == spec_round_robin_prefix_sum(
+                            track_counts@,
+                            full_rounds as nat,
+                            t as int,
+                            track_counts@.len() as int,
+                        ),
+                    forall|p: int|
+                        0 <= p < picks@.len()
+                        ==> {
+                            let (ti, fi) = #[trigger] picks@[p];
+                            ti < track_counts@.len()
+                                && (fi as nat)
+                                    < spec_round_robin_taken_at(
+                                        track_counts@[ti as int],
+                                        full_rounds as nat,
+                                        (ti as int) < (t as int),
+                                    )
+                        },
+                decreases track_counts@.len() - t,
+            {
+                let count = track_counts[t];
+                #[cfg(verus_keep_ghost)]
+                proof {
+                    lemma_round_robin_prefix_sum_advance_cursor(
+                        track_counts@,
+                        full_rounds as nat,
+                        t as int,
+                        track_counts@.len() as int,
+                    );
+                }
+                if full_rounds < count {
+                    picks.push((t, full_rounds));
+                }
+                t += 1;
+            }
+            if picks.len() == target {
+                partial_cursor = t;
+            } else {
+                #[cfg(verus_keep_ghost)]
+                proof {
+                    lemma_round_robin_prefix_sum_roll_round(
+                        track_counts@,
+                        full_rounds as nat,
+                        track_counts@.len() as int,
+                    );
+                    lemma_round_robin_prefix_sum_strict_progress(
+                        track_counts@,
+                        full_rounds as nat,
+                        track_counts@.len() as int,
+                    );
+                }
+                full_rounds += 1;
+            }
+        }
+
+        let mut taken_per_track: Vec<usize> = Vec::with_capacity(track_counts.len());
+        let mut k: usize = 0;
+        while k < track_counts.len()
+            invariant
+                k <= track_counts@.len(),
+                partial_cursor <= track_counts@.len(),
+                partial_cursor > 0 ==> full_rounds < target,
+                taken_per_track@.len() == k,
+                spec_sum_counts(taken_per_track@, k as int)
+                    == spec_round_robin_prefix_sum(
+                        track_counts@,
+                        full_rounds as nat,
+                        partial_cursor as int,
+                        k as int,
+                    ),
+                forall|j: int|
+                    0 <= j < k
+                    ==> (#[trigger] taken_per_track@[j]) as nat
+                        == spec_round_robin_taken_at(
+                            track_counts@[j],
+                            full_rounds as nat,
+                            j < partial_cursor as int,
+                        ),
+            decreases track_counts@.len() - k,
+        {
+            let rounds_for_k = if k < partial_cursor { full_rounds + 1 } else { full_rounds };
+            let count = track_counts[k];
+            let taken = if count < rounds_for_k { count } else { rounds_for_k };
+            #[cfg(verus_keep_ghost)]
+            let ghost prev_taken = taken_per_track@;
+            taken_per_track.push(taken);
+            #[cfg(verus_keep_ghost)]
+            proof {
+                lemma_sum_counts_ext_prefix(prev_taken, taken_per_track@, k as int);
+            }
+            k += 1;
+        }
+
+        let omitted_count = total_printed - picks.len();
+        RoundRobinSelection { picks, taken_per_track, total_printed, omitted_count }
+    }
+}
+
+/// Compute a Verus-verified bounded round-robin selection over per-track printed
+/// failure counts under `limit`.
+#[inline]
+#[must_use]
+pub fn plan_round_robin_selection(track_counts: &[usize], limit: usize) -> RoundRobinSelection {
+    plan_round_robin_selection_verified(track_counts, limit)
 }
 
 /// Typed error returned when a Git ref name violates safety checks.
@@ -2232,22 +2764,121 @@ pub fn parse_dst_failure_line(line: &str) -> Option<DstFailureWitness> {
     })
 }
 
-/// Parse all distinct `DST-FAILURE` diagnostic lines from `stdout` and `stderr`
-/// (preserving encounter order, bounded by [`MAX_PARSED_DST_FAILURES`]).
+/// Explicit overflow summary emitted when a DST sweep prints more distinct
+/// `DST-FAILURE` lines than [`MAX_PARSED_DST_FAILURES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DstFailureOverflow {
+    /// Exact count of all distinct printed `DST-FAILURE` lines parsed from sweep output.
+    pub total_printed: usize,
+    /// Number of printed failures recorded as individual `DstSeed` signals.
+    pub recorded: usize,
+    /// Number of printed failures omitted without an individual signal (`total_printed - recorded`).
+    pub omitted: usize,
+    /// Distinct tracks that had at least one printed failure omitted without a signal.
+    ///
+    /// Tracks with zero recorded witnesses appear first (in encounter order),
+    /// followed by tracks with partial witnesses (in encounter order).
+    pub omitted_tracks: Vec<String>,
+}
+
+impl DstFailureOverflow {
+    /// Format a single-line observation detail reporting the total printed DST failures,
+    /// recorded and omitted counts, omitted track names, and optional artifact digest.
+    #[must_use]
+    pub fn format_summary_detail(&self, artifact_digest: Option<&ArtifactDigest>) -> String {
+        let mut detail = format!(
+            "{} printed DST failures ({} recorded, {} omitted); omitted_tracks({})={}",
+            self.total_printed,
+            self.recorded,
+            self.omitted,
+            self.omitted_tracks.len(),
+            self.omitted_tracks.join(","),
+        );
+        if let Some(digest) = artifact_digest {
+            let _ = write!(detail, " artifact={}", digest.as_str());
+        }
+        detail
+    }
+}
+
+/// Complete parsed DST failure selection and overflow report for one sweep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDstFailures {
+    /// Up to [`MAX_PARSED_DST_FAILURES`] witnesses selected round-robin across failing tracks.
+    pub selected: Vec<DstFailureWitness>,
+    /// Exact count of all distinct printed `DST-FAILURE` lines parsed from sweep output.
+    pub total_printed: usize,
+    /// Explicit overflow summary when `total_printed > selected.len()`.
+    pub overflow: Option<DstFailureOverflow>,
+}
+
+/// Parse all distinct `DST-FAILURE` diagnostic lines from `stdout` and `stderr`,
+/// counting every printed failure, selecting up to [`MAX_PARSED_DST_FAILURES`]
+/// witnesses round-robin across failing tracks in first-seen track order, and
+/// returning an explicit [`DstFailureOverflow`] notice whenever any printed
+/// failure is omitted.
 #[must_use]
-pub fn parse_dst_failure_records(stdout: &str, stderr: &str) -> Vec<DstFailureWitness> {
-    let mut parsed = Vec::new();
+pub fn parse_dst_failures(stdout: &str, stderr: &str) -> ParsedDstFailures {
+    let mut seen = HashSet::new();
+    let mut track_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut track_names: Vec<String> = Vec::new();
+    let mut buckets: Vec<Vec<DstFailureWitness>> = Vec::new();
+
     for line in stdout.lines().chain(stderr.lines()) {
         if let Some(failure) = parse_dst_failure_line(line)
-            && !parsed.contains(&failure)
+            && seen.insert(failure.clone())
         {
-            parsed.push(failure);
-            if parsed.len() == MAX_PARSED_DST_FAILURES {
-                break;
-            }
+            let idx = if let Some(&existing) = track_index.get(&failure.track) {
+                existing
+            } else {
+                let next = buckets.len();
+                let _ = track_index.insert(failure.track.clone(), next);
+                track_names.push(failure.track.clone());
+                buckets.push(Vec::new());
+                next
+            };
+            buckets[idx].push(failure);
         }
     }
-    parsed
+
+    let track_counts: Vec<usize> = buckets.iter().map(Vec::len).collect();
+    let plan = plan_round_robin_selection_verified(&track_counts, MAX_PARSED_DST_FAILURES);
+    let selected: Vec<DstFailureWitness> = plan
+        .picks
+        .into_iter()
+        .map(|(track_idx, failure_idx)| buckets[track_idx][failure_idx].clone())
+        .collect();
+
+    let overflow = (plan.omitted_count > 0).then(|| {
+        let mut zero_witness_tracks = Vec::new();
+        let mut partial_tracks = Vec::new();
+        for ((name, &count), &taken) in
+            track_names.into_iter().zip(track_counts.iter()).zip(plan.taken_per_track.iter())
+        {
+            if taken == 0 {
+                zero_witness_tracks.push(name);
+            } else if taken < count {
+                partial_tracks.push(name);
+            }
+        }
+        zero_witness_tracks.extend(partial_tracks);
+        DstFailureOverflow {
+            total_printed: plan.total_printed,
+            recorded: selected.len(),
+            omitted: plan.omitted_count,
+            omitted_tracks: zero_witness_tracks,
+        }
+    });
+
+    ParsedDstFailures { selected, total_printed: plan.total_printed, overflow }
+}
+
+/// Parse up to [`MAX_PARSED_DST_FAILURES`] distinct `DST-FAILURE` diagnostic lines
+/// from `stdout` and `stderr`, selecting round-robin across failing tracks in
+/// first-seen track order.
+#[must_use]
+pub fn parse_dst_failure_records(stdout: &str, stderr: &str) -> Vec<DstFailureWitness> {
+    parse_dst_failures(stdout, stderr).selected
 }
 
 /// Parse `DST-FAILURE` witnesses linked to an explicit `scenario_tag`.
@@ -3396,6 +4027,36 @@ fn format_failure_detail_with_artifact(
     }
 }
 
+fn build_dst_failure_signals(
+    parsed: ParsedDstFailures,
+    tag: RequirementTag,
+    artifact_digest: Option<&ArtifactDigest>,
+) -> Vec<PlannedPassSignal> {
+    let mut signals: Vec<PlannedPassSignal> = parsed
+        .selected
+        .into_iter()
+        .map(|failure| PlannedPassSignal {
+            detail: Some(failure.format_summary_detail(artifact_digest)),
+            witness: Some(ReproWitness::DstSeed {
+                seed: failure.seed(),
+                scenario: tag.clone(),
+                artifact_digest: artifact_digest.cloned(),
+            }),
+            linked_tags: vec![tag.clone()],
+        })
+        .collect();
+    if let Some(overflow) = parsed.overflow {
+        signals.push(PlannedPassSignal {
+            detail: Some(overflow.format_summary_detail(artifact_digest)),
+            witness: artifact_digest
+                .cloned()
+                .map(|digest| ReproWitness::ArtifactEvidence { digest }),
+            linked_tags: vec![tag],
+        });
+    }
+    signals
+}
+
 /// Purely assemble [`PassArtifacts`] from a completed watch pass with an explicit DST failure tag.
 #[must_use]
 #[expect(
@@ -3451,22 +4112,12 @@ pub fn collect_pass_artifacts_with_tag(
     }
 
     if pass == WatchPassKind::DstSweep && outcome.is_failure() {
-        let failures = parse_dst_failure_records(stdout, stderr);
-        if let (false, Ok(tag)) = (failures.is_empty(), RequirementTag::parse(dst_failure_tag)) {
-            let signals = failures
-                .into_iter()
-                .map(|failure| PlannedPassSignal {
-                    detail: Some(failure.format_summary_detail(artifact_digest)),
-                    witness: Some(ReproWitness::DstSeed {
-                        seed: failure.seed(),
-                        scenario: tag.clone(),
-                        artifact_digest: artifact_digest.cloned(),
-                    }),
-                    linked_tags: vec![tag.clone()],
-                })
-                .collect();
+        let parsed = parse_dst_failures(stdout, stderr);
+        if let (false, Ok(tag)) =
+            (parsed.selected.is_empty(), RequirementTag::parse(dst_failure_tag))
+        {
             return PassArtifacts {
-                signals,
+                signals: build_dst_failure_signals(parsed, tag, artifact_digest),
                 persisted_window,
                 persisted_cov_reading,
                 plateau_detected,
