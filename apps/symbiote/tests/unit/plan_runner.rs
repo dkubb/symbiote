@@ -6196,7 +6196,7 @@ tasks:
             let bindings_path = state_path.join("plan_bindings.json");
             let mut raw_val =
                 serde_json::from_str::<Value>(&fs::read_to_string(&bindings_path).ok()?).ok()?;
-            assert_eq!(raw_val["format_version"], 2);
+            assert_eq!(raw_val["format_version"], 3);
             assert_eq!(raw_val["capacity"], 4);
 
             // Omitting capacity on format_version >= 1 fails closed.
@@ -7721,40 +7721,28 @@ tasks:
             assert!(matches!(b.run_config, super::super::PersistedRunConfig::Legacy(_)));
         }
 
-        let v1 = super::super::decode_plan_bindings_bytes(
-            include_bytes!("../fixtures/plan_bindings_v1.json"),
-            p,
-        );
-        assert!(v1.is_ok());
-        if let Ok(b) = v1 {
-            assert_eq!(b.format_version, FormatVersion::V1);
-            assert_eq!(b.run_config.capacity(), Capacity::const_new::<2>());
-            assert!(matches!(
-                b.run_config,
-                super::super::PersistedRunConfig::Typed(super::super::SessionRunConfig {
-                    provider: CliProviderChoice::Agy,
-                    model: None,
-                    ..
-                })
-            ));
-        }
-
-        let v2 = super::super::decode_plan_bindings_bytes(
-            include_bytes!("../fixtures/plan_bindings_v2.json"),
-            p,
-        );
-        assert!(v2.is_ok());
-        if let Ok(b) = v2 {
-            assert_eq!(b.format_version, FormatVersion::CURRENT);
-            assert_eq!(b.run_config.capacity(), Capacity::const_new::<2>());
-            assert!(matches!(
-                b.run_config,
-                super::super::PersistedRunConfig::Typed(super::super::SessionRunConfig {
-                    provider: CliProviderChoice::Agy,
-                    model: None,
-                    ..
-                })
-            ));
+        for (raw, expected_ver) in [
+            (include_bytes!("../fixtures/plan_bindings_v1.json").as_slice(), FormatVersion::V1),
+            (include_bytes!("../fixtures/plan_bindings_v2.json").as_slice(), FormatVersion::V2),
+            (
+                include_bytes!("../fixtures/plan_bindings_v3.json").as_slice(),
+                FormatVersion::CURRENT,
+            ),
+        ] {
+            let decoded = super::super::decode_plan_bindings_bytes(raw, p);
+            assert!(decoded.is_ok());
+            if let Ok(b) = decoded {
+                assert_eq!(b.format_version, expected_ver);
+                assert_eq!(b.run_config.capacity(), Capacity::const_new::<2>());
+                assert!(matches!(
+                    b.run_config,
+                    super::super::PersistedRunConfig::Typed(super::super::SessionRunConfig {
+                        provider: CliProviderChoice::Agy,
+                        model: None,
+                        ..
+                    })
+                ));
+            }
         }
 
         // Invalid typed SessionRunConfig fields (provider, model, base_dir, filter) fail closed.
@@ -7773,7 +7761,7 @@ tasks:
         }
 
         for (raw, expected) in [
-            (include_bytes!("../fixtures/plan_bindings_v3_unsupported.json").as_slice(), 3u64),
+            (include_bytes!("../fixtures/plan_bindings_v4_unsupported.json").as_slice(), 4u64),
             (include_bytes!("../fixtures/plan_bindings_v99_unsupported.json").as_slice(), 99u64),
         ] {
             assert!(matches!(
@@ -7840,13 +7828,13 @@ tasks:
 
             // Unsupported future versions fail closed instead of silently downgrading.
             let path = dir.join("plan_bindings.json");
-            fs::write(&path, include_bytes!("../fixtures/plan_bindings_v3_unsupported.json"))
+            fs::write(&path, include_bytes!("../fixtures/plan_bindings_v4_unsupported.json"))
                 .ok()?;
             assert!(matches!(
                 super::super::load_persisted_status_plan(dir),
                 Err(AppError::UnsupportedFormatVersion(err))
                     if err.artifact() == PersistedArtifactKind::PlanBindings
-                        && err.found() == 3
+                        && err.found() == 4
                         && err.max_supported() == FormatVersion::CURRENT
             ));
 
@@ -7901,6 +7889,33 @@ tasks:
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+
+    fn rewrite_last_context_line_with_v3_digest(
+        orig_ctx: &str,
+        replacement_items: Value,
+    ) -> Option<String> {
+        let mut lines: Vec<String> = orig_ctx.lines().map(ToOwned::to_owned).collect();
+        let prev_tip = if lines.len() >= 2 {
+            let prev = &lines[lines.len() - 2];
+            let marker = ",\"line_digest\":\"sha256:";
+            let start = prev.find(marker)? + marker.len();
+            prev.get(start..start + 64)?.to_owned()
+        } else {
+            "0".repeat(64)
+        };
+        let last_line = lines.last_mut()?;
+        let mut entry: Value = serde_json::from_str(last_line).ok()?;
+        entry["context"] = replacement_items;
+        if let Some(obj) = entry.as_object_mut() {
+            drop(obj.remove("line_digest"));
+        }
+        let raw_body = serde_json::to_string(&entry).ok()?;
+        let prefix = raw_body.strip_suffix('}')?;
+        let chained_input = format!("{prev_tip}\n{prefix}");
+        let hex = symbiote_kernel::sha256_hex(chained_input.as_bytes());
+        *last_line = format!("{prefix},\"line_digest\":\"sha256:{hex}\"}}");
+        Some(format!("{}\n", lines.join("\n")))
     }
 
     #[test]
@@ -7958,12 +7973,11 @@ tasks:
                 ..fresh
             };
 
-            let mut lines: Vec<String> = orig_ctx.lines().map(ToOwned::to_owned).collect();
-            let last_line = lines.last_mut()?;
-            let mut entry: Value = serde_json::from_str(last_line).ok()?;
-            entry["context"] = serde_json::json!(["tampered-non-monotonic"]);
-            *last_line = serde_json::to_string(&entry).ok()?;
-            fs::write(&ctx_path, format!("{}\n", lines.join("\n"))).ok()?;
+            let rewritten = rewrite_last_context_line_with_v3_digest(
+                &orig_ctx,
+                serde_json::json!(["tampered-non-monotonic"]),
+            )?;
+            fs::write(&ctx_path, rewritten).ok()?;
 
             let non_mono = super::super::load_validated_resume_state_readonly(&state_dir).ok()?;
             assert_eq!(

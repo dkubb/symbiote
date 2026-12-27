@@ -25,10 +25,14 @@ mod probe_json_format_version {
             );
             assert_eq!(
                 probe_json_format_version(br#"{"format_version":2,"kind":"accepted"}"#, artifact),
+                Ok(FormatVersion::V2)
+            );
+            assert_eq!(
+                probe_json_format_version(br#"{"format_version":3,"kind":"accepted"}"#, artifact),
                 Ok(FormatVersion::CURRENT)
             );
 
-            for future in [3u64, 99, u64::MAX] {
+            for future in [4u64, 99, u64::MAX] {
                 let raw = format!(r#"{{"format_version":{future},"future_only":true}}"#);
                 let res = probe_json_format_version(raw.as_bytes(), artifact);
                 assert!(matches!(

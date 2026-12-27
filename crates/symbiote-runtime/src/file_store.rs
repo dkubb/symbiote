@@ -23,8 +23,9 @@ use symbiote_event_log::{Accepted, EventCapacity, EventId};
 use symbiote_kernel::{Fact, JobId};
 
 use crate::domain::{
-    FormatVersion, InvalidRecordReason, JobReportCursor, LogTailHealth, StoreCapacityResource,
-    StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError, StoreRollbackPhase,
+    FormatVersion, InvalidRecordReason, JobReportCursor, LogDigestStatus, LogIntegrity,
+    LogTailHealth, PersistedArtifactKind, StoreCapacityResource, StoreIoErrorKind, StoreIoOp,
+    StoreKind, StorePathError, StoreRollbackPhase,
 };
 use crate::event_ledger::{AdmitMode, EventLedger, RejectedEntry};
 use crate::event_store::{
@@ -72,13 +73,15 @@ use self::snapshot::{
     write_sync_and_rename_with_remove, write_temp_and_rename,
 };
 use self::wire::{
-    ContextLogLine, ContextLogLineRef, EventLogLineRef, EventLogReplayLimits, ReplayedContextLog,
-    ReplayedLog, TrailingLinePolicy, WorkerReportDigestWire, encode_jsonl_line,
-    encode_rejected_line_bounded, parse_context_log_reader_with_policy,
-    parse_event_log_reader_with_policy,
+    ContextLogLine, ContextLogLineRef, EventLogLineRef, EventLogReplayLimits, LineChainTip,
+    ReplayedContextLog, ReplayedLog, SealedJsonlLine, TrailingLinePolicy, WorkerReportDigestWire,
+    encode_jsonl_line_chained, encode_rejected_line_bounded, parse_context_log_reader_with_policy,
+    parse_event_log_reader_with_policy, verify_and_decode_jsonl_line,
 };
 #[cfg(test)]
-use self::wire::{EventLogLine, parse_context_log_reader, parse_event_log_reader};
+use self::wire::{
+    EventLogLine, encode_jsonl_line, parse_context_log_reader, parse_event_log_reader,
+};
 
 /// File name of the append-only JSONL `EventLog` inside a `Session` directory.
 pub const EVENT_LOG_FILE_NAME: &str = "event_log.jsonl";
@@ -95,8 +98,8 @@ pub const MAX_EVENT_LOG_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Worst-case JSON string escape expansion per raw UTF-8 byte (`\u00XX` = 6 bytes).
 const MAX_JSON_ESCAPE_EXPANSION: usize = 6;
 
-/// Worst-case JSON wrapper and item delimiter overhead for one `contexts.jsonl` entry line.
-const MAX_CONTEXT_LOG_OVERHEAD_BYTES: usize = 128 + symbiote_context::MAX_CONTEXT_ITEMS * 3;
+/// Worst-case JSON wrapper, `line_digest`, and item delimiter overhead for one `contexts.jsonl` entry line.
+const MAX_CONTEXT_LOG_OVERHEAD_BYTES: usize = 256 + symbiote_context::MAX_CONTEXT_ITEMS * 3;
 
 /// Maximum permitted serialized line length (in bytes, including `\n`) in `contexts.jsonl`.
 ///
@@ -157,6 +160,7 @@ pub struct FileEventLogStore {
     events: EventLedger,
     accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
     report_cursors: ReportCursors,
+    digest_status: LogDigestStatus,
 }
 
 impl FileEventLogStore {
@@ -259,11 +263,18 @@ impl FileEventLogStore {
     ) -> Self {
         Self {
             dir,
-            log: AppendLog::new(StoreKind::EventLog, path, file, replayed.committed_len),
+            log: AppendLog::new(
+                StoreKind::EventLog,
+                path,
+                file,
+                replayed.committed_len,
+                replayed.chain_tip,
+            ),
             max_line_bytes: MAX_EVENT_LOG_LINE_BYTES,
             events: replayed.events,
             accepted_metadata: replayed.accepted_metadata,
             report_cursors: replayed.report_cursors,
+            digest_status: replayed.digest_status,
         }
     }
 
@@ -289,7 +300,7 @@ impl FileEventLogStore {
     /// `event_log.jsonl` does not exist or cannot be read, or any complete line
     /// fails validation.
     pub fn load_snapshot_readonly(dir: impl AsRef<Path>) -> Result<EventLogSnapshot, StoreError> {
-        Self::load_snapshot_readonly_with_health(dir).map(|(snapshot, _)| snapshot)
+        Self::load_snapshot_readonly_with_integrity(dir).map(|(snapshot, _)| snapshot)
     }
 
     /// Read and validate `<dir>/event_log.jsonl` without acquiring the exclusive
@@ -303,12 +314,28 @@ impl FileEventLogStore {
     pub fn load_snapshot_readonly_with_health(
         dir: impl AsRef<Path>,
     ) -> Result<(EventLogSnapshot, LogTailHealth), StoreError> {
-        Self::load_snapshot_readonly_with_health_path(dir.as_ref())
+        Self::load_snapshot_readonly_with_integrity(dir)
+            .map(|(snapshot, integrity)| (snapshot, integrity.tail_health))
     }
 
-    fn load_snapshot_readonly_with_health_path(
+    /// Read and validate `<dir>/event_log.jsonl` without acquiring the exclusive
+    /// writer lock, returning both the [`EventLogSnapshot`] and combined
+    /// [`LogIntegrity`] (tail health plus line-digest verification status).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when `dir` is invalid or missing,
+    /// `event_log.jsonl` does not exist or cannot be read, or any complete line
+    /// fails validation.
+    pub fn load_snapshot_readonly_with_integrity(
+        dir: impl AsRef<Path>,
+    ) -> Result<(EventLogSnapshot, LogIntegrity), StoreError> {
+        Self::load_snapshot_readonly_with_integrity_path(dir.as_ref())
+    }
+
+    fn load_snapshot_readonly_with_integrity_path(
         dir: &Path,
-    ) -> Result<(EventLogSnapshot, LogTailHealth), StoreError> {
+    ) -> Result<(EventLogSnapshot, LogIntegrity), StoreError> {
         ensure_existing_session_dir(dir)?;
         let path = dir.join(EVENT_LOG_FILE_NAME);
         let file = match open_readonly_regular_file(&path) {
@@ -339,7 +366,21 @@ impl FileEventLogStore {
             },
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
-        Ok((replayed.events.snapshot(), replayed.tail_health))
+        Ok((
+            replayed.events.snapshot(),
+            LogIntegrity {
+                tail_health: replayed.tail_health,
+                digest_status: replayed.digest_status,
+            },
+        ))
+    }
+
+    /// Return whether every complete line replayed from `event_log.jsonl` carried
+    /// a verified cryptographic `line_digest` or included legacy unchecked lines.
+    #[inline]
+    #[must_use]
+    pub const fn digest_status(&self) -> LogDigestStatus {
+        self.digest_status
     }
 
     /// Borrow the owning `Session` directory path.
@@ -399,7 +440,7 @@ impl EventLogStore for FileEventLogStore {
         event: &Accepted<Fact>,
         metadata: &AcceptedReportMetadata,
     ) -> Result<(), StoreError> {
-        self.log.ensure_writable()?;
+        let prev_tip = self.log.chain_tip()?;
         validate_accepted_report_metadata(event, metadata).map_err(StoreError::InvalidRecord)?;
         let id = event.id();
         if self.events.contains(id) {
@@ -413,7 +454,7 @@ impl EventLogStore for FileEventLogStore {
             event.depth(),
             AdmitMode::Live,
             &mut || {
-                let line = encode_jsonl_line(
+                let line = encode_jsonl_line_chained(
                     &EventLogLineRef::Accepted {
                         format_version: FormatVersion::CURRENT,
                         event,
@@ -423,9 +464,10 @@ impl EventLogStore for FileEventLogStore {
                         succeeded_outcome: metadata.succeeded_outcome,
                         job_report_cursor: metadata.job_report_cursor,
                     },
+                    prev_tip,
                     max_line_bytes,
                 )?;
-                log.append(&line)
+                log.append_sealed(&line)
             },
         )?);
         if !metadata.is_empty() {
@@ -451,7 +493,7 @@ impl EventLogStore for FileEventLogStore {
         reason: &str,
         cursor: Option<(JobId, JobReportCursor)>,
     ) -> Result<(), StoreError> {
-        self.log.ensure_writable()?;
+        let prev_tip = self.log.chain_tip()?;
         validate_rejected_cursor(id, cursor).map_err(StoreError::InvalidRecord)?;
         match self.events.rejected_entry(id)? {
             RejectedEntry::AlreadyAccepted => return Err(StoreError::DuplicateEvent(id)),
@@ -465,10 +507,11 @@ impl EventLogStore for FileEventLogStore {
                     id,
                     bound_rejected_reason(reason),
                     cursor,
+                    prev_tip,
                     self.max_line_bytes,
                 )?;
                 let slot = fresh.reserve(bounded_reason)?;
-                self.log.append(&line)?;
+                self.log.append_sealed(&line)?;
                 slot.commit();
             }
         }
@@ -483,7 +526,7 @@ impl EventLogStore for FileEventLogStore {
         job: JobId,
         next_expected: JobReportCursor,
     ) -> Result<(), StoreError> {
-        self.log.ensure_writable()?;
+        let prev_tip = self.log.chain_tip()?;
         if self.report_cursors.covers(job, next_expected) {
             return Ok(());
         }
@@ -493,16 +536,17 @@ impl EventLogStore for FileEventLogStore {
                 limit,
             }
         })?;
-        let line = encode_jsonl_line(
+        let line = encode_jsonl_line_chained(
             &EventLogLineRef::ReportCursor {
                 format_version: FormatVersion::CURRENT,
                 job,
                 next_expected,
             },
+            prev_tip,
             self.max_line_bytes,
         )?;
         let log = &mut self.log;
-        slot.commit_after(|| log.append(&line))
+        slot.commit_after(|| log.append_sealed(&line))
     }
 
     fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
@@ -528,6 +572,7 @@ pub struct FileContextLog<Item = String> {
     hash_builder: RandomState,
     persisted_entries: HashMap<ContextId, Context<Item>>,
     persisted_index: HashMap<u64, Vec<ContextId>>,
+    digest_status: LogDigestStatus,
 }
 
 impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
@@ -629,7 +674,13 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
         (
             Self {
                 dir,
-                log: AppendLog::new(StoreKind::ContextLog, path, file, replayed.committed_len),
+                log: AppendLog::new(
+                    StoreKind::ContextLog,
+                    path,
+                    file,
+                    replayed.committed_len,
+                    replayed.chain_tip,
+                ),
                 line_count: replayed.line_count,
                 max_line_bytes: MAX_CONTEXT_LOG_LINE_BYTES,
                 max_entries: MAX_CONTEXT_LOG_ENTRIES,
@@ -637,6 +688,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
                 hash_builder,
                 persisted_entries: replayed.persisted_entries,
                 persisted_index,
+                digest_status: replayed.digest_status,
             },
             replayed.store,
         )
@@ -662,7 +714,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     /// Returns [`StoreError`] when `dir` is invalid or missing, I/O fails,
     /// or any complete line fails validation.
     pub fn load_readonly(dir: impl AsRef<Path>) -> Result<ContextStore<Item>, StoreError> {
-        Self::load_readonly_with_health(dir).map(|(store, _)| store)
+        Self::load_readonly_with_integrity(dir).map(|(store, _)| store)
     }
 
     /// Read and replay `<dir>/contexts.jsonl` without acquiring the exclusive
@@ -675,18 +727,39 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     pub fn load_readonly_with_health(
         dir: impl AsRef<Path>,
     ) -> Result<(ContextStore<Item>, LogTailHealth), StoreError> {
-        Self::load_readonly_with_health_path(dir.as_ref())
+        Self::load_readonly_with_integrity(dir)
+            .map(|(store, integrity)| (store, integrity.tail_health))
     }
 
-    fn load_readonly_with_health_path(
+    /// Read and replay `<dir>/contexts.jsonl` without acquiring the exclusive
+    /// writer lock, returning both the [`ContextStore`] and combined
+    /// [`LogIntegrity`] (tail health plus line-digest verification status).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when `dir` is invalid or missing, I/O fails,
+    /// or any complete line fails validation.
+    pub fn load_readonly_with_integrity(
+        dir: impl AsRef<Path>,
+    ) -> Result<(ContextStore<Item>, LogIntegrity), StoreError> {
+        Self::load_readonly_with_integrity_path(dir.as_ref())
+    }
+
+    fn load_readonly_with_integrity_path(
         dir: &Path,
-    ) -> Result<(ContextStore<Item>, LogTailHealth), StoreError> {
+    ) -> Result<(ContextStore<Item>, LogIntegrity), StoreError> {
         ensure_existing_session_dir(dir)?;
         let path = dir.join(CONTEXT_LOG_FILE_NAME);
         let file = match open_readonly_regular_file(&path) {
             Ok(file) => file,
             Err(OpenReadOnlyRegularError::NotFound) => {
-                return Ok((ContextStore::new(), LogTailHealth::Clean));
+                return Ok((
+                    ContextStore::new(),
+                    LogIntegrity {
+                        tail_health: LogTailHealth::Clean,
+                        digest_status: LogDigestStatus::Verified,
+                    },
+                ));
             }
             Err(OpenReadOnlyRegularError::NonRegular) => {
                 return Err(StoreError::InvalidPath(StorePathError::NotARegularFile));
@@ -705,7 +778,13 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
             MAX_CONTEXT_LOG_LINES,
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
-        Ok((replayed.store, replayed.tail_health))
+        Ok((
+            replayed.store,
+            LogIntegrity {
+                tail_health: replayed.tail_health,
+                digest_status: replayed.digest_status,
+            },
+        ))
     }
 }
 
@@ -720,8 +799,8 @@ impl<Item> FileContextLog<Item> {
         Ok(())
     }
 
-    fn append(&mut self, line: &[u8]) -> Result<(), StoreError> {
-        self.log.append(line)?;
+    fn append_sealed(&mut self, line: &SealedJsonlLine) -> Result<(), StoreError> {
+        self.log.append_sealed(line)?;
         self.line_count = self.line_count.saturating_add(1);
         Ok(())
     }
@@ -733,13 +812,14 @@ impl<Item> FileContextLog<Item> {
     /// Returns [`StoreError`] when the log is poisoned, at its line cap, exceeds
     /// the line byte budget, or disk persistence fails.
     pub fn persist_watermark(&mut self, next_id: Option<ContextId>) -> Result<(), StoreError> {
-        self.log.ensure_writable()?;
+        let prev_tip = self.log.chain_tip()?;
         self.ensure_line_capacity()?;
-        let line = encode_jsonl_line(
+        let line = encode_jsonl_line_chained(
             &ContextLogLineRef::<()>::Watermark { format_version: FormatVersion::CURRENT, next_id },
+            prev_tip,
             self.max_line_bytes,
         )?;
-        self.append(&line)
+        self.append_sealed(&line)
     }
 
     /// Borrow the owning `Session` directory path.
@@ -776,6 +856,14 @@ impl<Item> FileContextLog<Item> {
     pub const fn is_poisoned(&self) -> bool {
         self.log.is_poisoned()
     }
+
+    /// Return whether every complete line replayed from `contexts.jsonl` carried
+    /// a verified cryptographic `line_digest` or included legacy unchecked lines.
+    #[inline]
+    #[must_use]
+    pub const fn digest_status(&self) -> LogDigestStatus {
+        self.digest_status
+    }
 }
 
 impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::DeserializeOwned>
@@ -786,7 +874,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
         id: ContextId,
         context: &Context<Item>,
     ) -> Result<(), StoreError> {
-        self.log.ensure_writable()?;
+        let prev_tip = self.log.chain_tip()?;
         self.ensure_line_capacity()?;
         if self.persisted_entries.contains_key(&id) {
             return Err(StoreError::ContextIntegrity(
@@ -809,17 +897,24 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
                 StoreContextIntegrityError::DuplicateContextValue { existing },
             ));
         }
-        let line = encode_jsonl_line(
+        let line = encode_jsonl_line_chained(
             &ContextLogLineRef::Entry { format_version: FormatVersion::CURRENT, id, context },
+            prev_tip,
             self.max_line_bytes,
         )?;
-        let raw_body = &line[..line.len().saturating_sub(1)];
+        let bytes = line.bytes();
+        let mut raw_body = bytes[..bytes.len().saturating_sub(1)].to_vec();
         verify_context_entry_round_trip(
-            serde_json::from_slice::<ContextLogLine<Item>>(raw_body),
+            verify_and_decode_jsonl_line::<ContextLogLine<Item>>(
+                &mut raw_body,
+                prev_tip,
+                PersistedArtifactKind::ContextLog,
+                self.line_count.saturating_add(1),
+            ),
             id,
             context,
         )
-        .and_then(|()| self.append(&line))?;
+        .and_then(|()| self.append_sealed(&line))?;
         drop(self.persisted_entries.insert(id, context.clone()));
         self.persisted_index.entry(hash).or_default().push(id);
         Ok(())
@@ -1681,6 +1776,19 @@ impl<T> SessionPersistence<T> {
         FileEventLogStore::load_snapshot_readonly_with_health(&self.dir)
     }
 
+    /// Read and validate `<dir>/event_log.jsonl` without acquiring the exclusive
+    /// writer lock, returning both the [`EventLogSnapshot`] and combined
+    /// [`LogIntegrity`] (tail health plus line-digest verification status).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the event log is missing, unreadable, or corrupt.
+    pub fn load_readonly_event_log_snapshot_with_integrity(
+        &self,
+    ) -> Result<(EventLogSnapshot, LogIntegrity), StoreError> {
+        FileEventLogStore::load_snapshot_readonly_with_integrity(&self.dir)
+    }
+
     /// Read and replay `<dir>/contexts.jsonl` (falling back to `<dir>/contexts.json`
     /// when no append-only context log exists) without acquiring writer locks.
     ///
@@ -1697,7 +1805,7 @@ impl<T> SessionPersistence<T> {
     >(
         &self,
     ) -> Result<ContextStore<Item>, StoreError> {
-        self.load_readonly_contexts_with_health().map(|(store, _)| store)
+        self.load_readonly_contexts_with_integrity().map(|(store, _)| store)
     }
 
     /// Read and replay `<dir>/contexts.jsonl` (or legacy `<dir>/contexts.json`)
@@ -1712,10 +1820,33 @@ impl<T> SessionPersistence<T> {
     >(
         &self,
     ) -> Result<(ContextStore<Item>, LogTailHealth), StoreError> {
+        self.load_readonly_contexts_with_integrity()
+            .map(|(store, integrity)| (store, integrity.tail_health))
+    }
+
+    /// Read and replay `<dir>/contexts.jsonl` (or legacy `<dir>/contexts.json`)
+    /// without acquiring writer locks, returning both the [`ContextStore`] and
+    /// combined [`LogIntegrity`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the stored contexts fail reading or validation.
+    pub fn load_readonly_contexts_with_integrity<
+        Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::DeserializeOwned,
+    >(
+        &self,
+    ) -> Result<(ContextStore<Item>, LogIntegrity), StoreError> {
         if self.context_log_path().exists() {
-            FileContextLog::<Item>::load_readonly_with_health(&self.dir)
+            FileContextLog::<Item>::load_readonly_with_integrity(&self.dir)
         } else {
-            self.load_contexts().map(|store| (store, LogTailHealth::Clean))
+            self.load_contexts().map(|store| {
+                let digest_status = if store.is_empty() {
+                    LogDigestStatus::Verified
+                } else {
+                    LogDigestStatus::LegacyUnchecked
+                };
+                (store, LogIntegrity { tail_health: LogTailHealth::Clean, digest_status })
+            })
         }
     }
 }
@@ -1729,22 +1860,24 @@ fn ensure_round_trip_matches(matches: bool) -> Result<(), StoreError> {
 }
 
 fn verify_context_entry_round_trip<Item: Eq>(
-    decoded: Result<ContextLogLine<Item>, serde_json::Error>,
+    decoded: Result<(ContextLogLine<Item>, LogDigestStatus, LineChainTip), StoreError>,
     expected_id: ContextId,
     expected_context: &Context<Item>,
 ) -> Result<(), StoreError> {
     match decoded {
-        Ok(ContextLogLine::Entry {
-            format_version: decoded_version,
-            id: decoded_id,
-            context: decoded_ctx,
-        }) => ensure_round_trip_matches(
+        Ok((
+            ContextLogLine::Entry {
+                format_version: decoded_version,
+                id: decoded_id,
+                context: decoded_ctx,
+            },
+            LogDigestStatus::Verified,
+            _,
+        )) => ensure_round_trip_matches(
             (decoded_version, decoded_id, &decoded_ctx)
                 == (FormatVersion::CURRENT, expected_id, expected_context),
         ),
-        Ok(ContextLogLine::Watermark { .. }) => {
-            Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripMismatch))
-        }
+        Ok(_) => Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripMismatch)),
         Err(_) => Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripDecodeFailed)),
     }
 }

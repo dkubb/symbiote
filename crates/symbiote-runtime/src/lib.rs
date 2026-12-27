@@ -77,13 +77,14 @@ pub use crate::coordinator::{
 pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, CorruptLogReason, DiagnosedTickOutcome,
     FormatVersion, FormatVersionError, InvalidRecordReason, JobReportCursor, JobReportSeq,
-    LogTailHealth, PersistedArtifactKind, ReportRefusalKind, ReportSeqDisposition, SessionBinding,
-    SessionOriginDigest, SessionRunSalt, SessionRunSaltError, StoreCapacityResource,
-    StoreCausalRefusalKind, StoreErrorKind, StoreFailureClass, StoreIdentityTarget,
-    StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError, StoreRollbackPhase,
-    StoreUnsupportedOperation, TickDiagnosisInput, TickKind, TickMode, UnsupportedFormatVersion,
-    WorkerJobOwnership, WorkerReportDigest, WorkerRetentionState, WorkerSessionError,
-    WorkerSessionSlot, check_report_seq, diagnose_tick_outcome, fnv1a_128_hex,
+    LogDigestStatus, LogIntegrity, LogTailHealth, PersistedArtifactKind, ReportRefusalKind,
+    ReportSeqDisposition, SessionBinding, SessionOriginDigest, SessionRunSalt, SessionRunSaltError,
+    StoreCapacityResource, StoreCausalRefusalKind, StoreErrorKind, StoreFailureClass,
+    StoreIdentityTarget, StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError,
+    StoreRollbackPhase, StoreUnsupportedOperation, TickDiagnosisInput, TickKind, TickMode,
+    UnsupportedFormatVersion, WorkerJobOwnership, WorkerReportDigest, WorkerRetentionState,
+    WorkerSessionError, WorkerSessionSlot, check_line_digest_requirement, check_report_seq,
+    diagnose_tick_outcome, fnv1a_128_hex,
 };
 pub use crate::drain_wait::{
     ClockDrainWait, DrainWaitKind, DrainWaitPort, ManualDrainWait, drain_until,

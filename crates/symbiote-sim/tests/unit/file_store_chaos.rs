@@ -127,7 +127,7 @@ mod run_file_store_chaos {
                 assert!(rep.in_memory_parity_verified);
                 assert!(rep.contexts_snapshot_round_trip_verified);
                 assert_eq!(rep.splices_admitted, 2);
-                assert_eq!(rep.corruption_probes_rejected, 29);
+                assert_eq!(rep.corruption_probes_rejected, 33);
                 assert_eq!(rep.confluence_trials_passed, 8);
                 assert_eq!(rep.final_context_items, expected);
                 total_reopens += rep.disk_reopens;

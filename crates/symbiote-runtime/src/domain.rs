@@ -10,7 +10,7 @@ pub use symbiote_kernel::{
 };
 use symbiote_scheduler::BlockedCounts;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{SpecBitOr, SpecBitXor, SpecShl, SpecShr, View, int, nat, old};
+use vstd::prelude::{Seq, SpecBitOr, SpecBitXor, SpecShl, SpecShr, View, int, nat, old};
 
 /// Closed five-state availability taxonomy for an artifact lookup.
 #[verin::closed_set]
@@ -257,7 +257,7 @@ pub enum StoreCausalRefusalKind {
     CapacityExceeded,
 }
 
-/// Closed eleven-state classification of persisted log or snapshot validation failures.
+/// Closed thirteen-state classification of persisted log or snapshot validation failures.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CorruptLogReason {
@@ -273,6 +273,12 @@ pub enum CorruptLogReason {
     /// Persisted JSONL line lacked a terminating newline under fail-closed parsing.
     #[verin(wire = "truncated_line")]
     TruncatedLine,
+    /// `FormatVersion` 3 JSONL line lacked its canonical trailing `line_digest` field.
+    #[verin(wire = "line_digest_missing")]
+    LineDigestMissing,
+    /// JSONL line carried a malformed, unexpected, or mismatched `line_digest`.
+    #[verin(wire = "line_digest_mismatch")]
+    LineDigestMismatch,
     /// Replayed log repeated an accepted `EventId`.
     #[verin(wire = "duplicate_event_id")]
     DuplicateEventId,
@@ -544,17 +550,46 @@ pub enum LogTailHealth {
     TornTrailingLine,
 }
 
-/// Bounded persisted on-disk artifact [`FormatVersion`] discriminator (`0..=2`).
+/// Closed two-state classification of cryptographic per-line digest verification
+/// across an append-only JSONL durable log (`event_log.jsonl` or `contexts.jsonl`).
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LogDigestStatus {
+    /// Every complete record in the log carried a verified cryptographic `line_digest`
+    /// (or the log contained zero complete records).
+    #[verin(wire = "verified")]
+    Verified,
+    /// One or more complete records used legacy `FormatVersion` `0`, `1`, or `2`
+    /// without a `line_digest` and were not digest-checked.
+    #[verin(wire = "legacy_unchecked")]
+    LegacyUnchecked,
+}
+
+/// Combined read-only tail and line-digest integrity classification observed
+/// when replaying an append-only JSONL durable log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LogIntegrity {
+    /// Whether the log ended at a clean newline or carried a torn trailing line.
+    pub tail_health: LogTailHealth,
+    /// Whether every complete line carried a verified cryptographic line digest.
+    pub digest_status: LogDigestStatus,
+}
+
+/// Bounded persisted on-disk artifact [`FormatVersion`] discriminator (`0..=3`).
 ///
 /// - `0` ([`Self::LEGACY_V0`]): legacy pre-versioning artifact written before
 ///   explicit `format_version` discriminators existed (decoded from an omitted
 ///   `format_version` field or explicit `0`).
 /// - `1` ([`Self::V1`]): initial explicitly versioned on-disk format.
-/// - `2` ([`Self::CURRENT`]): current explicitly versioned on-disk format.
+/// - `2` ([`Self::V2`]): explicitly versioned format adding producer `prompt_digest`
+///   and algorithm-labeled `ArtifactDigest` support without JSONL line digests.
+/// - `3` ([`Self::CURRENT`]): current explicitly versioned format requiring
+///   cryptographic SHA-256 `line_digest` fields on `event_log.jsonl` and
+///   `contexts.jsonl` records.
 ///
 /// Any integer strictly greater than [`Self::CURRENT`] is unrepresentable in
 /// [`FormatVersion`] and fails closed during decoding.
-#[verin::domain(0..=2)]
+#[verin::domain(0..=3)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FormatVersion(u8);
 
@@ -568,8 +603,11 @@ impl FormatVersion {
     /// Previous explicitly versioned format (`1`), retained for read compatibility.
     pub const V1: Self = Self::const_new::<1>();
 
-    /// Current explicitly versioned format (`2`) emitted on all newly written artifacts.
-    pub const CURRENT: Self = Self::const_new::<2>();
+    /// Previous explicitly versioned format (`2`), retained for read compatibility.
+    pub const V2: Self = Self::const_new::<2>();
+
+    /// Current explicitly versioned format (`3`) emitted on all newly written artifacts.
+    pub const CURRENT: Self = Self::const_new::<3>();
 }
 
 /// Closed five-state classification of versioned durable on-disk `Session` artifacts.
@@ -1522,6 +1560,73 @@ verin::verus! {
         }
     }
 
+    impl LogDigestStatus {
+        /// Spec definition of [`LogDigestStatus::combine`].
+        pub open spec fn spec_combine(self, other: Self) -> Self {
+            match (self, other) {
+                (Self::Verified, Self::Verified) => Self::Verified,
+                _ => Self::LegacyUnchecked,
+            }
+        }
+
+        /// Verified implementation of [`LogDigestStatus::is_verified`].
+        #[inline]
+        #[must_use]
+        pub(crate) const fn verified_is_verified(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, LogDigestStatus::Verified),
+        {
+            matches!(self, Self::Verified)
+        }
+
+        /// Verified implementation of [`LogDigestStatus::is_legacy_unchecked`].
+        #[inline]
+        #[must_use]
+        pub(crate) const fn verified_is_legacy_unchecked(self) -> (out: bool)
+            ensures
+                out <==> matches!(self, LogDigestStatus::LegacyUnchecked),
+        {
+            matches!(self, Self::LegacyUnchecked)
+        }
+
+        /// Verified implementation of [`LogDigestStatus::combine`].
+        #[inline]
+        #[must_use]
+        pub(crate) const fn verified_combine(self, other: Self) -> (out: Self)
+            ensures
+                out == self.spec_combine(other),
+                (out == LogDigestStatus::Verified)
+                    <==> (self == LogDigestStatus::Verified && other == LogDigestStatus::Verified),
+                (out == LogDigestStatus::LegacyUnchecked)
+                    <==> (self == LogDigestStatus::LegacyUnchecked
+                        || other == LogDigestStatus::LegacyUnchecked),
+        {
+            match (self, other) {
+                (Self::Verified, Self::Verified) => Self::Verified,
+                _ => Self::LegacyUnchecked,
+            }
+        }
+    }
+
+    /// Formal proof that [`LogDigestStatus::combine`] forms a commutative
+    /// idempotent monoid with identity [`LogDigestStatus::Verified`] and
+    /// absorbing element [`LogDigestStatus::LegacyUnchecked`].
+    pub proof fn lemma_log_digest_status_monoid(
+        a: LogDigestStatus,
+        b: LogDigestStatus,
+        c: LogDigestStatus,
+    )
+        ensures
+            a.spec_combine(b) == b.spec_combine(a),
+            a.spec_combine(b).spec_combine(c) == a.spec_combine(b.spec_combine(c)),
+            a.spec_combine(a) == a,
+            a.spec_combine(LogDigestStatus::Verified) == a,
+            LogDigestStatus::Verified.spec_combine(a) == a,
+            a.spec_combine(LogDigestStatus::LegacyUnchecked) == LogDigestStatus::LegacyUnchecked,
+            LogDigestStatus::LegacyUnchecked.spec_combine(a) == LogDigestStatus::LegacyUnchecked,
+    {
+    }
+
     impl TickMode {
         /// Return `true` only when `self` permits submitting new `Created` `Job`s.
         #[inline]
@@ -1595,7 +1700,7 @@ verin::verus! {
     pub open spec fn spec_decode_format_version(raw: Option<u64>) -> Option<int> {
         match raw {
             None => Some(0int),
-            Some(v) => if v <= 2u64 {
+            Some(v) => if v <= 3u64 {
                 Some(v as int)
             } else {
                 None
@@ -1604,67 +1709,71 @@ verin::verus! {
     }
 
     impl FormatVersion {
-        /// Return the legacy pre-versioning [`FormatVersion`] (`0`) for serde defaults.
+        /// Verified implementation of [`FormatVersion::legacy_v0`].
         #[inline]
         #[must_use]
-        pub const fn legacy_v0() -> (out: Self)
+        pub(crate) const fn verified_legacy_v0() -> (out: Self)
             ensures
                 out@ == 0int,
         {
             Self::const_new::<0>()
         }
 
-        /// Return the current [`FormatVersion`] (`2`) emitted on all newly written artifacts.
+        /// Verified implementation of [`FormatVersion::current`].
         #[inline]
         #[must_use]
-        pub const fn current() -> (out: Self)
+        pub(crate) const fn verified_current() -> (out: Self)
             ensures
-                out@ == 2int,
+                out@ == 3int,
         {
-            Self::const_new::<2>()
+            Self::const_new::<3>()
         }
 
-        /// Return the numeric `u8` value of this [`FormatVersion`].
+        /// Verified implementation of [`FormatVersion::as_u8`].
         #[inline]
         #[must_use]
-        pub const fn as_u8(self) -> (out: u8)
+        pub(crate) const fn verified_as_u8(self) -> (out: u8)
             ensures
                 out as int == self@,
-                out <= 2u8,
+                out <= 3u8,
         {
             *self.as_inner()
         }
 
-        /// Return `true` when this [`FormatVersion`] is legacy pre-versioning (`0`).
+        /// Verified implementation of [`FormatVersion::is_legacy`].
         #[inline]
         #[must_use]
-        pub const fn is_legacy(self) -> (out: bool)
+        pub(crate) const fn verified_is_legacy(self) -> (out: bool)
             ensures
                 out <==> self@ == 0int,
         {
-            self.as_u8() == 0
+            self.verified_as_u8() == 0
         }
 
-        /// Return `true` when this [`FormatVersion`] is the current format (`2`).
+        /// Verified implementation of [`FormatVersion::is_current`].
         #[inline]
         #[must_use]
-        pub const fn is_current(self) -> (out: bool)
+        pub(crate) const fn verified_is_current(self) -> (out: bool)
             ensures
-                out <==> self@ == 2int,
+                out <==> self@ == 3int,
         {
-            self.as_u8() == 2
+            self.verified_as_u8() == 3
         }
 
-        /// Decode an optional raw `format_version` discriminator for `artifact`.
-        ///
-        /// - `None` decodes explicitly as [`Self::LEGACY_V0`] (`0`).
-        /// - `Some(0)` decodes as [`Self::LEGACY_V0`] (`0`).
-        /// - `Some(1)` decodes as [`Self::V1`] (`1`).
-        /// - `Some(2)` decodes as [`Self::CURRENT`] (`2`).
-        /// - Any `Some(found)` strictly greater than `2` fails closed with
-        ///   [`UnsupportedFormatVersion`].
+        /// Verified implementation of [`FormatVersion::requires_line_digest`].
         #[inline]
-        pub const fn decode_optional(
+        #[must_use]
+        pub(crate) const fn verified_requires_line_digest(self) -> (out: bool)
+            ensures
+                out <==> self@ == 3int,
+                !out <==> self@ <= 2int,
+        {
+            self.verified_as_u8() == 3
+        }
+
+        /// Verified implementation of [`FormatVersion::decode_optional`].
+        #[inline]
+        pub(crate) const fn verified_decode_optional(
             artifact: PersistedArtifactKind,
             raw: Option<u64>,
         ) -> (out: Result<Self, UnsupportedFormatVersion>)
@@ -1675,21 +1784,51 @@ verin::verus! {
                         spec_decode_format_version(raw) is None
                             && err.spec_artifact() == artifact
                             && raw == Some(err.spec_found())
-                            && err.spec_found() > 2u64
-                            && err.spec_max_supported()@ == 2int
+                            && err.spec_found() > 3u64
+                            && err.spec_max_supported()@ == 3int
                     }
                 },
         {
             match raw {
-                None | Some(0) => Ok(Self::legacy_v0()),
+                None | Some(0) => Ok(Self::verified_legacy_v0()),
                 Some(1) => Ok(Self::const_new::<1>()),
-                Some(2) => Ok(Self::current()),
+                Some(2) => Ok(Self::const_new::<2>()),
+                Some(3) => Ok(Self::verified_current()),
                 Some(found) => Err(UnsupportedFormatVersion {
                     artifact,
                     found,
-                    max_supported: Self::current(),
+                    max_supported: Self::verified_current(),
                 }),
             }
+        }
+    }
+
+    /// Verified implementation of [`check_line_digest_requirement`].
+    #[inline]
+    pub(crate) const fn verified_check_line_digest_requirement(
+        version: FormatVersion,
+        has_verified_digest: bool,
+    ) -> (out: Result<LogDigestStatus, CorruptLogReason>)
+        ensures
+            (version@ == 3int && has_verified_digest)
+                <==> (out == Ok(LogDigestStatus::Verified)),
+            (version@ <= 2int && !has_verified_digest)
+                <==> (out == Ok(LogDigestStatus::LegacyUnchecked)),
+            (version@ == 3int && !has_verified_digest)
+                <==> (out == Err(CorruptLogReason::LineDigestMissing)),
+            (version@ <= 2int && has_verified_digest)
+                <==> (out == Err(CorruptLogReason::LineDigestMismatch)),
+    {
+        if version.verified_requires_line_digest() {
+            if has_verified_digest {
+                Ok(LogDigestStatus::Verified)
+            } else {
+                Err(CorruptLogReason::LineDigestMissing)
+            }
+        } else if has_verified_digest {
+            Err(CorruptLogReason::LineDigestMismatch)
+        } else {
+            Ok(LogDigestStatus::LegacyUnchecked)
         }
     }
 
@@ -1952,24 +2091,359 @@ verin::verus! {
     {
     }
 
-    /// Prove every [`FormatVersion`] is in `{0, 1, 2}` and `spec_decode_format_version`
-    /// accepts omitted/`0`/`1`/`2` while failing closed on `future > 2`.
+    /// Spec predicate stating that a hash-chain step function `hash_step(tip, payload)`
+    /// is collision-resistant (injective on `(tip, payload)`) and has no fixed points
+    /// (`hash_step(tip, payload) != tip`).
+    pub open spec fn spec_hash_step_collision_resistant(
+        hash_step: spec_fn(int, int) -> int,
+    ) -> bool {
+        (forall|t1: int, p1: int, t2: int, p2: int|
+            #[trigger] hash_step(t1, p1) == #[trigger] hash_step(t2, p2)
+                ==> t1 == t2 && p1 == p2)
+            && (forall|t: int, p: int| #[trigger] hash_step(t, p) != t)
+    }
+
+    /// Rolling cryptographic chain tip after sealing `prefixes` from `genesis`.
+    pub open spec fn spec_line_chain_tip(
+        genesis: int,
+        hash_step: spec_fn(int, int) -> int,
+        prefixes: Seq<int>,
+    ) -> int
+        decreases prefixes.len(),
+    {
+        if prefixes.len() == 0 {
+            genesis
+        } else {
+            hash_step(
+                spec_line_chain_tip(genesis, hash_step, prefixes.drop_last()),
+                prefixes.last(),
+            )
+        }
+    }
+
+    /// Predicate stating that every line `i` in `(prefixes, digests)` carries the
+    /// exact chained digest `hash_step(tip_i, prefixes[i])`.
+    pub open spec fn spec_line_chain_valid(
+        genesis: int,
+        hash_step: spec_fn(int, int) -> int,
+        prefixes: Seq<int>,
+        digests: Seq<int>,
+    ) -> bool {
+        prefixes.len() == digests.len()
+            && forall|i: int|
+                0 <= i < prefixes.len() ==> #[trigger] digests[i] == hash_step(
+                    spec_line_chain_tip(genesis, hash_step, prefixes.take(i)),
+                    prefixes[i],
+                )
+    }
+
+    /// Prove that every prefix `0..k` of a valid chained log remains valid,
+    /// preserving clean crash-prefix and torn-trailing-line recovery semantics.
+    pub proof fn lemma_line_chain_prefix_valid(
+        genesis: int,
+        hash_step: spec_fn(int, int) -> int,
+        prefixes: Seq<int>,
+        digests: Seq<int>,
+        k: int,
+    )
+        requires
+            spec_line_chain_valid(genesis, hash_step, prefixes, digests),
+            0 <= k <= prefixes.len(),
+        ensures
+            spec_line_chain_valid(genesis, hash_step, prefixes.take(k), digests.take(k)),
+    {
+        assert forall|i: int| 0 <= i < k implies #[trigger] digests.take(k)[i] == hash_step(
+            spec_line_chain_tip(genesis, hash_step, prefixes.take(k).take(i)),
+            prefixes.take(k)[i],
+        ) by {
+            assert(prefixes.take(k).take(i) =~= prefixes.take(i));
+            assert(digests.take(k)[i] == digests[i]);
+            assert(prefixes.take(k)[i] == prefixes[i]);
+        }
+    }
+
+    /// Prove that altering any line's payload bytes without recomputing its digest
+    /// breaks chain validity under a collision-resistant step function.
+    pub proof fn lemma_line_chain_tamper_rejected(
+        genesis: int,
+        hash_step: spec_fn(int, int) -> int,
+        prefixes: Seq<int>,
+        digests: Seq<int>,
+        idx: int,
+        new_prefix: int,
+    )
+        requires
+            spec_hash_step_collision_resistant(hash_step),
+            spec_line_chain_valid(genesis, hash_step, prefixes, digests),
+            0 <= idx < prefixes.len(),
+            new_prefix != prefixes[idx],
+        ensures
+            !spec_line_chain_valid(
+                genesis,
+                hash_step,
+                prefixes.update(idx, new_prefix),
+                digests,
+            ),
+    {
+        let p2 = prefixes.update(idx, new_prefix);
+        assert(p2.take(idx) =~= prefixes.take(idx));
+        let tip = spec_line_chain_tip(genesis, hash_step, prefixes.take(idx));
+        assert(digests[idx] == hash_step(tip, prefixes[idx]));
+        if spec_line_chain_valid(genesis, hash_step, p2, digests) {
+            assert(digests[idx] == hash_step(tip, p2[idx]));
+            assert(hash_step(tip, new_prefix) == hash_step(tip, prefixes[idx]));
+        }
+    }
+
+    /// Prove that deleting any non-final line (`0 <= idx < n - 1`) breaks chain
+    /// validity under a collision-resistant, fixed-point-free step function.
+    pub proof fn lemma_line_chain_non_final_deletion_rejected(
+        genesis: int,
+        hash_step: spec_fn(int, int) -> int,
+        prefixes: Seq<int>,
+        digests: Seq<int>,
+        idx: int,
+    )
+        requires
+            spec_hash_step_collision_resistant(hash_step),
+            spec_line_chain_valid(genesis, hash_step, prefixes, digests),
+            0 <= idx,
+            idx + 1 < prefixes.len(),
+        ensures
+            !spec_line_chain_valid(
+                genesis,
+                hash_step,
+                prefixes.remove(idx),
+                digests.remove(idx),
+            ),
+    {
+        let p2 = prefixes.remove(idx);
+        let d2 = digests.remove(idx);
+        assert(p2.take(idx) =~= prefixes.take(idx));
+        assert(prefixes.take(idx + 1).drop_last() =~= prefixes.take(idx));
+        assert(prefixes.take(idx + 1).last() == prefixes[idx]);
+        let tip_idx = spec_line_chain_tip(genesis, hash_step, prefixes.take(idx));
+        let tip_next = spec_line_chain_tip(genesis, hash_step, prefixes.take(idx + 1));
+        assert(tip_next == hash_step(tip_idx, prefixes[idx]));
+        assert(tip_next != tip_idx);
+        assert(digests[idx + 1] == hash_step(tip_next, prefixes[idx + 1]));
+        if spec_line_chain_valid(genesis, hash_step, p2, d2) {
+            assert(d2[idx] == hash_step(tip_idx, p2[idx]));
+            assert(d2[idx] == digests[idx + 1]);
+            assert(p2[idx] == prefixes[idx + 1]);
+            assert(hash_step(tip_idx, prefixes[idx + 1]) == hash_step(tip_next, prefixes[idx + 1]));
+        }
+    }
+
+    /// Prove that swapping any two adjacent lines (`idx` and `idx + 1`) breaks chain
+    /// validity even if both lines carried identical payloads.
+    pub proof fn lemma_line_chain_adjacent_swap_rejected(
+        genesis: int,
+        hash_step: spec_fn(int, int) -> int,
+        prefixes: Seq<int>,
+        digests: Seq<int>,
+        idx: int,
+    )
+        requires
+            spec_hash_step_collision_resistant(hash_step),
+            spec_line_chain_valid(genesis, hash_step, prefixes, digests),
+            0 <= idx,
+            idx + 1 < prefixes.len(),
+        ensures
+            !spec_line_chain_valid(
+                genesis,
+                hash_step,
+                prefixes.update(idx, prefixes[idx + 1]).update(idx + 1, prefixes[idx]),
+                digests.update(idx, digests[idx + 1]).update(idx + 1, digests[idx]),
+            ),
+    {
+        let p2 = prefixes.update(idx, prefixes[idx + 1]).update(idx + 1, prefixes[idx]);
+        let d2 = digests.update(idx, digests[idx + 1]).update(idx + 1, digests[idx]);
+        assert(p2.take(idx) =~= prefixes.take(idx));
+        assert(prefixes.take(idx + 1).drop_last() =~= prefixes.take(idx));
+        assert(prefixes.take(idx + 1).last() == prefixes[idx]);
+        let tip_idx = spec_line_chain_tip(genesis, hash_step, prefixes.take(idx));
+        let tip_next = spec_line_chain_tip(genesis, hash_step, prefixes.take(idx + 1));
+        assert(tip_next == hash_step(tip_idx, prefixes[idx]));
+        assert(tip_next != tip_idx);
+        assert(digests[idx + 1] == hash_step(tip_next, prefixes[idx + 1]));
+        if spec_line_chain_valid(genesis, hash_step, p2, d2) {
+            assert(d2[idx] == hash_step(tip_idx, p2[idx]));
+            assert(d2[idx] == digests[idx + 1]);
+            assert(p2[idx] == prefixes[idx + 1]);
+            assert(hash_step(tip_idx, prefixes[idx + 1]) == hash_step(tip_next, prefixes[idx + 1]));
+        }
+    }
+
+    /// Prove that duplicating any line immediately after itself breaks chain validity.
+    pub proof fn lemma_line_chain_duplication_rejected(
+        genesis: int,
+        hash_step: spec_fn(int, int) -> int,
+        prefixes: Seq<int>,
+        digests: Seq<int>,
+        idx: int,
+    )
+        requires
+            spec_hash_step_collision_resistant(hash_step),
+            spec_line_chain_valid(genesis, hash_step, prefixes, digests),
+            0 <= idx < prefixes.len(),
+        ensures
+            !spec_line_chain_valid(
+                genesis,
+                hash_step,
+                prefixes.insert(idx + 1, prefixes[idx]),
+                digests.insert(idx + 1, digests[idx]),
+            ),
+    {
+        let p2 = prefixes.insert(idx + 1, prefixes[idx]);
+        let d2 = digests.insert(idx + 1, digests[idx]);
+        assert(p2.take(idx + 1) =~= prefixes.take(idx + 1));
+        assert(prefixes.take(idx + 1).drop_last() =~= prefixes.take(idx));
+        assert(prefixes.take(idx + 1).last() == prefixes[idx]);
+        let tip_idx = spec_line_chain_tip(genesis, hash_step, prefixes.take(idx));
+        let tip_next = spec_line_chain_tip(genesis, hash_step, prefixes.take(idx + 1));
+        assert(tip_next == hash_step(tip_idx, prefixes[idx]));
+        assert(tip_next != tip_idx);
+        assert(digests[idx] == hash_step(tip_idx, prefixes[idx]));
+        if spec_line_chain_valid(genesis, hash_step, p2, d2) {
+            assert(d2[idx + 1] == hash_step(tip_next, p2[idx + 1]));
+            assert(d2[idx + 1] == digests[idx]);
+            assert(p2[idx + 1] == prefixes[idx]);
+            assert(hash_step(tip_next, prefixes[idx]) == hash_step(tip_idx, prefixes[idx]));
+        }
+    }
+
+    /// Prove every [`FormatVersion`] is in `{0, 1, 2, 3}` and `spec_decode_format_version`
+    /// accepts omitted/`0`/`1`/`2`/`3` while failing closed on `future > 3`.
     pub proof fn format_version_partition_and_fail_closed(
         tracked ver: FormatVersion,
         future: u64,
     )
         requires
-            future > 2u64,
+            future > 3u64,
         ensures
-            (ver@ == 0int) || (ver@ == 1int) || (ver@ == 2int),
+            (ver@ == 0int) || (ver@ == 1int) || (ver@ == 2int) || (ver@ == 3int),
             spec_decode_format_version(None) == Some(0int),
             spec_decode_format_version(Some(0u64)) == Some(0int),
             spec_decode_format_version(Some(1u64)) == Some(1int),
             spec_decode_format_version(Some(2u64)) == Some(2int),
+            spec_decode_format_version(Some(3u64)) == Some(3int),
             spec_decode_format_version(Some(future)) is None,
     {
         vstd::prelude::use_type_invariant(&ver);
     }
+}
+
+impl LogDigestStatus {
+    /// Return `true` when every complete log record carried a verified line digest.
+    #[inline]
+    #[must_use]
+    pub const fn is_verified(self) -> bool {
+        self.verified_is_verified()
+    }
+
+    /// Return `true` when at least one legacy record was not digest-checked.
+    #[inline]
+    #[must_use]
+    pub const fn is_legacy_unchecked(self) -> bool {
+        self.verified_is_legacy_unchecked()
+    }
+
+    /// Combine two [`LogDigestStatus`] observations monotonically so any
+    /// unchecked legacy record propagates across the entire replayed log.
+    #[inline]
+    #[must_use]
+    pub const fn combine(self, other: Self) -> Self {
+        self.verified_combine(other)
+    }
+}
+
+impl FormatVersion {
+    /// Return the legacy pre-versioning [`FormatVersion`] (`0`) for serde defaults.
+    #[inline]
+    #[must_use]
+    pub const fn legacy_v0() -> Self {
+        Self::verified_legacy_v0()
+    }
+
+    /// Return the current [`FormatVersion`] (`3`) emitted on all newly written artifacts.
+    #[inline]
+    #[must_use]
+    pub const fn current() -> Self {
+        Self::verified_current()
+    }
+
+    /// Return the numeric `u8` value of this [`FormatVersion`].
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.verified_as_u8()
+    }
+
+    /// Return `true` when this [`FormatVersion`] is legacy pre-versioning (`0`).
+    #[inline]
+    #[must_use]
+    pub const fn is_legacy(self) -> bool {
+        self.verified_is_legacy()
+    }
+
+    /// Return `true` when this [`FormatVersion`] is the current format (`3`).
+    #[inline]
+    #[must_use]
+    pub const fn is_current(self) -> bool {
+        self.verified_is_current()
+    }
+
+    /// Return `true` when JSONL records at this [`FormatVersion`] require a
+    /// canonical trailing cryptographic SHA-256 `line_digest` field (`3`).
+    #[inline]
+    #[must_use]
+    pub const fn requires_line_digest(self) -> bool {
+        self.verified_requires_line_digest()
+    }
+
+    /// Decode an optional raw `format_version` discriminator for `artifact`.
+    ///
+    /// - `None` decodes explicitly as [`Self::LEGACY_V0`] (`0`).
+    /// - `Some(0)` decodes as [`Self::LEGACY_V0`] (`0`).
+    /// - `Some(1)` decodes as [`Self::V1`] (`1`).
+    /// - `Some(2)` decodes as [`Self::V2`] (`2`).
+    /// - `Some(3)` decodes as [`Self::CURRENT`] (`3`).
+    /// - Any `Some(found)` strictly greater than `3` fails closed with
+    ///   [`UnsupportedFormatVersion`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnsupportedFormatVersion`] when `raw` exceeds `3`.
+    #[inline]
+    pub const fn decode_optional(
+        artifact: PersistedArtifactKind,
+        raw: Option<u64>,
+    ) -> Result<Self, UnsupportedFormatVersion> {
+        Self::verified_decode_optional(artifact, raw)
+    }
+}
+
+/// Verify the exact biconditional between a line's [`FormatVersion`] and
+/// whether a verified trailing SHA-256 `line_digest` was present.
+///
+/// - `FormatVersion` `3` with a verified digest yields [`LogDigestStatus::Verified`].
+/// - `FormatVersion` `0..=2` without a digest yields [`LogDigestStatus::LegacyUnchecked`].
+/// - `FormatVersion` `3` without a verified digest fails closed with
+///   [`CorruptLogReason::LineDigestMissing`].
+/// - `FormatVersion` `0..=2` with a trailing digest fails closed with
+///   [`CorruptLogReason::LineDigestMismatch`].
+///
+/// # Errors
+///
+/// Returns [`CorruptLogReason::LineDigestMissing`] or
+/// [`CorruptLogReason::LineDigestMismatch`] when the digest requirement is violated.
+#[inline]
+pub const fn check_line_digest_requirement(
+    version: FormatVersion,
+    has_verified_digest: bool,
+) -> Result<LogDigestStatus, CorruptLogReason> {
+    verified_check_line_digest_requirement(version, has_verified_digest)
 }
 
 impl fmt::Display for UnsupportedFormatVersion {

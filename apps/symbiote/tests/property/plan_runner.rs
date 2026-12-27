@@ -1098,7 +1098,7 @@ mod execute_plan_with_spawner_and_clock {
                         }
                     }
                 },
-                Some(v @ (1 | 2)) => match cap {
+                Some(v @ (1..=3)) => match cap {
                     None => {
                         let is_cap_err = matches!(
                             res,
@@ -1116,8 +1116,11 @@ mod execute_plan_with_spawner_and_clock {
                     Some(c) => {
                         prop_assert!(res.is_ok());
                         if let Ok(b) = res {
-                            let expected_ver =
-                                if v == 1 { FormatVersion::V1 } else { FormatVersion::CURRENT };
+                            let expected_ver = match v {
+                                1 => FormatVersion::V1,
+                                2 => FormatVersion::V2,
+                                _ => FormatVersion::CURRENT,
+                            };
                             prop_assert_eq!(b.format_version, expected_ver);
                             prop_assert_eq!(b.run_config.capacity().as_usize(), c);
                         }
@@ -3366,9 +3369,11 @@ mod complete_a3_leaves {
                                     persist,
                                     bad_snap_p,
                                     crate::status::EventLogTailHealth::Clean,
+                                    symbiote_runtime::LogDigestStatus::Verified,
                                     LoadedContextLog::Present(
                                         ContextStore::new(),
                                         crate::status::ContextLogTailHealth::Clean,
+                                        symbiote_runtime::LogDigestStatus::Verified,
                                     ),
                                 )
                                 .is_err()
@@ -3381,6 +3386,7 @@ mod complete_a3_leaves {
                                     persist,
                                     bad_snap_m,
                                     crate::status::EventLogTailHealth::Clean,
+                                    symbiote_runtime::LogDigestStatus::Verified,
                                     LoadedContextLog::Missing,
                                 )
                                 .is_err()
@@ -3398,6 +3404,7 @@ mod complete_a3_leaves {
                                     persist,
                                     EventLogSnapshot::default(),
                                     crate::status::EventLogTailHealth::Clean,
+                                    symbiote_runtime::LogDigestStatus::Verified,
                                     LoadedContextLog::Unreadable(unsup),
                                 )
                                 .is_err()
@@ -3414,6 +3421,7 @@ mod complete_a3_leaves {
                                     persist,
                                     bad_snap,
                                     crate::status::EventLogTailHealth::Clean,
+                                    symbiote_runtime::LogDigestStatus::Verified,
                                     LoadedContextLog::Unreadable(io_st),
                                 )
                                 .is_err()

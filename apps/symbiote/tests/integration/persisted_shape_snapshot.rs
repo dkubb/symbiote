@@ -1,5 +1,5 @@
 //! Persisted-shape and CLI JSON output snapshot tests locking durable
-//! `FormatVersion` 2 `plan_bindings.json` and `CliOutputFormatVersion` 1 CLI JSON schemas.
+//! `FormatVersion` 3 `plan_bindings.json` and `CliOutputFormatVersion` 1 CLI JSON schemas.
 //!
 //! Any addition, removal, or rename of serialized `PlanBindings`, `PlanBinding`,
 //! or top-level CLI JSON fields fails these tests loudly until the owning
@@ -133,7 +133,7 @@ fn run_diamond_plan_for_snapshot(dir: &std::path::Path) -> Option<std::path::Pat
 #[test]
 fn plan_bindings_persisted_shape_snapshot() {
     let checked = (|| -> Option<()> {
-        assert_eq!(FormatVersion::CURRENT.as_u8(), 2);
+        assert_eq!(FormatVersion::CURRENT.as_u8(), 3);
 
         let dir = std::env::temp_dir()
             .join(format!("symbiote-snapshot-plan-bindings-{}", std::process::id()));

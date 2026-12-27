@@ -655,56 +655,66 @@ fn sessions_status_json(sessions: &[symbiote_kernel::SessionRecord]) -> Vec<Valu
         .collect()
 }
 
+fn format_session_status_json(status: &SessionStatusSummary) -> String {
+    let mut obj = Map::from_iter([
+        ("format_version".to_owned(), Value::from(CliOutputFormatVersion::CURRENT.as_u8())),
+        ("state_dir".to_owned(), Value::from(status.state_dir.as_str())),
+        ("session_id".to_owned(), json!(status.session_id.map(symbiote_kernel::SessionId::as_u64))),
+        ("disposition".to_owned(), Value::from(status.disposition.as_str())),
+        ("context_status".to_owned(), Value::from(status.context_status.as_str())),
+        (
+            "context_warning".to_owned(),
+            json!(status.context_warning.as_ref().map(crate::status::StatusDiagnostic::as_str)),
+        ),
+        ("event_log_tail_health".to_owned(), Value::from(status.event_log_tail_health.as_str())),
+        (
+            "context_log_tail_health".to_owned(),
+            Value::from(status.context_log_tail_health.as_str()),
+        ),
+        (
+            "provenance_log_tail_health".to_owned(),
+            Value::from(status.provenance_log_tail_health.as_str()),
+        ),
+        ("accepted_events".to_owned(), Value::from(status.accepted_events.as_usize())),
+        ("rejected_events".to_owned(), Value::from(status.rejected_events.as_usize())),
+        ("admission_count".to_owned(), Value::from(status.admission_count.as_usize())),
+        (
+            "scope_rollup".to_owned(),
+            Value::Array(scope_rollup_json(status.scope_rollup.as_slice())),
+        ),
+        ("jobs".to_owned(), Value::Array(jobs_status_json(status.jobs.as_slice()))),
+        (
+            "final_context".to_owned(),
+            json!(status.final_context.as_ref().map(symbiote_context::Context::items)),
+        ),
+    ]);
+    if status.event_log_digest_status.is_legacy_unchecked() {
+        drop(obj.insert(
+            "event_log_digest_status".to_owned(),
+            Value::from(status.event_log_digest_status.as_str()),
+        ));
+    }
+    if status.context_log_digest_status.is_legacy_unchecked() {
+        drop(obj.insert(
+            "context_log_digest_status".to_owned(),
+            Value::from(status.context_log_digest_status.as_str()),
+        ));
+    }
+    if status.sessions.len() > 1 {
+        drop(obj.insert(
+            "sessions".to_owned(),
+            Value::Array(sessions_status_json(status.sessions.as_slice())),
+        ));
+    }
+    let value = Value::Object(obj);
+    format!("{value:#}")
+}
+
 /// Format a read-only [`SessionStatusSummary`] according to [`OutputFormat`].
 #[must_use]
 pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat) -> String {
     if format == OutputFormat::Json {
-        let mut obj = Map::from_iter([
-            ("format_version".to_owned(), Value::from(CliOutputFormatVersion::CURRENT.as_u8())),
-            ("state_dir".to_owned(), Value::from(status.state_dir.as_str())),
-            (
-                "session_id".to_owned(),
-                json!(status.session_id.map(symbiote_kernel::SessionId::as_u64)),
-            ),
-            ("disposition".to_owned(), Value::from(status.disposition.as_str())),
-            ("context_status".to_owned(), Value::from(status.context_status.as_str())),
-            (
-                "context_warning".to_owned(),
-                json!(status.context_warning.as_ref().map(crate::status::StatusDiagnostic::as_str)),
-            ),
-            (
-                "event_log_tail_health".to_owned(),
-                Value::from(status.event_log_tail_health.as_str()),
-            ),
-            (
-                "context_log_tail_health".to_owned(),
-                Value::from(status.context_log_tail_health.as_str()),
-            ),
-            (
-                "provenance_log_tail_health".to_owned(),
-                Value::from(status.provenance_log_tail_health.as_str()),
-            ),
-            ("accepted_events".to_owned(), Value::from(status.accepted_events.as_usize())),
-            ("rejected_events".to_owned(), Value::from(status.rejected_events.as_usize())),
-            ("admission_count".to_owned(), Value::from(status.admission_count.as_usize())),
-            (
-                "scope_rollup".to_owned(),
-                Value::Array(scope_rollup_json(status.scope_rollup.as_slice())),
-            ),
-            ("jobs".to_owned(), Value::Array(jobs_status_json(status.jobs.as_slice()))),
-            (
-                "final_context".to_owned(),
-                json!(status.final_context.as_ref().map(symbiote_context::Context::items)),
-            ),
-        ]);
-        if status.sessions.len() > 1 {
-            drop(obj.insert(
-                "sessions".to_owned(),
-                Value::Array(sessions_status_json(status.sessions.as_slice())),
-            ));
-        }
-        let value = Value::Object(obj);
-        return format!("{value:#}");
+        return format_session_status_json(status);
     }
 
     let mut out = String::new();
@@ -734,7 +744,21 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
         let _ = writeln!(out, "context_warning: {}", warning.as_str());
     }
     let _ = writeln!(out, "event_log_tail_health: {}", status.event_log_tail_health.as_str());
+    if status.event_log_digest_status.is_legacy_unchecked() {
+        let _ = writeln!(
+            out,
+            "event_log_digest_status: {} (legacy lines are not digest-checked)",
+            status.event_log_digest_status.as_str()
+        );
+    }
     let _ = writeln!(out, "context_log_tail_health: {}", status.context_log_tail_health.as_str());
+    if status.context_log_digest_status.is_legacy_unchecked() {
+        let _ = writeln!(
+            out,
+            "context_log_digest_status: {} (legacy lines are not digest-checked)",
+            status.context_log_digest_status.as_str()
+        );
+    }
     let _ =
         writeln!(out, "provenance_log_tail_health: {}", status.provenance_log_tail_health.as_str());
     let _ = writeln!(out, "accepted_events: {}", status.accepted_events.as_usize());

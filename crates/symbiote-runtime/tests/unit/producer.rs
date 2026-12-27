@@ -169,7 +169,7 @@ mod producer_descriptor {
             assert_eq!(minimal.prompt_digest(), None);
             assert_eq!(minimal.pattern(), None);
             let min_json = String::from_utf8(minimal.encode_canonical_json()).ok()?;
-            assert_eq!(min_json, r#"{"format_version":2,"provider":"codex"}"#);
+            assert_eq!(min_json, r#"{"format_version":3,"provider":"codex"}"#);
 
             let full = sample_descriptor(FLAGS_FULL)?;
             assert_eq!(full.model().map(ModelName::as_str), Some("gpt-5"));
@@ -248,7 +248,10 @@ mod producer_descriptor {
                 let v1 =
                     String::from_utf8(desc.encode_canonical_json_for_version(FormatVersion::V1))
                         .ok()?;
-                let v2 = String::from_utf8(
+                let v2 =
+                    String::from_utf8(desc.encode_canonical_json_for_version(FormatVersion::V2))
+                        .ok()?;
+                let v3 = String::from_utf8(
                     desc.encode_canonical_json_for_version(FormatVersion::CURRENT),
                 )
                 .ok()?;
@@ -256,6 +259,7 @@ mod producer_descriptor {
                 assert!(!v0.contains("format_version"));
                 assert!(v1.starts_with(r#"{"format_version":1,"provider":"codex""#));
                 assert!(v2.starts_with(r#"{"format_version":2,"provider":"codex""#));
+                assert!(v3.starts_with(r#"{"format_version":3,"provider":"codex""#));
                 assert_eq!(
                     desc.clone()
                         .with_format_version(FormatVersion::LEGACY_V0)
@@ -278,8 +282,12 @@ mod producer_descriptor {
         #[test]
         fn decodes_canonical_v0_v1_v2_and_rejects_future_non_canonical_and_malformed() {
             let checked = (|| -> Option<()> {
-                for version in [FormatVersion::LEGACY_V0, FormatVersion::V1, FormatVersion::CURRENT]
-                {
+                for version in [
+                    FormatVersion::LEGACY_V0,
+                    FormatVersion::V1,
+                    FormatVersion::V2,
+                    FormatVersion::CURRENT,
+                ] {
                     for flags in 0u8..16 {
                         let desc = sample_descriptor(flags)?.with_format_version(version);
                         let bytes = desc.encode_canonical_json();
@@ -287,12 +295,12 @@ mod producer_descriptor {
                     }
                 }
 
-                let future = br#"{"format_version":3,"provider":"codex","future":true}"#;
+                let future = br#"{"format_version":4,"provider":"codex","future":true}"#;
                 assert!(matches!(
                     ProducerDescriptor::decode_canonical_json(future),
                     Err(ProducerDescriptorDecodeError::UnsupportedFormatVersion(err))
                         if err.artifact() == PersistedArtifactKind::ProducerDescriptor
-                            && err.found() == 3
+                            && err.found() == 4
                             && err.max_supported() == FormatVersion::CURRENT
                 ));
                 assert!(matches!(
@@ -400,11 +408,11 @@ mod producer_descriptor {
                 );
 
                 let future_digest =
-                    store.put(br#"{"format_version":3,"provider":"codex"}"#).ok()?;
+                    store.put(br#"{"format_version":4,"provider":"codex"}"#).ok()?;
                 let future_lookup = ProducerDescriptor::load_canonical_from(&store, &future_digest);
                 assert!(matches!(
                     future_lookup,
-                    ProducerDescriptorLookup::UnsupportedFormatVersion(err) if err.found() == 3
+                    ProducerDescriptorLookup::UnsupportedFormatVersion(err) if err.found() == 4
                 ));
                 assert_eq!(future_lookup.status(), ArtifactStatus::Invalid);
 
@@ -515,14 +523,14 @@ mod producer_descriptor {
                 assert_eq!(ProducerDescriptor::decode_json(&v2), Ok(expected_v2));
 
                 let future = format!(
-                    r#"{{"format_version":3,"provider":"codex","instruction_digest":"{instr}","future_field":true}}"#
+                    r#"{{"format_version":4,"provider":"codex","instruction_digest":"{instr}","future_field":true}}"#
                 );
                 let future_err = ProducerDescriptor::decode_json(future.as_bytes());
                 assert!(matches!(
                     future_err,
                     Err(ProducerDescriptorDecodeError::UnsupportedFormatVersion(err))
                         if err.artifact() == PersistedArtifactKind::ProducerDescriptor
-                            && err.found() == 3
+                            && err.found() == 4
                             && err.max_supported() == FormatVersion::CURRENT
                 ));
                 if let Err(err) = future_err {
@@ -618,14 +626,14 @@ mod producer_descriptor {
                 assert_eq!(corrupted_lookup.status(), ArtifactStatus::Invalid);
 
                 // Validly content-addressed blob with unsupported future format_version fails closed.
-                let future_bytes = br#"{"format_version":3,"provider":"codex"}"#;
+                let future_bytes = br#"{"format_version":4,"provider":"codex"}"#;
                 let future_digest = store.put(future_bytes).ok()?;
                 let future_lookup = ProducerDescriptor::load_from(&store, &future_digest);
                 assert!(matches!(
                     future_lookup,
                     ProducerDescriptorLookup::UnsupportedFormatVersion(err)
                         if err.artifact() == PersistedArtifactKind::ProducerDescriptor
-                            && err.found() == 3
+                            && err.found() == 4
                 ));
                 assert_eq!(future_lookup.status(), ArtifactStatus::Invalid);
 
@@ -664,21 +672,22 @@ mod producer_descriptor {
                 let labeled_fnv = ArtifactDigest::fnv1a128_from_bytes(b"payload").ok()?;
                 let labeled_sha = ArtifactDigest::sha256_from_bytes(b"payload").ok()?;
 
-                for ver in [FormatVersion::LEGACY_V0, FormatVersion::V1, FormatVersion::CURRENT] {
+                for ver in [
+                    FormatVersion::LEGACY_V0,
+                    FormatVersion::V1,
+                    FormatVersion::V2,
+                    FormatVersion::CURRENT,
+                ] {
                     assert!(ProducerDescriptor::format_version_allows_digest(ver, &legacy));
                 }
                 for ver in [FormatVersion::LEGACY_V0, FormatVersion::V1] {
                     assert!(!ProducerDescriptor::format_version_allows_digest(ver, &labeled_fnv));
                     assert!(!ProducerDescriptor::format_version_allows_digest(ver, &labeled_sha));
                 }
-                assert!(ProducerDescriptor::format_version_allows_digest(
-                    FormatVersion::CURRENT,
-                    &labeled_fnv
-                ));
-                assert!(ProducerDescriptor::format_version_allows_digest(
-                    FormatVersion::CURRENT,
-                    &labeled_sha
-                ));
+                for ver in [FormatVersion::V2, FormatVersion::CURRENT] {
+                    assert!(ProducerDescriptor::format_version_allows_digest(ver, &labeled_fnv));
+                    assert!(ProducerDescriptor::format_version_allows_digest(ver, &labeled_sha));
+                }
 
                 // Legacy v0 and v1 payloads with labeled instruction or prompt digests fail closed.
                 let sha_str = labeled_sha.as_str();

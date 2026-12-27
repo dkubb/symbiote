@@ -142,13 +142,15 @@ fn check_versions(
             && descriptor.prompt_digest() == expected(Some(recorded.prompt()))?.as_ref(),
         "producer_descriptor_digests",
     )?;
-    for version in [FormatVersion::LEGACY_V0, FormatVersion::V1, FormatVersion::CURRENT] {
+    for version in
+        [FormatVersion::LEGACY_V0, FormatVersion::V1, FormatVersion::V2, FormatVersion::CURRENT]
+    {
         let descriptor = descriptor.clone().with_format_version(version);
         let text = descriptor.encode_canonical_json();
         let by_serde = serde_json::to_vec(&descriptor).map_err(made)?;
         check(text == by_serde, "producer_descriptor_encodings_differ")?;
         let decoded = both(&text)?;
-        if form.is_some() && version != FormatVersion::CURRENT {
+        if form.is_some() && version.as_u8() < 2 {
             check(class(&decoded) == Class::Invalid, "producer_descriptor_early_label")?;
             report.labels_refused += 1;
         } else {
@@ -224,8 +226,8 @@ const VERSIONS: [(&str, Class); 19] = [
     ("0", Class::Accepted),
     ("1", Class::Accepted),
     ("2", Class::Accepted),
-    ("2", Class::Accepted),
-    ("3", Class::Unsupported),
+    ("3", Class::Accepted),
+    ("4", Class::Unsupported),
     ("256", Class::Unsupported),
     ("258", Class::Unsupported),
     ("18446744073709551615", Class::Unsupported),
@@ -381,17 +383,17 @@ fn document(rng: &mut SimRng) -> Result<Document, SimError> {
         .iter()
         .any(|key| said.get(key).is_some_and(|id| id.contains(':')));
     let version =
-        if rng.chance_percent(40) { ("2", Class::Accepted) } else { pick(rng, &VERSIONS) };
+        if rng.chance_percent(40) { ("3", Class::Accepted) } else { pick(rng, &VERSIONS) };
     let is_written = rng.chance_percent(85);
     let (raw, mut expected) = if is_written { version } else { ("0", Class::Accepted) };
-    if expected == Class::Accepted && (!good || labeled && raw != "2") {
+    if expected == Class::Accepted && (!good || labeled && !matches!(raw, "2" | "3")) {
         expected = Class::Invalid;
     }
     let _new = said.insert("format_version", raw.to_owned());
     if is_written {
         fields.insert(0, ("format_version", raw.to_owned()));
         if rng.chance_percent(5) {
-            fields.push(("format_version", pick(rng, &["0", "2", "3"]).to_owned()));
+            fields.push(("format_version", pick(rng, &["0", "2", "3", "4"]).to_owned()));
             expected = Class::Invalid;
         }
     }

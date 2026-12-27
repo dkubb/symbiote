@@ -657,7 +657,7 @@ fn probe_event_log_corruptions(base_dir: &Path, good_event_log: &Path) -> usize 
                 ])
             });
 
-    let event_corruptions: [(&str, String, CorruptLogReason); 4] = [
+    let event_corruptions: [(&str, String, CorruptLogReason); 6] = [
         (
             "ev-truncated-line",
             "{\"kind\":\"rejected\",\"id\":{\"producer\":2,\"seq\":99999}\n".to_owned(),
@@ -677,6 +677,18 @@ fn probe_event_log_corruptions(base_dir: &Path, good_event_log: &Path) -> usize 
             CorruptLogReason::DuplicateRejectedEventId,
         ),
         ("ev-bad-json", "not-json-at-all\n".to_owned(), CorruptLogReason::MalformedJson),
+        (
+            "ev-v3-missing-digest",
+            "{\"kind\":\"rejected\",\"format_version\":3,\"id\":{\"producer\":2,\"seq\":99999},\"reason\":\"x\"}\n"
+                .to_owned(),
+            CorruptLogReason::LineDigestMissing,
+        ),
+        (
+            "ev-v3-bad-digest",
+            "{\"kind\":\"rejected\",\"format_version\":3,\"id\":{\"producer\":2,\"seq\":99999},\"reason\":\"x\",\"line_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"}\n"
+                .to_owned(),
+            CorruptLogReason::LineDigestMismatch,
+        ),
     ];
     let count = event_corruptions
         .iter()
@@ -698,65 +710,9 @@ fn probe_event_log_corruptions(base_dir: &Path, good_event_log: &Path) -> usize 
     usize::from(control_ok) * count
 }
 
-fn probe_context_and_snapshot_corruptions(base_dir: &Path, good_ctx_log: &Path) -> usize {
+fn probe_snapshot_corruptions(base_dir: &Path) -> usize {
     use symbiote_runtime::{CorruptLogReason, PersistedArtifactKind};
 
-    // Valid context log wire control must open cleanly before single-field mutations.
-    let valid_entry = "{\"kind\":\"entry\",\"id\":9050,\"context\":[\"ctrl\"]}\n";
-    let valid_wm = "{\"kind\":\"watermark\",\"next_id\":9051}\n";
-    let ctrl_dir = base_dir.join("ctx-control");
-    let ctx_ctrl_ok =
-        stage_copied_file(&ctrl_dir, good_ctx_log, symbiote_runtime::CONTEXT_LOG_FILE_NAME)
-            .is_some_and(|target| {
-                all_true(&[
-                    append_raw_bytes(&target, format!("{valid_entry}{valid_wm}").as_bytes()),
-                    FileContextLog::<String>::open(&ctrl_dir).is_ok(),
-                ])
-            });
-
-    let oversized_items = vec!["\"x\""; 257].join(",");
-    let ctx_corruptions: [(&str, String, CorruptLogReason); 5] = [
-        (
-            "ctx-truncated-line",
-            "{\"kind\":\"entry\",\"id\":9000\n".to_owned(),
-            CorruptLogReason::MalformedJson,
-        ),
-        (
-            "ctx-unknown",
-            valid_wm.replace("9051}", "9051,\"bogus\":true}"),
-            CorruptLogReason::MalformedJson,
-        ),
-        ("ctx-dup-id", valid_entry.replace("9050", "1"), CorruptLogReason::InvalidContextStore),
-        (
-            "ctx-dup-val",
-            format!("{valid_entry}{}", valid_entry.replace("9050", "9051")),
-            CorruptLogReason::InvalidContextStore,
-        ),
-        (
-            "ctx-oversized",
-            format!("{{\"kind\":\"entry\",\"id\":9200,\"context\":[{oversized_items}]}}\n"),
-            CorruptLogReason::MalformedJson,
-        ),
-    ];
-    let ctx_rejected = ctx_corruptions
-        .iter()
-        .filter(|(name, suffix, expected_reason)| {
-            let dir = base_dir.join(name);
-            stage_copied_file(&dir, good_ctx_log, symbiote_runtime::CONTEXT_LOG_FILE_NAME)
-                .is_some_and(|target| {
-                    all_true(&[
-                        append_raw_bytes(&target, suffix.as_bytes()),
-                        is_corrupt_log(
-                            FileContextLog::<String>::open(&dir).err(),
-                            PersistedArtifactKind::ContextLog,
-                            *expected_reason,
-                        ),
-                    ])
-                })
-        })
-        .count();
-
-    // Valid contexts.json wire control must load cleanly before single-field mutations.
     let valid_snap = "{\"next_id\":3,\"entries\":[{\"id\":1,\"context\":[\"a\"]},{\"id\":2,\"context\":[\"b\"]}]}";
     let ctrl_snap = base_dir.join("snap-control.json");
     let snap_ctrl_ok = all_true(&[
@@ -796,7 +752,80 @@ fn probe_context_and_snapshot_corruptions(base_dir: &Path, good_ctx_log: &Path) 
         })
         .count();
 
-    usize::from(ctx_ctrl_ok) * ctx_rejected + usize::from(snap_ctrl_ok) * snap_rejected
+    usize::from(snap_ctrl_ok) * snap_rejected
+}
+
+fn probe_context_and_snapshot_corruptions(base_dir: &Path, good_ctx_log: &Path) -> usize {
+    use symbiote_runtime::{CorruptLogReason, PersistedArtifactKind};
+
+    // Valid context log wire control must open cleanly before single-field mutations.
+    let valid_entry = "{\"kind\":\"entry\",\"id\":9050,\"context\":[\"ctrl\"]}\n";
+    let valid_wm = "{\"kind\":\"watermark\",\"next_id\":9051}\n";
+    let ctrl_dir = base_dir.join("ctx-control");
+    let ctx_ctrl_ok =
+        stage_copied_file(&ctrl_dir, good_ctx_log, symbiote_runtime::CONTEXT_LOG_FILE_NAME)
+            .is_some_and(|target| {
+                all_true(&[
+                    append_raw_bytes(&target, format!("{valid_entry}{valid_wm}").as_bytes()),
+                    FileContextLog::<String>::open(&ctrl_dir).is_ok(),
+                ])
+            });
+
+    let oversized_items = vec!["\"x\""; 257].join(",");
+    let ctx_corruptions: [(&str, String, CorruptLogReason); 7] = [
+        (
+            "ctx-truncated-line",
+            "{\"kind\":\"entry\",\"id\":9000\n".to_owned(),
+            CorruptLogReason::MalformedJson,
+        ),
+        (
+            "ctx-unknown",
+            valid_wm.replace("9051}", "9051,\"bogus\":true}"),
+            CorruptLogReason::MalformedJson,
+        ),
+        ("ctx-dup-id", valid_entry.replace("9050", "1"), CorruptLogReason::InvalidContextStore),
+        (
+            "ctx-dup-val",
+            format!("{valid_entry}{}", valid_entry.replace("9050", "9051")),
+            CorruptLogReason::InvalidContextStore,
+        ),
+        (
+            "ctx-oversized",
+            format!("{{\"kind\":\"entry\",\"id\":9200,\"context\":[{oversized_items}]}}\n"),
+            CorruptLogReason::MalformedJson,
+        ),
+        (
+            "ctx-v3-missing-digest",
+            "{\"kind\":\"entry\",\"format_version\":3,\"id\":9050,\"context\":[\"ctrl\"]}\n"
+                .to_owned(),
+            CorruptLogReason::LineDigestMissing,
+        ),
+        (
+            "ctx-v3-bad-digest",
+            "{\"kind\":\"entry\",\"format_version\":3,\"id\":9050,\"context\":[\"ctrl\"],\"line_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"}\n"
+                .to_owned(),
+            CorruptLogReason::LineDigestMismatch,
+        ),
+    ];
+    let ctx_rejected = ctx_corruptions
+        .iter()
+        .filter(|(name, suffix, expected_reason)| {
+            let dir = base_dir.join(name);
+            stage_copied_file(&dir, good_ctx_log, symbiote_runtime::CONTEXT_LOG_FILE_NAME)
+                .is_some_and(|target| {
+                    all_true(&[
+                        append_raw_bytes(&target, suffix.as_bytes()),
+                        is_corrupt_log(
+                            FileContextLog::<String>::open(&dir).err(),
+                            PersistedArtifactKind::ContextLog,
+                            *expected_reason,
+                        ),
+                    ])
+                })
+        })
+        .count();
+
+    usize::from(ctx_ctrl_ok) * ctx_rejected + probe_snapshot_corruptions(base_dir)
 }
 
 fn probe_disk_corruptions(base_dir: &Path, good_event_log: &Path, good_ctx_log: &Path) -> usize {
@@ -937,7 +966,7 @@ fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path)
         Err(StoreError::InvalidPath(StorePathError::EmptyPath))
     ));
 
-    // 6. Accepted-event JSONL tampering: duplicate accepted ID and causal depth mismatch.
+    // 6. Accepted-event JSONL tampering: duplicate V3 line and tampered causal depth both fail line-digest chain verification.
     let tamper_probes = fs::read_to_string(good_event_log).ok().map_or(0, |raw_log| {
         raw_log.lines().next().map_or(0, |first_line| {
             let dup_dir = base_dir.join("ev-dup-accepted");
@@ -950,7 +979,7 @@ fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path)
                         FileEventLogStore::open(&dup_dir),
                         Err(StoreError::CorruptLog {
                             artifact: PersistedArtifactKind::EventLog,
-                            reason: CorruptLogReason::DuplicateEventId,
+                            reason: CorruptLogReason::LineDigestMismatch,
                             ..
                         })
                     ),
@@ -968,7 +997,7 @@ fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path)
                         FileEventLogStore::open(&depth_dir),
                         Err(StoreError::CorruptLog {
                             artifact: PersistedArtifactKind::EventLog,
-                            reason: CorruptLogReason::CausalDepthMismatch,
+                            reason: CorruptLogReason::LineDigestMismatch,
                             ..
                         })
                     ),

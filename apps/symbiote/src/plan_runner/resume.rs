@@ -7,7 +7,9 @@ use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{ExecutionState, Fact, KernelError, SessionId};
 use symbiote_plan::CompiledPlan;
-use symbiote_runtime::{EventLogSnapshot, RuntimeError, SessionPersistence, StoreError};
+use symbiote_runtime::{
+    EventLogSnapshot, LogDigestStatus, RuntimeError, SessionPersistence, StoreError,
+};
 
 use crate::cli::{PlanCapacity, StateDirPath};
 use crate::session::{AppError, kernel_err_to_app};
@@ -122,7 +124,11 @@ pub(crate) fn require_non_empty_event_snapshot(
 pub(crate) enum ContextReplayOutcome {
     /// Every referenced `ContextId` was verified against `contexts.jsonl` by
     /// `ExecutionState::replay_with_contexts`.
-    Verified { contexts: ContextStore<String>, tail_health: ContextLogTailHealth },
+    Verified {
+        contexts: ContextStore<String>,
+        tail_health: ContextLogTailHealth,
+        digest_status: LogDigestStatus,
+    },
     /// `contexts.jsonl` was missing, unreadable, or inconsistent with accepted
     /// `Fact`s; `ExecutionState::replay` succeeded so read-only status callers
     /// can report `StatusDisposition::Corrupt`, while mutating `--resume` and
@@ -131,6 +137,7 @@ pub(crate) enum ContextReplayOutcome {
         error: AppError,
         warning: Option<StatusDiagnostic>,
         tail_health: ContextLogTailHealth,
+        digest_status: LogDigestStatus,
     },
 }
 
@@ -146,6 +153,7 @@ pub(crate) struct ValidatedResumeState {
     persistence: SessionPersistence,
     snapshot: EventLogSnapshot,
     event_log_tail_health: EventLogTailHealth,
+    event_log_digest_status: LogDigestStatus,
     state: ExecutionState,
     context_replay: ContextReplayOutcome,
 }
@@ -167,6 +175,12 @@ impl ValidatedResumeState {
     #[must_use]
     pub(crate) const fn event_log_tail_health(&self) -> EventLogTailHealth {
         self.event_log_tail_health
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn event_log_digest_status(&self) -> LogDigestStatus {
+        self.event_log_digest_status
     }
 
     #[inline]
@@ -204,6 +218,15 @@ impl ValidatedResumeState {
 
     #[inline]
     #[must_use]
+    pub(crate) const fn context_log_digest_status(&self) -> LogDigestStatus {
+        match self.context_replay {
+            ContextReplayOutcome::Verified { digest_status, .. }
+            | ContextReplayOutcome::Unavailable { digest_status, .. } => digest_status,
+        }
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) const fn verified_contexts(&self) -> Option<&ContextStore<String>> {
         match &self.context_replay {
             ContextReplayOutcome::Verified { contexts, .. } => Some(contexts),
@@ -220,7 +243,7 @@ impl ValidatedResumeState {
 }
 
 pub(super) enum LoadedContextLog {
-    Present(ContextStore<String>, ContextLogTailHealth),
+    Present(ContextStore<String>, ContextLogTailHealth, LogDigestStatus),
     Missing,
     Unreadable(StoreError),
 }
@@ -230,10 +253,25 @@ pub(crate) struct ReplayedSessionContexts {
     context_replay: ContextReplayOutcome,
 }
 
+#[cfg(test)]
 pub(crate) fn replay_with_context_fallback(
     accepted: &[Accepted<Fact>],
     loaded_contexts: ContextStore<String>,
     ctx_tail_health: ContextLogTailHealth,
+) -> Result<ReplayedSessionContexts, AppError> {
+    replay_with_context_fallback_and_digest(
+        accepted,
+        loaded_contexts,
+        ctx_tail_health,
+        LogDigestStatus::Verified,
+    )
+}
+
+fn replay_with_context_fallback_and_digest(
+    accepted: &[Accepted<Fact>],
+    loaded_contexts: ContextStore<String>,
+    ctx_tail_health: ContextLogTailHealth,
+    ctx_digest_status: LogDigestStatus,
 ) -> Result<ReplayedSessionContexts, AppError> {
     match ExecutionState::replay_with_contexts(accepted, &loaded_contexts) {
         Ok(state) => Ok(ReplayedSessionContexts {
@@ -241,6 +279,7 @@ pub(crate) fn replay_with_context_fallback(
             context_replay: ContextReplayOutcome::Verified {
                 contexts: loaded_contexts,
                 tail_health: ctx_tail_health,
+                digest_status: ctx_digest_status,
             },
         }),
         Err(
@@ -264,6 +303,7 @@ pub(crate) fn replay_with_context_fallback(
                     error,
                     warning,
                     tail_health: ctx_tail_health,
+                    digest_status: ctx_digest_status,
                 },
             })
         }
@@ -289,16 +329,23 @@ pub(super) fn build_validated_resume_state(
     persistence: SessionPersistence,
     snapshot: EventLogSnapshot,
     event_log_tail_health: EventLogTailHealth,
+    event_log_digest_status: LogDigestStatus,
     loaded_contexts: LoadedContextLog,
 ) -> Result<ValidatedResumeState, AppError> {
     let ReplayedSessionContexts { mut state, context_replay } = match loaded_contexts {
-        LoadedContextLog::Present(contexts, ctx_tail_health) => {
-            replay_with_context_fallback(&snapshot.accepted, contexts, ctx_tail_health)?
+        LoadedContextLog::Present(contexts, ctx_tail_health, ctx_digest_status) => {
+            replay_with_context_fallback_and_digest(
+                &snapshot.accepted,
+                contexts,
+                ctx_tail_health,
+                ctx_digest_status,
+            )?
         }
-        LoadedContextLog::Missing => replay_with_context_fallback(
+        LoadedContextLog::Missing => replay_with_context_fallback_and_digest(
             &snapshot.accepted,
             ContextStore::new(),
             ContextLogTailHealth::Missing,
+            LogDigestStatus::Verified,
         )?,
         LoadedContextLog::Unreadable(err @ StoreError::UnsupportedFormatVersion(_)) => {
             return Err(AppError::Runtime(RuntimeError::Store(err)));
@@ -312,6 +359,7 @@ pub(super) fn build_validated_resume_state(
                     error: AppError::Runtime(RuntimeError::Store(store_err)),
                     warning,
                     tail_health: ContextLogTailHealth::Unknown,
+                    digest_status: LogDigestStatus::Verified,
                 },
             }
         }
@@ -321,6 +369,7 @@ pub(super) fn build_validated_resume_state(
         persistence,
         snapshot,
         event_log_tail_health,
+        event_log_digest_status,
         state,
         context_replay,
     })

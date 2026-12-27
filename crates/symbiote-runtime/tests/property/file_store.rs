@@ -584,6 +584,205 @@ mod file_event_log_store {
             }
         }
     }
+    mod load_snapshot_readonly_with_integrity {
+        use super::*;
+        use crate::{
+            CorruptLogReason, LogDigestStatus, LogIntegrity, LogTailHealth, PersistedArtifactKind,
+        };
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn detects_single_byte_tamper_missing_digest_and_tracks_legacy_and_torn_tail(
+                seq in 1u64..=1000,
+                reason_body in "[a-z]{3,16}",
+            ) {
+                let Ok(dir) = PropTempDir::new() else {
+                    return Err(TestCaseError::fail("temp dir"));
+                };
+                let Ok(mut store) = FileEventLogStore::open(dir.path()) else {
+                    return Err(TestCaseError::fail("open"));
+                };
+                let Ok(ev_id) = EventId::try_new(2, seq) else {
+                    return Err(TestCaseError::fail("event id"));
+                };
+                prop_assert_eq!(store.persist_rejected(ev_id, &reason_body), Ok(()));
+                prop_assert_eq!(store.digest_status(), LogDigestStatus::Verified);
+                drop(store);
+
+                let Ok((snap, integrity)) =
+                    FileEventLogStore::load_snapshot_readonly_with_integrity(dir.path())
+                else {
+                    return Err(TestCaseError::fail("readonly integrity"));
+                };
+                prop_assert_eq!(snap.rejected, vec![ev_id]);
+                prop_assert_eq!(
+                    integrity,
+                    LogIntegrity {
+                        tail_health: LogTailHealth::Clean,
+                        digest_status: LogDigestStatus::Verified,
+                    }
+                );
+
+                // Flip one character in the reason -> LineDigestMismatch.
+                let path = dir.path().join(EVENT_LOG_FILE_NAME);
+                let Ok(orig) = fs::read_to_string(&path) else {
+                    return Err(TestCaseError::fail("read"));
+                };
+                let mut mutated = orig.as_bytes().to_vec();
+                let Some(pos) = orig.find(&reason_body) else {
+                    return Err(TestCaseError::fail("find reason"));
+                };
+                mutated[pos] = if mutated[pos] == b'a' { b'b' } else { b'a' };
+                prop_assert!(fs::write(&path, &mutated).is_ok());
+                prop_assert_eq!(
+                    FileEventLogStore::load_snapshot_readonly_with_integrity(dir.path()),
+                    Err(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::EventLog,
+                        reason: CorruptLogReason::LineDigestMismatch,
+                        line: Some(1),
+                    })
+                );
+
+                // Strip line_digest from V3 -> LineDigestMissing.
+                let Some(digest_idx) = orig.find(",\"line_digest\":\"") else {
+                    return Err(TestCaseError::fail("find line_digest"));
+                };
+                let stripped = format!("{}}}\n", &orig[..digest_idx]);
+                prop_assert!(fs::write(&path, stripped).is_ok());
+                prop_assert_eq!(
+                    FileEventLogStore::load_snapshot_readonly_with_integrity(dir.path()),
+                    Err(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::EventLog,
+                        reason: CorruptLogReason::LineDigestMissing,
+                        line: Some(1),
+                    })
+                );
+
+                // Closing brace corrupted to `]` (same length): LHS of digest slot matches, RHS fails -> MalformedJson.
+                if let Some(trimmed) = orig.strip_suffix("}\n") {
+                    let bad_end = format!("{trimmed}]\n");
+                    prop_assert!(fs::write(&path, bad_end).is_ok());
+                    prop_assert_eq!(
+                        FileEventLogStore::load_snapshot_readonly_with_integrity(dir.path()),
+                        Err(StoreError::CorruptLog {
+                            artifact: PersistedArtifactKind::EventLog,
+                            reason: CorruptLogReason::MalformedJson,
+                            line: Some(1),
+                        })
+                    );
+                }
+
+                // Legacy V2 line -> LegacyUnchecked.
+                let legacy_prefix =
+                    orig[..digest_idx].replace("\"format_version\":3", "\"format_version\":2");
+                let legacy_line = format!("{legacy_prefix}}}\n");
+                prop_assert!(fs::write(&path, legacy_line).is_ok());
+                let Ok((_, leg_int)) =
+                    FileEventLogStore::load_snapshot_readonly_with_integrity(dir.path())
+                else {
+                    return Err(TestCaseError::fail("legacy load"));
+                };
+                prop_assert_eq!(leg_int.digest_status, LogDigestStatus::LegacyUnchecked);
+                prop_assert_eq!(leg_int.tail_health, LogTailHealth::Clean);
+
+                // Forged digest on V2 (matching genesis chain) -> LineDigestMismatch via check_line_digest_requirement.
+                let forged_tip =
+                    super::super::super::wire::LineChainTip::GENESIS.advance(legacy_prefix.as_bytes());
+                let Ok(forged_hex) = core::str::from_utf8(forged_tip.as_bytes()) else {
+                    return Err(TestCaseError::fail("utf8 hex"));
+                };
+                let forged_line =
+                    format!("{legacy_prefix},\"line_digest\":\"sha256:{forged_hex}\"}}\n");
+                prop_assert!(fs::write(&path, forged_line).is_ok());
+                prop_assert_eq!(
+                    FileEventLogStore::load_snapshot_readonly_with_integrity(dir.path()),
+                    Err(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::EventLog,
+                        reason: CorruptLogReason::LineDigestMismatch,
+                        line: Some(1),
+                    })
+                );
+
+                // Future V4 with unrecognized 71-byte line_digest -> UnsupportedFormatVersion.
+                let v4_prefix = orig[..digest_idx]
+                    .replace("\"format_version\":3", "\"format_version\":4");
+                let v4_line = format!("{v4_prefix},\"line_digest\":\"blake3:{forged_hex}\"}}\n");
+                prop_assert!(fs::write(&path, v4_line).is_ok());
+                let is_v4_unsupported = matches!(
+                    FileEventLogStore::load_snapshot_readonly_with_integrity(dir.path()),
+                    Err(StoreError::UnsupportedFormatVersion(err)) if err.found() == 4
+                );
+                prop_assert!(is_v4_unsupported);
+
+                // Missing/non-regular file + missing dir + torn tail.
+                let torn_payload = format!("{orig}{{\"torn\"");
+                prop_assert!(fs::write(&path, torn_payload).is_ok());
+                let Ok((_, torn_int)) =
+                    FileEventLogStore::load_snapshot_readonly_with_integrity(dir.path())
+                else {
+                    return Err(TestCaseError::fail("torn load"));
+                };
+                prop_assert_eq!(torn_int.tail_health, LogTailHealth::TornTrailingLine);
+                prop_assert_eq!(torn_int.digest_status, LogDigestStatus::Verified);
+                prop_assert!(fs::remove_file(&path).is_ok());
+                prop_assert!(
+                    FileEventLogStore::load_snapshot_readonly_with_integrity(dir.path()).is_err()
+                );
+                prop_assert!(fs::create_dir(&path).is_ok());
+                prop_assert!(
+                    FileEventLogStore::load_snapshot_readonly_with_integrity(dir.path()).is_err()
+                );
+                prop_assert!(
+                    FileEventLogStore::load_snapshot_readonly_with_integrity(
+                        dir.path().join("absent")
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    mod digest_status {
+        use super::*;
+        use crate::LogDigestStatus;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn matches_v3_or_legacy_input(is_legacy in any::<bool>(), seq in 1u64..=100) {
+                let Ok(dir) = PropTempDir::new() else {
+                    return Err(TestCaseError::fail("temp dir"));
+                };
+                if is_legacy {
+                    prop_assert!(fs::create_dir_all(dir.path()).is_ok());
+                    let line = format!(
+                        "{{\"kind\":\"rejected\",\"format_version\":2,\"id\":{{\"producer\":2,\"seq\":{seq}}},\"reason\":\"r\"}}\n"
+                    );
+                    prop_assert!(fs::write(dir.path().join(EVENT_LOG_FILE_NAME), line).is_ok());
+                    let Ok(store) = FileEventLogStore::open(dir.path()) else {
+                        return Err(TestCaseError::fail("open legacy"));
+                    };
+                    prop_assert_eq!(store.digest_status(), LogDigestStatus::LegacyUnchecked);
+                } else {
+                    let Ok(mut store) = FileEventLogStore::open(dir.path()) else {
+                        return Err(TestCaseError::fail("open fresh"));
+                    };
+                    let Ok(ev_id) = EventId::try_new(2, seq) else {
+                        return Err(TestCaseError::fail("id"));
+                    };
+                    prop_assert_eq!(store.persist_rejected(ev_id, "v3"), Ok(()));
+                    drop(store);
+                    let Ok(reopened) = FileEventLogStore::open(dir.path()) else {
+                        return Err(TestCaseError::fail("reopen v3"));
+                    };
+                    prop_assert_eq!(reopened.digest_status(), LogDigestStatus::Verified);
+                }
+            }
+        }
+    }
 }
 
 mod file_context_log {
@@ -696,6 +895,271 @@ mod file_context_log {
                         line: Some(1),
                     })
                 );
+            }
+        }
+    }
+
+    mod load_readonly_with_integrity {
+        use super::*;
+        use crate::{
+            CorruptLogReason, LogDigestStatus, LogIntegrity, LogTailHealth, PersistedArtifactKind,
+        };
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn detects_tampered_context_item_missing_digest_and_tracks_legacy_and_torn_tail(
+                item in "[a-z]{3,16}",
+            ) {
+                let Ok(dir) = PropTempDir::new() else {
+                    return Err(TestCaseError::fail("temp dir"));
+                };
+                prop_assert!(fs::create_dir_all(dir.path()).is_ok());
+                let Ok((empty, empty_int)) =
+                    FileContextLog::<String>::load_readonly_with_integrity(dir.path())
+                else {
+                    return Err(TestCaseError::fail("empty"));
+                };
+                prop_assert!(empty.is_empty());
+                prop_assert_eq!(
+                    empty_int,
+                    LogIntegrity {
+                        tail_health: LogTailHealth::Clean,
+                        digest_status: LogDigestStatus::Verified,
+                    }
+                );
+
+                let Ok((mut log, mut store)) = FileContextLog::<String>::open(dir.path()) else {
+                    return Err(TestCaseError::fail("open"));
+                };
+                let Ok(ctx) = Context::try_new(vec![item.clone()]) else {
+                    return Err(TestCaseError::fail("ctx"));
+                };
+                let Ok(id) = store.intern(ctx.clone()) else {
+                    return Err(TestCaseError::fail("intern"));
+                };
+                prop_assert_eq!(log.persist_context(id, &ctx), Ok(()));
+                drop(log);
+
+                let Ok((loaded, int)) =
+                    FileContextLog::<String>::load_readonly_with_integrity(dir.path())
+                else {
+                    return Err(TestCaseError::fail("load"));
+                };
+                prop_assert_eq!(loaded.get(id), Some(&ctx));
+                prop_assert_eq!(int.digest_status, LogDigestStatus::Verified);
+                prop_assert_eq!(int.tail_health, LogTailHealth::Clean);
+
+                let path = dir.path().join(CONTEXT_LOG_FILE_NAME);
+                let Ok(orig) = fs::read_to_string(&path) else {
+                    return Err(TestCaseError::fail("read"));
+                };
+                let mut mutated = orig.as_bytes().to_vec();
+                let Some(pos) = orig.find(&item) else {
+                    return Err(TestCaseError::fail("find item"));
+                };
+                mutated[pos] = if mutated[pos] == b'a' { b'b' } else { b'a' };
+                prop_assert!(fs::write(&path, &mutated).is_ok());
+                prop_assert_eq!(
+                    FileContextLog::<String>::load_readonly_with_integrity(dir.path()),
+                    Err(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::ContextLog,
+                        reason: CorruptLogReason::LineDigestMismatch,
+                        line: Some(1),
+                    })
+                );
+
+                let Some(digest_idx) = orig.find(",\"line_digest\":\"") else {
+                    return Err(TestCaseError::fail("find digest"));
+                };
+                let stripped = format!("{}}}\n", &orig[..digest_idx]);
+                prop_assert!(fs::write(&path, stripped).is_ok());
+                prop_assert_eq!(
+                    FileContextLog::<String>::load_readonly_with_integrity(dir.path()),
+                    Err(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::ContextLog,
+                        reason: CorruptLogReason::LineDigestMissing,
+                        line: Some(1),
+                    })
+                );
+
+                let legacy_v2 = format!(
+                    "{}}}\n",
+                    orig[..digest_idx].replace("\"format_version\":3", "\"format_version\":2")
+                );
+                prop_assert!(fs::write(&path, &legacy_v2).is_ok());
+                let Ok((_, leg_int)) =
+                    FileContextLog::<String>::load_readonly_with_integrity(dir.path())
+                else {
+                    return Err(TestCaseError::fail("legacy"));
+                };
+                prop_assert_eq!(leg_int.digest_status, LogDigestStatus::LegacyUnchecked);
+
+                let torn_payload = format!("{orig}{{\"torn\"");
+                prop_assert!(fs::write(&path, torn_payload).is_ok());
+                let Ok((_, torn_int)) =
+                    FileContextLog::<String>::load_readonly_with_integrity(dir.path())
+                else {
+                    return Err(TestCaseError::fail("torn"));
+                };
+                prop_assert_eq!(torn_int.tail_health, LogTailHealth::TornTrailingLine);
+                prop_assert_eq!(torn_int.digest_status, LogDigestStatus::Verified);
+
+                prop_assert!(fs::remove_file(&path).is_ok());
+                prop_assert!(fs::create_dir(&path).is_ok());
+                prop_assert!(
+                    FileContextLog::<String>::load_readonly_with_integrity(dir.path()).is_err()
+                );
+                prop_assert!(
+                    FileContextLog::<String>::load_readonly_with_integrity(
+                        dir.path().join("absent")
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    mod persist_watermark {
+        use std::num::NonZeroU64;
+
+        use super::*;
+        use crate::file_store::LockedFile;
+        use crate::{
+            CorruptLogReason, LogDigestStatus, MAX_CONTEXT_LOG_LINE_BYTES, MAX_CONTEXT_LOG_LINES,
+            PersistedArtifactKind, StoreCapacityResource, StoreKind,
+        };
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn chains_watermark_and_enforces_capacity_size_and_poison_guards(
+                item in "[a-z]{1,12}",
+                raw_next in 2u64..=64,
+            ) {
+                let Ok(dir) = PropTempDir::new() else {
+                    return Err(TestCaseError::fail("temp dir"));
+                };
+                let Ok((mut log, mut store)) = FileContextLog::<String>::open(dir.path()) else {
+                    return Err(TestCaseError::fail("open"));
+                };
+                let Ok(ctx) = Context::try_new(vec![item]) else {
+                    return Err(TestCaseError::fail("ctx"));
+                };
+                let Ok(id) = store.intern(ctx.clone()) else {
+                    return Err(TestCaseError::fail("intern"));
+                };
+                prop_assert_eq!(log.persist_context(id, &ctx), Ok(()));
+                let next_id = NonZeroU64::new(raw_next).and_then(|nz| ContextId::try_new(nz).ok());
+                prop_assert_eq!(log.persist_watermark(next_id), Ok(()));
+
+                let Ok((loaded, integrity)) =
+                    FileContextLog::<String>::load_readonly_with_integrity(dir.path())
+                else {
+                    return Err(TestCaseError::fail("load"));
+                };
+                prop_assert_eq!(loaded.get(id), Some(&ctx));
+                prop_assert_eq!(loaded.next_id(), next_id);
+                prop_assert_eq!(integrity.digest_status, LogDigestStatus::Verified);
+
+                let Ok(raw) = fs::read(log.path()) else {
+                    return Err(TestCaseError::fail("read"));
+                };
+                let mut lines: Vec<&[u8]> = raw.split_inclusive(|b| *b == b'\n').collect();
+                prop_assert_eq!(lines.len(), 2);
+                lines.swap(0, 1);
+                let Ok(swap_dir) = PropTempDir::new() else {
+                    return Err(TestCaseError::fail("swap dir"));
+                };
+                prop_assert!(fs::create_dir_all(swap_dir.path()).is_ok());
+                prop_assert!(
+                    fs::write(swap_dir.path().join(CONTEXT_LOG_FILE_NAME), lines.concat()).is_ok()
+                );
+                prop_assert_eq!(
+                    FileContextLog::<String>::load_readonly_with_integrity(swap_dir.path()),
+                    Err(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::ContextLog,
+                        reason: CorruptLogReason::LineDigestMismatch,
+                        line: Some(1),
+                    })
+                );
+
+                log.max_lines = 2;
+                prop_assert_eq!(
+                    log.persist_watermark(next_id),
+                    Err(StoreError::CapacityExceeded {
+                        resource: StoreCapacityResource::ContextLogLines,
+                        limit: 2,
+                    })
+                );
+                log.max_lines = MAX_CONTEXT_LOG_LINES;
+
+                log.max_line_bytes = 8;
+                let too_large = matches!(
+                    log.persist_watermark(next_id),
+                    Err(StoreError::RecordTooLarge { limit: 8, .. })
+                );
+                prop_assert!(too_large);
+                log.max_line_bytes = MAX_CONTEXT_LOG_LINE_BYTES;
+
+                let log_path = log.path().to_path_buf();
+                let Ok(ro_file) = fs::File::open(&log_path) else {
+                    return Err(TestCaseError::fail("ro file"));
+                };
+                log.log.replace_file(LockedFile::unchecked(ro_file));
+                prop_assert_eq!(
+                    log.persist_watermark(None),
+                    Err(StoreError::Poisoned(StoreKind::ContextLog))
+                );
+                prop_assert_eq!(
+                    log.persist_watermark(None),
+                    Err(StoreError::Poisoned(StoreKind::ContextLog))
+                );
+            }
+        }
+    }
+
+    mod digest_status {
+        use super::*;
+        use crate::LogDigestStatus;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn matches_v3_or_legacy_input(is_legacy in any::<bool>(), item in "[a-z]{1,12}") {
+                let Ok(dir) = PropTempDir::new() else {
+                    return Err(TestCaseError::fail("temp dir"));
+                };
+                if is_legacy {
+                    prop_assert!(fs::create_dir_all(dir.path()).is_ok());
+                    let line = format!(
+                        "{{\"kind\":\"entry\",\"format_version\":2,\"id\":1,\"context\":[\"{item}\"]}}\n"
+                    );
+                    prop_assert!(fs::write(dir.path().join(CONTEXT_LOG_FILE_NAME), line).is_ok());
+                    let Ok((log, _)) = FileContextLog::<String>::open(dir.path()) else {
+                        return Err(TestCaseError::fail("open legacy"));
+                    };
+                    prop_assert_eq!(log.digest_status(), LogDigestStatus::LegacyUnchecked);
+                } else {
+                    let Ok((mut log, mut store)) = FileContextLog::<String>::open(dir.path()) else {
+                        return Err(TestCaseError::fail("open v3"));
+                    };
+                    let Ok(ctx) = Context::try_new(vec![item]) else {
+                        return Err(TestCaseError::fail("ctx"));
+                    };
+                    let Ok(id) = store.intern(ctx.clone()) else {
+                        return Err(TestCaseError::fail("intern"));
+                    };
+                    prop_assert_eq!(log.persist_context(id, &ctx), Ok(()));
+                    drop(log);
+                    let Ok((reopened, _)) = FileContextLog::<String>::open(dir.path()) else {
+                        return Err(TestCaseError::fail("reopen v3"));
+                    };
+                    prop_assert_eq!(reopened.digest_status(), LogDigestStatus::Verified);
+                }
             }
         }
     }
@@ -956,6 +1420,100 @@ mod session_persistence {
                 };
                 prop_assert_eq!(ev_after_bytes, ev_clean_bytes);
                 prop_assert_eq!(ctx_after_bytes, ctx_clean_bytes);
+            }
+        }
+    }
+
+    mod load_readonly_event_log_snapshot_with_integrity {
+        use super::*;
+        use crate::{LogDigestStatus, LogTailHealth};
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn mirrors_event_log_integrity(seq in 1u64..=100) {
+                let Ok(dir) = PropTempDir::new() else {
+                    return Err(TestCaseError::fail("temp dir"));
+                };
+                let Ok(bundle) = SessionPersistence::open(dir.path()) else {
+                    return Err(TestCaseError::fail("open"));
+                };
+                let Ok(mut log) = bundle.open_event_log() else {
+                    return Err(TestCaseError::fail("open log"));
+                };
+                let Ok(id) = EventId::try_new(2, seq) else {
+                    return Err(TestCaseError::fail("id"));
+                };
+                prop_assert_eq!(log.persist_rejected(id, "p"), Ok(()));
+                drop(log);
+                let Ok((snap, int)) = bundle.load_readonly_event_log_snapshot_with_integrity() else {
+                    return Err(TestCaseError::fail("ro"));
+                };
+                prop_assert_eq!(snap.rejected, vec![id]);
+                prop_assert_eq!(int.tail_health, LogTailHealth::Clean);
+                prop_assert_eq!(int.digest_status, LogDigestStatus::Verified);
+            }
+        }
+    }
+
+    mod load_readonly_contexts_with_integrity {
+        use super::*;
+        use crate::LogDigestStatus;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn reports_verified_for_v3_log_and_legacy_unchecked_for_snapshot(
+                use_log in any::<bool>(),
+                item in "[a-z]{1,12}",
+            ) {
+                let Ok(dir) = PropTempDir::new() else {
+                    return Err(TestCaseError::fail("temp dir"));
+                };
+                let Ok(bundle) = SessionPersistence::open(dir.path()) else {
+                    return Err(TestCaseError::fail("open"));
+                };
+                let Ok((empty, empty_int)) =
+                    bundle.load_readonly_contexts_with_integrity::<String>()
+                else {
+                    return Err(TestCaseError::fail("ro empty"));
+                };
+                prop_assert!(empty.is_empty());
+                prop_assert_eq!(empty_int.digest_status, LogDigestStatus::Verified);
+
+                let Ok(ctx) = Context::try_new(vec![item]) else {
+                    return Err(TestCaseError::fail("ctx"));
+                };
+                if use_log {
+                    let Ok((mut log, mut store)) = bundle.open_context_log::<String>() else {
+                        return Err(TestCaseError::fail("open log"));
+                    };
+                    let Ok(id) = store.intern(ctx.clone()) else {
+                        return Err(TestCaseError::fail("intern"));
+                    };
+                    prop_assert_eq!(log.persist_context(id, &ctx), Ok(()));
+                    drop(log);
+                    let Ok((loaded, int)) = bundle.load_readonly_contexts_with_integrity::<String>()
+                    else {
+                        return Err(TestCaseError::fail("ro log"));
+                    };
+                    prop_assert_eq!(loaded.get(id), Some(&ctx));
+                    prop_assert_eq!(int.digest_status, LogDigestStatus::Verified);
+                } else {
+                    let mut store = ContextStore::<String>::new();
+                    let Ok(id) = store.intern(ctx.clone()) else {
+                        return Err(TestCaseError::fail("intern"));
+                    };
+                    prop_assert_eq!(bundle.save_contexts(&store), Ok(()));
+                    let Ok((loaded, int)) = bundle.load_readonly_contexts_with_integrity::<String>()
+                    else {
+                        return Err(TestCaseError::fail("ro snap"));
+                    };
+                    prop_assert_eq!(loaded.get(id), Some(&ctx));
+                    prop_assert_eq!(int.digest_status, LogDigestStatus::LegacyUnchecked);
+                }
             }
         }
     }
@@ -1342,8 +1900,9 @@ mod internal_log_snapshot_and_wire_contracts {
         write_sync_and_rename_with_remove, write_temp_and_rename,
     };
     use super::super::wire::{
-        BoundedLine, ContextLogLine, EventLogLineRef, EventLogReplayLimits, ReplayedContextLog,
-        ReplayedLog, TrailingLinePolicy, check_json_nesting_depth, encode_jsonl_line,
+        BoundedLine, ContextLogLine, EventLogLineRef, EventLogReplayLimits, LineChainTip,
+        ReplayedContextLog, ReplayedLog, SealedJsonlLine, TrailingLinePolicy,
+        check_json_nesting_depth, encode_jsonl_line, encode_jsonl_line_chained,
         encode_rejected_line_bounded, encode_rejected_line_bounded_with, json_nesting_depth,
         parse_context_log_reader, parse_context_log_reader_with_policy, parse_event_log_reader,
         parse_event_log_reader_with_policy, probe_store_format_version, read_bounded_line,
@@ -1409,23 +1968,31 @@ mod internal_log_snapshot_and_wire_contracts {
                 log_path.clone(),
                 LockedFile::unchecked(rw_file),
                 0,
+                LineChainTip::GENESIS,
             );
             prop_assert_eq!(log.path(), log_path.as_path());
             prop_assert!(!log.is_poisoned());
             prop_assert_eq!(log.ensure_writable(), Ok(()));
+            prop_assert_eq!(log.chain_tip(), Ok(LineChainTip::GENESIS));
             prop_assert_eq!(log.as_file().metadata().ok().map(|m| m.len()), Some(0));
 
-            let line_a = format!("{payload_a}\n");
-            prop_assert_eq!(log.append(line_a.as_bytes()), Ok(()));
+            let Ok(line_a) = encode_jsonl_line_chained(&payload_a, LineChainTip::GENESIS, 4096)
+            else {
+                return Err(TestCaseError::fail("encode line_a"));
+            };
+            prop_assert_eq!(log.append_sealed(&line_a), Ok(()));
+            prop_assert_eq!(log.chain_tip(), Ok(line_a.next_tip()));
             prop_assert_eq!(
                 log.as_file().metadata().ok().map(|m| m.len()),
-                Some(line_a.len() as u64)
+                Some(line_a.bytes().len() as u64)
             );
 
-            // Inject a partial write followed by error: AppendLog must truncate back to durable len without poisoning.
-            let line_b = format!("{payload_b}\n");
-            let rollback_res = log.append_by(line_b.len(), |f| {
-                f.write_all(line_b.as_bytes())?;
+            // Inject a partial write followed by error: AppendLog must truncate back to durable len without poisoning or advancing chain_tip.
+            let Ok(line_b) = encode_jsonl_line_chained(&payload_b, line_a.next_tip(), 4096) else {
+                return Err(TestCaseError::fail("encode line_b"));
+            };
+            let rollback_res = log.append_by(line_b.bytes().len(), |f| {
+                f.write_all(line_b.bytes())?;
                 Err(io::Error::new(io::ErrorKind::Interrupted, "injected write fail"))
             });
             let is_write_io = matches!(
@@ -1434,9 +2001,10 @@ mod internal_log_snapshot_and_wire_contracts {
             );
             prop_assert!(is_write_io, "expected WriteFile Io error after clean rollback");
             prop_assert!(!log.is_poisoned());
+            prop_assert_eq!(log.chain_tip(), Ok(line_a.next_tip()));
             prop_assert_eq!(
                 log.as_file().metadata().ok().map(|m| m.len()),
-                Some(line_a.len() as u64)
+                Some(line_a.bytes().len() as u64)
             );
 
             // Replace underlying handle with read-only file so both write AND rollback truncate fail -> Poisoned.
@@ -1444,10 +2012,11 @@ mod internal_log_snapshot_and_wire_contracts {
                 return Err(TestCaseError::fail("failed to open ro file"));
             };
             log.replace_file(LockedFile::unchecked(ro_file));
-            prop_assert_eq!(log.append(line_b.as_bytes()), Err(StoreError::Poisoned(StoreKind::EventLog)));
+            prop_assert_eq!(log.append_sealed(&line_b), Err(StoreError::Poisoned(StoreKind::EventLog)));
             prop_assert!(log.is_poisoned());
             prop_assert_eq!(log.ensure_writable(), Err(StoreError::Poisoned(StoreKind::EventLog)));
-            prop_assert_eq!(log.append(line_b.as_bytes()), Err(StoreError::Poisoned(StoreKind::EventLog)));
+            prop_assert_eq!(log.chain_tip(), Err(StoreError::Poisoned(StoreKind::EventLog)));
+            prop_assert_eq!(log.append_sealed(&line_b), Err(StoreError::Poisoned(StoreKind::EventLog)));
         }
 
         #[test]
@@ -1649,7 +2218,7 @@ mod internal_log_snapshot_and_wire_contracts {
 
             // probe_store_format_version covers Ok, Unsupported, InvalidField, and MalformedJson.
             prop_assert_eq!(
-                probe_store_format_version(br#"{"format_version":2}"#, PersistedArtifactKind::EventLog, Some(1)),
+                probe_store_format_version(br#"{"format_version":3}"#, PersistedArtifactKind::EventLog, Some(1)),
                 Ok(FormatVersion::CURRENT)
             );
             let unsup = probe_store_format_version(br#"{"format_version":99}"#, PersistedArtifactKind::EventLog, Some(1));
@@ -1747,28 +2316,48 @@ mod internal_log_snapshot_and_wire_contracts {
             prop_assert_eq!(empty_ev.tail_health, LogTailHealth::Clean);
 
             // Limit allows empty + ~7 multi-byte chars (odd byte budget exercises floor_char_boundary).
-            let bounded = encode_rejected_line_bounded(ev_worker, &utf8_reason, None, empty_len + 15);
+            let bounded = encode_rejected_line_bounded(
+                ev_worker,
+                &utf8_reason,
+                None,
+                LineChainTip::GENESIS,
+                empty_len + 15,
+            );
             prop_assert!(bounded.is_ok(), "expected bounded UTF-8 truncation to succeed");
             if let Ok((kept, line)) = bounded {
                 prop_assert!(kept.len() <= 15);
-                prop_assert!(line.len() <= empty_len + 15);
+                prop_assert!(line.bytes().len() <= empty_len + 15);
             }
             // Single 2-byte UTF-8 char with 1-byte spare budget hits cut == low break,
             // while pure ASCII truncation converges with low == high (wire.rs:510)!
-            let bounded_1b = encode_rejected_line_bounded(ev_worker, "é", None, empty_len + 1);
+            let bounded_1b = encode_rejected_line_bounded(
+                ev_worker,
+                "é",
+                None,
+                LineChainTip::GENESIS,
+                empty_len + 1,
+            );
             prop_assert!(bounded_1b.is_ok(), "single multi-byte char truncates to empty");
             if let Ok((kept, _)) = bounded_1b {
                 prop_assert!(kept.is_empty());
             }
-            let bounded_ascii = encode_rejected_line_bounded(ev_worker, "abcdefgh", None, empty_len + 4);
+            let bounded_ascii = encode_rejected_line_bounded(
+                ev_worker,
+                "abcdefgh",
+                None,
+                LineChainTip::GENESIS,
+                empty_len + 4,
+            );
             prop_assert!(bounded_ascii.is_ok(), "ASCII truncation converges cleanly");
             if let Ok((kept, _)) = bounded_ascii {
                 prop_assert_eq!(kept, "abcd");
             }
             // Limit smaller than empty line fails with RecordTooLarge even on empty or non-empty reason.
-            let tiny_nonempty = encode_rejected_line_bounded(ev_worker, "abc", None, 4);
+            let tiny_nonempty =
+                encode_rejected_line_bounded(ev_worker, "abc", None, LineChainTip::GENESIS, 4);
             prop_assert!(matches!(tiny_nonempty, Err(StoreError::RecordTooLarge { .. })), "expected RecordTooLarge");
-            let tiny_empty = encode_rejected_line_bounded(ev_worker, "", None, 4);
+            let tiny_empty =
+                encode_rejected_line_bounded(ev_worker, "", None, LineChainTip::GENESIS, 4);
             prop_assert!(matches!(tiny_empty, Err(StoreError::RecordTooLarge { .. })), "expected RecordTooLarge on empty");
             // Non-RecordTooLarge error mid-search propagates immediately.
             let mut calls = 0usize;
@@ -1776,20 +2365,25 @@ mod internal_log_snapshot_and_wire_contracts {
                 calls += 1;
                 match calls {
                     1 => Err(StoreError::RecordTooLarge { actual: 100, limit: 10 }),
-                    2 => Ok(s.as_bytes().to_vec()),
+                    2 => Ok(SealedJsonlLine::from_raw_for_test(
+                        s.as_bytes().to_vec(),
+                        LineChainTip::GENESIS,
+                    )),
                     _ => Err(StoreError::LockHeld),
                 }
             });
-            prop_assert_eq!(mid_err, Err(StoreError::LockHeld));
-            let direct_err = encode_rejected_line_bounded_with("abc", &mut |_| Err(StoreError::LockHeld));
-            prop_assert_eq!(direct_err, Err(StoreError::LockHeld));
+            prop_assert!(matches!(mid_err, Err(StoreError::LockHeld)));
+            let direct_err = encode_rejected_line_bounded_with("abc", &mut |_| {
+                Err(StoreError::LockHeld)
+            });
+            prop_assert!(matches!(direct_err, Err(StoreError::LockHeld)));
 
             // parse_event_log_reader & parse_event_log_reader_with_policy:
             let j1 = JobId::const_new::<1>();
             let j2 = JobId::const_new::<2>();
             let cur1 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
             if let Some(acc_running) = make_accepted_fact(2, seq_raw, Fact::JobRunning { job: j1, causes: Vec::new() })
-                && let Ok(line_acc) = encode_jsonl_line(
+                && let Ok(line_acc) = encode_jsonl_line_chained(
                     &EventLogLineRef::Accepted {
                         format_version: FormatVersion::CURRENT,
                         event: &acc_running,
@@ -1799,11 +2393,12 @@ mod internal_log_snapshot_and_wire_contracts {
                         succeeded_outcome: None,
                         job_report_cursor: Some((j1, cur1)),
                     },
+                    LineChainTip::GENESIS,
                     64 * 1024,
                 )
             {
                 // Valid accepted with cursor + torn trailing line -> IgnoreIncomplete sets TornTrailingLine.
-                let mut torn_buf = line_acc.clone();
+                let mut torn_buf = line_acc.bytes().to_vec();
                 torn_buf.extend_from_slice(b"{\"kind\":\"truncated");
                 if let Ok(replayed) = parse_event_log_reader_with_policy(
                     torn_buf.as_slice(),
@@ -1820,18 +2415,32 @@ mod internal_log_snapshot_and_wire_contracts {
                     matches!(torn_fail, Err(StoreError::CorruptLog { reason: CorruptLogReason::TruncatedLine, .. })),
                     "expected TruncatedLine"
                 );
-                // Duplicate accepted event id -> DuplicateEventId.
-                let mut dup_acc = line_acc.clone();
-                dup_acc.extend_from_slice(&line_acc);
-                let dup_res = parse_event_log_reader(dup_acc.as_slice(), dummy_path, limits);
-                prop_assert_eq!(
-                    dup_res.err(),
-                    Some(StoreError::CorruptLog {
-                        artifact: PersistedArtifactKind::EventLog,
-                        reason: CorruptLogReason::DuplicateEventId,
-                        line: Some(2),
-                    })
-                );
+                // Duplicate accepted event id (properly chained) -> DuplicateEventId.
+                if let Ok(line_acc_dup) = encode_jsonl_line_chained(
+                    &EventLogLineRef::Accepted {
+                        format_version: FormatVersion::CURRENT,
+                        event: &acc_running,
+                        report_digest: None,
+                        expansion_identity: None,
+                        resolved_pattern: None,
+                        succeeded_outcome: None,
+                        job_report_cursor: Some((j1, cur1)),
+                    },
+                    line_acc.next_tip(),
+                    64 * 1024,
+                ) {
+                    let mut dup_acc = line_acc.bytes().to_vec();
+                    dup_acc.extend_from_slice(line_acc_dup.bytes());
+                    let dup_res = parse_event_log_reader(dup_acc.as_slice(), dummy_path, limits);
+                    prop_assert_eq!(
+                        dup_res.err(),
+                        Some(StoreError::CorruptLog {
+                            artifact: PersistedArtifactKind::EventLog,
+                            reason: CorruptLogReason::DuplicateEventId,
+                            line: Some(2),
+                        })
+                    );
+                }
                 // Invalid accepted metadata (succeeded_outcome on JobRunning) -> InvalidMetadata.
                 if let Ok(bad_meta_line) = encode_jsonl_line(
                     &EventLogLineRef::Accepted {
@@ -1873,7 +2482,7 @@ mod internal_log_snapshot_and_wire_contracts {
             prop_assert!(parse_event_log_reader(bad_cause_line.as_slice(), dummy_path, limits).is_err());
             // Rejected event colliding with already-accepted EventId (wire.rs:394) & reason exceeding limit (wire.rs:401)!
             if let Some(acc_r) = make_accepted_fact(2, seq_raw, Fact::JobRunning { job: j1, causes: Vec::new() })
-                && let Ok(la) = encode_jsonl_line(
+                && let Ok(la) = encode_jsonl_line_chained(
                     &EventLogLineRef::Accepted {
                         format_version: FormatVersion::CURRENT,
                         event: &acc_r,
@@ -1883,20 +2492,22 @@ mod internal_log_snapshot_and_wire_contracts {
                         succeeded_outcome: None,
                         job_report_cursor: None,
                     },
+                    LineChainTip::GENESIS,
                     64 * 1024,
                 )
-                && let Ok(lr_conflict) = encode_jsonl_line(
+                && let Ok(lr_conflict) = encode_jsonl_line_chained(
                     &EventLogLineRef::Rejected {
                         format_version: FormatVersion::CURRENT,
                         id: acc_r.id(),
                         reason: "conflict",
                         job_report_cursor: None,
                     },
+                    la.next_tip(),
                     64 * 1024,
                 )
             {
-                let mut conflict_buf = la;
-                conflict_buf.extend_from_slice(&lr_conflict);
+                let mut conflict_buf = la.into_bytes();
+                conflict_buf.extend_from_slice(lr_conflict.bytes());
                 prop_assert!(parse_event_log_reader(conflict_buf.as_slice(), dummy_path, limits).is_err());
             }
             if let Ok(lr_oversized) = encode_jsonl_line(
@@ -1912,27 +2523,29 @@ mod internal_log_snapshot_and_wire_contracts {
             }
             // Exceeding limits.rejected_events hits replayed.events.rejected_entry(id)? Err (wire.rs:394)!
             if let Ok(ev_w2) = EventId::try_new(2, seq_raw + 100)
-                && let Ok(lr1) = encode_jsonl_line(
+                && let Ok(lr1) = encode_jsonl_line_chained(
                     &EventLogLineRef::Rejected {
                         format_version: FormatVersion::CURRENT,
                         id: ev_worker,
                         reason: "r1",
                         job_report_cursor: None,
                     },
+                    LineChainTip::GENESIS,
                     64 * 1024,
                 )
-                && let Ok(lr2) = encode_jsonl_line(
+                && let Ok(lr2) = encode_jsonl_line_chained(
                     &EventLogLineRef::Rejected {
                         format_version: FormatVersion::CURRENT,
                         id: ev_w2,
                         reason: "r2",
                         job_report_cursor: None,
                     },
+                    lr1.next_tip(),
                     64 * 1024,
                 )
             {
-                let mut rej_cap_buf = lr1;
-                rej_cap_buf.extend_from_slice(&lr2);
+                let mut rej_cap_buf = lr1.into_bytes();
+                rej_cap_buf.extend_from_slice(lr2.bytes());
                 let lim_rej1 = EventLogReplayLimits {
                     rejected_events: EventCapacity::const_new::<1>(),
                     ..limits
@@ -1958,48 +2571,62 @@ mod internal_log_snapshot_and_wire_contracts {
                     })
                 );
             }
-            // Valid Rejected with worker cursor + DuplicateRejectedEventId.
-            if let Ok(ok_rej) = encode_jsonl_line(
+            // Valid Rejected with worker cursor + DuplicateRejectedEventId (chained).
+            if let Ok(ok_rej) = encode_jsonl_line_chained(
                 &EventLogLineRef::Rejected {
                     format_version: FormatVersion::CURRENT,
                     id: ev_worker,
                     reason: "refused",
                     job_report_cursor: Some((j1, cur1)),
                 },
+                LineChainTip::GENESIS,
                 64 * 1024,
             ) {
-                if let Ok(rep) = parse_event_log_reader(ok_rej.as_slice(), dummy_path, limits) {
+                if let Ok(rep) = parse_event_log_reader(ok_rej.bytes(), dummy_path, limits) {
                     prop_assert_eq!(rep.report_cursors.get(j1), Some(cur1));
                 }
-                let mut dup_rej = ok_rej.clone();
-                dup_rej.extend_from_slice(&ok_rej);
-                prop_assert_eq!(
-                    parse_event_log_reader(dup_rej.as_slice(), dummy_path, limits).err(),
-                    Some(StoreError::CorruptLog {
-                        artifact: PersistedArtifactKind::EventLog,
-                        reason: CorruptLogReason::DuplicateRejectedEventId,
-                        line: Some(2),
-                    })
-                );
+                if let Ok(dup_rej_second) = encode_jsonl_line_chained(
+                    &EventLogLineRef::Rejected {
+                        format_version: FormatVersion::CURRENT,
+                        id: ev_worker,
+                        reason: "refused",
+                        job_report_cursor: Some((j1, cur1)),
+                    },
+                    ok_rej.next_tip(),
+                    64 * 1024,
+                ) {
+                    let mut dup_rej = ok_rej.bytes().to_vec();
+                    dup_rej.extend_from_slice(dup_rej_second.bytes());
+                    prop_assert_eq!(
+                        parse_event_log_reader(dup_rej.as_slice(), dummy_path, limits).err(),
+                        Some(StoreError::CorruptLog {
+                            artifact: PersistedArtifactKind::EventLog,
+                            reason: CorruptLogReason::DuplicateRejectedEventId,
+                            line: Some(2),
+                        })
+                    );
+                }
             }
             // ReportCursor exceeding limits.report_cursor_records (1) -> CapacityExceeded(ReportCursorRecords).
-            if let Ok(rc1) = encode_jsonl_line(
+            if let Ok(rc1) = encode_jsonl_line_chained(
                 &EventLogLineRef::ReportCursor {
                     format_version: FormatVersion::CURRENT,
                     job: j1,
                     next_expected: cur1,
                 },
+                LineChainTip::GENESIS,
                 64 * 1024,
-            ) && let Ok(rc2) = encode_jsonl_line(
+            ) && let Ok(rc2) = encode_jsonl_line_chained(
                 &EventLogLineRef::ReportCursor {
                     format_version: FormatVersion::CURRENT,
                     job: j2,
                     next_expected: cur1,
                 },
+                rc1.next_tip(),
                 64 * 1024,
             ) {
-                let mut rc_both = rc1;
-                rc_both.extend_from_slice(&rc2);
+                let mut rc_both = rc1.into_bytes();
+                rc_both.extend_from_slice(rc2.bytes());
                 prop_assert_eq!(
                     parse_event_log_reader(rc_both.as_slice(), dummy_path, limits).err(),
                     Some(StoreError::CapacityExceeded {
@@ -2975,11 +3602,15 @@ mod locking_and_file_store_full_contracts {
             let cid2 = ContextId::const_new::<2>();
             prop_assert_eq!(
                 verify_context_entry_round_trip(
-                    Ok(ContextLogLine::Entry {
-                        format_version: FormatVersion::CURRENT,
-                        id: cid1,
-                        context: ctx_val.clone(),
-                    }),
+                    Ok((
+                        ContextLogLine::Entry {
+                            format_version: FormatVersion::CURRENT,
+                            id: cid1,
+                            context: ctx_val.clone(),
+                        },
+                        crate::LogDigestStatus::Verified,
+                        crate::file_store::LineChainTip::GENESIS,
+                    )),
                     cid1,
                     &ctx_val,
                 ),
@@ -2987,7 +3618,14 @@ mod locking_and_file_store_full_contracts {
             );
             prop_assert_eq!(
                 verify_context_entry_round_trip(
-                    Ok(ContextLogLine::Watermark { format_version: FormatVersion::CURRENT, next_id: Some(cid2) }),
+                    Ok((
+                        ContextLogLine::Watermark {
+                            format_version: FormatVersion::CURRENT,
+                            next_id: Some(cid2),
+                        },
+                        crate::LogDigestStatus::Verified,
+                        crate::file_store::LineChainTip::GENESIS,
+                    )),
                     cid1,
                     &ctx_val,
                 ),
@@ -2995,7 +3633,11 @@ mod locking_and_file_store_full_contracts {
             );
             prop_assert_eq!(
                 verify_context_entry_round_trip::<String>(
-                    serde_json::from_slice(b"{bad"),
+                    Err(StoreError::CorruptLog {
+                        artifact: crate::PersistedArtifactKind::ContextLog,
+                        reason: crate::CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    }),
                     cid1,
                     &ctx_val,
                 ),

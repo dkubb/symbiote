@@ -69,7 +69,7 @@ mod producer_descriptor {
                     prop_assert_eq!(desc.pattern().is_some(), desc.pattern().is_some());
 
                     let canonical = desc.encode_canonical_json();
-                    let starts_ok = canonical.starts_with(br#"{"format_version":2,"provider":""#);
+                    let starts_ok = canonical.starts_with(br#"{"format_version":3,"provider":""#);
                     let ends_ok = canonical.ends_with(b"}");
                     prop_assert!(starts_ok);
                     prop_assert!(ends_ok);
@@ -81,7 +81,12 @@ mod producer_descriptor {
                         ProducerDescriptor::decode_canonical_json(&canonical).ok(),
                         Some(desc.clone())
                     );
-                    for ver in [FormatVersion::LEGACY_V0, FormatVersion::V1, FormatVersion::CURRENT] {
+                    for ver in [
+                        FormatVersion::LEGACY_V0,
+                        FormatVersion::V1,
+                        FormatVersion::V2,
+                        FormatVersion::CURRENT,
+                    ] {
                         let ver_desc = desc.clone().with_format_version(ver);
                         let ver_bytes = ver_desc.encode_canonical_json();
                         prop_assert_eq!(ver_bytes.clone(), desc.encode_canonical_json_for_version(ver));
@@ -236,7 +241,7 @@ mod producer_descriptor {
                 instr_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
                 prompt_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
                 pattern_opt in prop::option::of(("[a-z0-9_/-]{1,24}", 1u16..=65535u16)),
-                future_ver in 3u16..=20u16,
+                future_ver in 4u16..=20u16,
             ) {
                 if let Ok(provider) = ProviderName::try_new(provider_raw) {
                     let model = model_raw.and_then(|m| ModelName::try_new(m).ok());
@@ -319,7 +324,7 @@ mod producer_descriptor {
         proptest! {
             #[test]
             fn matches_version_discrimination_for_all_digest_forms(
-                ver_raw in 0u8..=2u8,
+                ver_raw in 0u8..=3u8,
                 payload in prop::collection::vec(any::<u8>(), 0..=64),
             ) {
                 if let Ok(ver) = FormatVersion::try_new(ver_raw) {
@@ -329,13 +334,13 @@ mod producer_descriptor {
                     if let Ok(labeled_fnv) = ArtifactDigest::fnv1a128_from_bytes(&payload) {
                         prop_assert_eq!(
                             ProducerDescriptor::format_version_allows_digest(ver, &labeled_fnv),
-                            ver == FormatVersion::CURRENT
+                            ver.as_u8() >= 2
                         );
                     }
                     if let Ok(labeled_sha) = ArtifactDigest::sha256_from_bytes(&payload) {
                         prop_assert_eq!(
                             ProducerDescriptor::format_version_allows_digest(ver, &labeled_sha),
-                            ver == FormatVersion::CURRENT
+                            ver.as_u8() >= 2
                         );
                     }
                 }

@@ -34,7 +34,7 @@ pub const MAX_REJECTED_REASON_BYTES: usize = 1024 * 1024;
 /// Maximum cumulative byte length of all rejected refusal reasons permitted in one event log store.
 pub const MAX_REJECTED_REASON_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
-const MAX_REJECTED_REASON_JSON_BYTES: usize = (4 * 1024 * 1024) - 256;
+const MAX_REJECTED_REASON_JSON_BYTES: usize = (4 * 1024 * 1024) - 512;
 
 const fn json_escaped_char_len(ch: char) -> usize {
     match ch {

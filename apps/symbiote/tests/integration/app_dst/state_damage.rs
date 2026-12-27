@@ -21,7 +21,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
 use symbiote::{AppError, StatusDisposition};
 use symbiote_sim::SimRng;
 
@@ -162,19 +161,34 @@ fn damage_one_file(rng: &mut SimRng, state_dir: &Path) -> Result<(&'static str, 
     Ok((kind, damage))
 }
 
+fn image_file_bytes<'a>(image: &'a Image, name: &str) -> Option<&'a [u8]> {
+    image.iter().find(|(path, _)| path.ends_with(name)).and_then(|(_, bytes)| bytes.as_deref())
+}
+
+/// Whether the damaged bytes of `name` are a non-empty prefix of the original bytes (a crash can
+/// lose trailing lines at the end of an append-only log, never an earlier line).
+fn is_nonempty_prefix(whole: &Image, damaged: &Image, name: &str) -> bool {
+    match (image_file_bytes(whole, name), image_file_bytes(damaged, name)) {
+        (Some(old), Some(new)) => !new.is_empty() && old.starts_with(new),
+        _ => false,
+    }
+}
+
 /// Damage that no command may accept, whatever the file held.
 ///
 /// Without its provenance log a session only says less. A log that was cut, or that lost lines at
-/// its end, is what a crash can leave.
-fn must_refuse(kind: &str, damage: Damage) -> bool {
+/// its end, is what a crash can leave; losing a non-final line or swapping lines in a chained V3
+/// log (`event_log.jsonl` or `contexts.jsonl`) must always be refused.
+fn must_refuse(kind: &str, damage: Damage, whole: &Image, damaged: &Image) -> bool {
     match damage {
         Damage::Garbage | Damage::FutureVersion => true,
         Damage::Deleted | Damage::Emptied | Damage::LineDoubled => kind != "provenance.jsonl",
-        Damage::Nothing
-        | Damage::Cut
-        | Damage::BitFlipped
-        | Damage::LineLost
-        | Damage::LinesSwapped => false,
+        Damage::LinesSwapped => matches!(kind, "event_log.jsonl" | "contexts.jsonl"),
+        Damage::LineLost => {
+            matches!(kind, "event_log.jsonl" | "contexts.jsonl")
+                && !is_nonempty_prefix(whole, damaged, kind)
+        }
+        Damage::Nothing | Damage::Cut | Damage::BitFlipped => false,
     }
 }
 
@@ -197,30 +211,6 @@ fn first_change(whole: &Image, damaged: &Image) -> String {
         }
     }
     "nowhere".to_owned()
-}
-
-/// The parsed lines of the file `name`, or `None` if one of them cannot be read.
-fn json_lines(image: &Image, name: &str) -> Option<Vec<Value>> {
-    let (_, bytes) = image.iter().find(|(path, _)| path.ends_with(name))?;
-    let lines = bytes.as_deref().unwrap_or_default().split_inclusive(|byte| *byte == b'\n');
-    lines.map(|line| serde_json::from_slice(line).ok()).collect()
-}
-
-/// Whether the damage only changed text that a context stores.
-fn is_text_change(whole: &Image, damaged: &Image) -> bool {
-    let without_text = |image| {
-        let mut lines = json_lines(image, "contexts.jsonl")?;
-        for line in &mut lines {
-            for item in line["context"].as_array_mut().into_iter().flatten() {
-                if item.is_string() {
-                    *item = Value::Null;
-                }
-            }
-        }
-        Some(lines)
-    };
-    let old = without_text(whole);
-    old.is_some() && old == without_text(damaged)
 }
 
 /// Whether the event log does not name an artifact any more that it named before.
@@ -335,7 +325,8 @@ fn run_app_state_damage_seed(seed: u64) -> Result<Verdict, String> {
     // Known flaw: `T-BUG-RECONCILE-ACCEPTS-DAMAGED-ARTIFACTS`. With the fix, this is always false.
     let artifact_is_lost = status == Ok(StatusDisposition::Corrupt)
         && (kind == ARTIFACT || damage == Damage::BitFlipped && forgets_artifact(&whole, &before));
-    if reconciled && (bad || must_refuse(kind, damage)) && !artifact_is_lost {
+    let refusal_required = must_refuse(kind, damage, &whole, &before);
+    if reconciled && (bad || refusal_required) && !artifact_is_lost {
         return Err(format!("{story}: sym reconcile went on"));
     }
 
@@ -348,13 +339,7 @@ fn run_app_state_damage_seed(seed: u64) -> Result<Verdict, String> {
         return Err(format!("{story}: a refused resume did something"));
     }
     let not_started = status == Ok(StatusDisposition::NotStarted);
-    // Known flaw: `T-BUG-LOGS-ACCEPT-CHANGED-TEXT`. With the fix, both are always false.
-    let new_text =
-        kind == "contexts.jsonl" && damage == Damage::BitFlipped && is_text_change(&whole, &before);
-    let new_event = kind == "event_log.jsonl"
-        && damage == Damage::BitFlipped
-        && json_lines(&before, kind).is_some();
-    let only_resume_can_tell = kind == "plan_bindings.json" || new_text || new_event;
+    let only_resume_can_tell = kind == "plan_bindings.json";
     if bad && !refused || refused && !(bad || not_started || only_resume_can_tell) {
         return Err(format!("{story}: sym status and the resume do not agree"));
     }
@@ -364,7 +349,7 @@ fn run_app_state_damage_seed(seed: u64) -> Result<Verdict, String> {
     if damage == Damage::Nothing && refused {
         return Err(format!("{story}: refused without damage"));
     }
-    if must_refuse(kind, damage) && !(refused && (bad || not_started)) {
+    if refusal_required && !(refused && (bad || not_started)) {
         return Err(format!("{story}: the damage was accepted"));
     }
     let keeps_meaning = kind == "provenance.jsonl" || damage == Damage::LinesSwapped;
@@ -384,7 +369,7 @@ fn run_app_state_damage_seed(seed: u64) -> Result<Verdict, String> {
             std::fmt::Write::write_fmt(&mut story, format_args!(", after a reconcile {resumed:?}"));
     }
     let right = resumed == (Resume::Completed { right: true });
-    if !(refused || right || new_text && resumed == (Resume::Completed { right: false })) {
+    if !(refused || right) {
         return Err(format!("{story}: did not end with the context of its plan"));
     }
     Ok(Verdict { kind, damage, refused })
@@ -418,12 +403,10 @@ fn damage_to_each_kind_of_state_file_is_refused() {
     assert!(healthy >= 3, "too few seeds without damage: {healthy}");
 }
 
-/// Known flaw: `T-BUG-LOGS-ACCEPT-CHANGED-TEXT`. Remove `should_panic` with the fix, and the
-/// exception for an unnoticed bit in [`run_app_state_damage_seed`].
+/// A changed answer in `contexts.jsonl` is rejected by `sym status` and `run-plan --resume`.
 ///
 /// Bound to `spec/features/app.feature` (`@APP-46`).
 #[test]
-#[should_panic(expected = "the changed answer was not noticed")]
 fn a_changed_answer_in_the_context_log_is_noticed() {
     let result = resume_after_changed_answer();
     assert!(result.is_ok(), "{result:?}");
@@ -454,6 +437,59 @@ fn resume_after_changed_answer() -> Result<(StatusDisposition, Resume), String> 
         }
     }
     Err("no session stopped after the first answer".to_owned())
+}
+
+/// Dropping a non-final line or swapping two lines in `event_log.jsonl` or `contexts.jsonl` is
+/// refused by `sym status`, `run-plan --resume`, and `sym reconcile`.
+///
+/// Bound to `spec/features/app.feature` (`@APP-46`).
+#[test]
+fn a_lost_middle_line_or_swapped_lines_in_logs_are_refused() {
+    let settings = Settings::new();
+    for (file_name, swap_instead_of_drop) in [
+        ("event_log.jsonl", false),
+        ("event_log.jsonl", true),
+        ("contexts.jsonl", false),
+        ("contexts.jsonl", true),
+    ] {
+        let result = (|| -> Result<(), String> {
+            let scratch = ScratchDir::new("chain-damage")?;
+            let mut session = new_session(&scratch, build_seeded_plan(1, false))?;
+            drop(session.run(&settings, false, usize::MAX)?);
+            let target = session.state_dir.join(file_name);
+            let raw = fs::read(&target).map_err(|e| format!("read {file_name}: {e}"))?;
+            let mut lines: Vec<&[u8]> = raw.split_inclusive(|b| *b == b'\n').collect();
+            if lines.len() < 3 {
+                return Err(format!("{file_name} had only {} lines", lines.len()));
+            }
+            if swap_instead_of_drop {
+                lines.swap(0, 1);
+            } else {
+                let _ = lines.remove(1);
+            }
+            fs::write(&target, lines.concat()).map_err(|e| format!("write {file_name}: {e}"))?;
+            let status = session.status().map(|(disposition, _)| disposition);
+            let bad = matches!(status, Err(_) | Ok(StatusDisposition::Corrupt));
+            if !bad {
+                return Err(format!(
+                    "{file_name} (swap={swap_instead_of_drop}): unexpected status {status:?}"
+                ));
+            }
+            if reconcile(&session, &session.state_dir)? {
+                return Err(format!(
+                    "{file_name} (swap={swap_instead_of_drop}): sym reconcile accepted damage"
+                ));
+            }
+            let resumed = resume(&mut session, &settings)?;
+            if resumed != Resume::Refused {
+                return Err(format!(
+                    "{file_name} (swap={swap_instead_of_drop}): resume was {resumed:?}"
+                ));
+            }
+            Ok(())
+        })();
+        assert_eq!(result, Ok(()));
+    }
 }
 
 /// Known flaw: `T-BUG-RECONCILE-ACCEPTS-DAMAGED-ARTIFACTS`. Remove `should_panic` with the fix, and

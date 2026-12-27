@@ -8,12 +8,13 @@ use std::path::Path;
 use symbiote_atlas::{PatternId, PatternVersion};
 use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, CausalDepth, EventCapacity, EventId};
-use symbiote_kernel::{Fact, JobId};
+use symbiote_kernel::{DigestAlgorithm, Fact, JobId, sha256_hex};
 use symbiote_petri::GuardTag;
 
 use crate::domain::{
-    CorruptLogReason, FormatVersion, InvalidRecordReason, JobReportCursor, LogTailHealth,
-    PersistedArtifactKind, StoreCapacityResource, StoreIoOp, WorkerReportDigest,
+    CorruptLogReason, FormatVersion, InvalidRecordReason, JobReportCursor, LogDigestStatus,
+    LogTailHealth, PersistedArtifactKind, StoreCapacityResource, StoreIoOp, WorkerReportDigest,
+    check_line_digest_requirement,
 };
 use crate::event_ledger::{AdmitMode, EventLedger, RejectedEntry};
 use crate::event_store::{
@@ -44,6 +45,151 @@ impl From<WorkerReportDigestWire> for WorkerReportDigest {
     fn from(wire: WorkerReportDigestWire) -> Self {
         Self::from_parts(wire.high, wire.low)
     }
+}
+
+const LINE_DIGEST_KEY_PREFIX: &[u8] = b",\"line_digest\":\"";
+const LINE_DIGEST_VALUE_BYTES: usize = 71;
+const LINE_DIGEST_END_SUFFIX: &[u8] = b"\"}";
+const LINE_DIGEST_TOTAL_BYTES: usize =
+    LINE_DIGEST_KEY_PREFIX.len() + LINE_DIGEST_VALUE_BYTES + LINE_DIGEST_END_SUFFIX.len();
+
+/// Rolling 64-byte lowercase hexadecimal SHA-256 chain tip across complete
+/// JSONL records in one durable log file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LineChainTip([u8; 64]);
+
+impl LineChainTip {
+    /// Initial chain tip before line 1 (`64` ASCII `'0'` characters).
+    pub(super) const GENESIS: Self =
+        Self(*b"0000000000000000000000000000000000000000000000000000000000000000");
+
+    pub(super) fn advance(self, payload: &[u8]) -> Self {
+        let mut input = Vec::with_capacity(self.0.len() + 1 + payload.len());
+        input.extend_from_slice(&self.0);
+        input.push(b'\n');
+        input.extend_from_slice(payload);
+        let hex = sha256_hex(&input);
+        let mut next = [0u8; 64];
+        next.copy_from_slice(hex.as_bytes());
+        Self(next)
+    }
+
+    pub(super) const fn as_bytes(&self) -> &[u8; 64] {
+        &self.0
+    }
+}
+
+/// Encoded newline-terminated JSONL line paired with the next [`LineChainTip`]
+/// that takes effect once the bytes are durably synced to disk.
+pub(super) struct SealedJsonlLine {
+    bytes: Vec<u8>,
+    next_tip: LineChainTip,
+}
+
+impl SealedJsonlLine {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) const fn next_tip(&self) -> LineChainTip {
+        self.next_tip
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    pub(super) const fn from_raw_for_test(bytes: Vec<u8>, next_tip: LineChainTip) -> Self {
+        Self { bytes, next_tip }
+    }
+}
+
+fn append_v3_line_digest_if_object(bytes: &mut Vec<u8>, prev_tip: LineChainTip) -> LineChainTip {
+    if bytes.ends_with(b"}") {
+        let _ = bytes.pop();
+        let next_tip = prev_tip.advance(bytes);
+        bytes.reserve(LINE_DIGEST_TOTAL_BYTES + 1);
+        bytes.extend_from_slice(LINE_DIGEST_KEY_PREFIX);
+        bytes.extend_from_slice(DigestAlgorithm::Sha256.prefix().as_bytes());
+        bytes.extend_from_slice(next_tip.as_bytes());
+        bytes.extend_from_slice(LINE_DIGEST_END_SUFFIX);
+        next_tip
+    } else {
+        prev_tip.advance(bytes)
+    }
+}
+
+fn has_trailing_line_digest_slot(line: &[u8]) -> bool {
+    let Some(suffix_start) = line.len().checked_sub(LINE_DIGEST_TOTAL_BYTES) else {
+        return false;
+    };
+    let digest_start = suffix_start + LINE_DIGEST_KEY_PREFIX.len();
+    let digest_end = line.len() - LINE_DIGEST_END_SUFFIX.len();
+    &line[suffix_start..digest_start] == LINE_DIGEST_KEY_PREFIX
+        && &line[digest_end..] == LINE_DIGEST_END_SUFFIX
+}
+
+fn strip_and_verify_trailing_line_digest(
+    line: &mut Vec<u8>,
+    prev_tip: LineChainTip,
+    artifact: PersistedArtifactKind,
+    line_num: usize,
+) -> Result<(bool, LineChainTip), StoreError> {
+    if !has_trailing_line_digest_slot(line) {
+        let next_tip = prev_tip.advance(line);
+        return Ok((false, next_tip));
+    }
+    let suffix_start = line.len() - LINE_DIGEST_TOTAL_BYTES;
+    let digest_start = suffix_start + LINE_DIGEST_KEY_PREFIX.len();
+    let digest_end = line.len() - LINE_DIGEST_END_SUFFIX.len();
+    let prefix = &line[..suffix_start];
+    let raw_digest = &line[digest_start..digest_end];
+    let next_tip = prev_tip.advance(prefix);
+    let mut expected = [0u8; LINE_DIGEST_VALUE_BYTES];
+    let algo_prefix = DigestAlgorithm::Sha256.prefix().as_bytes();
+    expected[..algo_prefix.len()].copy_from_slice(algo_prefix);
+    expected[algo_prefix.len()..].copy_from_slice(next_tip.as_bytes());
+    if raw_digest != expected {
+        return Err(StoreError::CorruptLog {
+            artifact,
+            reason: CorruptLogReason::LineDigestMismatch,
+            line: Some(line_num),
+        });
+    }
+    line.truncate(suffix_start);
+    line.push(b'}');
+    Ok((true, next_tip))
+}
+
+pub(super) fn verify_and_decode_jsonl_line<T: serde::de::DeserializeOwned>(
+    line: &mut Vec<u8>,
+    prev_tip: LineChainTip,
+    artifact: PersistedArtifactKind,
+    line_num: usize,
+) -> Result<(T, LogDigestStatus, LineChainTip), StoreError> {
+    let (has_verified_digest, next_tip) =
+        match strip_and_verify_trailing_line_digest(line, prev_tip, artifact, line_num) {
+            Ok(verified) => verified,
+            Err(err) => {
+                if let Err(unsupported @ StoreError::UnsupportedFormatVersion(_)) =
+                    probe_store_format_version(line, artifact, Some(line_num))
+                {
+                    return Err(unsupported);
+                }
+                return Err(err);
+            }
+        };
+    let format_version = probe_store_format_version(line, artifact, Some(line_num))?;
+    let digest_status = check_line_digest_requirement(format_version, has_verified_digest)
+        .map_err(|reason| StoreError::CorruptLog { artifact, reason, line: Some(line_num) })?;
+    let parsed: T = serde_json::from_slice(line).map_err(|_| StoreError::CorruptLog {
+        artifact,
+        reason: CorruptLogReason::MalformedJson,
+        line: Some(line_num),
+    })?;
+    Ok((parsed, digest_status, next_tip))
 }
 
 pub(super) fn probe_store_format_version(
@@ -145,6 +291,8 @@ pub(super) struct ReplayedLog {
     pub(super) report_cursors: ReportCursors,
     pub(super) committed_len: u64,
     pub(super) tail_health: LogTailHealth,
+    pub(super) digest_status: LogDigestStatus,
+    pub(super) chain_tip: LineChainTip,
 }
 
 impl ReplayedLog {
@@ -167,6 +315,8 @@ impl ReplayedLog {
             report_cursors: ReportCursors::with_max_records(max_cursor_records),
             committed_len: 0,
             tail_health: LogTailHealth::Clean,
+            digest_status: LogDigestStatus::Verified,
+            chain_tip: LineChainTip::GENESIS,
         }
     }
 }
@@ -289,7 +439,7 @@ fn parse_event_log_reader_with_policy_dyn(
     let mut line_num = 0usize;
 
     loop {
-        let line = match read_bounded_line(
+        let mut line = match read_bounded_line(
             reader,
             PersistedArtifactKind::EventLog,
             limits.line_bytes,
@@ -306,14 +456,14 @@ fn parse_event_log_reader_with_policy_dyn(
         line_num += 1;
         let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
         replayed.committed_len = replayed.committed_len.saturating_add(raw_line_len);
-        let _format_version =
-            probe_store_format_version(&line, PersistedArtifactKind::EventLog, Some(line_num))?;
-        let parsed: EventLogLine =
-            serde_json::from_slice(&line).map_err(|_| StoreError::CorruptLog {
-                artifact: PersistedArtifactKind::EventLog,
-                reason: CorruptLogReason::MalformedJson,
-                line: Some(line_num),
-            })?;
+        let (parsed, line_digest_status, next_tip) = verify_and_decode_jsonl_line::<EventLogLine>(
+            &mut line,
+            replayed.chain_tip,
+            PersistedArtifactKind::EventLog,
+            line_num,
+        )?;
+        replayed.chain_tip = next_tip;
+        replayed.digest_status = replayed.digest_status.combine(line_digest_status);
         apply_replayed_event_log_line(&mut replayed, parsed, line_num)?;
     }
 
@@ -457,39 +607,53 @@ pub(super) fn check_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result
 
 fn finalize_jsonl_line(
     encoded: Result<Vec<u8>, serde_json::Error>,
+    prev_tip: LineChainTip,
     max_line_bytes: usize,
-) -> Result<Vec<u8>, StoreError> {
+) -> Result<SealedJsonlLine, StoreError> {
     let mut bytes =
         encoded.map_err(|_| StoreError::InvalidRecord(InvalidRecordReason::SerializationFailed))?;
+    let next_tip = append_v3_line_digest_if_object(&mut bytes, prev_tip);
     bytes.push(b'\n');
     if bytes.len() > max_line_bytes {
         return Err(StoreError::RecordTooLarge { actual: bytes.len(), limit: max_line_bytes });
     }
     check_json_nesting_depth(&bytes, MAX_JSON_NESTING_DEPTH)?;
-    Ok(bytes)
+    Ok(SealedJsonlLine { bytes, next_tip })
 }
 
+pub(super) fn encode_jsonl_line_chained<T: serde::Serialize>(
+    value: &T,
+    prev_tip: LineChainTip,
+    max_line_bytes: usize,
+) -> Result<SealedJsonlLine, StoreError> {
+    finalize_jsonl_line(serde_json::to_vec(value), prev_tip, max_line_bytes)
+}
+
+#[cfg(test)]
 pub(super) fn encode_jsonl_line<T: serde::Serialize>(
     value: &T,
     max_line_bytes: usize,
 ) -> Result<Vec<u8>, StoreError> {
-    finalize_jsonl_line(serde_json::to_vec(value), max_line_bytes)
+    encode_jsonl_line_chained(value, LineChainTip::GENESIS, max_line_bytes)
+        .map(SealedJsonlLine::into_bytes)
 }
 
 pub(super) fn encode_rejected_line_bounded(
     id: EventId,
     reason: &str,
     job_report_cursor: Option<(JobId, JobReportCursor)>,
+    prev_tip: LineChainTip,
     max_line_bytes: usize,
-) -> Result<(String, Vec<u8>), StoreError> {
+) -> Result<(String, SealedJsonlLine), StoreError> {
     encode_rejected_line_bounded_with(reason, &mut |slice| {
-        encode_jsonl_line(
+        encode_jsonl_line_chained(
             &EventLogLineRef::Rejected {
                 format_version: FormatVersion::CURRENT,
                 id,
                 reason: slice,
                 job_report_cursor,
             },
+            prev_tip,
             max_line_bytes,
         )
     })
@@ -497,8 +661,8 @@ pub(super) fn encode_rejected_line_bounded(
 
 pub(super) fn encode_rejected_line_bounded_with(
     reason: &str,
-    encode: &mut dyn FnMut(&str) -> Result<Vec<u8>, StoreError>,
-) -> Result<(String, Vec<u8>), StoreError> {
+    encode: &mut dyn FnMut(&str) -> Result<SealedJsonlLine, StoreError>,
+) -> Result<(String, SealedJsonlLine), StoreError> {
     match encode(reason) {
         Ok(line) => Ok((reason.to_owned(), line)),
         Err(StoreError::RecordTooLarge { .. }) if !reason.is_empty() => {
@@ -690,6 +854,8 @@ pub(super) struct ReplayedContextLog<Item> {
     pub(super) committed_len: u64,
     pub(super) line_count: usize,
     pub(super) tail_health: LogTailHealth,
+    pub(super) digest_status: LogDigestStatus,
+    pub(super) chain_tip: LineChainTip,
 }
 
 impl<Item> ReplayedContextLog<Item> {
@@ -700,6 +866,8 @@ impl<Item> ReplayedContextLog<Item> {
             committed_len: 0,
             line_count: 0,
             tail_health: LogTailHealth::Clean,
+            digest_status: LogDigestStatus::Verified,
+            chain_tip: LineChainTip::GENESIS,
         }
     }
 }
@@ -761,9 +929,11 @@ fn parse_context_log_reader_with_policy_dyn<
     let mut committed_len = 0u64;
     let mut line_num = 0usize;
     let mut tail_health = LogTailHealth::Clean;
+    let mut digest_status = LogDigestStatus::Verified;
+    let mut chain_tip = LineChainTip::GENESIS;
 
     loop {
-        let line = match read_bounded_line(
+        let mut line = match read_bounded_line(
             reader,
             PersistedArtifactKind::ContextLog,
             max_line_bytes,
@@ -786,14 +956,15 @@ fn parse_context_log_reader_with_policy_dyn<
         line_num += 1;
         let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
         committed_len = committed_len.saturating_add(raw_line_len);
-        let _format_version =
-            probe_store_format_version(&line, PersistedArtifactKind::ContextLog, Some(line_num))?;
-        let parsed: ContextLogLine<Item> =
-            serde_json::from_slice(&line).map_err(|_| StoreError::CorruptLog {
-                artifact: PersistedArtifactKind::ContextLog,
-                reason: CorruptLogReason::MalformedJson,
-                line: Some(line_num),
-            })?;
+        let (parsed, line_digest_status, next_tip) =
+            verify_and_decode_jsonl_line::<ContextLogLine<Item>>(
+                &mut line,
+                chain_tip,
+                PersistedArtifactKind::ContextLog,
+                line_num,
+            )?;
+        chain_tip = next_tip;
+        digest_status = digest_status.combine(line_digest_status);
         match parsed {
             ContextLogLine::Entry { format_version, id, context } => {
                 let _ = format_version;
@@ -838,5 +1009,7 @@ fn parse_context_log_reader_with_policy_dyn<
         committed_len,
         line_count: line_num,
         tail_health,
+        digest_status,
+        chain_tip,
     })
 }

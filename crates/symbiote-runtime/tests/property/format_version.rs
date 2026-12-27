@@ -19,7 +19,8 @@ mod probe_json_format_version {
             match raw {
                 None | Some(0) => prop_assert_eq!(res, Ok(FormatVersion::LEGACY_V0)),
                 Some(1) => prop_assert_eq!(res, Ok(FormatVersion::V1)),
-                Some(2) => prop_assert_eq!(res, Ok(FormatVersion::CURRENT)),
+                Some(2) => prop_assert_eq!(res, Ok(FormatVersion::V2)),
+                Some(3) => prop_assert_eq!(res, Ok(FormatVersion::CURRENT)),
                 Some(future) => prop_assert!(matches!(
                     res,
                     Err(FormatVersionProbeError::Unsupported(err))

@@ -11,8 +11,8 @@ use symbiote_kernel::{
 };
 use symbiote_petri::TransitionId;
 use symbiote_runtime::{
-    ArtifactLookup, ArtifactStatus, ArtifactStore, FileArtifactStore, LogTailHealth,
-    ProducerDescriptor, ProducerDescriptorLookup, RuntimeError, SessionPersistence,
+    ArtifactLookup, ArtifactStatus, ArtifactStore, FileArtifactStore, LogDigestStatus,
+    LogTailHealth, ProducerDescriptor, ProducerDescriptorLookup, RuntimeError, SessionPersistence,
 };
 use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions};
 
@@ -402,8 +402,12 @@ pub struct SessionStatusSummary {
     pub context_warning: Option<StatusDiagnostic>,
     /// Tail health of `event_log.jsonl` (`Clean`, `TornTrailingLine`, or `Missing`).
     pub event_log_tail_health: EventLogTailHealth,
+    /// Line-digest verification status of `event_log.jsonl` (`Verified` or `LegacyUnchecked`).
+    pub event_log_digest_status: LogDigestStatus,
     /// Tail health of `contexts.jsonl` (`Clean`, `TornTrailingLine`, `Missing`, or `Unknown`).
     pub context_log_tail_health: ContextLogTailHealth,
+    /// Line-digest verification status of `contexts.jsonl` (`Verified` or `LegacyUnchecked`).
+    pub context_log_digest_status: LogDigestStatus,
     /// Tail health of `provenance.jsonl` (`Clean`, `TornTrailingLine`, or `Missing`).
     pub provenance_log_tail_health: ProvenanceLogTailHealth,
     /// Total `Accepted` `Fact`s persisted in `event_log.jsonl`.
@@ -997,7 +1001,9 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
                                 context_status,
                                 context_warning: validated.context_warning(),
                                 event_log_tail_health: validated.event_log_tail_health(),
+                                event_log_digest_status: validated.event_log_digest_status(),
                                 context_log_tail_health: validated.context_log_tail_health(),
+                                context_log_digest_status: validated.context_log_digest_status(),
                                 provenance_log_tail_health,
                                 accepted_events,
                                 rejected_events,

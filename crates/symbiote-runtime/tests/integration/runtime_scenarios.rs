@@ -7574,87 +7574,242 @@ fn verify_fresh_runtime_files_write_format_version_v1(base: &std::path::Path) ->
     Some(())
 }
 
-fn verify_runtime_golden_v0_v1_and_v2_parity(base: &std::path::Path) -> Option<()> {
+fn verify_v3_tamper_and_torn_tail_separation(
+    base: &std::path::Path,
+    event_log_v3: &str,
+    contexts_v3: &str,
+) -> Option<()> {
+    use std::fs;
+
+    use symbiote_runtime::{
+        CONTEXT_LOG_FILE_NAME, CorruptLogReason, EVENT_LOG_FILE_NAME, FileContextLog,
+        FileEventLogStore, LogDigestStatus, LogTailHealth, PersistedArtifactKind, StoreError,
+    };
+
+    let tamper_dir = base.join("v3-tamper");
+    fs::create_dir_all(&tamper_dir).ok()?;
+    fs::write(
+        tamper_dir.join(CONTEXT_LOG_FILE_NAME),
+        contexts_v3.replace("golden-goal", "golden-goak"),
+    )
+    .ok()?;
+    assert_eq!(
+        FileContextLog::<String>::load_readonly_with_integrity(&tamper_dir),
+        Err(StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::ContextLog,
+            reason: CorruptLogReason::LineDigestMismatch,
+            line: Some(1),
+        })
+    );
+    fs::write(
+        tamper_dir.join(EVENT_LOG_FILE_NAME),
+        format!("{event_log_v3}{{\"kind\":\"rejected\""),
+    )
+    .ok()?;
+    let (_, torn_int) =
+        FileEventLogStore::load_snapshot_readonly_with_integrity(&tamper_dir).ok()?;
+    assert_eq!(torn_int.tail_health, LogTailHealth::TornTrailingLine);
+    assert_eq!(torn_int.digest_status, LogDigestStatus::Verified);
+
+    // Chained V3 digests reject dropped non-final lines, swapped lines, and duplicated lines
+    // in both event_log.jsonl and contexts.jsonl while keeping clean prefixes valid.
+    let ev_lines: Vec<&str> = event_log_v3.split_inclusive('\n').collect();
+    assert!(ev_lines.len() >= 4);
+    // Drop middle line (index 2, rejected line) -> line 3 fails chain check.
+    let dropped_mid = [ev_lines[0], ev_lines[1], ev_lines[3]].concat();
+    fs::write(tamper_dir.join(EVENT_LOG_FILE_NAME), &dropped_mid).ok()?;
+    assert_eq!(
+        FileEventLogStore::load_snapshot_readonly_with_integrity(&tamper_dir),
+        Err(StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::EventLog,
+            reason: CorruptLogReason::LineDigestMismatch,
+            line: Some(3),
+        })
+    );
+    // Swap lines 2 and 3 (rejected and report_cursor) -> line 3 fails chain check.
+    let swapped = [ev_lines[0], ev_lines[1], ev_lines[3], ev_lines[2]].concat();
+    fs::write(tamper_dir.join(EVENT_LOG_FILE_NAME), &swapped).ok()?;
+    assert_eq!(
+        FileEventLogStore::load_snapshot_readonly_with_integrity(&tamper_dir),
+        Err(StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::EventLog,
+            reason: CorruptLogReason::LineDigestMismatch,
+            line: Some(3),
+        })
+    );
+    // Duplicate line 3 (report_cursor) -> line 4 fails chain check.
+    let dup = [ev_lines[0], ev_lines[1], ev_lines[2], ev_lines[3], ev_lines[3]].concat();
+    fs::write(tamper_dir.join(EVENT_LOG_FILE_NAME), &dup).ok()?;
+    assert_eq!(
+        FileEventLogStore::load_snapshot_readonly_with_integrity(&tamper_dir),
+        Err(StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::EventLog,
+            reason: CorruptLogReason::LineDigestMismatch,
+            line: Some(5),
+        })
+    );
+    // Clean prefix (last line dropped as in a crash) remains valid.
+    let prefix = [ev_lines[0], ev_lines[1], ev_lines[2]].concat();
+    fs::write(tamper_dir.join(EVENT_LOG_FILE_NAME), &prefix).ok()?;
+    let (prefix_snap, prefix_int) =
+        FileEventLogStore::load_snapshot_readonly_with_integrity(&tamper_dir).ok()?;
+    assert_eq!(prefix_snap.accepted.len(), 2);
+    assert_eq!(prefix_int.digest_status, LogDigestStatus::Verified);
+
+    let ctx_lines: Vec<&str> = contexts_v3.split_inclusive('\n').collect();
+    assert!(ctx_lines.len() >= 2);
+    // Drop first line of contexts.jsonl -> remaining line fails chain check.
+    fs::write(tamper_dir.join(CONTEXT_LOG_FILE_NAME), ctx_lines[1]).ok()?;
+    assert_eq!(
+        FileContextLog::<String>::load_readonly_with_integrity(&tamper_dir),
+        Err(StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::ContextLog,
+            reason: CorruptLogReason::LineDigestMismatch,
+            line: Some(1),
+        })
+    );
+    // Swap lines 0 and 1 of contexts.jsonl -> line 1 fails chain check.
+    let swapped_ctx = [ctx_lines[1], ctx_lines[0]].concat();
+    fs::write(tamper_dir.join(CONTEXT_LOG_FILE_NAME), &swapped_ctx).ok()?;
+    assert_eq!(
+        FileContextLog::<String>::load_readonly_with_integrity(&tamper_dir),
+        Err(StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::ContextLog,
+            reason: CorruptLogReason::LineDigestMismatch,
+            line: Some(1),
+        })
+    );
+    Some(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GoldenVersionReplay {
+    snapshot: symbiote_runtime::EventLogSnapshot,
+    entries: Vec<(symbiote_context::ContextId, symbiote_context::Context<String>)>,
+    next_id: symbiote_context::ContextId,
+}
+
+fn verify_golden_version_dir(
+    base: &std::path::Path,
+    label: &str,
+    expected_ver: symbiote_runtime::FormatVersion,
+    expected_digest: symbiote_runtime::LogDigestStatus,
+    ev_raw: &str,
+    ctx_raw: &str,
+    snap_raw: &str,
+) -> Option<GoldenVersionReplay> {
     use std::fs;
 
     use symbiote_runtime::{
         CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, EVENT_LOG_FILE_NAME, FileContextLog,
-        FormatVersion, PersistedArtifactKind, SessionPersistence, load_context_store,
-        probe_json_format_version,
+        PersistedArtifactKind, SessionPersistence, load_context_store, probe_json_format_version,
     };
+
+    let dir = base.join(label);
+    fs::create_dir_all(&dir).ok()?;
+    fs::write(dir.join(EVENT_LOG_FILE_NAME), ev_raw).ok()?;
+    fs::write(dir.join(CONTEXT_LOG_FILE_NAME), ctx_raw).ok()?;
+    fs::write(dir.join(CONTEXTS_FILE_NAME), snap_raw).ok()?;
+
+    for line in ev_raw.lines() {
+        assert_eq!(
+            probe_json_format_version(line.as_bytes(), PersistedArtifactKind::EventLog),
+            Ok(expected_ver)
+        );
+    }
+    for line in ctx_raw.lines() {
+        assert_eq!(
+            probe_json_format_version(line.as_bytes(), PersistedArtifactKind::ContextLog),
+            Ok(expected_ver)
+        );
+    }
+
+    let (snap, ev_int) = SessionPersistence::open_readonly(&dir)
+        .ok()?
+        .load_readonly_event_log_snapshot_with_integrity()
+        .ok()?;
+    assert_eq!(ev_int.digest_status, expected_digest);
+    assert_eq!(snap.accepted.len(), 2);
+    assert_eq!(snap.rejected.len(), 1);
+
+    let (ctx_log, ctx_int) = FileContextLog::<String>::load_readonly_with_integrity(&dir).ok()?;
+    assert_eq!(ctx_int.digest_status, expected_digest);
+
+    let ctx_snap = load_context_store::<String>(dir.join(CONTEXTS_FILE_NAME)).ok()?;
+    assert_eq!(ctx_snap.entries(), ctx_log.entries());
+
+    let replayed = ExecutionState::replay_with_contexts(&snap.accepted, &ctx_log).ok()?;
+    assert_eq!(replayed.view().session_id(), Some(SessionId::const_new::<42>()));
+    Some(GoldenVersionReplay {
+        snapshot: snap,
+        entries: ctx_log.entries(),
+        next_id: ctx_log.next_id()?,
+    })
+}
+
+fn verify_runtime_golden_v0_v1_and_v2_parity(base: &std::path::Path) -> Option<()> {
+    use symbiote_runtime::{FormatVersion, LogDigestStatus};
 
     const EVENT_LOG_V0: &str = include_str!("../fixtures/event_log_v0.jsonl");
     const EVENT_LOG_V1: &str = include_str!("../fixtures/event_log_v1.jsonl");
     const EVENT_LOG_V2: &str = include_str!("../fixtures/event_log_v2.jsonl");
+    const EVENT_LOG_V3: &str = include_str!("../fixtures/event_log_v3.jsonl");
     const CONTEXTS_V0: &str = include_str!("../fixtures/contexts_v0.jsonl");
     const CONTEXTS_V1: &str = include_str!("../fixtures/contexts_v1.jsonl");
     const CONTEXTS_V2: &str = include_str!("../fixtures/contexts_v2.jsonl");
+    const CONTEXTS_V3: &str = include_str!("../fixtures/contexts_v3.jsonl");
     const SNAPSHOT_V0: &str = include_str!("../fixtures/contexts_snapshot_v0.json");
     const SNAPSHOT_V1: &str = include_str!("../fixtures/contexts_snapshot_v1.json");
     const SNAPSHOT_V2: &str = include_str!("../fixtures/contexts_snapshot_v2.json");
+    const SNAPSHOT_V3: &str = include_str!("../fixtures/contexts_snapshot_v3.json");
 
-    let v0_dir = base.join("v0");
-    let v1_dir = base.join("v1");
-    let v2_dir = base.join("v2");
-    fs::create_dir_all(&v0_dir).ok()?;
-    fs::create_dir_all(&v1_dir).ok()?;
-    fs::create_dir_all(&v2_dir).ok()?;
-    fs::write(v0_dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V0).ok()?;
-    fs::write(v0_dir.join(CONTEXT_LOG_FILE_NAME), CONTEXTS_V0).ok()?;
-    fs::write(v0_dir.join(CONTEXTS_FILE_NAME), SNAPSHOT_V0).ok()?;
-    fs::write(v1_dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V1).ok()?;
-    fs::write(v1_dir.join(CONTEXT_LOG_FILE_NAME), CONTEXTS_V1).ok()?;
-    fs::write(v1_dir.join(CONTEXTS_FILE_NAME), SNAPSHOT_V1).ok()?;
-    fs::write(v2_dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V2).ok()?;
-    fs::write(v2_dir.join(CONTEXT_LOG_FILE_NAME), CONTEXTS_V2).ok()?;
-    fs::write(v2_dir.join(CONTEXTS_FILE_NAME), SNAPSHOT_V2).ok()?;
+    let fixtures = [
+        (
+            "v0",
+            FormatVersion::LEGACY_V0,
+            LogDigestStatus::LegacyUnchecked,
+            EVENT_LOG_V0,
+            CONTEXTS_V0,
+            SNAPSHOT_V0,
+        ),
+        (
+            "v1",
+            FormatVersion::V1,
+            LogDigestStatus::LegacyUnchecked,
+            EVENT_LOG_V1,
+            CONTEXTS_V1,
+            SNAPSHOT_V1,
+        ),
+        (
+            "v2",
+            FormatVersion::V2,
+            LogDigestStatus::LegacyUnchecked,
+            EVENT_LOG_V2,
+            CONTEXTS_V2,
+            SNAPSHOT_V2,
+        ),
+        (
+            "v3",
+            FormatVersion::CURRENT,
+            LogDigestStatus::Verified,
+            EVENT_LOG_V3,
+            CONTEXTS_V3,
+            SNAPSHOT_V3,
+        ),
+    ];
 
-    for (raw, artifact, expected) in [
-        (EVENT_LOG_V0, PersistedArtifactKind::EventLog, FormatVersion::LEGACY_V0),
-        (EVENT_LOG_V1, PersistedArtifactKind::EventLog, FormatVersion::V1),
-        (EVENT_LOG_V2, PersistedArtifactKind::EventLog, FormatVersion::CURRENT),
-        (CONTEXTS_V0, PersistedArtifactKind::ContextLog, FormatVersion::LEGACY_V0),
-        (CONTEXTS_V1, PersistedArtifactKind::ContextLog, FormatVersion::V1),
-        (CONTEXTS_V2, PersistedArtifactKind::ContextLog, FormatVersion::CURRENT),
-    ] {
-        for line in raw.lines() {
-            assert_eq!(probe_json_format_version(line.as_bytes(), artifact), Ok(expected));
+    let mut baseline = None;
+    for (label, ver, digest, ev_raw, ctx_raw, snap_raw) in fixtures {
+        let current =
+            verify_golden_version_dir(base, label, ver, digest, ev_raw, ctx_raw, snap_raw)?;
+        if let Some(ref expected) = baseline {
+            assert_eq!(&current, expected);
+        } else {
+            baseline = Some(current);
         }
     }
 
-    let snap_v0 =
-        SessionPersistence::open_readonly(&v0_dir).ok()?.load_readonly_event_log_snapshot().ok()?;
-    let snap_v1 =
-        SessionPersistence::open_readonly(&v1_dir).ok()?.load_readonly_event_log_snapshot().ok()?;
-    let snap_v2 =
-        SessionPersistence::open_readonly(&v2_dir).ok()?.load_readonly_event_log_snapshot().ok()?;
-    assert_eq!(snap_v0, snap_v1);
-    assert_eq!(snap_v1, snap_v2);
-    assert_eq!(snap_v0.accepted.len(), 2);
-    assert_eq!(snap_v0.rejected.len(), 1);
-
-    let ctx_log_v0 = FileContextLog::<String>::load_readonly(&v0_dir).ok()?;
-    let ctx_log_v1 = FileContextLog::<String>::load_readonly(&v1_dir).ok()?;
-    let ctx_log_v2 = FileContextLog::<String>::load_readonly(&v2_dir).ok()?;
-    assert_eq!(ctx_log_v0.entries(), ctx_log_v1.entries());
-    assert_eq!(ctx_log_v1.entries(), ctx_log_v2.entries());
-    assert_eq!(ctx_log_v0.next_id(), ctx_log_v1.next_id());
-    assert_eq!(ctx_log_v1.next_id(), ctx_log_v2.next_id());
-
-    let ctx_snap_v0 = load_context_store::<String>(v0_dir.join(CONTEXTS_FILE_NAME)).ok()?;
-    let ctx_snap_v1 = load_context_store::<String>(v1_dir.join(CONTEXTS_FILE_NAME)).ok()?;
-    let ctx_snap_v2 = load_context_store::<String>(v2_dir.join(CONTEXTS_FILE_NAME)).ok()?;
-    assert_eq!(ctx_snap_v0.entries(), ctx_snap_v1.entries());
-    assert_eq!(ctx_snap_v1.entries(), ctx_snap_v2.entries());
-    assert_eq!(ctx_snap_v0.entries(), ctx_log_v0.entries());
-
-    let replayed_v0 = ExecutionState::replay_with_contexts(&snap_v0.accepted, &ctx_log_v0).ok()?;
-    let replayed_v1 = ExecutionState::replay_with_contexts(&snap_v1.accepted, &ctx_log_v1).ok()?;
-    let replayed_v2 = ExecutionState::replay_with_contexts(&snap_v2.accepted, &ctx_log_v2).ok()?;
-    assert_eq!(replayed_v0.view().session_id(), Some(SessionId::const_new::<42>()));
-    assert_eq!(replayed_v0.view().session_id(), replayed_v1.view().session_id());
-    assert_eq!(replayed_v1.view().session_id(), replayed_v2.view().session_id());
-    Some(())
+    verify_v3_tamper_and_torn_tail_separation(base, EVENT_LOG_V3, CONTEXTS_V3)
 }
 
 fn verify_runtime_unsupported_future_fixtures(base: &std::path::Path) -> Option<()> {
@@ -7665,14 +7820,14 @@ fn verify_runtime_unsupported_future_fixtures(base: &std::path::Path) -> Option<
         FormatVersion, PersistedArtifactKind, SessionPersistence, StoreError, load_context_store,
     };
 
-    const EVENT_LOG_V3: &str = include_str!("../fixtures/event_log_v3_unsupported.jsonl");
+    const EVENT_LOG_V4: &str = include_str!("../fixtures/event_log_v4_unsupported.jsonl");
     const EVENT_LOG_V99: &str = include_str!("../fixtures/event_log_v99_unsupported.jsonl");
-    const CONTEXTS_V3: &str = include_str!("../fixtures/contexts_v3_unsupported.jsonl");
+    const CONTEXTS_V4: &str = include_str!("../fixtures/contexts_v4_unsupported.jsonl");
     const CONTEXTS_V99: &str = include_str!("../fixtures/contexts_v99_unsupported.jsonl");
-    const SNAPSHOT_V3: &str = include_str!("../fixtures/contexts_snapshot_v3_unsupported.json");
+    const SNAPSHOT_V4: &str = include_str!("../fixtures/contexts_snapshot_v4_unsupported.json");
 
     for (name, ev_body, expected_found) in
-        [("ev-v3", EVENT_LOG_V3, 3u64), ("ev-v99", EVENT_LOG_V99, 99u64)]
+        [("ev-v4", EVENT_LOG_V4, 4u64), ("ev-v99", EVENT_LOG_V99, 99u64)]
     {
         let dir = base.join(name);
         fs::create_dir_all(&dir).ok()?;
@@ -7694,7 +7849,7 @@ fn verify_runtime_unsupported_future_fixtures(base: &std::path::Path) -> Option<
     }
 
     for (name, ctx_body, expected_found) in
-        [("ctx-v3", CONTEXTS_V3, 3u64), ("ctx-v99", CONTEXTS_V99, 99u64)]
+        [("ctx-v4", CONTEXTS_V4, 4u64), ("ctx-v99", CONTEXTS_V99, 99u64)]
     {
         let dir = base.join(name);
         fs::create_dir_all(&dir).ok()?;
@@ -7714,13 +7869,13 @@ fn verify_runtime_unsupported_future_fixtures(base: &std::path::Path) -> Option<
         ));
     }
 
-    let bad_snap_path = base.join("snapshot-v3.json");
-    fs::write(&bad_snap_path, SNAPSHOT_V3).ok()?;
+    let bad_snap_path = base.join("snapshot-v4.json");
+    fs::write(&bad_snap_path, SNAPSHOT_V4).ok()?;
     assert!(matches!(
         load_context_store::<String>(&bad_snap_path),
         Err(StoreError::UnsupportedFormatVersion(err))
             if err.artifact() == PersistedArtifactKind::ContextSnapshot
-                && err.found() == 3
+                && err.found() == 4
                 && err.max_supported() == FormatVersion::CURRENT
     ));
     Some(())
@@ -7914,7 +8069,7 @@ fn verify_rt_30_v1_and_v2_durable_resolution(
         include_str!("../fixtures/event_log_v2_producer_provenance.jsonl");
     const PRODUCER_V1: &str = include_str!("../fixtures/producer_descriptor_v1.json");
     const PRODUCER_V2: &str = include_str!("../fixtures/producer_descriptor_v2.json");
-    const PRODUCER_V3: &str = include_str!("../fixtures/producer_descriptor_v3_unsupported.json");
+    const PRODUCER_V4: &str = include_str!("../fixtures/producer_descriptor_v4_unsupported.json");
 
     // v1 EventLog with producer_descriptor_id resolves via durable FileArtifactStore.
     let v1_dir = base.join("v1_provenance");
@@ -7981,12 +8136,12 @@ fn verify_rt_30_v1_and_v2_durable_resolution(
     );
 
     // Unsupported future ProducerDescriptor stored on disk fails closed with UnsupportedFormatVersion.
-    let future_digest = artifact_store.put(PRODUCER_V3.as_bytes()).ok()?;
+    let future_digest = artifact_store.put(PRODUCER_V4.as_bytes()).ok()?;
     assert!(matches!(
         ProducerDescriptor::load_from(&ro_artifacts, &future_digest),
         ProducerDescriptorLookup::UnsupportedFormatVersion(err)
             if err.artifact() == PersistedArtifactKind::ProducerDescriptor
-                && err.found() == 3
+                && err.found() == 4
                 && err.max_supported() == FormatVersion::CURRENT
     ));
     Some(())
@@ -8008,7 +8163,8 @@ fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_co
     const PRODUCER_V0: &str = include_str!("../fixtures/producer_descriptor_v0.json");
     const PRODUCER_V1: &str = include_str!("../fixtures/producer_descriptor_v1.json");
     const PRODUCER_V2: &str = include_str!("../fixtures/producer_descriptor_v2.json");
-    const PRODUCER_V3: &str = include_str!("../fixtures/producer_descriptor_v3_unsupported.json");
+    const PRODUCER_V3: &str = include_str!("../fixtures/producer_descriptor_v3.json");
+    const PRODUCER_V4: &str = include_str!("../fixtures/producer_descriptor_v4_unsupported.json");
 
     let checked = (|| -> Option<()> {
         let base = std::env::temp_dir()
@@ -8063,6 +8219,7 @@ fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_co
             Some(ArtifactDigest::from_bytes(b"standing-policy-v2").ok()?),
             Some(ArtifactDigest::from_bytes(b"rendered-prompt-v2").ok()?),
         )
+        .with_format_version(FormatVersion::V2)
         .with_pattern(ProducerPatternRef::new(
             PatternId::try_new("remediation".to_owned()).ok()?,
             PatternVersion::const_new::<1>(),
@@ -8073,11 +8230,18 @@ fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_co
         );
         assert_eq!(PRODUCER_V2.as_bytes(), expected_v2.encode_canonical_json().as_slice());
 
-        assert!(matches!(
+        let expected_v3 = expected_v2.clone().with_format_version(FormatVersion::CURRENT);
+        assert_eq!(
             ProducerDescriptor::decode_json(PRODUCER_V3.as_bytes()),
+            Ok(expected_v3.clone())
+        );
+        assert_eq!(PRODUCER_V3.as_bytes(), expected_v3.encode_canonical_json().as_slice());
+
+        assert!(matches!(
+            ProducerDescriptor::decode_json(PRODUCER_V4.as_bytes()),
             Err(ProducerDescriptorDecodeError::UnsupportedFormatVersion(err))
                 if err.artifact() == PersistedArtifactKind::ProducerDescriptor
-                    && err.found() == 3
+                    && err.found() == 4
                     && err.max_supported() == FormatVersion::CURRENT
         ));
 

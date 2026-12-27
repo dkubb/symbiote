@@ -122,8 +122,8 @@ fn downgrade(path: &Path, file: BindingsFile, started: &Settings) -> Result<Sett
     }
     change_bindings(path, |root| {
         let fields = root.as_object_mut().ok_or("the bindings are no object")?;
-        if fields.insert("format_version".to_owned(), json!(1)) != Some(json!(2)) {
-            return Err("new bindings do not have version 2".to_owned());
+        if fields.insert("format_version".to_owned(), json!(1)) != Some(json!(3)) {
+            return Err("new bindings do not have version 3".to_owned());
         }
         fields.retain(|name, _| !gone.contains(&name.as_str()));
         Ok(())

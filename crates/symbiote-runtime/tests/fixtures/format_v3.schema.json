@@ -29,7 +29,7 @@
       "invalid_target_outputs"
     ]
   },
-  "format_version": 2,
+  "format_version": 3,
   "nested_enums": {
     "ExpansionProposalIdentity": [
       {
@@ -179,27 +179,29 @@
             "type": "array"
           },
           "format_version": {
-            "const": 2,
+            "const": 3,
             "type": "integer"
           },
           "id": "integer",
           "kind": {
             "const": "entry",
             "type": "string"
-          }
+          },
+          "line_digest": "string"
         },
         "type": "object"
       },
       "watermark_none": {
         "fields": {
           "format_version": {
-            "const": 2,
+            "const": 3,
             "type": "integer"
           },
           "kind": {
             "const": "watermark",
             "type": "string"
           },
+          "line_digest": "string",
           "next_id": "null"
         },
         "type": "object"
@@ -207,13 +209,14 @@
       "watermark_some": {
         "fields": {
           "format_version": {
-            "const": 2,
+            "const": 3,
             "type": "integer"
           },
           "kind": {
             "const": "watermark",
             "type": "string"
           },
+          "line_digest": "string",
           "next_id": "integer"
         },
         "type": "object"
@@ -239,7 +242,7 @@
           "type": "array"
         },
         "format_version": {
-          "const": 2,
+          "const": 3,
           "type": "integer"
         },
         "next_id": "integer"
@@ -340,13 +343,14 @@
             "type": "object"
           },
           "format_version": {
-            "const": 2,
+            "const": 3,
             "type": "integer"
           },
           "kind": {
             "const": "accepted",
             "type": "string"
-          }
+          },
+          "line_digest": "string"
         },
         "type": "object"
       },
@@ -462,7 +466,7 @@
             "type": "object"
           },
           "format_version": {
-            "const": 2,
+            "const": 3,
             "type": "integer"
           },
           "job_report_cursor": {
@@ -475,6 +479,7 @@
             "const": "accepted",
             "type": "string"
           },
+          "line_digest": "string",
           "report_digest": {
             "fields": {
               "high": "integer",
@@ -496,7 +501,7 @@
       "rejected": {
         "fields": {
           "format_version": {
-            "const": 2,
+            "const": 3,
             "type": "integer"
           },
           "id": {
@@ -510,6 +515,7 @@
             "const": "rejected",
             "type": "string"
           },
+          "line_digest": "string",
           "reason": "string"
         },
         "type": "object"
@@ -517,7 +523,7 @@
       "rejected_with_cursor": {
         "fields": {
           "format_version": {
-            "const": 2,
+            "const": 3,
             "type": "integer"
           },
           "id": {
@@ -537,6 +543,7 @@
             "const": "rejected",
             "type": "string"
           },
+          "line_digest": "string",
           "reason": "string"
         },
         "type": "object"
@@ -544,7 +551,7 @@
       "report_cursor": {
         "fields": {
           "format_version": {
-            "const": 2,
+            "const": 3,
             "type": "integer"
           },
           "job": "integer",
@@ -552,6 +559,7 @@
             "const": "report_cursor",
             "type": "string"
           },
+          "line_digest": "string",
           "next_expected": "integer"
         },
         "type": "object"
@@ -559,7 +567,7 @@
       "report_cursor_exhausted": {
         "fields": {
           "format_version": {
-            "const": 2,
+            "const": 3,
             "type": "integer"
           },
           "job": "integer",
@@ -567,6 +575,7 @@
             "const": "report_cursor",
             "type": "string"
           },
+          "line_digest": "string",
           "next_expected": "null"
         },
         "type": "object"
@@ -1906,7 +1915,7 @@
       "full": {
         "fields": {
           "format_version": {
-            "const": 2,
+            "const": 3,
             "type": "integer"
           },
           "instruction_digest": "string",
@@ -1926,7 +1935,7 @@
       "minimal": {
         "fields": {
           "format_version": {
-            "const": 2,
+            "const": 3,
             "type": "integer"
           },
           "provider": "string"

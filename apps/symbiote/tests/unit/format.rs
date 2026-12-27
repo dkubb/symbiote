@@ -442,7 +442,9 @@ mod format_session_status {
                 context_status: ContextRecoveryStatus::Verified,
                 context_warning: None,
                 event_log_tail_health: crate::status::EventLogTailHealth::Clean,
+                event_log_digest_status: symbiote_runtime::LogDigestStatus::Verified,
                 context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+                context_log_digest_status: symbiote_runtime::LogDigestStatus::Verified,
                 provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Clean,
                 accepted_events: EventCount::const_new::<5>(),
                 rejected_events: EventCount::const_new::<0>(),
@@ -477,7 +479,9 @@ mod format_session_status {
                 context_status: ContextRecoveryStatus::Unavailable,
                 context_warning: StatusDiagnostic::from_str("missing context 1").ok(),
                 event_log_tail_health: crate::status::EventLogTailHealth::TornTrailingLine,
+                event_log_digest_status: symbiote_runtime::LogDigestStatus::LegacyUnchecked,
                 context_log_tail_health: crate::status::ContextLogTailHealth::Missing,
+                context_log_digest_status: symbiote_runtime::LogDigestStatus::LegacyUnchecked,
                 provenance_log_tail_health:
                     crate::status::ProvenanceLogTailHealth::TornTrailingLine,
                 accepted_events: EventCount::const_new::<0>(),
@@ -491,8 +495,17 @@ mod format_session_status {
             assert!(deg_text.contains("session_id: none"));
             assert!(deg_text.contains("disposition: corrupt"));
             assert!(deg_text.contains("event_log_tail_health: torn_trailing_line"));
+            assert!(deg_text.contains("event_log_digest_status: legacy_unchecked"));
             assert!(deg_text.contains("context_log_tail_health: missing"));
+            assert!(deg_text.contains("context_log_digest_status: legacy_unchecked"));
             assert!(deg_text.contains("provenance_log_tail_health: torn_trailing_line"));
+            let deg_json: Value = serde_json::from_str(&super::super::format_session_status(
+                &degraded,
+                OutputFormat::Json,
+            ))
+            .ok()?;
+            assert_eq!(deg_json["event_log_digest_status"], "legacy_unchecked");
+            assert_eq!(deg_json["context_log_digest_status"], "legacy_unchecked");
             assert!(deg_text.contains("context_warning: missing context 1"));
             assert!(deg_text.contains("final_context: <unavailable>"));
             Some(())
@@ -537,7 +550,9 @@ mod format_session_status {
                 context_status: ContextRecoveryStatus::Verified,
                 context_warning: None,
                 event_log_tail_health: crate::status::EventLogTailHealth::Clean,
+                event_log_digest_status: symbiote_runtime::LogDigestStatus::Verified,
                 context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+                context_log_digest_status: symbiote_runtime::LogDigestStatus::Verified,
                 provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Clean,
                 accepted_events: EventCount::const_new::<2>(),
                 rejected_events: EventCount::const_new::<0>(),
@@ -561,6 +576,21 @@ mod format_session_status {
             assert_eq!(multi_json["sessions"].as_array().map(Vec::len), Some(2));
             assert_eq!(multi_json["sessions"][0]["head"], 2);
             assert_eq!(multi_json["sessions"][1]["steering_state"], "paused");
+
+            // Exactly 1 session omits the multi-session rollup block in both text and JSON.
+            let single_sessions = crate::status::SessionRecordList::try_new(vec![
+                multi.sessions.as_slice()[0].clone(),
+            ])
+            .ok()?;
+            let single = SessionStatusSummary { sessions: single_sessions, ..multi };
+            let single_text = super::super::format_session_status(&single, OutputFormat::Text);
+            assert!(!single_text.contains("sessions:"));
+            let single_json: Value = serde_json::from_str(&super::super::format_session_status(
+                &single,
+                OutputFormat::Json,
+            ))
+            .ok()?;
+            assert!(single_json.get("sessions").is_none());
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -626,7 +656,9 @@ mod format_session_status {
                 context_status: ContextRecoveryStatus::Verified,
                 context_warning: None,
                 event_log_tail_health: crate::status::EventLogTailHealth::Clean,
+                event_log_digest_status: symbiote_runtime::LogDigestStatus::Verified,
                 context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+                context_log_digest_status: symbiote_runtime::LogDigestStatus::Verified,
                 provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Missing,
                 accepted_events: EventCount::const_new::<4>(),
                 rejected_events: EventCount::const_new::<0>(),
@@ -695,7 +727,9 @@ mod format_session_status {
                 context_status: ContextRecoveryStatus::Verified,
                 context_warning: None,
                 event_log_tail_health: crate::status::EventLogTailHealth::Clean,
+                event_log_digest_status: symbiote_runtime::LogDigestStatus::Verified,
                 context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+                context_log_digest_status: symbiote_runtime::LogDigestStatus::Verified,
                 provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Missing,
                 accepted_events: EventCount::const_new::<2>(),
                 rejected_events: EventCount::const_new::<0>(),
@@ -723,24 +757,22 @@ mod format_session_status {
         assert_eq!(checked, Some(()));
     }
 
-    fn build_provenance_status_fixture() -> Option<(
-        SessionStatusSummary,
-        crate::provenance::GitCommitOid,
-        crate::provenance::GitCommitOid,
-        [symbiote_kernel::ArtifactDigest; 6],
-    )> {
-        let state_dir = StateDirPath::from_str(".symbiote/prov-full").ok()?;
-        let c1 = crate::provenance::GitCommitOid::try_new("1".repeat(40)).ok()?;
-        let c2 = crate::provenance::GitCommitOid::try_new("2".repeat(40)).ok()?;
-        let digest = |b: &[u8]| symbiote_kernel::ArtifactDigest::from_bytes(b).ok();
-        let (d1, d2, d3) = (digest(b"wt-done")?, digest(b"wt-started")?, digest(b"wt-bad")?);
-        let (r1, r2, r3) = (digest(b"rec-1")?, digest(b"rec-2")?, digest(b"rec-3")?);
+    fn build_provenance_status_jobs(
+        c1: &crate::provenance::GitCommitOid,
+        c2: &crate::provenance::GitCommitOid,
+        digests: &[symbiote_kernel::ArtifactDigest; 6],
+    ) -> Option<JobStatusList> {
+        use crate::provenance::{
+            ReconcileProvenanceList, ReconcileRationaleProvenance, WorktreeCommitProvenance,
+            WorktreeCommitSpan,
+        };
+        let [d1, d2, d3, r1, r2, r3] = digests;
         let evidence =
             crate::cli::ReconcileEvidence::from_str("operator confirmed worker exited").ok()?;
         let cancel_evidence =
             crate::cli::ReconcileEvidence::from_str("operator confirmed cancellation").ok()?;
 
-        let jobs = JobStatusList::try_new(vec![
+        JobStatusList::try_new(vec![
             JobStatusSummary {
                 job_id: JobId::const_new::<1>(),
                 scope: ROOT_SCOPE_ID,
@@ -749,17 +781,17 @@ mod format_session_status {
                 phase: JobPhase::Succeeded,
                 cancel_state: CancelRequestState::None,
                 producer: JobProducerProvenance::Unrecorded,
-                worktree_commits: crate::provenance::WorktreeCommitProvenance::Resolved {
+                worktree_commits: WorktreeCommitProvenance::Resolved {
                     artifact_digest: d1.clone(),
-                    span: crate::provenance::WorktreeCommitSpan::completed(c1.clone(), c2.clone()),
+                    span: WorktreeCommitSpan::completed(c1.clone(), c2.clone()),
                 },
-                reconciliations: crate::provenance::ReconcileProvenanceList::try_new(vec![
-                    crate::provenance::ReconcileRationaleProvenance::Resolved {
+                reconciliations: ReconcileProvenanceList::try_new(vec![
+                    ReconcileRationaleProvenance::Resolved {
                         witness_id: Some(symbiote_kernel::RetryWitnessId::const_new::<99>()),
                         artifact_digest: r1.clone(),
                         rationale: evidence,
                     },
-                    crate::provenance::ReconcileRationaleProvenance::Resolved {
+                    ReconcileRationaleProvenance::Resolved {
                         witness_id: None,
                         artifact_digest: r2.clone(),
                         rationale: cancel_evidence,
@@ -775,11 +807,11 @@ mod format_session_status {
                 phase: JobPhase::Running,
                 cancel_state: CancelRequestState::None,
                 producer: JobProducerProvenance::Unrecorded,
-                worktree_commits: crate::provenance::WorktreeCommitProvenance::Resolved {
+                worktree_commits: WorktreeCommitProvenance::Resolved {
                     artifact_digest: d2.clone(),
-                    span: crate::provenance::WorktreeCommitSpan::started(c1.clone()),
+                    span: WorktreeCommitSpan::started(c1.clone()),
                 },
-                reconciliations: crate::provenance::ReconcileProvenanceList::default(),
+                reconciliations: ReconcileProvenanceList::default(),
             },
             JobStatusSummary {
                 job_id: JobId::const_new::<3>(),
@@ -789,19 +821,19 @@ mod format_session_status {
                 phase: JobPhase::InDoubt,
                 cancel_state: CancelRequestState::None,
                 producer: JobProducerProvenance::Unrecorded,
-                worktree_commits: crate::provenance::WorktreeCommitProvenance::Unavailable {
+                worktree_commits: WorktreeCommitProvenance::Unavailable {
                     artifact_digest: d3.clone(),
                     status: symbiote_runtime::ArtifactStatus::DurablyMissing,
                     diagnostic: StatusDiagnostic::from_str("missing worktree span").ok(),
                 },
-                reconciliations: crate::provenance::ReconcileProvenanceList::try_new(vec![
-                    crate::provenance::ReconcileRationaleProvenance::Unavailable {
+                reconciliations: ReconcileProvenanceList::try_new(vec![
+                    ReconcileRationaleProvenance::Unavailable {
                         witness_id: Some(symbiote_kernel::RetryWitnessId::const_new::<77>()),
                         artifact_digest: r3.clone(),
                         status: symbiote_runtime::ArtifactStatus::Invalid,
                         diagnostic: StatusDiagnostic::from_str("tampered rationale").ok(),
                     },
-                    crate::provenance::ReconcileRationaleProvenance::Unavailable {
+                    ReconcileRationaleProvenance::Unavailable {
                         witness_id: None,
                         artifact_digest: r3.clone(),
                         status: symbiote_runtime::ArtifactStatus::DurablyMissing,
@@ -811,8 +843,28 @@ mod format_session_status {
                 .ok()?,
             },
         ])
-        .ok()?;
+        .ok()
+    }
 
+    fn build_provenance_status_fixture() -> Option<(
+        SessionStatusSummary,
+        crate::provenance::GitCommitOid,
+        crate::provenance::GitCommitOid,
+        [symbiote_kernel::ArtifactDigest; 6],
+    )> {
+        let state_dir = StateDirPath::from_str(".symbiote/prov-full").ok()?;
+        let c1 = crate::provenance::GitCommitOid::try_new("1".repeat(40)).ok()?;
+        let c2 = crate::provenance::GitCommitOid::try_new("2".repeat(40)).ok()?;
+        let digest = |b: &[u8]| symbiote_kernel::ArtifactDigest::from_bytes(b).ok();
+        let digests = [
+            digest(b"wt-done")?,
+            digest(b"wt-started")?,
+            digest(b"wt-bad")?,
+            digest(b"rec-1")?,
+            digest(b"rec-2")?,
+            digest(b"rec-3")?,
+        ];
+        let jobs = build_provenance_status_jobs(&c1, &c2, &digests)?;
         let summary = SessionStatusSummary {
             state_dir,
             session_id: Some(SessionId::const_new::<1>()),
@@ -821,7 +873,9 @@ mod format_session_status {
             context_status: ContextRecoveryStatus::Verified,
             context_warning: None,
             event_log_tail_health: crate::status::EventLogTailHealth::Clean,
+            event_log_digest_status: symbiote_runtime::LogDigestStatus::Verified,
             context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+            context_log_digest_status: symbiote_runtime::LogDigestStatus::Verified,
             provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Clean,
             accepted_events: EventCount::const_new::<6>(),
             rejected_events: EventCount::const_new::<0>(),
@@ -830,7 +884,7 @@ mod format_session_status {
             jobs,
             final_context: None,
         };
-        Some((summary, c1, c2, [d1, d2, d3, r1, r2, r3]))
+        Some((summary, c1, c2, digests))
     }
 
     #[test]

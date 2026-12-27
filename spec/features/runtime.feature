@@ -293,14 +293,15 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then Coordinator emits zero Idle outcomes and returns Completed with the root exit Token on every tick until the worker queue is empty
       And EventLog accepted and rejected counts stay unchanged with replay parity
 
-  Rule: Durable event_log.jsonl, contexts.jsonl, and contexts.json carry explicit FormatVersion discriminators
+  Rule: Durable event_log.jsonl, contexts.jsonl, and contexts.json carry explicit FormatVersion discriminators and version 3 cryptographic line digests
 
     @RT-28
-    Scenario: Durable runtime logs and snapshots write FormatVersion 2, load legacy version 0 and version 1 golden fixtures, and reject unsupported future versions
-      Given checked-in golden fixtures for legacy version 0, version 1, current version 2, and unsupported future versions of event_log.jsonl, contexts.jsonl, and contexts.json
+    Scenario: Durable runtime logs and snapshots write FormatVersion 3 with SHA-256 line digests, load legacy version 0 through 2 golden fixtures, and reject corrupt digests or future versions
+      Given checked-in golden fixtures for legacy version 0, version 1, version 2, current version 3, and unsupported future versions of event_log.jsonl, contexts.jsonl, and contexts.json
       When durable runtime stores persist a Session through SessionPersistence with an injectable TempIdPort and read-only or writable loaders open each fixture
-      Then every newly written event_log.jsonl record, contexts.jsonl record, and contexts.json snapshot carries FormatVersion 2 and allocates temporary file names solely through the injected TempIdPort
-      And legacy version 0, version 1, and current version 2 golden fixtures recover with identical Session state and Context entries
+      Then every newly written event_log.jsonl record, contexts.jsonl record, and contexts.json snapshot carries FormatVersion 3, appends a trailing chained cryptographic SHA-256 line digest to every JSONL record, and allocates temporary file names solely through the injected TempIdPort
+      And legacy version 0, version 1, version 2, and current version 3 golden fixtures recover with identical Session state and Context entries while legacy fixtures report unchecked line-digest status
+      And any version 3 JSONL record with a missing, malformed, or mismatched line digest, tampered byte, dropped non-final line, duplicated line, or swapped line fails closed with a corrupt-log StoreError while an unterminated torn final line remains classified separately as a torn trailing line
       And every unsupported future version fixture fails closed with an unsupported FormatVersion error
 
   Rule: Coordinator persists ProducerDescriptor and prompt artifacts in ArtifactStore before admitting Job submission
@@ -319,8 +320,8 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
 
     @RT-30
     Scenario: Durable ArtifactStore resolves versioned ProducerDescriptor golden fixtures, decodes legacy Job-submitted logs, and detects corrupted or future-version artifacts
-      Given checked-in golden fixtures for legacy Job-submitted logs without producer provenance, version 1 and version 2 Job-submitted logs with producer descriptor digests, and version 0, version 1, version 2, and unsupported future ProducerDescriptor payloads
-      When durable runtime stores load the legacy, version 1, and version 2 fixtures through SessionPersistence and durable ArtifactStore
+      Given checked-in golden fixtures for legacy Job-submitted logs without producer provenance, version 1 and version 2 Job-submitted logs with producer descriptor digests, and version 0, version 1, version 2, version 3, and unsupported future ProducerDescriptor payloads
+      When durable runtime stores load the legacy, version 1, version 2, and version 3 fixtures through SessionPersistence and durable ArtifactStore
       Then the legacy Job-submitted log replays cleanly with absent producer provenance
       And the version 1 Job-submitted log replays its exact producer descriptor digest and resolves the matching version 1 ProducerDescriptor with absent prompt digest plus its stored instruction artifact through durable ArtifactStore
       And the version 2 Job-submitted log replays its exact producer descriptor digest and resolves the matching version 2 ProducerDescriptor plus its stored instruction and prompt artifacts through durable ArtifactStore

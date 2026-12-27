@@ -1,4 +1,4 @@
-//! Persisted-shape snapshot tests locking durable `FormatVersion` 2 wire schemas.
+//! Persisted-shape snapshot tests locking durable `FormatVersion` 3 wire schemas.
 //!
 //! Any addition, removal, or rename of serialized durable fields or `Fact` variants
 //! fails these tests loudly until `FormatVersion` is bumped and the snapshots updated.
@@ -325,10 +325,11 @@ fn build_all_fact_samples() -> Option<Vec<Fact>> {
 }
 
 #[test]
-fn format_version_current_is_locked_at_v2() {
+fn format_version_current_is_locked_at_v3() {
     assert_eq!(FormatVersion::LEGACY_V0.as_u8(), 0);
     assert_eq!(FormatVersion::V1.as_u8(), 1);
-    assert_eq!(FormatVersion::CURRENT.as_u8(), 2);
+    assert_eq!(FormatVersion::V2.as_u8(), 2);
+    assert_eq!(FormatVersion::CURRENT.as_u8(), 3);
 }
 
 #[test]
@@ -447,7 +448,10 @@ fn event_log_record_persisted_shape_snapshot() {
             assert_eq!(line["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
         }
 
-        assert_eq!(sorted_object_keys(&lines[0]), vec!["event", "format_version", "kind"]);
+        assert_eq!(
+            sorted_object_keys(&lines[0]),
+            vec!["event", "format_version", "kind", "line_digest"]
+        );
         assert_eq!(lines[0]["kind"], "accepted");
         assert_eq!(sorted_object_keys(&lines[0]["event"]), vec!["depth", "id", "payload"]);
 
@@ -459,24 +463,28 @@ fn event_log_record_persisted_shape_snapshot() {
                 "format_version",
                 "job_report_cursor",
                 "kind",
+                "line_digest",
                 "report_digest",
                 "succeeded_outcome",
             ]
         );
         assert_eq!(lines[1]["kind"], "accepted");
 
-        assert_eq!(sorted_object_keys(&lines[2]), vec!["format_version", "id", "kind", "reason"]);
+        assert_eq!(
+            sorted_object_keys(&lines[2]),
+            vec!["format_version", "id", "kind", "line_digest", "reason"]
+        );
         assert_eq!(lines[2]["kind"], "rejected");
 
         assert_eq!(
             sorted_object_keys(&lines[3]),
-            vec!["format_version", "id", "job_report_cursor", "kind", "reason"]
+            vec!["format_version", "id", "job_report_cursor", "kind", "line_digest", "reason"]
         );
         assert_eq!(lines[3]["kind"], "rejected");
 
         assert_eq!(
             sorted_object_keys(&lines[4]),
-            vec!["format_version", "job", "kind", "next_expected"]
+            vec!["format_version", "job", "kind", "line_digest", "next_expected"]
         );
         assert_eq!(lines[4]["kind"], "report_cursor");
 
@@ -512,12 +520,15 @@ fn context_log_and_snapshot_persisted_shape_snapshot() {
         assert_eq!(log_lines.len(), 2);
         assert_eq!(
             sorted_object_keys(&log_lines[0]),
-            vec!["context", "format_version", "id", "kind"]
+            vec!["context", "format_version", "id", "kind", "line_digest"]
         );
         assert_eq!(log_lines[0]["kind"], "entry");
         assert_eq!(log_lines[0]["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
 
-        assert_eq!(sorted_object_keys(&log_lines[1]), vec!["format_version", "kind", "next_id"]);
+        assert_eq!(
+            sorted_object_keys(&log_lines[1]),
+            vec!["format_version", "kind", "line_digest", "next_id"]
+        );
         assert_eq!(log_lines[1]["kind"], "watermark");
         assert_eq!(log_lines[1]["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
 
@@ -578,7 +589,7 @@ fn producer_descriptor_persisted_shape_snapshot() {
     assert_eq!(checked, Some(()));
 }
 
-const FORMAT_V2_SCHEMA_MANIFEST: &str = include_str!("../fixtures/format_v2.schema.json");
+const FORMAT_V3_SCHEMA_MANIFEST: &str = include_str!("../fixtures/format_v3.schema.json");
 
 fn live_closed_set_wire_values<E: ClosedSet + serde::Serialize>() -> Option<Vec<String>> {
     let mut values = Vec::with_capacity(E::members().len());
@@ -1160,11 +1171,11 @@ fn recursive_persisted_wire_schema_manifest_matches_format_version_current() {
     let checked = (|| -> Option<()> {
         let live = build_live_wire_schema_manifest()?;
         assert_eq!(live["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
-        let expected: Value = serde_json::from_str(FORMAT_V2_SCHEMA_MANIFEST).ok()?;
+        let expected: Value = serde_json::from_str(FORMAT_V3_SCHEMA_MANIFEST).ok()?;
         assert_eq!(
             live,
             expected,
-            "live FormatVersion::CURRENT wire schema diverged from fixtures/format_v2.schema.json; live:\n{}",
+            "live FormatVersion::CURRENT wire schema diverged from fixtures/format_v3.schema.json; live:\n{}",
             serde_json::to_string_pretty(&live).unwrap_or_default()
         );
 
@@ -1188,6 +1199,7 @@ fn recursive_persisted_wire_schema_manifest_matches_format_version_current() {
 }
 
 const EVENT_LOG_V2_ALL_FACTS: &str = include_str!("../fixtures/event_log_v2_all_facts.jsonl");
+const EVENT_LOG_V3_ALL_FACTS: &str = include_str!("../fixtures/event_log_v3_all_facts.jsonl");
 
 fn sample_all_facts_v2_metadata() -> Option<AcceptedReportMetadata> {
     let pid = PatternId::try_new("remediation".to_owned()).ok()?;
@@ -1302,20 +1314,32 @@ fn build_all_facts_v2_jsonl() -> Option<String> {
     Some(text)
 }
 
+fn assert_v2_all_facts_parity(loaded: &symbiote_runtime::EventLogSnapshot) -> Option<()> {
+    let v2_dir = std::env::temp_dir().join(format!("symbiote-all-facts-v2-{}", std::process::id()));
+    drop(fs::remove_dir_all(&v2_dir));
+    fs::create_dir_all(&v2_dir).ok()?;
+    fs::write(v2_dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V2_ALL_FACTS).ok()?;
+    let v2_loaded =
+        SessionPersistence::open_readonly(&v2_dir).ok()?.load_readonly_event_log_snapshot().ok()?;
+    assert_eq!(&v2_loaded, loaded);
+    drop(fs::remove_dir_all(&v2_dir));
+    Some(())
+}
+
 #[test]
-fn v2_all_facts_event_log_fixture_covers_all_24_variants_and_round_trips() {
+fn v3_all_facts_event_log_fixture_covers_all_24_variants_and_round_trips() {
     let checked = (|| -> Option<()> {
         let expected_jsonl = build_all_facts_v2_jsonl()?;
         assert_eq!(
-            EVENT_LOG_V2_ALL_FACTS, expected_jsonl,
-            "fixtures/event_log_v2_all_facts.jsonl drifted from live FileEventLogStore v2 output;\nEXPECTED_ALL_FACTS_START\n{expected_jsonl}EXPECTED_ALL_FACTS_END"
+            EVENT_LOG_V3_ALL_FACTS, expected_jsonl,
+            "fixtures/event_log_v3_all_facts.jsonl drifted from live FileEventLogStore v3 output;\nEXPECTED_ALL_FACTS_START\n{expected_jsonl}EXPECTED_ALL_FACTS_END"
         );
 
         let dir =
             std::env::temp_dir().join(format!("symbiote-all-facts-load-{}", std::process::id()));
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).ok()?;
-        fs::write(dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V2_ALL_FACTS).ok()?;
+        fs::write(dir.join(EVENT_LOG_FILE_NAME), EVENT_LOG_V3_ALL_FACTS).ok()?;
 
         let persistence = SessionPersistence::open_readonly(&dir).ok()?;
         let (ro_loaded, tail_health) =
@@ -1324,6 +1348,9 @@ fn v2_all_facts_event_log_fixture_covers_all_24_variants_and_round_trips() {
         let loaded = store.load_snapshot().ok()?;
         assert_eq!(ro_loaded, loaded);
         assert_eq!(tail_health, LogTailHealth::Clean);
+
+        // Legacy v2 all-facts fixture remains readable with identical replayed snapshot.
+        assert_v2_all_facts_parity(&loaded)?;
 
         let mut seen_variants = BTreeSet::new();
         let mut seen_ports = BTreeSet::new();
@@ -1415,9 +1442,14 @@ const PRODUCER_DESCRIPTOR_V2_FIXTURE: &str =
     include_str!("../fixtures/producer_descriptor_v2.json");
 const PRODUCER_DESCRIPTOR_V2_SHA256_FIXTURE: &str =
     include_str!("../fixtures/producer_descriptor_v2_sha256.json");
+const PRODUCER_DESCRIPTOR_V3_FIXTURE: &str =
+    include_str!("../fixtures/producer_descriptor_v3.json");
+const PRODUCER_DESCRIPTOR_V3_SHA256_FIXTURE: &str =
+    include_str!("../fixtures/producer_descriptor_v3_sha256.json");
 
 #[test]
-fn producer_descriptor_fixtures_preserve_v0_v1_v2_compatibility_and_support_sha256_fail_closed() {
+fn producer_descriptor_fixtures_preserve_v0_v1_v2_v3_compatibility_and_support_sha256_fail_closed()
+{
     let checked = (|| -> Option<()> {
         let v0 = ProducerDescriptor::decode_json(PRODUCER_DESCRIPTOR_V0_FIXTURE.as_bytes()).ok()?;
         let v1 = ProducerDescriptor::decode_json(PRODUCER_DESCRIPTOR_V1_FIXTURE.as_bytes()).ok()?;
@@ -1425,11 +1457,17 @@ fn producer_descriptor_fixtures_preserve_v0_v1_v2_compatibility_and_support_sha2
         let v2_sha =
             ProducerDescriptor::decode_json(PRODUCER_DESCRIPTOR_V2_SHA256_FIXTURE.as_bytes())
                 .ok()?;
+        let v3 = ProducerDescriptor::decode_json(PRODUCER_DESCRIPTOR_V3_FIXTURE.as_bytes()).ok()?;
+        let v3_sha =
+            ProducerDescriptor::decode_json(PRODUCER_DESCRIPTOR_V3_SHA256_FIXTURE.as_bytes())
+                .ok()?;
 
         assert_eq!(v0.format_version(), FormatVersion::LEGACY_V0);
         assert_eq!(v1.format_version(), FormatVersion::V1);
-        assert_eq!(v2.format_version(), FormatVersion::CURRENT);
-        assert_eq!(v2_sha.format_version(), FormatVersion::CURRENT);
+        assert_eq!(v2.format_version(), FormatVersion::V2);
+        assert_eq!(v2_sha.format_version(), FormatVersion::V2);
+        assert_eq!(v3.format_version(), FormatVersion::CURRENT);
+        assert_eq!(v3_sha.format_version(), FormatVersion::CURRENT);
         assert!(!v0.instruction_digest()?.is_labeled());
         assert!(!v1.instruction_digest()?.is_labeled());
         assert!(!v2.prompt_digest()?.is_labeled());
@@ -1443,6 +1481,15 @@ fn producer_descriptor_fixtures_preserve_v0_v1_v2_compatibility_and_support_sha2
             )
             .ok(),
             Some(v2_sha)
+        );
+        assert!(v3_sha.instruction_digest()?.is_cryptographic());
+        assert!(v3_sha.prompt_digest()?.is_cryptographic());
+        assert_eq!(
+            ProducerDescriptor::decode_canonical_json(
+                PRODUCER_DESCRIPTOR_V3_SHA256_FIXTURE.as_bytes()
+            )
+            .ok(),
+            Some(v3_sha)
         );
 
         // Unknown prefixes fail closed.

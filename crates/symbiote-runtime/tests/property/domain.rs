@@ -3,10 +3,10 @@ use symbiote_kernel::SessionId;
 use verin::ClosedSet;
 
 use super::{
-    ArtifactDigest, ArtifactStatus, FormatVersion, LogTailHealth, PersistedArtifactKind,
-    SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind, TickMode,
-    UnsupportedFormatVersion, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError,
-    WorkerSessionSlot, fnv1a_128_hex,
+    ArtifactDigest, ArtifactStatus, CorruptLogReason, FormatVersion, LogDigestStatus,
+    LogTailHealth, PersistedArtifactKind, SessionBinding, SessionOriginDigest, SessionRunSalt,
+    TickKind, TickMode, UnsupportedFormatVersion, WorkerJobOwnership, WorkerRetentionState,
+    WorkerSessionError, WorkerSessionSlot, check_line_digest_requirement, fnv1a_128_hex,
 };
 
 mod fnv1a_128_hex {
@@ -702,6 +702,84 @@ mod log_tail_health {
     }
 }
 
+mod log_digest_status {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn round_trips_closed_set(idx in 0usize..2) {
+            let status = LogDigestStatus::members()[idx];
+            prop_assert_eq!(LogDigestStatus::verus_from_index(idx), Some(status));
+            prop_assert_eq!(LogDigestStatus::parse(status.as_str()), Ok(status));
+            prop_assert_eq!(status.is_verified(), status == LogDigestStatus::Verified);
+            prop_assert_eq!(status.is_legacy_unchecked(), status == LogDigestStatus::LegacyUnchecked);
+        }
+    }
+
+    mod is_verified {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn holds_iff_verified(idx in 0usize..2) {
+                let status = LogDigestStatus::members()[idx];
+                prop_assert_eq!(status.is_verified(), status == LogDigestStatus::Verified);
+            }
+        }
+    }
+
+    mod is_legacy_unchecked {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn holds_iff_legacy_unchecked(idx in 0usize..2) {
+                let status = LogDigestStatus::members()[idx];
+                prop_assert_eq!(status.is_legacy_unchecked(), status == LogDigestStatus::LegacyUnchecked);
+            }
+        }
+    }
+
+    mod combine {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn forms_commutative_idempotent_monoid(a_idx in 0usize..2, b_idx in 0usize..2) {
+                let a = LogDigestStatus::members()[a_idx];
+                let b = LogDigestStatus::members()[b_idx];
+                let combined = a.combine(b);
+                prop_assert_eq!(combined, b.combine(a));
+                prop_assert_eq!(a.combine(a), a);
+                prop_assert_eq!(a.combine(LogDigestStatus::Verified), a);
+                prop_assert_eq!(
+                    combined == LogDigestStatus::Verified,
+                    a == LogDigestStatus::Verified && b == LogDigestStatus::Verified
+                );
+            }
+        }
+    }
+}
+
+mod check_line_digest_requirement {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn enforces_v3_digest_biconditional(raw in 0u8..=3, has_verified_digest in any::<bool>()) {
+            if let Ok(ver) = FormatVersion::try_new(raw) {
+                let res = check_line_digest_requirement(ver, has_verified_digest);
+                match (raw == 3, has_verified_digest) {
+                    (true, true) => prop_assert_eq!(res, Ok(LogDigestStatus::Verified)),
+                    (false, false) => prop_assert_eq!(res, Ok(LogDigestStatus::LegacyUnchecked)),
+                    (true, false) => prop_assert_eq!(res, Err(CorruptLogReason::LineDigestMissing)),
+                    (false, true) => prop_assert_eq!(res, Err(CorruptLogReason::LineDigestMismatch)),
+                }
+            }
+        }
+    }
+}
+
 mod job_report_seq {
     use proptest::prelude::*;
 
@@ -871,15 +949,16 @@ mod format_version {
 
     proptest! {
         #[test]
-        fn try_new_accepts_only_zero_one_and_two(raw in any::<u8>()) {
+        fn try_new_accepts_only_zero_through_three(raw in any::<u8>()) {
             let parsed = FormatVersion::try_new(raw);
             let from_str = raw.to_string().parse::<FormatVersion>();
-            prop_assert_eq!(parsed.is_ok(), raw <= 2);
-            prop_assert_eq!(from_str.is_ok(), raw <= 2);
+            prop_assert_eq!(parsed.is_ok(), raw <= 3);
+            prop_assert_eq!(from_str.is_ok(), raw <= 3);
             if let Ok(ver) = parsed {
                 prop_assert_eq!(ver.as_u8(), raw);
                 prop_assert_eq!(ver.is_legacy(), raw == 0);
-                prop_assert_eq!(ver.is_current(), raw == 2);
+                prop_assert_eq!(ver.is_current(), raw == 3);
+                prop_assert_eq!(ver.requires_line_digest(), raw == 3);
                 prop_assert_eq!(from_str.ok(), Some(ver));
             }
             prop_assert!("bad".parse::<FormatVersion>().is_err());
@@ -887,7 +966,7 @@ mod format_version {
             prop_assert!(seq_str.parse::<crate::JobReportSeq>().is_ok());
             prop_assert!("0".parse::<crate::JobReportSeq>().is_err());
             if let Err(unsupported) =
-                FormatVersion::decode_optional(PersistedArtifactKind::EventLog, Some(u64::from(raw) + 3))
+                FormatVersion::decode_optional(PersistedArtifactKind::EventLog, Some(u64::from(raw) + 4))
             {
                 prop_assert!(!unsupported.to_string().is_empty());
             }
@@ -959,11 +1038,11 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn always_equals_two(artifact_idx in 0usize..5) {
+            fn always_equals_three(artifact_idx in 0usize..5) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
-                prop_assert_eq!(FormatVersion::current().as_u8(), 2);
+                prop_assert_eq!(FormatVersion::current().as_u8(), 3);
                 prop_assert_eq!(
-                    FormatVersion::decode_optional(artifact, Some(2)),
+                    FormatVersion::decode_optional(artifact, Some(3)),
                     Ok(FormatVersion::current())
                 );
             }
@@ -975,7 +1054,7 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn matches_raw_domain_value(raw in 0u8..=2) {
+            fn matches_raw_domain_value(raw in 0u8..=3) {
                 if let Ok(ver) = FormatVersion::try_new(raw) {
                     prop_assert_eq!(ver.as_u8(), raw);
                 }
@@ -988,7 +1067,7 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn holds_iff_zero(raw in 0u8..=2) {
+            fn holds_iff_zero(raw in 0u8..=3) {
                 if let Ok(ver) = FormatVersion::try_new(raw) {
                     prop_assert_eq!(ver.is_legacy(), raw == 0);
                 }
@@ -1001,9 +1080,22 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn holds_iff_two(raw in 0u8..=2) {
+            fn holds_iff_three(raw in 0u8..=3) {
                 if let Ok(ver) = FormatVersion::try_new(raw) {
-                    prop_assert_eq!(ver.is_current(), raw == 2);
+                    prop_assert_eq!(ver.is_current(), raw == 3);
+                }
+            }
+        }
+    }
+
+    mod requires_line_digest {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn holds_iff_three(raw in 0u8..=3) {
+                if let Ok(ver) = FormatVersion::try_new(raw) {
+                    prop_assert_eq!(ver.requires_line_digest(), raw == 3);
                 }
             }
         }
@@ -1023,7 +1115,8 @@ mod format_version {
                 match raw {
                     None | Some(0) => prop_assert_eq!(decoded, Ok(FormatVersion::LEGACY_V0)),
                     Some(1) => prop_assert_eq!(decoded, Ok(FormatVersion::V1)),
-                    Some(2) => prop_assert_eq!(decoded, Ok(FormatVersion::CURRENT)),
+                    Some(2) => prop_assert_eq!(decoded, Ok(FormatVersion::V2)),
+                    Some(3) => prop_assert_eq!(decoded, Ok(FormatVersion::CURRENT)),
                     Some(future) => {
                         prop_assert!(decoded.is_err());
                         if let Err(err) = decoded {
@@ -1048,7 +1141,7 @@ mod unsupported_format_version {
             #[test]
             fn preserves_artifact_for_any_future_version(
                 artifact_idx in 0usize..5,
-                future in 3u64..=u64::MAX,
+                future in 4u64..=u64::MAX,
             ) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
                 let res = FormatVersion::decode_optional(artifact, Some(future));
@@ -1064,7 +1157,7 @@ mod unsupported_format_version {
             #[test]
             fn preserves_observed_version(
                 artifact_idx in 0usize..5,
-                future in 3u64..=u64::MAX,
+                future in 4u64..=u64::MAX,
             ) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
                 let res = FormatVersion::decode_optional(artifact, Some(future));
@@ -1080,7 +1173,7 @@ mod unsupported_format_version {
             #[test]
             fn always_reports_current(
                 artifact_idx in 0usize..5,
-                future in 3u64..=u64::MAX,
+                future in 4u64..=u64::MAX,
             ) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
                 let res = FormatVersion::decode_optional(artifact, Some(future));

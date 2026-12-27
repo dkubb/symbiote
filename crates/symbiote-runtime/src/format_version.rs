@@ -83,8 +83,9 @@ impl<'de> serde::Deserialize<'de> for FormatVersionHeaderProbe {
 /// - Omitted `format_version` decodes explicitly as [`FormatVersion::LEGACY_V0`] (`0`).
 /// - `format_version: 0` decodes as [`FormatVersion::LEGACY_V0`] (`0`).
 /// - `format_version: 1` decodes as [`FormatVersion::V1`] (`1`).
-/// - `format_version: 2` decodes as [`FormatVersion::CURRENT`] (`2`).
-/// - Any integer `format_version > 2` fails closed with
+/// - `format_version: 2` decodes as [`FormatVersion::V2`] (`2`).
+/// - `format_version: 3` decodes as [`FormatVersion::CURRENT`] (`3`).
+/// - Any integer `format_version > 3` fails closed with
 ///   [`FormatVersionProbeError::Unsupported`] even when unknown future fields
 ///   or variants are present.
 /// - Non-integer, negative, `null`, or duplicate `format_version` values fail
