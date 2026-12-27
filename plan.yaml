@@ -2556,10 +2556,24 @@ tasks:
     bridge to T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS. Validate with lower-power
     (flash) read-back probe, dag-chart validate, cargo xtask fmt-check, cargo xtask
     docs, cargo xtask verify, cargo xtask commit-msg, plan_08, and app_11.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-SDLC-CURRENT-STATE-DOCS
+  git_branch: dkubb/change/sdlc-rti-workflow
+  git_base_revision: 6c77863cd96dd54c49724123ab5c45afff49ed9d
+  git_head_revision: 66833a9815995f3a054d23d1687ce1bb4ce23658
+  evidence: 'macOS (arm64): synced skills/symbiote-sdlc/SKILL.md (2026-12-v8) and
+    skills/symbiote-sdlc/references/gates.md (§§ 3–5) as a thin overlay composing
+    portable sdlc (2026-12-v4, references/verification-and-testing.md §§ 3, 5, 8)
+    for the consolidated rti workflow. Validated with lower-power (flash) read-back
+    probe (resolved 5 in-scope clarity findings: cargo xtask rti env/arg forwarding
+    vs direct RTI_BIN, explicit #[path] mount and pub(crate) visibility bridge,
+    gates.md §3 in L1 stratum index, PROPTEST_RNG_SEED=0 vs cargo xtask coverage
+    --fixed reconciliation, and --capture-parent parent-checkout mechanics), dag-chart
+    validate PASS, cargo xtask fmt-check PASS, cargo xtask docs PASS, cargo xtask
+    verify PASS, cargo test -p symbiote-plan --test plan_scenarios plan_08 PASS,
+    and cargo test -p symbiote --test app_scenarios app_11 PASS.'
 - id: T-DOC-RETIRE-VERIN-FEATURE-REQUESTS
   title: Retire resolved docs/verin-feature-requests.md and remove verin_pin doc check
   description: 'Maturity: publishable. Operationalizes the current-state documentation
