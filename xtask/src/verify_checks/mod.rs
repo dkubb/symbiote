@@ -113,6 +113,7 @@ use verin_verus::source_uses_verin_macros;
 pub(crate) use workflows::check_github_workflows_pinned;
 #[cfg(test)]
 use workflows::find_workflow_pinning_violation;
+pub(crate) use workspace::{discover_workspace_member_manifests, read_manifest_table};
 pub(crate) use xtask_docs::{
     check_xtask_command_doc_parity, is_closing_fence, is_markdown_separator_cell,
     parse_opening_fence,

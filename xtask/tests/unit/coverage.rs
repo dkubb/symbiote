@@ -131,7 +131,7 @@ fn workspace_and_xtask_coverage_floors_pin_ratcheted_limits() {
 #[test]
 fn builds_standalone_xtask_coverage_command_specs_with_manifest_path() {
     let (clean, test_run, report) =
-        build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Combined);
+        build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Combined, false);
     assert_eq!(
         clean.args,
         vec![
@@ -168,7 +168,7 @@ fn builds_standalone_xtask_coverage_command_specs_with_manifest_path() {
     );
 
     let (_, fixed_test, _) =
-        build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Fixed);
+        build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Fixed, false);
     assert_eq!(
         fixed_test.args.last_chunk::<2>(),
         Some(&[OsString::from("-E"), OsString::from("not test(/(^|::)proptests::/)")])
@@ -176,12 +176,32 @@ fn builds_standalone_xtask_coverage_command_specs_with_manifest_path() {
     assert!(!fixed_test.envs.iter().any(|(k, _)| k == PROPTEST_RNG_SEED_ENV));
 
     let (_, prop_test, _) =
-        build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Property);
+        build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Property, false);
     assert_eq!(
         prop_test.args.last_chunk::<2>(),
         Some(&[OsString::from("-E"), OsString::from("test(/(^|::)proptests::/)")])
     );
     assert!(prop_test.envs.iter().any(|(k, v)| k == PROPTEST_RNG_SEED_ENV && v == OsStr::new("0")));
+
+    let (_, ext_fixed, _) =
+        build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Fixed, true);
+    assert_eq!(
+        ext_fixed.args.last_chunk::<2>(),
+        Some(&[
+            OsString::from("-E"),
+            OsString::from("not (binary(=property) | test(/(^|::)proptests::/))"),
+        ])
+    );
+
+    let (_, ext_prop, _) =
+        build_xtask_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Property, true);
+    assert_eq!(
+        ext_prop.args.last_chunk::<2>(),
+        Some(&[
+            OsString::from("-E"),
+            OsString::from("binary(=property) | test(/(^|::)proptests::/)")
+        ])
+    );
 }
 
 #[test]
@@ -213,7 +233,7 @@ fn resolves_default_pinned_nightly_toolchain_and_validates_overrides() {
 #[test]
 fn builds_clean_test_and_stdout_json_report_command_specs_without_temp_files() {
     let (clean, test_run, report) =
-        build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Combined);
+        build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Combined, false);
 
     assert_eq!(clean.program, OsString::from("cargo"));
     assert_eq!(
@@ -239,17 +259,39 @@ fn builds_clean_test_and_stdout_json_report_command_specs_without_temp_files() {
     );
     assert_eq!(test_run.envs, clean.envs);
 
-    let (_, fixed_run, _) = build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Fixed);
+    let (_, fixed_run, _) =
+        build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Fixed, false);
     assert_eq!(
         fixed_run.args.last_chunk::<2>(),
         Some(&[OsString::from("-E"), OsString::from("not test(/(^|::)proptests::/)")])
     );
     assert_eq!(fixed_run.envs, clean.envs);
 
-    let (_, prop_run, _) = build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Property);
+    let (_, prop_run, _) =
+        build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Property, false);
     assert_eq!(
         prop_run.args.last_chunk::<2>(),
         Some(&[OsString::from("-E"), OsString::from("test(/(^|::)proptests::/)")])
+    );
+
+    let (_, ext_fixed_run, _) =
+        build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Fixed, true);
+    assert_eq!(
+        ext_fixed_run.args.last_chunk::<2>(),
+        Some(&[
+            OsString::from("-E"),
+            OsString::from("not (binary(=property) | test(/(^|::)proptests::/))"),
+        ])
+    );
+
+    let (_, ext_prop_run, _) =
+        build_command_specs(DEFAULT_COVERAGE_TOOLCHAIN, CoverageSuite::Property, true);
+    assert_eq!(
+        ext_prop_run.args.last_chunk::<2>(),
+        Some(&[
+            OsString::from("-E"),
+            OsString::from("binary(=property) | test(/(^|::)proptests::/)")
+        ])
     );
     assert!(prop_run.envs.iter().any(|(k, v)| k == PROPTEST_RNG_SEED_ENV && v == OsStr::new("0")));
 
@@ -704,6 +746,7 @@ mod subprocess_tests {
         let repo_dir = dir.path.join("repo");
         fs::create_dir_all(&repo_dir)
             .map_err(|err| format!("failed to create `{}`: {err}", repo_dir.display()))?;
+        drop(dir.write_file("repo/Cargo.toml", "[workspace]\nmembers = []\n")?);
         let log_path = dir.path.join("invocations.log");
         let json_path = dir.write_file("report.json", json_payload)?;
         let script = "\
@@ -926,9 +969,10 @@ esac
                 .filter_map(Result::ok)
                 .map(|entry| entry.path())
                 .collect();
-            assert!(
-                leftover.is_empty(),
-                "TMPDIR case `{label}` must not create files in repo_root: {leftover:?}"
+            assert_eq!(
+                leftover,
+                vec![repo_dir.join("Cargo.toml")],
+                "TMPDIR case `{label}` must not create extra files in repo_root: {leftover:?}"
             );
         }
         Ok(())
@@ -1142,6 +1186,7 @@ esac
             OsStr::new("/nonexistent/symbiote-missing-cargo"),
             "nightly",
             CoverageSuite::Combined,
+            false,
             &[],
         );
         let spec_spawn_err = run_command_spec(&xtask_repo, &bad_clean);
@@ -1227,6 +1272,153 @@ esac
         );
         assert!(
             bad_xtask_json_err.as_ref().is_err_and(|m| m.contains("failed to parse llvm-cov JSON"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn detects_declared_property_test_binaries_across_manifests() -> Result<(), String> {
+        let ok_json = sample_json((100, 100, 0), (20, 20), (80, 80), (12, 12, 0));
+        let det_dir = TestTempDir::new("detect-property-target")?;
+        let (det_repo, det_cargo, det_log, det_json) = install_fake_cargo(&det_dir, &ok_json)?;
+        let det_envs = base_envs(&det_log, &det_json, "ok");
+        let run_suite = |flag: &str| -> Result<String, String> {
+            fs::write(&det_log, "").map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            run_with_cargo(
+                &det_repo,
+                &[flag.to_owned()],
+                None,
+                det_cargo.as_os_str(),
+                &det_envs,
+                &mut out,
+            )?;
+            fs::read_to_string(&det_log).map_err(|e| e.to_string())
+        };
+
+        drop(det_dir.write_file("repo/Cargo.toml", "[workspace]\nmembers = [\"crates/demo\"]\n")?);
+        drop(det_dir.write_file(
+            "repo/crates/demo/Cargo.toml",
+            "[package]\nname = \"demo\"\n[[test]]\nname = \"unit\"\npath = \"tests/unit/main.rs\"\n",
+        )?);
+        drop(det_dir.write_file("repo/crates/demo/tests/property/main.rs", "// undeclared\n")?);
+        let log_undeclared = run_suite("--property")?;
+        assert!(log_undeclared.contains("-E test(/(^|::)proptests::/)"), "{log_undeclared}");
+        assert!(!log_undeclared.contains("binary(=property)"), "{log_undeclared}");
+
+        // Asymmetric case 1: workspace member declares `property`, xtask does not.
+        drop(det_dir.write_file(
+            "repo/crates/demo/Cargo.toml",
+            "[package]\nname = \"demo\"\n[[test]]\nname = \"property\"\npath = \"tests/custom_prop.rs\"\n",
+        )?);
+        drop(det_dir.write_file("repo/xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?);
+        let log_ws_only = run_suite("--fixed")?;
+        assert!(
+            log_ws_only.contains("--workspace --all-targets --branch --no-report -E not (binary(=property) | test(/(^|::)proptests::/))"),
+            "{log_ws_only}"
+        );
+        assert!(
+            log_ws_only.contains("--manifest-path xtask/Cargo.toml --config-file .config/nextest.toml --all-targets --branch --no-report -E not test(/(^|::)proptests::/)"),
+            "{log_ws_only}"
+        );
+
+        // Asymmetric case 2: xtask declares `property`, workspace does not.
+        drop(det_dir.write_file(
+            "repo/crates/demo/Cargo.toml",
+            "[package]\nname = \"demo\"\n[[test]]\nname = \"unit\"\npath = \"tests/unit/main.rs\"\n",
+        )?);
+        drop(det_dir.write_file(
+            "repo/xtask/Cargo.toml",
+            "[package]\nname = \"xtask\"\n[[test]]\nname = \"property\"\npath = \"tests/custom_xtask_prop.rs\"\n",
+        )?);
+        let log_xtask_only = run_suite("--property")?;
+        assert!(
+            log_xtask_only.contains(
+                "--workspace --all-targets --branch --no-report -E test(/(^|::)proptests::/)"
+            ),
+            "{log_xtask_only}"
+        );
+        assert!(
+            log_xtask_only.contains("--manifest-path xtask/Cargo.toml --config-file .config/nextest.toml --all-targets --branch --no-report -E binary(=property) | test(/(^|::)proptests::/)"),
+            "{log_xtask_only}"
+        );
+
+        // Symmetric case: both workspace member and xtask declare custom-path `property` binaries.
+        drop(det_dir.write_file(
+            "repo/crates/demo/Cargo.toml",
+            "[package]\nname = \"demo\"\n[[test]]\nname = \"property\"\npath = \"tests/custom_prop.rs\"\n",
+        )?);
+        let log_declared = run_suite("--fixed")?;
+        assert_eq!(
+            log_declared.matches("not (binary(=property) | test(/(^|::)proptests::/))").count(),
+            2,
+            "{log_declared}"
+        );
+
+        // Root `Cargo.toml` declaring `[[test]] name = "property"` directly enables it too.
+        drop(det_dir.write_file(
+            "repo/Cargo.toml",
+            "[package]\nname = \"root-pkg\"\n[[test]]\nname = \"property\"\npath = \"tests/p.rs\"\n",
+        )?);
+        drop(fs::remove_file(det_repo.join("xtask/Cargo.toml")));
+        let log_root = run_suite("--property")?;
+        assert!(log_root.contains("binary(=property) | test(/(^|::)proptests::/)"), "{log_root}");
+        Ok(())
+    }
+
+    #[test]
+    fn fails_closed_on_malformed_or_missing_manifests_during_property_detection()
+    -> Result<(), String> {
+        let ok_json = sample_json((100, 100, 0), (20, 20), (80, 80), (12, 12, 0));
+        let det_dir = TestTempDir::new("detect-property-errors")?;
+        let (det_repo, det_cargo, det_log, det_json) = install_fake_cargo(&det_dir, &ok_json)?;
+        let det_envs = base_envs(&det_log, &det_json, "ok");
+        let mut out = Vec::new();
+
+        // A malformed later member manifest must fail closed even after an earlier member matches.
+        drop(det_dir.write_file(
+            "repo/Cargo.toml",
+            "[workspace]\nmembers = [\"crates/demo\", \"crates/later\"]\n",
+        )?);
+        drop(det_dir.write_file(
+            "repo/crates/demo/Cargo.toml",
+            "[package]\nname = \"demo\"\n[[test]]\nname = \"property\"\npath = \"tests/p.rs\"\n",
+        )?);
+        drop(det_dir.write_file("repo/crates/later/Cargo.toml", "not = [valid toml")?);
+        assert!(
+            run_with_cargo(&det_repo, &[], None, det_cargo.as_os_str(), &det_envs, &mut out)
+                .is_err()
+        );
+
+        // Invalid xtask, member, and root manifests propagate errors instead of falling back.
+        drop(det_dir.write_file(
+            "repo/Cargo.toml",
+            "[package]\nname = \"root-pkg\"\n[[test]]\nname = \"property\"\npath = \"tests/p.rs\"\n",
+        )?);
+        drop(det_dir.write_file("repo/xtask/Cargo.toml", "not = [valid toml")?);
+        assert!(
+            run_with_cargo(&det_repo, &[], None, det_cargo.as_os_str(), &det_envs, &mut out)
+                .is_err()
+        );
+        drop(fs::remove_file(det_repo.join("xtask/Cargo.toml")));
+
+        drop(det_dir.write_file("repo/Cargo.toml", "[workspace]\nmembers = [\"crates/demo\"]\n")?);
+        drop(det_dir.write_file("repo/crates/demo/Cargo.toml", "not = [valid toml")?);
+        assert!(
+            run_with_cargo(&det_repo, &[], None, det_cargo.as_os_str(), &det_envs, &mut out)
+                .is_err()
+        );
+
+        drop(det_dir.write_file("repo/Cargo.toml", "[package]\nname = \"no-workspace\"\n")?);
+        assert!(
+            run_with_cargo(&det_repo, &[], None, det_cargo.as_os_str(), &det_envs, &mut out)
+                .is_err()
+        );
+
+        drop(fs::remove_file(det_repo.join("Cargo.toml")));
+        assert!(
+            run_with_cargo(&det_repo, &[], None, det_cargo.as_os_str(), &det_envs, &mut out)
+                .is_err()
         );
         Ok(())
     }

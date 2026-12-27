@@ -68,10 +68,23 @@ pub enum CoverageSuite {
 }
 
 impl CoverageSuite {
-    /// Return the exact `cargo nextest -E` filter expression for this suite,
-    /// or `None` when running the combined test set.
+    /// Return the exact `cargo nextest -E` filter expression for workspaces or
+    /// packages declaring external `[[test]] name = "property"` binaries, or
+    /// `None` when running the combined test set.
     #[must_use]
     pub const fn nextest_filter_expr(self) -> Option<&'static str> {
+        match self {
+            Self::Combined => None,
+            Self::Fixed => Some("not (binary(=property) | test(/(^|::)proptests::/))"),
+            Self::Property => Some("binary(=property) | test(/(^|::)proptests::/)"),
+        }
+    }
+
+    /// Return the legacy `cargo nextest -E` filter expression for targets that
+    /// have no `[[test]] name = "property"` binary (avoiding nextest exit 94
+    /// on an unmatched `binary(=property)` predicate), or `None` for combined.
+    #[must_use]
+    pub const fn legacy_nextest_filter_expr(self) -> Option<&'static str> {
         match self {
             Self::Combined => None,
             Self::Fixed => Some("not test(/(^|::)proptests::/)"),

@@ -35,10 +35,25 @@ fn coverage_axis_and_mode_closed_sets_round_trip_and_format_display_names() {
     assert!(CoverageSuite::parse("unknown").is_err());
 
     assert_eq!(CoverageSuite::Combined.nextest_filter_expr(), None);
+    assert_eq!(CoverageSuite::Combined.legacy_nextest_filter_expr(), None);
     assert_eq!(CoverageSuite::Combined.proptest_rng_seed(), None);
-    assert_eq!(CoverageSuite::Fixed.nextest_filter_expr(), Some("not test(/(^|::)proptests::/)"));
+    assert_eq!(
+        CoverageSuite::Fixed.nextest_filter_expr(),
+        Some("not (binary(=property) | test(/(^|::)proptests::/))")
+    );
+    assert_eq!(
+        CoverageSuite::Fixed.legacy_nextest_filter_expr(),
+        Some("not test(/(^|::)proptests::/)")
+    );
     assert_eq!(CoverageSuite::Fixed.proptest_rng_seed(), None);
-    assert_eq!(CoverageSuite::Property.nextest_filter_expr(), Some("test(/(^|::)proptests::/)"));
+    assert_eq!(
+        CoverageSuite::Property.nextest_filter_expr(),
+        Some("binary(=property) | test(/(^|::)proptests::/)")
+    );
+    assert_eq!(
+        CoverageSuite::Property.legacy_nextest_filter_expr(),
+        Some("test(/(^|::)proptests::/)")
+    );
     assert_eq!(CoverageSuite::Property.proptest_rng_seed(), Some("0"));
 }
 

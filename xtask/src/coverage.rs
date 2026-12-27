@@ -113,12 +113,48 @@ struct CommandSpec {
     envs: Vec<(OsString, OsString)>,
 }
 
+fn table_declares_property_test_binary(table: &toml::Table) -> bool {
+    table.get("test").and_then(toml::Value::as_array).is_some_and(|tests| {
+        tests.iter().any(|entry| {
+            entry.as_table().and_then(|tbl| tbl.get("name")).and_then(toml::Value::as_str)
+                == Some("property")
+        })
+    })
+}
+
+fn manifest_declares_property_test_binary(manifest_path: &Path) -> Result<bool, String> {
+    let table = crate::verify_checks::read_manifest_table(manifest_path)?;
+    Ok(table_declares_property_test_binary(&table))
+}
+
+fn workspace_has_property_test_binary(repo_root: &Path) -> Result<bool, String> {
+    let root_manifest = repo_root.join("Cargo.toml");
+    let root_table = crate::verify_checks::read_manifest_table(&root_manifest)?;
+    let mut found = table_declares_property_test_binary(&root_table);
+    if root_table.get("workspace").is_some() || !found {
+        for member_manifest in
+            crate::verify_checks::discover_workspace_member_manifests(repo_root, &root_table)?
+        {
+            if manifest_declares_property_test_binary(&member_manifest)? {
+                found = true;
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn apply_suite_to_test_spec(
     args: &mut Vec<OsString>,
     envs: &mut Vec<(OsString, OsString)>,
     suite: CoverageSuite,
+    has_property_binary: bool,
 ) {
-    if let Some(filter) = suite.nextest_filter_expr() {
+    let filter = if has_property_binary {
+        suite.nextest_filter_expr()
+    } else {
+        suite.legacy_nextest_filter_expr()
+    };
+    if let Some(filter) = filter {
         args.push(OsString::from("-E"));
         args.push(OsString::from(filter));
     }
@@ -131,6 +167,7 @@ fn build_command_specs_with(
     cargo_program: &OsStr,
     toolchain: &str,
     suite: CoverageSuite,
+    has_property_binary: bool,
     extra_envs: &[(OsString, OsString)],
 ) -> (CommandSpec, CommandSpec, CommandSpec) {
     let mut envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
@@ -153,7 +190,7 @@ fn build_command_specs_with(
         OsString::from("--no-report"),
     ];
     let mut test_envs = envs.clone();
-    apply_suite_to_test_spec(&mut test_args, &mut test_envs, suite);
+    apply_suite_to_test_spec(&mut test_args, &mut test_envs, suite, has_property_binary);
     let test_run =
         CommandSpec { program: cargo_program.to_os_string(), args: test_args, envs: test_envs };
     let report = CommandSpec {
@@ -173,6 +210,7 @@ fn build_xtask_command_specs_with(
     cargo_program: &OsStr,
     toolchain: &str,
     suite: CoverageSuite,
+    has_property_binary: bool,
     extra_envs: &[(OsString, OsString)],
 ) -> (CommandSpec, CommandSpec, CommandSpec) {
     let mut envs = vec![(OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(toolchain))];
@@ -199,7 +237,7 @@ fn build_xtask_command_specs_with(
         OsString::from("--no-report"),
     ];
     let mut test_envs = envs.clone();
-    apply_suite_to_test_spec(&mut test_args, &mut test_envs, suite);
+    apply_suite_to_test_spec(&mut test_args, &mut test_envs, suite, has_property_binary);
     let test_run =
         CommandSpec { program: cargo_program.to_os_string(), args: test_args, envs: test_envs };
     let report = CommandSpec {
@@ -301,9 +339,15 @@ fn run_with_cargo(
 ) -> Result<(), String> {
     let config = parse_args(extra_args)?;
     let toolchain = resolve_coverage_toolchain(toolchain_override)?;
+    let ws_has_property_binary = workspace_has_property_test_binary(repo_root)?;
 
-    let (clean_spec, test_spec, report_spec) =
-        build_command_specs_with(cargo_program, toolchain.as_str(), config.suite, extra_envs);
+    let (clean_spec, test_spec, report_spec) = build_command_specs_with(
+        cargo_program,
+        toolchain.as_str(),
+        config.suite,
+        ws_has_property_binary,
+        extra_envs,
+    );
 
     // Clean stale `.profraw` and workspace coverage artifacts so line-number shifts
     // never skew coverage totals.
@@ -329,11 +373,14 @@ fn run_with_cargo(
     let workspace_gate =
         evaluate_gate_for("workspace", ws_floor_name, totals, config.mode, ws_floor, ws_slack);
 
-    let xtask_gate = if repo_root.join("xtask/Cargo.toml").is_file() {
+    let xtask_manifest = repo_root.join("xtask/Cargo.toml");
+    let xtask_gate = if xtask_manifest.is_file() {
+        let xtask_has_property_binary = manifest_declares_property_test_binary(&xtask_manifest)?;
         let (x_clean, x_test, x_report) = build_xtask_command_specs_with(
             cargo_program,
             toolchain.as_str(),
             config.suite,
+            xtask_has_property_binary,
             extra_envs,
         );
         run_command_spec(repo_root, &x_clean)?;
@@ -746,15 +793,23 @@ mod test_support {
     pub(super) fn build_command_specs(
         toolchain: &str,
         suite: CoverageSuite,
+        has_property_binary: bool,
     ) -> (CommandSpec, CommandSpec, CommandSpec) {
-        build_command_specs_with(OsStr::new("cargo"), toolchain, suite, &[])
+        build_command_specs_with(OsStr::new("cargo"), toolchain, suite, has_property_binary, &[])
     }
 
     pub(super) fn build_xtask_command_specs(
         toolchain: &str,
         suite: CoverageSuite,
+        has_property_binary: bool,
     ) -> (CommandSpec, CommandSpec, CommandSpec) {
-        build_xtask_command_specs_with(OsStr::new("cargo"), toolchain, suite, &[])
+        build_xtask_command_specs_with(
+            OsStr::new("cargo"),
+            toolchain,
+            suite,
+            has_property_binary,
+            &[],
+        )
     }
 
     pub(super) fn evaluate_gate(totals: CoverageTotals, mode: CoverageMode) -> Result<(), String> {

@@ -190,6 +190,29 @@ proptest! {
             suite.nextest_filter_expr().is_some(),
             suite != CoverageSuite::Combined
         );
+        prop_assert_eq!(
+            suite.legacy_nextest_filter_expr().is_some(),
+            suite != CoverageSuite::Combined
+        );
+        if suite == CoverageSuite::Fixed {
+            prop_assert_eq!(
+                suite.nextest_filter_expr(),
+                Some("not (binary(=property) | test(/(^|::)proptests::/))")
+            );
+            prop_assert_eq!(
+                suite.legacy_nextest_filter_expr(),
+                Some("not test(/(^|::)proptests::/)")
+            );
+        } else if suite == CoverageSuite::Property {
+            prop_assert_eq!(
+                suite.nextest_filter_expr(),
+                Some("binary(=property) | test(/(^|::)proptests::/)")
+            );
+            prop_assert_eq!(
+                suite.legacy_nextest_filter_expr(),
+                Some("test(/(^|::)proptests::/)")
+            );
+        }
     }
 
     #[test]

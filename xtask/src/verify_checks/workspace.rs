@@ -235,11 +235,19 @@ fn expand_in_tree_path_members(
     }
 }
 
+/// Read and parse a `Cargo.toml` manifest file into a TOML table.
+pub(crate) fn read_manifest_table(manifest_path: &Path) -> Result<toml::Table, String> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+    crate::runner::parse_manifest_table(&raw)
+        .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))
+}
+
 /// Discover workspace member manifests authoritatively from root `Cargo.toml`'s
 /// `[workspace].members` (handling glob patterns and explicit paths), respecting
 /// `[workspace].exclude`, and following eligible in-tree path dependencies that
 /// Cargo automatically includes in the workspace.
-pub(super) fn discover_workspace_member_manifests(
+pub(crate) fn discover_workspace_member_manifests(
     repo_root: &Path,
     root_table: &toml::Table,
 ) -> Result<Vec<PathBuf>, String> {
