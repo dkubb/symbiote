@@ -268,6 +268,8 @@ tasks:
   status: error
   error: \"failed gate\"
   evidence: 'gate exited with 1'
+  qualification_evidence: 'verified on local checkout'
+  gh_pull_request: dkubb/symbiote#132
   git_base_revision: 1111111111111111111111111111111111111111
   git_head_revision: 2222222222222222222222222222222222222222
 ...
@@ -291,55 +293,137 @@ tasks:
         Some("Folded text")
     );
 
-    assert!(matches!(
-        parse_plan_yaml(&PlanYaml::try_new("# empty".to_owned())?),
-        Err(PlanParseError::MissingTasksSection)
-    ));
-    assert!(matches!(
-        parse_plan_yaml(&PlanYaml::try_new(
-            "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depend_on: []\n".to_owned()
-        )?),
-        Err(PlanParseError::UnknownTaskField { .. })
-    ));
-    assert!(matches!(
-        parse_plan_yaml(&PlanYaml::try_new(
-            "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  status: active\n".to_owned()
-        )?),
-        Err(PlanParseError::DuplicateField { .. })
-    ));
-    assert!(matches!(
-        parse_plan_yaml(&PlanYaml::try_new("tasks: []\ntasks: []\n".to_owned())?),
-        Err(PlanParseError::DuplicateTopLevelKey { line: 2, ref key }) if key == "tasks"
-    ));
-    assert!(matches!(
-        parse_plan_yaml(&PlanYaml::try_new("tasks:\ntasks: []\n".to_owned())?),
-        Err(PlanParseError::DuplicateTopLevelKey { line: 2, ref key }) if key == "tasks"
-    ));
-    assert!(matches!(
-        parse_plan_yaml(&PlanYaml::try_new(
-            "tasks:\n- id: T-1\n  title: 'unterminated\n  status: pending\n".to_owned()
-        )?),
-        Err(PlanParseError::YamlSyntax { .. })
-    ));
-    assert!(matches!(
-        parse_plan_yaml(&PlanYaml::try_new(
-            "tasks:\n- id: T-A\n  title: Task A\n  description: |\n      Six-space content\n    depends_on: [MISSING]\n  status: pending\n"
-                .to_owned()
-        )?),
-        Err(PlanParseError::YamlSyntax { line: 6, .. })
-    ));
-    // Malformed nested `git_prerequisites` mapping must not swallow `depends_on`.
-    assert!(matches!(
-        parse_plan_yaml(&PlanYaml::try_new(
-            "tasks:\n- id: T-A\n  title: Build\n  status: error\n- id: T-B\n  title: Publish\n  status: pending\n  git_prerequisites:\n    depends_on: [T-A]\n"
-                .to_owned()
-        )?),
-        Err(PlanParseError::YamlSyntax { line: 9, .. })
-    ));
+    let err_cases = [
+        ("# empty", "missing"),
+        ("tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  depend_on: []\n", "unknown"),
+        ("tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  status: active\n", "dup_field"),
+        ("tasks: []\ntasks: []\n", "dup_top"),
+        ("tasks:\ntasks: []\n", "dup_top"),
+        ("tasks:\n- id: T-1\n  title: 'unterminated\n  status: pending\n", "syntax"),
+        (
+            "tasks:\n- id: T-A\n  title: Task A\n  description: |\n      Six-space content\n    depends_on: [MISSING]\n  status: pending\n",
+            "syntax6",
+        ),
+        (
+            "tasks:\n- id: T-A\n  title: Build\n  status: error\n- id: T-B\n  title: Publish\n  status: pending\n  git_prerequisites:\n    depends_on: [T-A]\n",
+            "syntax9",
+        ),
+    ];
+    for (raw, kind) in err_cases {
+        let err = parse_plan_yaml(&PlanYaml::try_new(raw.to_owned())?);
+        match kind {
+            "missing" => assert!(matches!(err, Err(PlanParseError::MissingTasksSection))),
+            "unknown" => assert!(matches!(err, Err(PlanParseError::UnknownTaskField { .. }))),
+            "dup_field" => assert!(matches!(err, Err(PlanParseError::DuplicateField { .. }))),
+            "dup_top" => assert!(
+                matches!(err, Err(PlanParseError::DuplicateTopLevelKey { line: 2, ref key }) if key == "tasks")
+            ),
+            "syntax" => assert!(matches!(err, Err(PlanParseError::YamlSyntax { .. }))),
+            "syntax6" => assert!(matches!(err, Err(PlanParseError::YamlSyntax { line: 6, .. }))),
+            _ => assert!(matches!(err, Err(PlanParseError::YamlSyntax { line: 9, .. }))),
+        }
+    }
     assert_decision_blocks()?;
     assert_bom_handling()?;
     assert_unicode_separators_and_null_tokens()?;
     assert_wave2_yaml_boundary_cases()?;
+    assert_dag_chart_field_classification()?;
+    Ok(())
+}
+
+fn assert_dag_chart_field_classification() -> TestResult {
+    let valid_audit = parse_plan_yaml(&PlanYaml::try_new(
+        "\
+tasks:
+- id: T-AUDIT
+  title: Audit metadata task
+  status: completed
+  qualification_evidence: |
+    Qualified with full suite
+  gh_pull_request: dkubb/symbiote#42 # trailing comment
+- id: T-NULL
+  title: Null audit metadata task
+  status: pending
+  qualification_evidence: null
+  gh_pull_request: ~
+"
+        .to_owned(),
+    )?)?;
+    assert_eq!(valid_audit.len(), 2);
+
+    for bad_pr in ["owner/repo#0", "owner/repo", "./repo#1", "owner/..#1", "\"owner/repo#1 \""] {
+        let doc = format!(
+            "tasks:\n- id: T-1\n  title: Bad PR\n  status: pending\n  gh_pull_request: {bad_pr}\n"
+        );
+        assert!(matches!(
+            parse_plan_yaml(&PlanYaml::try_new(doc)?),
+            Err(PlanParseError::InvalidFieldValue { line: 5, field: "gh_pull_request", .. })
+        ));
+    }
+
+    for (field, snippet) in [
+        ("baseline_gates", "  baseline_gates: [T-0]\n"),
+        (
+            "functional_checkpoint",
+            "  functional_checkpoint:\n    validation:\n      evidence: ok\n",
+        ),
+        (
+            "edge_decision",
+            "  edge_decision:\n    from: T-0\n    to: T-1\n    outcome: edge\n    evidence: ok\n",
+        ),
+        ("provisional_prerequisite", "  provisional_prerequisite: draft\n"),
+    ] {
+        let doc = format!("tasks:\n- id: T-1\n  title: Task\n  status: pending\n{snippet}");
+        let err = parse_plan_yaml(&PlanYaml::try_new(doc)?);
+        assert!(
+            matches!(
+                err,
+                Err(PlanParseError::UnsupportedTaskField { line: 5, field: actual })
+                    if actual == field
+            ),
+            "expected UnsupportedTaskField for {field}, got {err:?}"
+        );
+    }
+
+    for key in [
+        "baseline",
+        "baseline_links",
+        "conditional_scenarios",
+        "evidence_policy",
+        "instructions",
+        "open_dependency_questions",
+        "presentation_links",
+        "pull_requests",
+        "resolved_dependency_questions",
+        "scope",
+        "status",
+        "status_vocabulary",
+        "title",
+        "working_rules",
+    ] {
+        let before = format!("{key}: value\ntasks: []\n");
+        let after = format!("tasks: []\n{key}: value\n");
+        assert!(matches!(
+            parse_plan_yaml(&PlanYaml::try_new(before)?),
+            Err(PlanParseError::UnsupportedTopLevelKey { line: 1, key: actual }) if actual == key
+        ));
+        assert!(matches!(
+            parse_plan_yaml(&PlanYaml::try_new(after)?),
+            Err(PlanParseError::UnsupportedTopLevelKey { line: 2, key: actual }) if actual == key
+        ));
+    }
+
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new("task: []\n".to_owned())?),
+        Err(PlanParseError::UnknownTopLevelKey { line: 1, ref key }) if key == "task"
+    ));
+    assert!(matches!(
+        parse_plan_yaml(&PlanYaml::try_new(
+            "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_requests: a/b#1\n"
+                .to_owned()
+        )?),
+        Err(PlanParseError::UnknownTaskField { line: 5, ref field }) if field == "gh_pull_requests"
+    ));
     Ok(())
 }
 
@@ -1111,9 +1195,8 @@ fn assert_gate_loop_binding_bodies(
     Ok(())
 }
 
-/// Known flaw: `T-BUG-PLAN-REFUSES-DAG-CHART-FIELDS`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/plan.feature` (`@PLAN-04`, `T-BUG-PLAN-REFUSES-DAG-CHART-FIELDS`).
 #[test]
-#[should_panic(expected = "a field that dag-chart writes stops the plan")]
 fn task_fields_that_dag_chart_writes_are_accepted() {
     let fields = ["qualification_evidence: seen", "gh_pull_request: owner/repo#1"];
     let refused: Vec<String> = fields

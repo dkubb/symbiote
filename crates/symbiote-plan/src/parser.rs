@@ -11,6 +11,7 @@ use crate::domain::{
     TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
 };
 use crate::graph::{TaskGraph, TaskGraphError};
+use crate::proofs::is_valid_gh_pull_request_bytes;
 
 /// Rejection returned when parsing a `dag-chart` [`PlanYaml`] fails syntax, schema, or DAG checks.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -37,6 +38,16 @@ pub enum PlanParseError {
         /// Unrecognized key text.
         key: String,
     },
+    /// Document declared a known `dag-chart` top-level YAML key that `symbiote-plan` does not support.
+    #[error(
+        "unsupported `dag-chart` top-level YAML key `{key}` on line {line}: `symbiote-plan` does not support this key"
+    )]
+    UnsupportedTopLevelKey {
+        /// 1-based line number of the unsupported key.
+        line: usize,
+        /// Known unsupported `dag-chart` top-level key name.
+        key: &'static str,
+    },
     /// Document declared a top-level YAML key more than once.
     #[error("duplicate top-level YAML key `{key}` on line {line}")]
     DuplicateTopLevelKey {
@@ -52,6 +63,16 @@ pub enum PlanParseError {
         line: usize,
         /// Unrecognized field name.
         field: String,
+    },
+    /// A task mapping declared a known `dag-chart` field that `symbiote-plan` does not support.
+    #[error(
+        "unsupported `dag-chart` task field `{field}` on line {line}: `symbiote-plan` does not support this field"
+    )]
+    UnsupportedTaskField {
+        /// 1-based line number of the unsupported field.
+        line: usize,
+        /// Known unsupported `dag-chart` task field name.
+        field: &'static str,
     },
     /// A task mapping declared the same field more than once.
     #[error("duplicate task field `{field}` on line {line}")]
@@ -121,9 +142,13 @@ impl FromStr for TaskGraph {
 /// supports plain, single-quoted (`''`), double-quoted, and block (`|` / `>`)
 /// scalars, inline and block `depends_on` sequences, and auxiliary `dag-chart`
 /// metadata (`decision`, `error`, `evidence`, `evidence_waived`,
-/// `git_base_revision`, `git_head_revision`, and `git_prerequisites`) while
-/// rejecting unknown keys, duplicate fields, missing required fields, malformed
-/// syntax, and task or dependency overflows.
+/// `qualification_evidence`, `gh_pull_request`, `git_base_revision`,
+/// `git_head_revision`, and `git_prerequisites`) while rejecting known
+/// unsupported `dag-chart` top-level keys and task fields (`baseline`,
+/// `baseline_gates`, `functional_checkpoint`, `scope`, `instructions`, and
+/// sibling `dag-chart` declarations) with explicit unsupported-field errors,
+/// and rejecting unknown keys, duplicate fields, missing required fields,
+/// malformed syntax, and task or dependency overflows.
 /// Execution fields are retained on each [`PlanTask`]; auxiliary audit fields
 /// are validated and not carried into `WorkflowNet` execution.
 ///
@@ -230,11 +255,46 @@ fn split_yaml_lines(raw: &str) -> Result<Vec<&str>, PlanParseError> {
     Ok(lines)
 }
 
+enum TopLevelKeyClass {
+    Tasks,
+    Unsupported(&'static str),
+    Unknown,
+}
+
+fn classify_top_level_key(key: &str) -> TopLevelKeyClass {
+    match key {
+        "tasks" => TopLevelKeyClass::Tasks,
+        "baseline" => TopLevelKeyClass::Unsupported("baseline"),
+        "baseline_links" => TopLevelKeyClass::Unsupported("baseline_links"),
+        "conditional_scenarios" => TopLevelKeyClass::Unsupported("conditional_scenarios"),
+        "evidence_policy" => TopLevelKeyClass::Unsupported("evidence_policy"),
+        "instructions" => TopLevelKeyClass::Unsupported("instructions"),
+        "open_dependency_questions" => TopLevelKeyClass::Unsupported("open_dependency_questions"),
+        "presentation_links" => TopLevelKeyClass::Unsupported("presentation_links"),
+        "pull_requests" => TopLevelKeyClass::Unsupported("pull_requests"),
+        "resolved_dependency_questions" => {
+            TopLevelKeyClass::Unsupported("resolved_dependency_questions")
+        }
+        "scope" => TopLevelKeyClass::Unsupported("scope"),
+        "status" => TopLevelKeyClass::Unsupported("status"),
+        "status_vocabulary" => TopLevelKeyClass::Unsupported("status_vocabulary"),
+        "title" => TopLevelKeyClass::Unsupported("title"),
+        "working_rules" => TopLevelKeyClass::Unsupported("working_rules"),
+        _ => TopLevelKeyClass::Unknown,
+    }
+}
+
 fn reject_extra_top_level_key(line: usize, key: &str) -> PlanParseError {
-    if key == "tasks" {
-        PlanParseError::DuplicateTopLevelKey { line, key: key.to_owned() }
-    } else {
-        PlanParseError::UnknownTopLevelKey { line, key: key.to_owned() }
+    match classify_top_level_key(key) {
+        TopLevelKeyClass::Tasks => {
+            PlanParseError::DuplicateTopLevelKey { line, key: key.to_owned() }
+        }
+        TopLevelKeyClass::Unsupported(known) => {
+            PlanParseError::UnsupportedTopLevelKey { line, key: known }
+        }
+        TopLevelKeyClass::Unknown => {
+            PlanParseError::UnknownTopLevelKey { line, key: key.to_owned() }
+        }
     }
 }
 
@@ -265,8 +325,17 @@ fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
     }
 
     let (top_key, top_rest) = split_key_value(first_line, line_no)?;
-    if top_key != "tasks" {
-        return Err(PlanParseError::UnknownTopLevelKey { line: line_no, key: top_key.to_owned() });
+    match classify_top_level_key(top_key) {
+        TopLevelKeyClass::Tasks => {}
+        TopLevelKeyClass::Unsupported(key) => {
+            return Err(PlanParseError::UnsupportedTopLevelKey { line: line_no, key });
+        }
+        TopLevelKeyClass::Unknown => {
+            return Err(PlanParseError::UnknownTopLevelKey {
+                line: line_no,
+                key: top_key.to_owned(),
+            });
+        }
     }
     cursor.advance();
 
@@ -473,7 +542,7 @@ fn parse_single_task(
     list_indent: usize,
 ) -> Result<PlanTask, PlanParseError> {
     let mut builder = RawTaskBuilder::default();
-    let mut seen_fields: BTreeSet<&'static str> = BTreeSet::new();
+    let mut seen_fields: BTreeSet<SupportedTaskField> = BTreeSet::new();
     let mut field_indent: Option<usize> = None;
 
     if let Some((inline_field_indent, first_inline)) =
@@ -551,24 +620,116 @@ fn parse_single_task(
     Ok(task)
 }
 
-fn canonical_field_name(key: &str) -> Option<&'static str> {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OptionalScalarField {
+    Description,
+    GitBranch,
+    GitWorktreePath,
+    Assignee,
+    Error,
+    Evidence,
+    EvidenceWaived,
+    QualificationEvidence,
+    GhPullRequest,
+    GitBaseRevision,
+    GitHeadRevision,
+}
+
+impl OptionalScalarField {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Description => "description",
+            Self::GitBranch => "git_branch",
+            Self::GitWorktreePath => "git_worktree_path",
+            Self::Assignee => "assignee",
+            Self::Error => "error",
+            Self::Evidence => "evidence",
+            Self::EvidenceWaived => "evidence_waived",
+            Self::QualificationEvidence => "qualification_evidence",
+            Self::GhPullRequest => "gh_pull_request",
+            Self::GitBaseRevision => "git_base_revision",
+            Self::GitHeadRevision => "git_head_revision",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SupportedTaskField {
+    Id,
+    Title,
+    Status,
+    DependsOn,
+    Decision,
+    GitPrerequisites,
+    OptionalScalar(OptionalScalarField),
+}
+
+impl SupportedTaskField {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Title => "title",
+            Self::Status => "status",
+            Self::DependsOn => "depends_on",
+            Self::Decision => "decision",
+            Self::GitPrerequisites => "git_prerequisites",
+            Self::OptionalScalar(opt) => opt.as_str(),
+        }
+    }
+}
+
+enum TaskKeyClass {
+    Supported(SupportedTaskField),
+    Unsupported(&'static str),
+    Unknown,
+}
+
+fn classify_task_key(key: &str) -> TaskKeyClass {
     match key {
-        "id" => Some("id"),
-        "title" => Some("title"),
-        "description" => Some("description"),
-        "status" => Some("status"),
-        "depends_on" => Some("depends_on"),
-        "git_branch" => Some("git_branch"),
-        "git_worktree_path" => Some("git_worktree_path"),
-        "assignee" => Some("assignee"),
-        "decision" => Some("decision"),
-        "error" => Some("error"),
-        "evidence" => Some("evidence"),
-        "evidence_waived" => Some("evidence_waived"),
-        "git_base_revision" => Some("git_base_revision"),
-        "git_head_revision" => Some("git_head_revision"),
-        "git_prerequisites" => Some("git_prerequisites"),
-        _ => None,
+        "id" => TaskKeyClass::Supported(SupportedTaskField::Id),
+        "title" => TaskKeyClass::Supported(SupportedTaskField::Title),
+        "description" => TaskKeyClass::Supported(SupportedTaskField::OptionalScalar(
+            OptionalScalarField::Description,
+        )),
+        "status" => TaskKeyClass::Supported(SupportedTaskField::Status),
+        "depends_on" => TaskKeyClass::Supported(SupportedTaskField::DependsOn),
+        "git_branch" => TaskKeyClass::Supported(SupportedTaskField::OptionalScalar(
+            OptionalScalarField::GitBranch,
+        )),
+        "git_worktree_path" => TaskKeyClass::Supported(SupportedTaskField::OptionalScalar(
+            OptionalScalarField::GitWorktreePath,
+        )),
+        "assignee" => TaskKeyClass::Supported(SupportedTaskField::OptionalScalar(
+            OptionalScalarField::Assignee,
+        )),
+        "decision" => TaskKeyClass::Supported(SupportedTaskField::Decision),
+        "error" => {
+            TaskKeyClass::Supported(SupportedTaskField::OptionalScalar(OptionalScalarField::Error))
+        }
+        "evidence" => TaskKeyClass::Supported(SupportedTaskField::OptionalScalar(
+            OptionalScalarField::Evidence,
+        )),
+        "evidence_waived" => TaskKeyClass::Supported(SupportedTaskField::OptionalScalar(
+            OptionalScalarField::EvidenceWaived,
+        )),
+        "qualification_evidence" => TaskKeyClass::Supported(SupportedTaskField::OptionalScalar(
+            OptionalScalarField::QualificationEvidence,
+        )),
+        "gh_pull_request" => TaskKeyClass::Supported(SupportedTaskField::OptionalScalar(
+            OptionalScalarField::GhPullRequest,
+        )),
+        "git_base_revision" => TaskKeyClass::Supported(SupportedTaskField::OptionalScalar(
+            OptionalScalarField::GitBaseRevision,
+        )),
+        "git_head_revision" => TaskKeyClass::Supported(SupportedTaskField::OptionalScalar(
+            OptionalScalarField::GitHeadRevision,
+        )),
+        "git_prerequisites" => TaskKeyClass::Supported(SupportedTaskField::GitPrerequisites),
+        "baseline_gates" => TaskKeyClass::Unsupported("baseline_gates"),
+        "edge_decision" => TaskKeyClass::Unsupported("edge_decision"),
+        "functional_checkpoint" => TaskKeyClass::Unsupported("functional_checkpoint"),
+        "provisional_prerequisite" => TaskKeyClass::Unsupported("provisional_prerequisite"),
+        _ => TaskKeyClass::Unknown,
     }
 }
 
@@ -577,39 +738,46 @@ fn parse_optional_scalar_field(
     line_no: usize,
     raw_val: &str,
     field_indent: usize,
-    field: &'static str,
+    field: OptionalScalarField,
     builder: &mut RawTaskBuilder,
 ) -> Result<(), PlanParseError> {
     let ParsedScalar::String(val) = parse_scalar(cursor, line_no, raw_val, field_indent)? else {
         return Ok(());
     };
+    let field_name = field.as_str();
     let map_err = |err: alloc::string::String| PlanParseError::InvalidFieldValue {
         line: line_no,
-        field,
+        field: field_name,
         detail: err,
     };
     match field {
-        "description" => {
+        OptionalScalarField::Description => {
             builder.description =
                 Some(TaskDescription::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
-        "git_branch" => {
+        OptionalScalarField::GitBranch => {
             builder.git_branch =
                 Some(TaskBranch::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
-        "git_worktree_path" => {
+        OptionalScalarField::GitWorktreePath => {
             builder.git_worktree_path =
                 Some(TaskWorktreePath::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
-        "assignee" => {
+        OptionalScalarField::Assignee => {
             builder.assignee =
                 Some(TaskAssignee::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
-        "error" | "evidence" | "evidence_waived" => {
+        OptionalScalarField::Error
+        | OptionalScalarField::Evidence
+        | OptionalScalarField::EvidenceWaived
+        | OptionalScalarField::QualificationEvidence => {
             let _validated = TaskDescription::try_new(val).map_err(|e| map_err(e.to_string()))?;
         }
-        _ => {
-            validate_git_object_id(&val, line_no, field)?;
+        OptionalScalarField::GhPullRequest => {
+            validate_gh_pull_request(&val, line_no, field_name)?;
+        }
+        OptionalScalarField::GitBaseRevision | OptionalScalarField::GitHeadRevision => {
+            validate_git_object_id(&val, line_no, field_name)?;
         }
     }
     Ok(())
@@ -621,18 +789,30 @@ fn parse_task_field(
     content: &str,
     field_indent: usize,
     builder: &mut RawTaskBuilder,
-    seen_fields: &mut BTreeSet<&'static str>,
+    seen_fields: &mut BTreeSet<SupportedTaskField>,
 ) -> Result<(), PlanParseError> {
     let (raw_key, raw_val) = split_key_value(content, line_no)?;
-    let Some(field) = canonical_field_name(raw_key) else {
-        return Err(PlanParseError::UnknownTaskField { line: line_no, field: raw_key.to_owned() });
+    let field = match classify_task_key(raw_key) {
+        TaskKeyClass::Supported(field) => field,
+        TaskKeyClass::Unsupported(field) => {
+            return Err(PlanParseError::UnsupportedTaskField { line: line_no, field });
+        }
+        TaskKeyClass::Unknown => {
+            return Err(PlanParseError::UnknownTaskField {
+                line: line_no,
+                field: raw_key.to_owned(),
+            });
+        }
     };
     if !seen_fields.insert(field) {
-        return Err(PlanParseError::DuplicateField { line: line_no, field: field.to_owned() });
+        return Err(PlanParseError::DuplicateField {
+            line: line_no,
+            field: field.as_str().to_owned(),
+        });
     }
 
     match field {
-        "id" => {
+        SupportedTaskField::Id => {
             let val = parse_required_scalar(cursor, line_no, raw_val, field_indent, "id")?;
             builder.id =
                 Some(TaskId::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
@@ -641,7 +821,7 @@ fn parse_task_field(
                     detail: err.to_string(),
                 })?);
         }
-        "title" => {
+        SupportedTaskField::Title => {
             let val = parse_required_scalar(cursor, line_no, raw_val, field_indent, "title")?;
             builder.title =
                 Some(TaskTitle::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
@@ -650,7 +830,7 @@ fn parse_task_field(
                     detail: err.to_string(),
                 })?);
         }
-        "status" => {
+        SupportedTaskField::Status => {
             let val = parse_required_scalar(cursor, line_no, raw_val, field_indent, "status")?;
             builder.status = Some(TaskStatus::from_str(&val).map_err(|err| {
                 PlanParseError::InvalidFieldValue {
@@ -660,17 +840,17 @@ fn parse_task_field(
                 }
             })?);
         }
-        "depends_on" => {
+        SupportedTaskField::DependsOn => {
             parse_depends_on_field(cursor, line_no, raw_val, field_indent, builder)?;
         }
-        "decision" => {
+        SupportedTaskField::Decision => {
             parse_decision(cursor, line_no, raw_val, field_indent)?;
         }
-        "git_prerequisites" => {
+        SupportedTaskField::GitPrerequisites => {
             parse_git_prerequisites(cursor, line_no, raw_val, field_indent)?;
         }
-        _ => {
-            parse_optional_scalar_field(cursor, line_no, raw_val, field_indent, field, builder)?;
+        SupportedTaskField::OptionalScalar(opt) => {
+            parse_optional_scalar_field(cursor, line_no, raw_val, field_indent, opt, builder)?;
         }
     }
 
@@ -1589,6 +1769,23 @@ fn parse_flow_depends_sequence<'a: 'b, 'b>(
             }
         }
     }
+}
+
+fn validate_gh_pull_request(
+    value: &str,
+    line_no: usize,
+    field: &'static str,
+) -> Result<(), PlanParseError> {
+    if !is_valid_gh_pull_request_bytes(value.as_bytes()) {
+        return Err(PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field,
+            detail:
+                "must use `owner/repository#number` syntax (at most 256 bytes, positive number)"
+                    .to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_git_object_id(

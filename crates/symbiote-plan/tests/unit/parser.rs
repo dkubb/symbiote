@@ -2055,4 +2055,205 @@ tasks:
             }
         }
     }
+
+    #[test]
+    fn accepts_qualification_evidence_and_gh_pull_request_and_rejects_invalid_values() -> TestResult
+    {
+        let valid = parse_str(
+            "\
+tasks:
+- id: T-1
+  title: Qualified with PR
+  status: completed
+  qualification_evidence: |
+    All checks passed
+  gh_pull_request: owner/repo#1
+- id: T-2
+  title: Uppercase punctuation and long PR number
+  status: pending
+  qualification_evidence: 'verified'
+  gh_pull_request: A.b_1-2/.a#00999999999999999999999999999999999999999 # comment
+- id: T-3
+  title: Two-char slugs and null fields
+  status: pending
+  qualification_evidence: null
+  gh_pull_request: ab/cd#42
+- id: T-4
+  title: Null PR ref
+  status: pending
+  qualification_evidence: ~
+  gh_pull_request: ~
+",
+        )?;
+        assert_eq!(valid.len(), 4);
+
+        // Exact 256-byte `gh_pull_request` succeeds; 257-byte fails closed.
+        let owner_252 = "a".repeat(252);
+        let len_256 = alloc::format!(
+            "tasks:\n- id: T-MAX\n  title: Max PR\n  status: pending\n  gh_pull_request: {owner_252}/b#1\n"
+        );
+        assert_eq!(parse_str(&len_256)?.len(), 1);
+        let owner_253 = "a".repeat(253);
+        let len_257 = alloc::format!(
+            "tasks:\n- id: T-OVER\n  title: Over PR\n  status: pending\n  gh_pull_request: {owner_253}/b#1\n"
+        );
+        assert!(matches!(
+            parse_str(&len_257),
+            Err(PlanParseError::InvalidFieldValue { line: 5, field: "gh_pull_request", .. })
+        ));
+
+        // Invalid `qualification_evidence` (blank or duplicate).
+        assert!(matches!(
+            parse_str(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  qualification_evidence: '   '\n"
+            ),
+            Err(PlanParseError::InvalidFieldValue { line: 5, field: "qualification_evidence", .. })
+        ));
+        assert!(matches!(
+            parse_str(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  qualification_evidence: a\n  qualification_evidence: b\n"
+            ),
+            Err(PlanParseError::DuplicateField { line: 6, ref field })
+                if field == "qualification_evidence"
+        ));
+
+        // Invalid `gh_pull_request` values and duplicates.
+        for bad in [
+            "''",
+            "a/b#0",
+            "a/b#00",
+            "a/b#",
+            "a/b#-1",
+            "\"a/b#1 \"",
+            "\" a/b#1\"",
+            "./b#1",
+            "../b#1",
+            "a/.#1",
+            "a/..#1",
+            "/b#1",
+            "a/#1",
+            "a//b#1",
+            "a/b#1#2",
+            "a/b#1a",
+            "a/b",
+            "ab#1",
+            "a@b/c#1",
+            "a/b@c#1",
+            "a~b/c#1",
+        ] {
+            let raw = alloc::format!(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: {bad}\n"
+            );
+            assert!(
+                matches!(
+                    parse_str(&raw),
+                    Err(PlanParseError::InvalidFieldValue {
+                        line: 5,
+                        field: "gh_pull_request",
+                        ..
+                    })
+                ),
+                "expected InvalidFieldValue for gh_pull_request={bad}"
+            );
+        }
+        assert!(matches!(
+            parse_str(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: a/b#1\n  gh_pull_request: a/b#2\n"
+            ),
+            Err(PlanParseError::DuplicateField { line: 6, ref field }) if field == "gh_pull_request"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_known_unsupported_dag_chart_task_fields_and_top_level_keys() {
+        for field in
+            ["baseline_gates", "edge_decision", "functional_checkpoint", "provisional_prerequisite"]
+        {
+            let raw = alloc::format!(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  {field}: []\n"
+            );
+            let err = parse_str(&raw);
+            assert!(
+                matches!(
+                    err,
+                    Err(PlanParseError::UnsupportedTaskField { line: 5, field: actual })
+                        if actual == field
+                ),
+                "expected UnsupportedTaskField for {field}, got {err:?}"
+            );
+            if let Err(e) = err {
+                let msg = e.to_string();
+                assert!(msg.contains(field) && msg.contains("does not support"));
+            }
+        }
+
+        for key in [
+            "baseline",
+            "baseline_links",
+            "conditional_scenarios",
+            "evidence_policy",
+            "instructions",
+            "open_dependency_questions",
+            "presentation_links",
+            "pull_requests",
+            "resolved_dependency_questions",
+            "scope",
+            "status",
+            "status_vocabulary",
+            "title",
+            "working_rules",
+        ] {
+            for (raw, expected_line) in [
+                (alloc::format!("{key}: x\ntasks: []\n"), 1),
+                (alloc::format!("tasks:\n{key}: x\n"), 2),
+                (alloc::format!("tasks: []\n{key}: x\n"), 2),
+            ] {
+                let err = parse_str(&raw);
+                assert!(
+                    matches!(
+                        err,
+                        Err(PlanParseError::UnsupportedTopLevelKey { line, key: actual })
+                            if line == expected_line && actual == key
+                    ),
+                    "expected UnsupportedTopLevelKey for {key} on line {expected_line}, got {err:?}"
+                );
+                if let Err(e) = err {
+                    let msg = e.to_string();
+                    assert!(msg.contains(key) && msg.contains("does not support"));
+                }
+            }
+        }
+
+        // Duplicate detection covers every supported task field arm of `SupportedTaskField::as_str`.
+        for (first, second, expected_field) in [
+            ("id: T-1", "id: T-2", "id"),
+            ("title: A", "title: B", "title"),
+            ("description: A", "description: B", "description"),
+            ("status: pending", "status: active", "status"),
+            ("depends_on: []", "depends_on: []", "depends_on"),
+            ("git_branch: a", "git_branch: b", "git_branch"),
+            ("git_worktree_path: a", "git_worktree_path: b", "git_worktree_path"),
+            ("assignee: a", "assignee: b", "assignee"),
+            ("decision: {}", "decision: {}", "decision"),
+            ("error: a", "error: b", "error"),
+            ("evidence: a", "evidence: b", "evidence"),
+            ("evidence_waived: a", "evidence_waived: b", "evidence_waived"),
+            ("qualification_evidence: a", "qualification_evidence: b", "qualification_evidence"),
+            ("gh_pull_request: a/b#1", "gh_pull_request: a/b#2", "gh_pull_request"),
+            ("git_base_revision: null", "git_base_revision: null", "git_base_revision"),
+            ("git_head_revision: null", "git_head_revision: null", "git_head_revision"),
+            ("git_prerequisites: []", "git_prerequisites: []", "git_prerequisites"),
+        ] {
+            let raw = alloc::format!("tasks:\n- {first}\n  {second}\n");
+            assert!(
+                matches!(
+                    parse_str(&raw),
+                    Err(PlanParseError::DuplicateField { line: 3, ref field })
+                        if field == expected_field
+                ),
+                "expected DuplicateField for {expected_field}"
+            );
+        }
+    }
 }

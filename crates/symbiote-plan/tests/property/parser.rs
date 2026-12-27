@@ -726,4 +726,157 @@ mod parse_plan_yaml {
             prop_assert!(is_too_many_gp);
         }
     }
+
+    proptest! {
+        #[test]
+        fn qualification_evidence_gh_pull_request_and_unsupported_fields_are_enforced(
+            owner in "[A-Za-z0-9._-]{1,16}",
+            repo in "[A-Za-z0-9._-]{1,16}",
+            number in "[0-9]{1,12}",
+            leading_zeros in 0usize..=3,
+            qual in "[A-Za-z0-9 _.-]{1,24}",
+        ) {
+            let valid_slug = |s: &str| !matches!(s, "" | "." | "..");
+            let valid_pr = valid_slug(&owner)
+                && valid_slug(&repo)
+                && number.bytes().any(|b| b != b'0');
+            let pr_ref = alloc::format!("{owner}/{repo}#{}{number}", "0".repeat(leading_zeros));
+            let pr_yaml = alloc::format!(
+                "tasks:\n- id: T-PR\n  title: PR task\n  status: pending\n  gh_pull_request: '{pr_ref}'\n"
+            );
+            let parsed_pr = parse_str(&pr_yaml);
+            prop_assert_eq!(parsed_pr.is_ok(), valid_pr);
+            if !valid_pr {
+                let is_invalid = matches!(
+                    parsed_pr,
+                    Err(PlanParseError::InvalidFieldValue { line: 5, field: "gh_pull_request", .. })
+                );
+                prop_assert!(is_invalid);
+            }
+
+            let qual_yaml = alloc::format!(
+                "tasks:\n- id: T-Q\n  title: Qual task\n  status: completed\n  qualification_evidence: '{qual}'\n"
+            );
+            let parsed_qual = parse_str(&qual_yaml);
+            prop_assert_eq!(parsed_qual.is_ok(), !qual.trim_ascii().is_empty());
+
+            // Boundary cases for `gh_pull_request`, `qualification_evidence`, nulls, and duplicates.
+            prop_assert!(parse_str(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  qualification_evidence: null\n  gh_pull_request: ~\n"
+            ).is_ok());
+            prop_assert!(parse_str(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: .a/ab#1\n"
+            ).is_ok());
+            let owner_252 = "a".repeat(252);
+            let max_pr_doc = alloc::format!(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: {owner_252}/b#1\n"
+            );
+            prop_assert!(parse_str(&max_pr_doc).is_ok());
+            let owner_253 = "a".repeat(253);
+            let over_pr_doc = alloc::format!(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: {owner_253}/b#1\n"
+            );
+            let is_over_pr = matches!(
+                parse_str(&over_pr_doc),
+                Err(PlanParseError::InvalidFieldValue { field: "gh_pull_request", .. })
+            );
+            prop_assert!(is_over_pr);
+            for bad_pr in [
+                "''", "a/b#0", "a/b#", "a/b#-1", "\"a/b#1 \"", "./b#1", "../b#1", "a/.#1",
+                "a/..#1", "/b#1", "a/#1", "a//b#1", "a/b#1#2", "a/b#1a", "a/b", "ab#1",
+                "a@b/c#1", "a/b@c#1", "a~b/c#1",
+            ] {
+                let raw = alloc::format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: {bad_pr}\n"
+                );
+                let is_bad_pr = matches!(
+                    parse_str(&raw),
+                    Err(PlanParseError::InvalidFieldValue { field: "gh_pull_request", .. })
+                );
+                prop_assert!(is_bad_pr);
+            }
+            for (first, second, expected) in [
+                ("id: T-1", "id: T-2", "id"),
+                ("title: A", "title: B", "title"),
+                ("description: A", "description: B", "description"),
+                ("status: pending", "status: active", "status"),
+                ("depends_on: []", "depends_on: []", "depends_on"),
+                ("git_branch: a", "git_branch: b", "git_branch"),
+                ("git_worktree_path: a", "git_worktree_path: b", "git_worktree_path"),
+                ("assignee: a", "assignee: b", "assignee"),
+                ("decision: {}", "decision: {}", "decision"),
+                ("error: a", "error: b", "error"),
+                ("evidence: a", "evidence: b", "evidence"),
+                ("evidence_waived: a", "evidence_waived: b", "evidence_waived"),
+                ("qualification_evidence: a", "qualification_evidence: b", "qualification_evidence"),
+                ("gh_pull_request: a/b#1", "gh_pull_request: a/b#2", "gh_pull_request"),
+                ("git_base_revision: null", "git_base_revision: null", "git_base_revision"),
+                ("git_head_revision: null", "git_head_revision: null", "git_head_revision"),
+                ("git_prerequisites: []", "git_prerequisites: []", "git_prerequisites"),
+            ] {
+                let raw = alloc::format!("tasks:\n- {first}\n  {second}\n");
+                let is_dup = matches!(
+                    parse_str(&raw),
+                    Err(PlanParseError::DuplicateField { ref field, .. }) if field == expected
+                );
+                prop_assert!(is_dup);
+            }
+            for field in [
+                "baseline_gates",
+                "edge_decision",
+                "functional_checkpoint",
+                "provisional_prerequisite",
+            ] {
+                let raw = alloc::format!(
+                    "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  {field}: []\n"
+                );
+                let err = parse_str(&raw);
+                let is_unsup_task = matches!(
+                    err,
+                    Err(PlanParseError::UnsupportedTaskField { line: 5, field: actual })
+                        if actual == field
+                );
+                prop_assert!(is_unsup_task);
+                if let Err(e) = err {
+                    prop_assert!(e.to_string().contains(field));
+                }
+            }
+            for key in [
+                "baseline",
+                "baseline_links",
+                "conditional_scenarios",
+                "evidence_policy",
+                "instructions",
+                "open_dependency_questions",
+                "presentation_links",
+                "pull_requests",
+                "resolved_dependency_questions",
+                "scope",
+                "status",
+                "status_vocabulary",
+                "title",
+                "working_rules",
+            ] {
+                let before = alloc::format!("{key}: x\ntasks: []\n");
+                let after = alloc::format!("tasks: []\n{key}: x\n");
+                let err_before = parse_str(&before);
+                let err_after = parse_str(&after);
+                let is_unsup_before = matches!(
+                    err_before,
+                    Err(PlanParseError::UnsupportedTopLevelKey { line: 1, key: actual })
+                        if actual == key
+                );
+                let is_unsup_after = matches!(
+                    err_after,
+                    Err(PlanParseError::UnsupportedTopLevelKey { line: 2, key: actual })
+                        if actual == key
+                );
+                prop_assert!(is_unsup_before);
+                prop_assert!(is_unsup_after);
+                if let Err(e) = err_before {
+                    prop_assert!(e.to_string().contains(key));
+                }
+            }
+        }
+    }
 }

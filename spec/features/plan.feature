@@ -32,11 +32,12 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
 
     @PLAN-04
     Scenario: Plan YAML parsing parses valid dag-chart YAML and fails closed on invalid input
-      Given valid YAML parsed from PlanYaml or string input containing an optional single leading UTF-8 BOM, plain, single-quoted, double-quoted (including escaped C0, DEL, C1, and Unicode line separators in TaskDescription), next-line indented scalars and flow sequences, literal and folded block scalars with explicit indentation indicators, optional null tokens, trailing-comma and multi-line inline "depends_on", "decision", "error", "evidence", 40-hex SHA-1 and 64-hex SHA-256 Git revisions, and "git_prerequisites"
-      And invalid YAML missing "tasks" or containing duplicate top-level "tasks" keys, raw Unicode line separators, null required fields, unknown fields, duplicate fields, malformed nested decision or prerequisite blocks, or syntax errors
+      Given valid YAML parsed from PlanYaml or string input containing an optional single leading UTF-8 BOM, plain, single-quoted, double-quoted (including escaped C0, DEL, C1, and Unicode line separators in TaskDescription), next-line indented scalars and flow sequences, literal and folded block scalars with explicit indentation indicators, optional null tokens, trailing-comma and multi-line inline "depends_on", "decision", "error", "evidence", "evidence_waived", "qualification_evidence", "gh_pull_request" (bounded "owner/repository#number" with a positive decimal number), 40-hex SHA-1 and 64-hex SHA-256 Git revisions, and "git_prerequisites"
+      And invalid YAML missing "tasks" or containing duplicate top-level "tasks" keys, known unsupported dag-chart top-level keys (such as "baseline", "scope", "instructions", "working_rules", "evidence_policy", "title", "status", "status_vocabulary", "pull_requests", "conditional_scenarios", "open_dependency_questions", "resolved_dependency_questions", "presentation_links", or "baseline_links"), known unsupported dag-chart task fields (such as "baseline_gates", "functional_checkpoint", "edge_decision", or "provisional_prerequisite"), raw Unicode line separators, null required fields, invalid "gh_pull_request" references, unknown keys or fields, duplicate fields, malformed nested decision or prerequisite blocks, or syntax errors
       When plan YAML parsing runs on each document
       Then valid YAML produces a topologically ordered TaskGraph preserving all PlanTask execution fields while mapping optional YAML null tokens to absence and validating auxiliary dag-chart metadata
-      And every malformed or unknown-field YAML document fails closed with a plan parse error
+      And every known unsupported dag-chart key or task field fails closed with an explicit unsupported-field plan parse error naming the key or field
+      And every malformed, invalid-value, or unknown-field YAML document fails closed with a plan parse error
 
   Rule: CompiledPlan produces a conflict-resolved WorkflowNet and complete TaskBinding catalog
 
