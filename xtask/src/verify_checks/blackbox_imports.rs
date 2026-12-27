@@ -479,13 +479,17 @@ fn collect_private_lib_root_items(pkg_dir: &Path) -> Result<BTreeSet<String>, St
 }
 
 #[cfg(test)]
-pub(super) fn find_whitebox_import(
-    source: &str,
-    crate_ident: &str,
-    private_lib_items: &BTreeSet<String>,
-) -> Result<Option<WhiteBoxImportViolation>, String> {
-    let ctx = ImportCheckCtx { crate_ident, private_lib_items };
-    find_whitebox_import_in_source(source, &ctx)
+pub(super) mod test_support {
+    use super::*;
+
+    pub(in crate::verify_checks) fn find_whitebox_import(
+        source: &str,
+        crate_ident: &str,
+        private_lib_items: &BTreeSet<String>,
+    ) -> Result<Option<WhiteBoxImportViolation>, String> {
+        let ctx = ImportCheckCtx { crate_ident, private_lib_items };
+        find_whitebox_import_in_source(source, &ctx)
+    }
 }
 
 fn find_whitebox_import_in_source(

@@ -33,9 +33,10 @@ pub(crate) use architecture::{check_architecture_doc_parity, check_crate_tier_de
 use architecture::{check_architecture_doc_parity_with, check_crate_tier_dependencies_with};
 pub(crate) use blackbox_imports::check_blackbox_unit_prop_imports;
 #[cfg(test)]
+use blackbox_imports::test_support::find_whitebox_import;
+#[cfg(test)]
 use blackbox_imports::{
     BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST, check_blackbox_unit_prop_imports_with,
-    find_whitebox_import,
 };
 #[cfg(test)]
 use cfg_resolver::{CfgExpr, Satisfiability, parse_cfg_expr_tokens};
