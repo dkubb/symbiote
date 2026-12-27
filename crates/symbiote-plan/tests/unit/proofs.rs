@@ -70,6 +70,8 @@ mod plan_topology {
             (4, 3, 2, 1, 1, 3),
             (4, 2, 2, 1, 2, 2),
             (4, 3, 1, 2, 3, 1),
+            (5, 2, 3, 1, 1, 1),
+            (5, 4, 2, 2, 2, 1),
             // Exceeding simple-DAG maximum `tasks * (tasks - 1) / 2`.
             (3, 4, 1, 1, 2, 2),
             (4, 7, 1, 1, 3, 3),
@@ -317,6 +319,52 @@ mod compiled_budget {
             let max_chain = CompiledBudget::try_new(1024, 1023, 0, 0);
             assert_eq!(max_chain.map(CompiledBudget::worst_case_clean_ticks), Ok(4_093));
             assert_eq!(MAX_COMPILED_PLAN_TICKS, 4_097);
+        }
+
+        #[test]
+        fn covers_topology_inconsistent_clauses_degree_caps_and_topological_range_edges() {
+            // tasks == 0 invalid clauses
+            for (tasks, edges, roots, leaves, max_in, max_out) in [
+                (0, 1, 0, 0, 0, 0),
+                (0, 0, 1, 0, 0, 0),
+                (0, 0, 0, 1, 0, 0),
+                (0, 0, 0, 0, 1, 0),
+                (0, 0, 0, 0, 0, 1),
+                // edges == 0 invalid clauses
+                (2, 0, 1, 2, 0, 0),
+                (2, 0, 2, 1, 0, 0),
+                (2, 0, 2, 2, 1, 0),
+                (2, 0, 2, 2, 0, 1),
+                // edges > 0 degree/edge-bound clauses
+                (3, 2, 1, 1, 3, 1),
+                (4, 1, 1, 1, 2, 1),
+                (3, 2, 1, 1, 1, 3),
+                (4, 1, 1, 1, 1, 2),
+                (4, 2, 1, 1, 1, 1),
+                (4, 3, 1, 2, 2, 1),
+                (4, 3, 2, 1, 1, 2),
+                (4, 3, 1, 1, 2, 3),
+                (4, 3, 1, 1, 3, 2),
+            ] {
+                assert!(
+                    PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out).is_err()
+                );
+            }
+            // compiled_net_budget rejects max_in_degree > 64 and max_out_degree > 64
+            let high_in = PlanTopology::try_new(66, 65, 65, 1, 65, 1);
+            assert!(high_in.is_ok());
+            if let Ok(topo) = high_in {
+                assert_eq!(compiled_net_budget(topo), None);
+            }
+            let high_out = PlanTopology::try_new(66, 65, 1, 65, 1, 65);
+            assert!(high_out.is_ok());
+            if let Ok(topo) = high_out {
+                assert_eq!(compiled_net_budget(topo), None);
+            }
+            // is_topologically_ordered out-of-range indices and left-half failure
+            assert!(!is_topologically_ordered(&[0, 1], &[(2, 1)]));
+            assert!(!is_topologically_ordered(&[0, 1], &[(0, 2)]));
+            assert!(!is_topologically_ordered(&[1, 0, 2], &[(0, 1), (1, 2)]));
         }
     }
 

@@ -491,16 +491,66 @@ mod model_serde {
             }
             prop_assert_eq!(crate::proofs::gate_capability_raw(idx).is_some(), idx < PETRI_MAX_TRANSITIONS);
             prop_assert_eq!(crate::proofs::gate_pass_capability_raw(idx).is_some(), idx < PETRI_MAX_TRANSITIONS);
-            if let (Some(tag), Ok(att)) = (
+            prop_assert_eq!(crate::proofs::gate_capability_raw(PETRI_MAX_TRANSITIONS), None);
+            prop_assert_eq!(crate::proofs::gate_pass_capability_raw(PETRI_MAX_TRANSITIONS), None);
+            if let (Some(tag), Ok(att), Ok(final_att)) = (
                 symbiote_petri::GuardTag::try_from_u16(tag_raw),
                 crate::domain::TaskAttempt::try_new(
                     crate::domain::TaskTryNumber::FIRST,
                     crate::domain::MaxTaskTries::DEFAULT,
                 ),
+                crate::domain::TaskAttempt::try_new(
+                    crate::domain::TaskTryNumber::FIRST,
+                    crate::domain::MaxTaskTries::ONE,
+                ),
             ) {
                 let _ = crate::proofs::classify_work_transition_outcome(tag);
                 let _ = crate::proofs::classify_gate_transition_outcome(att, tag);
+                let _ = crate::proofs::classify_gate_transition_outcome(final_att, tag);
+                if let Some(fail_tag) = symbiote_petri::GuardTag::try_from_u16(crate::proofs::PLAN_GATE_FAIL_GUARD_RAW) {
+                    prop_assert_eq!(
+                        crate::proofs::classify_gate_transition_outcome(final_att, fail_tag),
+                        crate::proofs::GateRouteDecision::HaltExhausted
+                    );
+                }
             }
+            for (t, e, r, l, mi, mo) in [
+                (0, 1, 0, 0, 0, 0),
+                (0, 0, 1, 0, 0, 0),
+                (0, 0, 0, 1, 0, 0),
+                (0, 0, 0, 0, 1, 0),
+                (0, 0, 0, 0, 0, 1),
+                (2, 0, 1, 2, 0, 0),
+                (2, 0, 2, 1, 0, 0),
+                (2, 0, 2, 2, 1, 0),
+                (2, 0, 2, 2, 0, 1),
+                (3, 2, 1, 1, 0, 1),
+                (3, 2, 1, 1, 3, 1),
+                (4, 1, 1, 1, 2, 1),
+                (3, 2, 1, 1, 1, 3),
+                (4, 1, 1, 1, 1, 2),
+                (4, 2, 1, 1, 1, 1),
+                (4, 3, 1, 2, 2, 1),
+                (4, 3, 2, 1, 1, 2),
+                (4, 3, 1, 1, 2, 3),
+                (4, 3, 1, 1, 3, 2),
+                (5, 2, 3, 1, 1, 1),
+                (5, 4, 2, 2, 2, 1),
+            ] {
+                prop_assert!(PlanTopology::try_new(t, e, r, l, mi, mo).is_err());
+            }
+            if let Ok(high_in) = PlanTopology::try_new(66, 65, 65, 1, 65, 1) {
+                prop_assert_eq!(compiled_net_budget(high_in), None);
+            }
+            if let Ok(high_out) = PlanTopology::try_new(66, 65, 1, 65, 1, 65) {
+                prop_assert_eq!(compiled_net_budget(high_out), None);
+            }
+            prop_assert!(!crate::is_topologically_ordered(&[0, 1], &[(2, 1)]));
+            prop_assert!(!crate::is_topologically_ordered(&[0, 1], &[(0, 2)]));
+            prop_assert!(!crate::is_topologically_ordered(&[1, 0, 2], &[(0, 1), (1, 2)]));
+            prop_assert!(crate::net_size::GateLoopNetSize::try_new(10, 0, 65, 1, crate::domain::MaxTaskTries::ONE).is_err());
+            prop_assert!(crate::net_size::GateLoopNetSize::try_new(10, 0, 1, 65, crate::domain::MaxTaskTries::ONE).is_err());
+            prop_assert!(crate::net_size::GateLoopNetSize::try_new(100, 900, 1, 1, crate::domain::MaxTaskTries::ONE).is_err());
             let bad_topo = alloc::format!(
                 "{{\"tasks\":0,\"edges\":{},\"roots\":0,\"leaves\":0,\"max_in_degree\":0,\"max_out_degree\":0}}",
                 edges.max(1)

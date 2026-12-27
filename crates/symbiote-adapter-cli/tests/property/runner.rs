@@ -395,6 +395,42 @@ mod confirmed_termination {
                         ConfirmedTermination::from_threaded_worker_exit(crate::runner::RunStopped::for_test())
                     }
                     TerminationProofBasis::OutputReaped => {
+                        let full = ConfirmedTermination::from_output_reaped(
+                            ContainmentTier::FullContainment,
+                        );
+                        prop_assert_eq!(full.escape_status(), SessionEscapeStatus::Contained);
+                        prop_assert_eq!(
+                            crate::runner::CliTimeoutSecs::saturating_from_u16(0).as_u16(),
+                            1
+                        );
+                        prop_assert_eq!(
+                            crate::runner::CliTimeoutSecs::saturating_from_u16(3_601).as_u16(),
+                            3_600
+                        );
+                        prop_assert_eq!(
+                            crate::run_verdict::StoppedRun::<u8, u8>::Failed(1).verdict(false),
+                            crate::run_verdict::RunVerdict::StoppedFor(1)
+                        );
+                        prop_assert_eq!(
+                            crate::run_verdict::StoppedRun::<u8, u8>::Failed(1).verdict(true),
+                            crate::run_verdict::RunVerdict::StoppedFor(1)
+                        );
+                        prop_assert_eq!(
+                            crate::run_verdict::StoppedRun::<u8, u8>::Finished(1).verdict(false),
+                            crate::run_verdict::RunVerdict::Result(1)
+                        );
+                        prop_assert_eq!(
+                            crate::run_verdict::StoppedRun::<u8, u8>::Finished(1).verdict(true),
+                            crate::run_verdict::RunVerdict::TimedOut
+                        );
+                        prop_assert_eq!(
+                            crate::run_verdict::StoppedRun::<u8, u8>::Cancelled(1).verdict(false),
+                            crate::run_verdict::RunVerdict::StoppedFor(1)
+                        );
+                        prop_assert_eq!(
+                            crate::run_verdict::StoppedRun::<u8, u8>::Cancelled(1).verdict(true),
+                            crate::run_verdict::RunVerdict::TimedOut
+                        );
                         ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly)
                     }
                 };

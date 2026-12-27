@@ -927,10 +927,15 @@ mod full_cgroup_contracts {
             prop_assert!(CgroupV2Root::try_new("").is_err());
             prop_assert!(CgroupV2Root::try_new("/sys/../etc").is_err());
             prop_assert!(CgroupV2Root::try_new("relative/path").is_err());
+            prop_assert!(CgroupLeafName::try_new("Leaf-A_01.scope").is_ok());
             prop_assert!(CgroupLeafName::try_new("").is_err());
             prop_assert!(CgroupLeafName::try_new(".").is_err());
             prop_assert!(CgroupLeafName::try_new("..").is_err());
             prop_assert!(CgroupLeafName::try_new("bad/leaf").is_err());
+            let bad_brace = "a{b";
+            prop_assert!(CgroupLeafName::try_new(bad_brace).is_err());
+            prop_assert!(CgroupLeafName::try_new("a[b").is_err());
+            prop_assert!(CgroupLeafName::try_new("a@b").is_err());
 
             let root_res = CgroupV2Root::try_from("/sys/fs/cgroup/symbiote");
             let leaf_res = CgroupLeafName::try_from(format!("leaf-{leaf_seg}").as_str());

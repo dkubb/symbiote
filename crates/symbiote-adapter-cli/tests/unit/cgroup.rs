@@ -389,7 +389,8 @@ mod cgroup_leaf_name {
                 );
             }
 
-            for invalid in ["", ".", "..", "nested/leaf", "bad name", "a:b"] {
+            assert!(CgroupLeafName::try_new("Leaf-A_01.scope").is_ok());
+            for invalid in ["", ".", "..", "nested/leaf", "bad name", "a:b", "a{b", "a[b", "a@b"] {
                 let res = CgroupLeafName::try_new(invalid);
                 assert!(res.is_err(), "expected invalid leaf `{invalid}`");
                 if let Err(err) = res {

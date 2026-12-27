@@ -6,7 +6,7 @@ use super::{
 
 proptest! {
     #[test]
-    fn producer_id_round_trips_nonzero_u16(raw in 0u16..=u16::MAX) {
+    fn producer_id_round_trips_nonzero_u16(raw in prop_oneof![Just(0u16), 1u16..=u16::MAX]) {
         let expected = raw >= 1;
         let parsed = ProducerId::try_from_u16(raw);
         prop_assert_eq!(parsed.is_some(), expected);
@@ -23,7 +23,8 @@ proptest! {
     #[test]
     fn local_seq_round_trips_positive_i64_range(
         raw in prop_oneof![
-            0u64..=1024,
+            Just(0u64),
+            1u64..=1024,
             9_223_372_036_854_775_800u64..=9_223_372_036_854_775_815u64,
         ]
     ) {
@@ -64,13 +65,31 @@ proptest! {
     #[test]
     fn event_id_diagnostic_timestamp_and_proposal_preserve_fields(
         producer in 1u16..=64,
+        other_producer in 1u16..=64,
         seq in 1u64..=1024,
+        other_seq in 1u64..=1024,
         nanos in any::<u64>(),
         payload in any::<u32>(),
     ) {
         let built = EventId::try_new(producer, seq);
-        prop_assert!(built.is_ok());
-        if let Ok(id) = built {
+        let other = EventId::try_new(other_producer, other_seq);
+        prop_assert!(built.is_ok() && other.is_ok());
+        if let (Ok(id), Ok(other_id)) = (built, other) {
+            prop_assert_eq!(id.same_producer(other_id), producer == other_producer);
+            prop_assert_eq!(
+                id.precedes_same_producer(other_id),
+                producer == other_producer && seq < other_seq
+            );
+            if let Ok(same_next) = EventId::try_new(producer, seq + 1) {
+                prop_assert!(id.same_producer(same_next));
+                prop_assert!(id.precedes_same_producer(same_next));
+                prop_assert!(!same_next.precedes_same_producer(id));
+            }
+            let diff_producer = if producer == 1 { 2 } else { 1 };
+            if let Ok(diff_id) = EventId::try_new(diff_producer, seq + 1) {
+                prop_assert!(!id.same_producer(diff_id));
+                prop_assert!(!id.precedes_same_producer(diff_id));
+            }
             let formatted = id.to_string();
             prop_assert_eq!(formatted, format!("{producer}:{seq}"));
             let ts = DiagnosticTimestamp::new(nanos);

@@ -995,6 +995,14 @@ mod context_id_and_item_bytes {
 
             let empty_default: Context<u8> = Context::default();
             prop_assert_eq!(empty_default, Context::empty());
+            prop_assert_eq!(ContextId::try_from_u64(0), None);
+            prop_assert_eq!(BoundedStaticStr::empty().as_str(), "");
+            prop_assert_eq!(common_prefix_len::<u8>(&[]), 0);
+            prop_assert_eq!(crate::checked_total_payload_bytes(&[]), Ok(0));
+            prop_assert_eq!(
+                crate::checked_total_payload_bytes(&[MAX_CONTEXT_TOTAL_BYTES, 1]),
+                Err(ContextError::ByteLimitExceeded)
+            );
             if let Some(static_label) = BoundedStaticStr::try_new("symbiote") {
                 let from_static = Context::from_static_str(static_label);
                 prop_assert_eq!(from_static.items(), &[String::from("symbiote")]);
@@ -1177,6 +1185,44 @@ mod effective_input_and_bounds {
                     intern_once(&mut exhausted_store, ctx, false),
                     Ok(Err(ContextError::LimitExceeded))
                 );
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1))]
+
+        #[test]
+        fn bounded_static_str_rejects_oversized_literal(extra in 1usize..=4usize) {
+            let oversized: &'static str = alloc::boxed::Box::leak(
+                "x".repeat(MAX_CONTEXT_TOTAL_BYTES + extra).into_boxed_str(),
+            );
+            prop_assert_eq!(BoundedStaticStr::try_new(oversized), None);
+
+            // Cover all join_with_size_fn paths on a single PropSyntheticBytes monomorphization.
+            let half_a = Context::try_new(vec![PropSyntheticBytes(MAX_CONTEXT_TOTAL_BYTES / 2 + 1)]);
+            let half_b = Context::try_new(vec![PropSyntheticBytes(MAX_CONTEXT_TOTAL_BYTES / 2 + 2)]);
+            let full_a = Context::try_new(vec![PropSyntheticBytes(4); MAX_CONTEXT_ITEMS]);
+            let full_b = Context::try_new(vec![PropSyntheticBytes(5); MAX_CONTEXT_ITEMS]);
+            let small_a = Context::try_new(vec![PropSyntheticBytes(4), PropSyntheticBytes(6)]);
+            let small_b = Context::try_new(vec![PropSyntheticBytes(4), PropSyntheticBytes(7)]);
+            prop_assert_eq!(Context::<PropSyntheticBytes>::join(&[]), Err(ContextError::EmptyJoin));
+            if let (Ok(full_a), Ok(full_b)) = (full_a, full_b) {
+                prop_assert_eq!(
+                    Context::join(&[&full_a, &full_b]),
+                    Err(ContextError::LimitExceeded)
+                );
+            }
+            if let (Ok(half_a), Ok(half_b)) = (half_a, half_b) {
+                prop_assert_eq!(
+                    Context::join(&[&half_a, &half_b]),
+                    Err(ContextError::ByteLimitExceeded)
+                );
+                prop_assert_eq!(Context::join(&[&half_a]).map(|c| c.len()), Ok(1));
+                prop_assert_eq!(Context::join(&[&half_a, &half_a]).map(|c| c.len()), Ok(1));
+            }
+            if let (Ok(small_a), Ok(small_b)) = (small_a, small_b) {
+                prop_assert_eq!(Context::join(&[&small_a, &small_b]).map(|c| c.len()), Ok(3));
             }
         }
     }

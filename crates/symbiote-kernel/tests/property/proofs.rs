@@ -649,6 +649,126 @@ mod continuation_arena_props {
             for &(rev, _, orig) in &slots {
                 prop_assert_eq!(arena.get_by_revision(rev), Some(&(orig + delta)));
             }
+            prop_assert_eq!(arena.other_nets(ScopeWorkflowOwner::Active).len(), slots.len());
+            if let Some(&(_, first_slot, _)) = slots.first() {
+                prop_assert_eq!(
+                    arena.other_nets(ScopeWorkflowOwner::Continuation(first_slot)).len(),
+                    slots.len()
+                );
+            }
+        }
+    }
+}
+
+mod job_doubt_dependency_and_late_rules_props {
+    use proptest::prelude::*;
+    use symbiote_context::ContextId;
+    use symbiote_event_log::EventId;
+
+    use super::super::{
+        DependencySource, JobDoubt, LifecycleAction, check_phase_transition, dependency_source,
+    };
+    use crate::domain::{
+        JobLifecycle, JobPhase, LateNotificationCount, RetryEvidenceCount,
+        SessionLateNotificationCount,
+    };
+    use crate::job_rules::{
+        LateRefusal, ValidationMode, admit_late_notification, admit_retry_evidence,
+    };
+
+    proptest! {
+        #[test]
+        fn covers_retry_without_evidence_multi_dep_sources_doubt_noop_and_replay_job_limit(
+            seq in 1u64..=100,
+        ) {
+            if let (Ok(ev1), Ok(ev2), Ok(ev3), Some(ctx1), Some(ctx2)) = (
+                EventId::try_new(1, seq),
+                EventId::try_new(1, seq + 1),
+                EventId::try_new(2, seq),
+                ContextId::try_from_u64(1),
+                ContextId::try_from_u64(2),
+            ) {
+                // check_phase_transition InDoubt + Retry with has_retry_evidence == false
+                let in_doubt = JobLifecycle::InDoubt {
+                    in_doubt_event: ev1,
+                    cancel_request: None,
+                };
+                prop_assert_eq!(
+                    check_phase_transition(in_doubt, false, LifecycleAction::Retry),
+                    None
+                );
+                prop_assert!(
+                    check_phase_transition(in_doubt, true, LifecycleAction::Retry).is_some()
+                );
+
+                // dependency_source: different producer, different seq, different context
+                prop_assert_eq!(
+                    dependency_source(&[(ev1, ctx1), (ev3, ctx1)]),
+                    DependencySource::Several
+                );
+                prop_assert_eq!(
+                    dependency_source(&[(ev1, ctx1), (ev2, ctx1)]),
+                    DependencySource::Several
+                );
+                prop_assert_eq!(
+                    dependency_source(&[(ev1, ctx1), (ev1, ctx2)]),
+                    DependencySource::Several
+                );
+                prop_assert_eq!(
+                    dependency_source(&[(ev1, ctx1), (ev1, ctx1)]),
+                    DependencySource::One(ctx1)
+                );
+
+                // JobDoubt::record_evidence when not in doubt is a no-op; saturates at 16 when in doubt
+                let mut doubt = JobDoubt::none();
+                doubt.record_evidence(ev1);
+                prop_assert!(doubt.evidence().is_empty());
+                doubt.enter_lifecycle(in_doubt);
+                for offset in 0u64..17 {
+                    if let Ok(ev) = EventId::try_new(3, seq + offset) {
+                        doubt.record_evidence(ev);
+                    }
+                }
+                prop_assert_eq!(doubt.evidence_count(), RetryEvidenceCount::const_new::<16>());
+
+                // admit_retry_evidence Replay mode when recorded is already at MAX (16)
+                prop_assert_eq!(
+                    admit_retry_evidence(
+                        ValidationMode::Replay,
+                        in_doubt,
+                        RetryEvidenceCount::const_new::<16>(),
+                    ),
+                    Ok((ev1, RetryEvidenceCount::const_new::<16>()))
+                );
+
+                // admit_late_notification Replay mode when job count is at max (64) or session count is at max (512)
+                if let (Ok(zero_job), Ok(one_job), Ok(max_job), Ok(zero_session), Ok(max_session)) = (
+                    LateNotificationCount::try_new(0),
+                    LateNotificationCount::try_new(1),
+                    LateNotificationCount::try_new(64),
+                    SessionLateNotificationCount::try_new(0),
+                    SessionLateNotificationCount::try_new(512),
+                ) {
+                    prop_assert_eq!(
+                        admit_late_notification(
+                            ValidationMode::Replay,
+                            JobPhase::Failed,
+                            max_job,
+                            zero_session,
+                        ),
+                        Err(LateRefusal::JobLimit)
+                    );
+                    prop_assert_eq!(
+                        admit_late_notification(
+                            ValidationMode::Replay,
+                            JobPhase::Failed,
+                            zero_job,
+                            max_session,
+                        ),
+                        Ok((one_job, max_session))
+                    );
+                }
+            }
         }
     }
 }

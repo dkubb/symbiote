@@ -604,6 +604,13 @@ mod worker_session_slot {
                 SessionId::const_new::<41>(),
                 SessionOriginDigest::from_bytes(b"goal-B"),
             );
+            let b_same_high_diff_low = SessionBinding::new(
+                SessionId::const_new::<41>(),
+                SessionOriginDigest::from_parts(
+                    b_a.origin_digest().high(),
+                    b_a.origin_digest().low().wrapping_add(1),
+                ),
+            );
             let b_c_diff_id = SessionBinding::new(
                 SessionId::const_new::<42>(),
                 SessionOriginDigest::from_bytes(b"goal-A"),
@@ -616,6 +623,8 @@ mod worker_session_slot {
             assert_eq!(slot.binding(), Some(b_a));
 
             assert_eq!(slot.bind_or_verify(b_b_same_id), Err(b_a));
+            assert_eq!(slot.binding(), Some(b_a));
+            assert_eq!(slot.bind_or_verify(b_same_high_diff_low), Err(b_a));
             assert_eq!(slot.binding(), Some(b_a));
             assert_eq!(slot.bind_or_verify(b_c_diff_id), Err(b_a));
             assert_eq!(slot.binding(), Some(b_a));
@@ -635,6 +644,20 @@ mod worker_session_slot {
                 SessionId::const_new::<42>(),
                 SessionOriginDigest::from_bytes(b"goal-B"),
             );
+            let b_same_id_diff_high = SessionBinding::new(
+                SessionId::const_new::<41>(),
+                SessionOriginDigest::from_parts(
+                    b_a.origin_digest().high().wrapping_add(1),
+                    b_a.origin_digest().low(),
+                ),
+            );
+            let b_same_high_diff_low = SessionBinding::new(
+                SessionId::const_new::<41>(),
+                SessionOriginDigest::from_parts(
+                    b_a.origin_digest().high(),
+                    b_a.origin_digest().low().wrapping_add(1),
+                ),
+            );
 
             let mut slot = WorkerSessionSlot::new();
             assert_eq!(
@@ -651,6 +674,14 @@ mod worker_session_slot {
             );
             assert_eq!(
                 slot.bind_or_verify_with_state(b_b, WorkerRetentionState::Clean),
+                Err(WorkerSessionError::AlreadyBound(b_a))
+            );
+            assert_eq!(
+                slot.bind_or_verify_with_state(b_same_id_diff_high, WorkerRetentionState::Clean),
+                Err(WorkerSessionError::AlreadyBound(b_a))
+            );
+            assert_eq!(
+                slot.bind_or_verify_with_state(b_same_high_diff_low, WorkerRetentionState::Clean),
                 Err(WorkerSessionError::AlreadyBound(b_a))
             );
             assert_eq!(slot.binding(), Some(b_a));

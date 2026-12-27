@@ -1060,6 +1060,7 @@ mod workflow_cost_summary {
                 WorkflowCostSummary::try_new(native, llm, total, budget).is_ok(),
                 count_ok && budget_ok
             );
+            prop_assert!(WorkflowCostSummary::try_new(0, 2, 2, 1).is_err());
         }
     }
 

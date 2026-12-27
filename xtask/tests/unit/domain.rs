@@ -117,10 +117,23 @@ fn coverage_totals_tracks_non_vacuous_and_strict_gates() -> Result<(), String> {
     assert!(totals_miss.has_misses());
     assert!(!totals_miss.passes_strict());
 
+    let vacuous_regions = CoverageTotals::new(AxisCounts::zero(), ok_axis, ok_axis, ok_axis);
+    let vacuous_functions = CoverageTotals::new(ok_axis, AxisCounts::zero(), ok_axis, ok_axis);
+    let vacuous_lines = CoverageTotals::new(ok_axis, ok_axis, AxisCounts::zero(), ok_axis);
     let totals_vacuous = CoverageTotals::new(ok_axis, ok_axis, ok_axis, AxisCounts::zero());
-    assert!(!totals_vacuous.is_non_vacuous());
-    assert!(!totals_vacuous.has_misses());
-    assert!(!totals_vacuous.passes_strict());
+    for vac in [vacuous_regions, vacuous_functions, vacuous_lines, totals_vacuous] {
+        assert!(!vac.is_non_vacuous());
+        assert!(!vac.has_misses());
+        assert!(!vac.passes_strict());
+    }
+    let miss_regions = CoverageTotals::new(miss_axis, ok_axis, ok_axis, ok_axis);
+    let miss_functions = CoverageTotals::new(ok_axis, miss_axis, ok_axis, ok_axis);
+    let miss_lines = CoverageTotals::new(ok_axis, ok_axis, miss_axis, ok_axis);
+    for missed_only in [miss_regions, miss_functions, miss_lines, totals_miss] {
+        assert!(missed_only.is_non_vacuous());
+        assert!(missed_only.has_misses());
+        assert!(!missed_only.passes_strict());
+    }
 
     let doubled = totals_ok.checked_add(totals_ok);
     assert!(doubled.is_some());
@@ -148,15 +161,53 @@ fn coverage_floor_enforces_axis_limits_non_vacuity_and_ratchet_detection() -> Re
     assert!(floor.passes_floor(at_floor));
     assert!(!floor.can_ratchet(at_floor));
 
-    let below_floor = CoverageTotals::new(
+    let below_regions = CoverageTotals::new(
         AxisCounts::try_new(100, 91, 9).map_err(|e| e.to_string())?,
         AxisCounts::try_new(20, 18, 2).map_err(|e| e.to_string())?,
         AxisCounts::try_new(80, 72, 8).map_err(|e| e.to_string())?,
         AxisCounts::try_new(40, 36, 4).map_err(|e| e.to_string())?,
     );
-    assert!(floor.passes_floor(below_floor));
-    assert!(floor.can_ratchet(below_floor));
+    let below_functions = CoverageTotals::new(
+        AxisCounts::try_new(100, 90, 10).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(20, 19, 1).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(80, 72, 8).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(40, 36, 4).map_err(|e| e.to_string())?,
+    );
+    let below_lines = CoverageTotals::new(
+        AxisCounts::try_new(100, 90, 10).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(20, 18, 2).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(80, 73, 7).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(40, 36, 4).map_err(|e| e.to_string())?,
+    );
+    let below_branches = CoverageTotals::new(
+        AxisCounts::try_new(100, 90, 10).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(20, 18, 2).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(80, 72, 8).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(40, 37, 3).map_err(|e| e.to_string())?,
+    );
+    for below in [below_regions, below_functions, below_lines, below_branches] {
+        assert!(floor.passes_floor(below));
+        assert!(floor.can_ratchet(below));
+    }
 
+    let exceeds_regions = CoverageTotals::new(
+        AxisCounts::try_new(100, 89, 11).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(20, 18, 2).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(80, 72, 8).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(40, 36, 4).map_err(|e| e.to_string())?,
+    );
+    let exceeds_functions = CoverageTotals::new(
+        AxisCounts::try_new(100, 90, 10).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(20, 17, 3).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(80, 72, 8).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(40, 36, 4).map_err(|e| e.to_string())?,
+    );
+    let exceeds_lines = CoverageTotals::new(
+        AxisCounts::try_new(100, 90, 10).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(20, 18, 2).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(80, 71, 9).map_err(|e| e.to_string())?,
+        AxisCounts::try_new(40, 36, 4).map_err(|e| e.to_string())?,
+    );
     let exceeds_branches = CoverageTotals::new(
         AxisCounts::try_new(100, 95, 5).map_err(|e| e.to_string())?,
         AxisCounts::try_new(20, 20, 0).map_err(|e| e.to_string())?,
@@ -164,8 +215,22 @@ fn coverage_floor_enforces_axis_limits_non_vacuity_and_ratchet_detection() -> Re
         AxisCounts::try_new(40, 35, 5).map_err(|e| e.to_string())?,
     );
     assert!(floor.exceeds(CoverageAxis::Branches, exceeds_branches.axis(CoverageAxis::Branches)));
-    assert!(!floor.passes_floor(exceeds_branches));
-    assert!(!floor.can_ratchet(exceeds_branches));
+    for exceeding in [exceeds_regions, exceeds_functions, exceeds_lines, exceeds_branches] {
+        assert!(!floor.passes_floor(exceeding));
+        assert!(!floor.can_ratchet(exceeding));
+    }
+
+    let slack_cap = super::CoverageSlackCap::from_limits(0, 0, 0, 0);
+    assert!(slack_cap.within_slack(floor, at_floor));
+    assert!(!slack_cap.within_slack(floor, exceeds_branches));
+    assert!(!slack_cap.exceeds_slack(
+        floor,
+        CoverageAxis::Branches,
+        exceeds_branches.axis(CoverageAxis::Branches)
+    ));
+    for over_slack in [below_regions, below_functions, below_lines, below_branches] {
+        assert!(!slack_cap.within_slack(floor, over_slack));
+    }
 
     let vacuous = CoverageTotals::new(
         AxisCounts::try_new(100, 100, 0).map_err(|e| e.to_string())?,
@@ -306,10 +371,18 @@ fn task_id_scenario_tag_provenance_and_audit_location_domains() -> Result<(), St
         .map_err(|e| e.to_string())?;
     assert_eq!(field.as_str(), "T-AUDIT-VERIN");
     assert!(!field.is_placeholder());
-    for raw in ["TBD", "`todo`", "none.", "N/A"] {
+    for raw in ["TBD", "`todo`", "none.", "N/A", " `tbd`. "] {
         let placeholder =
             NonEmptyProvenanceField::try_new(raw.to_owned()).map_err(|e| e.to_string())?;
         assert!(placeholder.is_placeholder(), "expected placeholder for `{raw}`");
+    }
+    for raw in [
+        "...", "```", "ab", "abcde", "tbx", "txd", "n/x", "nxa", "xyz", "todx", "toxd", "txdo",
+        "nonx", "noxe", "nxne", "wxyz", "012", "ZZZ",
+    ] {
+        let non_placeholder =
+            NonEmptyProvenanceField::try_new(raw.to_owned()).map_err(|e| e.to_string())?;
+        assert!(!non_placeholder.is_placeholder(), "expected non-placeholder for `{raw}`");
     }
     assert!(NonEmptyProvenanceField::try_new("   ".to_owned()).is_err());
 

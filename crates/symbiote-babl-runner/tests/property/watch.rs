@@ -448,6 +448,7 @@ proptest! {
         prop_assert_eq!(WatchStopReason::from_str(stop.as_str()), Ok(stop));
 
         let _ = WatchCycleLimit::default();
+        prop_assert_eq!(WatchCycleLimit::Once.stop_reason_after_cycle(0, false), None);
         let once_stop = WatchCycleLimit::Once.stop_reason_after_cycle(completed, interrupted);
         if interrupted {
             prop_assert_eq!(once_stop, Some(WatchStopReason::Interrupted));

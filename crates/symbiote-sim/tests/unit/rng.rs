@@ -114,6 +114,8 @@ mod simulation_seed_triple {
             assert!(SimulationSeedTriple::new(10, 1, 3).strictly_dominates_smaller(triple));
             assert!(!triple.strictly_dominates_smaller(triple));
             assert!(!SimulationSeedTriple::new(11, 0, 0).strictly_dominates_smaller(triple));
+            assert!(!SimulationSeedTriple::new(10, 2, 0).strictly_dominates_smaller(triple));
+            assert!(!SimulationSeedTriple::new(10, 1, 8).strictly_dominates_smaller(triple));
         }
     }
 
