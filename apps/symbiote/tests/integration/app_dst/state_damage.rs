@@ -285,3 +285,41 @@ fn damage_to_each_kind_of_state_file_is_refused() {
     }
     assert!(healthy >= 3, "too few seeds without damage: {healthy}");
 }
+
+/// Known flaw: `T-BUG-LOGS-ACCEPT-CHANGED-TEXT`. Remove `should_panic` with the fix, and the
+/// exception for an unnoticed bit in [`run_app_state_damage_seed`].
+///
+/// Bound to `spec/features/app.feature` (`@APP-46`).
+#[test]
+#[should_panic(expected = "the changed answer was not noticed")]
+fn a_changed_answer_in_the_context_log_is_noticed() {
+    let result = resume_after_changed_answer();
+    assert!(result.is_ok(), "{result:?}");
+    let Ok((status, resumed)) = result else {
+        return;
+    };
+    assert!(
+        status == StatusDisposition::Corrupt && resumed == Resume::Refused,
+        "the changed answer was not noticed: {status:?}, {resumed:?}"
+    );
+}
+
+/// Change one letter of the first answer that a stopped session has stored, and resume it.
+fn resume_after_changed_answer() -> Result<(StatusDisposition, Resume), String> {
+    let settings = Settings::new();
+    for crash_after in 1..=24 {
+        let scratch = ScratchDir::new("changed-answer")?;
+        let mut session = new_session(&scratch, build_seeded_plan(1, false))?;
+        drop(session.run(&settings, false, crash_after)?);
+        let answer = session.model.tasks.first().ok_or("no task")?.answer_delta.clone();
+        let contexts = session.state_dir.join("contexts.jsonl");
+        let text = fs::read_to_string(&contexts).map_err(|e| format!("read contexts: {e}"))?;
+        if text.contains(&answer) && session.status()?.0 == StatusDisposition::Active {
+            let changed = text.replace(&answer, &format!("{answer}0"));
+            fs::write(&contexts, changed).map_err(|e| format!("change contexts: {e}"))?;
+            let status = session.status()?.0;
+            return Ok((status, resume(&mut session, &settings)?));
+        }
+    }
+    Err("no session stopped after the first answer".to_owned())
+}
