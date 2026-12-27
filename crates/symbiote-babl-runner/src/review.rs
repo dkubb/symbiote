@@ -32,7 +32,8 @@ use yaml_rust2::{Yaml, YamlLoader};
 use crate::babl_f::BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID;
 use crate::error::RunnerError;
 use crate::types::{
-    LockedAppendOps, LockedAppendResult, OutputFormat, append_locked_file, lock_exclusive_file,
+    LockedAppendOps, LockedAppendResult, LockedTailRepairOps, OutputFormat, append_locked_file,
+    lock_exclusive_file, read_and_repair_locked_jsonl,
 };
 
 fn open_readonly_regular_file(path: &Path) -> std::io::Result<fs::File> {
@@ -2201,11 +2202,17 @@ pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), 
         });
     }
     let file =
-        OpenOptions::new().create(true).append(true).open(path).map_err(|err| RunnerError::Io {
-            operation: "open signal log for append",
-            detail: format!("{}: {err}", path.display()),
+        OpenOptions::new().create(true).read(true).append(true).open(path).map_err(|err| {
+            RunnerError::Io {
+                operation: "open signal log for append",
+                detail: format!("{}: {err}", path.display()),
+            }
         })?;
     let mut lock = lock_exclusive_file(file, "lock signal log for append")?;
+    drop(read_and_repair_locked_jsonl(
+        lock.file_mut(),
+        LockedTailRepairOps { read: "read signal log", truncate: "truncate torn signal log tail" },
+    )?);
     let label = path.display().to_string();
     append_locked_file(
         lock.file_mut(),

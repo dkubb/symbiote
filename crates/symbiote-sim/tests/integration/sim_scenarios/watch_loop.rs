@@ -18,9 +18,6 @@
 //! - each artifact that the log names is there, and has the whole output of its command;
 //! - the report tells each command and each one that was left out, and counts them;
 //! - a run that ends leaves no worktree and no target directory, also none of a killed run.
-//!
-//! One known flaw is left out until it is fixed: a kill leaves no torn line
-//! (`T-BUG-WATCH-TORN-LINE-STOPS-IT`).
 
 use core::fmt::Write as _;
 use core::num::{NonZeroU16, NonZeroU32};
@@ -798,8 +795,7 @@ fn kill(
     let whole = bytes[..cut].iter().rposition(|byte| *byte == b'\n').map_or(0, |last| last + 1);
     report.torn += usize::from(whole < cut);
     if !bytes.is_empty() {
-        // Known flaw: `T-BUG-WATCH-TORN-LINE-STOPS-IT`. With the fix, write up to `cut`.
-        fs::write(&places.log, &bytes[..whole]).map_err(|_| fail("watch_fixture"))?;
+        fs::write(&places.log, &bytes[..cut]).map_err(|_| fail("watch_fixture"))?;
     }
     let mut known = moment.known.clone();
     if let Some(effect) = moment.effect.as_ref().filter(|_| whole > moment.log_len) {

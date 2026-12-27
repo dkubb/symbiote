@@ -55,7 +55,7 @@ use symbiote_babl_runner::watch::{
     parse_signal_summary, parse_surviving_mutant_witness,
     parse_surviving_mutant_witness_with_fallback, parse_watch_scratch_dir, parse_watch_working_dir,
     persist_pass_output_artifact, persist_pass_output_artifact_with_io, plan_build_cache_action,
-    plan_cycle_passes, rehydrate_commit_states, resolve_common_git_dir,
+    plan_cycle_passes, rehydrate_commit_states, repair_and_load_signal_log, resolve_common_git_dir,
     resolve_default_signal_log_path, resolve_signal_log_path, run_git_command_with_program,
     seed_window_for_pass_signal, watch_artifacts_dir, write_artifact_bytes,
     write_artifact_bytes_file, write_signal_line, write_signal_line_file,
@@ -1147,22 +1147,30 @@ proptest! {
                     prop_assert!(symbiote_babl_runner::watch::pin_detached_worktree(&mut runner, &repo, &PathBuf::from("a".repeat(4070)), &oid, &pt, CliTimeoutSecs::const_new::<5>()).is_err());
                     prop_assert!(symbiote_babl_runner::watch::pin_detached_worktree(&mut runner, &repo, &PathBuf::from("a".repeat(4060)), &oid, &pt, CliTimeoutSecs::const_new::<5>()).is_err());
                 }
-                let mut o_log = opts;
-                o_log.signal_log_path = SignalLogPath::try_new(blocker.join("s.jsonl").to_string_lossy().into_owned()).ok();
+                let swap_mid = dir.join("mid-pass-swap.jsonl");
+                drop(fs::write(&swap_mid, ""));
+                let mut o_log = opts.clone();
+                o_log.signal_log_path = SignalLogPath::try_new(swap_mid.to_string_lossy().into_owned()).ok();
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_wt_add();
                 runner.push_ok("ok");
                 runner.push_ok("");
                 runner.push_ok("");
-                prop_assert!(execute_watch_with_ports(&o_log, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
-                // Failed pass artifact persistence failure when log parent is a regular file.
+                let mut r_mid_swap = PropSwapRunner { inner: runner, swap_path: swap_mid, swapped: false };
+                prop_assert!(execute_watch_with_ports(&o_log, &mut r_mid_swap, &clock, &temp_id, &drain, &interrupt).is_err());
+                // Failed pass artifact persistence failure when artifacts path is a regular file.
+                let art_parent = dir.join("art-blocked");
+                drop(fs::create_dir_all(&art_parent));
+                drop(fs::write(art_parent.join(WATCH_ARTIFACTS_DIR_NAME), "not a dir"));
+                let mut o_art = opts;
+                o_art.signal_log_path = SignalLogPath::try_new(art_parent.join("s.jsonl").to_string_lossy().into_owned()).ok();
                 let mut r_art = PropWatchRunner::new(Arc::clone(&clock));
                 r_art.push_ok(&format!("{OID_1}\n"));
                 r_art.push_wt_add();
                 r_art.push_fail(1, "verify fail");
                 r_art.push_ok("");
                 r_art.push_ok("");
-                prop_assert!(execute_watch_with_ports(&o_log, &mut r_art, &clock, &temp_id, &drain, &interrupt).is_err());
+                prop_assert!(execute_watch_with_ports(&o_art, &mut r_art, &clock, &temp_id, &drain, &interrupt).is_err());
             }
         }
         drop(fs::remove_dir_all(&dir));
@@ -1780,10 +1788,224 @@ mod append_signal_line_with_io {
                 prop_assert!(is_locked_err);
                 drop(held);
             }
+
+            // Torn tail before append: sync failure fails closed; clean sync repairs tail then appends.
+            let torn_payload = format!("{expected}{{\"torn\":true");
+            if fs::write(&log_file, torn_payload.as_bytes()).is_ok() {
+                let torn_sync_err = symbiote_babl_runner::watch::append_signal_line_with_io(
+                    &log_file,
+                    "{\"after_torn\":true}",
+                    write_signal_line_file,
+                    |_| Err(io::Error::other("prop tail sync err")),
+                );
+                let is_tail_err = matches!(
+                    torn_sync_err,
+                    Err(RunnerError::Io {
+                        operation: "truncate torn watch signal log tail",
+                        ..
+                    })
+                );
+                prop_assert!(is_tail_err);
+            }
+            if fs::write(&log_file, torn_payload.as_bytes()).is_ok() {
+                let repaired = symbiote_babl_runner::watch::append_signal_line_with_io(
+                    &log_file,
+                    "{\"after_torn\":true}",
+                    write_signal_line_file,
+                    |_| Ok(()),
+                );
+                prop_assert!(repaired.is_ok());
+                expected.push_str("{\"after_torn\":true}\n");
+                prop_assert_eq!(fs::read_to_string(&log_file).unwrap_or_default(), expected);
+            }
             drop(fs::remove_dir_all(&dir));
         }
     }
 }
+
+mod load_signal_log {
+    use super::*;
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn ignores_uncommitted_tail_readonly_and_rejects_damaged_complete_lines(
+            cut_offset in 0usize..80,
+            case_id in 0u32..10_000,
+        ) {
+            let dir = prop_temp_dir("rti-load-signal-log", case_id);
+            let missing = dir.join("missing.jsonl");
+            let empty = load_signal_log(&missing);
+            prop_assert!(empty.is_ok());
+            if let Ok((recs, log)) = empty {
+                prop_assert!(recs.is_empty());
+                prop_assert_eq!(log.len(), 0);
+            }
+            prop_assert!(!missing.exists());
+
+            let dir_err = matches!(
+                load_signal_log(&dir),
+                Err(RunnerError::Io { operation: "read watch signal log", .. })
+            );
+            prop_assert!(dir_err);
+
+            let first_line = LOG.lines().next().unwrap_or("");
+            let second_line = LOG.lines().nth(1).unwrap_or("");
+            let cut = cut_offset.min(second_line.len());
+            let torn = format!("{first_line}\n{}", &second_line[..cut]);
+            let log_path = dir.join("signals.jsonl");
+            if fs::write(&log_path, torn.as_bytes()).is_ok() {
+                let loaded = load_signal_log(&log_path);
+                prop_assert!(loaded.is_ok());
+                if let Ok((recs, _)) = loaded {
+                    prop_assert_eq!(recs.len(), 1);
+                }
+                prop_assert_eq!(fs::read(&log_path).ok(), Some(torn.into_bytes()));
+            }
+
+            if fs::write(&log_path, b"\xff\xfe\n").is_ok() {
+                let utf8_err = matches!(
+                    load_signal_log(&log_path),
+                    Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+                );
+                prop_assert!(utf8_err);
+            }
+
+            if fs::write(&log_path, format!("{first_line}\n{{bad}}\n")).is_ok() {
+                let bad_err = matches!(
+                    load_signal_log(&log_path),
+                    Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+                );
+                prop_assert!(bad_err);
+            }
+
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod repair_and_load_signal_log {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn truncates_uncommitted_tail_under_lock_and_refuses_damaged_complete_lines(
+            cut_offset in 1usize..80,
+            case_id in 0u32..10_000,
+        ) {
+            let dir = prop_temp_dir("rti-repair-load-signal-log", case_id);
+            let missing = dir.join("missing.jsonl");
+            let empty = repair_and_load_signal_log(&missing);
+            prop_assert!(empty.is_ok());
+            if let Ok((recs, _)) = empty {
+                prop_assert!(recs.is_empty());
+            }
+            prop_assert!(!missing.exists());
+
+            let dir_err = matches!(
+                repair_and_load_signal_log(&dir),
+                Err(RunnerError::Io { operation: "open watch signal log", .. })
+            );
+            prop_assert!(dir_err);
+
+            let first_line = LOG.lines().next().unwrap_or("");
+            let second_line = LOG.lines().nth(1).unwrap_or("");
+            let committed = format!("{first_line}\n");
+            let cut = cut_offset.min(second_line.len());
+            let torn = format!("{committed}{}", &second_line[..cut]);
+            let log_path = dir.join("signals.jsonl");
+
+            // Held lock fails closed without truncating.
+            if fs::write(&log_path, torn.as_bytes()).is_ok()
+                && let Ok(lf) = fs::OpenOptions::new().read(true).append(true).open(&log_path)
+                && let Ok(held) = symbiote_babl_runner::lock_exclusive_file(lf, "prop hold")
+            {
+                let lock_err = matches!(
+                    repair_and_load_signal_log(&log_path),
+                    Err(RunnerError::Io { operation: "lock watch signal log", .. })
+                );
+                prop_assert!(lock_err);
+                prop_assert_eq!(fs::read(&log_path).ok(), Some(torn.as_bytes().to_vec()));
+                drop(held);
+            }
+
+            // Sync failure during repair fails closed.
+            if fs::write(&log_path, torn.as_bytes()).is_ok() {
+                let sync_err = symbiote_runtime::sync_probe::with_sync(
+                    Rc::new(|_| Err(io::Error::other("prop repair sync"))),
+                    || repair_and_load_signal_log(&log_path),
+                );
+                let is_sync_err = matches!(
+                    sync_err,
+                    Err(RunnerError::Io { operation: "truncate torn watch signal log tail", .. })
+                );
+                prop_assert!(is_sync_err);
+            }
+
+            // Clean repair truncates and syncs once.
+            if fs::write(&log_path, torn.as_bytes()).is_ok() {
+                let syncs = Rc::new(Cell::new(0usize));
+                let syncs_ref = Rc::clone(&syncs);
+                let repaired = symbiote_runtime::sync_probe::with_sync(
+                    Rc::new(move |_| {
+                        syncs_ref.set(syncs_ref.get() + 1);
+                        Ok(())
+                    }),
+                    || repair_and_load_signal_log(&log_path),
+                );
+                prop_assert!(repaired.is_ok());
+                if let Ok((recs, _)) = repaired {
+                    prop_assert_eq!(recs.len(), 1);
+                }
+                prop_assert_eq!(syncs.get(), 1);
+                prop_assert_eq!(fs::read_to_string(&log_path).ok(), Some(committed.clone()));
+            }
+
+            // Complete trailing JSON without newline is also dropped.
+            if fs::write(&log_path, LOG.trim_end()).is_ok() {
+                let dropped = repair_and_load_signal_log(&log_path);
+                prop_assert!(dropped.is_ok());
+                if let Ok((recs, _)) = dropped {
+                    prop_assert_eq!(recs.len(), 1);
+                }
+                prop_assert_eq!(fs::read_to_string(&log_path).ok(), Some(committed.clone()));
+            }
+
+            if fs::write(&log_path, b"\xff\xfe\n").is_ok() {
+                let utf8_err = matches!(
+                    repair_and_load_signal_log(&log_path),
+                    Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+                );
+                prop_assert!(utf8_err);
+            }
+
+            let damaged_with_torn = format!("{committed}{{bad}}\n{{\"torn\"");
+            if fs::write(&log_path, &damaged_with_torn).is_ok() {
+                let bad_err = matches!(
+                    repair_and_load_signal_log(&log_path),
+                    Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+                );
+                prop_assert!(bad_err);
+                prop_assert_eq!(fs::read_to_string(&log_path).ok(), Some(damaged_with_torn));
+            }
+
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
 mod emit_signal_record_from_parts {
     use core::cell::Cell;
     use std::rc::Rc;
@@ -2838,6 +3060,147 @@ mod locked_watch_scratch_dir {
 
 mod execute_watch_dyn_with_cargo {
     use super::*;
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn repairs_torn_logs_and_enforces_setup_and_cleanup_invariants(
+            cut_offset in 1usize..60,
+            case_id in 0u32..10_000,
+        ) {
+            let dir = prop_temp_dir("rti-exec-watch-dyn", case_id);
+            let scratch = dir.join("scratch");
+            let log = dir.join("signals.jsonl");
+            let clock = Arc::new(ManualClock::new());
+            let drain = ManualDrainWait::new(Arc::clone(&clock));
+            let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+            let interrupt = AtomicBool::new(false);
+
+            if let Some(opts) = build_opts(
+                WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok(),
+                SignalLogPath::try_new(log.to_string_lossy().into_owned()).ok(),
+                WatchMaxPasses::const_new::<1>(),
+                WatchCycleLimit::Once,
+            ) {
+                let mut r_bad = PropWatchRunner::new(Arc::clone(&clock));
+                let is_bad_cargo = matches!(
+                    execute_watch_dyn_with_cargo(&opts, &mut r_bad, &clock, &temp_id, &drain, &interrupt, ""),
+                    Err(RunnerError::InvalidConfig { field: "watch_command", .. })
+                );
+                prop_assert!(is_bad_cargo);
+
+                let mut opts_no_scratch = opts.clone();
+                opts_no_scratch.scratch_dir = None;
+                let huge_temp = ManualTempIdPort::new(PathBuf::from("x".repeat(4100)), NonZeroU32::MIN);
+                r_bad.push_ok(".git\n");
+                prop_assert!(
+                    execute_watch_dyn_with_cargo(
+                        &opts_no_scratch,
+                        &mut r_bad,
+                        &clock,
+                        &huge_temp,
+                        &drain,
+                        &interrupt,
+                        "cargo",
+                    )
+                    .is_err()
+                );
+
+                let mut opts_no_log = opts.clone();
+                opts_no_log.signal_log_path = None;
+                let mut r_no_git = PropWatchRunner::new(Arc::clone(&clock));
+                r_no_git.push_fail(128, "no git");
+                prop_assert!(
+                    execute_watch_dyn_with_cargo(
+                        &opts_no_log,
+                        &mut r_no_git,
+                        &clock,
+                        &temp_id,
+                        &drain,
+                        &interrupt,
+                        "cargo",
+                    )
+                    .is_err()
+                );
+
+                drop(fs::write(&log, "{bad}\n"));
+                prop_assert!(
+                    execute_watch_dyn_with_cargo(&opts, &mut r_bad, &clock, &temp_id, &drain, &interrupt, "cargo")
+                        .is_err()
+                );
+
+                let bad_scratch = dir.join("scratch-blocker");
+                drop(fs::write(&bad_scratch, b"x"));
+                if let Ok(bs) = WatchScratchDir::try_new(bad_scratch.to_string_lossy().into_owned()) {
+                    let mut opts_bs = opts.clone();
+                    opts_bs.scratch_dir = Some(bs);
+                    drop(fs::write(&log, LOG));
+                    prop_assert!(
+                        execute_watch_dyn_with_cargo(
+                            &opts_bs,
+                            &mut r_bad,
+                            &clock,
+                            &temp_id,
+                            &drain,
+                            &interrupt,
+                            "cargo",
+                        )
+                        .is_err()
+                    );
+                }
+
+                let first_line = LOG.lines().next().unwrap_or("");
+                let second_line = LOG.lines().nth(1).unwrap_or("");
+                let foreign = first_line
+                    .replacen("\"producer\":7", "\"producer\":1", 1)
+                    .replacen("\"seq\":1", "\"seq\":5", 1);
+                let cut = cut_offset.min(second_line.len());
+                drop(fs::write(&log, format!("{foreign}\n{first_line}\n{}", &second_line[..cut])));
+
+                let mut r_ok = PropWatchRunner::new(Arc::clone(&clock));
+                r_ok.push_ok(&format!("{OID_1}\n"));
+                r_ok.push_wt_add();
+                r_ok.push_ok("verify ok");
+                r_ok.push_ok("");
+                r_ok.push_ok("");
+                let rep = execute_watch_dyn_with_cargo(
+                    &opts,
+                    &mut r_ok,
+                    &clock,
+                    &temp_id,
+                    &drain,
+                    &interrupt,
+                    "cargo",
+                );
+                prop_assert!(rep.is_ok());
+                if let Ok(report) = rep {
+                    prop_assert_eq!(report.stop_reason, WatchStopReason::CompletedOnce);
+                    prop_assert_eq!(report.signals_emitted, 1);
+                    prop_assert_eq!(report.passes[0].event_id.map(|id| *id.seq()), Some(2));
+                }
+
+                let mut r_err = PropWatchRunner::new(Arc::clone(&clock));
+                r_err.push_fail(128, "rev failed");
+                prop_assert!(
+                    execute_watch_dyn_with_cargo(
+                        &opts,
+                        &mut r_err,
+                        &clock,
+                        &temp_id,
+                        &drain,
+                        &interrupt,
+                        "cargo",
+                    )
+                    .is_err()
+                );
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(16))]

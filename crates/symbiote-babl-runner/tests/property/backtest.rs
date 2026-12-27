@@ -842,9 +842,14 @@ proptest! {
 
                 let blocker = dir.join("blk");
                 drop(fs::write(&blocker, "x"));
-                if let Ok(unw_sig) = SignalLogPath::try_new(
-                    blocker.join("sig.jsonl").to_string_lossy().into_owned(),
-                ) {
+                let locked_sig = dir.join("locked-sig.jsonl");
+                drop(fs::write(&locked_sig, ""));
+                if let Ok(lock_f) = fs::OpenOptions::new().read(true).append(true).open(&locked_sig)
+                    && let Ok(held_lock) =
+                        symbiote_babl_runner::lock_exclusive_file(lock_f, "prop hold backtest log")
+                    && let Ok(unw_sig) =
+                        SignalLogPath::try_new(locked_sig.to_string_lossy().into_owned())
+                {
                     let mut unw_o = opts.clone();
                     unw_o.signal_log = Some(unw_sig);
                     let mut r_unw = PropRunner::new(vec![
@@ -859,6 +864,7 @@ proptest! {
                         PropRunner::ok(""),
                     ]);
                     prop_assert!(execute_babl_f_backtest_with_ports(&unw_o, &mut r_unw, &clock, &temp_id).is_err());
+                    drop(held_lock);
                 }
 
                 if let Ok(bw) = WatchScratchDir::try_new(blocker.to_string_lossy().into_owned()) {

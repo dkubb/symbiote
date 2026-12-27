@@ -28,8 +28,8 @@ pub use crate::babl_f::{
     BablFRecordMode, BablFReportOptions, BablFReportOutput, BablFSubcommand, BablFTradeOffInput,
     decode_babl_f_signal_log_str, execute_babl_f_decide, execute_babl_f_decide_with_store,
     execute_babl_f_propose, execute_babl_f_propose_with_store, execute_babl_f_report,
-    execute_babl_f_report_with_store, execute_babl_f_with_ports, parse_babl_f_preferences_markdown,
-    parse_event_id_arg, parse_human_verdict_arg,
+    execute_babl_f_report_with_store, execute_babl_f_with_ports, load_babl_f_signal_log_file,
+    parse_babl_f_preferences_markdown, parse_event_id_arg, parse_human_verdict_arg,
 };
 pub use crate::backtest::{
     BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_TARGET_PREFIX, BACKTEST_WORKTREE_PREFIX,
@@ -63,8 +63,10 @@ pub use crate::telemetry::{
 };
 pub use crate::types::{
     ExclusiveFileGuard, LockedAppendOps, LockedAppendOutcome, LockedAppendResult,
-    LockedAppendSettlement, OutputFormat, PlanPath, PollIntervalMs, SeedCount, append_locked_file,
-    append_locked_file_with_io, lock_exclusive_file, write_locked_bytes,
+    LockedAppendSettlement, LockedTailRepairOps, OutputFormat, PlanPath, PollIntervalMs, SeedCount,
+    append_locked_file, append_locked_file_with_io, committed_jsonl_prefix_len,
+    committed_jsonl_prefix_utf8, load_and_repair_locked_jsonl, lock_exclusive_file,
+    read_and_repair_locked_jsonl, read_and_repair_locked_jsonl_with_io, write_locked_bytes,
 };
 pub use crate::watch::{
     CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS, DEFAULT_WATCH_DST_SEEDS,
@@ -88,7 +90,7 @@ pub use crate::watch::{
     map_watch_scratch_lock_error, next_harness_failure_streak, parse_and_replay_signal_log,
     parse_dst_cov_reading, parse_dst_failure_line, parse_dst_failure_records,
     parse_dst_failure_witnesses, parse_dst_finished_window_receipt_line,
-    parse_surviving_mutant_witness, plan_build_cache_action, resolve_common_git_dir,
-    resolve_default_signal_log_path, resolve_signal_log_path, seed_window_for_pass_signal,
-    watch_artifacts_dir,
+    parse_surviving_mutant_witness, plan_build_cache_action, repair_and_load_signal_log,
+    resolve_common_git_dir, resolve_default_signal_log_path, resolve_signal_log_path,
+    seed_window_for_pass_signal, watch_artifacts_dir,
 };

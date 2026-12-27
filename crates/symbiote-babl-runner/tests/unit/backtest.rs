@@ -994,15 +994,20 @@ fn execute_backtest_fails_closed_on_admit_overflow_and_unwritable_log() -> Resul
     ]);
     assert!(execute_babl_f_backtest_with_ports(&ov_opts, &mut r_ov, &clock, &temp_id).is_err());
 
-    // Unwritable signal_log parent (regular file blocker) fails append_line_durably
-    let unwritable_blocker = dir.join("signal-parent-blocker");
-    fs::write(&unwritable_blocker, "x").map_err(|e| e.to_string())?;
+    // Exclusively locked signal log passes read-only load and fails append_line_durably
+    let locked_log = dir.join("locked-signals.jsonl");
+    fs::write(&locked_log, "").map_err(|e| e.to_string())?;
+    let lock_handle = fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(&locked_log)
+        .map_err(|e| e.to_string())?;
+    let held_lock = symbiote_babl_runner::lock_exclusive_file(lock_handle, "hold backtest log")
+        .map_err(|e| e.to_string())?;
     let mut unwritable_opts = base_opts(&dir)?;
     unwritable_opts.signal_log = Some(
-        SignalLogPath::try_new(
-            unwritable_blocker.join("signals.jsonl").to_string_lossy().into_owned(),
-        )
-        .map_err(|e| e.to_string())?,
+        SignalLogPath::try_new(locked_log.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?,
     );
     let mut r_unw = ScriptedRunner::new(vec![
         ScriptedRunner::ok_out(PARENT_OID),
@@ -1018,6 +1023,7 @@ fn execute_backtest_fails_closed_on_admit_overflow_and_unwritable_log() -> Resul
     assert!(
         execute_babl_f_backtest_with_ports(&unwritable_opts, &mut r_unw, &clock, &temp_id).is_err()
     );
+    drop(held_lock);
     drop(fs::remove_dir_all(&dir));
     Ok(())
 }

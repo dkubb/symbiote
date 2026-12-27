@@ -5,6 +5,11 @@ use core::num::{NonZeroU16, NonZeroU32};
 use std::fs::File;
 use std::io;
 
+use symbiote_runtime::LogTailHealth;
+use symbiote_runtime::sync_probe::truncate_and_sync_file;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{View, int};
+
 use crate::error::RunnerError;
 
 /// Validated non-empty path to a `dag-chart` `plan.yaml` file (`1..=4096` printable bytes).
@@ -242,6 +247,160 @@ impl LockedAppendResult {
             Self::RolledBack(err) | Self::RollbackFailed(err) => Err(err),
         }
     }
+}
+
+verin::verus! {
+    /// Return the byte length of the maximal committed JSONL prefix of `bytes`
+    /// (up to and including the final `b'\n'`, or `0` when `bytes` contains no
+    /// `b'\n'`).
+    ///
+    /// Any trailing bytes after the returned offset lacked their terminating
+    /// newline and were therefore never acknowledged as a committed record.
+    #[must_use]
+    pub fn committed_jsonl_prefix_len(bytes: &[u8]) -> (out: usize)
+        ensures
+            out <= bytes@.len(),
+            out == 0 || bytes@[out - 1] == b'\n',
+            forall|i: int| out <= i < bytes@.len() ==> #[trigger] bytes@[i] != b'\n',
+    {
+        let mut idx = bytes.len();
+        while idx > 0
+            invariant
+                0 <= idx <= bytes@.len(),
+                forall|i: int| idx <= i < bytes@.len() ==> #[trigger] bytes@[i] != b'\n',
+            decreases idx,
+        {
+            idx -= 1;
+            if bytes[idx] == b'\n' {
+                return idx + 1;
+            }
+        }
+        0
+    }
+}
+
+/// Split `bytes` into its committed `\n`-terminated UTF-8 prefix and
+/// [`LogTailHealth`] (`Clean` when all bytes are committed, `TornTrailingLine`
+/// when uncommitted trailing bytes follow the final `\n`).
+///
+/// Fails closed with [`RunnerError::InvalidConfig`] if any byte inside the
+/// committed prefix is invalid UTF-8; invalid UTF-8 strictly inside an
+/// uncommitted torn tail is discarded.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when the committed prefix is not valid UTF-8.
+pub fn committed_jsonl_prefix_utf8<'a>(
+    bytes: &'a [u8],
+    field: &'static str,
+) -> Result<(&'a str, LogTailHealth), RunnerError> {
+    let committed_len = committed_jsonl_prefix_len(bytes);
+    let tail_health = if committed_len < bytes.len() {
+        LogTailHealth::TornTrailingLine
+    } else {
+        LogTailHealth::Clean
+    };
+    let text = core::str::from_utf8(&bytes[..committed_len]).map_err(|err| {
+        RunnerError::InvalidConfig {
+            field,
+            detail: format!("invalid UTF-8 in committed signal log prefix: {err}"),
+        }
+    })?;
+    Ok((text, tail_health))
+}
+
+/// Operation labels reported in [`RunnerError::Io`] when repairing a locked JSONL file tail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockedTailRepairOps {
+    /// Operation name when reading the locked file to inspect its trailing bytes.
+    pub read: &'static str,
+    /// Operation name when truncating and syncing an uncommitted torn trailing line.
+    pub truncate: &'static str,
+}
+
+/// Read a locked JSONL file, and if uncommitted trailing bytes follow the final
+/// `b'\n'`, truncate the file to the committed prefix length and sync durably via
+/// `truncate_sync_fn`, returning the committed prefix bytes and observed [`LogTailHealth`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if reading or truncating/syncing a torn tail fails.
+pub fn read_and_repair_locked_jsonl_with_io(
+    file: &mut File,
+    ops: LockedTailRepairOps,
+    read_fn: &mut dyn FnMut(&mut File, &mut Vec<u8>) -> io::Result<usize>,
+    truncate_sync_fn: &mut dyn FnMut(&mut File, u64) -> io::Result<()>,
+) -> Result<(Vec<u8>, LogTailHealth), RunnerError> {
+    let mut bytes = Vec::new();
+    let _ = read_fn(file, &mut bytes)
+        .map_err(|err| RunnerError::Io { operation: ops.read, detail: err.to_string() })?;
+    let committed_len = committed_jsonl_prefix_len(&bytes);
+    if committed_len < bytes.len() {
+        let committed_u64 = u64::try_from(committed_len).unwrap_or(u64::MAX);
+        truncate_sync_fn(file, committed_u64)
+            .map_err(|err| RunnerError::Io { operation: ops.truncate, detail: err.to_string() })?;
+        bytes.truncate(committed_len);
+        return Ok((bytes, LogTailHealth::TornTrailingLine));
+    }
+    Ok((bytes, LogTailHealth::Clean))
+}
+
+/// Read a locked JSONL file from offset `0` and durably truncate and sync any
+/// uncommitted torn trailing line after the final `b'\n'` using
+/// [`truncate_and_sync_file`], positioning the cursor at EOF afterward.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if seeking, reading, or truncating/syncing a torn tail fails.
+pub fn read_and_repair_locked_jsonl(
+    file: &mut File,
+    ops: LockedTailRepairOps,
+) -> Result<(Vec<u8>, LogTailHealth), RunnerError> {
+    read_and_repair_locked_jsonl_with_io(
+        file,
+        ops,
+        &mut |f, buf| {
+            io::Seek::seek(f, io::SeekFrom::Start(0)).and_then(|_| io::Read::read_to_end(f, buf))
+        },
+        &mut |f, len| {
+            truncate_and_sync_file(f, len)
+                .and_then(|_| io::Seek::seek(f, io::SeekFrom::End(0)))
+                .map(|_| ())
+        },
+    )
+}
+
+/// Read a locked JSONL file from offset `0`, decode and validate its committed
+/// `\n`-terminated UTF-8 prefix via `decode_fn`, and only if `decode_fn` succeeds
+/// and an uncommitted trailing line without `\n` is present, durably truncate and
+/// sync the file after its final `\n`.
+///
+/// Because `decode_fn` runs before truncation, a log containing a damaged
+/// `\n`-terminated line fails closed without mutating the file on disk.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if seeking, reading, or truncating/syncing fails,
+/// or propagates [`RunnerError`] from UTF-8 validation or `decode_fn`.
+pub fn load_and_repair_locked_jsonl<T>(
+    file: &mut File,
+    field: &'static str,
+    ops: LockedTailRepairOps,
+    decode_fn: &mut dyn FnMut(&str) -> Result<T, RunnerError>,
+) -> Result<(T, LogTailHealth), RunnerError> {
+    let mut bytes = Vec::new();
+    let _ = io::Seek::seek(file, io::SeekFrom::Start(0))
+        .and_then(|_| io::Read::read_to_end(file, &mut bytes))
+        .map_err(|err| RunnerError::Io { operation: ops.read, detail: err.to_string() })?;
+    let (committed, tail_health) = committed_jsonl_prefix_utf8(&bytes, field)?;
+    let decoded = decode_fn(committed)?;
+    if tail_health.is_torn() {
+        let committed_u64 = u64::try_from(committed.len()).unwrap_or(u64::MAX);
+        let _ = truncate_and_sync_file(file, committed_u64)
+            .and_then(|_| io::Seek::seek(file, io::SeekFrom::End(0)))
+            .map_err(|err| RunnerError::Io { operation: ops.truncate, detail: err.to_string() })?;
+    }
+    Ok((decoded, tail_health))
 }
 
 /// Write `bytes` to `writer`, mapping I/O failures into [`RunnerError::Io`].

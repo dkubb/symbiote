@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::Path;
 
 use symbiote_adapter_cli::{CliTimeoutSecs, ProcessRunner};
@@ -33,7 +34,8 @@ use crate::backtest::{
 use crate::error::RunnerError;
 use crate::review::{PreferencesPath, SignalLogPath};
 use crate::types::{
-    LockedAppendOps, LockedAppendResult, OutputFormat, append_locked_file, lock_exclusive_file,
+    LockedAppendOps, LockedAppendResult, LockedTailRepairOps, OutputFormat, append_locked_file,
+    committed_jsonl_prefix_utf8, lock_exclusive_file, read_and_repair_locked_jsonl,
     write_locked_bytes,
 };
 #[cfg(verus_keep_ghost)]
@@ -630,12 +632,44 @@ pub fn decode_babl_f_signal_log_str(
     Ok((log, heads))
 }
 
+/// Load and replay an append-only `babl-f` JSONL signal log file read-only from disk.
+///
+/// Ignores any uncommitted trailing line without a terminating `\n` without
+/// mutating the file, while failing closed on any damaged `\n`-terminated line.
+/// When `allow_missing` is `true` and `path` does not yet exist, returns an empty
+/// [`SignalLog`] and empty [`ProducerHeads`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] on filesystem read failure (including missing
+/// files when `allow_missing` is `false`) or [`RunnerError::InvalidConfig`] when
+/// any committed `\n`-terminated line fails UTF-8, fail-closed decoding, or
+/// causal admission.
+pub fn load_babl_f_signal_log_file(
+    path: &Path,
+    allow_missing: bool,
+) -> Result<(SignalLog, ProducerHeads), RunnerError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => {
+            return Ok((
+                SignalLog::new(EventCapacity::MAX, EventCapacity::MAX),
+                ProducerHeads::new(),
+            ));
+        }
+        Err(err) => {
+            return Err(RunnerError::Io {
+                operation: "read babl-f signal log",
+                detail: err.to_string(),
+            });
+        }
+    };
+    let (committed, _) = committed_jsonl_prefix_utf8(&bytes, "signal_log")?;
+    decode_babl_f_signal_log_str(committed)
+}
+
 fn load_signal_log_file(path: &SignalLogPath) -> Result<(SignalLog, ProducerHeads), RunnerError> {
-    let content = fs::read_to_string(Path::new(path.as_str())).map_err(|err| RunnerError::Io {
-        operation: "read babl-f signal log",
-        detail: err.to_string(),
-    })?;
-    decode_babl_f_signal_log_str(&content)
+    load_babl_f_signal_log_file(Path::new(path.as_str()), false)
 }
 
 fn load_optional_preferences(
@@ -665,10 +699,21 @@ pub fn append_line_durably(path: &Path, line: &str) -> Result<(), RunnerError> {
             detail: err.to_string(),
         })?;
     }
-    let file = OpenOptions::new().create(true).append(true).open(path).map_err(|err| {
-        RunnerError::Io { operation: "open babl-f signal log for append", detail: err.to_string() }
-    })?;
+    let file =
+        OpenOptions::new().create(true).read(true).append(true).open(path).map_err(|err| {
+            RunnerError::Io {
+                operation: "open babl-f signal log for append",
+                detail: err.to_string(),
+            }
+        })?;
     let mut lock = lock_exclusive_file(file, "lock babl-f signal log for append")?;
+    drop(read_and_repair_locked_jsonl(
+        lock.file_mut(),
+        LockedTailRepairOps {
+            read: "read babl-f signal log",
+            truncate: "truncate torn babl-f signal log tail",
+        },
+    )?);
     let mut buf = String::with_capacity(line.len() + 1);
     buf.push_str(line);
     buf.push('\n');

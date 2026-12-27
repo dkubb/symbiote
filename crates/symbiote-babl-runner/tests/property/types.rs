@@ -5,10 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::prelude::*;
 use symbiote_babl_runner::{
-    LockedAppendOps, LockedAppendOutcome, LockedAppendResult, LockedAppendSettlement, OutputFormat,
-    PlanPath, PollIntervalMs, RunnerError, SeedCount, append_locked_file,
-    append_locked_file_with_io, lock_exclusive_file, write_locked_bytes,
+    LockedAppendOps, LockedAppendOutcome, LockedAppendResult, LockedAppendSettlement,
+    LockedTailRepairOps, OutputFormat, PlanPath, PollIntervalMs, RunnerError, SeedCount,
+    append_locked_file, append_locked_file_with_io, committed_jsonl_prefix_len,
+    committed_jsonl_prefix_utf8, load_and_repair_locked_jsonl, lock_exclusive_file,
+    read_and_repair_locked_jsonl, read_and_repair_locked_jsonl_with_io, write_locked_bytes,
 };
+use symbiote_runtime::LogTailHealth;
 
 static TYPES_PROP_TMP: AtomicU64 = AtomicU64::new(0);
 
@@ -511,6 +514,351 @@ mod exclusive_file_guard {
                 }
                 drop(fs::remove_file(&path));
             }
+        }
+    }
+}
+
+mod committed_jsonl_prefix_len {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn returns_exact_last_newline_boundary(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
+            let out = committed_jsonl_prefix_len(&bytes);
+            let expected = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            prop_assert_eq!(out, expected);
+            prop_assert!(out <= bytes.len());
+            prop_assert!(out == 0 || bytes[out - 1] == b'\n');
+            prop_assert!(!bytes[out..].contains(&b'\n'));
+        }
+    }
+}
+
+mod committed_jsonl_prefix_utf8 {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn preserves_valid_committed_prefix_ignores_torn_tail_and_rejects_bad_committed_utf8(
+            lines in prop::collection::vec("[a-z0-9]{1,12}", 0..4),
+            tail in prop::collection::vec(any::<u8>().prop_filter("no newline", |&b| b != b'\n'), 0..16),
+        ) {
+            let mut committed = String::new();
+            for line in &lines {
+                committed.push_str(line);
+                committed.push('\n');
+            }
+            let mut bytes = committed.as_bytes().to_vec();
+            bytes.extend_from_slice(&tail);
+            let expected_health = if tail.is_empty() {
+                LogTailHealth::Clean
+            } else {
+                LogTailHealth::TornTrailingLine
+            };
+            prop_assert_eq!(
+                committed_jsonl_prefix_utf8(&bytes, "signal_log"),
+                Ok((committed.as_str(), expected_health))
+            );
+
+            let mut invalid = committed.as_bytes().to_vec();
+            invalid.extend_from_slice(b"\xff\xfe\n");
+            let is_err = matches!(
+                committed_jsonl_prefix_utf8(&invalid, "signal_log"),
+                Err(RunnerError::InvalidConfig { field: "signal_log", ref detail })
+                    if detail.contains("invalid UTF-8")
+            );
+            prop_assert!(is_err);
+        }
+    }
+}
+
+mod read_and_repair_locked_jsonl_with_io {
+    use std::io;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn exercises_read_clean_torn_and_truncate_error_paths(
+            prefix in "[a-z0-9]{1,8}",
+            tail in "[a-z0-9]{1,8}",
+            tag in 1u16..10_000,
+        ) {
+            let ops = LockedTailRepairOps { read: "prop read", truncate: "prop truncate" };
+            let n = TYPES_PROP_TMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "symbiote-babl-runner-repair-io-prop-{}-{tag}-{n}.jsonl",
+                std::process::id()
+            ));
+            let clean_bytes = format!("{prefix}\n").into_bytes();
+            let mut torn_bytes = clean_bytes.clone();
+            torn_bytes.extend_from_slice(tail.as_bytes());
+            if fs::write(&path, &clean_bytes).is_ok()
+                && let Ok(mut file) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let read_err = read_and_repair_locked_jsonl_with_io(
+                    &mut file,
+                    ops,
+                    &mut |_, _| Err(io::Error::other("prop read err")),
+                    &mut |_, _| Ok(()),
+                );
+                let is_read_err = matches!(
+                    read_err,
+                    Err(RunnerError::Io { operation: "prop read", .. })
+                );
+                prop_assert!(is_read_err);
+
+                let mut clean_trunc = false;
+                let clean = read_and_repair_locked_jsonl_with_io(
+                    &mut file,
+                    ops,
+                    &mut |_, buf| {
+                        buf.extend_from_slice(&clean_bytes);
+                        Ok(clean_bytes.len())
+                    },
+                    &mut |_, _| {
+                        clean_trunc = true;
+                        Ok(())
+                    },
+                );
+                prop_assert_eq!(clean, Ok((clean_bytes.clone(), LogTailHealth::Clean)));
+                prop_assert!(!clean_trunc);
+
+                let trunc_err = read_and_repair_locked_jsonl_with_io(
+                    &mut file,
+                    ops,
+                    &mut |_, buf| {
+                        buf.extend_from_slice(&torn_bytes);
+                        Ok(torn_bytes.len())
+                    },
+                    &mut |_, _| Err(io::Error::other("prop trunc err")),
+                );
+                let is_trunc_err = matches!(
+                    trunc_err,
+                    Err(RunnerError::Io { operation: "prop truncate", .. })
+                );
+                prop_assert!(is_trunc_err);
+
+                let mut seen_len = None;
+                let repaired = read_and_repair_locked_jsonl_with_io(
+                    &mut file,
+                    ops,
+                    &mut |_, buf| {
+                        buf.extend_from_slice(&torn_bytes);
+                        Ok(torn_bytes.len())
+                    },
+                    &mut |_, len| {
+                        seen_len = Some(len);
+                        Ok(())
+                    },
+                );
+                prop_assert_eq!(repaired, Ok((clean_bytes.clone(), LogTailHealth::TornTrailingLine)));
+                prop_assert_eq!(seen_len, Some(clean_bytes.len() as u64));
+            }
+            drop(fs::remove_file(&path));
+        }
+    }
+}
+
+mod read_and_repair_locked_jsonl {
+    use core::cell::Cell;
+    use std::io;
+    use std::rc::Rc;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn repairs_torn_tails_durably_on_disk_and_leaves_clean_files_unsynced(
+            prefix in "[a-z0-9]{1,8}",
+            tail in "[a-z0-9]{1,8}",
+            tag in 1u16..10_000,
+        ) {
+            let ops = LockedTailRepairOps { read: "prop read", truncate: "prop truncate" };
+            let n = TYPES_PROP_TMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "symbiote-babl-runner-repair-file-prop-{}-{tag}-{n}.jsonl",
+                std::process::id()
+            ));
+            let clean_bytes = format!("{prefix}\n").into_bytes();
+            let mut torn_bytes = clean_bytes.clone();
+            torn_bytes.extend_from_slice(tail.as_bytes());
+
+            if fs::write(&path, &clean_bytes).is_ok()
+                && let Ok(mut clean_f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let syncs = Rc::new(Cell::new(0usize));
+                let syncs_ref = Rc::clone(&syncs);
+                let clean = symbiote_runtime::sync_probe::with_sync(
+                    Rc::new(move |_| {
+                        syncs_ref.set(syncs_ref.get() + 1);
+                        Ok(())
+                    }),
+                    || read_and_repair_locked_jsonl(&mut clean_f, ops),
+                );
+                prop_assert_eq!(clean, Ok((clean_bytes.clone(), LogTailHealth::Clean)));
+                prop_assert_eq!(syncs.get(), 0);
+            }
+
+            if let Ok(mut wo_f) = OpenOptions::new().write(true).open(&path) {
+                let is_read_err = matches!(
+                    read_and_repair_locked_jsonl(&mut wo_f, ops),
+                    Err(RunnerError::Io { operation: "prop read", .. })
+                );
+                prop_assert!(is_read_err);
+            }
+
+            if fs::write(&path, &torn_bytes).is_ok()
+                && let Ok(mut fail_f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let sync_fail = symbiote_runtime::sync_probe::with_sync(
+                    Rc::new(|_| Err(io::Error::other("prop sync fail"))),
+                    || read_and_repair_locked_jsonl(&mut fail_f, ops),
+                );
+                let is_trunc_err = matches!(
+                    sync_fail,
+                    Err(RunnerError::Io { operation: "prop truncate", .. })
+                );
+                prop_assert!(is_trunc_err);
+            }
+
+            if fs::write(&path, &torn_bytes).is_ok()
+                && let Ok(mut torn_f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let syncs = Rc::new(Cell::new(0usize));
+                let syncs_ref = Rc::clone(&syncs);
+                let repaired = symbiote_runtime::sync_probe::with_sync(
+                    Rc::new(move |_| {
+                        syncs_ref.set(syncs_ref.get() + 1);
+                        Ok(())
+                    }),
+                    || read_and_repair_locked_jsonl(&mut torn_f, ops),
+                );
+                prop_assert_eq!(repaired, Ok((clean_bytes.clone(), LogTailHealth::TornTrailingLine)));
+                prop_assert_eq!(syncs.get(), 1);
+                prop_assert_eq!(fs::read(&path).ok(), Some(clean_bytes));
+            }
+            drop(fs::remove_file(&path));
+        }
+    }
+}
+
+mod load_and_repair_locked_jsonl {
+    use core::cell::Cell;
+    use std::io;
+    use std::rc::Rc;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn validates_committed_prefix_before_truncating_torn_tail(
+            prefix in "[a-z0-9]{1,8}",
+            tail in "[a-z0-9]{1,8}",
+            tag in 1u16..10_000,
+        ) {
+            let ops = LockedTailRepairOps { read: "prop read", truncate: "prop truncate" };
+            let n = TYPES_PROP_TMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "symbiote-babl-runner-load-repair-prop-{}-{tag}-{n}.jsonl",
+                std::process::id()
+            ));
+            let clean_str = format!("{prefix}\n");
+            let torn_str = format!("{clean_str}{tail}");
+
+            if fs::write(&path, clean_str.as_bytes()).is_ok()
+                && let Ok(mut wo) = OpenOptions::new().write(true).open(&path)
+            {
+                let is_read_err = matches!(
+                    load_and_repair_locked_jsonl(&mut wo, "log", ops, &mut |s| Ok(s.to_owned())),
+                    Err(RunnerError::Io { operation: "prop read", .. })
+                );
+                prop_assert!(is_read_err);
+            }
+
+            let mut bad_utf8 = b"\xff\xfe\n".to_vec();
+            bad_utf8.extend_from_slice(tail.as_bytes());
+            if fs::write(&path, &bad_utf8).is_ok()
+                && let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let is_utf8_err = matches!(
+                    load_and_repair_locked_jsonl(&mut f, "log", ops, &mut |s| Ok(s.to_owned())),
+                    Err(RunnerError::InvalidConfig { field: "log", .. })
+                );
+                prop_assert!(is_utf8_err);
+                prop_assert_eq!(fs::read(&path).ok(), Some(bad_utf8));
+            }
+
+            if fs::write(&path, torn_str.as_bytes()).is_ok()
+                && let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let is_dec_err = matches!(
+                    load_and_repair_locked_jsonl::<String>(&mut f, "log", ops, &mut |_| {
+                        Err(RunnerError::InvalidConfig { field: "log", detail: "bad".to_owned() })
+                    }),
+                    Err(RunnerError::InvalidConfig { field: "log", .. })
+                );
+                prop_assert!(is_dec_err);
+                prop_assert_eq!(fs::read_to_string(&path).ok(), Some(torn_str.clone()));
+            }
+
+            if fs::write(&path, clean_str.as_bytes()).is_ok()
+                && let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let syncs = Rc::new(Cell::new(0usize));
+                let syncs_ref = Rc::clone(&syncs);
+                let clean = symbiote_runtime::sync_probe::with_sync(
+                    Rc::new(move |_| {
+                        syncs_ref.set(syncs_ref.get() + 1);
+                        Ok(())
+                    }),
+                    || load_and_repair_locked_jsonl(&mut f, "log", ops, &mut |s| Ok(s.to_owned())),
+                );
+                prop_assert_eq!(clean, Ok((clean_str.clone(), LogTailHealth::Clean)));
+                prop_assert_eq!(syncs.get(), 0);
+            }
+
+            if fs::write(&path, torn_str.as_bytes()).is_ok()
+                && let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let sync_err = symbiote_runtime::sync_probe::with_sync(
+                    Rc::new(|_| Err(io::Error::other("prop sync fail"))),
+                    || load_and_repair_locked_jsonl(&mut f, "log", ops, &mut |s| Ok(s.to_owned())),
+                );
+                let is_trunc_err = matches!(
+                    sync_err,
+                    Err(RunnerError::Io { operation: "prop truncate", .. })
+                );
+                prop_assert!(is_trunc_err);
+            }
+
+            if fs::write(&path, torn_str.as_bytes()).is_ok()
+                && let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let syncs = Rc::new(Cell::new(0usize));
+                let syncs_ref = Rc::clone(&syncs);
+                let repaired = symbiote_runtime::sync_probe::with_sync(
+                    Rc::new(move |_| {
+                        syncs_ref.set(syncs_ref.get() + 1);
+                        Ok(())
+                    }),
+                    || load_and_repair_locked_jsonl(&mut f, "log", ops, &mut |s| Ok(s.to_owned())),
+                );
+                prop_assert_eq!(repaired, Ok((clean_str.clone(), LogTailHealth::TornTrailingLine)));
+                prop_assert_eq!(syncs.get(), 1);
+                prop_assert_eq!(fs::read_to_string(&path).ok(), Some(clean_str));
+            }
+            drop(fs::remove_file(&path));
         }
     }
 }

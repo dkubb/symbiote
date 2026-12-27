@@ -1762,4 +1762,72 @@ mod append_signals_jsonl {
         assert_eq!(checked, Some(()));
         drop(fs::remove_dir_all(&dir));
     }
+
+    #[test]
+    fn truncates_torn_tail_under_lock_before_appending_and_propagates_tail_sync_error() {
+        let dir = fresh_temp_dir("rti-append-signals-jsonl-torn");
+        let checked = (|| -> Option<()> {
+            let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
+            let digest = ArtifactDigest::sha256_from_bytes(b"rti-review-jsonl-torn").ok()?;
+            let insp = GitRangeInspection {
+                head_commit_oid: oid,
+                changed_files: Vec::new(),
+                added_lines: Vec::new(),
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+            };
+            let ev1 = try_build_observation_event(
+                "review torn 1",
+                WorkStratum::L2,
+                ClaimStatus::Observed,
+                &insp,
+                PreventionLayer::Evaluation,
+                digest.clone(),
+            )
+            .ok()?;
+            let ev2 = try_build_observation_event(
+                "review torn 2",
+                WorkStratum::L2,
+                ClaimStatus::Observed,
+                &insp,
+                PreventionLayer::Evaluation,
+                digest,
+            )
+            .ok()?;
+
+            let log_path = dir.join("review.jsonl");
+            symbiote_babl_runner::append_signals_jsonl(&log_path, std::slice::from_ref(&ev1))
+                .ok()?;
+            let mut with_torn = fs::read(&log_path).ok()?;
+            with_torn.extend_from_slice(b"{\"torn_review\":true");
+            fs::write(&log_path, &with_torn).ok()?;
+            let torn_sync_err = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(|_| Err(io::Error::other("review tail sync fail"))),
+                || {
+                    symbiote_babl_runner::append_signals_jsonl(
+                        &log_path,
+                        std::slice::from_ref(&ev2),
+                    )
+                },
+            );
+            assert!(matches!(
+                torn_sync_err,
+                Err(RunnerError::Io {
+                    operation: "truncate torn signal log tail",
+                    ref detail,
+                }) if detail.contains("review tail sync fail")
+            ));
+
+            fs::write(&log_path, &with_torn).ok()?;
+            symbiote_babl_runner::append_signals_jsonl(&log_path, std::slice::from_ref(&ev2))
+                .ok()?;
+            let repaired_text = fs::read_to_string(&log_path).ok()?;
+            assert_eq!(repaired_text.lines().count(), 2);
+            assert!(!repaired_text.contains("torn_review"));
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
 }
