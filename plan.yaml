@@ -68,11 +68,51 @@ tasks:
   evidence: 'Four steps, each in its own commit. (1) app_crash_and_resume crashes up to five times per session at random progress lines or at the end, with capacity 1 to 4, and checks sym status after each crash and that no task starts again after it ended. (2) It runs random plans of two to six tasks, of which up to two stop, fail or answer wrong twice, and expects exactly the tasks that no failed task comes before, and a halt as idle that a resume repeats. (3) New track app_resume_settings (@APP-45): one changed setting over plan_bindings.json of the current and of older versions is refused by name without any change on disk. (4) New track app_state_damage (@APP-46): one damaged file, compared by sym status, resume and reconcile. Planted defects caught: crash track 10 of 11 (3 of 8 before this task), settings 12 of 14, damage 3 of 6; the misses are in code for tick budgets or remove one of two equal checks. Seeds that pass: 9502000 to 9504999 (crash), 9500000 to 9501499 (settings), 9660000 to 9699999 (damage), and all tracks of steps 1 to 3 with seeds 9610000 to 9610999. Found: T-BUG-LOGS-ACCEPT-CHANGED-TEXT, with an expected-fail test. Also in this branch: stricter checks in the cgroup_leaf track after a review, T-BUG-CGROUP-FAILED-ATTACH-FORGETS-LEAF, and T-ADD-DST-HUNT-COMPARISON-GAPS. Recorded head: 5bc0d7997fd467f9fbf135d634588e06aa8c2a12.'
 - id: T-ADD-DST-APP-TRACK-CHECKS
   title: Strengthen the checks of the app crash, settings and damage tracks
-  description: 'Maturity: publishable. A review of T-ADD-DST-APP-CRASH-VARIETY found defects that its tracks would not see, so parts of its evidence are stronger than the checks. The findings come from reading the code; confirm each with a planted defect first, and record it if it is wrong. All paths are in apps/symbiote/tests/integration. (1) app_dst.rs, app_crash_and_resume: read ended tasks from event_log.jsonl and not only from progress lines, as World::check_log in app_dst/long_history.rs does; check that each reachable task was started, and that a task that answers wrong twice was asked exactly twice; let the crash point reach each progress line, now it is at most 18; check that the resume after an idle halt halts again at once. (2) app_dst/state_damage.rs: also run sym reconcile when sym status answers, and check that a refused command changes no file; decide from the damage itself if it must be refused, for example an unknown format_version, instead of only comparing the commands with each other; compare the result of a run without damage with the undamaged session; excuse a wrong context only if the flipped bit is in stored text, or drop the excuse once T-BUG-LOGS-ACCEPT-CHANGED-TEXT is fixed. (3) app_dst/resume_settings.rs: when a bindings file also lost a task directory, check the changed setting on its own too. Acceptance: each point has a planted defect that the old check misses and the new one catches, or a recorded reason; new seeds pass on each changed track; the evidence names the qualifications that stay. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
-  assignee: https://github.com/dkubb
+  description: 'Maturity: publishable. A review of T-ADD-DST-APP-CRASH-VARIETY found
+    defects that its tracks would not see, so parts of its evidence are stronger than
+    the checks. The findings come from reading the code; confirm each with a planted
+    defect first, and record it if it is wrong. All paths are in apps/symbiote/tests/integration.
+    (1) app_dst.rs, app_crash_and_resume: read ended tasks from event_log.jsonl and
+    not only from progress lines, as World::check_log in app_dst/long_history.rs does;
+    check that each reachable task was started, and that a task that answers wrong
+    twice was asked exactly twice; let the crash point reach each progress line, now
+    it is at most 18; check that the resume after an idle halt halts again at once.
+    (2) app_dst/state_damage.rs: also run sym reconcile when sym status answers, and
+    check that a refused command changes no file; decide from the damage itself if
+    it must be refused, for example an unknown format_version, instead of only comparing
+    the commands with each other; compare the result of a run without damage with
+    the undamaged session; excuse a wrong context only if the flipped bit is in stored
+    text, or drop the excuse once T-BUG-LOGS-ACCEPT-CHANGED-TEXT is fixed. (3) app_dst/resume_settings.rs:
+    when a bindings file also lost a task directory, check the changed setting on
+    its own too. Acceptance: each point has a planted defect that the old check misses
+    and the new one catches, or a recorded reason; new seeds pass on each changed
+    track; the evidence names the qualifications that stay. Pass cargo xtask ci, cargo
+    xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: completed
+  assignee: claude-code://primary/1
   depends_on:
   - T-ADD-DST-APP-CRASH-VARIETY
+  git_branch: dkubb/add/dst-app-track-checks
+  git_base_revision: ef2c83f7d0dddd8df1b95d57fb76e8f6df9a250e
+  git_head_revision: 2741cf28d954b858356afc44196ef40367840b4c
+  evidence: 'All points of the review are in the three app tracks, merged as PR 107
+    with CI, coverage and supply-chain gates green. (1) app_crash_and_resume reads
+    ended tasks from event_log.jsonl, checks that each reachable task started, that
+    a task that answers wrong twice is asked exactly twice, and draws the crash point
+    from up to 45 progress lines. (2) app_state_damage judges from the damage itself
+    what must be refused, also runs sym reconcile, and checks that a refused command
+    changes no file. (3) app_resume_settings also tries the changed setting on its
+    own when a task directory is gone. Planted defects that the old checks missed:
+    a third ask and a task that never starts (134 and 149 of 800 seeds), and a reconcile
+    that ignores missing contexts. Not caught: a future format version read as current,
+    because the typed reader checks it a second time. For (3) no plant shows a difference.
+    Seeds that pass: 9870000 to 9872499 (crash), 9860000 to 9870499 (damage), 9852000
+    to 9853199 (settings), and all 46 tracks with 9880000 to 9880999. Found: T-BUG-RECONCILE-ACCEPTS-DAMAGED-ARTIFACTS,
+    with an expected-fail test, and lost and moved log lines, added to T-BUG-LOGS-ACCEPT-CHANGED-TEXT.
+    Qualifications that stay: the number of asks is exact only for tasks that begin
+    and end in one run; the limit of 45 lines comes from 2248 observed runs, which
+    print at most 42; damage without a meaning, which must keep the status, stands
+    in for a separate run without damage. Recorded head: 2741cf28d954b858356afc44196ef40367840b4c.'
 - id: T-ADD-DST-HUNT-COMPARISON-GAPS
   title: Close the gaps that a review found in the comparison with the old hunt branch
   description: 'Maturity: publishable. A review of T-ADD-DST-HUNT-BRANCH-TRACKS after
