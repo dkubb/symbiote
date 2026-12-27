@@ -6,17 +6,20 @@ use std::path::Path;
 use proptest::prelude::*;
 use serde_json::json;
 
+use super::test_support::{
+    build_command_specs, build_xtask_command_specs, evaluate_gate, evaluate_gate_with_floor,
+    evaluate_gate_with_floor_and_slack, format_report, format_report_with_floor,
+    parse_llvm_cov_totals,
+};
 use super::{
     CoverageConfig, CoverageFloor, CoverageMode, CoverageSlackCap, CoverageSuite,
     CoverageToolchain, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, LlvmCovAxisDto,
     WORKSPACE_COVERAGE_FLOOR, WORKSPACE_COVERAGE_SLACK_CAP, WORKSPACE_PROPERTY_COVERAGE_FLOOR,
     WORKSPACE_PROPERTY_COVERAGE_SLACK_CAP, XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP,
     XTASK_PROPERTY_COVERAGE_FLOOR, XTASK_PROPERTY_COVERAGE_SLACK_CAP, append_uncovered_files,
-    build_command_specs, build_xtask_command_specs, decode_report_stdout, evaluate_gate,
-    evaluate_gate_with_floor, evaluate_gate_with_floor_and_slack, format_report,
-    format_report_with_floor, parse_args, parse_axis_dto, parse_llvm_cov_report,
-    parse_llvm_cov_totals, resolve_coverage_toolchain, resolve_coverage_toolchain_with, run,
-    run_command_stdout, run_with_cargo, workspace_floor_for_suite, xtask_floor_for_suite,
+    decode_report_stdout, parse_args, parse_axis_dto, parse_llvm_cov_report,
+    resolve_coverage_toolchain, resolve_coverage_toolchain_with, run, run_command_stdout,
+    run_with_cargo, workspace_floor_for_suite, xtask_floor_for_suite,
 };
 use crate::domain::{AxisCounts, CoverageAxis};
 

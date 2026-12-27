@@ -113,22 +113,6 @@ struct CommandSpec {
     envs: Vec<(OsString, OsString)>,
 }
 
-#[cfg(test)]
-fn build_command_specs(
-    toolchain: &str,
-    suite: CoverageSuite,
-) -> (CommandSpec, CommandSpec, CommandSpec) {
-    build_command_specs_with(OsStr::new("cargo"), toolchain, suite, &[])
-}
-
-#[cfg(test)]
-fn build_xtask_command_specs(
-    toolchain: &str,
-    suite: CoverageSuite,
-) -> (CommandSpec, CommandSpec, CommandSpec) {
-    build_xtask_command_specs_with(OsStr::new("cargo"), toolchain, suite, &[])
-}
-
 fn apply_suite_to_test_spec(
     args: &mut Vec<OsString>,
     envs: &mut Vec<(OsString, OsString)>,
@@ -464,30 +448,6 @@ fn parse_args(extra_args: &[String]) -> Result<CoverageConfig, String> {
     })
 }
 
-#[cfg(test)]
-fn evaluate_gate(totals: CoverageTotals, mode: CoverageMode) -> Result<(), String> {
-    evaluate_gate_with_floor(totals, mode, WORKSPACE_COVERAGE_FLOOR)
-}
-
-#[cfg(test)]
-fn evaluate_gate_with_floor(
-    totals: CoverageTotals,
-    mode: CoverageMode,
-    floor: CoverageFloor,
-) -> Result<(), String> {
-    evaluate_gate_with_floor_and_slack(totals, mode, floor, WORKSPACE_COVERAGE_SLACK_CAP)
-}
-
-#[cfg(test)]
-fn evaluate_gate_with_floor_and_slack(
-    totals: CoverageTotals,
-    mode: CoverageMode,
-    floor: CoverageFloor,
-    slack_cap: CoverageSlackCap,
-) -> Result<(), String> {
-    evaluate_gate_for("workspace", "WORKSPACE_COVERAGE_FLOOR", totals, mode, floor, slack_cap)
-}
-
 fn evaluate_gate_for(
     scope_label: &str,
     floor_const_name: &str,
@@ -584,32 +544,6 @@ fn evaluate_gate_for(
             ))
         }
     }
-}
-
-#[cfg(test)]
-fn format_report(
-    totals: CoverageTotals,
-    config: CoverageConfig,
-    toolchain: &CoverageToolchain,
-) -> String {
-    format_report_with_floor(totals, config, toolchain, WORKSPACE_COVERAGE_FLOOR)
-}
-
-#[cfg(test)]
-fn format_report_with_floor(
-    totals: CoverageTotals,
-    config: CoverageConfig,
-    toolchain: &CoverageToolchain,
-    floor: CoverageFloor,
-) -> String {
-    format_report_for(
-        "WORKSPACE COVERAGE SUMMARY",
-        "WORKSPACE_COVERAGE_FLOOR",
-        totals,
-        config,
-        toolchain,
-        floor,
-    )
 }
 
 fn format_report_for(
@@ -770,11 +704,6 @@ pub(crate) fn parse_axis_dto(
     }
 }
 
-#[cfg(test)]
-fn parse_llvm_cov_totals(json: &str) -> Result<CoverageTotals, String> {
-    parse_llvm_cov_report(json).map(|(totals, _)| totals)
-}
-
 fn parse_llvm_cov_report(json: &str) -> Result<(CoverageTotals, Vec<String>), String> {
     let report: LlvmCovExportDto = serde_json::from_str(json)
         .map_err(|err| format!("failed to parse llvm-cov JSON summary: {err}"))?;
@@ -808,6 +737,74 @@ fn parse_llvm_cov_report(json: &str) -> Result<(CoverageTotals, Vec<String>), St
         }
     }
     Ok((combined, uncovered))
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+
+    pub(super) fn build_command_specs(
+        toolchain: &str,
+        suite: CoverageSuite,
+    ) -> (CommandSpec, CommandSpec, CommandSpec) {
+        build_command_specs_with(OsStr::new("cargo"), toolchain, suite, &[])
+    }
+
+    pub(super) fn build_xtask_command_specs(
+        toolchain: &str,
+        suite: CoverageSuite,
+    ) -> (CommandSpec, CommandSpec, CommandSpec) {
+        build_xtask_command_specs_with(OsStr::new("cargo"), toolchain, suite, &[])
+    }
+
+    pub(super) fn evaluate_gate(totals: CoverageTotals, mode: CoverageMode) -> Result<(), String> {
+        evaluate_gate_with_floor(totals, mode, WORKSPACE_COVERAGE_FLOOR)
+    }
+
+    pub(super) fn evaluate_gate_with_floor(
+        totals: CoverageTotals,
+        mode: CoverageMode,
+        floor: CoverageFloor,
+    ) -> Result<(), String> {
+        evaluate_gate_with_floor_and_slack(totals, mode, floor, WORKSPACE_COVERAGE_SLACK_CAP)
+    }
+
+    pub(super) fn evaluate_gate_with_floor_and_slack(
+        totals: CoverageTotals,
+        mode: CoverageMode,
+        floor: CoverageFloor,
+        slack_cap: CoverageSlackCap,
+    ) -> Result<(), String> {
+        evaluate_gate_for("workspace", "WORKSPACE_COVERAGE_FLOOR", totals, mode, floor, slack_cap)
+    }
+
+    pub(super) fn format_report(
+        totals: CoverageTotals,
+        config: CoverageConfig,
+        toolchain: &CoverageToolchain,
+    ) -> String {
+        format_report_with_floor(totals, config, toolchain, WORKSPACE_COVERAGE_FLOOR)
+    }
+
+    pub(super) fn format_report_with_floor(
+        totals: CoverageTotals,
+        config: CoverageConfig,
+        toolchain: &CoverageToolchain,
+        floor: CoverageFloor,
+    ) -> String {
+        format_report_for(
+            "WORKSPACE COVERAGE SUMMARY",
+            "WORKSPACE_COVERAGE_FLOOR",
+            totals,
+            config,
+            toolchain,
+            floor,
+        )
+    }
+
+    pub(super) fn parse_llvm_cov_totals(json: &str) -> Result<CoverageTotals, String> {
+        parse_llvm_cov_report(json).map(|(totals, _)| totals)
+    }
 }
 
 #[cfg(test)]

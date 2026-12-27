@@ -1,13 +1,16 @@
 use std::ffi::{OsStr, OsString};
 
+use super::test_support::{
+    build_command_specs, build_xtask_command_specs, evaluate_gate, evaluate_gate_with_floor,
+    evaluate_gate_with_floor_and_slack, format_report, format_report_with_floor,
+    parse_llvm_cov_totals,
+};
 use super::{
     AxisCounts, CoverageAxis, CoverageConfig, CoverageFloor, CoverageMode, CoverageSlackCap,
     CoverageSuite, CoverageToolchain, CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN,
     PROPTEST_RNG_SEED_ENV, WORKSPACE_COVERAGE_FLOOR, WORKSPACE_COVERAGE_SLACK_CAP,
-    XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP, build_command_specs, build_xtask_command_specs,
-    decode_report_stdout, evaluate_gate, evaluate_gate_with_floor,
-    evaluate_gate_with_floor_and_slack, format_report, format_report_with_floor, parse_args,
-    parse_llvm_cov_totals, resolve_coverage_toolchain, resolve_coverage_toolchain_with, run,
+    XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP, decode_report_stdout, parse_args,
+    resolve_coverage_toolchain, resolve_coverage_toolchain_with, run,
 };
 
 fn sample_json(
