@@ -768,40 +768,40 @@ fn reconcile_session_jobs_with_max_events(
                     },
                 )
                 .map_err(|err| err.0)?;
-            crate::plan_runner::load_persisted_status_plan(&dir_for_guard).and_then(|plan| {
+            let canonical_dir = store.dir().to_path_buf();
+            crate::plan_runner::load_persisted_status_plan(&canonical_dir).and_then(|plan| {
                 Coordinator::recover_with_context_sink(
-                        store,
-                        InMemoryPatternCatalog::<
-                            symbiote_kernel::CapabilityId,
-                            symbiote_petri::GuardTag,
-                        >::new(),
-                        symbiote_runtime::OrderedWorkerPort::new(ReconcileWorker::default()),
-                        DeterministicEnv::new(),
-                        plan.scheduler_policy(),
-                        contexts,
-                        context_log,
-                    )
-                    .map_err(AppError::from)
-                    .and_then(|mut coord| {
-                        let canonical_dir = coord.store().dir().to_path_buf();
-                        require_reconcile_session_id(coord.view()).and_then(|session_id| {
-                            validate_reconcile_targets_and_capacity(
-                                coord.view(),
-                                session_id,
-                                options,
-                                max_events,
-                            )
-                            .and_then(|targets| {
-                                DurableProvenanceIndex::load(&canonical_dir).and_then(|_| {
-                                    persistence
-                                        .open_artifact_store()
-                                        .map_err(store_err_to_app)
-                                        .and_then(|mut artifact_store| {
-                                            store_reconcile_rationale_artifact(
-                                                &mut artifact_store,
-                                                &options.evidence,
-                                            )
-                                        })
+                    store,
+                    InMemoryPatternCatalog::<
+                        symbiote_kernel::CapabilityId,
+                        symbiote_petri::GuardTag,
+                    >::new(),
+                    symbiote_runtime::OrderedWorkerPort::new(ReconcileWorker::default()),
+                    DeterministicEnv::new(),
+                    plan.scheduler_policy(),
+                    contexts,
+                    context_log,
+                )
+                .map_err(AppError::from)
+                .and_then(|mut coord| {
+                    require_reconcile_session_id(coord.view()).and_then(|session_id| {
+                        validate_reconcile_targets_and_capacity(
+                            coord.view(),
+                            session_id,
+                            options,
+                            max_events,
+                        )
+                        .and_then(|targets| {
+                            DurableProvenanceIndex::load(&canonical_dir).and_then(|_| {
+                                SessionPersistence::open(&canonical_dir)
+                                    .and_then(|p| p.open_artifact_store())
+                                    .map_err(store_err_to_app)
+                                    .and_then(|mut artifact_store| {
+                                        store_reconcile_rationale_artifact(
+                                            &mut artifact_store,
+                                            &options.evidence,
+                                        )
+                                    })
                                         .and_then(|rationale_digest| {
                                             targets
                                                 .into_iter()
