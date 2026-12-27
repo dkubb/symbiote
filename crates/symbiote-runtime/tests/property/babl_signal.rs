@@ -152,7 +152,10 @@ mod babl_signal {
             kind_a in 0usize..7,
             kind_b in 0usize..7,
             hex in "[0-9a-f]{40}",
-            bad_ver in 2u8..=10,
+            bad_ver in prop_oneof![
+                Just(BablFormatVersion::CURRENT.as_inner().get() + 1),
+                (BablFormatVersion::CURRENT.as_inner().get() + 1)..=10u8,
+            ],
         ) {
             let n = PROP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
@@ -312,16 +315,21 @@ mod babl_signal {
                     Err(BablSignalLogError::LineTooLong { line: 1, max: 8 })
                 );
                 prop_assert!(too_long);
-                let tampered_ver = raw.replacen(
-                    "\"format_version\":1",
-                    &format!("\"format_version\":{bad_ver}"),
-                    1,
-                );
-                let bad_ver_err = matches!(
-                    decode_babl_signal_log(&tampered_ver),
-                    Err(BablSignalLogError::InvalidLine { line: 1, .. })
-                );
-                prop_assert!(bad_ver_err);
+                let current_field =
+                    format!("\"format_version\":{}", BablFormatVersion::CURRENT.as_inner().get());
+                let next_ver = BablFormatVersion::CURRENT.as_inner().get() + 1;
+                for ver in [bad_ver, next_ver] {
+                    let tampered_ver = raw.replacen(
+                        &current_field,
+                        &format!("\"format_version\":{ver}"),
+                        1,
+                    );
+                    let bad_ver_err = matches!(
+                        decode_babl_signal_log(&tampered_ver),
+                        Err(BablSignalLogError::InvalidLine { line: 1, .. })
+                    );
+                    prop_assert!(bad_ver_err);
+                }
                 let tampered_depth = raw.replacen("\"depth\":0", "\"depth\":5", 1);
                 let bad_depth_err = matches!(
                     decode_babl_signal_log(&tampered_depth),
