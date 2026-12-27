@@ -164,3 +164,16 @@ fn each_form_of_unsafe_is_found() {
     }
     assert!(missed.is_empty(), "the review does not see an unsafe form: {missed:?}");
 }
+
+/// Known flaw: `T-BUG-REVIEW-FAILS-ON-MANY-TAGS`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a change with many tags has no review")]
+fn change_with_many_tags_is_reviewed() {
+    let mut repo = Repo::new("tags").expect("a repository");
+    let tags: Vec<String> = (1..=80).map(|tag| format!("@TAG-{tag}\n")).collect();
+    repo.write("docs/notes.md", &tags.concat()).expect("tags");
+    repo.write("crates/one/src/lib.rs", UNSAFE_LINE).expect("a change");
+    let told = repo.review();
+    let is_found = told.as_ref().is_ok_and(|told| finds(told, "no-unsafe"));
+    assert!(is_found, "a change with many tags has no review: {:?}", told.err());
+}
