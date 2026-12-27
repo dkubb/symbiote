@@ -3261,4 +3261,23 @@ mod execute_watch_with_ports {
         let next: Vec<u64> = states.values().map(|state| state.next_seed).collect();
         assert_eq!(next, [0], "the sweep counts as done");
     }
+
+    /// More failures than the watch takes from one sweep: nine tracks with the eight that a track
+    /// prints at most.
+    ///
+    /// Known flaw: `T-BUG-WATCH-DROPS-FAILURES-OVER-LIMIT`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "a failure is in no signal, and the sweep counts as done")]
+    fn sweep_with_too_many_failures_does_not_count_as_done_in_silence() {
+        let failures: Vec<(u8, u64)> =
+            (0..9).flat_map(|track| (0..8).map(move |seed| (track, seed))).collect();
+        let (ended, after) = run_over("many-failures", "", &failures).expect("a run");
+        assert!(ended.is_ok(), "{ended:?}");
+        let (records, _) = parse_and_replay_signal_log(&after).expect("a log");
+        let states = rehydrate_commit_states(&records);
+        let is_done = states.values().any(|state| state.next_seed > 0);
+        // A signal may also just tell how many there were.
+        let is_told = after.contains("track=t8 seed=7 ") || after.contains("72 failures");
+        assert!(is_told || !is_done, "a failure is in no signal, and the sweep counts as done");
+    }
 }
