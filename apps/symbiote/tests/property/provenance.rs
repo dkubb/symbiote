@@ -247,10 +247,14 @@ mod complete_provenance_surface {
             slug in "[a-z0-9]{2,8}",
         ) {
             // Version domain, WorktreeCommitChange, WorktreeCommitSpan::clone, ReconcileProvenanceList
-            prop_assert_eq!(ProvenanceFormatVersion::from_str("1"), Ok(ProvenanceFormatVersion::CURRENT));
+            let current = ProvenanceFormatVersion::CURRENT.as_u8();
+            prop_assert_eq!(
+                ProvenanceFormatVersion::from_str(&current.to_string()),
+                Ok(ProvenanceFormatVersion::CURRENT)
+            );
             prop_assert!(ProvenanceFormatVersion::from_str("abc").is_err());
-            prop_assert!(ProvenanceFormatVersion::from_str("2").is_err());
-            prop_assert_eq!(ProvenanceFormatVersion::CURRENT.to_string(), "1");
+            prop_assert!(ProvenanceFormatVersion::from_str(&(current + 1).to_string()).is_err());
+            prop_assert_eq!(ProvenanceFormatVersion::CURRENT.to_string(), current.to_string());
             for &ch in WorktreeCommitChange::members() {
                 prop_assert_eq!(WorktreeCommitChange::parse(ch.as_str()), Ok(ch));
             }

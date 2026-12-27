@@ -47,13 +47,25 @@ mod cli_output_format_version {
 
         proptest! {
             #[test]
-            fn accepts_only_version_one_and_returns_one(raw in 1u8..=u8::MAX) {
-                if let Some(nz) = NonZeroU8::new(raw) {
-                    let parsed = CliOutputFormatVersion::try_new(nz);
-                    if raw == 1 {
-                        prop_assert_eq!(parsed.ok().map(CliOutputFormatVersion::as_u8), Some(1));
-                    } else {
-                        prop_assert!(parsed.is_err());
+            fn accepts_up_to_current_version_and_rejects_future_versions(
+                raw in prop_oneof![
+                    Just(CliOutputFormatVersion::CURRENT.as_u8()),
+                    Just(CliOutputFormatVersion::CURRENT.as_u8() + 1),
+                    1u8..=u8::MAX,
+                ]
+            ) {
+                let current = CliOutputFormatVersion::CURRENT.as_u8();
+                for candidate in [raw, current, current + 1] {
+                    if let Some(nz) = NonZeroU8::new(candidate) {
+                        let parsed = CliOutputFormatVersion::try_new(nz);
+                        if candidate <= current {
+                            prop_assert_eq!(
+                                parsed.ok().map(CliOutputFormatVersion::as_u8),
+                                Some(candidate)
+                            );
+                        } else {
+                            prop_assert!(parsed.is_err());
+                        }
                     }
                 }
             }
@@ -74,7 +86,10 @@ mod cli_output_format_version {
                 #[test]
                 fn always_matches_current_version(_seed in 0u8..=16) {
                     prop_assert_eq!(CliOutputFormatVersion::default(), CliOutputFormatVersion::CURRENT);
-                    prop_assert_eq!(CliOutputFormatVersion::default().as_u8(), 1);
+                    prop_assert_eq!(
+                        CliOutputFormatVersion::default().as_u8(),
+                        CliOutputFormatVersion::CURRENT.as_u8()
+                    );
                 }
             }
         }

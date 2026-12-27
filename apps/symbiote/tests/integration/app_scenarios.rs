@@ -3510,7 +3510,7 @@ fn verify_plan_bindings_rejects_future_and_invalid_versions(
 }
 
 #[cfg(feature = "sim")]
-fn verify_v0_and_v1_plan_bindings_resume_and_status(
+fn verify_plan_bindings_golden_fixtures_resume_and_status(
     resume_opts: &RunPlanOptions,
     state_dir: &StateDirPath,
     reconcile_opts: &symbiote::ReconcileOptions,
@@ -3564,13 +3564,20 @@ fn verify_v0_and_v1_plan_bindings_resume_and_status(
     v2_fixture["bindings"][0]["working_dir"] = json!(task_dir_str);
     fs::write(&bindings_path, serde_json::to_vec(&v2_fixture).ok()?).ok()?;
     assert_eq!(inspect_session_status(state_dir).ok()?.disposition, StatusDisposition::Completed);
+
+    let mut v3_fixture: Value =
+        serde_json::from_slice(include_bytes!("../fixtures/plan_bindings_v3.json")).ok()?;
+    v3_fixture["base_dir"] = json!(task_dir_str);
+    v3_fixture["bindings"][0]["working_dir"] = json!(task_dir_str);
+    fs::write(&bindings_path, serde_json::to_vec(&v3_fixture).ok()?).ok()?;
+    assert_eq!(inspect_session_status(state_dir).ok()?.disposition, StatusDisposition::Completed);
     Some(())
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-23`).
 #[cfg(feature = "sim")]
 #[test]
-fn app_23_plan_bindings_writes_v2_loads_v0_v1_v2_fixtures_and_fails_closed_on_future_versions() {
+fn app_23_plan_bindings_writes_current_loads_golden_fixtures_and_fails_closed_on_future_versions() {
     let checked = (|| -> Option<()> {
         let dir = ScenarioTempDir::new("app23-format-version").ok()?;
         let plan_file = dir.0.join("plan.yaml");
@@ -3621,16 +3628,19 @@ fn app_23_plan_bindings_writes_v2_loads_v0_v1_v2_fixtures_and_fails_closed_on_fu
         assert!(matches!(first_run, Err(AppError::JobsInDoubt(_))));
 
         let bindings_path = state_path.join("plan_bindings.json");
-        let persisted_v1 = fs::read(&bindings_path).ok()?;
+        let persisted_current = fs::read(&bindings_path).ok()?;
         assert_eq!(
             symbiote_runtime::probe_json_format_version(
-                &persisted_v1,
+                &persisted_current,
                 symbiote_runtime::PersistedArtifactKind::PlanBindings,
             ),
             Ok(symbiote_runtime::FormatVersion::CURRENT)
         );
-        let parsed_v3: Value = serde_json::from_slice(&persisted_v1).ok()?;
-        assert_eq!(parsed_v3["format_version"], 3);
+        let parsed_current: Value = serde_json::from_slice(&persisted_current).ok()?;
+        assert_eq!(
+            parsed_current["format_version"],
+            symbiote_runtime::FormatVersion::CURRENT.as_u8()
+        );
 
         let resume_opts = RunPlanOptions {
             resume: ResumeMode::Resume,
@@ -3652,9 +3662,9 @@ fn app_23_plan_bindings_writes_v2_loads_v0_v1_v2_fixtures_and_fails_closed_on_fu
             &reconcile_opts,
             &clock,
         )?;
-        fs::write(&bindings_path, &persisted_v1).ok()?;
+        fs::write(&bindings_path, &persisted_current).ok()?;
 
-        verify_v0_and_v1_plan_bindings_resume_and_status(
+        verify_plan_bindings_golden_fixtures_resume_and_status(
             &resume_opts,
             &state_dir,
             &reconcile_opts,
