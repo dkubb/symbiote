@@ -49,8 +49,29 @@ tasks:
     not matter. If a later backtest should be able to clear an older mutant, that
     needs evidence that names the mutant; decide that separately. Two backtests of
     one rule then count as two.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  git_branch: dkubb/fix/babl-backtest-hides-mutants
+  git_base_revision: 5a5c2f88af1ce10632e9b371dc4a7b32f30017dd
+  git_head_revision: 1eb4b7f1234fb3e331a2708c7b173c56443ab93b
+  evidence: 'Host: macOS arm64 (aarch64-apple-darwin). Product fix commit 57b915092d9790e113be80c7b96cc9224a6bbc1e
+    + xtask floor commit 1eb4b7f1234fb3e331a2708c7b173c56443ab93b. Introduced Verus-verified
+    MutationEvidenceCounts (type invariant mutants_killed <= mutants_tested, monotone
+    record_backtest/record_surviving_mutant, lemma_mutation_evidence_order_invariant,
+    lemma_backtests_never_clear_surviving_mutants, lemma_surviving_mutant_blocks_retirement_after_backtests),
+    updated build_compaction_proposal, removed #[should_panic] on a_mutant_that_survived_before_a_clean_backtest_blocks_retirement,
+    tightened preference_rulings DST oracle (removed hidden workaround, verified exact
+    tested/killed counts and gate status across seeds 1..=60), updated @BABL-15 in
+    spec/features/babl.feature and docs/verification.md, and raised symbiote-babl
+    Verus floor 507 -> 523. Verified: cargo xtask fmt-check, docs, verify, lint, doc-build,
+    deny, test (including preference_rulings DST track), verus (all 16 packages; symbiote-babl
+    523/523 verified, 0 errors, 0 escapes, 0 auto-triggers; xtask 745/745), coverage
+    --fixed and --property (100.00% 4-axis: workspace 63332 regions / 8333 functions
+    / 65718 lines / 6794 branches, 0 missed; xtask 21053 / 1723 / 19253 / 4834, 0
+    missed), isolated cargo xtask rti --function on all 8 added/changed public preference
+    functions (unit=true, property=true, combined=true, 0 surviving mutants). Independent
+    read-only sibling sweep across all 16 production files in crates/symbiote-babl/src/
+    and crates/symbiote-babl-runner/src/: 0 confirmed siblings.'
 - id: T-BUG-DST-SEED-WINDOW-IGNORED
   title: Fix cargo xtask dst seed windows never reaching the simulator
   description: 'Maturity: publishable. cargo xtask dst passes --start-seed, --seeds,

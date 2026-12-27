@@ -6,12 +6,12 @@ use symbiote_event_log::EventId;
 
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid,
-    HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec, MutationExitCheck,
-    ObservationPayload, PreferenceAlignmentKind, PreferenceRule, PreferenceStatus,
-    PreferenceTension, PreventionLayer, ProposalPayload, RationaleText, ReproWitness,
-    RetirementGateStatus, RuleId, SignalBody, SignalEvent, SignalEventParams, SignalLog,
-    SignalSource, SignalSummary, TradeOffCaseStudy, WorkStratum, check_cross_preference_alignment,
-    resolve_preference_states,
+    HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec, MutationEvidenceCounts,
+    MutationExitCheck, ObservationPayload, PreferenceAlignmentKind, PreferenceRule,
+    PreferenceStatus, PreferenceTension, PreventionLayer, ProposalPayload, RationaleText,
+    ReproWitness, RetirementGateStatus, RuleId, SignalBody, SignalEvent, SignalEventParams,
+    SignalLog, SignalSource, SignalSummary, TradeOffCaseStudy, WorkStratum,
+    check_cross_preference_alignment, resolve_preference_states,
 };
 #[cfg(feature = "serde")]
 use symbiote_babl::{CompactionProposal, PreferenceAlignmentFinding};
@@ -423,10 +423,362 @@ proptest! {
     }
 }
 
+mod mutation_evidence_counts {
+    use super::*;
+
+    fn counts_strategy() -> impl Strategy<Value = MutationEvidenceCounts> {
+        prop_oneof![
+            Just(MutationEvidenceCounts::empty()),
+            (0u32..32, 0u32..32).prop_filter_map("killed <= tested", |(t, k)| {
+                MutationEvidenceCounts::try_new(t, k)
+            }),
+            Just(
+                MutationEvidenceCounts::try_new(u32::MAX - 1, u32::MAX - 1)
+                    .unwrap_or(MutationEvidenceCounts::empty())
+            ),
+            Just(
+                MutationEvidenceCounts::try_new(u32::MAX - 1, u32::MAX - 2)
+                    .unwrap_or(MutationEvidenceCounts::empty())
+            ),
+            Just(
+                MutationEvidenceCounts::try_new(u32::MAX, u32::MAX)
+                    .unwrap_or(MutationEvidenceCounts::empty())
+            ),
+            Just(
+                MutationEvidenceCounts::try_new(u32::MAX, u32::MAX - 1)
+                    .unwrap_or(MutationEvidenceCounts::empty())
+            ),
+            Just(
+                MutationEvidenceCounts::try_new(u32::MAX, u32::MAX - 2)
+                    .unwrap_or(MutationEvidenceCounts::empty())
+            ),
+        ]
+    }
+
+    mod empty {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_zero(_dummy in any::<u8>()) {
+                let c = MutationEvidenceCounts::empty();
+                prop_assert_eq!(c.mutants_tested(), 0);
+                prop_assert_eq!(c.mutants_killed(), 0);
+                prop_assert_eq!(c.surviving_mutants(), 0);
+            }
+        }
+    }
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_iff_killed_le_tested(
+                tested in prop_oneof![0u32..16, (u32::MAX - 2)..=u32::MAX],
+                killed in prop_oneof![0u32..16, (u32::MAX - 2)..=u32::MAX],
+            ) {
+                let out = MutationEvidenceCounts::try_new(tested, killed);
+                if killed <= tested {
+                    let counts = out.ok_or_else(|| TestCaseError::fail("expected Some"))?;
+                    prop_assert_eq!(counts.mutants_tested(), tested);
+                    prop_assert_eq!(counts.mutants_killed(), killed);
+                    prop_assert_eq!(counts.surviving_mutants(), tested - killed);
+                } else {
+                    prop_assert_eq!(out, None);
+                }
+            }
+        }
+    }
+
+    mod mutants_tested {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_constructed_tested(
+                tested in 0u32..100,
+                offset in 0u32..100,
+            ) {
+                let killed = tested.saturating_sub(offset);
+                let counts = MutationEvidenceCounts::try_new(tested, killed)
+                    .ok_or_else(|| TestCaseError::fail("valid counts"))?;
+                prop_assert_eq!(counts.mutants_tested(), tested);
+            }
+        }
+    }
+
+    mod mutants_killed {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_constructed_killed_and_never_exceeds_tested(
+                tested in 0u32..100,
+                offset in 0u32..100,
+            ) {
+                let killed = tested.saturating_sub(offset);
+                let counts = MutationEvidenceCounts::try_new(tested, killed)
+                    .ok_or_else(|| TestCaseError::fail("valid counts"))?;
+                prop_assert_eq!(counts.mutants_killed(), killed);
+                prop_assert!(counts.mutants_killed() <= counts.mutants_tested());
+            }
+        }
+    }
+
+    mod surviving_mutants {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn equals_tested_minus_killed(
+                tested in 0u32..100,
+                offset in 0u32..100,
+            ) {
+                let killed = tested.saturating_sub(offset);
+                let counts = MutationEvidenceCounts::try_new(tested, killed)
+                    .ok_or_else(|| TestCaseError::fail("valid counts"))?;
+                prop_assert_eq!(counts.surviving_mutants(), tested - killed);
+            }
+        }
+    }
+
+    mod record_backtest {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn monotonically_preserves_survivors_across_backtest_sequences(
+                counts in counts_strategy(),
+                pre_fix_caught in any::<bool>(),
+                post_fix_false_positives in 0u32..3,
+            ) {
+                let clean = pre_fix_caught && post_fix_false_positives == 0;
+                let next = counts.record_backtest(pre_fix_caught, post_fix_false_positives);
+                prop_assert!(next.mutants_tested() >= counts.mutants_tested());
+                prop_assert!(next.mutants_killed() <= next.mutants_tested());
+                prop_assert!(next.surviving_mutants() >= counts.surviving_mutants());
+                if counts.surviving_mutants() > 0 || !clean {
+                    prop_assert!(next.surviving_mutants() > 0);
+                }
+                if counts.mutants_tested() < u32::MAX {
+                    prop_assert_eq!(next.mutants_tested(), counts.mutants_tested() + 1);
+                    prop_assert_eq!(
+                        next.mutants_killed(),
+                        counts.mutants_killed() + u32::from(clean)
+                    );
+                } else if clean {
+                    prop_assert_eq!(next, counts);
+                } else if counts.mutants_killed() == u32::MAX {
+                    prop_assert_eq!(next.mutants_tested(), u32::MAX);
+                    prop_assert_eq!(next.mutants_killed(), u32::MAX - 1);
+                } else {
+                    prop_assert_eq!(next, counts);
+                }
+            }
+        }
+    }
+
+    mod record_surviving_mutant {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_yields_positive_survivors_and_commutes_with_backtest(
+                counts in counts_strategy(),
+                pre_fix_caught in any::<bool>(),
+                post_fix_false_positives in 0u32..3,
+            ) {
+                let after = counts.record_surviving_mutant();
+                prop_assert!(after.mutants_tested() >= counts.mutants_tested());
+                prop_assert!(after.surviving_mutants() >= counts.surviving_mutants());
+                prop_assert!(after.surviving_mutants() > 0);
+                if counts.mutants_tested() < u32::MAX {
+                    prop_assert_eq!(after.mutants_tested(), counts.mutants_tested() + 1);
+                    prop_assert_eq!(after.mutants_killed(), counts.mutants_killed());
+                } else if counts.mutants_killed() == u32::MAX {
+                    prop_assert_eq!(after.mutants_killed(), u32::MAX - 1);
+                } else {
+                    prop_assert_eq!(after, counts);
+                }
+                if counts.mutants_tested() <= u32::MAX - 2 {
+                    let mutant_then_bt =
+                        after.record_backtest(pre_fix_caught, post_fix_false_positives);
+                    let bt_then_mutant = counts
+                        .record_backtest(pre_fix_caught, post_fix_false_positives)
+                        .record_surviving_mutant();
+                    prop_assert_eq!(mutant_then_bt, bt_then_mutant);
+                    prop_assert!(mutant_then_bt.surviving_mutants() > 0);
+                }
+            }
+        }
+    }
+}
+
 mod check_cross_preference_alignment {
     use super::*;
 
+    fn admit_bt_proposal(
+        log: &mut SignalLog,
+        seq: u64,
+        oid: &GitOid,
+        rule_name: &str,
+        layer: PreventionLayer,
+        witness: Option<ReproWitness>,
+    ) -> Result<(), TestCaseError> {
+        let ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Proposed,
+            commit_oid: oid.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Proposal(
+                ProposalPayload::try_new(
+                    RuleId::try_new(String::from(rule_name))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    layer,
+                    None,
+                    SignalSummary::try_new(String::from("prop"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    RationaleText::try_new(String::from("rat"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    witness,
+                )
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+            ),
+        })
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let id = EventId::try_new(2, seq).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert!(log.admit(id, ev).is_ok());
+        Ok(())
+    }
+
+    fn admit_mutant(
+        log: &mut SignalLog,
+        seq: u64,
+        oid: &GitOid,
+        crate_name: &str,
+    ) -> Result<(), TestCaseError> {
+        let krate = CrateName::try_new(String::from(crate_name))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let mutant = MutantSpec::try_new(String::from("m:1"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::DstMutants,
+            stratum: WorkStratum::L1,
+            status: ClaimStatus::Observed,
+            commit_oid: oid.clone(),
+            affected_crates: AffectedCrates::try_new(vec![krate.clone()]).unwrap_or_default(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Observation(ObservationPayload {
+                summary: SignalSummary::try_new(String::from("mutant"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                target_layer: None,
+                witness: Some(ReproWitness::SurvivingMutant {
+                    mutant,
+                    target_crate: krate,
+                    artifact_digest: None,
+                }),
+            }),
+        })
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let id = EventId::try_new(2, seq).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert!(log.admit(id, ev).is_ok());
+        Ok(())
+    }
+
     proptest! {
+        #[test]
+        fn accumulates_backtests_and_surviving_mutants_order_invariantly(
+            backtests in prop::collection::vec((any::<bool>(), 0u32..3), 0..=3),
+            survivors in 0u32..=2,
+            mutants_first in any::<bool>(),
+            filter_crate in any::<bool>(),
+        ) {
+            let oid = GitOid::try_new("c".repeat(40))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let strong_rule = RuleId::try_new(String::from("r:strong"))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let weak_crates: &[&str] = if filter_crate { &["symbiote-babl"] } else { &[] };
+            let rules = vec![
+                rule("r:strong", WorkStratum::L2, PreventionLayer::TypeShape, "t:ord", weak_crates, None)?,
+                rule("r:weak", WorkStratum::L1, PreventionLayer::Guidance, "t:ord", weak_crates, None)?,
+            ];
+
+            let mut log = SignalLog::with_defaults();
+            let mut seq = 1u64;
+            let push_mutants = |log: &mut SignalLog, seq: &mut u64| -> Result<(), TestCaseError> {
+                for _ in 0..survivors {
+                    admit_mutant(log, *seq, &oid, "symbiote-babl")?;
+                    *seq += 1;
+                }
+                if filter_crate {
+                    // Non-matching crate must be ignored for scoped weak rules.
+                    admit_mutant(log, *seq, &oid, "symbiote-kernel")?;
+                    *seq += 1;
+                }
+                Ok(())
+            };
+            let push_backtests = |log: &mut SignalLog, seq: &mut u64| -> Result<(), TestCaseError> {
+                // Witnessless proposal on stronger rule must not affect counts.
+                admit_bt_proposal(log, *seq, &oid, "r:strong", PreventionLayer::TypeShape, None)?;
+                *seq += 1;
+                for &(pre_fix_caught, post_fix_false_positives) in &backtests {
+                    admit_bt_proposal(
+                        log,
+                        *seq,
+                        &oid,
+                        "r:strong",
+                        PreventionLayer::TypeShape,
+                        Some(ReproWitness::HistoricalBacktest {
+                            fix_commit: oid.clone(),
+                            pre_fix_caught,
+                            post_fix_false_positives,
+                            detector_rule: strong_rule.clone(),
+                        }),
+                    )?;
+                    *seq += 1;
+                }
+                Ok(())
+            };
+
+            if mutants_first {
+                push_mutants(&mut log, &mut seq)?;
+                push_backtests(&mut log, &mut seq)?;
+            } else {
+                push_backtests(&mut log, &mut seq)?;
+                push_mutants(&mut log, &mut seq)?;
+            }
+
+            let (_, compactions) = check_cross_preference_alignment(&rules, &log);
+            prop_assert_eq!(compactions.len(), 1);
+            let check = &compactions[0].mutation_exit_check;
+            let expected_tested = u32::try_from(backtests.len()).unwrap_or(u32::MAX) + survivors;
+            let expected_killed: u32 = backtests
+                .iter()
+                .map(|&(caught, fp)| u32::from(caught && fp == 0))
+                .sum();
+            prop_assert_eq!(check.mutants_tested, expected_tested);
+            prop_assert_eq!(check.mutants_killed, expected_killed);
+
+            let expected_gate = if expected_tested == 0 {
+                RetirementGateStatus::PendingMutationEvidence
+            } else if expected_killed < expected_tested {
+                RetirementGateStatus::SurvivingMutantsRemain
+            } else {
+                RetirementGateStatus::Satisfied
+            };
+            prop_assert_eq!(compactions[0].gate_status, expected_gate);
+            if survivors > 0 {
+                prop_assert_eq!(compactions[0].gate_status, RetirementGateStatus::SurvivingMutantsRemain);
+            }
+        }
+
         #[test]
         fn aligns_rules_and_projects_active_tensions_across_recontestation(
             l1 in prop::sample::select(PreventionLayer::members()),

@@ -676,15 +676,16 @@ impl World {
                     && proposal.retiring_rule == weaker.rule_id
             });
             let proposal = proposal.ok_or_else(|| fail("preference_rulings_compactions"))?;
-            let (mut tests, mut clean, mut survivors, mut hidden) = (0, true, 0, 0);
+            let (mut tested, mut killed) = (0u32, 0u32);
             for event in self.log.accepted() {
                 let payload = event.payload();
                 match payload.body() {
                     SignalBody::Proposal(proposed) if *proposed.rule_id() == stronger.rule_id => {
-                        if let Some(witness) = proposed.witness() {
-                            tests += 1;
-                            clean = witness.is_clean_backtest_catch();
-                            hidden = survivors;
+                        if let Some(witness @ ReproWitness::HistoricalBacktest { .. }) =
+                            proposed.witness()
+                        {
+                            tested += 1;
+                            killed += u32::from(witness.is_clean_backtest_catch());
                         }
                     }
                     SignalBody::Observation(seen)
@@ -694,7 +695,7 @@ impl World {
                         if weaker.affected_crates.is_empty()
                             || named.iter().any(|name| weaker.affected_crates.contains(name))
                         {
-                            survivors += 1;
+                            tested += 1;
                         }
                     }
                     SignalBody::Observation(_)
@@ -703,19 +704,19 @@ impl World {
                     | SignalBody::HumanRuling(_) => {}
                 }
             }
-            let want = if tests == 0 && survivors == 0 {
+            let want = if tested == 0 {
                 RetirementGateStatus::PendingMutationEvidence
-            } else if survivors > 0 || !clean {
+            } else if killed < tested {
                 RetirementGateStatus::SurvivingMutantsRemain
             } else {
                 RetirementGateStatus::Satisfied
             };
-            // Known flaw: `T-BUG-BABL-BACKTEST-HIDES-MUTANTS`. A backtest makes the check forget
-            // the mutants before it. Remove this exception, and `hidden`, with the fix.
-            if hidden > 0 && hidden == survivors && clean {
-                continue;
-            }
-            check(proposal.gate_status == want, "preference_rulings_gate")?;
+            check(
+                proposal.mutation_exit_check.mutants_tested == tested
+                    && proposal.mutation_exit_check.mutants_killed == killed
+                    && proposal.gate_status == want,
+                "preference_rulings_gate",
+            )?;
             if want == RetirementGateStatus::Satisfied {
                 self.report.gates_open += 1;
             } else {

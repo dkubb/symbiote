@@ -6,12 +6,12 @@ use symbiote_event_log::EventId;
 
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid,
-    HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec, MutationExitCheck,
-    ObservationPayload, PreferenceAlignmentKind, PreferenceRule, PreferenceStatus,
-    PreferenceTension, PreventionLayer, ProposalPayload, RationaleText, ReproWitness,
-    RetirementGateStatus, RuleId, SignalBody, SignalEvent, SignalEventParams, SignalLog,
-    SignalSource, SignalSummary, TradeOffCaseStudy, WorkStratum, check_cross_preference_alignment,
-    resolve_preference_states,
+    HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec, MutationEvidenceCounts,
+    MutationExitCheck, ObservationPayload, PreferenceAlignmentKind, PreferenceRule,
+    PreferenceStatus, PreferenceTension, PreventionLayer, ProposalPayload, RationaleText,
+    ReproWitness, RetirementGateStatus, RuleId, SignalBody, SignalEvent, SignalEventParams,
+    SignalLog, SignalSource, SignalSummary, TradeOffCaseStudy, WorkStratum,
+    check_cross_preference_alignment, resolve_preference_states,
 };
 #[cfg(feature = "serde")]
 use symbiote_babl::{CompactionProposal, PreferenceAlignmentFinding};
@@ -584,8 +584,307 @@ fn check_cross_preference_alignment_emits_compactions_duplicates_and_tensions() 
     Ok(())
 }
 
+mod mutation_evidence_counts {
+    use super::*;
+
+    mod empty {
+        use super::*;
+
+        #[test]
+        fn starts_at_zero_tested_killed_and_surviving() {
+            let counts = MutationEvidenceCounts::empty();
+            assert_eq!(counts.mutants_tested(), 0);
+            assert_eq!(counts.mutants_killed(), 0);
+            assert_eq!(counts.surviving_mutants(), 0);
+        }
+    }
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn accepts_killed_le_tested_and_rejects_killed_gt_tested() {
+            let zero = MutationEvidenceCounts::try_new(0, 0);
+            assert_eq!(zero, Some(MutationEvidenceCounts::empty()));
+
+            let valid = MutationEvidenceCounts::try_new(5, 3);
+            assert!(valid.is_some());
+            if let Some(counts) = valid {
+                assert_eq!(counts.mutants_tested(), 5);
+                assert_eq!(counts.mutants_killed(), 3);
+                assert_eq!(counts.surviving_mutants(), 2);
+            }
+
+            let equal_max = MutationEvidenceCounts::try_new(u32::MAX, u32::MAX);
+            assert!(equal_max.is_some());
+            if let Some(counts) = equal_max {
+                assert_eq!(counts.mutants_tested(), u32::MAX);
+                assert_eq!(counts.mutants_killed(), u32::MAX);
+                assert_eq!(counts.surviving_mutants(), 0);
+            }
+
+            assert_eq!(MutationEvidenceCounts::try_new(0, 1), None);
+            assert_eq!(MutationEvidenceCounts::try_new(4, 5), None);
+            assert_eq!(MutationEvidenceCounts::try_new(u32::MAX - 1, u32::MAX), None);
+        }
+    }
+
+    mod mutants_tested {
+        use super::*;
+
+        #[test]
+        fn returns_total_tested_count() -> Result<(), String> {
+            assert_eq!(MutationEvidenceCounts::empty().mutants_tested(), 0);
+            let counts = MutationEvidenceCounts::try_new(7, 4).ok_or("valid counts")?;
+            assert_eq!(counts.mutants_tested(), 7);
+            Ok(())
+        }
+    }
+
+    mod mutants_killed {
+        use super::*;
+
+        #[test]
+        fn returns_killed_count() -> Result<(), String> {
+            assert_eq!(MutationEvidenceCounts::empty().mutants_killed(), 0);
+            let counts = MutationEvidenceCounts::try_new(7, 4).ok_or("valid counts")?;
+            assert_eq!(counts.mutants_killed(), 4);
+            Ok(())
+        }
+    }
+
+    mod surviving_mutants {
+        use super::*;
+
+        #[test]
+        fn returns_difference_between_tested_and_killed() -> Result<(), String> {
+            assert_eq!(MutationEvidenceCounts::empty().surviving_mutants(), 0);
+            let clean = MutationEvidenceCounts::try_new(7, 7).ok_or("valid counts")?;
+            assert_eq!(clean.surviving_mutants(), 0);
+            let surviving = MutationEvidenceCounts::try_new(7, 4).ok_or("valid counts")?;
+            assert_eq!(surviving.surviving_mutants(), 3);
+            Ok(())
+        }
+    }
+
+    mod record_backtest {
+        use super::*;
+
+        #[test]
+        fn accumulates_clean_and_unclean_backtests_and_preserves_survivors_at_saturation()
+        -> Result<(), String> {
+            let start = MutationEvidenceCounts::empty();
+            let one_clean = start.record_backtest(true, 0);
+            assert_eq!(one_clean.mutants_tested(), 1);
+            assert_eq!(one_clean.mutants_killed(), 1);
+            assert_eq!(one_clean.surviving_mutants(), 0);
+
+            let two_clean = one_clean.record_backtest(true, 0);
+            assert_eq!(two_clean.mutants_tested(), 2);
+            assert_eq!(two_clean.mutants_killed(), 2);
+            assert_eq!(two_clean.surviving_mutants(), 0);
+
+            let missed = two_clean.record_backtest(false, 0);
+            assert_eq!(missed.mutants_tested(), 3);
+            assert_eq!(missed.mutants_killed(), 2);
+            assert_eq!(missed.surviving_mutants(), 1);
+
+            let fp = start.record_backtest(true, 1);
+            assert_eq!(fp.mutants_tested(), 1);
+            assert_eq!(fp.mutants_killed(), 0);
+            assert_eq!(fp.surviving_mutants(), 1);
+
+            // Clean backtest after a survivor preserves surviving_mutants > 0.
+            let after_fp = fp.record_backtest(true, 0);
+            assert_eq!(after_fp.mutants_tested(), 2);
+            assert_eq!(after_fp.mutants_killed(), 1);
+            assert_eq!(after_fp.surviving_mutants(), 1);
+
+            // Boundary just below saturation increments normally.
+            let near_max =
+                MutationEvidenceCounts::try_new(u32::MAX - 1, u32::MAX - 2).ok_or("valid")?;
+            let near_clean = near_max.record_backtest(true, 0);
+            assert_eq!(near_clean.mutants_tested(), u32::MAX);
+            assert_eq!(near_clean.mutants_killed(), u32::MAX - 1);
+            assert_eq!(near_clean.surviving_mutants(), 1);
+
+            // At u32::MAX saturation, clean backtest never allows killed to catch up to tested.
+            let sat_survivor = near_clean.record_backtest(true, 0);
+            assert_eq!(sat_survivor.mutants_tested(), u32::MAX);
+            assert_eq!(sat_survivor.mutants_killed(), u32::MAX - 1);
+            assert_eq!(sat_survivor.surviving_mutants(), 1);
+
+            // At (u32::MAX, u32::MAX), clean backtest stays saturated clean; unclean forces 1 survivor.
+            let sat_clean = MutationEvidenceCounts::try_new(u32::MAX, u32::MAX).ok_or("valid")?;
+            let still_clean = sat_clean.record_backtest(true, 0);
+            assert_eq!(still_clean.mutants_tested(), u32::MAX);
+            assert_eq!(still_clean.mutants_killed(), u32::MAX);
+            let now_surviving = sat_clean.record_backtest(false, 0);
+            assert_eq!(now_surviving.mutants_tested(), u32::MAX);
+            assert_eq!(now_surviving.mutants_killed(), u32::MAX - 1);
+            assert_eq!(now_surviving.surviving_mutants(), 1);
+
+            // At (u32::MAX, u32::MAX - 2), unclean backtest preserves existing gap without shrinking it.
+            let sat_two = MutationEvidenceCounts::try_new(u32::MAX, u32::MAX - 2).ok_or("valid")?;
+            let sat_two_after = sat_two.record_backtest(false, 0);
+            assert_eq!(sat_two_after.mutants_tested(), u32::MAX);
+            assert_eq!(sat_two_after.mutants_killed(), u32::MAX - 2);
+            assert_eq!(sat_two_after.surviving_mutants(), 2);
+            Ok(())
+        }
+    }
+
+    mod record_surviving_mutant {
+        use super::*;
+
+        #[test]
+        fn increments_tested_only_and_keeps_positive_survivors_at_saturation() -> Result<(), String>
+        {
+            let start = MutationEvidenceCounts::empty();
+            let one = start.record_surviving_mutant();
+            assert_eq!(one.mutants_tested(), 1);
+            assert_eq!(one.mutants_killed(), 0);
+            assert_eq!(one.surviving_mutants(), 1);
+
+            let sat_clean = MutationEvidenceCounts::try_new(u32::MAX, u32::MAX).ok_or("valid")?;
+            let sat_after = sat_clean.record_surviving_mutant();
+            assert_eq!(sat_after.mutants_tested(), u32::MAX);
+            assert_eq!(sat_after.mutants_killed(), u32::MAX - 1);
+            assert_eq!(sat_after.surviving_mutants(), 1);
+            Ok(())
+        }
+    }
+}
+
 mod check_cross_preference_alignment {
     use super::*;
+
+    fn pair_rules() -> Result<alloc::vec::Vec<PreferenceRule>, String> {
+        Ok(vec![
+            make_rule(
+                "rule:strong",
+                WorkStratum::L2,
+                PreventionLayer::TypeShape,
+                "topic:order",
+                &["symbiote-babl"],
+                None,
+            )?,
+            make_rule(
+                "rule:weak",
+                WorkStratum::L2,
+                PreventionLayer::Guidance,
+                "topic:order",
+                &["symbiote-babl"],
+                None,
+            )?,
+        ])
+    }
+
+    fn clean_backtest(rule: &str) -> Result<ReproWitness, String> {
+        Ok(ReproWitness::HistoricalBacktest {
+            fix_commit: oid()?,
+            pre_fix_caught: true,
+            post_fix_false_positives: 0,
+            detector_rule: rule_id(rule)?,
+        })
+    }
+
+    fn unclean_backtest(rule: &str) -> Result<ReproWitness, String> {
+        Ok(ReproWitness::HistoricalBacktest {
+            fix_commit: oid()?,
+            pre_fix_caught: true,
+            post_fix_false_positives: 1,
+            detector_rule: rule_id(rule)?,
+        })
+    }
+
+    #[test]
+    fn accumulates_backtests_and_surviving_mutants_independently_of_order() -> Result<(), String> {
+        let rules = pair_rules()?;
+
+        // Order A: surviving mutant before clean backtest.
+        let mut mutant_first = SignalLog::with_defaults();
+        admit_mutant_obs(&mut mutant_first, ev_id(6, 1)?, "symbiote-babl")?;
+        admit_proposal(
+            &mut mutant_first,
+            ev_id(6, 2)?,
+            WorkStratum::L2,
+            "rule:strong",
+            PreventionLayer::TypeShape,
+            Some(PreventionLayer::Guidance),
+            Some(clean_backtest("rule:strong")?),
+        )?;
+
+        // Order B: clean backtest before surviving mutant.
+        let mut backtest_first = SignalLog::with_defaults();
+        admit_proposal(
+            &mut backtest_first,
+            ev_id(6, 1)?,
+            WorkStratum::L2,
+            "rule:strong",
+            PreventionLayer::TypeShape,
+            Some(PreventionLayer::Guidance),
+            Some(clean_backtest("rule:strong")?),
+        )?;
+        admit_mutant_obs(&mut backtest_first, ev_id(6, 2)?, "symbiote-babl")?;
+
+        let (_, comp_a) = check_cross_preference_alignment(&rules, &mutant_first);
+        let (_, comp_b) = check_cross_preference_alignment(&rules, &backtest_first);
+        assert_eq!(comp_a.len(), 1);
+        assert_eq!(comp_b.len(), 1);
+        assert_eq!(comp_a[0].gate_status, RetirementGateStatus::SurvivingMutantsRemain);
+        assert_eq!(comp_b[0].gate_status, RetirementGateStatus::SurvivingMutantsRemain);
+        assert_eq!(comp_a[0].mutation_exit_check.mutants_tested, 2);
+        assert_eq!(comp_a[0].mutation_exit_check.mutants_killed, 1);
+        assert_eq!(comp_b[0].mutation_exit_check.mutants_tested, 2);
+        assert_eq!(comp_b[0].mutation_exit_check.mutants_killed, 1);
+
+        // Two clean backtests accumulate to 2/2 and satisfy the gate.
+        let mut two_clean = SignalLog::with_defaults();
+        for seq in 1..=2 {
+            admit_proposal(
+                &mut two_clean,
+                ev_id(6, seq)?,
+                WorkStratum::L2,
+                "rule:strong",
+                PreventionLayer::TypeShape,
+                Some(PreventionLayer::Guidance),
+                Some(clean_backtest("rule:strong")?),
+            )?;
+        }
+        let (_, comp_two) = check_cross_preference_alignment(&rules, &two_clean);
+        assert_eq!(comp_two.len(), 1);
+        assert_eq!(comp_two[0].gate_status, RetirementGateStatus::Satisfied);
+        assert_eq!(comp_two[0].mutation_exit_check.mutants_tested, 2);
+        assert_eq!(comp_two[0].mutation_exit_check.mutants_killed, 2);
+
+        // An unclean backtest followed by a clean backtest accumulates to 1/2 and stays blocked.
+        let mut unclean_then_clean = SignalLog::with_defaults();
+        admit_proposal(
+            &mut unclean_then_clean,
+            ev_id(6, 1)?,
+            WorkStratum::L2,
+            "rule:strong",
+            PreventionLayer::TypeShape,
+            Some(PreventionLayer::Guidance),
+            Some(unclean_backtest("rule:strong")?),
+        )?;
+        admit_proposal(
+            &mut unclean_then_clean,
+            ev_id(6, 2)?,
+            WorkStratum::L2,
+            "rule:strong",
+            PreventionLayer::TypeShape,
+            Some(PreventionLayer::Guidance),
+            Some(clean_backtest("rule:strong")?),
+        )?;
+        let (_, comp_mixed) = check_cross_preference_alignment(&rules, &unclean_then_clean);
+        assert_eq!(comp_mixed.len(), 1);
+        assert_eq!(comp_mixed[0].gate_status, RetirementGateStatus::SurvivingMutantsRemain);
+        assert_eq!(comp_mixed[0].mutation_exit_check.mutants_tested, 2);
+        assert_eq!(comp_mixed[0].mutation_exit_check.mutants_killed, 1);
+        Ok(())
+    }
 
     #[test]
     fn detects_compactions_duplicates_and_re_contested_tensions() -> Result<(), String> {
