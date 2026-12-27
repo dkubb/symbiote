@@ -2616,6 +2616,32 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-VERIFY-SYN-PRIMITIVE-OBSESSION-RATCHET
+- id: T-ADD-DST-APP-TRACK-CHECKS
+  title: Strengthen the checks of the app crash, settings and damage tracks
+  description: 'Maturity: publishable. A review of T-ADD-DST-APP-CRASH-VARIETY found
+    defects that its tracks would not see, so parts of its evidence are stronger than
+    the checks. The findings come from reading the code; confirm each with a planted
+    defect first, and record it if it is wrong. All paths are in apps/symbiote/tests/integration.
+    (1) app_dst.rs, app_crash_and_resume: read ended tasks from event_log.jsonl and
+    not only from progress lines, as World::check_log in app_dst/long_history.rs does;
+    check that each reachable task was started, and that a task that answers wrong
+    twice was asked exactly twice; let the crash point reach each progress line, now
+    it is at most 18; check that the resume after an idle halt halts again at once.
+    (2) app_dst/state_damage.rs: also run sym reconcile when sym status answers, and
+    check that a refused command changes no file; decide from the damage itself if
+    it must be refused, for example an unknown format_version, instead of only comparing
+    the commands with each other; compare the result of a run without damage with
+    the undamaged session; excuse a wrong context only if the flipped bit is in stored
+    text, or drop the excuse once T-BUG-LOGS-ACCEPT-CHANGED-TEXT is fixed. (3) app_dst/resume_settings.rs:
+    when a bindings file also lost a task directory, check the changed setting on
+    its own too. Acceptance: each point has a planted defect that the old check misses
+    and the new one catches, or a recorded reason; new seeds pass on each changed
+    track; the evidence names the qualifications that stay. Pass cargo xtask ci, cargo
+    xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-ADD-DST-APP-CRASH-VARIETY
 - id: T-BUG-UNSTARTED-SESSION-IS-A-DEAD-END
   title: Let a session that never started be started again
   description: 'Maturity: publishable. If the power fails before the first event is
