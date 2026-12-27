@@ -9,8 +9,6 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
-#[cfg(test)]
-extern crate self as symbiote_babl;
 
 mod backtest;
 mod domain;

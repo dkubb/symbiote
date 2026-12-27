@@ -180,11 +180,3 @@ impl Default for SignalLog {
         Self::with_defaults()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/log.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/log.rs"]
-mod proptests;

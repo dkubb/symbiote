@@ -39,3 +39,11 @@ workspace = true
 [[test]]
 name = "babl_scenarios"
 path = "tests/integration/babl_scenarios.rs"
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+
+[[test]]
+name = "property"
+path = "tests/property/main.rs"

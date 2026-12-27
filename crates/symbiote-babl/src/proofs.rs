@@ -1564,11 +1564,3 @@ pub const fn check_clean_backtest_catch(
 ) -> bool {
     verified_clean_backtest_catch(pre_fix_caught, post_fix_false_positives)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/proofs.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/proofs.rs"]
-mod proptests;
