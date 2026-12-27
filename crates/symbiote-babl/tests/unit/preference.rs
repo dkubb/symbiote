@@ -1141,4 +1141,107 @@ mod resolve_preference_states {
         assert_eq!(explicit_resolved[1].status, PreferenceStatus::Active);
         Ok(())
     }
+
+    #[test]
+    fn ignores_trade_off_on_non_agreeing_rulings_while_preserving_log_note() -> Result<(), String> {
+        let rules = vec![
+            make_rule(
+                "pref:win",
+                WorkStratum::L2,
+                PreventionLayer::TypeShape,
+                "topic:w",
+                &[],
+                None,
+            )?,
+            make_rule(
+                "pref:yield",
+                WorkStratum::L2,
+                PreventionLayer::Guidance,
+                "topic:w",
+                &[],
+                None,
+            )?,
+        ];
+        let study = TradeOffCaseStudy::try_new(
+            rule_id("pref:win")?,
+            rule_id("pref:yield")?,
+            WorkStratum::L2,
+            rationale("win beats yield")?,
+            rationale("note context")?,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+
+        for verdict in [HumanVerdict::Rejected, HumanVerdict::Deferred, HumanVerdict::Contested] {
+            let mut log = SignalLog::with_defaults();
+            let (t_id, obs_id, r_id) = (ev_id(7, 1)?, ev_id(7, 2)?, ev_id(7, 3)?);
+            let t_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::CrossReview,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Contested,
+                commit_oid: oid()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::PreferenceTension(
+                    PreferenceTension::try_new(
+                        rule_id("pref:win")?,
+                        rule_id("pref:yield")?,
+                        WorkStratum::L2,
+                        rationale("contested pair")?,
+                    )
+                    .map_err(|e| format!("{e:?}"))?,
+                ),
+            })
+            .map_err(|e| format!("{e:?}"))?;
+            assert!(log.admit(t_id, t_ev).is_ok());
+
+            let obs_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::DstSweep,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Observed,
+                commit_oid: oid()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: summary("obs")?,
+                    target_layer: None,
+                    witness: None,
+                }),
+            })
+            .map_err(|e| format!("{e:?}"))?;
+            assert!(log.admit(obs_id, obs_ev).is_ok());
+
+            let ruling_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::HumanRuling,
+                stratum: WorkStratum::L2,
+                status: verdict.resulting_claim_status(),
+                commit_oid: oid()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::try_new(vec![obs_id]).unwrap_or_default(),
+                body: SignalBody::HumanRuling(HumanRulingPayload {
+                    target_event: obs_id,
+                    verdict,
+                    rationale: rationale("non-agreeing trade-off note")?,
+                    trade_off: Some(study.clone()),
+                    rule_transitions: Some(RuleTransitions::empty()),
+                }),
+            })
+            .map_err(|e| format!("{e:?}"))?;
+            assert!(log.admit(r_id, ruling_ev).is_ok());
+
+            assert_eq!(
+                log.trade_off_case_studies().collect::<alloc::vec::Vec<_>>(),
+                vec![(r_id, &study)]
+            );
+            let resolved = resolve_preference_states(&rules, &log);
+            assert_eq!(resolved[0].status, PreferenceStatus::Contested);
+            assert_eq!(resolved[1].status, PreferenceStatus::Contested);
+        }
+        Ok(())
+    }
 }

@@ -905,6 +905,7 @@ mod apply_human_ruling {
                         SignalBody::HumanRuling(payload)
                             if payload.verdict == verdict
                                 && payload.rationale.as_str() == rationale_raw
+                                && payload.trade_off == trade_off
                                 && payload.rule_transitions.as_ref() == Some(&expected_transitions)
                     );
                     prop_assert!(payload_matches);
@@ -925,9 +926,12 @@ mod apply_human_ruling {
                         };
                         prop_assert_eq!(prefs[0].status, expected_p1);
                         prop_assert_eq!(prefs[1].status, expected_p2);
-                    } else if include_trade_off {
-                        prop_assert_eq!(prefs[0].status, PreferenceStatus::Active);
-                        prop_assert_eq!(prefs[1].status, PreferenceStatus::Superseded);
+                    } else {
+                        // Non-agreeing verdicts keep `trade_off` in the log as a note without
+                        // mutating any preference state.
+                        prop_assert!(outcome.transitioned_rules.is_empty());
+                        prop_assert_eq!(prefs[0].status, prefs_before[0].status);
+                        prop_assert_eq!(prefs[1].status, prefs_before[1].status);
                     }
                     // Quoted markers in rationale must never change `p:3`, and live states must
                     // match full log replay via `resolve_preference_states`.
@@ -937,7 +941,9 @@ mod apply_human_ruling {
                 }
             }
 
-            // Re-superseding terminal preference fails closed for both trade_off and supersedes_rule.
+            // A non-agreeing Deferred ruling carrying a trade-off on an observation keeps the
+            // trade-off in the log as a note and leaves all preference states unchanged, even
+            // when the yielding rule is already terminal.
             prefs[1].status = PreferenceStatus::Retired;
             let bad_trade = TradeOffCaseStudy::try_new(
                 p1,
@@ -947,22 +953,41 @@ mod apply_human_ruling {
                 RationaleText::try_new(String::from("ctx")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
             )
             .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
-            let bad_trade_res = apply_human_ruling(
+            let prefs_before_note = prefs.clone();
+            let note_verdict = match supersede_target {
+                0 => HumanVerdict::Deferred,
+                1 => HumanVerdict::Contested,
+                _ => HumanVerdict::Rejected,
+            };
+            let note_res = apply_human_ruling(
                 &mut log,
                 &mut prefs,
                 RulingRequest {
                     event_id: EventId::try_new(4, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                     target_event: obs_id,
-                    verdict: HumanVerdict::Contested,
+                    verdict: note_verdict,
                     commit_oid: oid()?,
-                    rationale: RationaleText::try_new(String::from("bad trade")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
-                    trade_off: Some(bad_trade),
+                    rationale: RationaleText::try_new(String::from("trade-off note")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: Some(bad_trade.clone()),
                     supersedes_rule: None,
                     retirement_gate: None,
                 },
             );
-            let is_bad_trade = matches!(bad_trade_res, Err(RulingError::InvalidPreferenceTransition { .. }));
-            prop_assert!(is_bad_trade);
+            prop_assert!(note_res.is_ok());
+            if let Ok(note_outcome) = note_res {
+                prop_assert!(note_outcome.transitioned_rules.is_empty());
+                let kept_note = matches!(
+                    note_outcome.event.body(),
+                    SignalBody::HumanRuling(payload)
+                        if payload.trade_off.as_ref() == Some(&bad_trade)
+                            && payload.rule_transitions == Some(RuleTransitions::empty())
+                );
+                prop_assert!(kept_note);
+            }
+            prop_assert_eq!(&prefs, &prefs_before_note);
+
+            // Re-superseding terminal preference fails closed for agreeing rulings on both
+            // `trade_off` and `supersedes_rule`.
             let p_id2 = EventId::try_new(5, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let prop_ev2 = SignalEvent::try_new(SignalEventParams {
                 format_version: FormatVersion::V1,
@@ -987,11 +1012,27 @@ mod apply_human_ruling {
             })
             .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             prop_assert!(log.admit(p_id2, prop_ev2).is_ok());
-            let bad_sup_res = apply_human_ruling(
+            let bad_trade_res = apply_human_ruling(
                 &mut log,
                 &mut prefs,
                 RulingRequest {
                     event_id: EventId::try_new(5, 2).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    target_event: p_id2,
+                    verdict: HumanVerdict::Accepted,
+                    commit_oid: oid()?,
+                    rationale: RationaleText::try_new(String::from("bad trade")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: Some(bad_trade),
+                    supersedes_rule: None,
+                    retirement_gate: None,
+                },
+            );
+            let is_bad_trade = matches!(bad_trade_res, Err(RulingError::InvalidPreferenceTransition { .. }));
+            prop_assert!(is_bad_trade);
+            let bad_sup_res = apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: EventId::try_new(5, 3).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                     target_event: p_id2,
                     verdict: HumanVerdict::Accepted,
                     commit_oid: oid()?,

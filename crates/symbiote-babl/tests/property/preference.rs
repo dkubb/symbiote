@@ -918,7 +918,7 @@ mod resolve_preference_states {
             let oid = GitOid::try_new("b".repeat(40))
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let mut log = SignalLog::with_defaults();
-            let (t_id, r_id, obs_id) = (
+            let (t_id, obs_id, r_id) = (
                 EventId::try_new(1, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                 EventId::try_new(1, 2).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                 EventId::try_new(1, 3).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
@@ -1023,28 +1023,31 @@ mod resolve_preference_states {
             } else {
                 None
             };
-            if verdict != HumanVerdict::Contested {
-                let r_ev = SignalEvent::try_new(SignalEventParams {
-                    format_version: FormatVersion::V1,
-                    source: SignalSource::HumanRuling,
-                    stratum: WorkStratum::L2,
-                    status: verdict.resulting_claim_status(),
-                    commit_oid: oid,
-                    affected_crates: AffectedCrates::empty(),
-                    linked_tags: LinkedTags::empty(),
-                    causal_parents: CausalParents::try_new(vec![t_id]).unwrap_or_default(),
-                    body: SignalBody::HumanRuling(HumanRulingPayload {
-                        target_event: t_id,
-                        verdict,
-                        rationale: RationaleText::try_new(String::from(marker_text))
-                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
-                        trade_off: study,
-                        rule_transitions: explicit_transitions,
-                    }),
-                })
-                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
-                prop_assert!(log.admit(r_id, r_ev).is_ok());
-            }
+            let target_event = if verdict == HumanVerdict::Contested { obs_id } else { t_id };
+            let r_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::HumanRuling,
+                stratum: WorkStratum::L2,
+                status: verdict.resulting_claim_status(),
+                commit_oid: oid,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::try_new(vec![target_event]).unwrap_or_default(),
+                body: SignalBody::HumanRuling(HumanRulingPayload {
+                    target_event,
+                    verdict,
+                    rationale: RationaleText::try_new(String::from(marker_text))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: study.clone(),
+                    rule_transitions: explicit_transitions,
+                }),
+            })
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(r_id, r_ev).is_ok());
+            prop_assert_eq!(
+                log.trade_off_case_studies().count(),
+                usize::from(include_trade_off)
+            );
 
             let rules = vec![
                 rule("r:win", WorkStratum::L2, PreventionLayer::TypeShape, "t:1", &[], None)?,
@@ -1055,7 +1058,7 @@ mod resolve_preference_states {
             let resolved = resolve_preference_states(&rules, &log);
             prop_assert!(resolve_preference_states(&[], &log).is_empty());
 
-            if include_trade_off && verdict != HumanVerdict::Contested {
+            if include_trade_off && applies_transitions {
                 prop_assert_eq!(resolved[0].status, PreferenceStatus::Active);
                 prop_assert_eq!(resolved[1].status, PreferenceStatus::Superseded);
             } else {

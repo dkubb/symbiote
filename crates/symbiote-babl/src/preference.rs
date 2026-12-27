@@ -15,9 +15,8 @@ use crate::domain::{
 use crate::event::{AffectedCrates, CausalParents, LinkedTags, ReproWitness, SignalBody};
 use crate::log::SignalLog;
 use crate::proofs::{
-    check_preference_transition, check_retirement_gate,
-    check_should_parse_legacy_rationale_markers, verified_preference_transition,
-    verified_retirement_gate,
+    check_preference_transition, check_retirement_gate, check_status_applies_rule_transitions,
+    verified_preference_transition, verified_retirement_gate,
 };
 
 /// Closed four-state lifecycle classification of a preference rule in the prose union.
@@ -652,7 +651,13 @@ fn apply_rule_transition(rule: &mut PreferenceRule, next: PreferenceStatus) {
 }
 
 /// Replay `log` over `rules` in causal admission order so contested tensions and
-/// explicit human rulings immediately update every rule's [`PreferenceStatus`].
+/// agreeing human rulings (`ClaimStatus::Accepted` or `ClaimStatus::Superseded`)
+/// immediately update every rule's [`PreferenceStatus`].
+///
+/// Non-agreeing human rulings (`ClaimStatus::Rejected`, `ClaimStatus::Proposed` from
+/// `Deferred`, or `ClaimStatus::Contested`) retain any attached [`crate::TradeOffCaseStudy`]
+/// in the log as a note without changing preference states, including when replaying
+/// existing logs that contain such rulings.
 #[must_use]
 pub fn resolve_preference_states(rules: &[PreferenceRule], log: &SignalLog) -> Vec<PreferenceRule> {
     let mut resolved = rules.to_vec();
@@ -672,6 +677,9 @@ pub fn resolve_preference_states(rules: &[PreferenceRule], log: &SignalLog) -> V
                 }
             }
             SignalBody::HumanRuling(ruling) => {
+                if !check_status_applies_rule_transitions(accepted.payload().status()) {
+                    continue;
+                }
                 if let Some(study) = &ruling.trade_off {
                     if let Some(&win_idx) = index.get(study.winning_rule()) {
                         apply_rule_transition(&mut resolved[win_idx], PreferenceStatus::Active);
@@ -683,24 +691,21 @@ pub fn resolve_preference_states(rules: &[PreferenceRule], log: &SignalLog) -> V
                         );
                     }
                 }
-                if check_should_parse_legacy_rationale_markers(
-                    ruling.rule_transitions.is_some(),
-                    accepted.payload().status(),
-                ) {
-                    for (rule_id, target_status) in
-                        extract_ruling_rule_markers(ruling.rationale.as_str())
-                    {
-                        if let Some(&idx) = index.get(&rule_id) {
-                            apply_rule_transition(&mut resolved[idx], target_status);
-                        }
-                    }
-                } else if let Some(explicit) = &ruling.rule_transitions {
+                if let Some(explicit) = &ruling.rule_transitions {
                     for transition in explicit.as_slice() {
                         if let Some(&idx) = index.get(&transition.rule_id) {
                             apply_rule_transition(
                                 &mut resolved[idx],
                                 transition.target.target_status(),
                             );
+                        }
+                    }
+                } else {
+                    for (rule_id, target_status) in
+                        extract_ruling_rule_markers(ruling.rationale.as_str())
+                    {
+                        if let Some(&idx) = index.get(&rule_id) {
+                            apply_rule_transition(&mut resolved[idx], target_status);
                         }
                     }
                 }

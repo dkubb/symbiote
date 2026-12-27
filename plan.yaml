@@ -2110,10 +2110,37 @@ tasks:
     and replays_tensions_tradeoffs_and_markers_for_accepted_and_superseded. Change
     those two, and the DST track: in expect of crates/symbiote-sim/tests/integration/sim_scenarios/preference_rulings.rs,
     only look at trade_off if agrees(ruling.verdict). Say the rule in @BABL-16.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-BABL-WINNER-SUPERSEDED-ON-REPLAY
+  git_branch: dkubb/fix/babl-trade-off-of-refused-claim
+  git_base_revision: 99043f5e9bb4ca67f324dbc745f84978bae7e2aa
+  git_head_revision: c993b6df621a479dd5f7436de529eec07c275a92
+  evidence: 'Gated trade-off preference transitions on the shared Verus-verified rule-transition
+    predicates (check_verdict_applies_rule_transitions in plan_preference_transitions
+    and check_status_applies_rule_transitions in resolve_preference_states, proven
+    equivalent via lemma_verdict_and_status_rule_transitions_agree) so Rejected, Deferred,
+    and Contested rulings retain any TradeOffCaseStudy in the SignalLog as a note
+    without changing preference states live or on replay (including when replaying
+    existing logs). Parameterized spec_live_ruling_preference_status and spec_replay_ruling_preference_status
+    by verdict/status, strengthened lemma_non_contradictory_ruling_live_equals_replay
+    across all HumanVerdict variants, and added lemma_non_agreeing_ruling_leaves_preferences_unchanged
+    in crates/symbiote-babl/src/proofs.rs, raising symbiote-babl Verus obligation
+    floor 567 -> 568 (0 errors, 0 escapes, 0 auto-triggers across all 16 verified
+    packages). Removed #[should_panic] from a_trade_off_of_a_ruling_that_does_not_agree_changes_no_rule,
+    updated enforces_projected_lifecycle_gates_and_preferences, replays_tensions_tradeoffs_and_markers_for_accepted_and_superseded,
+    and the preference_rulings DST oracle (1500/1500 seeds PASS via cargo xtask dst
+    in 2556ms), expanded unit, property, and integration tests, and updated @BABL-16
+    in spec/features/babl.feature and docs/verification.md. Verified fmt-check, lint,
+    test (4915 workspace + doctests + 567 xtask tests), 100.00% independent 4-axis
+    --fixed and --property coverage across workspace (63479/63479 regions, 8367/8367
+    functions, 65903/65903 lines, 6798/6798 branches) and xtask (21158/21158 regions,
+    1731/1731 functions, 19348/19348 lines, 4860/4860 branches), isolated rti --function
+    PASS (2/2 changed public functions: engine::apply_human_ruling and preference::resolve_preference_states,
+    unit=true, property=true, combined=true, 0 survivors), verify, docs, doc-build,
+    deny, commit-msg, and independent read-only sibling sweep across crates/symbiote-babl/src/,
+    crates/symbiote-babl-runner/src/, and apps/symbiote/src/ (zero sibling bugs remain).'
 - id: T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS
   title: Enforce public-API-only imports in tests/unit and tests/property with shrinking
     allowlist
