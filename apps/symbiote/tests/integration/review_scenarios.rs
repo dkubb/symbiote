@@ -18,6 +18,9 @@ use symbiote_babl::{
     ClaimStatus, FormatVersion, SignalBody, SignalEvent, SignalSource, WorkStratum,
 };
 
+#[path = "review_scenarios/real_diffs.rs"]
+mod real_diffs;
+
 static SCENARIO_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn fresh_scenario_dir(label: &str) -> PathBuf {

@@ -1,0 +1,144 @@
+//! `sym review` on the diffs of a real `git` repository.
+//!
+//! The other scenarios give `sym review` a diff that was written by hand. Here `git` writes it, with
+//! the names, lines and settings that real repositories have.
+
+use std::fs;
+use std::path::PathBuf;
+
+use symbiote::{
+    OutputFormat, PackManifestPath, ReviewOptions, ReviewSummary, RevisionRange,
+    execute_review_with_runner_and_default_preferences,
+};
+use symbiote_adapter_cli::{
+    CommandArgs, CommandSpec, CommandStdin, ProcessError, ProcessOutput, ProcessRunner,
+    ProgramName, StdProcessRunner,
+};
+use symbiote_babl::{SignalBody, WorkStratum};
+use symbiote_runtime::SystemClock;
+
+use super::{fresh_scenario_dir, write_foreign_pack};
+
+/// A repository with one commit, and a pack for the review beside it.
+struct Repo {
+    dir: PathBuf,
+    git: StdProcessRunner<SystemClock>,
+}
+
+/// `sym review` starts `git` in the working directory, so take it to the repository.
+impl ProcessRunner for Repo {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let mut words = vec!["-C".to_owned(), self.dir.join("repo").to_string_lossy().into_owned()];
+        words.extend(spec.args.as_slice().iter().cloned());
+        let args = CommandArgs::try_new(words).map_err(|_err| ProcessError::NoScriptedResponse)?;
+        self.git.run(&CommandSpec { args, ..spec.clone() })
+    }
+}
+
+impl Repo {
+    fn new(label: &str) -> Result<Self, String> {
+        let dir = fresh_scenario_dir(label);
+        drop(write_foreign_pack(&dir));
+        let git = StdProcessRunner::with_clock(SystemClock::new());
+        let mut repo = Self { dir, git };
+        repo.write("crates/one/src/lib.rs", "fn one() {}\n")?;
+        repo.write("docs/notes.md", "Notes.\n")?;
+        repo.git(&["init", "-q"])?;
+        repo.commit()?;
+        repo.git(&["tag", "base"])?;
+        Ok(repo)
+    }
+
+    fn write(&self, path: &str, text: &str) -> Result<(), String> {
+        let path = self.dir.join("repo").join(path);
+        fs::create_dir_all(path.parent().unwrap_or(&self.dir)).map_err(|err| err.to_string())?;
+        fs::write(path, text).map_err(|err| err.to_string())
+    }
+
+    fn git(&mut self, words: &[&str]) -> Result<(), String> {
+        let spec = CommandSpec {
+            program: ProgramName::try_new("git").map_err(|err| err.to_string())?,
+            args: CommandArgs::try_new(words.iter().map(|word| (*word).to_owned()).collect())
+                .map_err(|err| err.to_string())?,
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        };
+        let told = self.run(&spec).map_err(|err| err.to_string())?;
+        if told.exit.is_success() { Ok(()) } else { Err(told.stderr) }
+    }
+
+    fn commit(&mut self) -> Result<(), String> {
+        self.git(&["add", "-A"])?;
+        let person = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        let rest = ["-c", "commit.gpgsign=false", "commit", "-qm", "change"];
+        self.git(&[person.as_slice(), rest.as_slice()].concat())
+    }
+
+    /// Commit what was written, and review it.
+    fn review(&mut self) -> Result<ReviewSummary, String> {
+        self.commit()?;
+        let pack = self.dir.to_string_lossy().into_owned();
+        let options = ReviewOptions {
+            pack: PackManifestPath::try_new(pack).map_err(|err| err.to_string())?,
+            rev: RevisionRange::parse("base..HEAD").map_err(|err| err.to_string())?,
+            stratum: WorkStratum::L1,
+            output_log: None,
+            preferences: None,
+            format: OutputFormat::Json,
+        };
+        let told = execute_review_with_runner_and_default_preferences(&options, self, None);
+        told.map_err(|err| err.to_string())
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.dir));
+    }
+}
+
+/// Whether a review has a finding for `rule`.
+fn finds(told: &ReviewSummary, rule: &str) -> bool {
+    told.signals.iter().any(|signal| match signal.body() {
+        SignalBody::Observation(seen) => seen.summary.as_str().contains(&format!("rule={rule}]")),
+        _ => false,
+    })
+}
+
+const UNSAFE_LINE: &str = "fn two() { unsafe { x() } }\n";
+
+/// Without anything special, the review sees the line.
+#[test]
+fn unsafe_line_in_a_plain_diff_is_found() {
+    let mut repo = Repo::new("plain").expect("a repository");
+    repo.write("crates/one/src/lib.rs", UNSAFE_LINE).expect("a change");
+    let told = repo.review().expect("a review");
+    assert!(finds(&told, "no-unsafe"));
+}
+
+/// Known flaw: `T-BUG-REVIEW-MISSES-ADDED-LINES`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the review does not see the unsafe line")]
+fn unsafe_line_is_found_whatever_the_diff_looks_like() {
+    let lib = "crates/one/src/lib.rs";
+    let header = format!("++ b/docs/notes.md\n{UNSAFE_LINE}");
+    let cases = [
+        ("no prefix", Some(["config", "diff.noprefix", "true"]), lib, UNSAFE_LINE),
+        ("another diff tool", Some(["config", "diff.external", "true"]), lib, UNSAFE_LINE),
+        ("a quoted path", None, "crates/one/src/\u{e9}.rs", UNSAFE_LINE),
+        ("a line like a header", None, lib, header.as_str()),
+    ];
+    let mut missed = Vec::new();
+    for (name, setting, path, text) in cases {
+        let mut repo = Repo::new("diff").expect("a repository");
+        if let Some(words) = setting {
+            repo.git(&words).expect("a setting");
+        }
+        repo.write(path, text).expect("a change");
+        let told = repo.review().expect("a review");
+        if !finds(&told, "no-unsafe") {
+            missed.push(name);
+        }
+    }
+    assert!(missed.is_empty(), "the review does not see the unsafe line: {missed:?}");
+}
