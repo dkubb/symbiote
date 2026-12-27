@@ -26,6 +26,7 @@ use crate::mixed_reports::run_mixed_report_chaos;
 use crate::noisy_reports::run_noisy_report_chaos;
 use crate::preference_rulings::run_preference_ruling_chaos;
 use crate::producer_descriptor::run_producer_descriptor_chaos;
+use crate::real_children::run_real_children_chaos;
 use crate::unconfirmed_stop::run_unconfirmed_stop_chaos;
 
 use symbiote_adapter_cli::ContainmentTier;
@@ -146,6 +147,7 @@ seed_tracks! {
     http_transport => |seed, _| check(crate::transport_contract::check_seed(seed));
     kernel_commands => |seed, _| check(crate::kernel_fuzz::check_command_seed(seed));
     kernel_targeted_model => |seed, _| check(crate::kernel_fuzz::check_targeted_seed(seed));
+    real_children => |seed, _| check(run_real_children_chaos(seed));
     runner_contract => |seed, _| check(crate::runner_contract::check_seed(seed));
     tier0_context => |seed, _| check(crate::tier0_reference_models::check_context_seed(seed));
     tier0_event_log => |seed, _| check(crate::tier0_reference_models::check_event_log_seed(seed));

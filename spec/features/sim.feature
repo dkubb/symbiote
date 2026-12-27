@@ -441,3 +441,15 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And an acknowledged Job fails as timed out exactly from its deadline on
       And a tick without progress fails as overdue exactly from the end of the wait on, which starts again on recovery, and changes nothing
       And each Job that did not end keeps its place in the admission count
+
+  Rule: The run of a real child gives exactly what the child did
+
+    @SIM-44 @DST
+    Scenario: Seeded shell programs run as real children, and their exit, output and input are reported exactly
+      Given shell programs that print pieces of any size on both streams, read, return or ignore their input, leave a descendant behind, and end with an exit code or by a signal
+      When StdProcessRunner runs each of them directly, with a cancel flag, in the background, or on a thread
+      Then the exit and the decoded output are the ones of the program
+      But stderr may lack its end if a descendant holds the pipes or the machine gives its reader no time
+      And a stream one byte over its limit is an error, and one at its limit is not
+      And input counts as delivered if it was read, and as cut off if more was left than a pipe holds
+      And neither the program nor its descendant is left when the run is over

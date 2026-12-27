@@ -50,6 +50,9 @@ mod preference_rulings;
 #[cfg(feature = "file-store")]
 #[path = "sim_scenarios/producer_descriptor.rs"]
 mod producer_descriptor;
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+#[path = "sim_scenarios/real_children.rs"]
+mod real_children;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/response_stream.rs"]
 mod response_stream;

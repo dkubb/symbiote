@@ -43,11 +43,11 @@ macro_rules! json_roundtrip {
     };
 }
 
-fn fail(field: &'static str) -> SimError {
+pub(crate) fn fail(field: &'static str) -> SimError {
     SimError::Oracle(OracleError::StateMismatch { field })
 }
 
-fn check(cond: bool, field: &'static str) -> Result<(), SimError> {
+pub(crate) fn check(cond: bool, field: &'static str) -> Result<(), SimError> {
     if cond { Ok(()) } else { Err(fail(field)) }
 }
 
@@ -76,17 +76,17 @@ fn until<T>(label: &'static str, mut ready: impl FnMut() -> Option<T>) -> Result
     }
 }
 
-struct Patience {
+pub(crate) struct Patience {
     start: MonotonicInstant,
     label: &'static str,
 }
 
 impl Patience {
-    fn new(label: &'static str) -> Self {
+    pub(crate) fn new(label: &'static str) -> Self {
         Self { start: clock().now(), label }
     }
 
-    fn check(&self) -> Result<(), SimError> {
+    pub(crate) fn check(&self) -> Result<(), SimError> {
         let waited = clock().now().as_millis().saturating_sub(self.start.as_millis());
         if Duration::from_millis(waited) > WAIT_LIMIT { Err(fail(self.label)) } else { Ok(()) }
     }
@@ -98,14 +98,18 @@ impl Patience {
     }
 }
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         let id = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("symbiote-sim-rc-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).ok()?;
         Some(Self(dir))
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
     }
 }
 
