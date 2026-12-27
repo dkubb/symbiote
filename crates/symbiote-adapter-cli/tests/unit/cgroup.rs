@@ -557,6 +557,29 @@ mod cgroup_v2_leaf {
             assert_eq!(failed_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
             assert_eq!(fs_err.with_state(|s| s.remove_calls), Some(1));
         }
+
+        /// Known flaw: `T-BUG-CGROUP-FAILED-ATTACH-FORGETS-LEAF`. Remove `should_panic` with the
+        /// fix.
+        #[test]
+        #[should_panic(expected = "the leaf is still there")]
+        fn a_leaf_that_could_not_be_removed_after_a_failed_attach_is_removed_later() {
+            let Some((root, name)) = sample_root_and_leaf() else {
+                return;
+            };
+            let fs = MockCgroupV2Fs::new_ready();
+            let _ = fs.with_state(|s| {
+                s.attach_err = Some("eperm".to_owned());
+                s.remove_outcomes.push_back(Err(io::ErrorKind::ResourceBusy));
+            });
+            let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) else {
+                return;
+            };
+            assert!(leaf.attach_pid(NonZeroU32::MIN).is_err());
+            assert_eq!(leaf.cleanup_leaf(), Ok(()));
+            drop(leaf);
+            let left = fs.with_state(|s| s.dirs.len());
+            assert_eq!(left, Some(0), "the leaf is still there");
+        }
     }
 
     mod attach_pre_exec_pid {
