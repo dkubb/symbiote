@@ -22,7 +22,7 @@ use symbiote_babl::{
 };
 use symbiote_babl_runner::backtest::{
     BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
-    execute_babl_f_backtest_with_ports,
+    derive_default_rule_id_with_prefix, execute_babl_f_backtest_with_ports,
 };
 use symbiote_babl_runner::error::RunnerError;
 use symbiote_babl_runner::review::SignalLogPath;
@@ -451,4 +451,19 @@ fn relative_scratch_directory_is_the_same_one_for_git_and_for_the_detector() {
         !leaves && (is_refused || told.is_ok() && is_written),
         "the detector starts in a directory that is not there: {told:?}"
     );
+}
+
+/// Known flaw: `T-BUG-BACKTEST-PATTERNS-SHARE-RULE-ID`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "an accepted rule permits another pattern")]
+fn different_patterns_have_different_rules() {
+    let kind = CandidateDetectorKind::AstGrepRule;
+    let rule = |pattern: &str| {
+        let candidate = CandidateSpec::try_new(pattern.to_owned()).ok()?;
+        derive_default_rule_id_with_prefix("backtest", kind, &candidate).ok()
+    };
+    let (none, any) = (rule("$X.unwrap()"), rule("$X.unwrap($$$)"));
+    assert!(none.is_some() && any.is_some());
+    assert_eq!(none, rule("$X.unwrap()"));
+    assert_ne!(none, any, "an accepted rule permits another pattern");
 }
