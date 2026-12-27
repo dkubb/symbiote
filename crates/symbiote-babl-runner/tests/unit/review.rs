@@ -2302,3 +2302,218 @@ mod bounded_signal_summary {
         ));
     }
 }
+
+mod is_added_unsafe_code_line {
+    use symbiote_babl_runner::review::is_added_unsafe_code_line;
+
+    #[test]
+    fn detects_all_unsafe_forms_outside_line_comments_and_ignores_ident_substrings() {
+        for line in [
+            "unsafe { x() }",
+            "fn two() { unsafe{ x() } }",
+            "fn two() { unsafe",
+            "unsafe",
+            "unsafe fn f() {}",
+            "pub unsafe fn f() {}",
+            "unsafe impl Send for X {}",
+            "unsafe trait Two {}",
+            "unsafe extern \"C\" { fn two(); }",
+            "#[unsafe(no_mangle)]",
+            "#![forbid(unsafe_code)] fn f() { unsafe { x() } }",
+            "let url = \"https://example.com\"; unsafe { x() }",
+            "let esc = \"a \\\" // b\"; unsafe { x() }",
+            "let msg = \"unsafe\";",
+            "/* unsafe */",
+            "let x = a / b; unsafe { }",
+        ] {
+            assert!(
+                is_added_unsafe_code_line("crates/one/src/lib.rs", line),
+                "expected unsafe detection for `{line}`"
+            );
+        }
+
+        for line in [
+            "",
+            "ab",
+            "fn safe() {}",
+            "a /",
+            "let d = \"unclosed\\",
+            "let s = \"https://example.com\"; // unsafe { }",
+            "// unsafe { }",
+            "   // unsafe fn f() {}",
+            "fn safe() {} // unsafe",
+            "#![forbid(unsafe_code)]",
+            "let unsafe_code = true;",
+            "let myunsafe = 1;",
+            "let unsafe1 = 1;",
+            "let Xunsafe = 1;",
+            "let unsafeZ = 1;",
+            "let _unsafe = 1;",
+            "let unsafX = 1;",
+            "let z = 0;",
+        ] {
+            assert!(
+                !is_added_unsafe_code_line("crates/one/src/lib.rs", line),
+                "expected no unsafe detection for `{line}`"
+            );
+        }
+
+        assert!(!is_added_unsafe_code_line("notes.txt", "unsafe { }"));
+        assert!(!is_added_unsafe_code_line("lib.rs.bak", "unsafe { }"));
+        assert!(is_added_unsafe_code_line("LIB.RS", "unsafe { }"));
+    }
+}
+
+mod is_added_panic_shortcut_line {
+    use symbiote_babl_runner::review::is_added_panic_shortcut_line;
+
+    #[test]
+    fn detects_all_panic_macros_delimiters_and_unwrap_expect_outside_line_comments() {
+        for line in [
+            "x.unwrap()",
+            "x . unwrap ()",
+            "let unwrap = x.unwrap();",
+            "x.expect(\"bad\")",
+            "x . expect (\"bad\")",
+            "panic!(\"boom\")",
+            "panic![\"boom\"]",
+            "panic!{\"boom\"}",
+            "panic ! (\"boom\")",
+            "panic!",
+            "panic!   ",
+            "core::panic!(\"boom\")",
+            "let panic = 1; panic!(\"boom\")",
+            "todo!()",
+            "todo![]",
+            "todo!{}",
+            "todo ! []",
+            "unimplemented!()",
+            "unimplemented![]",
+            "unimplemented!{}",
+            "unreachable!()",
+            "unreachable![]",
+            "unreachable!{}",
+            "let u = \"https://x\"; panic!(\"boom\")",
+        ] {
+            assert!(
+                is_added_panic_shortcut_line("crates/one/src/lib.rs", line),
+                "expected panic shortcut detection for `{line}`"
+            );
+        }
+
+        for line in [
+            "",
+            "Ok(())",
+            "// x.unwrap()",
+            "Ok(()) // panic!(\"boom\")",
+            "let s = \"https://x\"; // todo!()",
+            "#[expect(clippy::all, reason = \"ok\")]",
+            "fn expect(x: u8) -> u8 { x }",
+            "unwrap()",
+            "x.unwrap",
+            "x.unwrap;",
+            "x.unwrap_or(0)",
+            "x.unwrap_or_default()",
+            "x.expect_err(\"err\")",
+            "if todo != 0 {}",
+            "let panic = 1;",
+            "let panic",
+            "my_panic!()",
+            "panic_handler!()",
+        ] {
+            assert!(
+                !is_added_panic_shortcut_line("crates/one/src/lib.rs", line),
+                "expected no panic shortcut detection for `{line}`"
+            );
+        }
+
+        assert!(!is_added_panic_shortcut_line("notes.txt", "panic!(\"boom\")"));
+        assert!(!is_added_panic_shortcut_line("notes.md", "x.unwrap()"));
+    }
+}
+
+mod is_added_verus_escape_line {
+    use symbiote_babl_runner::review::is_added_verus_escape_line;
+
+    #[test]
+    fn detects_all_verus_escapes_and_directives_while_ignoring_benign_rust() {
+        for line in [
+            "admit();",
+            "x + admit();",
+            "a admit();",
+            "myfn admit();",
+            "vstd::prelude::admit();",
+            "log.admit(id, ev); admit();",
+            "fn admit() { admit(); }",
+            "assume(x == 1);",
+            "assume_specification[foo]();",
+            "#[verifier::assume_termination]",
+            "uninterp spec fn f() -> int;",
+            "fndecl",
+            "use verus::verus_verify;",
+            "#[verifier::exec_spec_unverified]",
+            "inline_air_stmt!();",
+            "#[verifier::external_body]",
+            "#[verifier(external_body)]",
+            "#[verifier::external_derive]",
+            "#[verifier::external_fn_specification]",
+            "#[verifier::external_type_specification]",
+            "#[verifier::external_trait_specification]",
+            "#[verifier::external_trait_extension]",
+            "#[verifier::exec_allows_no_decreases_clause]",
+            "#[verifier::external]",
+            "#[verifier :: external]",
+            "#[verifier(external)]",
+            "#[verifier(opaque, external)]",
+            "#[verifier(external",
+            "let verifier = 1; #[verifier::external]",
+            "axiom fn f();",
+            "pub axiom proof fn f();",
+            "axiom spec fn f();",
+            "axiom broadcast fn f();",
+            "let axiom = 1; axiom fn f();",
+            "let url = \"https://x\"; assume(true);",
+        ] {
+            assert!(
+                is_added_verus_escape_line("crates/one/src/lib.rs", line),
+                "expected Verus escape detection for `{line}`"
+            );
+        }
+
+        for line in [
+            "",
+            "assert(x == 1);",
+            "// admit();",
+            "assert(x == 1); // assume(false)",
+            "let s = \"https://x\"; // uninterp",
+            "log.admit(id, ev);",
+            "log . admit(id, ev);",
+            "fn admit(&mut self) {}",
+            "pub fn admit(&mut self) {}",
+            "let admit_count = 1;",
+            "let assumed = true;",
+            "let my_assume_flag = true;",
+            "const GATE: &str = \"external gate\";",
+            "#[verifier::opaque] let external = 1;",
+            "#[verifier::external_custom]",
+            "#[verifier::",
+            "#[verifier:x]",
+            "verifier:",
+            "verifier",
+            "#[verifier(opaque)] let external = 1;",
+            "let verifier = 1;",
+            "let axiom = 1;",
+            "axiom(fn)",
+            "axiom other",
+            "axiom",
+        ] {
+            assert!(
+                !is_added_verus_escape_line("crates/one/src/lib.rs", line),
+                "expected no Verus escape detection for `{line}`"
+            );
+        }
+
+        assert!(!is_added_verus_escape_line("notes.txt", "admit()"));
+        assert!(!is_added_verus_escape_line("docs/verification.md", "#[verifier::external_body]"));
+    }
+}

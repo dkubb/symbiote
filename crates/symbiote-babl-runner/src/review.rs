@@ -28,7 +28,7 @@ use symbiote_runtime::SignalLogStore;
 use symbiote_runtime::sync_probe::sync_data;
 use thiserror::Error;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::int;
+use vstd::prelude::{Seq, int};
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::babl_f::BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID;
@@ -548,6 +548,242 @@ verin::verus! {
                 old_remaining: state.old_remaining,
                 new_remaining: (state.new_remaining - 1) as usize,
             }).spec_is_active(),
+    {
+    }
+
+    /// Spec predicate: `true` iff `byte` is an ASCII Rust identifier character (`[A-Za-z0-9_]`).
+    pub(crate) open spec fn spec_is_ascii_ident_byte(byte: u8) -> bool {
+        (b'a' <= byte && byte <= b'z')
+            || (b'A' <= byte && byte <= b'Z')
+            || (b'0' <= byte && byte <= b'9')
+            || byte == b'_'
+    }
+
+    /// Return `true` iff `byte` is an ASCII Rust identifier character (`[A-Za-z0-9_]`).
+    #[inline]
+    const fn is_ascii_ident_byte(byte: u8) -> (out: bool)
+        ensures
+            out == spec_is_ascii_ident_byte(byte),
+    {
+        matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_')
+    }
+
+    /// Spec byte offset where the first unquoted `//` Rust line comment starts,
+    /// or `bytes.len()` when no unquoted `//` appears.
+    pub(crate) open spec fn spec_rust_line_comment_start(
+        bytes: Seq<u8>,
+        idx: int,
+        in_string: bool,
+        escaped: bool,
+    ) -> int
+        decreases bytes.len() - idx,
+    {
+        if idx < 0 || idx >= bytes.len() {
+            bytes.len() as int
+        } else {
+            let b = bytes[idx];
+            if in_string {
+                if escaped {
+                    spec_rust_line_comment_start(bytes, idx + 1, true, false)
+                } else if b == b'\\' {
+                    spec_rust_line_comment_start(bytes, idx + 1, true, true)
+                } else if b == b'"' {
+                    spec_rust_line_comment_start(bytes, idx + 1, false, false)
+                } else {
+                    spec_rust_line_comment_start(bytes, idx + 1, true, false)
+                }
+            } else if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+                idx
+            } else if b == b'"' {
+                spec_rust_line_comment_start(bytes, idx + 1, true, false)
+            } else {
+                spec_rust_line_comment_start(bytes, idx + 1, false, false)
+            }
+        }
+    }
+
+    /// Return the byte offset where the first unquoted `//` Rust line comment
+    /// starts in `bytes`, or `bytes.len()` when none is present.
+    fn rust_line_comment_start(bytes: &[u8]) -> (out: usize)
+        ensures
+            out <= bytes@.len(),
+            out as int == spec_rust_line_comment_start(bytes@, 0, false, false),
+            out < bytes@.len() ==> (
+                out + 1 < bytes@.len()
+                    && bytes@[out as int] == b'/'
+                    && bytes@[out as int + 1] == b'/'
+            ),
+    {
+        let mut idx: usize = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        while idx < bytes.len()
+            invariant
+                idx <= bytes@.len(),
+                !in_string ==> !escaped,
+                spec_rust_line_comment_start(bytes@, 0, false, false)
+                    == spec_rust_line_comment_start(bytes@, idx as int, in_string, escaped),
+            decreases bytes@.len() - idx,
+        {
+            let b = bytes[idx];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+                return idx;
+            } else if b == b'"' {
+                in_string = true;
+            }
+            idx += 1;
+        }
+        bytes.len()
+    }
+
+    /// Spec predicate: `needle` matches `haystack` verbatim starting at `start`.
+    pub(crate) open spec fn spec_bytes_match_at(
+        haystack: Seq<u8>,
+        start: int,
+        needle: Seq<u8>,
+    ) -> bool {
+        0 <= start
+            && start + needle.len() <= haystack.len()
+            && forall|k: int| 0 <= k < needle.len() ==> #[trigger] haystack[start + k] == needle[k]
+    }
+
+    /// Spec predicate: `word` matches `haystack` at `start` with an ASCII
+    /// non-identifier left boundary and optional ASCII non-identifier right boundary.
+    pub(crate) open spec fn spec_word_match_at(
+        haystack: Seq<u8>,
+        start: int,
+        word: Seq<u8>,
+        require_right_boundary: bool,
+    ) -> bool {
+        spec_bytes_match_at(haystack, start, word)
+            && (start == 0 || !spec_is_ascii_ident_byte(haystack[start - 1]))
+            && (!require_right_boundary
+                || start + word.len() == haystack.len()
+                || !spec_is_ascii_ident_byte(haystack[start + word.len()]))
+    }
+
+    /// Find the earliest byte offset `>= start_from` where `word` matches in
+    /// `haystack` with an ASCII non-identifier left boundary and (when
+    /// `require_right_boundary` is `true`) an ASCII non-identifier right boundary.
+    fn find_ascii_word_from(
+        haystack: &[u8],
+        word: &[u8],
+        start_from: usize,
+        require_right_boundary: bool,
+    ) -> (out: Option<usize>)
+        requires
+            word@.len() > 0,
+            start_from <= haystack@.len(),
+        ensures
+            match out {
+                Some(pos) => {
+                    start_from <= pos
+                        && pos + word@.len() <= haystack@.len()
+                        && spec_word_match_at(haystack@, pos as int, word@, require_right_boundary)
+                        && forall|i: int|
+                            start_from <= i < pos ==> !#[trigger] spec_word_match_at(
+                                haystack@,
+                                i,
+                                word@,
+                                require_right_boundary,
+                            )
+                }
+                None => {
+                    forall|i: int|
+                        start_from <= i < haystack@.len() ==> !#[trigger] spec_word_match_at(
+                            haystack@,
+                            i,
+                            word@,
+                            require_right_boundary,
+                        )
+                }
+            },
+    {
+        let hay_len = haystack.len();
+        let word_len = word.len();
+        if word_len > hay_len {
+            return None;
+        }
+        let limit = hay_len - word_len;
+        let mut idx = start_from;
+        while idx <= limit
+            invariant
+                hay_len == haystack@.len(),
+                word_len == word@.len(),
+                word_len > 0,
+                limit == hay_len - word_len,
+                start_from <= idx,
+                forall|i: int|
+                    start_from <= i < idx ==> !#[trigger] spec_word_match_at(
+                        haystack@,
+                        i,
+                        word@,
+                        require_right_boundary,
+                    ),
+            decreases (limit as int) + 1 - (idx as int),
+        {
+            let left_ok = idx == 0 || !is_ascii_ident_byte(haystack[idx - 1]);
+            let right_ok = !require_right_boundary
+                || idx + word_len == hay_len
+                || !is_ascii_ident_byte(haystack[idx + word_len]);
+            if left_ok && right_ok {
+                let mut k: usize = 0;
+                while k < word_len && haystack[idx + k] == word[k]
+                    invariant
+                        hay_len == haystack@.len(),
+                        word_len == word@.len(),
+                        k <= word_len,
+                        idx <= limit,
+                        limit == hay_len - word_len,
+                        forall|j: int|
+                            0 <= j < k ==> #[trigger] haystack@[idx as int + j] == word@[j],
+                    decreases word_len - k,
+                {
+                    k += 1;
+                }
+                if k == word_len {
+                    return Some(idx);
+                }
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    /// Formal proof that a line beginning with `//` produces an empty code prefix.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_leading_line_comment_yields_empty_code(bytes: Seq<u8>)
+        requires
+            bytes.len() >= 2,
+            bytes[0] == b'/',
+            bytes[1] == b'/',
+        ensures
+            spec_rust_line_comment_start(bytes, 0, false, false) == 0,
+    {
+    }
+
+    /// Formal proof that whole-word matching (`require_right_boundary == true`)
+    /// rejects an identifier-attached suffix such as `unsafe_code`.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_whole_word_rejects_ident_suffix(
+        haystack: Seq<u8>,
+        start: int,
+        word: Seq<u8>,
+    )
+        requires
+            0 <= start,
+            start + word.len() < haystack.len(),
+            spec_is_ascii_ident_byte(haystack[start + word.len()]),
+        ensures
+            !spec_word_match_at(haystack, start, word, true),
     {
     }
 }
@@ -2319,48 +2555,213 @@ fn build_observation_signal(
     )
 }
 
-/// Return `true` iff `line` in Rust source file `file` adds an `unsafe` construct.
+const PANIC_SHORTCUT_MACROS: &[&[u8]] = &[b"panic", b"todo", b"unimplemented", b"unreachable"];
+const PANIC_SHORTCUT_METHODS: &[&[u8]] = &[b"unwrap", b"expect"];
+
+/// Canonical whole-word Verus soundness escape identifiers and verifier
+/// directives mirroring `AGENTS.md` and `xtask/src/hygiene.rs`
+/// (`ForbiddenVerifierDirective` and `check_forbidden_ident_token`).
+const VERUS_ESCAPE_WORDS: &[&[u8]] = &[
+    b"assume",
+    b"uninterp",
+    b"fndecl",
+    b"verus_verify",
+    b"exec_spec_unverified",
+    b"inline_air_stmt",
+    b"external_body",
+    b"external_derive",
+    b"external_fn_specification",
+    b"external_type_specification",
+    b"external_trait_specification",
+    b"external_trait_extension",
+    b"exec_allows_no_decreases_clause",
+];
+
+const VERUS_AXIOM_FOLLOWERS: &[&[u8]] = &[b"fn", b"proof", b"spec", b"broadcast"];
+
+fn rust_code_before_line_comment(line: &str) -> &[u8] {
+    let bytes = line.as_bytes();
+    &bytes[..rust_line_comment_start(bytes)]
+}
+
+fn contains_ascii_word(haystack: &[u8], word: &[u8]) -> bool {
+    find_ascii_word_from(haystack, word, 0, true).is_some()
+}
+
+fn contains_ascii_word_prefix(haystack: &[u8], prefix: &[u8]) -> bool {
+    find_ascii_word_from(haystack, prefix, 0, false).is_some()
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn prev_non_ws_end(bytes: &[u8], mut end: usize) -> usize {
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    end
+}
+
+fn contains_macro_invocation(code: &[u8], name: &[u8]) -> bool {
+    let mut cursor = 0;
+    while let Some(pos) = find_ascii_word_from(code, name, cursor, true) {
+        let end = pos + name.len();
+        let bang = skip_ascii_ws(code, end);
+        if bang < code.len() && code[bang] == b'!' {
+            let delim = skip_ascii_ws(code, bang + 1);
+            if delim == code.len() || matches!(code[delim], b'(' | b'[' | b'{') {
+                return true;
+            }
+        }
+        cursor = end;
+    }
+    false
+}
+
+fn contains_dot_method_call(code: &[u8], method: &[u8]) -> bool {
+    let mut cursor = 0;
+    while let Some(pos) = find_ascii_word_from(code, method, cursor, true) {
+        let end = pos + method.len();
+        let before_end = prev_non_ws_end(code, pos);
+        let after = skip_ascii_ws(code, end);
+        if before_end > 0
+            && code[before_end - 1] == b'.'
+            && after < code.len()
+            && code[after] == b'('
+        {
+            return true;
+        }
+        cursor = end;
+    }
+    false
+}
+
+fn contains_verus_admit(code: &[u8]) -> bool {
+    let mut cursor = 0;
+    while let Some(pos) = find_ascii_word_from(code, b"admit", cursor, true) {
+        let before_end = prev_non_ws_end(code, pos);
+        let is_method_call = before_end > 0 && code[before_end - 1] == b'.';
+        let is_fn_decl = before_end >= 2
+            && &code[before_end - 2..before_end] == b"fn"
+            && (before_end == 2 || !is_ascii_ident_byte(code[before_end - 3]));
+        if !is_method_call && !is_fn_decl {
+            return true;
+        }
+        cursor = pos + b"admit".len();
+    }
+    false
+}
+
+fn contains_verifier_external(code: &[u8]) -> bool {
+    let mut cursor = 0;
+    while let Some(pos) = find_ascii_word_from(code, b"verifier", cursor, true) {
+        let end = pos + b"verifier".len();
+        let after = skip_ascii_ws(code, end);
+        if after + 1 < code.len() && code[after] == b':' && code[after + 1] == b':' {
+            let dir_start = skip_ascii_ws(code, after + 2);
+            if find_ascii_word_from(code, b"external", dir_start, true) == Some(dir_start) {
+                return true;
+            }
+        } else if after < code.len() && code[after] == b'(' {
+            let inner_start = after + 1;
+            let close = code[inner_start..]
+                .iter()
+                .position(|&b| b == b')')
+                .map_or(code.len(), |offset| inner_start + offset);
+            if contains_ascii_word(&code[inner_start..close], b"external") {
+                return true;
+            }
+        }
+        cursor = end;
+    }
+    false
+}
+
+fn contains_verus_axiom(code: &[u8]) -> bool {
+    let mut cursor = 0;
+    while let Some(pos) = find_ascii_word_from(code, b"axiom", cursor, true) {
+        let end = pos + b"axiom".len();
+        let after = skip_ascii_ws(code, end);
+        if after > end
+            && VERUS_AXIOM_FOLLOWERS
+                .iter()
+                .any(|kw| find_ascii_word_from(code, kw, after, true) == Some(after))
+        {
+            return true;
+        }
+        cursor = end;
+    }
+    false
+}
+
+/// Return `true` iff `line` in Rust source file `file` adds an `unsafe` keyword
+/// outside `//` line comments.
+///
+/// Matches `unsafe` as a whole ASCII identifier word (bounded by non-`[A-Za-z0-9_]`
+/// bytes) after stripping any unquoted `//` line comment, so `unsafe_code` (such as
+/// `#![forbid(unsafe_code)]`) does not match while `unsafe {`, `unsafe{`,
+/// `unsafe fn`, `unsafe impl`, `unsafe trait`, `unsafe extern`, `#[unsafe(...)]`,
+/// and `unsafe` followed by a newline all match.
+///
+/// Matching outside line comments intentionally errs on the safe side for review
+/// observations: whole-word `unsafe` inside string literals or `/* ... */` block
+/// comments also matches.
 #[must_use]
 pub fn is_added_unsafe_code_line(file: &str, line: &str) -> bool {
     if !has_extension_ci(file, "rs") {
         return false;
     }
-    let trimmed = line.trim();
-    if trimmed.starts_with("//") || trimmed.contains("forbid(unsafe_code)") {
-        return false;
-    }
-    trimmed.contains("unsafe {")
-        || trimmed.contains("unsafe fn ")
-        || trimmed.contains("unsafe impl")
+    let code = rust_code_before_line_comment(line);
+    contains_ascii_word(code, b"unsafe")
 }
 
-/// Return `true` iff `line` in Rust source file `file` adds a panic shortcut.
+/// Return `true` iff `line` in Rust source file `file` adds a panic shortcut
+/// (`.unwrap()`, `.expect(`, `panic!`, `todo!`, `unimplemented!`, or
+/// `unreachable!` with any Rust macro delimiter) outside `//` line comments.
+///
+/// Matching outside line comments intentionally errs on the safe side for review
+/// observations: matching tokens inside string literals or `/* ... */` block
+/// comments also match.
 #[must_use]
 pub fn is_added_panic_shortcut_line(file: &str, line: &str) -> bool {
     if !has_extension_ci(file, "rs") {
         return false;
     }
-    let trimmed = line.trim();
-    if trimmed.starts_with("//") {
-        return false;
-    }
-    trimmed.contains(".unwrap()")
-        || trimmed.contains(".expect(")
-        || trimmed.contains("panic!(")
-        || trimmed.contains("todo!(")
+    let code = rust_code_before_line_comment(line);
+    PANIC_SHORTCUT_METHODS.iter().any(|method| contains_dot_method_call(code, method))
+        || PANIC_SHORTCUT_MACROS.iter().any(|name| contains_macro_invocation(code, name))
 }
 
-/// Return `true` iff `line` in Rust source file `file` adds a Verus escape call.
+/// Return `true` iff `line` in Rust source file `file` adds a forbidden Verus
+/// soundness escape or verifier directive outside `//` line comments.
+///
+/// Mirrors the Verus escape set enforced by `AGENTS.md` and
+/// `xtask/src/hygiene.rs` (`admit` outside `.admit` method calls and `fn admit`
+/// declarations, `assume`, `assume_*`, `uninterp`, `fndecl`, `verus_verify`,
+/// `exec_spec_unverified`, `inline_air_stmt`, `verifier::external` /
+/// `verifier(... external ...)`, `external_body`, `external_derive`,
+/// `external_fn_specification`, `external_type_specification`,
+/// `external_trait_specification`, `external_trait_extension`,
+/// `exec_allows_no_decreases_clause`, and `axiom {fn,proof,spec,broadcast}`).
+///
+/// Matching outside line comments intentionally errs on the safe side for review
+/// observations: matching tokens inside string literals or `/* ... */` block
+/// comments also match.
 #[must_use]
 pub fn is_added_verus_escape_line(file: &str, line: &str) -> bool {
     if !has_extension_ci(file, "rs") {
         return false;
     }
-    let trimmed = line.trim();
-    if trimmed.starts_with("//") {
-        return false;
-    }
-    trimmed.contains("admit(") || trimmed.contains("assume(")
+    let code = rust_code_before_line_comment(line);
+    VERUS_ESCAPE_WORDS.iter().any(|word| contains_ascii_word(code, word))
+        || contains_ascii_word_prefix(code, b"assume_")
+        || contains_verus_admit(code)
+        || contains_verifier_external(code)
+        || contains_verus_axiom(code)
 }
 
 /// Return `true` iff `line` in a manifest file adds an unpinned version or tag.

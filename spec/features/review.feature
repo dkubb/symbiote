@@ -52,3 +52,12 @@ Feature: Read-Only Foreign Cross-Review Runner
       When review inspects the pinned revision range using canonical diff options and hunk line counts
       Then review attributes every added line to its actual file and emits Observed SignalEvents with printable ASCII summary text
       And review fails closed when the unified diff patch omits a changed file from the revision file list
+
+  Rule: Added-line observation catches every syntactic form of unsafe Rust, panic shortcuts, and proof escapes outside line comments
+
+    @REVIEW-07
+    Scenario: Review observes all unsafe keyword forms, panic macro delimiters, and proof escape directives outside line comments without flagging identifier substrings or lint attributes
+      Given a pinned revision range whose added Rust source lines introduce unsafe traits, unsafe foreign blocks, tightly braced or multi-line unsafe blocks, panic shortcuts with any bracket delimiter, or proof escape directives
+      When review evaluates added Rust lines outside line comments at whole-word identifier boundaries
+      Then review emits Observed SignalEvents for every added unsafe form, panic shortcut, and proof escape directive
+      And review ignores line comments, identifier substrings such as lint attributes, and ordinary method or function names

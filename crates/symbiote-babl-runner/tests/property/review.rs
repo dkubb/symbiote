@@ -1526,3 +1526,187 @@ mod bounded_signal_summary {
         }
     }
 }
+
+mod is_added_unsafe_code_line {
+    use proptest::prelude::*;
+    use symbiote_babl_runner::review::is_added_unsafe_code_line;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn detects_whole_word_unsafe_outside_line_comments_and_rejects_ident_affixes(
+            stem in "[a-zA-Z0-9_]{1,8}",
+            ws in "[ \t]{0,3}",
+        ) {
+            for form in [
+                format!("{ws}unsafe{ws}{{ x() }}"),
+                format!("fn {stem}() {{ unsafe{{ x() }} }}"),
+                format!("fn {stem}() {{ unsafe"),
+                "unsafe".to_owned(),
+                format!("unsafe fn {stem}() {{}}"),
+                format!("unsafe impl Send for T_{stem} {{}}"),
+                format!("unsafe trait T_{stem} {{}}"),
+                format!("unsafe extern \"C\" {{ fn {stem}(); }}"),
+                "#[unsafe(no_mangle)]".to_owned(),
+                "#![forbid(unsafe_code)] fn f() { unsafe { x() } }".to_owned(),
+                format!("let u = \"https://{stem} \\\" // still\"; unsafe {{ }}"),
+                "let x = a / b; unsafe { }".to_owned(),
+            ] {
+                prop_assert!(is_added_unsafe_code_line("crates/a/src/lib.rs", &form));
+                prop_assert!(!is_added_unsafe_code_line("docs/notes.md", &form));
+            }
+
+            for benign in [
+                String::new(),
+                "ab".to_owned(),
+                "a /".to_owned(),
+                "let d = \"unclosed\\".to_owned(),
+                format!("#![forbid(unsafe_code)] // {stem}"),
+                format!("let unsafe_{stem} = 1;"),
+                format!("let {stem}unsafe = 1;"),
+                format!("let unsafe{stem} = 1;"),
+                "let unsafX = 1;".to_owned(),
+                format!("// unsafe {{ {stem} }}"),
+                format!("fn {stem}() {{}} // unsafe"),
+                format!("let s = \"https://{stem}\"; // unsafe"),
+            ] {
+                prop_assert!(!is_added_unsafe_code_line("crates/a/src/lib.rs", &benign));
+            }
+        }
+    }
+}
+
+mod is_added_panic_shortcut_line {
+    use proptest::prelude::*;
+    use symbiote_babl_runner::review::is_added_panic_shortcut_line;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn detects_panic_macros_and_unwrap_expect_across_delimiters_and_rejects_comments(
+            ident in "[a-z][a-z0-9_]{0,6}",
+            sp in "[ \t]{0,2}",
+        ) {
+            for mac in ["panic", "todo", "unimplemented", "unreachable"] {
+                for delim in ["()", "[]", "{}"] {
+                    let line = format!("{mac}{sp}!{sp}{delim}");
+                    prop_assert!(is_added_panic_shortcut_line("a.rs", &line));
+                    prop_assert!(!is_added_panic_shortcut_line("a.txt", &line));
+                }
+                let eol = format!("{mac}{sp}!{sp}");
+                prop_assert!(is_added_panic_shortcut_line("a.rs", &eol));
+            }
+            for line in [
+                format!("let panic = 1; {ident}.unwrap{sp}()"),
+                format!("let unwrap = {ident}{sp}.{sp}expect{sp}(\"{ident}\");"),
+                format!("let u = \"https://{ident} \\\" // s\"; panic!(\"x\")"),
+                format!("let panic = 1; panic!(\"{ident}\")"),
+            ] {
+                prop_assert!(is_added_panic_shortcut_line("a.rs", &line));
+            }
+
+            for benign in [
+                String::new(),
+                format!("// {ident}.unwrap()"),
+                format!("let s = \"https://{ident}\"; // panic!()"),
+                "#[expect(clippy::all, reason = \"ok\")]".to_owned(),
+                "unwrap()".to_owned(),
+                format!("{ident}.unwrap"),
+                format!("{ident}.unwrap;"),
+                format!("{ident}.unwrap_or(0)"),
+                format!("{ident}.expect_err(\"e\")"),
+                "if todo != 0 {}".to_owned(),
+                "let panic = 1;".to_owned(),
+                "let panic".to_owned(),
+                format!("{ident}_panic!()"),
+                format!("panic_{ident}!()"),
+            ] {
+                prop_assert!(!is_added_panic_shortcut_line("a.rs", &benign));
+            }
+        }
+    }
+}
+
+mod is_added_verus_escape_line {
+    use proptest::prelude::*;
+    use symbiote_babl_runner::review::is_added_verus_escape_line;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn detects_all_verus_escapes_outside_comments_and_ignores_benign_admit_or_external(
+            ident in "[a-z][a-z0-9_]{0,6}",
+            sp in "[ \t]{0,2}",
+        ) {
+            for word in [
+                "assume",
+                "uninterp",
+                "fndecl",
+                "verus_verify",
+                "exec_spec_unverified",
+                "inline_air_stmt",
+                "external_body",
+                "external_derive",
+                "external_fn_specification",
+                "external_type_specification",
+                "external_trait_specification",
+                "external_trait_extension",
+                "exec_allows_no_decreases_clause",
+            ] {
+                let line = format!("{sp}{word}({ident})");
+                prop_assert!(is_added_verus_escape_line("a.rs", &line));
+                prop_assert!(!is_added_verus_escape_line("a.md", &line));
+            }
+            for escape in [
+                "admit()".to_owned(),
+                format!("x + admit({ident})"),
+                "a admit()".to_owned(),
+                "myfn admit()".to_owned(),
+                format!("{ident}.admit(x); admit();"),
+                "fn admit() { admit(); }".to_owned(),
+                format!("assume_{ident}()"),
+                format!("#[verifier{sp}::{sp}external]"),
+                format!("#[verifier{sp}({ident}, external)]"),
+                "#[verifier(external".to_owned(),
+                "let verifier = 1; #[verifier::external]".to_owned(),
+                format!("axiom fn {ident}();"),
+                format!("axiom proof fn {ident}();"),
+                format!("axiom spec fn {ident}();"),
+                format!("axiom broadcast fn {ident}();"),
+                format!("let axiom = 1; axiom fn {ident}();"),
+                format!("let u = \"https://{ident} \\\" // s\"; assume(true);"),
+            ] {
+                prop_assert!(is_added_verus_escape_line("a.rs", &escape));
+            }
+
+            for benign in [
+                String::new(),
+                format!("// admit({ident})"),
+                format!("let s = \"https://{ident}\"; // assume(false)"),
+                format!("{ident}{sp}.{sp}admit(x)"),
+                "fn admit(&mut self) {}".to_owned(),
+                "pub fn admit(&mut self) {}".to_owned(),
+                format!("let admit_{ident} = 1;"),
+                format!("let {ident}_assume_flag = 1;"),
+                format!("const MSG: &str = \"external {ident}\";"),
+                "#[verifier::opaque] let external = 1;".to_owned(),
+                "#[verifier::external_custom]".to_owned(),
+                "#[verifier::".to_owned(),
+                "#[verifier:x]".to_owned(),
+                "verifier:".to_owned(),
+                "verifier".to_owned(),
+                "#[verifier(opaque)] let external = 1;".to_owned(),
+                "let verifier = 1;".to_owned(),
+                "let axiom = 1;".to_owned(),
+                "axiom(fn)".to_owned(),
+                format!("axiom {ident}"),
+                "axiom".to_owned(),
+            ] {
+                prop_assert!(!is_added_verus_escape_line("a.rs", &benign));
+            }
+        }
+    }
+}

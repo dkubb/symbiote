@@ -74,14 +74,19 @@ impl Repo {
         self.git(&[person.as_slice(), rest.as_slice()].concat())
     }
 
-    /// Commit what was written, and review it.
+    /// Commit what was written, and review it at `L1`.
     fn review(&mut self) -> Result<ReviewSummary, String> {
+        self.review_at(WorkStratum::L1)
+    }
+
+    /// Commit what was written, and review it at `stratum`.
+    fn review_at(&mut self, stratum: WorkStratum) -> Result<ReviewSummary, String> {
         self.commit()?;
         let pack = self.dir.to_string_lossy().into_owned();
         let options = ReviewOptions {
             pack: PackManifestPath::try_new(pack).map_err(|err| err.to_string())?,
             rev: RevisionRange::parse("base..HEAD").map_err(|err| err.to_string())?,
-            stratum: WorkStratum::L1,
+            stratum,
             output_log: None,
             preferences: None,
             format: OutputFormat::Json,
@@ -166,15 +171,15 @@ fn real_git_non_text_and_rename_changes_are_accounted_for() {
     assert!(told.changed_files.contains(&"docs/renamed notes.md".to_owned()));
 }
 
-/// Known flaw: `T-BUG-REVIEW-MISSES-UNSAFE-FORMS`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/review.feature` (`@REVIEW-07`).
 #[test]
-#[should_panic(expected = "the review does not see an unsafe form")]
 fn each_form_of_unsafe_is_found() {
     let forms = [
         "unsafe trait Two {}\n",
         "unsafe extern \"C\" { fn two(); }\n",
         "fn two() { unsafe{ x() } }\n",
         "fn two() { unsafe\n{ x() } }\n",
+        "#[unsafe(no_mangle)]\npub extern \"C\" fn two() {}\n",
     ];
     let mut missed = Vec::new();
     for form in forms {
@@ -186,6 +191,84 @@ fn each_form_of_unsafe_is_found() {
         }
     }
     assert!(missed.is_empty(), "the review does not see an unsafe form: {missed:?}");
+
+    let non_unsafe = [
+        "#![forbid(unsafe_code)]\nfn safe() {}\n",
+        "fn safe() {} // unsafe { }\n",
+        "fn is_unsafe_value() -> bool { false }\n",
+    ];
+    for safe_case in non_unsafe {
+        let mut repo = Repo::new("safe-forms").expect("a repository");
+        repo.write("crates/one/src/lib.rs", safe_case).expect("a change");
+        let told = repo.review().expect("a review");
+        assert!(
+            !finds(&told, "no-unsafe"),
+            "the review must not flag non-unsafe code: {safe_case:?}"
+        );
+    }
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-07`).
+#[test]
+fn each_panic_shortcut_and_proof_escape_form_is_found_outside_line_comments() {
+    let panic_forms = [
+        "fn p() { panic![\"boom\"]; }\n",
+        "fn p() { panic!{\"boom\"}; }\n",
+        "fn p() { unimplemented!(); }\n",
+        "fn p() { unreachable![\"bad\"]; }\n",
+        "fn p(x: Option<u8>) { let _ = x.unwrap(); }\n",
+    ];
+    for form in panic_forms {
+        let mut repo = Repo::new("panic-forms").expect("a repository");
+        repo.write("crates/one/src/lib.rs", form).expect("a change");
+        let told = repo.review_at(WorkStratum::L1).expect("a review");
+        assert!(finds(&told, "foreign-l1-lint"), "missed panic shortcut: {form:?}");
+    }
+
+    let mut clean_l1 = Repo::new("clean-l1").expect("a repository");
+    clean_l1
+        .write(
+            "crates/one/src/lib.rs",
+            "#[expect(dead_code, reason = \"ok\")]\nfn p(todo: u8) -> bool { todo != 0 } // panic!(\"x\")\n",
+        )
+        .expect("clean l1");
+    let clean_l1_told = clean_l1.review_at(WorkStratum::L1).expect("a review");
+    assert!(!finds(&clean_l1_told, "foreign-l1-lint"));
+
+    let l2_pack = FOREIGN_PACK_YAML.replace(
+        "  - id: foreign-l1-lint\n",
+        "  - id: foreign-l2-verus\n    stratum: L2\n    tier: pr\n    command: cargo xtask verus\n    exit_semantics: fail-closed\n  - id: foreign-l1-lint\n",
+    );
+    let escape_forms = [
+        "fn e() { admit(); }\n",
+        "fn e() { assume_specification(); }\n",
+        "uninterp spec fn e() -> int;\n",
+        "#[verifier::external_body]\nfn e() {}\n",
+        "#[verifier::external]\nfn e() {}\n",
+        "axiom fn e();\n",
+    ];
+    for form in escape_forms {
+        let mut repo = Repo::new("verus-escapes").expect("a repository");
+        let manifest: &Path = &repo.dir.join(symbiote::PACK_MANIFEST_FILE_NAME);
+        fs::write(manifest, &l2_pack).expect("l2 pack");
+        repo.write("crates/one/src/lib.rs", form).expect("a change");
+        repo.write("spec/features/one.feature", "Feature: One\n").expect("spec");
+        let told = repo.review_at(WorkStratum::L2).expect("a review");
+        assert!(finds(&told, "foreign-l2-verus"), "missed Verus escape: {form:?}");
+    }
+
+    let mut clean_l2 = Repo::new("clean-l2").expect("a repository");
+    let manifest: &Path = &clean_l2.dir.join(symbiote::PACK_MANIFEST_FILE_NAME);
+    fs::write(manifest, &l2_pack).expect("l2 pack");
+    clean_l2
+        .write(
+            "crates/one/src/lib.rs",
+            "pub fn admit(log: &mut Log) { log.admit(); } // assume(false)\nconst NOTE: &str = \"external gate\";\n",
+        )
+        .expect("clean l2");
+    clean_l2.write("spec/features/one.feature", "Feature: One\n").expect("spec");
+    let clean_l2_told = clean_l2.review_at(WorkStratum::L2).expect("a review");
+    assert!(!finds(&clean_l2_told, "foreign-l2-verus"));
 }
 
 /// Known flaw: `T-BUG-REVIEW-FAILS-ON-MANY-TAGS`. Remove `should_panic` with the fix.
