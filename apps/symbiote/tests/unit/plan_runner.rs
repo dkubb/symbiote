@@ -8055,7 +8055,8 @@ tasks:
     }
 
     #[test]
-    fn decodes_v0_v1_and_v2_fixtures_and_fails_closed_on_future_invalid_and_omitted_v1_capacity() {
+    fn decodes_v0_through_current_fixtures_and_fails_closed_on_future_invalid_and_omitted_versioned_capacity()
+     {
         use symbiote_runtime::{FormatVersion, PersistedArtifactKind};
 
         let p = Path::new("plan_bindings.json");
@@ -8135,10 +8136,18 @@ tasks:
             ));
         }
 
+        let current = FormatVersion::CURRENT.as_u8();
+        let current_missing_cap =
+            format!(r#"{{"format_version":{current},"filter":"runnable","bindings":[]}}"#);
+        let current_high_cap = format!(
+            r#"{{"format_version":{current},"filter":"runnable","capacity":65,"bindings":[]}}"#
+        );
         for missing_or_high_cap in [
             br#"{"format_version":1,"filter":"runnable","bindings":[]}"#.as_slice(),
             br#"{"format_version":2,"filter":"runnable","bindings":[]}"#.as_slice(),
             br#"{"format_version":2,"filter":"runnable","capacity":65,"bindings":[]}"#.as_slice(),
+            current_missing_cap.as_bytes(),
+            current_high_cap.as_bytes(),
         ] {
             assert!(matches!(
                 super::super::decode_plan_bindings_bytes(missing_or_high_cap, p),

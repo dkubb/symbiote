@@ -112,15 +112,22 @@ proptest! {
 
     #[test]
     fn gate_domain_types_formatters_and_truncation_enforce_bounds(
-        raw_ver in 0u8..=4u8,
+        raw_ver in prop_oneof![
+            Just(0u8),
+            Just(GateSpecFormatVersion::CURRENT.as_u8()),
+            Just(GateSpecFormatVersion::CURRENT.as_u8() + 1),
+            0u8..=4u8,
+        ],
         long_pad in 1500usize..=2200usize,
         timeout_secs in 1u16..=600u16,
         cmd_count in 1usize..=16usize,
     ) {
         // GateSpecFormatVersion: CURRENT, as_u8, FromStr (valid, parse error, range error), serde
-        prop_assert_eq!(GateSpecFormatVersion::CURRENT.as_u8(), 1);
-        let parsed_ver = GateSpecFormatVersion::from_str(&raw_ver.to_string());
-        prop_assert_eq!(parsed_ver.is_ok(), raw_ver == 1);
+        let current = GateSpecFormatVersion::CURRENT.as_u8();
+        for candidate in [raw_ver, current, current + 1] {
+            let parsed_ver = GateSpecFormatVersion::from_str(&candidate.to_string());
+            prop_assert_eq!(parsed_ver.is_ok(), (1..=current).contains(&candidate));
+        }
         prop_assert!(GateSpecFormatVersion::from_str("abc").is_err());
 
         // GateSpecPath & GateCommandLine domain validation

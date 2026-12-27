@@ -222,7 +222,11 @@ proptest! {
     fn signal_event_cross_field_validation_and_wire_format_version_enforced(
         verdict in prop::sample::select(HumanVerdict::members()),
         stratum in prop::sample::select(WorkStratum::members()),
-        bad_ver in prop_oneof![Just(0u8), 2u8..=u8::MAX],
+        bad_ver in prop_oneof![
+            Just(0u8),
+            Just(FormatVersion::CURRENT.as_inner().get() + 1),
+            (FormatVersion::CURRENT.as_inner().get() + 1)..=u8::MAX,
+        ],
     ) {
         for &kind in SignalBodyKind::members() {
             prop_assert_eq!(SignalBodyKind::parse(kind.as_str()), Ok(kind));
@@ -445,9 +449,13 @@ proptest! {
                 prop_assert!(encoded.is_ok());
                 if let Ok(raw) = encoded {
                     prop_assert_eq!(serde_json::from_str::<SignalEvent>(&raw).ok(), Some(ev));
-                    let bad_ver_field = format!("\"format_version\":{bad_ver}");
-                    let tampered = raw.replacen("\"format_version\":1", &bad_ver_field, 1);
-                    prop_assert!(serde_json::from_str::<SignalEvent>(&tampered).is_err());
+                    let current = FormatVersion::CURRENT.as_inner().get();
+                    let current_field = format!("\"format_version\":{current}");
+                    for ver in [bad_ver, current + 1] {
+                        let bad_ver_field = format!("\"format_version\":{ver}");
+                        let tampered = raw.replacen(&current_field, &bad_ver_field, 1);
+                        prop_assert!(serde_json::from_str::<SignalEvent>(&tampered).is_err());
+                    }
                 }
             }
             let err_from: SignalEventError = UnsupportedFormatVersion { found: bad_ver }.into();

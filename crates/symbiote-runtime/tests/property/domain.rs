@@ -1054,7 +1054,7 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn matches_raw_domain_value(raw in 0u8..=3) {
+            fn matches_raw_domain_value(raw in 0u8..=FormatVersion::CURRENT.as_u8()) {
                 if let Ok(ver) = FormatVersion::try_new(raw) {
                     prop_assert_eq!(ver.as_u8(), raw);
                 }
@@ -1067,7 +1067,7 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn holds_iff_zero(raw in 0u8..=3) {
+            fn holds_iff_zero(raw in 0u8..=FormatVersion::CURRENT.as_u8()) {
                 if let Ok(ver) = FormatVersion::try_new(raw) {
                     prop_assert_eq!(ver.is_legacy(), raw == 0);
                 }
@@ -1080,9 +1080,9 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn holds_iff_three(raw in 0u8..=3) {
+            fn holds_iff_current(raw in 0u8..=FormatVersion::CURRENT.as_u8()) {
                 if let Ok(ver) = FormatVersion::try_new(raw) {
-                    prop_assert_eq!(ver.is_current(), raw == 3);
+                    prop_assert_eq!(ver.is_current(), raw == FormatVersion::CURRENT.as_u8());
                 }
             }
         }
@@ -1093,7 +1093,7 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn holds_iff_three(raw in 0u8..=3) {
+            fn holds_iff_three(raw in 0u8..=FormatVersion::CURRENT.as_u8()) {
                 if let Ok(ver) = FormatVersion::try_new(raw) {
                     prop_assert_eq!(ver.requires_line_digest(), raw == 3);
                 }
@@ -1108,24 +1108,47 @@ mod format_version {
             #[test]
             fn decodes_supported_and_rejects_every_future_version(
                 artifact_idx in 0usize..5,
-                raw in prop::option::of(any::<u64>()),
+                raw in prop::option::of(prop_oneof![
+                    Just(0u64),
+                    1u64..=u64::from(FormatVersion::CURRENT.as_u8()),
+                    Just(u64::from(FormatVersion::CURRENT.as_u8())),
+                    Just(u64::from(FormatVersion::CURRENT.as_u8()) + 1),
+                    (u64::from(FormatVersion::CURRENT.as_u8()) + 1)..=100u64,
+                    any::<u64>(),
+                ]),
             ) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
-                let decoded = FormatVersion::decode_optional(artifact, raw);
-                match raw {
-                    None | Some(0) => prop_assert_eq!(decoded, Ok(FormatVersion::LEGACY_V0)),
-                    Some(1) => prop_assert_eq!(decoded, Ok(FormatVersion::V1)),
-                    Some(2) => prop_assert_eq!(decoded, Ok(FormatVersion::V2)),
-                    Some(3) => prop_assert_eq!(decoded, Ok(FormatVersion::CURRENT)),
-                    Some(future) => {
-                        prop_assert!(decoded.is_err());
-                        if let Err(err) = decoded {
-                            prop_assert_eq!(err.artifact(), artifact);
-                            prop_assert_eq!(err.found(), future);
-                            prop_assert_eq!(err.max_supported(), FormatVersion::CURRENT);
+                let current = u64::from(FormatVersion::CURRENT.as_u8());
+                let check = |raw: Option<u64>| -> Result<(), TestCaseError> {
+                    let decoded = FormatVersion::decode_optional(artifact, raw);
+                    match raw {
+                        None | Some(0) => prop_assert_eq!(decoded, Ok(FormatVersion::LEGACY_V0)),
+                        Some(v) if v <= current => {
+                            let Ok(ver) = decoded else {
+                                return Err(TestCaseError::fail(format!(
+                                    "expected Ok for format_version {v}, got {decoded:?}"
+                                )));
+                            };
+                            prop_assert_eq!(u64::from(ver.as_u8()), v);
+                            if v == current {
+                                prop_assert_eq!(ver, FormatVersion::CURRENT);
+                            }
+                        }
+                        Some(future) => {
+                            prop_assert!(decoded.is_err());
+                            if let Err(err) = decoded {
+                                prop_assert_eq!(err.artifact(), artifact);
+                                prop_assert_eq!(err.found(), future);
+                                prop_assert_eq!(err.max_supported(), FormatVersion::CURRENT);
+                            }
                         }
                     }
-                }
+                    Ok(())
+                };
+
+                check(raw)?;
+                check(Some(current))?;
+                check(Some(current + 1))?;
             }
         }
     }
@@ -1141,11 +1164,20 @@ mod unsupported_format_version {
             #[test]
             fn preserves_artifact_for_any_future_version(
                 artifact_idx in 0usize..5,
-                future in 4u64..=u64::MAX,
+                future in prop_oneof![
+                    Just(u64::from(FormatVersion::CURRENT.as_u8()) + 1),
+                    (u64::from(FormatVersion::CURRENT.as_u8()) + 1)..=u64::MAX,
+                ],
             ) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
-                let res = FormatVersion::decode_optional(artifact, Some(future));
-                prop_assert_eq!(res.err().map(UnsupportedFormatVersion::artifact), Some(artifact));
+                let next_future = u64::from(FormatVersion::CURRENT.as_u8()) + 1;
+                for ver in [future, next_future] {
+                    let res = FormatVersion::decode_optional(artifact, Some(ver));
+                    prop_assert_eq!(
+                        res.err().map(UnsupportedFormatVersion::artifact),
+                        Some(artifact)
+                    );
+                }
             }
         }
     }
@@ -1157,11 +1189,17 @@ mod unsupported_format_version {
             #[test]
             fn preserves_observed_version(
                 artifact_idx in 0usize..5,
-                future in 4u64..=u64::MAX,
+                future in prop_oneof![
+                    Just(u64::from(FormatVersion::CURRENT.as_u8()) + 1),
+                    (u64::from(FormatVersion::CURRENT.as_u8()) + 1)..=u64::MAX,
+                ],
             ) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
-                let res = FormatVersion::decode_optional(artifact, Some(future));
-                prop_assert_eq!(res.err().map(UnsupportedFormatVersion::found), Some(future));
+                let next_future = u64::from(FormatVersion::CURRENT.as_u8()) + 1;
+                for ver in [future, next_future] {
+                    let res = FormatVersion::decode_optional(artifact, Some(ver));
+                    prop_assert_eq!(res.err().map(UnsupportedFormatVersion::found), Some(ver));
+                }
             }
         }
     }
@@ -1173,14 +1211,20 @@ mod unsupported_format_version {
             #[test]
             fn always_reports_current(
                 artifact_idx in 0usize..5,
-                future in 4u64..=u64::MAX,
+                future in prop_oneof![
+                    Just(u64::from(FormatVersion::CURRENT.as_u8()) + 1),
+                    (u64::from(FormatVersion::CURRENT.as_u8()) + 1)..=u64::MAX,
+                ],
             ) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
-                let res = FormatVersion::decode_optional(artifact, Some(future));
-                prop_assert_eq!(
-                    res.err().map(UnsupportedFormatVersion::max_supported),
-                    Some(FormatVersion::CURRENT)
-                );
+                let next_future = u64::from(FormatVersion::CURRENT.as_u8()) + 1;
+                for ver in [future, next_future] {
+                    let res = FormatVersion::decode_optional(artifact, Some(ver));
+                    prop_assert_eq!(
+                        res.err().map(UnsupportedFormatVersion::max_supported),
+                        Some(FormatVersion::CURRENT)
+                    );
+                }
             }
         }
     }

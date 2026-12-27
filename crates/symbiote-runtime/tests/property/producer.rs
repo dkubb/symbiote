@@ -69,7 +69,11 @@ mod producer_descriptor {
                     prop_assert_eq!(desc.pattern().is_some(), desc.pattern().is_some());
 
                     let canonical = desc.encode_canonical_json();
-                    let starts_ok = canonical.starts_with(br#"{"format_version":3,"provider":""#);
+                    let expected_prefix = format!(
+                        r#"{{"format_version":{},"provider":""#,
+                        FormatVersion::CURRENT.as_u8()
+                    );
+                    let starts_ok = canonical.starts_with(expected_prefix.as_bytes());
                     let ends_ok = canonical.ends_with(b"}");
                     prop_assert!(starts_ok);
                     prop_assert!(ends_ok);
@@ -241,7 +245,10 @@ mod producer_descriptor {
                 instr_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
                 prompt_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
                 pattern_opt in prop::option::of(("[a-z0-9_/-]{1,24}", 1u16..=65535u16)),
-                future_ver in 4u16..=20u16,
+                future_ver in prop_oneof![
+                    Just(u16::from(FormatVersion::CURRENT.as_u8()) + 1),
+                    (u16::from(FormatVersion::CURRENT.as_u8()) + 1)..=20u16,
+                ],
             ) {
                 if let Ok(provider) = ProviderName::try_new(provider_raw) {
                     let model = model_raw.and_then(|m| ModelName::try_new(m).ok());
@@ -291,17 +298,21 @@ mod producer_descriptor {
                         );
                     }
 
-                    let future_json =
-                        format!(r#"{{"format_version":{future_ver},"provider":"codex"}}"#);
-                    if let Ok(future_digest) = store.put(future_json.as_bytes()) {
-                        let future_lookup = ProducerDescriptor::load_from(&store, &future_digest);
-                        prop_assert_eq!(future_lookup.status(), ArtifactStatus::Invalid);
-                        let is_future = matches!(
-                            future_lookup,
-                            ProducerDescriptorLookup::UnsupportedFormatVersion(err)
-                                if err.found() == u64::from(future_ver)
-                        );
-                        prop_assert!(is_future);
+                    let next_future = u16::from(FormatVersion::CURRENT.as_u8()) + 1;
+                    for ver in [future_ver, next_future] {
+                        let future_json =
+                            format!(r#"{{"format_version":{ver},"provider":"codex"}}"#);
+                        if let Ok(future_digest) = store.put(future_json.as_bytes()) {
+                            let future_lookup =
+                                ProducerDescriptor::load_from(&store, &future_digest);
+                            prop_assert_eq!(future_lookup.status(), ArtifactStatus::Invalid);
+                            let is_future = matches!(
+                                future_lookup,
+                                ProducerDescriptorLookup::UnsupportedFormatVersion(err)
+                                    if err.found() == u64::from(ver)
+                            );
+                            prop_assert!(is_future);
+                        }
                     }
 
                     if let Ok(bad_digest) = store.put(br#"{"format_version":2,"bad":true}"#) {
@@ -324,7 +335,7 @@ mod producer_descriptor {
         proptest! {
             #[test]
             fn matches_version_discrimination_for_all_digest_forms(
-                ver_raw in 0u8..=3u8,
+                ver_raw in 0u8..=FormatVersion::CURRENT.as_u8(),
                 payload in prop::collection::vec(any::<u8>(), 0..=64),
             ) {
                 if let Ok(ver) = FormatVersion::try_new(ver_raw) {

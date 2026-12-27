@@ -301,20 +301,23 @@ proptest! {
         let mp_str = WatchMaxPasses::from_str(&raw_passes.to_string());
         prop_assert_eq!(mp_str.is_ok(), (1..=MAX_WATCH_PASSES).contains(&raw_passes));
 
-        let v_str = WatchLogFormatVersion::from_str(&raw_passes.to_string());
-        prop_assert_eq!(v_str.is_ok(), (1..=2).contains(&raw_passes));
+        let current_ver = WatchLogFormatVersion::CURRENT.as_u8();
         prop_assert!(WatchLogFormatVersion::from_str("abc").is_err());
-        let decoded_v = WatchLogFormatVersion::decode_wire(raw_passes);
-        prop_assert_eq!(decoded_v.is_ok(), (1..=2).contains(&raw_passes));
-        if let Ok(v) = decoded_v {
-            prop_assert_eq!(v.as_u8(), raw_passes);
-            prop_assert_eq!(v.is_legacy_v1(), raw_passes == 1);
-            prop_assert_eq!(v.to_string(), raw_passes.to_string());
-        } else if let Err(err) = decoded_v {
-            prop_assert!(err.to_string().contains("expected `1` or `2`"));
-        }
-        if let Some(nz) = NonZeroU8::new(raw_passes) {
-            prop_assert_eq!(WatchLogFormatVersion::try_new(nz).is_ok(), raw_passes <= 2);
+        for candidate in [raw_passes, current_ver, current_ver + 1] {
+            let v_str = WatchLogFormatVersion::from_str(&candidate.to_string());
+            prop_assert_eq!(v_str.is_ok(), (1..=current_ver).contains(&candidate));
+            let decoded_v = WatchLogFormatVersion::decode_wire(candidate);
+            prop_assert_eq!(decoded_v.is_ok(), (1..=current_ver).contains(&candidate));
+            if let Ok(v) = decoded_v {
+                prop_assert_eq!(v.as_u8(), candidate);
+                prop_assert_eq!(v.is_legacy_v1(), candidate == 1);
+                prop_assert_eq!(v.to_string(), candidate.to_string());
+            } else if let Err(err) = decoded_v {
+                prop_assert!(err.to_string().contains("expected `1` or `2`"));
+            }
+            if let Some(nz) = NonZeroU8::new(candidate) {
+                prop_assert_eq!(WatchLogFormatVersion::try_new(nz).is_ok(), candidate <= current_ver);
+            }
         }
         drop(
             WatchSignalLogDecodeError::InvalidSeedWindow {
@@ -627,7 +630,8 @@ proptest! {
                     1 => {
                         let mut val = serde_json::from_str::<serde_json::Value>(&line)
                             .unwrap_or(serde_json::Value::Null);
-                        val["format_version"] = serde_json::Value::from(3);
+                        val["format_version"] =
+                            serde_json::Value::from(WatchLogFormatVersion::CURRENT.as_u8() + 1);
                         val.to_string()
                     }
                     2 => format!("{line}\n{line}\n"),

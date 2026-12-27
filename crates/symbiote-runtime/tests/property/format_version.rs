@@ -6,29 +6,52 @@ mod probe_json_format_version {
 
     proptest! {
         #[test]
-        fn decodes_omitted_zero_one_two_and_rejects_every_future_version(
+        fn decodes_up_to_current_version_and_rejects_every_future_version(
             artifact_idx in 0usize..5,
-            raw in prop::option::of(any::<u64>()),
+            raw in prop::option::of(prop_oneof![
+                Just(0u64),
+                1u64..=u64::from(FormatVersion::CURRENT.as_u8()),
+                Just(u64::from(FormatVersion::CURRENT.as_u8())),
+                Just(u64::from(FormatVersion::CURRENT.as_u8()) + 1),
+                (u64::from(FormatVersion::CURRENT.as_u8()) + 1)..=100u64,
+                any::<u64>(),
+            ]),
         ) {
             let artifact = PersistedArtifactKind::members()[artifact_idx];
-            let json = match raw {
-                None => r#"{"kind":"entry","extra_future_field":true}"#.to_owned(),
-                Some(v) => format!(r#"{{"format_version":{v},"kind":"future","extra":1}}"#),
+            let current = u64::from(FormatVersion::CURRENT.as_u8());
+            let check = |raw: Option<u64>| -> Result<(), TestCaseError> {
+                let json = match raw {
+                    None => r#"{"kind":"entry","extra_future_field":true}"#.to_owned(),
+                    Some(v) => format!(r#"{{"format_version":{v},"kind":"future","extra":1}}"#),
+                };
+                let res = probe_json_format_version(json.as_bytes(), artifact);
+                match raw {
+                    None | Some(0) => prop_assert_eq!(res, Ok(FormatVersion::LEGACY_V0)),
+                    Some(v) if v <= current => {
+                        let Ok(ver) = res else {
+                            return Err(TestCaseError::fail(format!(
+                                "expected Ok for format_version {v}, got {res:?}"
+                            )));
+                        };
+                        prop_assert_eq!(u64::from(ver.as_u8()), v);
+                        if v == current {
+                            prop_assert_eq!(ver, FormatVersion::CURRENT);
+                        }
+                    }
+                    Some(future) => prop_assert!(matches!(
+                        res,
+                        Err(FormatVersionProbeError::Unsupported(err))
+                            if err.artifact() == artifact
+                                && err.found() == future
+                                && err.max_supported() == FormatVersion::CURRENT
+                    )),
+                }
+                Ok(())
             };
-            let res = probe_json_format_version(json.as_bytes(), artifact);
-            match raw {
-                None | Some(0) => prop_assert_eq!(res, Ok(FormatVersion::LEGACY_V0)),
-                Some(1) => prop_assert_eq!(res, Ok(FormatVersion::V1)),
-                Some(2) => prop_assert_eq!(res, Ok(FormatVersion::V2)),
-                Some(3) => prop_assert_eq!(res, Ok(FormatVersion::CURRENT)),
-                Some(future) => prop_assert!(matches!(
-                    res,
-                    Err(FormatVersionProbeError::Unsupported(err))
-                        if err.artifact() == artifact
-                            && err.found() == future
-                            && err.max_supported() == FormatVersion::CURRENT
-                )),
-            }
+
+            check(raw)?;
+            check(Some(current))?;
+            check(Some(current + 1))?;
         }
 
         #[test]

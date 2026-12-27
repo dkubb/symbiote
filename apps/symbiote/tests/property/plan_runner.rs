@@ -1057,86 +1057,105 @@ mod execute_plan_with_spawner_and_clock {
         }
 
         #[test]
-        fn decodes_v0_v1_v2_and_fails_closed_for_omitted_v1_capacity_over_max_and_future_versions(
+        fn decodes_up_to_current_version_and_fails_closed_for_omitted_versioned_capacity_over_max_and_future_versions(
             raw in prop::option::of(prop_oneof![
                 Just(0u64),
-                Just(1u64),
-                Just(2u64),
-                3u64..=100u64,
+                1u64..=u64::from(symbiote_runtime::FormatVersion::CURRENT.as_u8()),
+                Just(u64::from(symbiote_runtime::FormatVersion::CURRENT.as_u8())),
+                Just(u64::from(symbiote_runtime::FormatVersion::CURRENT.as_u8()) + 1),
+                (u64::from(symbiote_runtime::FormatVersion::CURRENT.as_u8()) + 1)..=100u64,
                 any::<u64>(),
             ]),
             cap in prop::option::of(1usize..=96),
         ) {
             use symbiote_runtime::{FormatVersion, PersistedArtifactKind};
 
+            let current = u64::from(FormatVersion::CURRENT.as_u8());
             let p = Path::new("plan_bindings.json");
-            let cap_fragment = cap.map_or_else(String::new, |c| format!(r#","capacity":{c}"#));
-            let json = match raw {
-                None => format!(r#"{{"filter":"runnable"{cap_fragment},"bindings":[]}}"#),
-                Some(v) if v <= 2 => format!(
-                    r#"{{"format_version":{v},"filter":"runnable"{cap_fragment},"bindings":[]}}"#
-                ),
-                Some(future) => format!(
-                    r#"{{"format_version":{future},"future_only":true,"filter":"runnable"{cap_fragment},"bindings":[]}}"#
-                ),
-            };
-            let res = super::super::decode_plan_bindings_bytes(json.as_bytes(), p);
-            match raw {
-                None | Some(0) => match cap {
-                    Some(c) if c > usize::from(crate::cli::MAX_PLAN_CAPACITY) => {
-                        let is_cap_err = matches!(
-                            res,
-                            Err(crate::session::AppError::InvalidConfig { field: "capacity", .. })
-                        );
-                        prop_assert!(is_cap_err);
-                    }
-                    _ => {
-                        prop_assert!(res.is_ok());
-                        if let Ok(b) = res {
-                            prop_assert_eq!(b.format_version, FormatVersion::LEGACY_V0);
-                            prop_assert_eq!(b.run_config.capacity().as_usize(), cap.unwrap_or(1));
+            let check = |raw: Option<u64>, cap: Option<usize>| -> Result<(), TestCaseError> {
+                let cap_fragment = cap.map_or_else(String::new, |c| format!(r#","capacity":{c}"#));
+                let json = match raw {
+                    None => format!(r#"{{"filter":"runnable"{cap_fragment},"bindings":[]}}"#),
+                    Some(v) if v <= current => format!(
+                        r#"{{"format_version":{v},"filter":"runnable"{cap_fragment},"bindings":[]}}"#
+                    ),
+                    Some(future) => format!(
+                        r#"{{"format_version":{future},"future_only":true,"filter":"runnable"{cap_fragment},"bindings":[]}}"#
+                    ),
+                };
+                let res = super::super::decode_plan_bindings_bytes(json.as_bytes(), p);
+                match raw {
+                    None | Some(0) => match cap {
+                        Some(c) if c > usize::from(crate::cli::MAX_PLAN_CAPACITY) => {
+                            let is_cap_err = matches!(
+                                res,
+                                Err(crate::session::AppError::InvalidConfig {
+                                    field: "capacity",
+                                    ..
+                                })
+                            );
+                            prop_assert!(is_cap_err);
                         }
-                    }
-                },
-                Some(v @ (1..=3)) => match cap {
-                    None => {
-                        let is_cap_err = matches!(
-                            res,
-                            Err(crate::session::AppError::InvalidConfig { field: "capacity", .. })
-                        );
-                        prop_assert!(is_cap_err);
-                    }
-                    Some(c) if c > usize::from(crate::cli::MAX_PLAN_CAPACITY) => {
-                        let is_cap_err = matches!(
-                            res,
-                            Err(crate::session::AppError::InvalidConfig { field: "capacity", .. })
-                        );
-                        prop_assert!(is_cap_err);
-                    }
-                    Some(c) => {
-                        prop_assert!(res.is_ok());
-                        if let Ok(b) = res {
-                            let expected_ver = match v {
-                                1 => FormatVersion::V1,
-                                2 => FormatVersion::V2,
-                                _ => FormatVersion::CURRENT,
-                            };
-                            prop_assert_eq!(b.format_version, expected_ver);
-                            prop_assert_eq!(b.run_config.capacity().as_usize(), c);
+                        _ => {
+                            prop_assert!(res.is_ok());
+                            if let Ok(b) = res {
+                                prop_assert_eq!(b.format_version, FormatVersion::LEGACY_V0);
+                                prop_assert_eq!(
+                                    b.run_config.capacity().as_usize(),
+                                    cap.unwrap_or(1)
+                                );
+                            }
                         }
+                    },
+                    Some(v) if v <= current => match cap {
+                        None => {
+                            let is_cap_err = matches!(
+                                res,
+                                Err(crate::session::AppError::InvalidConfig {
+                                    field: "capacity",
+                                    ..
+                                })
+                            );
+                            prop_assert!(is_cap_err);
+                        }
+                        Some(c) if c > usize::from(crate::cli::MAX_PLAN_CAPACITY) => {
+                            let is_cap_err = matches!(
+                                res,
+                                Err(crate::session::AppError::InvalidConfig {
+                                    field: "capacity",
+                                    ..
+                                })
+                            );
+                            prop_assert!(is_cap_err);
+                        }
+                        Some(c) => {
+                            prop_assert!(res.is_ok());
+                            if let Ok(b) = res {
+                                prop_assert_eq!(u64::from(b.format_version.as_u8()), v);
+                                if v == current {
+                                    prop_assert_eq!(b.format_version, FormatVersion::CURRENT);
+                                }
+                                prop_assert_eq!(b.run_config.capacity().as_usize(), c);
+                            }
+                        }
+                    },
+                    Some(future) => {
+                        let is_unsupported = matches!(
+                            res,
+                            Err(crate::session::AppError::UnsupportedFormatVersion(err))
+                                if err.artifact() == PersistedArtifactKind::PlanBindings
+                                    && err.found() == future
+                                    && err.max_supported() == FormatVersion::CURRENT
+                        );
+                        prop_assert!(is_unsupported);
                     }
-                },
-                Some(future) => {
-                    let is_unsupported = matches!(
-                        res,
-                        Err(crate::session::AppError::UnsupportedFormatVersion(err))
-                            if err.artifact() == PersistedArtifactKind::PlanBindings
-                                && err.found() == future
-                                && err.max_supported() == FormatVersion::CURRENT
-                    );
-                    prop_assert!(is_unsupported);
                 }
-            }
+                Ok(())
+            };
+
+            check(raw, cap)?;
+            check(Some(current), cap)?;
+            check(Some(current + 1), cap)?;
         }
 
         #[test]
