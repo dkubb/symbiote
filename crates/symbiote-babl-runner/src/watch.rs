@@ -35,7 +35,7 @@ use symbiote_babl::{
     MutantSpec, ObservationPayload, PreventionLayer, ReproWitness, RequirementTag, SignalBody,
     SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
-use symbiote_event_log::EventId;
+use symbiote_event_log::{EventCapacity, EventId};
 use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
 use symbiote_runtime::sync_probe::{sync_all, sync_data};
 use symbiote_runtime::{ClockPort, DrainWaitKind, DrainWaitPort, TempIdPort};
@@ -2593,45 +2593,36 @@ fn create_dir_checked(path: &Path, operation: &'static str) -> Result<(), Runner
     fs::create_dir_all(path).map_err(|err| RunnerError::Io { operation, detail: err.to_string() })
 }
 
-/// Parse a `babl-f` JSONL signal log from UTF-8 text and admit every line into
-/// a causal [`SignalLog`], failing closed on any unsupported `format_version`,
-/// unknown field, domain violation, or causal admission refusal.
+/// Parse a shared `babl-f` / `sym watch` / `sym review` JSONL signal log from
+/// UTF-8 text and admit every decoded event into a full-capacity causal
+/// [`SignalLog`], returning only the watch [`SignalLogRecord`] lines alongside
+/// the full causal log.
+///
+/// Recognizes canonical `BablSignalLogRecord` lines (verifying recorded
+/// `depth`), `sym watch` [`SignalLogRecord`] lines (`FormatVersion` 1 and 2),
+/// and bare `sym review --output-log` [`SignalEvent`] lines while failing
+/// closed on over-length lines, unsupported `format_version` discriminators,
+/// unknown fields, tampered causal depths, domain violations, or causal
+/// admission refusals.
 ///
 /// # Errors
 ///
-/// Returns [`RunnerError`] when any non-empty JSONL line fails fail-closed decoding
-/// or [`SignalLog::admit`] refuses causal admission.
+/// Returns [`RunnerError`] when any non-empty JSONL line fails fail-closed
+/// decoding, fails recorded-depth verification, or [`SignalLog::admit`] refuses
+/// causal admission.
 pub fn parse_and_replay_signal_log(
     jsonl: &str,
 ) -> Result<(Vec<SignalLogRecord>, SignalLog), RunnerError> {
-    let mut records = Vec::new();
-    let mut log = SignalLog::with_defaults();
-    for (idx, line) in jsonl.lines().enumerate() {
-        let trimmed = line.trim_ascii();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let record: SignalLogRecord =
-            serde_json::from_str(trimmed).map_err(|err| RunnerError::InvalidConfig {
-                field: "signal_log",
-                detail: format!("invalid signal log line {}: {err}", idx + 1),
-            })?;
-        drop(log.admit(record.event_id, record.event.clone()).map_err(|refusal| {
-            RunnerError::InvalidConfig {
-                field: "signal_log",
-                detail: format!("signal log line {} refused by SignalLog: {refusal:?}", idx + 1),
-            }
-        })?);
-        records.push(record);
-    }
-    Ok((records, log))
+    let replayed = crate::babl_f::replay_shared_signal_log_str(jsonl)?;
+    Ok((replayed.watch_records, replayed.log))
 }
 
 /// Load and replay an existing `babl-f` JSONL signal log file read-only from disk.
 ///
-/// Returns an empty list and empty [`SignalLog`] when `path` does not yet exist.
-/// Ignores any uncommitted trailing line without a terminating `\n` without
-/// mutating the file, while failing closed on any damaged `\n`-terminated line.
+/// Returns an empty list and empty full-capacity [`SignalLog`] when `path` does
+/// not yet exist. Ignores any uncommitted trailing line without a terminating
+/// `\n` without mutating the file, while failing closed on any damaged
+/// `\n`-terminated line.
 ///
 /// # Errors
 ///
@@ -2642,7 +2633,7 @@ pub fn load_signal_log(path: &Path) -> Result<(Vec<SignalLogRecord>, SignalLog),
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), SignalLog::with_defaults()));
+            return Ok((Vec::new(), SignalLog::new(EventCapacity::MAX, EventCapacity::MAX)));
         }
         Err(err) => {
             return Err(RunnerError::Io {
@@ -2659,10 +2650,10 @@ pub fn load_signal_log(path: &Path) -> Result<(Vec<SignalLogRecord>, SignalLog),
 /// log, replay every committed `\n`-terminated line fail-closed into [`SignalLog`],
 /// and durably truncate and sync any uncommitted trailing line after the final `\n`.
 ///
-/// Returns an empty list and empty [`SignalLog`] when `path` does not yet exist.
-/// A trailing line without `\n` was never acknowledged and is dropped even if
-/// syntactically complete JSON, while any damaged line that ends with `\n` fails
-/// closed and refuses the log without mutating the file on disk.
+/// Returns an empty list and empty full-capacity [`SignalLog`] when `path` does
+/// not yet exist. A trailing line without `\n` was never acknowledged and is
+/// dropped even if syntactically complete JSON, while any damaged line that ends
+/// with `\n` fails closed and refuses the log without mutating the file on disk.
 ///
 /// # Errors
 ///
@@ -2675,7 +2666,7 @@ pub fn repair_and_load_signal_log(
     let file = match OpenOptions::new().read(true).append(true).open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), SignalLog::with_defaults()));
+            return Ok((Vec::new(), SignalLog::new(EventCapacity::MAX, EventCapacity::MAX)));
         }
         Err(err) => {
             return Err(RunnerError::Io {
@@ -4036,11 +4027,12 @@ pub fn execute_watch_dyn_with_cargo(
     let locked_scratch = LockedWatchScratchDir::acquire(scratch_dir)?;
     let log_path = Path::new(signal_log_path.as_str());
 
-    let (existing_records, _) = repair_and_load_signal_log(log_path)?;
-    let mut last_seq = existing_records
+    let (existing_records, signal_log) = repair_and_load_signal_log(log_path)?;
+    let mut last_seq = signal_log
+        .accepted()
         .iter()
-        .filter(|rec| *rec.event_id.producer() == WATCH_PRODUCER_ID)
-        .map(|rec| *rec.event_id.seq())
+        .filter(|acc| *acc.id().producer() == WATCH_PRODUCER_ID)
+        .map(|acc| *acc.id().seq())
         .max()
         .unwrap_or(0);
     let mut commit_states = rehydrate_commit_states(&existing_records);

@@ -2591,6 +2591,60 @@ mod load_signal_log {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn loads_missing_existing_mixed_and_fails_on_io_or_invalid_content() {
+        use symbiote_babl_runner::babl_f::BABLF_BACKTEST_PRODUCER_ID;
+        use symbiote_runtime::encode_babl_signal_record;
+
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("load-signal-log");
+            let missing = dir.join("missing.jsonl");
+            let (empty_recs, empty_log) = load_signal_log(&missing).ok()?;
+            assert_eq!(empty_recs, Vec::new());
+            assert!(empty_log.is_empty());
+
+            // Directory path triggers I/O read failure.
+            assert!(load_signal_log(&dir).is_err());
+
+            // Existing mixed file replays both watch and babl-f records.
+            let v2_watch =
+                include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v2.jsonl");
+            let mut tmp_log = symbiote_babl::SignalLog::with_defaults();
+            let ev = parse_signal_event_params(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::SoftLimit,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Observed,
+                commit_oid: GitOid::try_new(OID_A).ok()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: SignalSummary::try_new("babl line".to_owned()).ok()?,
+                    target_layer: Some(PreventionLayer::Evaluation),
+                    witness: None,
+                }),
+            })
+            .ok()?;
+            let acc =
+                tmp_log.admit(EventId::try_new(BABLF_BACKTEST_PRODUCER_ID, 1).ok()?, ev).ok()?;
+            let babl_line = encode_babl_signal_record(&acc);
+
+            let log_path = dir.join("signals.jsonl");
+            fs::write(&log_path, format!("{v2_watch}\n{babl_line}\n")).ok()?;
+            let (recs, log) = load_signal_log(&log_path).ok()?;
+            assert_eq!(recs.len(), 2);
+            assert_eq!(log.len(), 3);
+
+            fs::write(&log_path, "{corrupt}\n").ok()?;
+            assert!(load_signal_log(&log_path).is_err());
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }
 
 mod repair_and_load_signal_log {
@@ -4146,9 +4200,8 @@ mod execute_watch_with_ports {
 
     /// `sym babl-f decide` and `sym babl-f propose` write into the log of `sym watch`.
     ///
-    /// Known flaw: `T-BUG-WATCH-REFUSES-RULING-IN-LOG`. Remove `should_panic` with the fix.
+    /// Bound to `spec/features/babl.feature` (`@BABL-27`).
     #[test]
-    #[should_panic(expected = "the watch does not start after a ruling")]
     fn watch_starts_again_after_a_ruling_on_one_of_its_signals() {
         let dir = fresh_temp_dir("ruling");
         let path = dir.join("signals.jsonl");
@@ -4175,8 +4228,11 @@ mod execute_watch_with_ports {
         let log = fs::read_to_string(&path);
         drop(fs::remove_dir_all(&dir));
         assert!(ruled.is_ok(), "{ruled:?}");
-        let (ended, _) = run_over("after-ruling", &log.expect("a log"), &[]).expect("a run");
+        let (ended, after) = run_over("after-ruling", &log.expect("a log"), &[]).expect("a run");
         assert!(ended.is_ok(), "the watch does not start after a ruling: {ended:?}");
+        let (watch_recs, causal_log) = parse_and_replay_signal_log(&after).expect("replayed");
+        assert_eq!(watch_recs.len(), records.len() + 1);
+        assert_eq!(causal_log.len(), records.len() + 2);
     }
 
     /// Runs a second watch against the same scratch directory while `cargo` runs for the first one.
@@ -4281,6 +4337,115 @@ mod execute_watch_with_ports {
             assert_eq!(after_res.cleaned_worktrees, 2);
 
             drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod parse_and_replay_signal_log {
+    use symbiote_babl::{HumanRulingPayload, HumanVerdict, RationaleText, SignalEvent};
+    use symbiote_babl_runner::babl_f::{
+        BABLF_BACKTEST_PRODUCER_ID, BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID,
+        BABLF_HUMAN_RULING_PRODUCER_ID,
+    };
+    use symbiote_runtime::encode_babl_signal_record;
+
+    use super::*;
+
+    #[test]
+    fn replays_mixed_watch_babl_and_review_lines_and_fails_closed() {
+        let checked = (|| -> Option<()> {
+            let v1_watch =
+                include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+            let (v1_recs, mut causal) = parse_and_replay_signal_log(v1_watch).ok()?;
+            assert_eq!(v1_recs.len(), 2);
+
+            let ruling_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::HumanRuling,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Rejected,
+                commit_oid: GitOid::try_new(OID_A).ok()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::try_new(vec![v1_recs[0].event_id]).ok()?,
+                body: SignalBody::HumanRuling(HumanRulingPayload {
+                    target_event: v1_recs[0].event_id,
+                    verdict: HumanVerdict::Rejected,
+                    rationale: RationaleText::try_new("stale signal".to_owned()).ok()?,
+                    trade_off: None,
+                    rule_transitions: None,
+                }),
+            })
+            .ok()?;
+            let ruling_acc = causal
+                .admit(EventId::try_new(BABLF_HUMAN_RULING_PRODUCER_ID, 1).ok()?, ruling_ev)
+                .ok()?;
+            let ruling_line = encode_babl_signal_record(&ruling_acc);
+
+            let backtest_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Observed,
+                commit_oid: GitOid::try_new(OID_B).ok()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: SignalSummary::try_new("backtest note".to_owned()).ok()?,
+                    target_layer: Some(PreventionLayer::DeterministicTool),
+                    witness: None,
+                }),
+            })
+            .ok()?;
+            let backtest_acc = causal
+                .admit(EventId::try_new(BABLF_BACKTEST_PRODUCER_ID, 1).ok()?, backtest_ev)
+                .ok()?;
+            let backtest_line = encode_babl_signal_record(&backtest_acc);
+
+            let bare_review = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::CrossReview,
+                stratum: WorkStratum::L3,
+                status: ClaimStatus::Observed,
+                commit_oid: GitOid::try_new(OID_B).ok()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: SignalSummary::try_new("review finding".to_owned()).ok()?,
+                    target_layer: Some(PreventionLayer::Guidance),
+                    witness: None,
+                }),
+            })
+            .ok()?;
+            let bare_review_line = serde_json::to_string(&bare_review).ok()?;
+
+            let mixed =
+                format!("\n{v1_watch}\n{ruling_line}\n{backtest_line}\n{bare_review_line}\n");
+            let (watch_records, log) = parse_and_replay_signal_log(&mixed).ok()?;
+            assert_eq!(watch_records.len(), 2);
+            assert_eq!(log.len(), 5);
+            assert_eq!(log.effective_status(v1_recs[0].event_id), Some(ClaimStatus::Rejected));
+            let imported_id = EventId::try_new(BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, 1).ok()?;
+            assert!(log.get(imported_id).is_some());
+
+            // Commit state is built strictly from watch records, not rulings/backtests/reviews.
+            let states = rehydrate_commit_states(&watch_records);
+            assert!(!states.contains_key(&GitOid::try_new(OID_B).ok()?));
+
+            // Mismatched recorded depth fails closed.
+            let bad_depth = ruling_line.replacen("\"depth\":1", "\"depth\":9", 1);
+            assert_ne!(bad_depth, ruling_line);
+            assert!(parse_and_replay_signal_log(&format!("{v1_watch}\n{bad_depth}\n")).is_err());
+
+            // Unknown fields and malformed lines fail closed.
+            assert!(
+                parse_and_replay_signal_log(&format!("{v1_watch}\n{{\"extra\":1}}\n")).is_err()
+            );
+            assert!(parse_and_replay_signal_log("not-json").is_err());
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -5018,6 +5183,168 @@ mod execute_watch_dyn_with_cargo {
             .ok()?;
             assert!(!stale_wt.exists());
             assert_eq!(rep_cl.cleaned_worktrees, 2);
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn replays_shared_log_and_avoids_watch_producer_seq_collision() {
+        use symbiote_babl::{HumanRulingPayload, HumanVerdict, RationaleText, SignalEvent};
+        use symbiote_babl_runner::babl_f::BABLF_HUMAN_RULING_PRODUCER_ID;
+        use symbiote_runtime::encode_babl_signal_record;
+
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("exec-dyn-cargo-shared");
+            let log_file = dir.join("signals.jsonl");
+            let scratch = dir.join("scratch");
+            let mut opts = make_watch_options(
+                WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok(),
+                SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok(),
+            )?;
+            opts.max_passes = WatchMaxPasses::const_new::<1>();
+
+            let clock = Arc::new(ManualClock::new());
+            let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+            let wait = ManualDrainWait::new(Arc::clone(&clock));
+            let interrupt = AtomicBool::new(false);
+            let mut runner = ScriptedWatchRunner::new(Arc::clone(&clock));
+
+            // Seed a shared log with: watch record 7:1, ruling 14:1 on 7:1, and a BablSignalLogRecord under WATCH_PRODUCER_ID 7:5.
+            let v2_watch =
+                include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v2.jsonl");
+            let first_watch_line = v2_watch.lines().next()?;
+            let (first_recs, mut causal) = parse_and_replay_signal_log(first_watch_line).ok()?;
+            let ruling_ev = SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::HumanRuling,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Rejected,
+                commit_oid: first_recs[0].event.commit_oid().clone(),
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::try_new(vec![first_recs[0].event_id]).ok()?,
+                body: SignalBody::HumanRuling(HumanRulingPayload {
+                    target_event: first_recs[0].event_id,
+                    verdict: HumanVerdict::Rejected,
+                    rationale: RationaleText::try_new("ruled out".to_owned()).ok()?,
+                    trade_off: None,
+                    rule_transitions: None,
+                }),
+            })
+            .ok()?;
+            let ruling_acc = causal
+                .admit(EventId::try_new(BABLF_HUMAN_RULING_PRODUCER_ID, 1).ok()?, ruling_ev)
+                .ok()?;
+            let watch_prod_babl_ev = parse_signal_event_params(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L3,
+                status: ClaimStatus::Observed,
+                commit_oid: GitOid::try_new(OID_B).ok()?,
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: SignalSummary::try_new("babl watch producer".to_owned()).ok()?,
+                    target_layer: Some(PreventionLayer::DeterministicTool),
+                    witness: None,
+                }),
+            })
+            .ok()?;
+            let watch_prod_acc = causal
+                .admit(EventId::try_new(WATCH_PRODUCER_ID, 5).ok()?, watch_prod_babl_ev)
+                .ok()?;
+            fs::write(
+                &log_file,
+                format!(
+                    "{first_watch_line}\n{}\n{}\n",
+                    encode_babl_signal_record(&ruling_acc),
+                    encode_babl_signal_record(&watch_prod_acc),
+                ),
+            )
+            .ok()?;
+
+            runner.push_ok(&format!("{OID_A}\n"));
+            runner.push_worktree_add_ok();
+            runner.push_ok("");
+            runner.push_ok("");
+            runner.push_ok("");
+            let report = execute_watch_dyn_with_cargo(
+                &opts,
+                &mut runner,
+                &*clock,
+                &ids,
+                &wait,
+                &interrupt,
+                "cargo",
+            )
+            .ok()?;
+            assert_eq!(report.signals_emitted, 1);
+            assert_eq!(report.passes[0].event_id, EventId::try_new(WATCH_PRODUCER_ID, 6).ok());
+
+            let (recs_after, log_after) = load_signal_log(&log_file).ok()?;
+            assert_eq!(recs_after.len(), 2);
+            assert_eq!(log_after.len(), 4);
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fails_closed_on_invalid_cargo_paths_and_loop_errors() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("exec-dyn-cargo-errs");
+            let log_file = dir.join("signals.jsonl");
+            let scratch = dir.join("scratch");
+            let mut opts = make_watch_options(
+                WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok(),
+                SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok(),
+            )?;
+            opts.max_passes = WatchMaxPasses::const_new::<1>();
+
+            let clock = Arc::new(ManualClock::new());
+            let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+            let wait = ManualDrainWait::new(Arc::clone(&clock));
+            let interrupt = AtomicBool::new(false);
+            let run = |o: &WatchOptions, r: &mut ScriptedWatchRunner, t: &ManualTempIdPort, bin| {
+                execute_watch_dyn_with_cargo(o, r, &*clock, t, &wait, &interrupt, bin).is_err()
+            };
+
+            let mut runner = ScriptedWatchRunner::new(Arc::clone(&clock));
+            assert!(run(&opts, &mut runner, &ids, ""));
+
+            let mut dir_log_opts = opts.clone();
+            dir_log_opts.signal_log_path =
+                SignalLogPath::try_new(dir.to_string_lossy().into_owned()).ok();
+            assert!(run(&dir_log_opts, &mut runner, &ids, "cargo"));
+
+            let mut fail_runner = ScriptedWatchRunner::new(Arc::clone(&clock));
+            fail_runner.push_fail(128, "fatal: bad ref");
+            assert!(run(&opts, &mut fail_runner, &ids, "cargo"));
+
+            let mut none_log_opts = opts.clone();
+            none_log_opts.signal_log_path = None;
+            let mut git_err_runner = ScriptedWatchRunner::new(Arc::clone(&clock));
+            git_err_runner.push_fail(128, "not a repo");
+            assert!(run(&none_log_opts, &mut git_err_runner, &ids, "cargo"));
+
+            let mut none_scratch_opts = opts.clone();
+            none_scratch_opts.scratch_dir = None;
+            let bad_ids = ManualTempIdPort::new(PathBuf::from("bad\nroot"), NonZeroU32::MIN);
+            runner.push_ok(".git\n");
+            assert!(run(&none_scratch_opts, &mut runner, &bad_ids, "cargo"));
+
+            let blocker = dir.join("scratch-is-file");
+            fs::write(&blocker, "not-a-dir").ok()?;
+            let mut bad_scratch_opts = opts;
+            bad_scratch_opts.scratch_dir =
+                WatchScratchDir::try_new(blocker.to_string_lossy().into_owned()).ok();
+            assert!(run(&bad_scratch_opts, &mut runner, &ids, "cargo"));
 
             drop(fs::remove_dir_all(&dir));
             Some(())

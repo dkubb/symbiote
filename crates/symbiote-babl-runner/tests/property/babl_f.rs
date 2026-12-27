@@ -1553,3 +1553,187 @@ mod load_babl_f_signal_log_file {
         }
     }
 }
+
+mod decode_signal_line {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn decodes_all_three_formats_and_rejects_malformed_or_overflow_lines(
+            seq_babl in 1u64..1000,
+            seq_watch in 1u64..1000,
+            start_import in 1u64..1000,
+            line_no in 1usize..50,
+        ) {
+            if let (Some(ev_babl), Some(ev_watch), Some(ev_review)) = (
+                prop_obs(
+                    SignalSource::SoftLimit,
+                    WorkStratum::L2,
+                    "prop babl",
+                    Some(PreventionLayer::Evaluation),
+                ),
+                prop_obs(
+                    SignalSource::StaticVerify,
+                    WorkStratum::L3,
+                    "prop watch",
+                    Some(PreventionLayer::DeterministicTool),
+                ),
+                prop_obs(
+                    SignalSource::CrossReview,
+                    WorkStratum::L3,
+                    "prop review",
+                    Some(PreventionLayer::Guidance),
+                ),
+            ) && let (Ok(id_babl), Ok(id_watch)) =
+                (EventId::try_new(10, seq_babl), EventId::try_new(7, seq_watch))
+                && let Some(line_babl) = prop_jsonl_line(id_babl, ev_babl.clone())
+                && let Ok(line_watch) = serde_json::to_string(&WatchSignalLogRecord {
+                    format_version: WatchLogFormatVersion::CURRENT,
+                    event_id: id_watch,
+                    event: ev_watch.clone(),
+                    seed_window: None,
+                    coverage_reading: None,
+                })
+                && let Ok(line_review) = serde_json::to_string(&ev_review)
+            {
+                let mut import_seq = start_import;
+                prop_assert_eq!(
+                    decode_signal_line(&line_babl, line_no, &mut import_seq).ok(),
+                    Some((id_babl, Some(0), ev_babl))
+                );
+                prop_assert_eq!(import_seq, start_import);
+
+                prop_assert_eq!(
+                    decode_signal_line(&line_watch, line_no, &mut import_seq).ok(),
+                    Some((id_watch, None, ev_watch))
+                );
+                prop_assert_eq!(import_seq, start_import);
+
+                let expected_imp = EventId::try_new(
+                    BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID,
+                    start_import,
+                )
+                .ok();
+                prop_assert_eq!(
+                    decode_signal_line(&line_review, line_no, &mut import_seq).ok(),
+                    expected_imp.map(|id| (id, None, ev_review))
+                );
+                prop_assert_eq!(import_seq, start_import + 1);
+
+                let expected_line_tag = format!("line {line_no}");
+                let mut overflow = (i64::MAX as u64) + 1;
+                let overflow_err = decode_signal_line(&line_review, line_no, &mut overflow);
+                prop_assert!(overflow_err.is_err());
+                if let Err(err) = overflow_err {
+                    prop_assert!(err.to_string().contains(&expected_line_tag));
+                }
+
+                let bad_err = decode_signal_line("{\"bad\":1}", line_no, &mut import_seq);
+                prop_assert!(bad_err.is_err());
+                if let Err(err) = bad_err {
+                    prop_assert!(err.to_string().contains(&expected_line_tag));
+                }
+            }
+        }
+    }
+}
+
+mod decode_babl_f_signal_log_str {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn replays_mixed_shared_logs_and_enforces_depth_bounds_and_uniqueness(
+            seq_babl in 1u64..500,
+            seq_watch in 1u64..500,
+            bad_depth in 2u16..20,
+        ) {
+            if let (Some(ev_babl), Some(ev_watch), Some(ev_review)) = (
+                prop_obs(
+                    SignalSource::SoftLimit,
+                    WorkStratum::L2,
+                    "prop babl",
+                    Some(PreventionLayer::Evaluation),
+                ),
+                prop_obs(
+                    SignalSource::StaticVerify,
+                    WorkStratum::L3,
+                    "prop watch",
+                    Some(PreventionLayer::DeterministicTool),
+                ),
+                prop_obs(
+                    SignalSource::CrossReview,
+                    WorkStratum::L3,
+                    "prop review",
+                    Some(PreventionLayer::Guidance),
+                ),
+            ) && let (Ok(id_babl), Ok(id_watch), Ok(id_imp)) = (
+                EventId::try_new(10, seq_babl),
+                EventId::try_new(7, seq_watch),
+                EventId::try_new(BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, 1),
+            ) && let Some(line_babl) = prop_jsonl_line(id_babl, ev_babl)
+                && let Ok(line_watch) = serde_json::to_string(&WatchSignalLogRecord {
+                    format_version: WatchLogFormatVersion::CURRENT,
+                    event_id: id_watch,
+                    event: ev_watch,
+                    seed_window: None,
+                    coverage_reading: None,
+                })
+                && let Ok(line_review) = serde_json::to_string(&ev_review)
+            {
+                let mut exact_max = line_watch.clone();
+                exact_max.push_str(
+                    &" ".repeat(symbiote_runtime::MAX_BABL_SIGNAL_LINE_BYTES - exact_max.len()),
+                );
+                let combined = format!("\n{exact_max}\n{line_babl}\n{line_review}\n");
+                let decoded = decode_babl_f_signal_log_str(&combined);
+                prop_assert!(decoded.is_ok());
+                if let Ok((log, heads)) = decoded {
+                    prop_assert_eq!(log.len(), 3);
+                    prop_assert_eq!(heads.get(&7), Some(&(seq_watch, id_watch)));
+                    prop_assert_eq!(heads.get(&10), Some(&(seq_babl, id_babl)));
+                    prop_assert_eq!(
+                        heads.get(&BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID),
+                        Some(&(1, id_imp))
+                    );
+                }
+
+                let too_long = format!("{exact_max} ");
+                let err_long = decode_babl_f_signal_log_str(&too_long);
+                prop_assert!(err_long.is_err());
+
+                let err_dup = decode_babl_f_signal_log_str(&format!("{line_babl}\n{line_babl}\n"));
+                prop_assert!(err_dup.is_err());
+                if let Err(err) = err_dup {
+                    prop_assert!(err.to_string().contains("line 2"));
+                }
+
+                if let Ok(rec) = serde_json::from_str::<BablSignalLogRecord>(&line_babl) {
+                    let tampered = serde_json::json!({
+                        "format_version": 1,
+                        "event_id": rec.event_id(),
+                        "depth": bad_depth,
+                        "event": rec.event(),
+                    })
+                    .to_string();
+                    let err_depth =
+                        decode_babl_f_signal_log_str(&format!("{line_watch}\n{tampered}\n"));
+                    prop_assert!(err_depth.is_err());
+                    if let Err(err) = err_depth {
+                        prop_assert!(err.to_string().contains("line 2"));
+                    }
+                }
+
+                let err_bad = decode_babl_f_signal_log_str(&format!("{line_watch}\n{{bad}}\n"));
+                prop_assert!(err_bad.is_err());
+                if let Err(err) = err_bad {
+                    prop_assert!(err.to_string().contains("line 2"));
+                }
+            }
+        }
+    }
+}
