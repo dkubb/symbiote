@@ -6,6 +6,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, int, use_type_invariant};
+
 use crate::domain::{
     ClaimStatus, PreventionLayer, RationaleText, RuleId, SignalSummary, WorkStratum,
 };
@@ -126,6 +129,381 @@ verin::verus! {
         {
             matches!(self, Self::Satisfied)
         }
+    }
+
+    /// Monotone Verus-verified accumulator for compaction mutation-exit counts.
+    ///
+    /// Enforces `mutants_killed <= mutants_tested` by construction and proves
+    /// that neither `SurvivingMutant` nor `HistoricalBacktest` observations can
+    /// reduce `surviving_mutants` or clear a prior survivor back to zero.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct MutationEvidenceCounts {
+        mutants_tested: u32,
+        mutants_killed: u32,
+    }
+
+    impl MutationEvidenceCounts {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.mutants_killed <= self.mutants_tested
+        }
+
+        /// Spec accessor for the total tested mutant count.
+        pub closed spec fn spec_tested(self) -> u32 {
+            self.mutants_tested
+        }
+
+        /// Spec accessor for the killed mutant count.
+        pub closed spec fn spec_killed(self) -> u32 {
+            self.mutants_killed
+        }
+
+        /// Spec accessor for surviving mutants (`tested - killed`).
+        pub open spec fn spec_surviving(self) -> int {
+            (self.spec_tested() as int) - (self.spec_killed() as int)
+        }
+
+        /// Spec step recording one tested evidence item (`killed == true` iff killed cleanly).
+        pub closed spec fn spec_record_evidence(self, killed: bool) -> Self {
+            if self.mutants_tested < u32::MAX {
+                Self {
+                    mutants_tested: (self.mutants_tested + 1) as u32,
+                    mutants_killed: if killed {
+                        (self.mutants_killed + 1) as u32
+                    } else {
+                        self.mutants_killed
+                    },
+                }
+            } else if killed {
+                self
+            } else if self.mutants_killed == u32::MAX {
+                Self {
+                    mutants_tested: u32::MAX,
+                    mutants_killed: (u32::MAX - 1) as u32,
+                }
+            } else {
+                self
+            }
+        }
+
+        /// Spec step recording one `HistoricalBacktest` observation.
+        pub open spec fn spec_record_backtest(
+            self,
+            pre_fix_caught: bool,
+            post_fix_false_positives: u32,
+        ) -> Self {
+            self.spec_record_evidence(
+                crate::proofs::spec_clean_backtest_catch(
+                    pre_fix_caught,
+                    post_fix_false_positives,
+                ),
+            )
+        }
+
+        /// Spec step recording one `SurvivingMutant` observation.
+        pub open spec fn spec_record_surviving_mutant(self) -> Self {
+            self.spec_record_evidence(false)
+        }
+
+        /// Verus-verified implementation of [`MutationEvidenceCounts::empty`].
+        #[must_use]
+        pub(crate) const fn verified_empty() -> (out: Self)
+            ensures
+                out.spec_tested() == 0u32,
+                out.spec_killed() == 0u32,
+                out.spec_surviving() == 0,
+        {
+            Self { mutants_tested: 0, mutants_killed: 0 }
+        }
+
+        /// Verus-verified implementation of [`MutationEvidenceCounts::try_new`].
+        #[must_use]
+        pub(crate) const fn verified_try_new(
+            mutants_tested: u32,
+            mutants_killed: u32,
+        ) -> (out: Option<Self>)
+            ensures
+                match out {
+                    Some(counts) => {
+                        mutants_killed <= mutants_tested
+                            && counts.spec_tested() == mutants_tested
+                            && counts.spec_killed() == mutants_killed
+                            && counts.spec_surviving()
+                                == (mutants_tested as int) - (mutants_killed as int)
+                    }
+                    None => mutants_killed > mutants_tested,
+                },
+        {
+            if mutants_killed <= mutants_tested {
+                Some(Self { mutants_tested, mutants_killed })
+            } else {
+                None
+            }
+        }
+
+        /// Verus-verified implementation of [`MutationEvidenceCounts::mutants_tested`].
+        #[must_use]
+        pub(crate) const fn verified_mutants_tested(self) -> (res: u32)
+            ensures
+                res == self.spec_tested(),
+        {
+            self.mutants_tested
+        }
+
+        /// Verus-verified implementation of [`MutationEvidenceCounts::mutants_killed`].
+        #[must_use]
+        pub(crate) const fn verified_mutants_killed(self) -> (res: u32)
+            ensures
+                res == self.spec_killed(),
+                res <= self.spec_tested(),
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            self.mutants_killed
+        }
+
+        /// Verus-verified implementation of [`MutationEvidenceCounts::surviving_mutants`].
+        #[must_use]
+        pub(crate) const fn verified_surviving_mutants(self) -> (res: u32)
+            ensures
+                res as int == self.spec_surviving(),
+                res <= self.spec_tested(),
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            self.mutants_tested - self.mutants_killed
+        }
+
+        #[must_use]
+        const fn verified_record_evidence(self, killed: bool) -> (out: Self)
+            ensures
+                out == self.spec_record_evidence(killed),
+                out.spec_tested() >= self.spec_tested(),
+                self.spec_tested() < u32::MAX ==> (
+                    out.spec_tested() == self.spec_tested() + 1
+                    && out.spec_killed() == self.spec_killed() + (if killed { 1int } else { 0int })
+                ),
+                out.spec_surviving() >= self.spec_surviving(),
+                self.spec_surviving() > 0 ==> out.spec_surviving() > 0,
+                !killed ==> out.spec_surviving() > 0,
+        {
+            proof {
+                use_type_invariant(&self);
+            }
+            if self.mutants_tested < u32::MAX {
+                let next_killed = if killed {
+                    self.mutants_killed + 1
+                } else {
+                    self.mutants_killed
+                };
+                Self { mutants_tested: self.mutants_tested + 1, mutants_killed: next_killed }
+            } else if killed {
+                self
+            } else if self.mutants_killed == u32::MAX {
+                Self { mutants_tested: u32::MAX, mutants_killed: u32::MAX - 1 }
+            } else {
+                self
+            }
+        }
+
+        /// Verus-verified implementation of [`MutationEvidenceCounts::record_backtest`].
+        #[must_use]
+        pub(crate) const fn verified_record_backtest(
+            self,
+            pre_fix_caught: bool,
+            post_fix_false_positives: u32,
+        ) -> (out: Self)
+            ensures
+                out == self.spec_record_backtest(pre_fix_caught, post_fix_false_positives),
+                out.spec_tested() >= self.spec_tested(),
+                self.spec_tested() < u32::MAX ==> (
+                    out.spec_tested() == self.spec_tested() + 1
+                    && out.spec_killed() == self.spec_killed()
+                        + (if crate::proofs::spec_clean_backtest_catch(
+                            pre_fix_caught,
+                            post_fix_false_positives,
+                        ) { 1int } else { 0int })
+                ),
+                out.spec_surviving() >= self.spec_surviving(),
+                self.spec_surviving() > 0 ==> out.spec_surviving() > 0,
+                !crate::proofs::spec_clean_backtest_catch(
+                    pre_fix_caught,
+                    post_fix_false_positives,
+                ) ==> out.spec_surviving() > 0,
+        {
+            let clean = crate::proofs::verified_clean_backtest_catch(
+                pre_fix_caught,
+                post_fix_false_positives,
+            );
+            self.verified_record_evidence(clean)
+        }
+
+        /// Verus-verified implementation of [`MutationEvidenceCounts::record_surviving_mutant`].
+        #[must_use]
+        pub(crate) const fn verified_record_surviving_mutant(self) -> (out: Self)
+            ensures
+                out == self.spec_record_surviving_mutant(),
+                out.spec_tested() >= self.spec_tested(),
+                self.spec_tested() < u32::MAX ==> (
+                    out.spec_tested() == self.spec_tested() + 1
+                    && out.spec_killed() == self.spec_killed()
+                ),
+                out.spec_surviving() >= self.spec_surviving(),
+                out.spec_surviving() > 0,
+        {
+            self.verified_record_evidence(false)
+        }
+    }
+
+    /// Spec fold of an arbitrary sequence of `HistoricalBacktest` observations over `counts`.
+    #[cfg(verus_keep_ghost)]
+    pub open spec fn spec_fold_backtests(
+        counts: MutationEvidenceCounts,
+        backtests: Seq<(bool, u32)>,
+    ) -> MutationEvidenceCounts
+        decreases backtests.len(),
+    {
+        if backtests.len() == 0 {
+            counts
+        } else {
+            let last = backtests.last();
+            spec_fold_backtests(counts, backtests.drop_last())
+                .spec_record_backtest(last.0, last.1)
+        }
+    }
+
+    /// Proof that recording a `SurvivingMutant` and a `HistoricalBacktest` commutes
+    /// whenever counters have room (`tested <= u32::MAX - 2`), so event order cannot
+    /// change the accumulated counts or resulting retirement gate verdict.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_mutation_evidence_order_invariant(
+        counts: MutationEvidenceCounts,
+        pre_fix_caught: bool,
+        post_fix_false_positives: u32,
+    )
+        requires
+            counts.spec_killed() <= counts.spec_tested(),
+            counts.spec_tested() <= u32::MAX - 2,
+        ensures
+            counts
+                .spec_record_surviving_mutant()
+                .spec_record_backtest(pre_fix_caught, post_fix_false_positives)
+                == counts
+                    .spec_record_backtest(pre_fix_caught, post_fix_false_positives)
+                    .spec_record_surviving_mutant(),
+    {}
+
+    /// Inductive proof that once a surviving mutant is present (`surviving > 0`),
+    /// no subsequent sequence of `HistoricalBacktest` observations (clean or unclean,
+    /// of any length) can ever reduce `surviving_mutants` to zero or satisfy the
+    /// retirement gate.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_backtests_never_clear_surviving_mutants(
+        replacement: PreventionLayer,
+        retired: PreventionLayer,
+        counts: MutationEvidenceCounts,
+        backtests: Seq<(bool, u32)>,
+    )
+        requires
+            counts.spec_killed() <= counts.spec_tested(),
+            counts.spec_surviving() > 0,
+        ensures
+            spec_fold_backtests(counts, backtests).spec_killed()
+                <= spec_fold_backtests(counts, backtests).spec_tested(),
+            spec_fold_backtests(counts, backtests).spec_surviving() >= counts.spec_surviving(),
+            spec_fold_backtests(counts, backtests).spec_surviving() > 0,
+            !crate::proofs::spec_retirement_gate(
+                replacement,
+                retired,
+                spec_fold_backtests(counts, backtests).spec_tested(),
+                spec_fold_backtests(counts, backtests).spec_killed(),
+            )
+            .spec_is_satisfied(),
+        decreases backtests.len(),
+    {
+        if backtests.len() > 0 {
+            let prefix = backtests.drop_last();
+            lemma_backtests_never_clear_surviving_mutants(replacement, retired, counts, prefix);
+        }
+    }
+
+    /// Proof that recording a `SurvivingMutant` from any valid `MutationEvidenceCounts`
+    /// followed by any sequence of `HistoricalBacktest` observations always leaves
+    /// `surviving_mutants > 0` and blocks `spec_retirement_gate`.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_surviving_mutant_blocks_retirement_after_backtests(
+        replacement: PreventionLayer,
+        retired: PreventionLayer,
+        counts: MutationEvidenceCounts,
+        backtests: Seq<(bool, u32)>,
+    )
+        requires
+            counts.spec_killed() <= counts.spec_tested(),
+        ensures
+            spec_fold_backtests(counts.spec_record_surviving_mutant(), backtests)
+                .spec_surviving()
+                > 0,
+            !crate::proofs::spec_retirement_gate(
+                replacement,
+                retired,
+                spec_fold_backtests(counts.spec_record_surviving_mutant(), backtests).spec_tested(),
+                spec_fold_backtests(counts.spec_record_surviving_mutant(), backtests).spec_killed(),
+            )
+            .spec_is_satisfied(),
+    {
+        let after_mutant = counts.spec_record_surviving_mutant();
+        lemma_backtests_never_clear_surviving_mutants(replacement, retired, after_mutant, backtests);
+    }
+}
+
+impl MutationEvidenceCounts {
+    /// Construct empty mutation evidence counts (`0` tested, `0` killed).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::verified_empty()
+    }
+
+    /// Construct validated mutation evidence counts, failing closed when
+    /// `mutants_killed > mutants_tested`.
+    #[must_use]
+    pub const fn try_new(mutants_tested: u32, mutants_killed: u32) -> Option<Self> {
+        Self::verified_try_new(mutants_tested, mutants_killed)
+    }
+
+    /// Return the total number of tested mutants or backtest observations.
+    #[must_use]
+    pub const fn mutants_tested(self) -> u32 {
+        self.verified_mutants_tested()
+    }
+
+    /// Return the number of killed mutants or clean backtest catches.
+    #[must_use]
+    pub const fn mutants_killed(self) -> u32 {
+        self.verified_mutants_killed()
+    }
+
+    /// Return the number of surviving mutants (`mutants_tested - mutants_killed`).
+    #[must_use]
+    pub const fn surviving_mutants(self) -> u32 {
+        self.verified_surviving_mutants()
+    }
+
+    /// Accumulate one `HistoricalBacktest` witness observation monotonically.
+    #[must_use]
+    pub const fn record_backtest(
+        self,
+        pre_fix_caught: bool,
+        post_fix_false_positives: u32,
+    ) -> Self {
+        self.verified_record_backtest(pre_fix_caught, post_fix_false_positives)
+    }
+
+    /// Accumulate one `SurvivingMutant` witness observation monotonically.
+    #[must_use]
+    pub const fn record_surviving_mutant(self) -> Self {
+        self.verified_record_surviving_mutant()
     }
 }
 
@@ -369,8 +747,7 @@ fn build_compaction_proposal(
 ) -> Option<CompactionProposal> {
     let mut witness: Option<ReproWitness> = None;
     let mut parent_ids: BTreeSet<symbiote_event_log::EventId> = BTreeSet::new();
-    let mut mutants_tested = 0u32;
-    let mut mutants_killed = 0u32;
+    let mut counts = MutationEvidenceCounts::empty();
 
     for accepted in log.accepted() {
         match accepted.payload().body() {
@@ -384,8 +761,7 @@ fn build_compaction_proposal(
                 {
                     let _ = parent_ids.insert(accepted.id());
                     witness = prop.witness().cloned();
-                    mutants_tested = 1;
-                    mutants_killed = u32::from(*pre_fix_caught && *post_fix_false_positives == 0);
+                    counts = counts.record_backtest(*pre_fix_caught, *post_fix_false_positives);
                 }
             }
             SignalBody::Observation(obs) => {
@@ -401,13 +777,15 @@ fn build_compaction_proposal(
                 {
                     let _ = parent_ids.insert(accepted.id());
                     witness.clone_from(&obs.witness);
-                    mutants_tested = mutants_tested.saturating_add(1);
+                    counts = counts.record_surviving_mutant();
                 }
             }
             SignalBody::PreferenceTension(_) | SignalBody::HumanRuling(_) => {}
         }
     }
 
+    let mutants_tested = counts.mutants_tested();
+    let mutants_killed = counts.mutants_killed();
     let mutation_exit_check = MutationExitCheck {
         replacement_layer: stronger.layer,
         retired_layer: weaker.layer,

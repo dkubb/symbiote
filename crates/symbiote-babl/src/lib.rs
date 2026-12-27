@@ -49,9 +49,9 @@ pub use crate::event::{
 };
 pub use crate::log::{SignalAdmissionError, SignalLog};
 pub use crate::preference::{
-    CompactionProposal, MutationExitCheck, PreferenceAlignmentFinding, PreferenceAlignmentKind,
-    PreferenceRule, PreferenceStatus, RetirementGateStatus, check_cross_preference_alignment,
-    resolve_preference_states,
+    CompactionProposal, MutationEvidenceCounts, MutationExitCheck, PreferenceAlignmentFinding,
+    PreferenceAlignmentKind, PreferenceRule, PreferenceStatus, RetirementGateStatus,
+    check_cross_preference_alignment, resolve_preference_states,
 };
 pub use crate::proofs::{
     check_alignment_score, check_backtest_verdict, check_body_status_compatible,

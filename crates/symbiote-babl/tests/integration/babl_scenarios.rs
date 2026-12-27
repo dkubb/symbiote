@@ -828,6 +828,91 @@ fn babl_15_cross_preference_alignment_emits_mutation_gated_compactions() -> Resu
     assert_eq!(compactions.len(), 1);
     assert_eq!(compactions[0].gate_status, RetirementGateStatus::PendingMutationEvidence);
     assert!(!compactions[0].mutation_exit_check.is_satisfied());
+    assert_babl_15_monotone_evidence_accumulation(&rules)
+}
+
+fn assert_babl_15_monotone_evidence_accumulation(rules: &[PreferenceRule]) -> Result<(), String> {
+    let oid = GitOid::try_new("c".repeat(40)).map_err(|e| format!("{e:?}"))?;
+    let strong_id =
+        RuleId::try_new(String::from("rule:type-guard")).map_err(|e| format!("{e:?}"))?;
+    let mutant_ev = || -> Result<SignalEvent, String> {
+        let krate =
+            CrateName::try_new(String::from("symbiote-babl")).map_err(|e| format!("{e:?}"))?;
+        let mutant = MutantSpec::try_new(String::from("src/preference.rs:1:1"))
+            .map_err(|e| format!("{e:?}"))?;
+        SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::DstMutants,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Observed,
+            commit_oid: oid.clone(),
+            affected_crates: AffectedCrates::try_new(vec![krate.clone()]).unwrap_or_default(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Observation(ObservationPayload {
+                summary: SignalSummary::try_new(String::from("surviving mutant"))
+                    .map_err(|e| format!("{e:?}"))?,
+                target_layer: None,
+                witness: Some(ReproWitness::SurvivingMutant {
+                    mutant,
+                    target_crate: krate,
+                    artifact_digest: None,
+                }),
+            }),
+        })
+        .map_err(|e| format!("{e:?}"))
+    };
+    let clean_bt_ev = || -> Result<SignalEvent, String> {
+        SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Proposed,
+            commit_oid: oid.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Proposal(
+                ProposalPayload::try_new(
+                    strong_id.clone(),
+                    PreventionLayer::TypeShape,
+                    Some(PreventionLayer::Guidance),
+                    SignalSummary::try_new(String::from("clean backtest"))
+                        .map_err(|e| format!("{e:?}"))?,
+                    RationaleText::try_new(String::from("clean catch"))
+                        .map_err(|e| format!("{e:?}"))?,
+                    Some(ReproWitness::HistoricalBacktest {
+                        fix_commit: oid.clone(),
+                        pre_fix_caught: true,
+                        post_fix_false_positives: 0,
+                        detector_rule: strong_id.clone(),
+                    }),
+                )
+                .map_err(|e| format!("{e:?}"))?,
+            ),
+        })
+        .map_err(|e| format!("{e:?}"))
+    };
+
+    // Surviving mutant before a clean backtest still blocks retirement (1/2).
+    let mut mutant_before_bt = SignalLog::with_defaults();
+    assert!(mutant_before_bt.admit(ev_id(15, 1)?, mutant_ev()?).is_ok());
+    assert!(mutant_before_bt.admit(ev_id(15, 2)?, clean_bt_ev()?).is_ok());
+    let (_, blocked) = check_cross_preference_alignment(rules, &mutant_before_bt);
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].gate_status, RetirementGateStatus::SurvivingMutantsRemain);
+    assert_eq!(blocked[0].mutation_exit_check.mutants_tested, 2);
+    assert_eq!(blocked[0].mutation_exit_check.mutants_killed, 1);
+
+    // Two clean backtests accumulate to 2/2 and satisfy retirement.
+    let mut two_backtests = SignalLog::with_defaults();
+    assert!(two_backtests.admit(ev_id(15, 1)?, clean_bt_ev()?).is_ok());
+    assert!(two_backtests.admit(ev_id(15, 2)?, clean_bt_ev()?).is_ok());
+    let (_, satisfied) = check_cross_preference_alignment(rules, &two_backtests);
+    assert_eq!(satisfied.len(), 1);
+    assert_eq!(satisfied[0].gate_status, RetirementGateStatus::Satisfied);
+    assert_eq!(satisfied[0].mutation_exit_check.mutants_tested, 2);
+    assert_eq!(satisfied[0].mutation_exit_check.mutants_killed, 2);
     Ok(())
 }
 

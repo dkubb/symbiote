@@ -141,6 +141,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       When cross-preference alignment checks evaluate the preference union and SignalLog
       Then duplicate same-layer rules and stronger-layer supersessions emit explicit alignment findings
       And every paired compaction and retirement proposal carries a typed RetirementGateStatus failing closed unless replacement is strictly stronger with positive tested mutants and zero surviving mutants
+      And mutation exit evidence accumulates monotonically across backtest and surviving mutant events regardless of log order so a clean backtest never hides an earlier surviving mutant
 
   Rule: Human rulings validate transitions, enforce retirement gates, and update active preference ranking
 

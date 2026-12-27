@@ -1153,9 +1153,7 @@ mod preference_changes {
         assert_eq!(gate(2, 1), Ok(RetirementGateStatus::SurvivingMutantsRemain));
     }
 
-    /// Known flaw: `T-BUG-BABL-BACKTEST-HIDES-MUTANTS`. Remove `should_panic` with the fix.
     #[test]
-    #[should_panic(expected = "a surviving mutant blocks retirement in any order")]
     fn a_mutant_that_survived_before_a_clean_backtest_blocks_retirement() {
         let status = gate(1, 2);
         assert!(status.is_ok(), "there must be a proposal: {status:?}");
