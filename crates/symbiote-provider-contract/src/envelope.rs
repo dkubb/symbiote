@@ -465,27 +465,17 @@ pub fn provider_response_json_schema() -> serde_json::Value {
 }
 
 fn schema_allows_null(node: &serde_json::Value) -> bool {
-    let Some(map) = node.as_object() else {
-        return false;
-    };
-    if let Some(ty) = map.get("type") {
-        if ty.as_str() == Some("null") {
-            return true;
-        }
-        if let Some(arr) = ty.as_array()
-            && arr.iter().any(|item| item.as_str() == Some("null"))
-        {
-            return true;
-        }
-    }
-    for key in ["anyOf", "oneOf"] {
-        if let Some(variants) = map.get(key).and_then(serde_json::Value::as_array)
-            && variants.iter().any(schema_allows_null)
-        {
-            return true;
-        }
-    }
-    false
+    node.as_object().is_some_and(|map| {
+        map.get("type").is_some_and(|ty| {
+            ty.as_str() == Some("null")
+                || ty
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some("null")))
+        }) || map
+            .get("anyOf")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|variants| variants.iter().any(schema_allows_null))
+    })
 }
 
 fn normalize_openai_strict_node(value: &mut serde_json::Value, is_root: bool) {
@@ -537,31 +527,26 @@ fn normalize_openai_strict_node(value: &mut serde_json::Value, is_root: bool) {
                 Vec::new()
             };
             for (key, child) in map.iter_mut() {
-                match key.as_str() {
-                    "$defs" => {
-                        if let Some(child_map) = child.as_object_mut() {
-                            for nested in child_map.values_mut() {
-                                normalize_openai_strict_node(nested, false);
+                match (key.as_str(), child) {
+                    ("$defs", serde_json::Value::Object(child_map)) => {
+                        for nested in child_map.values_mut() {
+                            normalize_openai_strict_node(nested, false);
+                        }
+                    }
+                    ("properties", serde_json::Value::Object(child_map)) => {
+                        for (prop_name, nested) in child_map.iter_mut() {
+                            normalize_openai_strict_node(nested, false);
+                            if promoted_optional.iter().any(|k| k == prop_name)
+                                && !schema_allows_null(nested)
+                            {
+                                let original = core::mem::replace(nested, serde_json::Value::Null);
+                                *nested = serde_json::json!({
+                                    "anyOf": [original, {"type": "null"}]
+                                });
                             }
                         }
                     }
-                    "properties" => {
-                        if let Some(child_map) = child.as_object_mut() {
-                            for (prop_name, nested) in child_map.iter_mut() {
-                                normalize_openai_strict_node(nested, false);
-                                if promoted_optional.iter().any(|k| k == prop_name)
-                                    && !schema_allows_null(nested)
-                                {
-                                    let original =
-                                        core::mem::replace(nested, serde_json::Value::Null);
-                                    *nested = serde_json::json!({
-                                        "anyOf": [original, {"type": "null"}]
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    "anyOf" | "items" | "additionalProperties" => {
+                    ("anyOf" | "items" | "additionalProperties", child) => {
                         normalize_openai_strict_node(child, false);
                     }
                     _ => {}
