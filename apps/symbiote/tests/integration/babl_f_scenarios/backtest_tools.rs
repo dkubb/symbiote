@@ -177,6 +177,11 @@ impl Workshop {
     fn git(&mut self, words: &[&str]) -> ProcessOutput {
         match *words {
             ["rev-parse", ..] => Self::end(0, PARENT_OID),
+            ["show-ref", "--verify", "--quiet", ref_name] => {
+                let branch = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
+                let exists = self.branches.iter().any(|known| known == branch);
+                Self::end(u8::from(!exists), "")
+            }
             ["worktree", "add", "--detach", path, commit] => self.add(path, commit, None),
             ["worktree", "add", "-b", branch, path, commit] => {
                 let made = self.branch(branch);
@@ -576,9 +581,9 @@ fn failed_burn_down_does_not_append_duplicate_observations_to_signal_log() {
     drop(fs::remove_dir_all(&dir));
 }
 
-/// Known flaw: `T-BUG-BACKTEST-FAILED-DRAFT-KEEPS-BRANCH`. Remove `should_panic` with the fix.
+/// `@BABL-22`: A failed draft-branch autofix leaves no branch behind so a later attempt
+/// with the same branch name succeeds.
 #[test]
-#[should_panic(expected = "the branch of the failed draft is in the way")]
 fn draft_can_be_tried_again_after_a_failed_autofix() {
     let dir = fresh_dir("draft-again");
     let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
@@ -597,6 +602,26 @@ fn draft_can_be_tried_again_after_a_failed_autofix() {
     assert!(first.is_err(), "the autofix failed: {first:?}");
     assert!(again.is_ok(), "the branch of the failed draft is in the way: {again:?}");
     assert_eq!(tools.branches, ["draft/unwrap"]);
+}
+
+/// `@BABL-22`: A pre-existing draft branch is never deleted or moved and fails closed
+/// before autofix runs.
+#[test]
+fn existing_draft_branch_is_never_deleted_or_moved() {
+    let dir = fresh_dir("draft-existing");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let mut opts = workshop_opts(&dir, "clippy::unwrap_used").expect("options");
+    opts.detector_kind = CandidateDetectorKind::ClippyConfig;
+    opts.burndown_mode = BurndownMode::DraftBranch;
+    opts.draft_branch = DraftBranchName::try_new("draft/existing".to_owned()).ok();
+    let mut tools = Workshop::new(dir.clone());
+    tools.branches.push("draft/existing".to_owned());
+    let clock = ManualClock::new();
+    let res = execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids);
+    drop(fs::remove_dir_all(&dir));
+    assert!(res.is_err(), "pre-existing draft branch must fail closed: {res:?}");
+    assert_eq!(tools.branches, ["draft/existing"], "pre-existing branch must remain untouched");
+    assert_eq!(tools.worktrees.len(), 0, "no scratch worktree may remain");
 }
 
 /// Bound to `spec/features/babl.feature` (`@BABL-21`).

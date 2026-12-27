@@ -29,12 +29,13 @@ use symbiote_babl_runner::backtest::{
     BACKTEST_SHORT_DIGEST_HEX_LEN, BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN,
     BablFBacktestOptions, BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins,
     BurndownReport, ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE,
-    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchName, QueuePlanTaskDisposition,
-    RatifiedCandidateCheck, admit_and_encode_backtest_event, autofix_command_spec,
-    build_ast_grep_inline_pattern_rule, build_backtest_event_from_summary,
-    build_maintenance_footprint, candidate_short_digest_hex, clamp_finding_count,
-    classify_detector_outcome, classify_detector_run, classify_queue_plan_task_outcome,
-    dag_chart_add_command_spec, dag_chart_show_command_spec, decide_backtest_evaluation,
+    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchCommitAction, DraftBranchName,
+    DraftBranchRefAvailability, QueuePlanTaskDisposition, RatifiedCandidateCheck,
+    admit_and_encode_backtest_event, autofix_command_spec, build_ast_grep_inline_pattern_rule,
+    build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
+    clamp_finding_count, classify_detector_outcome, classify_detector_run,
+    classify_draft_branch_ref_check, classify_queue_plan_task_outcome, dag_chart_add_command_spec,
+    dag_chart_show_command_spec, decide_backtest_evaluation, decide_draft_branch_commit,
     default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_content,
     derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
@@ -765,21 +766,25 @@ fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<
             ScriptedRunner::env_out(0, "", ""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
-            ScriptedRunner::ok_out(""), // draft worktree add -b
-            ScriptedRunner::env_out(0, "fixed", ""), // autofix
-            ScriptedRunner::ok_out(porcelain), // git status --porcelain
+            ScriptedRunner::err_out(1, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "fixed", ""),
+            ScriptedRunner::ok_out(porcelain),
         ];
         if !porcelain.is_empty() {
-            steps.push(ScriptedRunner::ok_out("")); // git add
-            steps.push(ScriptedRunner::ok_out("")); // git commit
+            let ok = ScriptedRunner::ok_out;
+            steps.extend([ok(""), ok(""), ok("")]);
         }
-        steps.push(ScriptedRunner::ok_out("")); // remove
-        steps.push(ScriptedRunner::ok_out("")); // prune
+        steps.extend([ScriptedRunner::ok_out(""), ScriptedRunner::ok_out("")]);
         let mut d_runner = ScriptedRunner::new(steps);
         let d_out = execute_babl_f_backtest_with_ports(&d_opts, &mut d_runner, &clock, &temp_id)
             .map_err(|e| e.to_string())?;
         assert_eq!(d_out.cleaned_worktrees, 3);
         assert_eq!(d_out.burndown.changed_files.is_empty(), porcelain.is_empty());
+        assert_eq!(
+            d_out.burndown.draft_branch.as_deref(),
+            (!porcelain.is_empty()).then_some("draft/unwrap")
+        );
     }
 
     drop(fs::remove_dir_all(&dir));
@@ -1088,36 +1093,49 @@ fn execute_backtest_burndown_error_paths_clean_up_and_fail_closed() -> Result<()
         assert!(execute_babl_f_backtest_with_ports(&q_opts, &mut r, &clock, &temp_id).is_err());
     }
 
-    // DraftBranch errors: worktree add fail, autofix non-zero, status fail, add fail, commit fail
+    // DraftBranch errors: pre-existing branch, show-ref fail, worktree add fail, autofix errors, status/add/commit/branch fail
     let mut d_opts = prot;
     d_opts.draft_branch =
         Some(DraftBranchName::try_new("draft/err".to_owned()).map_err(|e| e.to_string())?);
+    let avail = || ScriptedRunner::err_out(1, "", "");
+    let ok = || ScriptedRunner::ok_out("");
+    let env_ok = || ScriptedRunner::env_out(0, "", "");
     let draft_tails: Vec<Vec<ScriptStep>> = vec![
-        vec![ScriptedRunner::err_out(128, "", "branch exists")],
+        vec![ok()],
+        vec![ScriptedRunner::err_out(128, "", "show-ref fail")],
+        vec![avail(), ScriptedRunner::err_out(128, "", "worktree add fail")],
         vec![
-            ScriptedRunner::ok_out(""),
+            avail(),
+            ok(),
             ScriptStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed(
                 "autofix io".to_owned(),
             )))),
         ],
-        vec![ScriptedRunner::ok_out(""), ScriptedRunner::env_out(1, "", "clippy fix failed")],
+        vec![avail(), ok(), ScriptedRunner::env_out(1, "", "clippy fix failed")],
+        vec![avail(), ok(), env_ok(), ScriptedRunner::err_out(1, "", "status fail")],
         vec![
-            ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(0, "", ""),
-            ScriptedRunner::err_out(1, "", "status fail"),
-        ],
-        vec![
-            ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(0, "", ""),
+            avail(),
+            ok(),
+            env_ok(),
             ScriptedRunner::ok_out(" M a.rs\n"),
             ScriptedRunner::err_out(1, "", "add fail"),
         ],
         vec![
-            ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(0, "", ""),
+            avail(),
+            ok(),
+            env_ok(),
             ScriptedRunner::ok_out(" M a.rs\n"),
-            ScriptedRunner::ok_out(""),
+            ok(),
             ScriptedRunner::err_out(1, "", "commit fail"),
+        ],
+        vec![
+            avail(),
+            ok(),
+            env_ok(),
+            ScriptedRunner::ok_out(" M a.rs\n"),
+            ok(),
+            ok(),
+            ScriptedRunner::err_out(128, "", "branch exists"),
         ],
     ];
     for tail in draft_tails {
@@ -1394,6 +1412,7 @@ mod execute_babl_f_backtest_with_programs {
             ScriptedRunner::env_out(0, "", ""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
+            ScriptedRunner::err_out(1, "", ""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::env_out(0, "fixed", ""),
             ScriptedRunner::ok_out(""),
@@ -1409,6 +1428,7 @@ mod execute_babl_f_backtest_with_programs {
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(d_out.cleaned_worktrees, 3);
+        assert_eq!(d_out.burndown.draft_branch, None);
 
         drop(fs::remove_dir_all(&dir));
         Ok(())
@@ -3071,10 +3091,10 @@ mod execute_draft_branch_burndown {
     use super::*;
 
     #[test]
-    fn covers_changed_unchanged_and_error_paths() -> Result<(), String> {
-        let dir = fresh_dir("rti-draft-burndown");
+    fn rejects_unsafe_branch_names_and_oversized_paths_before_git() -> Result<(), String> {
+        let dir = fresh_dir("rti-draft-burndown-invalid");
         let clock = ManualClock::new();
-        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(51).ok_or("nz")?);
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(50).ok_or("nz")?);
         let programs =
             BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
         let opts = base_opts(&dir)?;
@@ -3082,10 +3102,29 @@ mod execute_draft_branch_burndown {
         let target_dir = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
             .map_err(|e| e.to_string())?;
 
-        // Oversized scratch path fails closed
-        let huge = PathBuf::from("a".repeat(4080));
         let mut r_idle = ScriptedRunner::new(Vec::new());
         let mut cleaned = 0u32;
+        for unsafe_branch in ["main", "master", "HEAD", "-f", "bad..branch"] {
+            let err = execute_draft_branch_burndown(
+                &mut r_idle,
+                &clock,
+                &temp_id,
+                &programs,
+                &opts,
+                &rid,
+                &dir,
+                &target_dir,
+                unsafe_branch,
+                &mut cleaned,
+            )
+            .err()
+            .ok_or("unsafe branch must fail")?;
+            assert!(err.to_string().contains("protected or invalid"));
+            assert_eq!(cleaned, 0);
+            assert_eq!(r_idle.recorded.len(), 0);
+        }
+
+        let huge = PathBuf::from("a".repeat(4080));
         assert!(
             execute_draft_branch_burndown(
                 &mut r_idle,
@@ -3101,20 +3140,39 @@ mod execute_draft_branch_burndown {
             )
             .is_err()
         );
+        assert_eq!(cleaned, 0);
+        assert_eq!(r_idle.recorded.len(), 0);
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
 
-        // Happy path with changes and without changes
+    #[test]
+    fn covers_changed_and_unchanged_detached_worktree_paths() -> Result<(), String> {
+        let dir = fresh_dir("rti-draft-burndown");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(51).ok_or("nz")?);
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let opts = base_opts(&dir)?;
+        let rid = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let target_dir = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+
         for porcelain in [" M src/lib.rs\n", ""] {
             let mut steps = vec![
+                ScriptedRunner::err_out(1, "", ""),
                 ScriptedRunner::ok_out(""),
                 ScriptedRunner::env_out(0, "fixed", ""),
                 ScriptedRunner::ok_out(porcelain),
             ];
             if !porcelain.is_empty() {
-                steps.push(ScriptedRunner::ok_out(""));
-                steps.push(ScriptedRunner::ok_out(""));
+                steps.extend([
+                    ScriptedRunner::ok_out(""),
+                    ScriptedRunner::ok_out(""),
+                    ScriptedRunner::ok_out(""),
+                ]);
             }
-            steps.push(ScriptedRunner::ok_out(""));
-            steps.push(ScriptedRunner::ok_out(""));
+            steps.extend([ScriptedRunner::ok_out(""), ScriptedRunner::ok_out("")]);
             let mut runner = ScriptedRunner::new(steps);
             let mut count = 0u32;
             let report = execute_draft_branch_burndown(
@@ -3134,8 +3192,81 @@ mod execute_draft_branch_burndown {
             assert_eq!(report.mode, BurndownMode::DraftBranch);
             assert_eq!(report.gate_status, BurndownGateStatus::Permitted);
             assert_eq!(report.candidate_check, None);
-            assert_eq!(report.draft_branch.as_deref(), Some("draft/ok"));
+            assert_eq!(report.autofix_tool, Some(AutofixToolKind::ClippyFix));
+            assert_eq!(
+                report.draft_branch.as_deref(),
+                (!porcelain.is_empty()).then_some("draft/ok")
+            );
             assert_eq!(report.changed_files.is_empty(), porcelain.is_empty());
+
+            let git_cmds: Vec<Vec<String>> = runner
+                .recorded
+                .iter()
+                .filter(|spec| spec.program.as_str() == "git")
+                .map(|spec| spec.args.as_slice().to_vec())
+                .collect();
+            assert_eq!(
+                &git_cmds[0][2..],
+                ["show-ref", "--verify", "--quiet", "refs/heads/draft/ok"]
+            );
+            assert_eq!(&git_cmds[1][2..5], ["worktree", "add", "--detach"]);
+            assert!(!git_cmds.iter().any(|args| args.iter().any(|a| a == "-b" || a == "-f")));
+            if porcelain.is_empty() {
+                assert!(
+                    !git_cmds.iter().any(|args| args.get(2).map(String::as_str) == Some("branch"))
+                );
+                assert!(
+                    !git_cmds.iter().any(|args| args.get(2).map(String::as_str) == Some("commit"))
+                );
+            } else {
+                assert_eq!(&git_cmds[5][2..], ["branch", "draft/ok", "HEAD"]);
+            }
+        }
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn fails_closed_on_preexisting_or_failed_branch_availability_check() -> Result<(), String> {
+        let dir = fresh_dir("rti-draft-burndown-precheck");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(52).ok_or("nz")?);
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let opts = base_opts(&dir)?;
+        let rid = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let target_dir = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+
+        let precheck_scripts: Vec<(Vec<ScriptStep>, &str)> = vec![
+            (vec![ScriptStep::Run(Err(ProcessError::IoFailed("git io".to_owned())))], "git io"),
+            (vec![ScriptedRunner::ok_out("")], "already exists"),
+            (vec![ScriptedRunner::err_out(128, "", "not a git repo")], "git show-ref exited"),
+            (
+                vec![ScriptStep::Run(Ok(ProcessOutput::new(ProcessExit::Signaled, "", "killed")))],
+                "git show-ref exited",
+            ),
+        ];
+        for (steps, expected_msg) in precheck_scripts {
+            let mut runner = ScriptedRunner::new(steps);
+            let mut count = 0u32;
+            let err = execute_draft_branch_burndown(
+                &mut runner,
+                &clock,
+                &temp_id,
+                &programs,
+                &opts,
+                &rid,
+                &dir,
+                &target_dir,
+                "draft/err",
+                &mut count,
+            )
+            .err()
+            .ok_or("precheck error must fail")?;
+            assert!(err.to_string().contains(expected_msg), "unexpected err: {err}");
+            assert_eq!(count, 0);
+            assert_eq!(runner.recorded.len(), 1);
         }
         drop(fs::remove_dir_all(&dir));
         Ok(())
@@ -3153,33 +3284,43 @@ mod execute_draft_branch_burndown {
         let target_dir = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
             .map_err(|e| e.to_string())?;
 
-        // Error paths: add fail, autofix io err, autofix non-zero, status fail, git add fail, commit fail
+        let avail = || ScriptedRunner::err_out(1, "", "");
+        let ok = || ScriptedRunner::ok_out("");
+        let env_ok = || ScriptedRunner::env_out(0, "", "");
         let error_scripts: Vec<Vec<ScriptStep>> = vec![
-            vec![ScriptedRunner::err_out(128, "", "wt")],
+            vec![avail(), ScriptedRunner::err_out(128, "", "wt")],
             vec![
-                ScriptedRunner::ok_out(""),
+                avail(),
+                ok(),
                 ScriptStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed(
                     "io".to_owned(),
                 )))),
             ],
-            vec![ScriptedRunner::ok_out(""), ScriptedRunner::env_out(1, "", "fix")],
+            vec![avail(), ok(), ScriptedRunner::env_out(1, "", "fix")],
+            vec![avail(), ok(), env_ok(), ScriptedRunner::err_out(1, "", "st")],
             vec![
-                ScriptedRunner::ok_out(""),
-                ScriptedRunner::env_out(0, "", ""),
-                ScriptedRunner::err_out(1, "", "st"),
-            ],
-            vec![
-                ScriptedRunner::ok_out(""),
-                ScriptedRunner::env_out(0, "", ""),
+                avail(),
+                ok(),
+                env_ok(),
                 ScriptedRunner::ok_out(" M a.rs\n"),
                 ScriptedRunner::err_out(1, "", "add"),
             ],
             vec![
-                ScriptedRunner::ok_out(""),
-                ScriptedRunner::env_out(0, "", ""),
+                avail(),
+                ok(),
+                env_ok(),
                 ScriptedRunner::ok_out(" M a.rs\n"),
-                ScriptedRunner::ok_out(""),
+                ok(),
                 ScriptedRunner::err_out(1, "", "cm"),
+            ],
+            vec![
+                avail(),
+                ok(),
+                env_ok(),
+                ScriptedRunner::ok_out(" M a.rs\n"),
+                ok(),
+                ok(),
+                ScriptedRunner::err_out(128, "", "branch raced"),
             ],
         ];
         for steps in error_scripts {
@@ -3201,6 +3342,9 @@ mod execute_draft_branch_burndown {
                 .is_err()
             );
             assert_eq!(count, 1);
+            assert!(!runner.recorded.iter().any(|spec| {
+                spec.args.as_slice().iter().any(|a| a == "-D" || a == "-d" || a == "-f")
+            }));
         }
 
         drop(fs::remove_dir_all(&dir));
@@ -3330,6 +3474,7 @@ fn relative_scratch_dir_with_external_repo_unifies_git_target_working_dir_and_cl
             ScriptedRunner::ok_out(PARENT_OID),
             ScriptedRunner::clippy_hit(),
             ScriptedRunner::env_out(0, "ok", ""),
+            ScriptedRunner::err_out(1, "", ""),
             ScriptedRunner::env_out(0, "fixed", ""),
             ScriptedRunner::ok_out(""),
         ]),
@@ -4301,5 +4446,44 @@ mod existing_burndown_task_matches_json {
             );
         }
         Ok(())
+    }
+}
+
+mod classify_draft_branch_ref_check {
+    use super::*;
+
+    #[test]
+    fn classifies_available_existing_and_failed_exits() {
+        assert_eq!(
+            classify_draft_branch_ref_check(ProcessExit::SUCCESS),
+            DraftBranchRefAvailability::AlreadyExists
+        );
+        assert_eq!(
+            classify_draft_branch_ref_check(ProcessExit::Exited(ExitCode::new(1))),
+            DraftBranchRefAvailability::Available
+        );
+        assert_eq!(
+            classify_draft_branch_ref_check(ProcessExit::Signaled),
+            DraftBranchRefAvailability::CheckFailed
+        );
+        for code in [2u8, 6, 128, 129, 255] {
+            assert_eq!(
+                classify_draft_branch_ref_check(ProcessExit::Exited(ExitCode::new(code))),
+                DraftBranchRefAvailability::CheckFailed
+            );
+        }
+    }
+}
+
+mod decide_draft_branch_commit {
+    use super::*;
+
+    #[test]
+    fn skips_branch_on_zero_changes_and_commits_on_changes() {
+        assert_eq!(decide_draft_branch_commit(false), DraftBranchCommitAction::SkipNoChanges);
+        assert_eq!(
+            decide_draft_branch_commit(true),
+            DraftBranchCommitAction::CommitAndCreateBranch
+        );
     }
 }

@@ -4673,3 +4673,51 @@ mod parse_and_replay_signal_log {
         }
     }
 }
+
+mod run_git_command_with_program {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn returns_stdout_or_fails_closed_for_invalid_program_io_and_nonzero(
+            exit_code in 1u8..=255u8,
+            payload in "[a-z0-9_-]{1,16}",
+        ) {
+            let clock = Arc::new(ManualClock::new());
+            let mut runner = PropWatchRunner::new(Arc::clone(&clock));
+            let timeout = CliTimeoutSecs::const_new::<5>();
+            if let Ok(repo) = WatchRepoPath::try_new("/tmp/repo".to_owned()) {
+                runner.push_ok(&payload);
+                prop_assert_eq!(
+                    run_git_command_with_program(
+                        &mut runner,
+                        "git",
+                        &repo,
+                        vec!["status".to_owned()],
+                        timeout,
+                    )
+                    .ok(),
+                    Some(payload.clone())
+                );
+
+                prop_assert!(
+                    run_git_command_with_program(&mut runner, "", &repo, vec![], timeout).is_err()
+                );
+
+                runner.steps.push_back(PropStep::TimedOut(timeout));
+                prop_assert!(
+                    run_git_command_with_program(&mut runner, "git", &repo, vec![], timeout).is_err()
+                );
+
+                runner.push_fail(exit_code, &payload);
+                let err = run_git_command_with_program(&mut runner, "git", &repo, vec![], timeout);
+                prop_assert!(err.is_err());
+                if let Err(e) = err {
+                    prop_assert!(e.to_string().contains(&payload));
+                }
+            }
+        }
+    }
+}

@@ -210,11 +210,14 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
     @BABL-22
     Scenario: Running babl-f backtest with sandboxed burn-down fails closed on unratified rules or protected branches and isolates ratified autofixes
       Given a causal signal log with proposed and human-ratified rules alongside a local Git repository
-      When the operator invokes babl-f backtest with burn-down targeting an unratified rule, a legacy unhashed rule identifier, a candidate mismatched with a ratified rule, a protected base branch, tracked plan queueing, and a safe draft branch
+      When the operator invokes babl-f backtest with burn-down targeting an unratified rule, a legacy unhashed rule identifier, a candidate mismatched with a ratified rule, a protected base branch, an existing draft branch, tracked plan queueing, and a safe draft branch with failing, no-change, and file-changing autofix runs
       Then unratified rules, legacy unhashed rule identifiers requiring a new human decision, candidate mismatches, and protected base branches fail closed without modifying the repository, plan file, or signal log
       And ratified QueuePlanTask resolves an omitted plan file relative to the target repository while honoring an explicit plan file path as supplied
       And ratified QueuePlanTask invokes the plan tracker with the canonical file, add, title, description, and collision-resistant digest-suffixed task identifier arguments and reuses an existing task idempotently only when its stored rule and candidate match while failing closed on conflicts
-      And ratified DraftBranch runs the configured AutofixToolKind in an isolated draft worktree without mutating main
+      And ratified DraftBranch runs the configured AutofixToolKind in a detached scratch worktree without mutating main
+      And DraftBranch fails closed before running autofix when the target draft branch already exists and never deletes or moves any pre-existing branch
+      And DraftBranch creates the draft branch only after commit succeeds, leaves no branch behind when autofix, status, staging, commit, or branch creation fails, and leaves no branch behind while reporting no draft branch when autofix changes zero files
+      And every detached draft worktree is removed deterministically on both success and failure
       And failed burn-down execution fails closed without appending a duplicate observation to the signal log
       And versioned JSON output carries format_version 1 and candidate verification status matching the checked-in V1 burn-down golden fixture
 

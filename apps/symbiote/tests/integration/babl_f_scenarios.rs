@@ -663,9 +663,12 @@ struct RealGitInspectingRunner {
     git_runner: StdProcessRunner<SystemClock>,
     clock: Arc<ManualClock>,
     detector_calls: usize,
+    autofix_calls: Arc<AtomicU64>,
     dag_chart_calls: Vec<Vec<String>>,
     fail_detector_io: bool,
     apply_autofix_edit: bool,
+    autofix_exit_code: u8,
+    create_branch_during_autofix: Option<(PathBuf, String, String)>,
 }
 
 impl RealGitInspectingRunner {
@@ -674,9 +677,12 @@ impl RealGitInspectingRunner {
             git_runner: StdProcessRunner::with_clock(SystemClock::new()),
             clock,
             detector_calls: 0,
+            autofix_calls: Arc::new(AtomicU64::new(0)),
             dag_chart_calls: Vec::new(),
             fail_detector_io: false,
             apply_autofix_edit: false,
+            autofix_exit_code: 0,
+            create_branch_during_autofix: None,
         }
     }
 }
@@ -730,6 +736,19 @@ impl ProcessRunner for RealGitInspectingRunner {
         }
         let is_autofix = spec.args.as_slice().iter().any(|a| a == "--fix" || a == "--update-all");
         if is_autofix {
+            let _ = self.autofix_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some((repo_dir, branch_name, target_oid)) =
+                self.create_branch_during_autofix.take()
+            {
+                drop(run_real_git(&repo_dir, &["branch", &branch_name, &target_oid]));
+            }
+            if self.autofix_exit_code != 0 {
+                return Ok(Some(ProcessOutput::new(
+                    ProcessExit::Exited(ExitCode::new(self.autofix_exit_code)),
+                    "",
+                    "autofix failed\n",
+                )));
+            }
             if self.apply_autofix_edit
                 && let Some(wd) = &spec.working_dir
             {
@@ -1353,6 +1372,190 @@ fn babl_22_sandboxed_burndown_gating_and_isolated_draft_branch_golden() -> Resul
         serde_json::from_str(include_str!("../fixtures/babl_f_backtest_burndown_v1.json"))
             .map_err(|e| format!("decode golden burndown: {e}"))?;
     assert_eq!(parsed, golden);
+
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+fn parse_draft_branch_backtest_cmd(
+    paths: &BacktestFixturePaths<'_>,
+    fix_oid: &GitOid,
+    branch: &str,
+) -> Result<symbiote::CliCommand, String> {
+    parse_cli_args([
+        "babl-f",
+        "backtest",
+        "--fix",
+        fix_oid.as_str(),
+        "--candidate",
+        "clippy::unwrap_used",
+        "--kind",
+        "clippy-config",
+        "--rule-id",
+        "clippy:unwrap-used",
+        "--repo",
+        &paths.repo_dir.to_string_lossy(),
+        "--scratch-dir",
+        &paths.scratch_dir.to_string_lossy(),
+        "--signal-log",
+        &paths.log_file.to_string_lossy(),
+        "--crate",
+        "symbiote-babl",
+        "--tag",
+        "@BABL-22",
+        "--burndown",
+        "draft-branch",
+        "--draft-branch",
+        branch,
+        "--autofix-tool",
+        "clippy-fix",
+        "--json",
+    ])
+    .map_err(|e| e.to_string())
+}
+
+/// `@BABL-22`: Failed or no-change draft-branch autofix runs leave no branch behind in real
+/// Git, report `draft_branch: None` on zero changes, clean up every detached worktree, and
+/// allow a subsequent retry with the same branch name to succeed.
+#[test]
+fn babl_22_draft_branch_failed_and_noop_autofix_leave_no_branch_in_real_git() -> Result<(), String>
+{
+    let dir = fresh_scenario_dir("babl-22-draft-retry");
+    let repo_dir = dir.join("repo");
+    let scratch_dir = dir.join("scratch");
+    let log_file = dir.join("signals.jsonl");
+    let (_, fix_oid) = init_bug_and_fix_git_repo(&repo_dir)?;
+    write_proposed_and_ratified_log(&log_file, &fix_oid)?;
+
+    let clock = Arc::new(ManualClock::new());
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(23).ok_or("nz")?);
+    let drain = ManualDrainWait::new(Arc::clone(&clock));
+    let paths = BacktestFixturePaths {
+        repo_dir: &repo_dir,
+        scratch_dir: &scratch_dir,
+        log_file: &log_file,
+    };
+    let retry_cmd = parse_draft_branch_backtest_cmd(&paths, &fix_oid, "draft/retryable")?;
+
+    // 1. Failed autofix leaves NO branch behind and cleans up the detached worktree.
+    let mut fail_runner = RealGitInspectingRunner::new(Arc::clone(&clock));
+    fail_runner.autofix_exit_code = 101;
+    let failed = execute_command_with_ports(
+        &retry_cmd,
+        fail_runner,
+        |_| None,
+        clock.as_ref(),
+        &temp_id,
+        &drain,
+    );
+    assert!(failed.is_err(), "failed autofix must fail closed: {failed:?}");
+    assert!(
+        run_real_git(&repo_dir, &["show-ref", "--verify", "--quiet", "refs/heads/draft/retryable"])
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&scratch_dir).map_err(|e| e.to_string())?.flatten().count(), 0);
+
+    // 2. No-change autofix leaves NO branch behind and reports draft_branch: None.
+    let noop_runner = RealGitInspectingRunner::new(Arc::clone(&clock));
+    let noop_json = execute_command_with_ports(
+        &retry_cmd,
+        noop_runner,
+        |_| None,
+        clock.as_ref(),
+        &temp_id,
+        &drain,
+    )
+    .map_err(|e| e.to_string())?;
+    let noop_parsed: GoldenBacktestV1 =
+        serde_json::from_str(&noop_json).map_err(|e| format!("decode noop: {e}"))?;
+    assert_eq!(noop_parsed.cleaned_worktrees, 3);
+    assert_eq!(noop_parsed.burndown.draft_branch, None);
+    assert_eq!(noop_parsed.burndown.changed_files.len(), 0);
+    assert!(
+        run_real_git(&repo_dir, &["show-ref", "--verify", "--quiet", "refs/heads/draft/retryable"])
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&scratch_dir).map_err(|e| e.to_string())?.flatten().count(), 0);
+
+    // 3. Subsequent retry with real changes succeeds and creates the draft branch at the new commit.
+    let mut ok_runner = RealGitInspectingRunner::new(Arc::clone(&clock));
+    ok_runner.apply_autofix_edit = true;
+    let ok_json = execute_command_with_ports(
+        &retry_cmd,
+        ok_runner,
+        |_| None,
+        clock.as_ref(),
+        &temp_id,
+        &drain,
+    )
+    .map_err(|e| e.to_string())?;
+    let ok_parsed: GoldenBacktestV1 =
+        serde_json::from_str(&ok_json).map_err(|e| format!("decode ok: {e}"))?;
+    assert_eq!(ok_parsed.burndown.draft_branch.as_deref(), Some("draft/retryable"));
+    assert_eq!(ok_parsed.burndown.changed_files, vec!["src/lib.rs".to_owned()]);
+    assert_ne!(run_real_git(&repo_dir, &["rev-parse", "draft/retryable"])?, fix_oid.as_str());
+    assert_eq!(run_real_git(&repo_dir, &["rev-parse", "main"])?, fix_oid.as_str());
+
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// `@BABL-22`: Draft-branch burn-down fails closed before autofix when the target branch
+/// already exists and never deletes or moves a pre-existing branch upfront or under a race.
+#[test]
+fn babl_22_draft_branch_preserves_preexisting_and_raced_branch_in_real_git() -> Result<(), String> {
+    let dir = fresh_scenario_dir("babl-22-draft-preserve");
+    let repo_dir = dir.join("repo");
+    let scratch_dir = dir.join("scratch");
+    let log_file = dir.join("signals.jsonl");
+    let (parent_oid, fix_oid) = init_bug_and_fix_git_repo(&repo_dir)?;
+    write_proposed_and_ratified_log(&log_file, &fix_oid)?;
+
+    let clock = Arc::new(ManualClock::new());
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(24).ok_or("nz")?);
+    let drain = ManualDrainWait::new(Arc::clone(&clock));
+    let paths = BacktestFixturePaths {
+        repo_dir: &repo_dir,
+        scratch_dir: &scratch_dir,
+        log_file: &log_file,
+    };
+
+    // 1. Pre-existing branch fails closed upfront without running autofix, deleting, or moving it.
+    drop(run_real_git(&repo_dir, &["branch", "draft/preexisting", parent_oid.as_str()])?);
+    let existing_cmd = parse_draft_branch_backtest_cmd(&paths, &fix_oid, "draft/preexisting")?;
+    let mut existing_runner = RealGitInspectingRunner::new(Arc::clone(&clock));
+    existing_runner.apply_autofix_edit = true;
+    let existing_autofix_calls = Arc::clone(&existing_runner.autofix_calls);
+    let existing_res = execute_command_with_ports(
+        &existing_cmd,
+        existing_runner,
+        |_| None,
+        clock.as_ref(),
+        &temp_id,
+        &drain,
+    );
+    assert!(existing_res.is_err(), "pre-existing branch must fail closed: {existing_res:?}");
+    assert_eq!(existing_autofix_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(run_real_git(&repo_dir, &["rev-parse", "draft/preexisting"])?, parent_oid.as_str());
+
+    // 2. Concurrent branch creation race during autofix fails closed without moving/deleting it.
+    let raced_cmd = parse_draft_branch_backtest_cmd(&paths, &fix_oid, "draft/raced")?;
+    let mut raced_runner = RealGitInspectingRunner::new(Arc::clone(&clock));
+    raced_runner.apply_autofix_edit = true;
+    raced_runner.create_branch_during_autofix =
+        Some((repo_dir.clone(), "draft/raced".to_owned(), parent_oid.as_str().to_owned()));
+    let raced_res = execute_command_with_ports(
+        &raced_cmd,
+        raced_runner,
+        |_| None,
+        clock.as_ref(),
+        &temp_id,
+        &drain,
+    );
+    assert!(raced_res.is_err(), "concurrently created branch must fail closed: {raced_res:?}");
+    assert_eq!(run_real_git(&repo_dir, &["rev-parse", "draft/raced"])?, parent_oid.as_str());
+    assert_eq!(fs::read_dir(&scratch_dir).map_err(|e| e.to_string())?.flatten().count(), 0);
+    assert_eq!(run_real_git(&repo_dir, &["rev-parse", "main"])?, fix_oid.as_str());
 
     drop(fs::remove_dir_all(&dir));
     Ok(())

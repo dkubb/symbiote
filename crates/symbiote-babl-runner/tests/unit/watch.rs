@@ -5931,3 +5931,46 @@ mod parse_dst_failure_records {
         );
     }
 }
+
+mod run_git_command_with_program {
+    use super::*;
+
+    #[test]
+    fn returns_stdout_on_success_and_fails_closed_on_invalid_program_io_or_nonzero()
+    -> Result<(), String> {
+        let clock = Arc::new(ManualClock::new());
+        let mut runner = ScriptedWatchRunner::new(Arc::clone(&clock));
+        let repo = WatchRepoPath::try_new("/tmp/repo".to_owned()).map_err(|e| e.to_string())?;
+        let timeout = CliTimeoutSecs::const_new::<5>();
+
+        runner.push_ok("ok-output\n");
+        let out = run_git_command_with_program(
+            &mut runner,
+            "git",
+            &repo,
+            vec!["status".to_owned()],
+            timeout,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(out, "ok-output\n");
+        assert_eq!(runner.calls[0].spec.args.as_slice(), ["-C", "/tmp/repo", "status"]);
+
+        let bad_prog = run_git_command_with_program(&mut runner, "", &repo, vec![], timeout)
+            .err()
+            .ok_or("empty program must fail")?;
+        assert!(matches!(bad_prog, RunnerError::InvalidConfig { .. }));
+
+        runner.push_step(ScriptedStep::TimedOut(timeout));
+        let io_err = run_git_command_with_program(&mut runner, "git", &repo, vec![], timeout)
+            .err()
+            .ok_or("runner error must fail")?;
+        assert!(matches!(io_err, RunnerError::Io { .. }));
+
+        runner.push_fail(128, "fatal: bad ref\n");
+        let nz_err = run_git_command_with_program(&mut runner, "git", &repo, vec![], timeout)
+            .err()
+            .ok_or("non-zero git exit must fail")?;
+        assert!(nz_err.to_string().contains("fatal: bad ref"));
+        Ok(())
+    }
+}

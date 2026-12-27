@@ -30,12 +30,13 @@ use symbiote_babl_runner::backtest::{
     BACKTEST_SHORT_DIGEST_HEX_LEN, BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN,
     BablFBacktestOptions, BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins,
     BurndownReport, ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE,
-    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchName, QueuePlanTaskDisposition,
-    RatifiedCandidateCheck, admit_and_encode_backtest_event, autofix_command_spec,
-    build_ast_grep_inline_pattern_rule, build_backtest_event_from_summary,
-    build_maintenance_footprint, candidate_short_digest_hex, clamp_finding_count,
-    classify_detector_outcome, classify_detector_run, classify_queue_plan_task_outcome,
-    dag_chart_add_command_spec, dag_chart_show_command_spec, decide_backtest_evaluation,
+    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchCommitAction, DraftBranchName,
+    DraftBranchRefAvailability, QueuePlanTaskDisposition, RatifiedCandidateCheck,
+    admit_and_encode_backtest_event, autofix_command_spec, build_ast_grep_inline_pattern_rule,
+    build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
+    clamp_finding_count, classify_detector_outcome, classify_detector_run,
+    classify_draft_branch_ref_check, classify_queue_plan_task_outcome, dag_chart_add_command_spec,
+    dag_chart_show_command_spec, decide_backtest_evaluation, decide_draft_branch_commit,
     default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_content,
     derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
@@ -625,18 +626,27 @@ proptest! {
                         PropRunner::env(0, "", ""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
-                        PropRunner::ok(""),
+                        PropRunner::fail(1, "", ""), // show-ref: available
+                        PropRunner::ok(""),          // detached worktree add
                         PropRunner::env(0, "", ""),
                         PropRunner::ok(porcelain),
                     ];
                     if has_changes {
-                        d_steps.push(PropRunner::ok(""));
-                        d_steps.push(PropRunner::ok(""));
+                        d_steps.push(PropRunner::ok("")); // add
+                        d_steps.push(PropRunner::ok("")); // commit
+                        d_steps.push(PropRunner::ok("")); // branch
                     }
                     d_steps.push(PropRunner::ok(""));
                     d_steps.push(PropRunner::ok(""));
                     let mut dr = PropRunner::new(d_steps);
-                    prop_assert!(execute_babl_f_backtest_with_ports(&d_opts, &mut dr, &clock, &temp_id).is_ok());
+                    let d_res = execute_babl_f_backtest_with_ports(&d_opts, &mut dr, &clock, &temp_id);
+                    prop_assert!(d_res.is_ok());
+                    if let Ok(d_out) = d_res {
+                        prop_assert_eq!(
+                            d_out.burndown.draft_branch.as_deref(),
+                            has_changes.then_some("draft/p")
+                        );
+                    }
 
                     // Protected branch fail-closed
                     let mut prot_opts = d_opts.clone();
@@ -646,12 +656,45 @@ proptest! {
 
                     // DraftBranch failure paths
                     let draft_tails: Vec<Vec<PropStep>> = vec![
-                        vec![PropRunner::fail(128, "", "add")],
-                        vec![PropRunner::ok(""), PropStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed("fix io".to_owned()))))],
-                        vec![PropRunner::ok(""), PropRunner::env(1, "", "fix")],
-                        vec![PropRunner::ok(""), PropRunner::env(0, "", ""), PropRunner::fail(1, "", "st")],
-                        vec![PropRunner::ok(""), PropRunner::env(0, "", ""), PropRunner::ok(" M x.rs\n"), PropRunner::fail(1, "", "add")],
-                        vec![PropRunner::ok(""), PropRunner::env(0, "", ""), PropRunner::ok(" M x.rs\n"), PropRunner::ok(""), PropRunner::fail(1, "", "cm")],
+                        vec![PropRunner::ok("")], // show-ref exit 0: already exists
+                        vec![PropRunner::fail(128, "", "show-ref")],
+                        vec![PropRunner::fail(1, "", ""), PropRunner::fail(128, "", "add")],
+                        vec![
+                            PropRunner::fail(1, "", ""),
+                            PropRunner::ok(""),
+                            PropStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed("fix io".to_owned())))),
+                        ],
+                        vec![PropRunner::fail(1, "", ""), PropRunner::ok(""), PropRunner::env(1, "", "fix")],
+                        vec![
+                            PropRunner::fail(1, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "", ""),
+                            PropRunner::fail(1, "", "st"),
+                        ],
+                        vec![
+                            PropRunner::fail(1, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "", ""),
+                            PropRunner::ok(" M x.rs\n"),
+                            PropRunner::fail(1, "", "add"),
+                        ],
+                        vec![
+                            PropRunner::fail(1, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "", ""),
+                            PropRunner::ok(" M x.rs\n"),
+                            PropRunner::ok(""),
+                            PropRunner::fail(1, "", "cm"),
+                        ],
+                        vec![
+                            PropRunner::fail(1, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "", ""),
+                            PropRunner::ok(" M x.rs\n"),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::fail(128, "", "br"),
+                        ],
                     ];
                     for tail in draft_tails {
                         let mut s = vec![
@@ -1380,6 +1423,7 @@ mod execute_babl_f_backtest_with_programs {
                         PropRunner::env(0, "", ""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
+                        PropRunner::fail(1, "", ""),
                         PropRunner::ok(""),
                         PropRunner::env(0, "", ""),
                         PropRunner::ok(""),
@@ -2511,6 +2555,22 @@ mod execute_draft_branch_burndown {
                         &programs,
                         &opts,
                         &rid,
+                        &dir,
+                        &target_dir,
+                        "main",
+                        &mut cleaned,
+                    )
+                    .is_err()
+                );
+                prop_assert_eq!(cleaned, 0);
+                prop_assert!(
+                    execute_draft_branch_burndown(
+                        &mut r_idle,
+                        &clock,
+                        &temp_id,
+                        &programs,
+                        &opts,
+                        &rid,
                         &huge,
                         &target_dir,
                         "draft/p",
@@ -2518,14 +2578,17 @@ mod execute_draft_branch_burndown {
                     )
                     .is_err()
                 );
+                prop_assert_eq!(cleaned, 0);
 
                 let porcelain = if has_changes { " M a.rs\n" } else { "" };
                 let mut steps = vec![
+                    PropRunner::fail(1, "", ""),
                     PropRunner::ok(""),
                     PropRunner::env(0, "fixed", ""),
                     PropRunner::ok(porcelain),
                 ];
                 if has_changes {
+                    steps.push(PropRunner::ok(""));
                     steps.push(PropRunner::ok(""));
                     steps.push(PropRunner::ok(""));
                 }
@@ -2551,31 +2614,76 @@ mod execute_draft_branch_burndown {
                     prop_assert_eq!(rep.mode, BurndownMode::DraftBranch);
                     prop_assert_eq!(rep.gate_status, BurndownGateStatus::Permitted);
                     prop_assert_eq!(rep.candidate_check, None);
+                    prop_assert_eq!(rep.autofix_tool, Some(AutofixToolKind::ClippyFix));
+                    prop_assert_eq!(rep.draft_branch.as_deref(), has_changes.then_some("draft/p"));
                     prop_assert_eq!(rep.changed_files.is_empty(), !has_changes);
                 }
 
+                for pre_err_steps in [
+                    vec![PropStep::Run(Err(ProcessError::IoFailed("git io".to_owned())))],
+                    vec![PropRunner::ok("")],
+                    vec![PropRunner::fail(128, "", "show-ref")],
+                    vec![PropStep::Run(Ok(ProcessOutput::new(ProcessExit::Signaled, "", "")))],
+                ] {
+                    let mut r_pre = PropRunner::new(pre_err_steps);
+                    let mut c = 0u32;
+                    prop_assert!(
+                        execute_draft_branch_burndown(
+                            &mut r_pre,
+                            &clock,
+                            &temp_id,
+                            &programs,
+                            &opts,
+                            &rid,
+                            &dir,
+                            &target_dir,
+                            "draft/e",
+                            &mut c,
+                        )
+                        .is_err()
+                    );
+                    prop_assert_eq!(c, 0);
+                }
+
                 for err_steps in [
-                    vec![PropRunner::fail(128, "", "wt")],
+                    vec![PropRunner::fail(1, "", ""), PropRunner::fail(128, "", "wt")],
                     vec![
+                        PropRunner::fail(1, "", ""),
                         PropRunner::ok(""),
                         PropStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed(
                             "io".to_owned(),
                         )))),
                     ],
-                    vec![PropRunner::ok(""), PropRunner::env(1, "", "fix")],
-                    vec![PropRunner::ok(""), PropRunner::env(0, "", ""), PropRunner::fail(1, "", "st")],
+                    vec![PropRunner::fail(1, "", ""), PropRunner::ok(""), PropRunner::env(1, "", "fix")],
                     vec![
+                        PropRunner::fail(1, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::fail(1, "", "st"),
+                    ],
+                    vec![
+                        PropRunner::fail(1, "", ""),
                         PropRunner::ok(""),
                         PropRunner::env(0, "", ""),
                         PropRunner::ok(" M a.rs\n"),
                         PropRunner::fail(1, "", "add"),
                     ],
                     vec![
+                        PropRunner::fail(1, "", ""),
                         PropRunner::ok(""),
                         PropRunner::env(0, "", ""),
                         PropRunner::ok(" M a.rs\n"),
                         PropRunner::ok(""),
                         PropRunner::fail(1, "", "cm"),
+                    ],
+                    vec![
+                        PropRunner::fail(1, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(" M a.rs\n"),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::fail(128, "", "br"),
                     ],
                 ] {
                     let mut r_err = PropRunner::new(err_steps);
@@ -3369,6 +3477,49 @@ mod existing_burndown_task_matches_json {
                     ));
                 }
             }
+        }
+    }
+}
+
+mod classify_draft_branch_ref_check {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn classifies_all_exits_matching_verus_spec(
+            exit_kind in 0u8..=3u8,
+            err_code in 2u8..=255u8,
+        ) {
+            let (exit, expected) = match exit_kind {
+                0 => (ProcessExit::Signaled, DraftBranchRefAvailability::CheckFailed),
+                1 => (ProcessExit::SUCCESS, DraftBranchRefAvailability::AlreadyExists),
+                2 => (ProcessExit::Exited(ExitCode::new(1)), DraftBranchRefAvailability::Available),
+                _ => (
+                    ProcessExit::Exited(ExitCode::new(err_code)),
+                    DraftBranchRefAvailability::CheckFailed,
+                ),
+            };
+            prop_assert_eq!(classify_draft_branch_ref_check(exit), expected);
+        }
+    }
+}
+
+mod decide_draft_branch_commit {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn matches_has_changes_flag(has_changes in any::<bool>()) {
+            let expected = if has_changes {
+                DraftBranchCommitAction::CommitAndCreateBranch
+            } else {
+                DraftBranchCommitAction::SkipNoChanges
+            };
+            prop_assert_eq!(decide_draft_branch_commit(has_changes), expected);
         }
     }
 }

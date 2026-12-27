@@ -26,7 +26,8 @@ use symbiote_babl::{
     BurndownMode, CandidateDetectorKind, CandidateSpec, CausalParents, ClaimStatus, FootprintBytes,
     FootprintLines, FootprintRuntimeMs, GitOid, LinkedTags, MaintenanceFootprint, ProposalPayload,
     ReproWitness, RuleId, SignalBody, SignalEvent, SignalLog, SignalSummary, WorkStratum,
-    build_backtest_signal_event, evaluate_burndown_gate, format_backtest_summary_text,
+    build_backtest_signal_event, classify_draft_branch_name, evaluate_burndown_gate,
+    format_backtest_summary_text,
 };
 use symbiote_event_log::EventId;
 use symbiote_kernel::sha256_hex;
@@ -41,7 +42,7 @@ use crate::review::SignalLogPath;
 use crate::types::{OutputFormat, PlanPath};
 use crate::watch::{
     CommonGitDir, WatchRepoPath, WatchScratchDir, resolve_common_git_dir,
-    run_git_command_with_program,
+    run_git_command_with_program, run_git_output_with_program,
 };
 
 /// Subdirectory name under the system temporary directory holding per-repository `sym babl-f backtest` scratch roots.
@@ -360,6 +361,118 @@ verin::verus! {
             pre == DetectorRunOutcome::DidNotRun || post == DetectorRunOutcome::DidNotRun,
         ensures
             spec_decide_backtest_evaluation(pre, post) is None,
+    {
+    }
+
+    /// Closed three-state result of verifying whether `refs/heads/<draft_branch>` exists
+    /// before starting a detached draft-branch burn-down worktree.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum DraftBranchRefAvailability {
+        /// Local branch ref does not exist yet and may be created after commit.
+        Available,
+        /// Local branch ref already exists and must never be overwritten or deleted.
+        AlreadyExists,
+        /// Git failed to verify branch availability (signal or exit code >= 2).
+        CheckFailed,
+    }
+
+    /// Closed two-state decision after sandboxed autofix succeeds in a detached worktree.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum DraftBranchCommitAction {
+        /// Autofix changed zero files: create no branch and report `draft_branch: None`.
+        SkipNoChanges,
+        /// Autofix changed one or more files: stage, commit, then create the branch at `HEAD`.
+        CommitAndCreateBranch,
+    }
+
+    /// Spec-level classification of `git show-ref --verify --quiet refs/heads/<branch>` exit status.
+    ///
+    /// - Exit `0` means the branch already exists ([`DraftBranchRefAvailability::AlreadyExists`]).
+    /// - Exit `1` means the branch does not exist yet ([`DraftBranchRefAvailability::Available`]).
+    /// - Any signal or exit code `>= 2` fails closed ([`DraftBranchRefAvailability::CheckFailed`]).
+    pub open spec fn spec_classify_draft_branch_ref_check(
+        exit: ProcessExit,
+    ) -> DraftBranchRefAvailability {
+        match exit {
+            ProcessExit::Signaled => DraftBranchRefAvailability::CheckFailed,
+            ProcessExit::Exited(code) => {
+                if code.spec_value() == 0 {
+                    DraftBranchRefAvailability::AlreadyExists
+                } else if code.spec_value() == 1 {
+                    DraftBranchRefAvailability::Available
+                } else {
+                    DraftBranchRefAvailability::CheckFailed
+                }
+            }
+        }
+    }
+
+    /// Classify the [`ProcessExit`] of `git show-ref --verify --quiet refs/heads/<branch>`
+    /// into [`DraftBranchRefAvailability`].
+    #[must_use]
+    pub const fn classify_draft_branch_ref_check(
+        exit: ProcessExit,
+    ) -> (out: DraftBranchRefAvailability)
+        ensures
+            out == spec_classify_draft_branch_ref_check(exit),
+            exit.spec_is_success() <==> (out == DraftBranchRefAvailability::AlreadyExists),
+            (out == DraftBranchRefAvailability::Available)
+                <==> (exit matches ProcessExit::Exited(c) && c.spec_value() == 1),
+            (exit == ProcessExit::Signaled) ==> (out == DraftBranchRefAvailability::CheckFailed),
+    {
+        match exit {
+            ProcessExit::Signaled => DraftBranchRefAvailability::CheckFailed,
+            ProcessExit::Exited(code) => {
+                if code.as_u8() == 0 {
+                    DraftBranchRefAvailability::AlreadyExists
+                } else if code.as_u8() == 1 {
+                    DraftBranchRefAvailability::Available
+                } else {
+                    DraftBranchRefAvailability::CheckFailed
+                }
+            }
+        }
+    }
+
+    /// Spec decision for whether a detached autofix run should commit and create a draft branch.
+    pub open spec fn spec_decide_draft_branch_commit(has_changes: bool) -> DraftBranchCommitAction {
+        if has_changes {
+            DraftBranchCommitAction::CommitAndCreateBranch
+        } else {
+            DraftBranchCommitAction::SkipNoChanges
+        }
+    }
+
+    /// Decide whether a completed detached autofix run should stage, commit, and create the
+    /// draft branch (`has_changes == true`) or skip branch creation (`has_changes == false`).
+    #[must_use]
+    pub const fn decide_draft_branch_commit(has_changes: bool) -> (out: DraftBranchCommitAction)
+        ensures
+            out == spec_decide_draft_branch_commit(has_changes),
+            has_changes <==> (out == DraftBranchCommitAction::CommitAndCreateBranch),
+            !has_changes <==> (out == DraftBranchCommitAction::SkipNoChanges),
+    {
+        if has_changes {
+            DraftBranchCommitAction::CommitAndCreateBranch
+        } else {
+            DraftBranchCommitAction::SkipNoChanges
+        }
+    }
+
+    /// Formal proof that a pre-existing branch (`exit == 0`), a signaled process, or any
+    /// Git error (`exit >= 2`) never classifies as [`DraftBranchRefAvailability::Available`].
+    pub(crate) proof fn lemma_existing_or_failed_ref_check_never_available(exit: ProcessExit)
+        requires
+            !(exit matches ProcessExit::Exited(c) && c.spec_value() == 1),
+        ensures
+            spec_classify_draft_branch_ref_check(exit) != DraftBranchRefAvailability::Available,
+    {
+    }
+
+    /// Formal proof that zero changed files never authorizes creating a draft branch.
+    pub(crate) proof fn lemma_no_changes_never_creates_draft_branch()
+        ensures
+            spec_decide_draft_branch_commit(false) == DraftBranchCommitAction::SkipNoChanges,
     {
     }
 }
@@ -2011,14 +2124,53 @@ fn execute_queue_plan_task_burndown(
     })
 }
 
-/// Execute sandboxed draft-branch autofix burn-down in an isolated worktree.
+fn verify_draft_branch_available(
+    runner: &mut dyn ProcessRunner,
+    repo_path: &WatchRepoPath,
+    branch_name: &str,
+    timeout: CliTimeoutSecs,
+) -> Result<(), RunnerError> {
+    let ref_name = format!("refs/heads/{branch_name}");
+    let output = run_git_output_with_program(
+        runner,
+        "git",
+        repo_path,
+        vec!["show-ref".to_owned(), "--verify".to_owned(), "--quiet".to_owned(), ref_name],
+        timeout,
+    )?;
+    match classify_draft_branch_ref_check(output.exit) {
+        DraftBranchRefAvailability::Available => Ok(()),
+        DraftBranchRefAvailability::AlreadyExists => Err(backtest_err(
+            "draft_branch",
+            format!(
+                "draft branch `{branch_name}` already exists; refusing to overwrite or delete an existing branch"
+            ),
+        )),
+        DraftBranchRefAvailability::CheckFailed => {
+            let stderr = output.stderr.trim_ascii();
+            Err(RunnerError::Io {
+                operation: "verify draft branch availability",
+                detail: format!("git show-ref exited with {}: {stderr}", output.exit),
+            })
+        }
+    }
+}
+
+/// Execute sandboxed draft-branch autofix burn-down in an isolated detached worktree.
+///
+/// Fails closed before starting autofix if `branch_name` is protected/invalid or already
+/// exists, creates the draft branch only after commit succeeds (without `-f`, so a
+/// pre-existing branch is never deleted or moved), leaves no branch behind when autofix
+/// changes zero files or any step fails, and always removes the detached scratch worktree.
 ///
 /// # Errors
 ///
-/// Returns [`RunnerError`] if worktree creation, autofix execution, or commit fails.
+/// Returns [`RunnerError`] if `branch_name` is unsafe or already exists, branch
+/// availability cannot be verified, worktree creation fails, autofix execution fails, or
+/// status, staging, commit, or branch creation fails.
 #[expect(
     clippy::too_many_arguments,
-    reason = "single internal helper pairing isolated draft branch worktree creation, autofix execution, and unconditional cleanup"
+    reason = "single internal helper pairing detached draft worktree creation, autofix execution, post-commit branch creation, and unconditional cleanup"
 )]
 pub fn execute_draft_branch_burndown(
     runner: &mut dyn ProcessRunner,
@@ -2032,11 +2184,19 @@ pub fn execute_draft_branch_burndown(
     branch_name: &str,
     cleaned_worktrees: &mut u32,
 ) -> Result<BurndownReport, RunnerError> {
+    if !classify_draft_branch_name(branch_name).is_safe_draft() {
+        return Err(backtest_err(
+            "draft_branch",
+            format!("draft branch `{branch_name}` is protected or invalid"),
+        ));
+    }
     let tool = opts.autofix_tool.unwrap_or_else(|| default_autofix_tool_for(opts.detector_kind));
     let short_oid = &opts.fix_commit.as_str()[..12];
     let suffix = format!("draft-{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
     let wt_path = scratch_dir.join(format!("{BACKTEST_WORKTREE_PREFIX}{suffix}"));
     let wt_dir = parse_backtest_working_dir(wt_path.to_string_lossy().into_owned())?;
+
+    verify_draft_branch_available(runner, &opts.repo_path, branch_name, opts.timeout_secs)?;
 
     let add_res = run_git_command_with_program(
         runner,
@@ -2045,8 +2205,7 @@ pub fn execute_draft_branch_burndown(
         vec![
             "worktree".to_owned(),
             "add".to_owned(),
-            "-b".to_owned(),
-            branch_name.to_owned(),
+            "--detach".to_owned(),
             wt_dir.as_str().to_owned(),
             opts.fix_commit.as_str().to_owned(),
         ],
@@ -2081,30 +2240,41 @@ pub fn execute_draft_branch_burndown(
             opts.timeout_secs,
         )?;
         let changed_files = parse_porcelain_changed_files(&porcelain);
-        if !changed_files.is_empty() {
-            drop(run_git_command_with_program(
-                runner,
-                "git",
-                &draft_repo,
-                vec!["add".to_owned(), "-A".to_owned()],
-                opts.timeout_secs,
-            )?);
-            let commit_msg =
-                format!("Refactor apply ratified {} autofix burn-down", rule_id.as_str());
-            drop(run_git_command_with_program(
-                runner,
-                "git",
-                &draft_repo,
-                vec!["commit".to_owned(), "-m".to_owned(), commit_msg],
-                opts.timeout_secs,
-            )?);
-        }
-        Ok(changed_files)
+        let draft_branch = match decide_draft_branch_commit(!changed_files.is_empty()) {
+            DraftBranchCommitAction::SkipNoChanges => None,
+            DraftBranchCommitAction::CommitAndCreateBranch => {
+                drop(run_git_command_with_program(
+                    runner,
+                    "git",
+                    &draft_repo,
+                    vec!["add".to_owned(), "-A".to_owned()],
+                    opts.timeout_secs,
+                )?);
+                let commit_msg =
+                    format!("Refactor apply ratified {} autofix burn-down", rule_id.as_str());
+                drop(run_git_command_with_program(
+                    runner,
+                    "git",
+                    &draft_repo,
+                    vec!["commit".to_owned(), "-m".to_owned(), commit_msg],
+                    opts.timeout_secs,
+                )?);
+                drop(run_git_command_with_program(
+                    runner,
+                    "git",
+                    &draft_repo,
+                    vec!["branch".to_owned(), branch_name.to_owned(), "HEAD".to_owned()],
+                    opts.timeout_secs,
+                )?);
+                Some(branch_name.to_owned())
+            }
+        };
+        Ok((draft_branch, changed_files))
     });
 
     remove_scratch_worktree(runner, &opts.repo_path, &wt_path, opts.timeout_secs);
     *cleaned_worktrees = cleaned_worktrees.saturating_add(1);
-    let changed_files = work_res?;
+    let (draft_branch, changed_files) = work_res?;
 
     Ok(BurndownReport {
         mode: BurndownMode::DraftBranch,
@@ -2113,7 +2283,7 @@ pub fn execute_draft_branch_burndown(
         autofix_tool: Some(tool),
         plan_file: None,
         queued_task_id: None,
-        draft_branch: Some(branch_name.to_owned()),
+        draft_branch,
         changed_files,
     })
 }

@@ -31,7 +31,7 @@ use vstd::prelude::{Seq, int, nat};
 use serde_json::json;
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProcessError,
-    ProcessFailure, ProcessRunner, ProgramName, SharedBuildCacheMode, WorkingDir,
+    ProcessFailure, ProcessOutput, ProcessRunner, ProgramName, SharedBuildCacheMode, WorkingDir,
 };
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, LinkedTags,
@@ -3529,6 +3529,23 @@ pub fn resolve_signal_log_path(
     resolve_default_signal_log_path(runner, repo_path, timeout)
 }
 
+pub(crate) fn run_git_output_with_program(
+    runner: &mut dyn ProcessRunner,
+    program: &str,
+    repo_path: &WatchRepoPath,
+    args: Vec<String>,
+    timeout: CliTimeoutSecs,
+) -> Result<ProcessOutput, RunnerError> {
+    let mut full_args = Vec::with_capacity(args.len() + 2);
+    full_args.push("-C".to_owned());
+    full_args.push(repo_path.as_str().to_owned());
+    full_args.extend(args);
+    let spec = build_watch_command_spec(program, full_args, None)?;
+    runner
+        .run_with_timeout(&spec, timeout)
+        .map_err(|err| RunnerError::Io { operation: "run git command", detail: err.to_string() })
+}
+
 /// Execute a Git command against `repo_path` with an explicit executable name via `runner`.
 ///
 /// # Errors
@@ -3541,14 +3558,7 @@ pub fn run_git_command_with_program(
     args: Vec<String>,
     timeout: CliTimeoutSecs,
 ) -> Result<String, RunnerError> {
-    let mut full_args = Vec::with_capacity(args.len() + 2);
-    full_args.push("-C".to_owned());
-    full_args.push(repo_path.as_str().to_owned());
-    full_args.extend(args);
-    let spec = build_watch_command_spec(program, full_args, None)?;
-    let output = runner
-        .run_with_timeout(&spec, timeout)
-        .map_err(|err| RunnerError::Io { operation: "run git command", detail: err.to_string() })?;
+    let output = run_git_output_with_program(runner, program, repo_path, args, timeout)?;
     if !output.exit.is_success() {
         let stderr = output.stderr.trim_ascii();
         return Err(RunnerError::Io {
