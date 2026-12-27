@@ -4,7 +4,7 @@
 //! the names, lines and settings that real repositories have.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use symbiote::{
     OutputFormat, PackManifestPath, ReviewOptions, ReviewSummary, RevisionRange,
@@ -17,7 +17,7 @@ use symbiote_adapter_cli::{
 use symbiote_babl::{SignalBody, WorkStratum};
 use symbiote_runtime::SystemClock;
 
-use super::{fresh_scenario_dir, write_foreign_pack};
+use super::{FOREIGN_PACK_YAML, fresh_scenario_dir, write_foreign_pack};
 
 /// A repository with one commit, and a pack for the review beside it.
 struct Repo {
@@ -176,4 +176,21 @@ fn change_with_many_tags_is_reviewed() {
     let told = repo.review();
     let is_found = told.as_ref().is_ok_and(|told| finds(told, "no-unsafe"));
     assert!(is_found, "a change with many tags has no review: {:?}", told.err());
+}
+
+/// Known flaw: `T-BUG-REVIEW-BLAMES-DELETED-PYTHON`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the change takes the last script away")]
+fn deleted_python_file_is_no_finding() {
+    let mut repo = Repo::new("python").expect("a repository");
+    let pack = FOREIGN_PACK_YAML.replace("  - id: no-unsafe\n", "  - id: no-python\n");
+    let manifest: &Path = &repo.dir.join(symbiote::PACK_MANIFEST_FILE_NAME);
+    fs::write(manifest, pack).expect("a pack");
+    repo.write("tool.py", "x = 1\n").expect("a script");
+    let added = repo.review().expect("a review");
+    assert!(finds(&added, "no-python"));
+    repo.git(&["tag", "-f", "base"]).expect("a new base");
+    fs::remove_file(repo.dir.join("repo/tool.py")).expect("a script");
+    let deleted = repo.review().expect("a review");
+    assert!(!finds(&deleted, "no-python"), "the change takes the last script away");
 }
