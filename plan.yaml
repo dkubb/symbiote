@@ -2616,3 +2616,36 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-VERIFY-SYN-PRIMITIVE-OBSESSION-RATCHET
+- id: T-BUG-UNSTARTED-SESSION-IS-A-DEAD-END
+  title: Let a session that never started be started again
+  description: 'Maturity: publishable. If the power fails before the first event is
+    stored and leaves a file in the state directory, sym status says not_started,
+    but no command goes on: run-plan refuses the directory (is not empty; use a new
+    or empty directory or pass --resume to recover), and run-plan --resume refuses
+    it too (cannot resume empty state directory with zero persisted events). The user
+    is sent in a circle and must take another directory or remove this one by hand;
+    an unattended worker that repeats its command stops for good. An empty directory
+    is fine, and no accepted work is lost. Repro: long_history::a_session_that_never_started_can_be_started
+    in apps/symbiote/tests/integration/app_dst/long_history.rs; remove its should_panic
+    with the fix, and the removal of the state directory in World::recover, so that
+    the app_long_history track uses the real way. Suggested fix: when run-plan meets
+    a directory that sym status calls not_started, start the session there. Decide
+    it under the writer lock, not in the read-only check before it (validate_fresh_state_readonly
+    in apps/symbiote/src/plan_runner.rs), because another process may write in between.
+    Prefer to reuse or overwrite the leftovers over removing them; if they must go,
+    remove only files that symbiote can show it wrote, because a wrong --state-dir
+    can name a directory with an artifacts folder of the user. Leftovers that the
+    track met: empty contexts.jsonl and event_log.jsonl, contexts.jsonl with content,
+    plan_bindings.json, a temporary file .plan_bindings.json.tmp-*, and artifacts.
+    In a trial that removed all of them the repro and 3000 seeds of an earlier version
+    of the track passed; one that removed only the three named files failed 1 of 7
+    seeds. The trial had none of the safety above. In it 22 of 827 leftovers had a
+    non-empty event_log.jsonl that status still called not_started (probably a torn
+    first line, not checked): decide if such a log may be replaced. Keep the boundary
+    of @APP-43: a missing event_log.jsonl beside plan_bindings.json, artifacts, provenance.jsonl
+    or a contexts.jsonl with content is damage, and must be refused without a change.
+    Update the step of @APP-43 that says that run-plan --resume refuses only if you
+    change it, and keep @APP-47. Pass cargo xtask ci, cargo xtask verus, cargo xtask
+    coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
