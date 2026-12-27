@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 use verin::ClosedSet;
 
-use super::{
+use symbiote_scheduler::{
     AdmissionCount, AvailableCapacity, BlockedCounts, Capacity, CreatedJobCount, CreatedQueueState,
     DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
 };

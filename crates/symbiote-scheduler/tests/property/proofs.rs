@@ -1,12 +1,11 @@
 use proptest::prelude::*;
 
-use super::{
-    classify_disposition, compare_tie_break, remaining_capacity, selected_batch_limit,
-    selected_count,
-};
-use crate::domain::{
+use symbiote_scheduler::{
     AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
-    DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
+    DispositionKind, EligibleQueueCounts, PlannedDisposition, ReadyWorkState, TieBreakKey,
+    UnmatchedTokenState, classify_disposition, compare_tie_break,
+    plan_disposition_action_with_eligible, remaining_capacity, selected_batch_limit,
+    selected_count,
 };
 
 mod remaining_capacity {
@@ -181,7 +180,6 @@ fn non_zero_created_job_count_strategy() -> impl Strategy<Value = usize> {
 }
 
 mod eligible_queue_counts {
-    use super::super::EligibleQueueCounts;
     use super::*;
 
     mod try_new {
@@ -280,9 +278,6 @@ mod eligible_queue_counts {
 }
 
 mod selected_disposition {
-    use super::super::{
-        EligibleQueueCounts, PlannedDisposition, plan_disposition_action_with_eligible,
-    };
     use super::*;
 
     mod batch_len {
@@ -372,9 +367,6 @@ mod selected_disposition {
 }
 
 mod plan_disposition_action_with_eligible {
-    use super::super::{
-        EligibleQueueCounts, PlannedDisposition, plan_disposition_action_with_eligible,
-    };
     use super::*;
 
     proptest! {

@@ -2,7 +2,7 @@ use core::str::FromStr;
 
 use verin::ClosedSet;
 
-use super::{
+use symbiote_scheduler::{
     AdmissionCount, AvailableCapacity, BlockedCounts, BlockedCountsError, Capacity,
     CreatedJobCount, CreatedQueueState, DispositionKind, ReadyWorkState, TieBreakKey,
     UnmatchedTokenState,
@@ -61,7 +61,7 @@ mod created_job_count {
 }
 
 mod available_capacity_remaining {
-    use super::super::{AdmissionCount, AvailableCapacity, Capacity};
+    use super::*;
 
     #[test]
     fn is_exact_at_every_boundary_and_never_wraps() {

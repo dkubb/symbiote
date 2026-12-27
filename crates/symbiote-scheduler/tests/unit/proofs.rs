@@ -1,10 +1,9 @@
-use super::{
-    classify_disposition, compare_tie_break, remaining_capacity, selected_batch_limit,
+use symbiote_scheduler::{
+    AdmissionCount, AvailableCapacity, BlockedCounts, Capacity, CreatedJobCount, CreatedQueueState,
+    DispositionKind, EligibleQueueCounts, PlannedDisposition, ReadyWorkState, SelectedDisposition,
+    TieBreakKey, UnmatchedTokenState, classify_disposition, compare_tie_break,
+    plan_disposition_action_with_eligible, remaining_capacity, selected_batch_limit,
     selected_count,
-};
-use crate::domain::{
-    AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
-    DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
 };
 
 mod remaining_capacity {
@@ -254,7 +253,6 @@ mod compare_tie_break {
 }
 
 mod eligible_queue_counts {
-    use super::super::EligibleQueueCounts;
     use super::*;
 
     mod try_new {
@@ -359,12 +357,7 @@ mod eligible_queue_counts {
 }
 
 mod selected_disposition {
-    use super::super::{
-        EligibleQueueCounts, PlannedDisposition, SelectedDisposition,
-        plan_disposition_action_with_eligible,
-    };
     use super::*;
-    use crate::BlockedCounts;
 
     mod batch_len {
         use super::*;
@@ -426,11 +419,7 @@ mod selected_disposition {
 }
 
 mod plan_disposition_action_with_eligible {
-    use super::super::{
-        EligibleQueueCounts, PlannedDisposition, plan_disposition_action_with_eligible,
-    };
     use super::*;
-    use crate::BlockedCounts;
 
     #[test]
     fn dispatches_all_four_dispositions_when_all_created_are_eligible() {

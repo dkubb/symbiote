@@ -9,15 +9,18 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, PlaceId, TransitionId};
 
-use super::test_support::{build_parallel_state, build_ready_work_state};
-use super::{
-    DiagnosisDisposition, MAX_SELECTED_BATCH, SelectedBatch, SelectedBatchError,
-    SessionDisposition, UnmatchedTokenBatch, UnmatchedTokenBatchError, plan_diagnosis,
-    plan_submissions, rank_created_jobs, verify_ranked_prefix,
+use symbiote_scheduler::{
+    AdmissionCount, BlockedCounts, CapabilityPriorityRanker, Capacity, CausalFifoRanker,
+    CreatedJobCount, DiagnosisDisposition, DispositionKind, MAX_SELECTED_BATCH, SchedulerPolicy,
+    SelectedBatch, SelectedBatchError, SessionDisposition, SessionPriorityRanker,
+    UnmatchedTokenBatch, UnmatchedTokenBatchError, plan_diagnosis, plan_session_submissions,
+    plan_submissions, rank_created_jobs, selected_count, verify_ranked_prefix,
 };
-use crate::domain::{AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind};
-use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, SchedulerPolicy};
-use crate::proofs::selected_count;
+
+#[path = "../common/plan_test_support.rs"]
+mod common_support;
+
+use common_support::{build_parallel_state, build_ready_work_state};
 
 mod selected_batch {
     use std::collections::BTreeSet;
@@ -524,8 +527,6 @@ mod plan_session_submissions {
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
     };
 
-    use crate::{SessionPriorityRanker, plan_session_submissions};
-
     use super::*;
 
     proptest! {
@@ -736,7 +737,7 @@ mod plan_session_submissions {
     }
 }
 
-mod plan_diagnosis_props {
+mod plan_diagnosis {
     use super::*;
 
     proptest! {

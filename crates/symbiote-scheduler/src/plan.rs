@@ -576,15 +576,3 @@ pub fn verify_ranked_prefix<R: Ranker>(
     let ranked = rank_created_jobs(&created, policy.ranker());
     ranked.starts_with(submitted_batch)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/plan_test_support.rs"]
-mod test_support;
-
-#[cfg(test)]
-#[path = "../tests/unit/plan.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/plan.rs"]
-mod proptests;

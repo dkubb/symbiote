@@ -6,16 +6,23 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, PlaceId, TransitionId};
 
-use super::test_support::{
-    apply_all, build_enlarged_created_state, build_parallel_state, build_ready_work_state,
-    guarded_with_sibling, single_atomic_workflow,
+use symbiote_scheduler::{
+    AdmissionCount, BlockedCounts, CapabilityPriorityRanker, Capacity, CausalFifoRanker,
+    CreatedJobCount, DiagnosisDisposition, DispositionKind, MAX_SELECTED_BATCH, Ranker,
+    SchedulerPolicy, SelectedBatch, SelectedBatchError, SessionDisposition, SessionPriorityRanker,
+    UnmatchedTokenBatch, UnmatchedTokenBatchError, plan_diagnosis, plan_session_submissions,
+    plan_submissions, rank_created_jobs, verify_ranked_prefix,
 };
-use super::{
-    MAX_SELECTED_BATCH, SelectedBatch, SelectedBatchError, SessionDisposition, UnmatchedTokenBatch,
-    UnmatchedTokenBatchError, plan_submissions, rank_created_jobs, verify_ranked_prefix,
+
+#[path = "../common/plan_test_support.rs"]
+mod common_support;
+#[path = "plan_test_support.rs"]
+mod unit_support;
+
+use common_support::{
+    apply_all, build_parallel_state, build_ready_work_state, single_atomic_workflow,
 };
-use crate::domain::{AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind};
-use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
+use unit_support::{build_enlarged_created_state, guarded_with_sibling};
 
 fn summary(job_id: u64, capability: u16, depth: u16) -> CreatedJobSummary {
     let job_res = JobId::try_from_u64(job_id);
@@ -720,8 +727,6 @@ mod verify_ranked_prefix {
 }
 
 mod plan_diagnosis {
-    use crate::{DiagnosisDisposition, plan_diagnosis};
-
     use super::*;
 
     #[test]
@@ -769,8 +774,6 @@ mod plan_session_submissions {
     use symbiote_petri::{
         GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
     };
-
-    use crate::{SessionPriorityRanker, plan_session_submissions};
 
     use super::*;
 

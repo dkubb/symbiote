@@ -90,11 +90,3 @@ impl<R> SchedulerPolicy<R> {
         &self.ranker
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/policy.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/policy.rs"]
-mod proptests;

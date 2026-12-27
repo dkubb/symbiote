@@ -2,8 +2,10 @@ use symbiote_event_log::CausalDepth;
 use symbiote_kernel::{CapabilityId, CreatedJobSummary, INITIAL_REVISION_ID, JobId, ROOT_SCOPE_ID};
 use symbiote_petri::TransitionId;
 
-use super::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
-use crate::domain::Capacity;
+use symbiote_scheduler::{
+    CapabilityPriorityRanker, Capacity, CausalFifoRanker, Ranker, SchedulerPolicy,
+    SessionPriorityRanker,
+};
 
 fn sample_summary(
     job_id: JobId,
@@ -125,8 +127,6 @@ mod scheduler_policy {
 
 mod session_priority_ranker {
     use symbiote_kernel::SessionId;
-
-    use crate::SessionPriorityRanker;
 
     use super::*;
 
