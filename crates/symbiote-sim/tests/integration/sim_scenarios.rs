@@ -38,6 +38,8 @@ mod kernel_fuzz;
 #[cfg(all(feature = "file-store", unix))]
 #[path = "sim_scenarios/log_creation.rs"]
 mod log_creation;
+#[path = "sim_scenarios/mixed_reports.rs"]
+mod mixed_reports;
 #[path = "sim_scenarios/noisy_reports.rs"]
 mod noisy_reports;
 #[cfg(feature = "file-store")]

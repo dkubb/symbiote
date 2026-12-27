@@ -22,10 +22,10 @@ use symbiote_petri::GuardTag;
 use symbiote_runtime::{
     CancelSignal, Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore,
     JobDeadlineTarget, JobReportCursor, JobReportSeq, MAX_STORED_REFUSALS_PER_JOB,
-    OrderedWorkerPort, ProducerProvenance, RefusalLimit, ReportDropCause, SequencedWorkerReport,
-    SessionBinding, SteeringGuidance, TickOutcome, WORKER_PRODUCER, WorkerError,
-    WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionContextSlot,
-    WorkerSessionError, verify_worker_session_binding,
+    OrderedWorkerPort, ProducerProvenance, RefusalLimit, ReportDropCause, ReportOrderError,
+    SequencedWorkerReport, SessionBinding, SteeringGuidance, TickOutcome, WORKER_PRODUCER,
+    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+    WorkerSessionContextSlot, WorkerSessionError, verify_worker_session_binding,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -48,11 +48,11 @@ pub(crate) struct NoisyReportReport {
     lost_acknowledgements: usize,
 }
 
-const fn fail(field: &'static str) -> SimError {
+pub(crate) const fn fail(field: &'static str) -> SimError {
     SimError::Oracle(OracleError::StateMismatch { field })
 }
 
-fn check(holds: bool, field: &'static str) -> Result<(), SimError> {
+pub(crate) fn check(holds: bool, field: &'static str) -> Result<(), SimError> {
     if holds { Ok(()) } else { Err(fail(field)) }
 }
 
@@ -163,7 +163,7 @@ impl WorkerPort<String> for Jobs {
 
 /// A worker that sends the reports in `plain` without numbers, and all others with them.
 #[derive(Debug, Clone)]
-struct Noisy {
+pub(crate) struct Noisy {
     numbered: OrderedWorkerPort<Jobs, String>,
     plain: VecDeque<WorkerReport<String>>,
     /// If the front of `plain` was given out and not settled yet.
@@ -171,7 +171,7 @@ struct Noisy {
 }
 
 impl Noisy {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let jobs = Jobs {
             session: WorkerSessionContextSlot::new(),
             owned: BTreeSet::new(),
@@ -180,7 +180,34 @@ impl Noisy {
         Self { numbered: OrderedWorkerPort::new(jobs), plain: VecDeque::new(), is_held: false }
     }
 
-    fn send(
+    /// Jobs that were dispatched, in order.
+    pub(crate) fn dispatched(&self) -> &[JobId] {
+        &self.numbered.inner().dispatched
+    }
+
+    /// Another worker that owns the same jobs and holds no reports yet.
+    pub(crate) fn successor(&self) -> Result<Self, SimError> {
+        let mut next = Self::new();
+        if let (Some(binding), Some(context)) =
+            (self.session_binding(), self.session_initial_context())
+        {
+            let bound = next.numbered.bind_session_with_context(binding, context);
+            check(bound.is_ok(), "noisy_successor_not_bound")?;
+        }
+        let jobs = self.numbered.inner();
+        next.numbered.inner_mut().owned.clone_from(&jobs.owned);
+        next.numbered.inner_mut().dispatched.clone_from(&jobs.dispatched);
+        Ok(next)
+    }
+
+    pub(crate) fn enqueue_numbered(
+        &mut self,
+        sent: SequencedWorkerReport<String>,
+    ) -> Result<(), ReportOrderError> {
+        self.numbered.enqueue_sequenced_report(sent)
+    }
+
+    pub(crate) fn send(
         &mut self,
         report: WorkerReport<String>,
         number: Option<JobReportSeq>,
@@ -189,7 +216,7 @@ impl Noisy {
             self.plain.push_back(report);
             return Ok(());
         };
-        let taken = self.numbered.enqueue_sequenced_report(SequencedWorkerReport { seq, report });
+        let taken = self.enqueue_numbered(SequencedWorkerReport { seq, report });
         check(taken.is_ok(), "noisy_number_not_taken")
     }
 }
@@ -303,7 +330,7 @@ impl WorkerPort<String> for Noisy {
     }
 }
 
-type NoisyCoordinator = Coordinator<
+pub(crate) type NoisyCoordinator = Coordinator<
     String,
     InMemoryEventLogStore,
     InMemoryPatternCatalog<CapabilityId, GuardTag>,
@@ -312,7 +339,7 @@ type NoisyCoordinator = Coordinator<
     CausalFifoRanker,
 >;
 
-const fn policy() -> SchedulerPolicy<CausalFifoRanker> {
+pub(crate) const fn policy() -> SchedulerPolicy<CausalFifoRanker> {
     SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker)
 }
 
@@ -474,7 +501,7 @@ impl World {
     }
 
     fn known(&self) -> Vec<JobId> {
-        self.coord.worker().numbered.inner().dispatched.clone()
+        self.coord.worker().dispatched().to_vec()
     }
 
     /// Give the worker the reports of a job that has just started.

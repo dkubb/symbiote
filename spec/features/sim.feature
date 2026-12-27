@@ -419,3 +419,14 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And an output or a confirmed stop comes only after the last member died and the leaf was removed
       And full containment is claimed only for a child that started inside its leaf
       And the stop of each run is confirmed in the end
+
+  Rule: Reports of one Job settle once and in order, whether their workers number them or not
+
+    @SIM-42 @DST
+    Scenario: Workers with and without report numbers take one Job over from each other
+      Given Jobs whose reports come first without numbers, then with numbers from 1, then without again, with each part possibly empty
+      When another worker takes over after a crash or a swap, sends its reports again, loses an acknowledgement, or gives a used number to another report
+      Then each report is settled exactly once and in order
+      And the store holds exactly the cursor after the last number of each Job, and none for a Job without numbers
+      And a second report with a used number is dropped with its number, and with whether the first one was recorded
+      But it is dropped without a word if the first one was refused, and the coordinator died or settled other reports after that

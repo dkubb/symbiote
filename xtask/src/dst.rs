@@ -80,6 +80,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "kernel_targeted_fuzz",
     "kernel_targeted_model",
     "log_creation",
+    "mixed_reports",
     "multi_session",
     "noisy_reports",
     "ordered_reports",
