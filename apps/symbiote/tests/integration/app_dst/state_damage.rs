@@ -455,3 +455,40 @@ fn resume_after_changed_answer() -> Result<(StatusDisposition, Resume), String> 
     }
     Err("no session stopped after the first answer".to_owned())
 }
+
+/// Known flaw: `T-BUG-RECONCILE-ACCEPTS-DAMAGED-ARTIFACTS`. Remove `should_panic` with the fix, and
+/// the exception for artifacts in [`run_app_state_damage_seed`].
+///
+/// Bound to `spec/features/app.feature` (`@APP-46`).
+#[test]
+#[should_panic(expected = "sym reconcile accepted a corrupt session")]
+fn a_reconcile_refuses_a_session_with_a_damaged_artifact() {
+    let result = reconcile_after_damaged_artifact();
+    assert!(result.is_ok(), "{result:?}");
+    let (reconciled, unchanged) = result.unwrap_or_default();
+    assert!(reconciled || unchanged, "a refused sym reconcile changed something");
+    assert!(!reconciled, "sym reconcile accepted a corrupt session");
+}
+
+/// Damage an artifact of a session with a job in doubt, and reconcile it. The result tells if the
+/// reconcile was accepted, and if it left the state directory as it was.
+fn reconcile_after_damaged_artifact() -> Result<(bool, bool), String> {
+    for crash_after in 1..=24 {
+        let scratch = ScratchDir::new("damaged-artifact")?;
+        let mut session = new_session(&scratch, build_seeded_plan(1, false))?;
+        drop(session.run(&Settings::new(), false, crash_after)?);
+        let image = image_of(&session.state_dir)?;
+        let artifact = image.keys().find(|path| kind_of(path) == Some(ARTIFACT));
+        let (StatusDisposition::InDoubt, Some(artifact)) = (session.status()?.0, artifact) else {
+            continue;
+        };
+        fs::write(artifact, "").map_err(|e| format!("damage: {e}"))?;
+        if session.status()?.0 != StatusDisposition::Corrupt {
+            continue;
+        }
+        let before = image_of(&session.state_dir)?;
+        let reconciled = reconcile(&session, &session.state_dir)?;
+        return Ok((reconciled, image_of(&session.state_dir)? == before));
+    }
+    Err("no session with a job in doubt has an artifact".to_owned())
+}
