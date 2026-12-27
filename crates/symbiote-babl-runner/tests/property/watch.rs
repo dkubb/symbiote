@@ -31,11 +31,12 @@ use symbiote_babl_runner::watch::{
     CommitBuildCache, CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
     DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading, DstCovReadingError, DstFailureScope,
-    GitRefName, MAX_CONSECUTIVE_HARNESS_FAILURES, MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR,
-    MAX_SIGNAL_SUMMARY_BYTES, MAX_WATCH_CYCLES, MAX_WATCH_PASS_OUTPUT_BYTES, MAX_WATCH_PASSES,
-    MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef, SafeGitRefError, SeedWindow,
-    SeedWindowError, SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME,
-    WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME,
+    GitRefName, LockedWatchScratchDir, MAX_CONSECUTIVE_HARNESS_FAILURES, MAX_PARSED_DST_FAILURES,
+    MAX_SEED_CURSOR, MAX_SIGNAL_SUMMARY_BYTES, MAX_WATCH_CYCLES, MAX_WATCH_PASS_OUTPUT_BYTES,
+    MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef,
+    SafeGitRefError, SeedWindow, SeedWindowError, SignalLogPath, SignalLogRecord,
+    WATCH_ARTIFACTS_DIR_NAME, WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID,
+    WATCH_SCRATCH_LOCK_FILE_NAME, WATCH_SCRATCH_ROOT_DIR_NAME, WATCH_SIGNAL_LOG_DIR_NAME,
     WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchBuildCacheAction,
     WatchCycleLimit, WatchDstSweepScope, WatchExplorationMode, WatchLogFormatVersion,
     WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind,
@@ -46,17 +47,18 @@ use symbiote_babl_runner::watch::{
     emit_signal_record_from_parts, encode_observation_record_json, encode_repro_witness_json,
     execute_watch_dyn_with_cargo, execute_watch_with_ports,
     extract_mutant_crate_name_with_fallback, format_bounded_pass_output, format_pass_summary,
-    has_dst_finished_window_receipt, load_signal_log, next_harness_failure_streak,
-    next_watch_event_id, parse_and_replay_signal_log, parse_common_git_dir, parse_dst_cov_reading,
-    parse_dst_failure_line, parse_dst_failure_records, parse_dst_failure_witnesses,
-    parse_dst_failure_witnesses_with_tag, parse_dst_finished_window_receipt_line,
-    parse_signal_event_params, parse_signal_log_path, parse_signal_summary,
-    parse_surviving_mutant_witness, parse_surviving_mutant_witness_with_fallback,
-    parse_watch_scratch_dir, parse_watch_working_dir, persist_pass_output_artifact,
-    persist_pass_output_artifact_with_io, plan_build_cache_action, plan_cycle_passes,
-    rehydrate_commit_states, resolve_common_git_dir, resolve_default_signal_log_path,
-    resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
-    write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
+    has_dst_finished_window_receipt, load_signal_log, map_watch_scratch_lock_error,
+    next_harness_failure_streak, next_watch_event_id, parse_and_replay_signal_log,
+    parse_common_git_dir, parse_dst_cov_reading, parse_dst_failure_line, parse_dst_failure_records,
+    parse_dst_failure_witnesses, parse_dst_failure_witnesses_with_tag,
+    parse_dst_finished_window_receipt_line, parse_signal_event_params, parse_signal_log_path,
+    parse_signal_summary, parse_surviving_mutant_witness,
+    parse_surviving_mutant_witness_with_fallback, parse_watch_scratch_dir, parse_watch_working_dir,
+    persist_pass_output_artifact, persist_pass_output_artifact_with_io, plan_build_cache_action,
+    plan_cycle_passes, rehydrate_commit_states, resolve_common_git_dir,
+    resolve_default_signal_log_path, resolve_signal_log_path, run_git_command_with_program,
+    watch_artifacts_dir, write_artifact_bytes, write_artifact_bytes_file, write_signal_line,
+    write_signal_line_file,
 };
 
 const OID_1: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -842,6 +844,7 @@ proptest! {
                 )
                 .ok();
                 opts.cycle_limit = WatchCycleLimit::Bounded(WatchMaxCycles::const_new::<4>());
+                runner.push_ok(&common_out);
                 runner.push_ok(&format!("{OID_1}\n"));
                 runner.push_wt_add();
                 runner.push_fail(1, "\x07");
@@ -1078,6 +1081,7 @@ proptest! {
                 let mut o_none = opts.clone();
                 o_none.scratch_dir = None;
                 let bad_temp = ManualTempIdPort::new(PathBuf::from("a\nb"), NonZeroU32::MIN);
+                runner.push_ok(".git\n");
                 prop_assert!(execute_watch_with_ports(&o_none, &mut runner, &clock, &bad_temp, &drain, &interrupt).is_err());
                 runner.push_ok("  \n");
                 prop_assert!(execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt).is_err());
@@ -2519,6 +2523,460 @@ mod execute_watch_with_ports {
                 let next: Vec<u64> = states.values().map(|state| state.next_seed).collect();
                 prop_assert_eq!(next, vec![25]);
             }
+        }
+    }
+}
+
+mod common_git_dir {
+    use super::*;
+
+    mod scratch_dir_key {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn yields_canonical_64_hex_and_distinguishes_repos(
+                suffix_a in "[a-z0-9]{1,12}",
+                suffix_b in "[a-z0-9]{1,12}",
+                case_id in 0u32..500,
+            ) {
+                let dir = prop_temp_dir("common-key", case_id);
+                let git_a = dir.join(format!("repo-a-{suffix_a}")).join(".git");
+                let sub_a = dir.join(format!("repo-a-{suffix_a}")).join("sub");
+                let git_b = dir.join(format!("repo-b-{suffix_b}")).join(".git");
+                drop(fs::create_dir_all(&git_a));
+                drop(fs::create_dir_all(&sub_a));
+                drop(fs::create_dir_all(&git_b));
+
+                if let (Ok(ca), Ok(ca_rel), Ok(cb), Ok(mock_a), Ok(mock_b)) = (
+                    CommonGitDir::try_new(git_a.to_string_lossy().into_owned()),
+                    CommonGitDir::try_new(sub_a.join("..").join(".git").to_string_lossy().into_owned()),
+                    CommonGitDir::try_new(git_b.to_string_lossy().into_owned()),
+                    CommonGitDir::try_new(format!("/nonexistent/a-{suffix_a}/.git")),
+                    CommonGitDir::try_new(format!("/nonexistent/b-{suffix_b}/.git")),
+                ) {
+                    let ka = ca.scratch_dir_key();
+                    let ka_rel = ca_rel.scratch_dir_key();
+                    prop_assert_eq!(ka.len(), 64);
+                    prop_assert!(ka.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+                    prop_assert_eq!(ka.as_str(), ka_rel.as_str());
+                    prop_assert_ne!(ka, cb.scratch_dir_key());
+                    prop_assert_eq!(mock_a.scratch_dir_key().len(), 64);
+                    prop_assert_ne!(mock_a.scratch_dir_key(), mock_b.scratch_dir_key());
+                }
+                drop(fs::remove_dir_all(&dir));
+            }
+        }
+    }
+
+    mod default_scratch_dir_under {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn derives_under_root_and_rejects_invalid_root(
+                root_name in "[a-z0-9_-]{1,16}",
+                repo_slug in "[a-z0-9]{1,12}",
+            ) {
+                if let Ok(common) = CommonGitDir::try_new(format!("/mock/{repo_slug}/.git")) {
+                    let key = common.scratch_dir_key();
+                    let derived = common.default_scratch_dir_under(Path::new("/tmp"), &root_name);
+                    prop_assert_eq!(
+                        derived.ok().map(|d| d.as_str().to_owned()),
+                        Some(format!("/tmp/{root_name}/{key}"))
+                    );
+                    prop_assert!(
+                        common.default_scratch_dir_under(Path::new("bad\nroot"), &root_name).is_err()
+                    );
+                }
+            }
+        }
+    }
+
+    mod default_watch_scratch_dir {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn derives_under_watch_root_and_rejects_invalid_root(
+                repo_slug in "[a-z0-9]{1,12}",
+            ) {
+                if let Ok(common) = CommonGitDir::try_new(format!("/mock/{repo_slug}/.git")) {
+                    let key = common.scratch_dir_key();
+                    let derived = common.default_watch_scratch_dir(Path::new("/tmp"));
+                    prop_assert_eq!(
+                        derived.ok().map(|d| d.as_str().to_owned()),
+                        Some(format!("/tmp/{WATCH_SCRATCH_ROOT_DIR_NAME}/{key}"))
+                    );
+                    prop_assert!(common.default_watch_scratch_dir(Path::new("bad\nroot")).is_err());
+                }
+            }
+        }
+    }
+}
+
+mod locked_watch_scratch_dir {
+    use super::*;
+
+    mod acquire {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn enforces_exclusive_lock_and_fs_error_paths(case_id in 0u32..500) {
+                let dir = prop_temp_dir("lock-acq", case_id);
+                let sc_path = dir.join("scratch");
+                if let Ok(sc) = WatchScratchDir::try_new(sc_path.to_string_lossy().into_owned()) {
+                    let first = LockedWatchScratchDir::acquire(sc.clone());
+                    prop_assert!(first.is_ok());
+                    if let Ok(held) = first {
+                        prop_assert_eq!(held.path(), sc_path.as_path());
+                        let second = LockedWatchScratchDir::acquire(sc.clone());
+                        let is_locked = matches!(
+                            second,
+                            Err(RunnerError::ScratchDirLocked { ref scratch_dir, .. }) if scratch_dir == sc.as_str()
+                        );
+                        prop_assert!(is_locked);
+                        if let Err(err) = second {
+                            prop_assert!(err.to_string().contains("already locked"));
+                        }
+                        drop(held);
+                    }
+                    let reacquired = LockedWatchScratchDir::acquire(sc);
+                    prop_assert!(reacquired.is_ok());
+                    drop(reacquired);
+                }
+
+                let blocker = dir.join("blk");
+                drop(fs::write(&blocker, "x"));
+                if let Ok(blk_sc) = WatchScratchDir::try_new(blocker.to_string_lossy().into_owned()) {
+                    let is_create_err = matches!(
+                        LockedWatchScratchDir::acquire(blk_sc),
+                        Err(RunnerError::Io { operation: "create watch scratch directory", .. })
+                    );
+                    prop_assert!(is_create_err);
+                }
+
+                let bad_lock = dir.join("bad-lock");
+                drop(fs::create_dir_all(bad_lock.join(WATCH_SCRATCH_LOCK_FILE_NAME)));
+                if let Ok(bl_sc) = WatchScratchDir::try_new(bad_lock.to_string_lossy().into_owned()) {
+                    let is_open_err = matches!(
+                        LockedWatchScratchDir::acquire(bl_sc),
+                        Err(RunnerError::Io { operation: "open watch scratch lock", .. })
+                    );
+                    prop_assert!(is_open_err);
+                }
+
+                drop(fs::remove_dir_all(&dir));
+            }
+        }
+    }
+
+    mod path {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn matches_acquired_directory(case_id in 0u32..500) {
+                let dir = prop_temp_dir("lock-path", case_id);
+                let sc_path = dir.join("s");
+                if let Ok(sc) = WatchScratchDir::try_new(sc_path.to_string_lossy().into_owned())
+                    && let Ok(locked) = LockedWatchScratchDir::acquire(sc)
+                {
+                    prop_assert_eq!(locked.path(), sc_path.as_path());
+                    drop(locked);
+                }
+                drop(fs::remove_dir_all(&dir));
+            }
+        }
+    }
+
+    mod cleanup_stale_worktrees {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn cleans_watch_prefixes_and_reports_read_dir_errors(
+                stale_count in 0u8..=2,
+                case_id in 0u32..500,
+            ) {
+                let dir = prop_temp_dir("lock-clean", case_id);
+                let sc_path = dir.join("s");
+                if let (Ok(sc), Ok(repo)) = (
+                    WatchScratchDir::try_new(sc_path.to_string_lossy().into_owned()),
+                    WatchRepoPath::try_new(".".to_owned()),
+                ) && let Ok(locked) = LockedWatchScratchDir::acquire(sc)
+                {
+                    let keep = sc_path.join("unrelated");
+                    drop(fs::create_dir_all(&keep));
+                    for idx in 0..stale_count {
+                        drop(fs::create_dir_all(
+                            sc_path.join(format!("{WATCH_WORKTREE_PREFIX}{idx}")),
+                        ));
+                        drop(fs::create_dir_all(
+                            sc_path.join(format!("{WATCH_TARGET_PREFIX}{idx}")),
+                        ));
+                    }
+                    let clock = Arc::new(ManualClock::new());
+                    let mut runner = PropWatchRunner::new(Arc::clone(&clock));
+                    for _ in 0..stale_count {
+                        runner.push_ok("");
+                    }
+                    if stale_count > 0 {
+                        runner.push_ok("");
+                    }
+                    let cleaned = locked.cleanup_stale_worktrees(
+                        &mut runner,
+                        &repo,
+                        CliTimeoutSecs::const_new::<5>(),
+                    );
+                    prop_assert_eq!(cleaned, u32::from(stale_count));
+                    prop_assert!(keep.is_dir());
+                    prop_assert!(sc_path.join(WATCH_SCRATCH_LOCK_FILE_NAME).is_file());
+
+                    drop(fs::remove_dir_all(&sc_path));
+                    let cleaned_missing = locked.cleanup_stale_worktrees(
+                        &mut runner,
+                        &repo,
+                        CliTimeoutSecs::const_new::<5>(),
+                    );
+                    prop_assert_eq!(cleaned_missing, 0);
+                    drop(locked);
+                }
+                drop(fs::remove_dir_all(&dir));
+            }
+        }
+    }
+
+    mod into_scratch_dir {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn releases_lock_and_preserves_dir(case_id in 0u32..500) {
+                let dir = prop_temp_dir("lock-into", case_id);
+                let sc_path = dir.join("s");
+                if let Ok(sc) = WatchScratchDir::try_new(sc_path.to_string_lossy().into_owned())
+                    && let Ok(locked) = LockedWatchScratchDir::acquire(sc.clone())
+                {
+                    let out = locked.into_scratch_dir();
+                    prop_assert_eq!(&out, &sc);
+                    let again = LockedWatchScratchDir::acquire(out);
+                    prop_assert!(again.is_ok());
+                    drop(again);
+                }
+                drop(fs::remove_dir_all(&dir));
+            }
+        }
+    }
+}
+
+mod execute_watch_dyn_with_cargo {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn covers_resolution_locking_hydration_and_cleanup_paths(
+            explicit_scratch in any::<bool>(),
+            explicit_log in any::<bool>(),
+            seed_other_producer in any::<bool>(),
+            case_id in 0u32..500,
+        ) {
+            let dir = prop_temp_dir("dyn-cargo", case_id);
+            let clock = Arc::new(ManualClock::new());
+            let drain = ManualDrainWait::new(Arc::clone(&clock));
+            let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+            let interrupt = AtomicBool::new(false);
+            let common_git = dir.join("common-git");
+            drop(fs::create_dir_all(&common_git));
+            let common_str = common_git.to_string_lossy().into_owned();
+
+            // Invalid cargo_bin
+            if let Some(opts) = build_opts(
+                None,
+                None,
+                WatchMaxPasses::const_new::<1>(),
+                WatchCycleLimit::Once,
+            ) {
+                let mut r_bad = PropWatchRunner::new(Arc::clone(&clock));
+                prop_assert!(
+                    execute_watch_dyn_with_cargo(
+                        &opts, &mut r_bad, &clock, &temp_id, &drain, &interrupt, ""
+                    )
+                    .is_err()
+                );
+                // Bad common git dir, bad temp dir, oversized common git dir
+                r_bad.push_ok("  \n");
+                prop_assert!(
+                    execute_watch_dyn_with_cargo(
+                        &opts, &mut r_bad, &clock, &temp_id, &drain, &interrupt, "cargo"
+                    )
+                    .is_err()
+                );
+                let bad_temp = ManualTempIdPort::new(PathBuf::from("bad\ntemp"), NonZeroU32::MIN);
+                r_bad.push_ok(".git\n");
+                prop_assert!(
+                    execute_watch_dyn_with_cargo(
+                        &opts, &mut r_bad, &clock, &bad_temp, &drain, &interrupt, "cargo"
+                    )
+                    .is_err()
+                );
+                if let Ok(long_repo) = WatchRepoPath::try_new("r".repeat(4080)) {
+                    let mut lo = opts;
+                    lo.repo_path = long_repo;
+                    r_bad.push_ok(&"g".repeat(12));
+                    prop_assert!(
+                        execute_watch_dyn_with_cargo(
+                            &lo, &mut r_bad, &clock, &temp_id, &drain, &interrupt, "cargo"
+                        )
+                        .is_err()
+                    );
+                }
+            }
+
+            let exp_sc = WatchScratchDir::try_new(dir.join("sc").to_string_lossy().into_owned()).ok();
+            let exp_log = SignalLogPath::try_new(dir.join("sig.jsonl").to_string_lossy().into_owned()).ok();
+
+            if let Some(opts) = build_opts(
+                if explicit_scratch { exp_sc.clone() } else { None },
+                if explicit_log { exp_log.clone() } else { None },
+                WatchMaxPasses::const_new::<1>(),
+                WatchCycleLimit::Once,
+            ) {
+                if let Some(ref lp) = exp_log
+                    && explicit_log
+                {
+                    let line = include_str!(
+                        "../../../../apps/symbiote/tests/fixtures/watch_signal_log_v2.jsonl"
+                    )
+                    .lines()
+                    .next()
+                    .unwrap_or("");
+                    let seeded = if seed_other_producer {
+                        line.replacen("\"producer\":7", "\"producer\":9", 1)
+                    } else {
+                        line.to_owned()
+                    };
+                    drop(fs::write(lp.as_str(), format!("{seeded}\n")));
+                }
+
+                let mut runner = PropWatchRunner::new(Arc::clone(&clock));
+                if !explicit_scratch || !explicit_log {
+                    runner.push_ok(&format!("{common_str}\n"));
+                }
+                runner.push_ok(&format!("{OID_1}\n"));
+                runner.push_wt_add();
+                runner.push_ok("");
+                runner.push_ok("");
+                runner.push_ok("");
+
+                let rep = execute_watch_dyn_with_cargo(
+                    &opts, &mut runner, &clock, &temp_id, &drain, &interrupt, "cargo",
+                );
+                prop_assert!(rep.is_ok());
+                if let Ok(report) = rep {
+                    prop_assert_eq!(report.stop_reason, WatchStopReason::CompletedOnce);
+                    prop_assert_eq!(report.signals_emitted, 1);
+                    prop_assert_eq!(report.cleaned_worktrees, 1);
+                    if explicit_log
+                        && let Some(ref lp) = exp_log
+                        && let Ok((replayed, _)) = load_signal_log(Path::new(lp.as_str()))
+                        && let Some(last) = replayed.last()
+                    {
+                        let expected_seq = if seed_other_producer { 1 } else { 2 };
+                        prop_assert_eq!(*last.event_id.producer(), WATCH_PRODUCER_ID);
+                        prop_assert_eq!(*last.event_id.seq(), expected_seq);
+                    }
+                }
+            }
+
+            // Lock contention, corrupt log, and loop error paths on (Some, Some).
+            if let Some(opts) = build_opts(
+                exp_sc.clone(),
+                exp_log.clone(),
+                WatchMaxPasses::const_new::<1>(),
+                WatchCycleLimit::Once,
+            ) {
+                if let Some(ref sc) = exp_sc
+                    && let Ok(held) = LockedWatchScratchDir::acquire(sc.clone())
+                {
+                    let mut r = PropWatchRunner::new(Arc::clone(&clock));
+                    let is_locked = matches!(
+                        execute_watch_dyn_with_cargo(
+                            &opts, &mut r, &clock, &temp_id, &drain, &interrupt, "cargo"
+                        ),
+                        Err(RunnerError::ScratchDirLocked { .. })
+                    );
+                    prop_assert!(is_locked);
+                    drop(held);
+                }
+                if let Some(ref lp) = exp_log {
+                    drop(fs::write(lp.as_str(), "{bad}\n"));
+                    let mut r = PropWatchRunner::new(Arc::clone(&clock));
+                    prop_assert!(
+                        execute_watch_dyn_with_cargo(
+                            &opts, &mut r, &clock, &temp_id, &drain, &interrupt, "cargo"
+                        )
+                        .is_err()
+                    );
+                    drop(fs::remove_file(lp.as_str()));
+                }
+                let mut r_loop_err = PropWatchRunner::new(Arc::clone(&clock));
+                r_loop_err.push_fail(128, "rev fail");
+                prop_assert!(
+                    execute_watch_dyn_with_cargo(
+                        &opts, &mut r_loop_err, &clock, &temp_id, &drain, &interrupt, "cargo"
+                    )
+                    .is_err()
+                );
+            }
+
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod map_watch_scratch_lock_error {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn classifies_would_block_vs_os_io_error(
+            dir in "/tmp/[a-z0-9_-]{1,16}",
+            msg in "[a-z0-9 _-]{1,16}",
+        ) {
+            let locked = map_watch_scratch_lock_error(&dir, fs::TryLockError::WouldBlock);
+            prop_assert_eq!(locked.clone(), RunnerError::ScratchDirLocked { scratch_dir: dir.clone() });
+            prop_assert!(locked.to_string().contains(&dir));
+
+            let io_err = map_watch_scratch_lock_error(
+                &dir,
+                fs::TryLockError::Error(io::Error::other(msg.clone())),
+            );
+            let is_io = matches!(
+                io_err,
+                RunnerError::Io { operation: "lock watch scratch directory", ref detail }
+                    if detail.contains(&msg)
+            );
+            prop_assert!(is_io);
         }
     }
 }

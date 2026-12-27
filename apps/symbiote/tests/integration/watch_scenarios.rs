@@ -1,5 +1,5 @@
 //! Lockstep Gherkin scenario integration tests for `spec/features/watch.feature`
-//! (`@WATCH-01`..`@WATCH-12`).
+//! (`@WATCH-01`..`@WATCH-13`).
 
 #![forbid(unsafe_code)]
 
@@ -14,13 +14,14 @@ use serde_json::Value;
 use symbiote::{
     CliCommand, CliParseError, DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES,
     DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, GitRefName,
-    MAX_CONSECUTIVE_HARNESS_FAILURES, OutputFormat, PollIntervalMs, SeedCount, SeedWindow,
-    SignalLogPath, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchCycleLimit,
-    WatchExplorationMode, WatchLogFormatVersion, WatchMaxCycles, WatchMaxPasses, WatchOptions,
-    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchProbeCadence,
-    WatchRepoPath, WatchReport, WatchScratchDir, WatchStopReason, WatchWindowBudgetMs,
-    execute_command_with_ports, execute_watch_with_ports, format_watch_report, load_signal_log,
-    parse_and_replay_signal_log, parse_cli_args, watch_artifacts_dir,
+    MAX_CONSECUTIVE_HARNESS_FAILURES, OutputFormat, PollIntervalMs, RunnerError, SeedCount,
+    SeedWindow, SignalLogPath, WATCH_SCRATCH_ROOT_DIR_NAME, WATCH_TARGET_PREFIX,
+    WATCH_WORKTREE_PREFIX, WatchCycleLimit, WatchExplorationMode, WatchLogFormatVersion,
+    WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind,
+    WatchPassOutcome, WatchPassRecord, WatchProbeCadence, WatchRepoPath, WatchReport,
+    WatchScratchDir, WatchStopReason, WatchWindowBudgetMs, execute_command_with_ports,
+    execute_watch_with_ports, format_watch_report, load_signal_log, parse_and_replay_signal_log,
+    parse_cli_args, watch_artifacts_dir,
 };
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
@@ -1445,6 +1446,7 @@ fn the_default_signal_log_is_durable() {
         let wt_report =
             execute_watch_with_ports(&wt_opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
                 .ok()?;
+        assert_eq!(wt_report.scratch_dir, main_report.scratch_dir);
         let main_canon = fs::canonicalize(&main_log_path).ok()?;
         assert_eq!(
             fs::canonicalize(wt_report.signal_log_path.as_str()).ok(),
@@ -1870,4 +1872,188 @@ fn sim_37_planted_defect_canary_surfaces_dst_seed_witness_across_tracks() {
     ] {
         assert_eq!(run_sim_37_canary_track(label, track, marker), Some(()));
     }
+}
+
+type FirstCargoHook = Box<dyn FnOnce(&Path)>;
+
+struct MidPassConcurrentWatchRunner {
+    inner: RealGitStubCargoRunner,
+    on_first_cargo: Option<FirstCargoHook>,
+}
+
+impl ProcessRunner for MidPassConcurrentWatchRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        self.inner.run(spec)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        if let Some(callback) = self.on_first_cargo.take()
+            && let Some(wd) = spec.working_dir.as_ref()
+        {
+            callback(Path::new(wd.as_str()));
+        }
+        self.inner.run_with_env_policy(spec, env_policy, timeout, budget_ms, cancelled)
+    }
+}
+
+struct Watch13ProbeOutcome {
+    other_repo_scratch: Option<WatchScratchDir>,
+    contention_err: Option<RunnerError>,
+    worktree_kept: bool,
+}
+
+fn make_watch_13_default_opts(repo: &Path, root: &Path) -> Option<WatchOptions> {
+    let mut opts = make_continuous_options(
+        repo,
+        root,
+        root,
+        WatchMaxCycles::const_new::<1>(),
+        None,
+        None,
+        None,
+    )?;
+    opts.scratch_dir = None;
+    opts.signal_log_path = None;
+    opts.max_passes = WatchMaxPasses::const_new::<1>();
+    opts.exploration_mode = WatchExplorationMode::SinglePass;
+    Some(opts)
+}
+
+fn verify_watch_13_post_exit_cleanup(
+    opts_wt_a: &WatchOptions,
+    expected_scratch: &WatchScratchDir,
+    clock: &Arc<ManualClock>,
+    temp_id: &ManualTempIdPort,
+    drain: &ManualDrainWait,
+) -> Option<()> {
+    let stale_wt =
+        Path::new(expected_scratch.as_str()).join(format!("{WATCH_WORKTREE_PREFIX}stale"));
+    let stale_tgt =
+        Path::new(expected_scratch.as_str()).join(format!("{WATCH_TARGET_PREFIX}stale"));
+    fs::create_dir_all(&stale_wt).ok()?;
+    fs::create_dir_all(&stale_tgt).ok()?;
+    let mut runner_after = RealGitStubCargoRunner::new(Arc::clone(clock));
+    let interrupt = AtomicBool::new(false);
+    let report_wt_a =
+        execute_watch_with_ports(opts_wt_a, &mut runner_after, clock, temp_id, drain, &interrupt)
+            .ok()?;
+    assert_eq!(report_wt_a.scratch_dir, *expected_scratch);
+    assert!(!stale_wt.exists());
+    assert!(!stale_tgt.exists());
+    assert_eq!(report_wt_a.cleaned_worktrees, 2);
+    Some(())
+}
+
+/// `@WATCH-13`: Distinct repositories receive separate default scratch directories
+/// keyed by canonical common Git directory, linked worktrees share their parent
+/// repository's default scratch directory, and a concurrent watcher targeting a
+/// locked scratch directory fails closed before removing any worktrees or targets.
+#[test]
+fn watch_13_per_repo_default_scratch_isolation_and_exclusive_lock_contention() {
+    let checked = (|| -> Option<()> {
+        let root = temp_test_dir("watch13");
+        let repo_a = root.join("repo-a");
+        let wt_a = root.join("repo-a-linked-wt");
+        let repo_b = root.join("repo-b");
+        let system_temp = root.join("system-temp");
+        drop(init_local_git_repo(&repo_a)?);
+        add_linked_worktree(&repo_a, &wt_a)?;
+        drop(init_local_git_repo(&repo_b)?);
+
+        let opts_a = make_watch_13_default_opts(&repo_a, &root)?;
+        let opts_wt_a = make_watch_13_default_opts(&wt_a, &root)?;
+        let opts_b = make_watch_13_default_opts(&repo_b, &root)?;
+
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id_a = ManualTempIdPort::new(system_temp.clone(), NonZeroU32::MIN);
+        let temp_id_b =
+            ManualTempIdPort::new(system_temp.clone(), NonZeroU32::MIN.saturating_add(1));
+        let temp_id_c =
+            ManualTempIdPort::new(system_temp.clone(), NonZeroU32::MIN.saturating_add(2));
+
+        let probe = Arc::new(std::sync::Mutex::new(Watch13ProbeOutcome {
+            other_repo_scratch: None,
+            contention_err: None,
+            worktree_kept: false,
+        }));
+        let probe_cb = Arc::clone(&probe);
+        let clock_cb = Arc::clone(&clock);
+        let opts_wt_a_cb = opts_wt_a.clone();
+        let mut runner_a = MidPassConcurrentWatchRunner {
+            inner: RealGitStubCargoRunner::new(Arc::clone(&clock)),
+            on_first_cargo: Some(Box::new(move |active_wt: &Path| {
+                let wait = ManualDrainWait::new(Arc::clone(&clock_cb));
+                let interrupt = AtomicBool::new(false);
+                let mut runner_b = RealGitStubCargoRunner::new(Arc::clone(&clock_cb));
+                let other_watch = execute_watch_with_ports(
+                    &opts_b,
+                    &mut runner_b,
+                    &clock_cb,
+                    &temp_id_b,
+                    &wait,
+                    &interrupt,
+                );
+                let mut runner_c = RealGitStubCargoRunner::new(Arc::clone(&clock_cb));
+                let err_c = execute_watch_with_ports(
+                    &opts_wt_a_cb,
+                    &mut runner_c,
+                    &clock_cb,
+                    &temp_id_c,
+                    &wait,
+                    &interrupt,
+                )
+                .err();
+                if let Ok(mut guard) = probe_cb.lock() {
+                    guard.other_repo_scratch = other_watch.ok().map(|r| r.scratch_dir);
+                    guard.contention_err = err_c;
+                    guard.worktree_kept = active_wt.is_dir();
+                }
+            })),
+        };
+
+        let interrupt = AtomicBool::new(false);
+        let report_a = execute_watch_with_ports(
+            &opts_a,
+            &mut runner_a,
+            &clock,
+            &temp_id_a,
+            &drain,
+            &interrupt,
+        )
+        .ok()?;
+
+        let expected_root = system_temp.join(WATCH_SCRATCH_ROOT_DIR_NAME);
+        assert!(Path::new(report_a.scratch_dir.as_str()).starts_with(&expected_root));
+        let outcome = probe.lock().ok()?;
+        let scratch_b = outcome.other_repo_scratch.clone()?;
+        assert!(Path::new(scratch_b.as_str()).starts_with(&expected_root));
+        assert_ne!(report_a.scratch_dir, scratch_b);
+        assert!(outcome.worktree_kept);
+        let err_c = outcome.contention_err.clone()?;
+        drop(outcome);
+        assert!(
+            matches!(err_c, RunnerError::ScratchDirLocked { ref scratch_dir } if scratch_dir == report_a.scratch_dir.as_str()),
+            "expected ScratchDirLocked for repo_a scratch dir, got {err_c:?}"
+        );
+
+        verify_watch_13_post_exit_cleanup(
+            &opts_wt_a,
+            &report_a.scratch_dir,
+            &clock,
+            &temp_id_a,
+            &drain,
+        )?;
+
+        drop(fs::remove_dir_all(&root));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }

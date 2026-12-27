@@ -19,4 +19,12 @@ pub enum RunnerError {
         /// Explanatory error detail.
         detail: String,
     },
+    /// Scratch directory is already exclusively locked by another active watcher.
+    #[error(
+        "scratch directory `{scratch_dir}` is already locked by another active sym watch process"
+    )]
+    ScratchDirLocked {
+        /// Path to the contended scratch directory.
+        scratch_dir: String,
+    },
 }

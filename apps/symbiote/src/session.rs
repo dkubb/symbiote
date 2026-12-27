@@ -598,6 +598,12 @@ impl From<symbiote_babl_runner::RunnerError> for AppError {
             symbiote_babl_runner::RunnerError::Io { operation, detail } => {
                 Self::Io { operation, detail }
             }
+            symbiote_babl_runner::RunnerError::ScratchDirLocked { scratch_dir } => Self::Io {
+                operation: "lock watch scratch directory",
+                detail: format!(
+                    "scratch directory `{scratch_dir}` is already locked by another active sym watch process"
+                ),
+            },
         }
     }
 }

@@ -111,3 +111,13 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       Then consecutive cycles on commit S execute inside the same detached worktree and isolated build cache directory with at most one active worktree and target directory on disk at any time
       And the first uncompleted sweep on a commit executes the full simulation suite while every sweep after the first completed window on that commit passes the seed-tracks-only option across cycles and restarts
       And commit change, preemption, harness retry exhaustion, mid-cycle error, and normal or interrupted exit each remove the active detached worktree and target directory deterministically
+
+  Rule: Default scratch directories isolate per repository under the common Git directory and hold an exclusive scratch lock for the full run
+
+    @WATCH-13
+    Scenario: Distinct repositories receive separate default scratch directories while concurrent watchers targeting the same scratch directory fail closed before cleanup
+      Given two distinct local Git repositories, a linked worktree of the first repository, and a shared system temporary directory
+      When sym watch evaluates commits without an explicit scratch directory across both repositories and a second watcher starts concurrently against the same scratch directory
+      Then the two distinct repositories resolve distinct per-repository default scratch directories under the system temporary directory so neither removes the active worktree of the other
+      And the linked worktree resolves the same default scratch directory as its parent repository
+      And a concurrent watcher targeting a locked scratch directory fails closed before removing any stale or active worktrees or build caches, while a later watcher after the active watcher exits or drops its lock acquires the lock and cleans stale leftovers

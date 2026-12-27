@@ -399,3 +399,59 @@ mod append_locked_file {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod exclusive_file_guard {
+    use symbiote_babl_runner::ExclusiveFileGuard;
+
+    use super::*;
+
+    mod try_lock {
+        use super::*;
+
+        #[test]
+        fn acquires_non_blocking_lock_and_returns_would_block_while_held() {
+            let n = TYPES_UNIT_TMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "symbiote-babl-runner-try-lock-unit-{}-{n}.lock",
+                std::process::id()
+            ));
+            let checked = (|| -> Option<()> {
+                let first = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path)
+                    .ok()?;
+                let guard = ExclusiveFileGuard::try_lock(first).ok()?;
+                assert!(guard.file().metadata().is_ok());
+
+                let second = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path)
+                    .ok()?;
+                assert!(matches!(
+                    ExclusiveFileGuard::try_lock(second),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                drop(guard);
+
+                let third = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path)
+                    .ok()?;
+                let reacquired = ExclusiveFileGuard::try_lock(third).ok()?;
+                drop(reacquired);
+                Some(())
+            })();
+            drop(fs::remove_file(&path));
+            assert_eq!(checked, Some(()));
+        }
+    }
+}

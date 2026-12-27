@@ -37,8 +37,12 @@ use crate::error::RunnerError;
 use crate::review::SignalLogPath;
 use crate::types::{OutputFormat, PlanPath};
 use crate::watch::{
-    WatchRepoPath, WatchScratchDir, resolve_signal_log_path, run_git_command_with_program,
+    CommonGitDir, WatchRepoPath, WatchScratchDir, resolve_common_git_dir,
+    run_git_command_with_program,
 };
+
+/// Subdirectory name under the system temporary directory holding per-repository `sym babl-f backtest` scratch roots.
+pub const BACKTEST_SCRATCH_ROOT_DIR_NAME: &str = "symbiote-backtest";
 
 /// Prefix for scratch detached and draft worktree directories created under `scratch_dir`.
 pub const BACKTEST_WORKTREE_PREFIX: &str = "symbiote-backtest-wt-";
@@ -632,11 +636,22 @@ fn create_dir_checked(path: &Path, operation: &'static str) -> Result<(), Runner
 
 fn resolve_backtest_scratch_dir(
     opts: &BablFBacktestOptions,
+    common_git_dir: Option<&CommonGitDir>,
+    runner: &mut dyn ProcessRunner,
     temp_id: &dyn TempIdPort,
 ) -> Result<PathBuf, RunnerError> {
-    let path = match &opts.scratch_dir {
-        Some(dir) => PathBuf::from(dir.as_str()),
-        None => temp_id.temp_dir().join("symbiote-backtest"),
+    let path = if let Some(dir) = &opts.scratch_dir {
+        PathBuf::from(dir.as_str())
+    } else {
+        let temp_dir = temp_id.temp_dir();
+        let derived = match common_git_dir {
+            Some(common) => {
+                common.default_scratch_dir_under(&temp_dir, BACKTEST_SCRATCH_ROOT_DIR_NAME)?
+            }
+            None => resolve_common_git_dir(runner, &opts.repo_path, opts.timeout_secs)?
+                .default_scratch_dir_under(&temp_dir, BACKTEST_SCRATCH_ROOT_DIR_NAME)?,
+        };
+        PathBuf::from(derived.as_str())
     };
     create_dir_checked(&path, "create backtest scratch directory")?;
     Ok(path)
@@ -1155,12 +1170,13 @@ pub fn execute_babl_f_backtest_with_programs(
     bins: BacktestRuntimeBins<'_>,
 ) -> Result<BablFBacktestOutput, RunnerError> {
     let programs = BacktestPrograms::try_new(bins)?;
-    let signal_log = resolve_signal_log_path(
-        opts.signal_log.as_ref(),
-        runner,
-        &opts.repo_path,
-        opts.timeout_secs,
-    )?;
+    let (common_git_dir, signal_log) = if let Some(explicit) = &opts.signal_log {
+        (None, explicit.clone())
+    } else {
+        let common = resolve_common_git_dir(runner, &opts.repo_path, opts.timeout_secs)?;
+        let log = common.default_signal_log_path()?;
+        (Some(common), log)
+    };
     let (mut log, mut heads) = load_or_empty_signal_log(&signal_log)?;
     let rule_id = match &opts.rule_id {
         Some(explicit) => explicit.clone(),
@@ -1177,7 +1193,7 @@ pub fn execute_babl_f_backtest_with_programs(
 
     let parent_commit =
         resolve_parent_commit_oid(runner, &opts.repo_path, &opts.fix_commit, opts.timeout_secs)?;
-    let scratch_dir = resolve_backtest_scratch_dir(opts, temp_id)?;
+    let scratch_dir = resolve_backtest_scratch_dir(opts, common_git_dir.as_ref(), runner, temp_id)?;
     let (target_path, target_dir) =
         prepare_isolated_target_dir(&scratch_dir, &opts.fix_commit, temp_id)?;
 
