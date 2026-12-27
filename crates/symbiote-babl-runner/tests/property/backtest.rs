@@ -30,18 +30,23 @@ use symbiote_babl_runner::backtest::{
     BACKTEST_SHORT_DIGEST_HEX_LEN, BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN,
     BablFBacktestOptions, BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins,
     BurndownReport, ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE,
-    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchName, RatifiedCandidateCheck,
-    admit_and_encode_backtest_event, autofix_command_spec, build_ast_grep_inline_pattern_rule,
-    build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
-    clamp_finding_count, classify_detector_outcome, classify_detector_run,
-    decide_backtest_evaluation, default_autofix_tool_for, derive_burndown_task_id,
-    derive_default_rule_id_with_content, derive_default_rule_id_with_prefix, detector_command_spec,
+    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchName, QueuePlanTaskDisposition,
+    RatifiedCandidateCheck, admit_and_encode_backtest_event, autofix_command_spec,
+    build_ast_grep_inline_pattern_rule, build_backtest_event_from_summary,
+    build_maintenance_footprint, candidate_short_digest_hex, clamp_finding_count,
+    classify_detector_outcome, classify_detector_run, classify_queue_plan_task_outcome,
+    dag_chart_add_command_spec, dag_chart_show_command_spec, decide_backtest_evaluation,
+    default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_content,
+    derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
     execute_babl_f_backtest_with_programs, execute_draft_branch_burndown,
+    existing_burndown_task_matches_json, format_burndown_task_description,
+    format_burndown_task_title, is_dag_chart_duplicate_task_stderr,
     measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
     parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
     parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
-    prepare_isolated_target_dir, read_candidate_rule_file_bytes, verify_ratified_rule_candidate,
+    prepare_isolated_target_dir, read_candidate_rule_file_bytes, resolve_backtest_plan_file,
+    verify_ratified_rule_candidate,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
@@ -68,11 +73,12 @@ enum PropStep {
 
 struct PropRunner {
     steps: VecDeque<PropStep>,
+    recorded: Vec<CommandSpec>,
 }
 
 impl PropRunner {
     fn new(steps: Vec<PropStep>) -> Self {
-        Self { steps: steps.into() }
+        Self { steps: steps.into(), recorded: Vec::new() }
     }
 
     fn ok(stdout: &str) -> PropStep {
@@ -106,7 +112,8 @@ impl PropRunner {
 }
 
 impl ProcessRunner for PropRunner {
-    fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        self.recorded.push(spec.clone());
         match self.steps.pop_front() {
             Some(PropStep::Run(res)) => res,
             _ => Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", "")),
@@ -1194,38 +1201,169 @@ mod execute_babl_f_backtest_with_programs {
                         PropRunner::ok(""),
                         PropRunner::ok("ok"),
                     ]);
-                    prop_assert!(
-                        execute_babl_f_backtest_with_programs(
-                            &q_opts,
-                            &mut qr,
+                    let expected_task_id = derive_burndown_task_id(&rat_rule);
+                    let dup_err = format!("Error: task already exists: {expected_task_id}\n");
+                    let q_out = execute_babl_f_backtest_with_programs(
+                        &q_opts,
+                        &mut qr,
+                        &clock,
+                        &temp_id,
+                        BacktestRuntimeBins::DEFAULT,
+                    );
+                    prop_assert!(q_out.is_ok());
+                    if let Ok(out) = q_out {
+                        let expected_plan = repo_dir.join(DEFAULT_BACKTEST_PLAN_FILE);
+                        let expected_plan_str = expected_plan.to_string_lossy().into_owned();
+                        prop_assert_eq!(
+                            out.burndown.plan_file.as_deref(),
+                            Some(expected_plan_str.as_str())
+                        );
+                        prop_assert_eq!(
+                            out.burndown.queued_task_id.as_deref(),
+                            Some(expected_task_id.as_str())
+                        );
+                        if let Some(last) = qr.recorded.last() {
+                            prop_assert_eq!(last.program.as_str(), "dag-chart");
+                            prop_assert_eq!(
+                                last.args.as_slice(),
+                                &[
+                                    "--file".to_owned(),
+                                    expected_plan_str,
+                                    "add".to_owned(),
+                                    "--title".to_owned(),
+                                    "Burn down ratified rule rule:unwrap".to_owned(),
+                                    "--description".to_owned(),
+                                    format!(
+                                        "Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit {FIX_OID}"
+                                    ),
+                                    expected_task_id.clone(),
+                                ]
+                            );
+                        }
+                    }
+
+                    // Idempotent re-run via dag-chart show when task already exists for same rule & candidate
+                    if let Ok(explicit_plan) = PlanPath::try_new("explicit/plan.yaml".to_owned()) {
+                        let mut reuse_opts = q_opts.clone();
+                        reuse_opts.plan_file = Some(explicit_plan);
+                        let show_ok_json = format!(
+                            r#"{{"id":"{expected_task_id}","title":"Burn down ratified rule rule:unwrap","description":"Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit {PARENT_OID}"}}"#
+                        );
+                        let mut qr_reuse = PropRunner::new(vec![
+                            PropRunner::ok(PARENT_OID),
+                            PropRunner::ok(""),
+                            PropRunner::clippy_hit(),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::fail(1, "", &dup_err),
+                            PropRunner::ok(&show_ok_json),
+                        ]);
+                        let reuse_res = execute_babl_f_backtest_with_programs(
+                            &reuse_opts,
+                            &mut qr_reuse,
                             &clock,
                             &temp_id,
-                            BacktestRuntimeBins::DEFAULT
-                        )
-                        .is_ok()
-                    );
-                    let mut qf = PropRunner::new(vec![
-                        PropRunner::ok(PARENT_OID),
-                        PropRunner::ok(""),
-                        PropRunner::clippy_hit(),
-                        PropRunner::ok(""),
-                        PropRunner::ok(""),
-                        PropRunner::ok(""),
-                        PropRunner::env(0, "", ""),
-                        PropRunner::ok(""),
-                        PropRunner::ok(""),
-                        PropRunner::fail(1, "", "qfail"),
-                    ]);
-                    prop_assert!(
-                        execute_babl_f_backtest_with_programs(
-                            &q_opts,
-                            &mut qf,
-                            &clock,
-                            &temp_id,
-                            BacktestRuntimeBins::DEFAULT
-                        )
-                        .is_err()
-                    );
+                            BacktestRuntimeBins::DEFAULT,
+                        );
+                        prop_assert!(reuse_res.is_ok());
+                        if let Ok(out) = reuse_res {
+                            prop_assert_eq!(
+                                out.burndown.plan_file.as_deref(),
+                                Some("explicit/plan.yaml")
+                            );
+                        }
+                        if let Some(last) = qr_reuse.recorded.last() {
+                            prop_assert_eq!(last.program.as_str(), "dag-chart");
+                            prop_assert_eq!(
+                                last.args.as_slice(),
+                                &[
+                                    "--file".to_owned(),
+                                    "explicit/plan.yaml".to_owned(),
+                                    "show".to_owned(),
+                                    expected_task_id.clone(),
+                                ]
+                            );
+                        }
+                    }
+
+                    // Oversized default plan path fails closed before git runs
+                    if let Ok(long_repo) = WatchRepoPath::try_new("r".repeat(4092)) {
+                        let mut lr_opts = q_opts.clone();
+                        lr_opts.repo_path = long_repo;
+                        let mut r_lr = PropRunner::new(Vec::new());
+                        prop_assert!(
+                            execute_babl_f_backtest_with_programs(
+                                &lr_opts,
+                                &mut r_lr,
+                                &clock,
+                                &temp_id,
+                                BacktestRuntimeBins::DEFAULT
+                            )
+                            .is_err()
+                        );
+                        prop_assert!(r_lr.recorded.is_empty());
+                    }
+
+                    // Queue failure paths never append observations to the signal log
+                    let log_before_qfail = fs::read_to_string(&rat_file).unwrap_or_default();
+                    let q_fail_tails: Vec<Vec<PropStep>> = vec![
+                        vec![PropStep::Run(Err(ProcessError::IoFailed("add io".to_owned())))],
+                        vec![PropRunner::fail(1, "", "qfail")],
+                        vec![
+                            PropRunner::fail(1, "", &dup_err),
+                            PropRunner::ok(&format!(
+                                r#"{{"id":"{expected_task_id}","title":"Different","description":"Different"}}"#
+                            )),
+                        ],
+                        vec![
+                            PropRunner::fail(1, "", &dup_err),
+                            PropRunner::fail(1, "", "show fail"),
+                        ],
+                        vec![
+                            PropRunner::fail(1, "", &dup_err),
+                            PropStep::Run(Err(ProcessError::IoFailed("show io".to_owned()))),
+                        ],
+                    ];
+                    for tail in q_fail_tails {
+                        let mut steps = vec![
+                            PropRunner::ok(PARENT_OID),
+                            PropRunner::ok(""),
+                            PropRunner::clippy_hit(),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                        ];
+                        let expected_dag_calls = tail.len();
+                        steps.extend(tail);
+                        let mut qf = PropRunner::new(steps);
+                        prop_assert!(
+                            execute_babl_f_backtest_with_programs(
+                                &q_opts,
+                                &mut qf,
+                                &clock,
+                                &temp_id,
+                                BacktestRuntimeBins::DEFAULT
+                            )
+                            .is_err()
+                        );
+                        let dag_calls = qf
+                            .recorded
+                            .iter()
+                            .filter(|cmd| cmd.program.as_str() == "dag-chart")
+                            .count();
+                        prop_assert_eq!(dag_calls, expected_dag_calls);
+                        prop_assert_eq!(
+                            fs::read_to_string(&rat_file).unwrap_or_default(),
+                            log_before_qfail.clone()
+                        );
+                    }
 
                     let mut d_opts = base.clone();
                     d_opts.signal_log = Some(rat_sig);
@@ -1258,6 +1396,7 @@ mod execute_babl_f_backtest_with_programs {
                         )
                         .is_ok()
                     );
+                    let log_before_dfail = fs::read_to_string(&rat_file).unwrap_or_default();
                     let mut df = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
@@ -1279,6 +1418,10 @@ mod execute_babl_f_backtest_with_programs {
                             BacktestRuntimeBins::DEFAULT
                         )
                         .is_err()
+                    );
+                    prop_assert_eq!(
+                        fs::read_to_string(&rat_file).unwrap_or_default(),
+                        log_before_dfail
                     );
                 }
 
@@ -2918,6 +3061,313 @@ mod classify_detector_run {
                 prop_assert_eq!(gf2.outcome, DetectorRunOutcome::Findings(NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN)));
                 let expected_gf2 = format!("test result: FAILED. 0 passed; {count} failed;");
                 prop_assert_eq!(gf2.witness.as_deref(), Some(expected_gf2.as_str()));
+            }
+        }
+    }
+}
+
+mod queue_plan_task_disposition {
+    use super::*;
+
+    mod is_success {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn agrees_with_success_variants(idx in 0usize..3) {
+                let members = [
+                    QueuePlanTaskDisposition::QueuedNew,
+                    QueuePlanTaskDisposition::ReusedExisting,
+                    QueuePlanTaskDisposition::Failed,
+                ];
+                let disp = members[idx];
+                prop_assert_eq!(
+                    disp.is_success(),
+                    matches!(
+                        disp,
+                        QueuePlanTaskDisposition::QueuedNew
+                            | QueuePlanTaskDisposition::ReusedExisting
+                    )
+                );
+            }
+        }
+    }
+}
+
+mod classify_queue_plan_task_outcome {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn satisfies_verus_decision_contract(
+            add_ok in any::<bool>(),
+            dup in any::<bool>(),
+            matched in any::<bool>(),
+        ) {
+            let out = classify_queue_plan_task_outcome(add_ok, dup, matched);
+            if add_ok {
+                prop_assert_eq!(out, QueuePlanTaskDisposition::QueuedNew);
+            } else if dup && matched {
+                prop_assert_eq!(out, QueuePlanTaskDisposition::ReusedExisting);
+            } else {
+                prop_assert_eq!(out, QueuePlanTaskDisposition::Failed);
+            }
+            prop_assert_eq!(out.is_success(), add_ok || (dup && matched));
+        }
+    }
+}
+
+mod resolve_backtest_plan_file {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn resolves_default_under_repo_preserves_explicit_and_rejects_overflow(
+            repo_seg in "[a-z0-9_-]{1,16}",
+            explicit_seg in "[a-z0-9_-]{1,16}",
+            use_explicit in any::<bool>(),
+        ) {
+            let repo_raw = format!("/tmp/{repo_seg}");
+            if let Ok(repo) = WatchRepoPath::try_new(repo_raw.clone()) {
+                if use_explicit {
+                    if let Ok(explicit) = PlanPath::try_new(format!("{explicit_seg}/plan.yaml")) {
+                        let resolved = resolve_backtest_plan_file(&repo, Some(&explicit));
+                        prop_assert_eq!(resolved.ok(), Some(explicit));
+                    }
+                } else {
+                    let resolved = resolve_backtest_plan_file(&repo, None);
+                    prop_assert_eq!(
+                        resolved.ok().map(|p| p.as_str().to_owned()),
+                        Some(format!("{repo_raw}/{DEFAULT_BACKTEST_PLAN_FILE}"))
+                    );
+                }
+            }
+            if let Ok(huge) = WatchRepoPath::try_new("r".repeat(4092)) {
+                prop_assert!(resolve_backtest_plan_file(&huge, None).is_err());
+            }
+        }
+    }
+}
+
+mod format_burndown_task_title {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn prefixes_rule_id_deterministically(seg in "[a-z0-9_-]{1,20}") {
+            if let Ok(rule) = RuleId::try_new(format!("rule:{seg}")) {
+                prop_assert_eq!(
+                    format_burndown_task_title(&rule),
+                    format!("Burn down ratified rule rule:{seg}")
+                );
+            }
+        }
+    }
+}
+
+mod format_burndown_task_description {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn embeds_kind_candidate_and_fix_oid(
+            kind_idx in 0usize..4,
+            cand_seg in "[a-z0-9_:-]{1,20}",
+            use_sha256 in any::<bool>(),
+        ) {
+            let kind = CandidateDetectorKind::members()[kind_idx];
+            let oid_raw = if use_sha256 { "a".repeat(64) } else { FIX_OID.to_owned() };
+            if let (Ok(cand), Ok(oid)) = (CandidateSpec::try_new(cand_seg), GitOid::try_new(oid_raw)) {
+                let desc = format_burndown_task_description(kind, &cand, &oid);
+                prop_assert_eq!(
+                    desc,
+                    format!(
+                        "Apply ratified {} candidate `{}` from fix commit {}",
+                        kind.as_str(),
+                        cand.as_str(),
+                        oid.as_str()
+                    )
+                );
+            }
+        }
+    }
+}
+
+mod dag_chart_add_command_spec {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn places_file_before_add_and_id_last(
+            plan_seg in "[a-z0-9_-]{1,12}",
+            id_seg in "[A-Z0-9-]{1,12}",
+        ) {
+            if let (Ok(programs), Ok(plan)) = (
+                BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT),
+                PlanPath::try_new(format!("/repo/{plan_seg}/plan.yaml")),
+            ) {
+                let spec = dag_chart_add_command_spec(
+                    &programs,
+                    &plan,
+                    &id_seg,
+                    "Burn down ratified rule r",
+                    "Apply ratified clippy_config candidate `c` from fix commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                );
+                prop_assert_eq!(spec.program.as_str(), "dag-chart");
+                prop_assert!(spec.working_dir.is_none());
+                prop_assert_eq!(
+                    spec.args.as_slice(),
+                    &[
+                        "--file".to_owned(),
+                        plan.as_str().to_owned(),
+                        "add".to_owned(),
+                        "--title".to_owned(),
+                        "Burn down ratified rule r".to_owned(),
+                        "--description".to_owned(),
+                        "Apply ratified clippy_config candidate `c` from fix commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                        id_seg,
+                    ]
+                );
+            }
+        }
+    }
+}
+
+mod dag_chart_show_command_spec {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn places_file_before_show_and_id_last(
+            plan_seg in "[a-z0-9_-]{1,12}",
+            id_seg in "[A-Z0-9-]{1,12}",
+        ) {
+            if let (Ok(programs), Ok(plan)) = (
+                BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT),
+                PlanPath::try_new(format!("/repo/{plan_seg}/plan.yaml")),
+            ) {
+                let spec = dag_chart_show_command_spec(&programs, &plan, &id_seg);
+                prop_assert_eq!(spec.program.as_str(), "dag-chart");
+                prop_assert!(spec.working_dir.is_none());
+                prop_assert_eq!(
+                    spec.args.as_slice(),
+                    &[
+                        "--file".to_owned(),
+                        plan.as_str().to_owned(),
+                        "show".to_owned(),
+                        id_seg,
+                    ]
+                );
+            }
+        }
+    }
+}
+
+mod is_dag_chart_duplicate_task_stderr {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn detects_exact_duplicate_lines_and_rejects_suffixes(
+            id_seg in "[A-Z0-9]{1,12}",
+            with_error_prefix in any::<bool>(),
+        ) {
+            let task_id = format!("T-BURNDOWN-{id_seg}");
+            let stderr = if with_error_prefix {
+                format!("Error: task already exists: {task_id}\n")
+            } else {
+                format!("  task already exists: {task_id}  \n")
+            };
+            prop_assert!(is_dag_chart_duplicate_task_stderr(&stderr, &task_id));
+            let extra_stderr = format!("Error: task already exists: {task_id}-EXTRA\n");
+            prop_assert!(!is_dag_chart_duplicate_task_stderr(&extra_stderr, &task_id));
+            prop_assert!(!is_dag_chart_duplicate_task_stderr("Error: unrecognized subcommand", &task_id));
+        }
+    }
+}
+
+mod existing_burndown_task_matches_json {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn matches_exact_rule_and_candidate_across_valid_oids_and_rejects_mismatches(
+            kind_idx in 0usize..4,
+            rule_seg in "[a-z0-9_-]{1,16}",
+            cand_seg in "[a-z0-9_:` -]{1,20}",
+            use_sha256 in any::<bool>(),
+        ) {
+            let kind = CandidateDetectorKind::members()[kind_idx];
+            let other_kind = CandidateDetectorKind::members()[(kind_idx + 1) % 4];
+            let oid_raw = if use_sha256 { "b".repeat(64) } else { PARENT_OID.to_owned() };
+            let cand_trimmed = cand_seg.trim();
+            if !cand_trimmed.is_empty()
+                && let (Ok(rule), Ok(cand), Ok(other_cand), Ok(oid)) = (
+                    RuleId::try_new(format!("rule:{rule_seg}")),
+                    CandidateSpec::try_new(cand_trimmed.to_owned()),
+                    CandidateSpec::try_new(format!("{cand_trimmed}-other")),
+                    GitOid::try_new(oid_raw),
+                )
+            {
+                let task_id = derive_burndown_task_id(&rule);
+                let title = format_burndown_task_title(&rule);
+                let desc = format_burndown_task_description(kind, &cand, &oid);
+                let good_json = serde_json::json!({
+                    "id": task_id,
+                    "title": title,
+                    "description": desc,
+                    "status": "pending",
+                })
+                .to_string();
+                prop_assert!(existing_burndown_task_matches_json(
+                    &good_json, &task_id, &rule, kind, &cand
+                ));
+
+                // Mismatches fail closed
+                let malformed_json = "{invalid";
+                prop_assert!(!existing_burndown_task_matches_json(
+                    malformed_json, &task_id, &rule, kind, &cand
+                ));
+                prop_assert!(!existing_burndown_task_matches_json(
+                    &good_json, "T-WRONG", &rule, kind, &cand
+                ));
+                prop_assert!(!existing_burndown_task_matches_json(
+                    &good_json, &task_id, &rule, other_kind, &cand
+                ));
+                prop_assert!(!existing_burndown_task_matches_json(
+                    &good_json, &task_id, &rule, kind, &other_cand
+                ));
+
+                for bad_json in [
+                    serde_json::json!({"id": task_id, "description": desc}).to_string(),
+                    serde_json::json!({"id": task_id, "title": "other", "description": desc}).to_string(),
+                    serde_json::json!({"id": task_id, "title": title}).to_string(),
+                    serde_json::json!({"id": task_id, "title": title, "description": "no-sep"}).to_string(),
+                    serde_json::json!({"id": task_id, "title": title, "description": format!("Apply ratified {} candidate `{}` from fix commit not-an-oid", kind.as_str(), cand.as_str())}).to_string(),
+                    serde_json::json!({"id": task_id, "title": title, "description": format!("Apply ratified {} candidate `{}` from fix commit {}", kind.as_str(), cand.as_str(), oid.as_str().to_ascii_uppercase())}).to_string(),
+                ] {
+                    prop_assert!(!existing_burndown_task_matches_json(
+                        &bad_json, &task_id, &rule, kind, &cand
+                    ));
+                }
             }
         }
     }

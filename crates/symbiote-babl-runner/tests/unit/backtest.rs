@@ -29,18 +29,23 @@ use symbiote_babl_runner::backtest::{
     BACKTEST_SHORT_DIGEST_HEX_LEN, BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN,
     BablFBacktestOptions, BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins,
     BurndownReport, ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE,
-    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchName, RatifiedCandidateCheck,
-    admit_and_encode_backtest_event, autofix_command_spec, build_ast_grep_inline_pattern_rule,
-    build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
-    clamp_finding_count, classify_detector_outcome, classify_detector_run,
-    decide_backtest_evaluation, default_autofix_tool_for, derive_burndown_task_id,
-    derive_default_rule_id_with_content, derive_default_rule_id_with_prefix, detector_command_spec,
+    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchName, QueuePlanTaskDisposition,
+    RatifiedCandidateCheck, admit_and_encode_backtest_event, autofix_command_spec,
+    build_ast_grep_inline_pattern_rule, build_backtest_event_from_summary,
+    build_maintenance_footprint, candidate_short_digest_hex, clamp_finding_count,
+    classify_detector_outcome, classify_detector_run, classify_queue_plan_task_outcome,
+    dag_chart_add_command_spec, dag_chart_show_command_spec, decide_backtest_evaluation,
+    default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_content,
+    derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
     execute_babl_f_backtest_with_programs, execute_draft_branch_burndown,
+    existing_burndown_task_matches_json, format_burndown_task_description,
+    format_burndown_task_title, is_dag_chart_duplicate_task_stderr,
     measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
     parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
     parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
-    prepare_isolated_target_dir, read_candidate_rule_file_bytes, verify_ratified_rule_candidate,
+    prepare_isolated_target_dir, read_candidate_rule_file_bytes, resolve_backtest_plan_file,
+    verify_ratified_rule_candidate,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
@@ -1351,6 +1356,29 @@ mod execute_babl_f_backtest_with_programs {
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(q_out.burndown.gate_status, BurndownGateStatus::Permitted);
+        let expected_default_plan = dir.join(DEFAULT_BACKTEST_PLAN_FILE);
+        let expected_task_id = derive_burndown_task_id(&q_out.rule_id);
+        assert_eq!(
+            q_out.burndown.plan_file.as_deref(),
+            Some(expected_default_plan.to_string_lossy().as_ref())
+        );
+        let last_cmd = qr.recorded.last().ok_or("missing dag-chart command")?;
+        assert_eq!(last_cmd.program.as_str(), "dag-chart");
+        assert_eq!(
+            last_cmd.args.as_slice(),
+            &[
+                "--file".to_owned(),
+                expected_default_plan.to_string_lossy().into_owned(),
+                "add".to_owned(),
+                "--title".to_owned(),
+                "Burn down ratified rule rule:unwrap".to_owned(),
+                "--description".to_owned(),
+                format!(
+                    "Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit {FIX_OID}"
+                ),
+                expected_task_id,
+            ]
+        );
 
         let mut d_opts = q_opts.clone();
         d_opts.burndown_mode = BurndownMode::DraftBranch;
@@ -1387,6 +1415,63 @@ mod execute_babl_f_backtest_with_programs {
     }
 
     #[test]
+    fn covers_idempotent_queue_reuse_and_explicit_plan_path() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-reuse");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(38).ok_or("nz")?);
+        let rat_log = dir.join("rat.jsonl");
+        write_ratified_log(&rat_log, "rule:unwrap")?;
+        let rule = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let task_id = derive_burndown_task_id(&rule);
+        let mut reuse_opts = base_opts(&dir)?;
+        reuse_opts.signal_log = Some(
+            SignalLogPath::try_new(rat_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        reuse_opts.rule_id = Some(rule);
+        reuse_opts.burndown_mode = BurndownMode::QueuePlanTask;
+        reuse_opts.plan_file =
+            Some(PlanPath::try_new("custom/plan.yaml".to_owned()).map_err(|e| e.to_string())?);
+        let show_ok_json = format!(
+            r#"{{"id":"{task_id}","title":"Burn down ratified rule rule:unwrap","description":"Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit {PARENT_OID}","status":"pending"}}"#
+        );
+        let log_before_reuse = fs::read_to_string(&rat_log).map_err(|e| e.to_string())?;
+        let mut qr_reuse = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::clippy_hit(),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::err_out(1, "", &format!("Error: task already exists: {task_id}\n")),
+            ScriptedRunner::ok_out(&show_ok_json),
+        ]);
+        let reuse_out = execute_babl_f_backtest_with_programs(
+            &reuse_opts,
+            &mut qr_reuse,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(reuse_out.burndown.plan_file.as_deref(), Some("custom/plan.yaml"));
+        assert_eq!(reuse_out.burndown.queued_task_id.as_deref(), Some(task_id.as_str()));
+        let log_after_reuse = fs::read_to_string(&rat_log).map_err(|e| e.to_string())?;
+        assert!(log_after_reuse.len() > log_before_reuse.len());
+        let show_cmd = qr_reuse.recorded.last().ok_or("missing show command")?;
+        assert_eq!(show_cmd.program.as_str(), "dag-chart");
+        assert_eq!(
+            show_cmd.args.as_slice(),
+            &["--file".to_owned(), "custom/plan.yaml".to_owned(), "show".to_owned(), task_id]
+        );
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
     fn covers_burndown_error_paths() -> Result<(), String> {
         let dir = fresh_dir("rti-exec-programs-burndown-err");
         let clock = ManualClock::new();
@@ -1406,28 +1491,24 @@ mod execute_babl_f_backtest_with_programs {
         d_opts.draft_branch =
             Some(DraftBranchName::try_new("draft/ok".to_owned()).map_err(|e| e.to_string())?);
 
-        let mut queue_fail_runner = ScriptedRunner::new(vec![
-            ScriptedRunner::ok_out(PARENT_OID),
-            ScriptedRunner::ok_out(""),
-            ScriptedRunner::clippy_hit(),
-            ScriptedRunner::ok_out(""),
-            ScriptedRunner::ok_out(""),
-            ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(0, "", ""),
-            ScriptedRunner::ok_out(""),
-            ScriptedRunner::ok_out(""),
-            ScriptedRunner::err_out(1, "", "qfail"),
-        ]);
+        let log_before = fs::read_to_string(&rat_log).map_err(|e| e.to_string())?;
+
+        // Oversized default plan path fails closed before invoking git.
+        let mut long_repo_q = q_opts.clone();
+        long_repo_q.repo_path =
+            WatchRepoPath::try_new("r".repeat(4092)).map_err(|e| e.to_string())?;
+        let mut idle_runner = ScriptedRunner::new(Vec::new());
         assert!(
             execute_babl_f_backtest_with_programs(
-                &q_opts,
-                &mut queue_fail_runner,
+                &long_repo_q,
+                &mut idle_runner,
                 &clock,
                 &temp_id,
                 BacktestRuntimeBins::DEFAULT
             )
             .is_err()
         );
+        assert_eq!(idle_runner.recorded.len(), 0);
 
         let mut draft_fail_runner = ScriptedRunner::new(vec![
             ScriptedRunner::ok_out(PARENT_OID),
@@ -1451,6 +1532,82 @@ mod execute_babl_f_backtest_with_programs {
             )
             .is_err()
         );
+        assert_eq!(fs::read_to_string(&rat_log).map_err(|e| e.to_string())?, log_before);
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn covers_queue_plan_task_error_paths_without_polluting_log() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-queue-err");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(39).ok_or("nz")?);
+        let rat_log = dir.join("rat.jsonl");
+        write_ratified_log(&rat_log, "rule:unwrap")?;
+        let rule = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let task_id = derive_burndown_task_id(&rule);
+        let dup_err = format!("Error: task already exists: {task_id}\n");
+        let mut q_opts = base_opts(&dir)?;
+        q_opts.signal_log = Some(
+            SignalLogPath::try_new(rat_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        q_opts.rule_id = Some(rule);
+        q_opts.burndown_mode = BurndownMode::QueuePlanTask;
+        let log_before = fs::read_to_string(&rat_log).map_err(|e| e.to_string())?;
+
+        // Queue failures: add I/O error, non-duplicate add exit, duplicate + show mismatch,
+        // duplicate + show non-zero exit, and duplicate + show I/O error.
+        let queue_fail_tails: Vec<Vec<ScriptStep>> = vec![
+            vec![ScriptStep::Run(Err(ProcessError::IoFailed("add io".to_owned())))],
+            vec![ScriptedRunner::err_out(1, "", "qfail")],
+            vec![
+                ScriptedRunner::err_out(1, "", &dup_err),
+                ScriptedRunner::ok_out(&format!(
+                    r#"{{"id":"{task_id}","title":"Other task","description":"Other"}}"#
+                )),
+            ],
+            vec![
+                ScriptedRunner::err_out(1, "", &dup_err),
+                ScriptedRunner::err_out(1, "", "show failed"),
+            ],
+            vec![
+                ScriptedRunner::err_out(1, "", &dup_err),
+                ScriptStep::Run(Err(ProcessError::IoFailed("show io".to_owned()))),
+            ],
+        ];
+        for tail in queue_fail_tails {
+            let mut steps = vec![
+                ScriptedRunner::ok_out(PARENT_OID),
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::clippy_hit(),
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::env_out(0, "", ""),
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::ok_out(""),
+            ];
+            let tail_len = tail.len();
+            steps.extend(tail);
+            let mut queue_fail_runner = ScriptedRunner::new(steps);
+            let err = execute_babl_f_backtest_with_programs(
+                &q_opts,
+                &mut queue_fail_runner,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT,
+            );
+            assert!(err.is_err());
+            let dag_calls = queue_fail_runner
+                .recorded
+                .iter()
+                .filter(|cmd| cmd.program.as_str() == "dag-chart")
+                .count();
+            assert_eq!(dag_calls, tail_len);
+            assert_eq!(fs::read_to_string(&rat_log).map_err(|e| e.to_string())?, log_before);
+        }
 
         drop(fs::remove_dir_all(&dir));
         Ok(())
@@ -3858,6 +4015,291 @@ mod classify_detector_run {
             g_fail_summary_only.witness.as_deref(),
             Some("test result: FAILED. 0 passed; 1 failed;")
         );
+        Ok(())
+    }
+}
+
+mod queue_plan_task_disposition {
+    use super::*;
+
+    mod is_success {
+        use super::*;
+
+        #[test]
+        fn permits_new_and_reused_and_rejects_failed() {
+            assert!(QueuePlanTaskDisposition::QueuedNew.is_success());
+            assert!(QueuePlanTaskDisposition::ReusedExisting.is_success());
+            assert!(!QueuePlanTaskDisposition::Failed.is_success());
+        }
+    }
+}
+
+mod classify_queue_plan_task_outcome {
+    use super::*;
+
+    #[test]
+    fn covers_full_truth_table() {
+        for add_ok in [false, true] {
+            for dup in [false, true] {
+                for matched in [false, true] {
+                    let out = classify_queue_plan_task_outcome(add_ok, dup, matched);
+                    if add_ok {
+                        assert_eq!(out, QueuePlanTaskDisposition::QueuedNew);
+                        assert!(out.is_success());
+                    } else if dup && matched {
+                        assert_eq!(out, QueuePlanTaskDisposition::ReusedExisting);
+                        assert!(out.is_success());
+                    } else {
+                        assert_eq!(out, QueuePlanTaskDisposition::Failed);
+                        assert!(!out.is_success());
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod resolve_backtest_plan_file {
+    use super::*;
+
+    #[test]
+    fn resolves_default_under_repo_preserves_explicit_and_rejects_overflow() -> Result<(), String> {
+        let repo =
+            WatchRepoPath::try_new("/tmp/target-repo".to_owned()).map_err(|e| e.to_string())?;
+        let resolved_default =
+            resolve_backtest_plan_file(&repo, None).map_err(|e| e.to_string())?;
+        assert_eq!(resolved_default.as_str(), "/tmp/target-repo/plan.yaml");
+
+        let explicit_rel =
+            PlanPath::try_new("custom/plan.yaml".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolve_backtest_plan_file(&repo, Some(&explicit_rel)).map_err(|e| e.to_string())?,
+            explicit_rel
+        );
+
+        let explicit_abs =
+            PlanPath::try_new("/other/plan.yaml".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolve_backtest_plan_file(&repo, Some(&explicit_abs)).map_err(|e| e.to_string())?,
+            explicit_abs
+        );
+
+        let huge_repo = WatchRepoPath::try_new("r".repeat(4092)).map_err(|e| e.to_string())?;
+        assert!(resolve_backtest_plan_file(&huge_repo, None).is_err());
+        Ok(())
+    }
+}
+
+mod format_burndown_task_title {
+    use super::*;
+
+    #[test]
+    fn formats_canonical_title() -> Result<(), String> {
+        let rule = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(format_burndown_task_title(&rule), "Burn down ratified rule rule:unwrap");
+        Ok(())
+    }
+}
+
+mod format_burndown_task_description {
+    use super::*;
+
+    #[test]
+    fn formats_canonical_description() -> Result<(), String> {
+        let candidate =
+            CandidateSpec::try_new("clippy::unwrap_used".to_owned()).map_err(|e| e.to_string())?;
+        let fix = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+        assert_eq!(
+            format_burndown_task_description(CandidateDetectorKind::ClippyConfig, &candidate, &fix),
+            format!(
+                "Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit {FIX_OID}"
+            )
+        );
+        Ok(())
+    }
+}
+
+mod dag_chart_add_command_spec {
+    use super::*;
+
+    #[test]
+    fn builds_canonical_file_before_add_argv() -> Result<(), String> {
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let plan = PlanPath::try_new("/repo/plan.yaml".to_owned()).map_err(|e| e.to_string())?;
+        let spec = dag_chart_add_command_spec(
+            &programs,
+            &plan,
+            "T-BURNDOWN-RULE-UNWRAP",
+            "Burn down ratified rule rule:unwrap",
+            "Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        assert_eq!(spec.program.as_str(), "dag-chart");
+        assert!(spec.working_dir.is_none());
+        assert_eq!(
+            spec.args.as_slice(),
+            &[
+                "--file".to_owned(),
+                "/repo/plan.yaml".to_owned(),
+                "add".to_owned(),
+                "--title".to_owned(),
+                "Burn down ratified rule rule:unwrap".to_owned(),
+                "--description".to_owned(),
+                "Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                "T-BURNDOWN-RULE-UNWRAP".to_owned(),
+            ]
+        );
+        Ok(())
+    }
+}
+
+mod dag_chart_show_command_spec {
+    use super::*;
+
+    #[test]
+    fn builds_canonical_file_before_show_argv() -> Result<(), String> {
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let plan = PlanPath::try_new("/repo/plan.yaml".to_owned()).map_err(|e| e.to_string())?;
+        let spec = dag_chart_show_command_spec(&programs, &plan, "T-BURNDOWN-RULE-UNWRAP");
+        assert_eq!(spec.program.as_str(), "dag-chart");
+        assert!(spec.working_dir.is_none());
+        assert_eq!(
+            spec.args.as_slice(),
+            &[
+                "--file".to_owned(),
+                "/repo/plan.yaml".to_owned(),
+                "show".to_owned(),
+                "T-BURNDOWN-RULE-UNWRAP".to_owned(),
+            ]
+        );
+        Ok(())
+    }
+}
+
+mod is_dag_chart_duplicate_task_stderr {
+    use super::*;
+
+    #[test]
+    fn matches_exact_task_id_and_rejects_prefixes_or_other_errors() {
+        assert!(is_dag_chart_duplicate_task_stderr(
+            "Error: task already exists: T-BURNDOWN-RULE-UNWRAP\n",
+            "T-BURNDOWN-RULE-UNWRAP"
+        ));
+        assert!(is_dag_chart_duplicate_task_stderr(
+            "notice\n  task already exists: T-BURNDOWN-RULE-UNWRAP  \n",
+            "T-BURNDOWN-RULE-UNWRAP"
+        ));
+        assert!(!is_dag_chart_duplicate_task_stderr(
+            "Error: task already exists: T-BURNDOWN-RULE-UNWRAP-2\n",
+            "T-BURNDOWN-RULE-UNWRAP"
+        ));
+        assert!(!is_dag_chart_duplicate_task_stderr(
+            "Error: unrecognized subcommand 'task'\n",
+            "T-BURNDOWN-RULE-UNWRAP"
+        ));
+        assert!(!is_dag_chart_duplicate_task_stderr("", "T-BURNDOWN-RULE-UNWRAP"));
+    }
+}
+
+mod existing_burndown_task_matches_json {
+    use super::*;
+
+    #[test]
+    fn matches_same_rule_and_candidate_across_commits_and_rejects_mismatches() -> Result<(), String>
+    {
+        let rule = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let candidate =
+            CandidateSpec::try_new("clippy::unwrap_used".to_owned()).map_err(|e| e.to_string())?;
+        let fix = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+        let sha256_fix = GitOid::try_new("0".repeat(64)).map_err(|e| e.to_string())?;
+        let title = format_burndown_task_title(&rule);
+        let desc =
+            format_burndown_task_description(CandidateDetectorKind::ClippyConfig, &candidate, &fix);
+        let desc_256 = format_burndown_task_description(
+            CandidateDetectorKind::ClippyConfig,
+            &candidate,
+            &sha256_fix,
+        );
+
+        let exact_json = serde_json::json!({
+            "id": "T-BURNDOWN-RULE-UNWRAP",
+            "title": title,
+            "description": desc,
+            "status": "pending",
+        })
+        .to_string();
+        assert!(existing_burndown_task_matches_json(
+            &exact_json,
+            "T-BURNDOWN-RULE-UNWRAP",
+            &rule,
+            CandidateDetectorKind::ClippyConfig,
+            &candidate,
+        ));
+
+        let sha256_json = serde_json::json!({
+            "id": "T-BURNDOWN-RULE-UNWRAP",
+            "title": title,
+            "description": desc_256,
+        })
+        .to_string();
+        assert!(existing_burndown_task_matches_json(
+            &sha256_json,
+            "T-BURNDOWN-RULE-UNWRAP",
+            &rule,
+            CandidateDetectorKind::ClippyConfig,
+            &candidate,
+        ));
+
+        // Candidate containing backticks and the separator phrase stays unambiguous.
+        let tricky_cand = CandidateSpec::try_new("`x` from fix commit zzz".to_owned())
+            .map_err(|e| e.to_string())?;
+        let tricky_desc = format_burndown_task_description(
+            CandidateDetectorKind::AstGrepRule,
+            &tricky_cand,
+            &fix,
+        );
+        let tricky_json = serde_json::json!({
+            "id": "T-BURNDOWN-RULE-UNWRAP",
+            "title": title,
+            "description": tricky_desc,
+        })
+        .to_string();
+        assert!(existing_burndown_task_matches_json(
+            &tricky_json,
+            "T-BURNDOWN-RULE-UNWRAP",
+            &rule,
+            CandidateDetectorKind::AstGrepRule,
+            &tricky_cand,
+        ));
+
+        // Reject invalid JSON, mismatched id, missing/wrong title, missing/malformed description,
+        // wrong detector kind, wrong candidate, non-canonical uppercase/whitespace OID, bad OID.
+        let bad_cases = vec![
+            "{not json".to_owned(),
+            serde_json::json!({"id": "T-OTHER", "title": title, "description": desc}).to_string(),
+            serde_json::json!({"id": "T-BURNDOWN-RULE-UNWRAP", "description": desc}).to_string(),
+            serde_json::json!({"id": "T-BURNDOWN-RULE-UNWRAP", "title": "Burn down ratified rule rule:other", "description": desc}).to_string(),
+            serde_json::json!({"id": "T-BURNDOWN-RULE-UNWRAP", "title": title}).to_string(),
+            serde_json::json!({"id": "T-BURNDOWN-RULE-UNWRAP", "title": title, "description": "no separator"}).to_string(),
+            serde_json::json!({"id": "T-BURNDOWN-RULE-UNWRAP", "title": title, "description": format!("Apply ratified ast_grep_rule candidate `clippy::unwrap_used` from fix commit {FIX_OID}")}).to_string(),
+            serde_json::json!({"id": "T-BURNDOWN-RULE-UNWRAP", "title": title, "description": format!("Apply ratified clippy_config candidate `clippy::expect_used` from fix commit {FIX_OID}")}).to_string(),
+            serde_json::json!({"id": "T-BURNDOWN-RULE-UNWRAP", "title": title, "description": "Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit not-a-sha"}).to_string(),
+            serde_json::json!({"id": "T-BURNDOWN-RULE-UNWRAP", "title": title, "description": format!("Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit {}", FIX_OID.to_ascii_uppercase())}).to_string(),
+            serde_json::json!({"id": "T-BURNDOWN-RULE-UNWRAP", "title": title, "description": format!("Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit  {FIX_OID} ")}).to_string(),
+        ];
+        for bad in bad_cases {
+            assert!(
+                !existing_burndown_task_matches_json(
+                    &bad,
+                    "T-BURNDOWN-RULE-UNWRAP",
+                    &rule,
+                    CandidateDetectorKind::ClippyConfig,
+                    &candidate,
+                ),
+                "must reject {bad}"
+            );
+        }
         Ok(())
     }
 }

@@ -21,7 +21,7 @@ use symbiote_babl::{
     SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_babl_runner::backtest::{
-    BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
+    BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName, derive_burndown_task_id,
     derive_default_rule_id_with_prefix, execute_babl_f_backtest_with_ports,
 };
 use symbiote_babl_runner::error::RunnerError;
@@ -148,6 +148,8 @@ struct Workshop {
     worktrees: Vec<(PathBuf, String, Option<String>)>,
     branches: Vec<String>,
     tasks: Vec<String>,
+    /// Stored `dag-chart` tasks keyed by `(plan_file, id, title, description)`.
+    plan_tasks: Vec<(String, String, String, String)>,
     /// Whether an autofix changed something.
     has_changes: bool,
     /// How the detector or the autofix ends in place of its real end, for the next runs.
@@ -161,6 +163,7 @@ impl Workshop {
             worktrees: Vec::new(),
             branches: Vec::new(),
             tasks: Vec::new(),
+            plan_tasks: Vec::new(),
             has_changes: false,
             ends: VecDeque::new(),
         }
@@ -255,25 +258,64 @@ impl Workshop {
     }
 
     fn dag_chart(&mut self, words: &[&str]) -> ProcessOutput {
-        let ["--file", _, "add", rest @ ..] = words else {
-            return Self::end(2, "error: unrecognized subcommand");
-        };
-        let mut rest = rest.iter();
-        let mut ids = Vec::new();
-        while let Some(word) = rest.next() {
-            match *word {
-                "--title" | "--description" => {
-                    let _ = rest.next();
+        match words {
+            ["--file", plan, "show", id] => {
+                if let Some((_, task_id, title, description)) = self
+                    .plan_tasks
+                    .iter()
+                    .find(|(stored_plan, stored_id, ..)| stored_plan == plan && stored_id == id)
+                {
+                    let payload = serde_json::json!({
+                        "id": task_id,
+                        "title": title,
+                        "description": description,
+                        "status": "pending",
+                    });
+                    Self::end(0, &payload.to_string())
+                } else {
+                    Self::end(1, &format!("Error: unknown task: {id}"))
                 }
-                word if word.starts_with('-') => {
-                    return Self::end(2, "error: unexpected argument");
-                }
-                id => ids.push(id.to_owned()),
             }
+            ["--file", plan, "add", rest @ ..] => {
+                let mut rest = rest.iter();
+                let mut ids = Vec::new();
+                let mut title = None;
+                let mut description = None;
+                while let Some(word) = rest.next() {
+                    match *word {
+                        "--title" => {
+                            title = rest.next().copied();
+                        }
+                        "--description" => {
+                            description = rest.next().copied();
+                        }
+                        word if word.starts_with('-') => {
+                            return Self::end(2, "error: unexpected argument");
+                        }
+                        id => ids.push(id.to_owned()),
+                    }
+                }
+                let [id] = ids.as_slice() else {
+                    return Self::end(2, "error: expected one task id");
+                };
+                if self
+                    .plan_tasks
+                    .iter()
+                    .any(|(stored_plan, stored_id, ..)| stored_plan == plan && stored_id == id)
+                {
+                    return Self::end(1, &format!("Error: task already exists: {id}"));
+                }
+                self.plan_tasks.push((
+                    (*plan).to_owned(),
+                    id.clone(),
+                    title.unwrap_or_default().to_owned(),
+                    description.unwrap_or_default().to_owned(),
+                ));
+                self.tasks.push(id.clone());
+                Self::end(0, "")
+            }
+            _ => Self::end(2, "error: unrecognized subcommand"),
         }
-        let is_one = ids.len() == 1;
-        self.tasks.append(&mut ids);
-        Self::end(if is_one { 0 } else { 2 }, "")
     }
 }
 
@@ -439,9 +481,8 @@ fn new_rule_file_is_used_on_the_old_commits() {
     assert_eq!(verdict, Ok(BacktestVerdict::CleanCatch), "the rule is only in the repository");
 }
 
-/// Known flaw: `T-BUG-BACKTEST-QUEUE-CALLS-UNKNOWN-COMMAND`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/babl.feature` (`@BABL-22`).
 #[test]
-#[should_panic(expected = "dag-chart does not know the command")]
 fn burn_down_task_is_queued_with_a_command_that_dag_chart_has() {
     let dir = fresh_dir("queue");
     let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
@@ -450,9 +491,89 @@ fn burn_down_task_is_queued_with_a_command_that_dag_chart_has() {
     opts.burndown_mode = BurndownMode::QueuePlanTask;
     let mut tools = Workshop::new(dir.clone());
     let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    let expected_plan = dir.join("plan.yaml").to_string_lossy().into_owned();
+    let expected_task_id =
+        derive_burndown_task_id(opts.rule_id.as_ref().expect("explicit ratified rule"));
     drop(fs::remove_dir_all(&dir));
-    let is_queued = told.is_ok() && tools.tasks == ["T-BURNDOWN-RULE-UNWRAP"];
+    let is_queued = told.as_ref().is_ok_and(|out| {
+        out.burndown.plan_file.as_deref() == Some(expected_plan.as_str())
+            && out.burndown.queued_task_id.as_deref() == Some(expected_task_id.as_str())
+    }) && tools.tasks == [expected_task_id]
+        && tools.plan_tasks.iter().any(|(plan, ..)| plan == &expected_plan);
     assert!(is_queued, "dag-chart does not know the command: {told:?}");
+}
+
+/// Bound to `spec/features/babl.feature` (`@BABL-22`).
+#[test]
+fn second_backtest_of_same_rule_and_candidate_reuses_existing_burn_down_task() {
+    let dir = fresh_dir("queue-idempotent");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let mut opts = workshop_opts(&dir, "clippy::unwrap_used").expect("options");
+    opts.detector_kind = CandidateDetectorKind::ClippyConfig;
+    opts.burndown_mode = BurndownMode::QueuePlanTask;
+    let clock = ManualClock::new();
+    let mut tools = Workshop::new(dir.clone());
+
+    let first = execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids);
+    assert!(first.is_ok(), "first queue failed: {first:?}");
+
+    // Second backtest of the same rule & candidate on a different fix commit reuses the task.
+    opts.fix_commit =
+        GitOid::try_new("cccccccccccccccccccccccccccccccccccccccc").expect("valid fix oid");
+    let expected_task_id =
+        derive_burndown_task_id(opts.rule_id.as_ref().expect("explicit ratified rule"));
+    let second = execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids);
+    assert!(second.is_ok(), "idempotent re-run failed: {second:?}");
+    assert_eq!(tools.tasks, [expected_task_id]);
+
+    // Conflicting candidate sharing the same rule ID fails closed without appending an observation.
+    let log_before_conflict = fs::read(dir.join("signals.jsonl")).expect("log");
+    opts.candidate = CandidateSpec::try_new("clippy::expect_used".to_owned()).expect("candidate");
+    let conflict = execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids);
+    assert!(conflict.is_err(), "conflicting existing task must fail closed: {conflict:?}");
+    let log_after_conflict = fs::read(dir.join("signals.jsonl")).expect("log");
+    assert_eq!(log_before_conflict, log_after_conflict);
+
+    drop(fs::remove_dir_all(&dir));
+}
+
+/// Bound to `spec/features/babl.feature` (`@BABL-22`).
+#[test]
+fn failed_burn_down_does_not_append_duplicate_observations_to_signal_log() {
+    let dir = fresh_dir("failed-burndown-no-log");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let mut opts = workshop_opts(&dir, "clippy::unwrap_used").expect("options");
+    opts.detector_kind = CandidateDetectorKind::ClippyConfig;
+    opts.burndown_mode = BurndownMode::QueuePlanTask;
+    let initial_log = fs::read(dir.join("signals.jsonl")).expect("initial log");
+    let clock = ManualClock::new();
+
+    // Seed a conflicting existing task at `<repo>/plan.yaml` so QueuePlanTask fails on every try.
+    let expected_task_id =
+        derive_burndown_task_id(opts.rule_id.as_ref().expect("explicit ratified rule"));
+    let mut tools = Workshop::new(dir.clone());
+    tools.plan_tasks.push((
+        dir.join("plan.yaml").to_string_lossy().into_owned(),
+        expected_task_id,
+        "Unrelated task".to_owned(),
+        "Belongs to a different rule".to_owned(),
+    ));
+    for _ in 0..2 {
+        let res = execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids);
+        assert!(res.is_err(), "failed burn-down must error: {res:?}");
+    }
+    assert_eq!(fs::read(dir.join("signals.jsonl")).expect("log"), initial_log);
+
+    // Also confirm failed DraftBranch autofix does not append to the signal log.
+    opts.burndown_mode = BurndownMode::DraftBranch;
+    opts.draft_branch = DraftBranchName::try_new("draft/no-pollute".to_owned()).ok();
+    let failed = ProcessExit::Exited(ExitCode::new(101));
+    tools.ends.extend([ProcessExit::SUCCESS, ProcessExit::SUCCESS, failed]);
+    let draft_res = execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids);
+    assert!(draft_res.is_err(), "failed draft autofix must error: {draft_res:?}");
+    assert_eq!(fs::read(dir.join("signals.jsonl")).expect("log"), initial_log);
+
+    drop(fs::remove_dir_all(&dir));
 }
 
 /// Known flaw: `T-BUG-BACKTEST-FAILED-DRAFT-KEEPS-BRANCH`. Remove `should_panic` with the fix.

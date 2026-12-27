@@ -697,6 +697,19 @@ impl ProcessRunner for RealGitInspectingRunner {
     ) -> Result<ProcessOutput, ProcessError> {
         if spec.program.as_str() == "dag-chart" {
             self.dag_chart_calls.push(spec.args.as_slice().to_vec());
+            let args: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+            let valid = matches!(
+                args.as_slice(),
+                ["--file", _, "add", "--title", _, "--description", _, _]
+                    | ["--file", _, "show", _]
+            );
+            if !valid {
+                return Ok(ProcessOutput::new(
+                    ProcessExit::Exited(ExitCode::new(2)),
+                    "",
+                    "error: unrecognized subcommand",
+                ));
+            }
             return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "queued\n", ""));
         }
         self.git_runner.run_with_timeout(spec, timeout)
