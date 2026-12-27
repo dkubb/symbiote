@@ -385,3 +385,19 @@ fn new_rule_file_is_used_on_the_old_commits() {
     let verdict = told.map(|told| told.verdict);
     assert_eq!(verdict, Ok(BacktestVerdict::CleanCatch), "the rule is only in the repository");
 }
+
+/// Known flaw: `T-BUG-BACKTEST-QUEUE-CALLS-UNKNOWN-COMMAND`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "dag-chart does not know the command")]
+fn burn_down_task_is_queued_with_a_command_that_dag_chart_has() {
+    let dir = fresh_dir("queue");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let mut opts = workshop_opts(&dir, "clippy::unwrap_used").expect("options");
+    opts.detector_kind = CandidateDetectorKind::ClippyConfig;
+    opts.burndown_mode = BurndownMode::QueuePlanTask;
+    let mut tools = Workshop::new(dir.clone());
+    let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    drop(fs::remove_dir_all(&dir));
+    let is_queued = told.is_ok() && tools.tasks == ["T-BURNDOWN-RULE-UNWRAP"];
+    assert!(is_queued, "dag-chart does not know the command: {told:?}");
+}
