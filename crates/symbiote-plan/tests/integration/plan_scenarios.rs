@@ -1110,3 +1110,18 @@ fn assert_gate_loop_binding_bodies(
     }
     Ok(())
 }
+
+/// Known flaw: `T-BUG-PLAN-REFUSES-DAG-CHART-FIELDS`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a field that dag-chart writes stops the plan")]
+fn task_fields_that_dag_chart_writes_are_accepted() {
+    let fields = ["qualification_evidence: seen", "gh_pull_request: owner/repo#1"];
+    let refused: Vec<String> = fields
+        .into_iter()
+        .filter_map(|field| {
+            let plan = format!("tasks:\n- id: T-A\n  title: Do it\n  status: pending\n  {field}\n");
+            TaskGraph::from_str(&plan).err().map(|err| err.to_string())
+        })
+        .collect();
+    assert!(refused.is_empty(), "a field that dag-chart writes stops the plan: {refused:?}");
+}
