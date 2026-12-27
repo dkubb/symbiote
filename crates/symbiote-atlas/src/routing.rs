@@ -432,6 +432,10 @@ verin::verus! {
 
         /// Executable predicate matching [`Self::spec_count_sum`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         fn check_count_sum(
             native_transitions: &u16,
             llm_transitions: &u16,
@@ -467,6 +471,10 @@ verin::verus! {
 
         /// Executable predicate matching [`Self::spec_budget_bounds`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         fn check_budget_bounds(
             _native_transitions: &u16,
             llm_transitions: &u16,
@@ -492,6 +500,10 @@ verin::verus! {
         /// Construct an empty zero-transition [`WorkflowCostSummary`].
         #[inline]
         #[must_use]
+        #[expect(
+            clippy::missing_panics_doc,
+            reason = "Verus statically proves WorkflowCostSummary::try_new(0, 0, 0, 0) is Ok"
+        )]
         #[expect(
             clippy::unwrap_used,
             reason = "Verus statically proves WorkflowCostSummary::try_new(0, 0, 0, 0) is Ok"
@@ -927,6 +939,10 @@ verin::verus! {
 
     /// Recursively summarize an [`ActionTreeNode`] slice and prove exact
     /// equivalence to flattened projected-kind accounting.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verus loop invariants and proof blocks expand the source line span"
+    )]
     fn summarize_action_nodes(
         policy: &RoutingPolicy,
         nodes: &[ActionTreeNode],

@@ -1007,6 +1007,10 @@ verin::verus! {
 
         /// Executable accounting predicate matching [`Self::spec_counts`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         const fn check_counts(count: &u64, covered: &u64, notcovered: &u64) -> (out: bool)
             ensures
                 out == Self::spec_counts(*count, *covered, *notcovered),
@@ -1080,6 +1084,13 @@ verin::verus! {
         #[expect(
             clippy::unwrap_used,
             reason = "Verus statically proves (count - missed) + missed == count when missed <= count"
+        )]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+            )
         )]
         pub(crate) fn from_count_and_missed(count: u64, missed: u64) -> (out: Option<Self>)
             ensures
@@ -1296,6 +1307,13 @@ verin::verus! {
         /// Return `true` when any axis has at least one missed item.
         #[inline]
         #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
         pub const fn has_misses(self) -> (out: bool)
             ensures
                 out == self.spec_has_misses(),
@@ -1601,6 +1619,13 @@ verin::verus! {
         /// Return the underlying raw `u8` tier in `0..=5`.
         #[inline]
         #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
         pub const fn as_u8(self) -> (out: u8)
             ensures
                 out == self@,
@@ -1617,6 +1642,13 @@ verin::verus! {
         /// Return `true` when `dep` lies strictly below `self` (`dep.tier < pkg.tier`).
         #[inline]
         #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
         pub const fn is_strictly_downward(self, dep: Self) -> (out: bool)
             ensures
                 out == self.spec_is_strictly_downward(dep),
@@ -1865,6 +1897,13 @@ verin::verus! {
         /// Return the underlying one-based source line number (`1..=10_000_000`).
         #[inline]
         #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
         pub const fn as_u32(self) -> (out: u32)
             ensures
                 out == self@,
@@ -1876,6 +1915,13 @@ verin::verus! {
         /// Return the underlying one-based source line number as `usize` (`1..=10_000_000`).
         #[inline]
         #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
         pub const fn as_usize(self) -> (out: usize)
             ensures
                 out == self@ as usize,
@@ -1889,6 +1935,13 @@ verin::verus! {
         /// Return the underlying one-based source column number (`1..=1_000_000`).
         #[inline]
         #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
         pub const fn as_u32(self) -> (out: u32)
             ensures
                 out == self@,
@@ -1900,6 +1953,13 @@ verin::verus! {
         /// Return the underlying one-based source column number as `usize` (`1..=1_000_000`).
         #[inline]
         #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
         pub const fn as_usize(self) -> (out: usize)
             ensures
                 out == self@ as usize,
@@ -2149,6 +2209,13 @@ verin::verus! {
         /// Return the underlying pull request number (`>= 1`).
         #[inline]
         #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
         pub const fn as_u32(self) -> (out: u32)
             ensures
                 out == self@,
@@ -2246,6 +2313,13 @@ verin::verus! {
         /// Return `true` when `self` includes `target`.
         #[inline]
         #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
         pub const fn includes(self, target: DstCanaryTarget) -> (out: bool)
             ensures
                 out == self.spec_includes(target),

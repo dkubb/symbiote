@@ -424,6 +424,13 @@ verin::verus! {
     /// batch/count invariants without unreachable fallback branches.
     #[inline]
     #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Verus-verified reference baseline compared against plan_disposition_action_with_eligible in lemmas and tests"
+        )
+    )]
     pub fn plan_disposition_action(
         capacity: Capacity,
         admitted: AdmissionCount,

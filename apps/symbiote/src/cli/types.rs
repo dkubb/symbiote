@@ -565,8 +565,12 @@ verin::verus! {
         /// Resolve or validate the effective [`Capacity`] against a persisted session capacity.
         ///
         /// Returns `Ok(persisted)` when [`Self::Default`] is selected or when
-        /// [`Self::Explicit`] matches `persisted`; returns `Err(cap)` when an
-        /// explicit capacity conflicts with `persisted`.
+        /// [`Self::Explicit`] matches `persisted`.
+        ///
+        /// # Errors
+        ///
+        /// Returns `Err(cap)` when an explicit capacity conflicts with
+        /// `persisted`.
         #[inline]
         pub const fn resolve_resumed(self, persisted: Capacity) -> (out: Result<Capacity, Capacity>)
             ensures

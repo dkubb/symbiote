@@ -2394,6 +2394,14 @@ verin::verus! {
         /// `Some(ConsumedGuidanceCount)` when `1..=64`, returning `None` out of bounds.
         #[inline]
         #[must_use]
+        #[expect(
+            clippy::missing_panics_doc,
+            reason = "Verus statically proves 1 <= len <= 64 so neither unwrap can panic"
+        )]
+        #[expect(
+            clippy::unwrap_used,
+            reason = "Verus statically proves 1 <= len <= 64 so NonZeroU8::new and try_new always succeed"
+        )]
         pub fn from_len(len: usize) -> (out: Option<Self>)
             ensures
                 (1 <= len && len <= 64) <==> out is Some,
@@ -2407,8 +2415,8 @@ verin::verus! {
                 reason = "bounded by `1 <= len <= 64`, verified by Verus"
             )]
             let raw = len as u8;
-            let nz = NonZeroU8::new(raw)?;
-            Self::try_new(nz).ok()
+            let nz = NonZeroU8::new(raw).unwrap();
+            Some(Self::try_new(nz).unwrap())
         }
     }
 

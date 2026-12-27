@@ -668,6 +668,10 @@ verin::verus! {
     }
 
     /// Convert raw `1..=4096` values into `PlaceId`s preserving exact length and values.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Verus proves every element in raws lies in 1..=4096 so PlaceId::try_from_u16 is Some"
+    )]
     fn collect_place_ids_from_raw(raws: &[u16], idx: usize, out: &mut Vec<PlaceId>)
         requires
             idx <= raws@.len(),
@@ -682,13 +686,15 @@ verin::verus! {
         if idx == raws.len() {
             return;
         }
-        if let Some(id) = PlaceId::try_from_u16(raws[idx]) {
-            out.push(id);
-        }
+        out.push(PlaceId::try_from_u16(raws[idx]).unwrap());
         collect_place_ids_from_raw(raws, idx + 1, out);
     }
 
     /// Convert raw `1..=4096` values into `TransitionId`s preserving exact length and values.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Verus proves every element in raws lies in 1..=4096 so TransitionId::try_from_u16 is Some"
+    )]
     fn collect_transition_ids_from_raw(raws: &[u16], idx: usize, out: &mut Vec<TransitionId>)
         requires
             idx <= raws@.len(),
@@ -703,9 +709,7 @@ verin::verus! {
         if idx == raws.len() {
             return;
         }
-        if let Some(id) = TransitionId::try_from_u16(raws[idx]) {
-            out.push(id);
-        }
+        out.push(TransitionId::try_from_u16(raws[idx]).unwrap());
         collect_transition_ids_from_raw(raws, idx + 1, out);
     }
 

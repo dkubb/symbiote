@@ -255,6 +255,10 @@ verin::verus! {
 
     /// Check one lowered `Job` lifecycle transition and return its verified outcome.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verus transition table and specification clauses span over 100 source lines"
+    )]
     pub const fn check_phase_transition(
         lifecycle: JobLifecycle,
         has_retry_evidence: bool,
@@ -2343,6 +2347,10 @@ verin::verus! {
     /// 3. **Choice**: the result is the lexicographically smallest valid assignment in
     ///    declared port order, so equal guards and tags always give equal choices.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verus loop invariants and proof blocks expand the source line span"
+    )]
     pub fn assign_place_ports_greedy(
         ports: &[Option<u16>],
         token_tags: &[u16],

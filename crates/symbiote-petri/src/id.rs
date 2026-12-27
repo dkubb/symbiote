@@ -245,6 +245,10 @@ verin::verus! {
 
         /// Executable predicate matching [`Self::spec_distinct`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         fn check_distinct(entry: &PlaceId, exit: &PlaceId) -> (out: bool)
             ensures
                 out == Self::spec_distinct(*entry, *exit),

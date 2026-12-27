@@ -578,6 +578,10 @@ verin::verus! {
 
         /// Executable predicate matching [`Self::spec_within_max`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         const fn check_within_max(
             try_number: &TaskTryNumber,
             max_tries: &MaxTaskTries,
@@ -611,6 +615,14 @@ verin::verus! {
         /// Advance to the next attempt when `try_number < max_tries`, or return `None` on the final try.
         #[inline]
         #[must_use]
+        #[expect(
+            clippy::missing_panics_doc,
+            reason = "Verus statically proves cur + 1 <= max <= 8 so neither unwrap can panic"
+        )]
+        #[expect(
+            clippy::unwrap_used,
+            reason = "Verus statically proves cur + 1 <= max <= 8 so try_from_u8 and try_new always succeed"
+        )]
         pub fn next_try(self) -> (out: Option<Self>)
             ensures
                 self.spec_try_number()@ <= self.spec_max_tries()@,
@@ -625,8 +637,8 @@ verin::verus! {
             if cur >= max {
                 return None;
             }
-            let next_num = TaskTryNumber::try_from_u8(cur + 1)?;
-            Self::try_new(next_num, *self.max_tries()).ok()
+            let next_num = TaskTryNumber::try_from_u8(cur + 1).unwrap();
+            Some(Self::try_new(next_num, *self.max_tries()).unwrap())
         }
     }
 

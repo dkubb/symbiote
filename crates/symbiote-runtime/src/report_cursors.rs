@@ -246,6 +246,10 @@ verin::verus! {
         next: JobReportCursor,
     }
 
+    #[expect(
+        clippy::elidable_lifetime_names,
+        reason = "Verus #[verifier::type_invariant] requires explicit named lifetime on impl"
+    )]
     impl<'a> CursorSlot<'a> {
         #[verifier::type_invariant]
         closed spec fn inv(self) -> bool {

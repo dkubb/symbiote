@@ -1661,8 +1661,11 @@ verin::verus! {
         /// - `Some(0)` decodes as [`Self::LEGACY_V0`] (`0`).
         /// - `Some(1)` decodes as [`Self::V1`] (`1`).
         /// - `Some(2)` decodes as [`Self::CURRENT`] (`2`).
-        /// - Any `Some(found)` strictly greater than `2` fails closed with
-        ///   [`UnsupportedFormatVersion`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`UnsupportedFormatVersion`] when `raw` is `Some(found)` with
+        /// `found > 2`.
         #[inline]
         pub const fn decode_optional(
             artifact: PersistedArtifactKind,

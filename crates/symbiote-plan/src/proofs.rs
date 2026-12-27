@@ -230,6 +230,10 @@ verin::verus! {
 
         /// Executable predicate matching [`Self::spec_consistent`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         const fn check_consistent(
             tasks: &usize,
             edges: &usize,
@@ -339,6 +343,10 @@ verin::verus! {
 
         /// Executable predicate matching [`Self::spec_has_task`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         const fn check_has_task(
             places: &usize,
             transitions: &usize,
@@ -395,6 +403,10 @@ verin::verus! {
 
         /// Executable predicate matching [`Self::spec_consistent_counts`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         const fn check_consistent_counts(
             places: &usize,
             transitions: &usize,
@@ -509,6 +521,10 @@ verin::verus! {
     /// transition, or port bounds.
     #[inline]
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verus proof blocks and specification clauses expand the source line span"
+    )]
     pub fn compiled_net_budget(topology: PlanTopology) -> (out: Option<CompiledBudget>)
         ensures
             out.is_some() <==> (
@@ -1252,6 +1268,10 @@ verin::verus! {
     /// Returns `None` when `node_count > PETRI_MAX_TRANSITIONS` or any edge `(u, v)`
     /// violates strict topological order `u < v < node_count`.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verus loop invariants and proof blocks expand the source line span"
+    )]
     pub fn classify_dependency_ports(
         node_count: usize,
         edges: &[(usize, usize)],

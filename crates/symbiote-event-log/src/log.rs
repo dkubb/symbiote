@@ -580,6 +580,10 @@ verin::verus! {
 
     /// Merge two producer-sorted [`CausalClock`] values, retaining per producer the
     /// entry with the maximum sequence number.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verus loop invariants and proof blocks expand the source line span"
+    )]
     pub(crate) fn merge_two_clocks(lhs: &CausalClock, rhs: &CausalClock) -> (out: CausalClock)
         ensures
             forall|p: u16|
@@ -775,6 +779,10 @@ verin::verus! {
     }
 
     /// Insert or replace `id` in `clock`, preserving strict producer order.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verus loop invariants and proof blocks expand the source line span"
+    )]
     pub(crate) fn insert_clock_entry(clock: &CausalClock, id: EventId) -> (out: CausalClock)
         ensures
             out.spec_lookup(id.spec_producer()) == Some(id),

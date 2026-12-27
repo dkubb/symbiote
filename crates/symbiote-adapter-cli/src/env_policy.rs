@@ -2371,6 +2371,10 @@ verin::verus! {
             self.secret_vars.as_slice()
         }
 
+        #[expect(
+            clippy::too_many_lines,
+            reason = "Verus loop invariants and proof blocks expand the source line span"
+        )]
         fn from_bounded_parts_verified(
             profiles: &[OperationalEnvProfile],
             operational_vars: Vec<OperationalEnvVarName>,
