@@ -111,3 +111,13 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       Then consecutive cycles on commit S execute inside the same detached worktree and isolated build cache directory with at most one active worktree and target directory on disk at any time
       And the first uncompleted sweep on a commit executes the full simulation suite while every sweep after the first completed window on that commit passes the seed-tracks-only option across cycles and restarts
       And commit change, preemption, harness retry exhaustion, mid-cycle error, and normal or interrupted exit each remove the active detached worktree and target directory deterministically
+
+  Rule: Sweeps exceeding the per-sweep failure witness ceiling select witnesses round-robin across failing tracks, emit one overflow notice naming omitted tracks, and still advance the seed cursor
+
+    @WATCH-13
+    Scenario: Failed DST sweeps exceeding the witness ceiling select witnesses round-robin across tracks and emit an explicit overflow notice while advancing the seed cursor
+      Given a watched local repository where a finished bounded DST sweep prints more distinct failure diagnostics across multiple failing tracks than the per-sweep witness limit
+      When sym watch executes the sweep and persists the failure observations
+      Then the signal log records up to the witness limit of DstSeed ReproWitness observations selected round-robin across failing tracks so every failing track receives at least one witness while capacity permits
+      And the signal log appends one additional Observed overflow notice naming the total printed failures, recorded and omitted counts, and every track with an omitted printed failure while prioritizing zero-witness tracks first
+      And the commit seed cursor advances cleanly and replaying the signal log admits every emitted SignalEvent into SignalLog with intact causal parent links
