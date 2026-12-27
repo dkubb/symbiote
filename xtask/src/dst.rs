@@ -98,6 +98,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "response_stream",
     "runner_contract",
     "setsid_containment",
+    "shared_log",
     "tier0_context",
     "tier0_event_log",
     "tier0_petri",

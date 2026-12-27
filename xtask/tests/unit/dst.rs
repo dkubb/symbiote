@@ -424,7 +424,7 @@ fn a_run_passes_only_with_proof_of_the_requested_window_and_reports_throughput()
 
     let every = SEED_WINDOW_TRACKS.join(" ");
 
-    // All 50 tracks pass and report throughput for both full and --seed-tracks-only modes.
+    // All 51 tracks pass and report throughput for both full and --seed-tracks-only modes.
     for run_args in [&window[..], &seed_tracks[..]] {
         let mut all_out = Vec::new();
         run_fake_nextest(
@@ -436,7 +436,7 @@ fn a_run_passes_only_with_proof_of_the_requested_window_and_reports_throughput()
         let all_text = String::from_utf8(all_out).map_err(|e| e.to_string())?;
         assert!(
             all_text.contains(
-                "dst: all 50 seed-window tracks ran start_seed=5000 seeds=25 trials=8\ndst: throughput (slowest first):\n"
+                "dst: all 51 seed-window tracks ran start_seed=5000 seeds=25 trials=8\ndst: throughput (slowest first):\n"
             ),
             "{all_text}"
         );
@@ -580,11 +580,11 @@ fn a_failed_run_still_audits_and_reports_seed_window_receipts() -> Result<(), St
     assert!(complete_fail.as_ref().is_err_and(|e| {
         e.contains("exited with")
             && e.contains(
-                "all 50 seed-window tracks finished start_seed=5000 seeds=25 trials=8 (failed: app_crash_and_resume)",
+                "all 51 seed-window tracks finished start_seed=5000 seeds=25 trials=8 (failed: app_crash_and_resume)",
             )
     }));
     assert!(complete_fail_stdout.ends_with(
-        "dst: all 50 seed-window tracks finished start_seed=5000 seeds=25 trials=8 (failed: app_crash_and_resume)\n"
+        "dst: all 51 seed-window tracks finished start_seed=5000 seeds=25 trials=8 (failed: app_crash_and_resume)\n"
     ));
 
     let mut all_passed_fail_out = Vec::new();
@@ -596,10 +596,10 @@ fn a_failed_run_still_audits_and_reports_seed_window_receipts() -> Result<(), St
     );
     let all_passed_stdout = String::from_utf8(all_passed_fail_out).map_err(|e| e.to_string())?;
     assert!(all_passed_fail.as_ref().is_err_and(|e| {
-        e.contains("all 50 seed-window tracks passed start_seed=5000 seeds=25 trials=8, but the test command failed")
+        e.contains("all 51 seed-window tracks passed start_seed=5000 seeds=25 trials=8, but the test command failed")
     }));
     assert!(all_passed_stdout.ends_with(
-        "dst: all 50 seed-window tracks passed start_seed=5000 seeds=25 trials=8, but the test command failed\n"
+        "dst: all 51 seed-window tracks passed start_seed=5000 seeds=25 trials=8, but the test command failed\n"
     ));
 
     let mut incomplete_fail_out = Vec::new();
@@ -611,10 +611,10 @@ fn a_failed_run_still_audits_and_reports_seed_window_receipts() -> Result<(), St
     );
     let incomplete_stdout = String::from_utf8(incomplete_fail_out).map_err(|e| e.to_string())?;
     assert!(incomplete_fail.as_ref().is_err_and(|e| {
-        e.contains("incomplete start_seed=5000 seeds=25 trials=8: 1/50 seed-window tracks finished")
+        e.contains("incomplete start_seed=5000 seeds=25 trials=8: 1/51 seed-window tracks finished")
     }));
     assert!(incomplete_stdout.contains(
-        "dst: incomplete start_seed=5000 seeds=25 trials=8: 1/50 seed-window tracks finished"
+        "dst: incomplete start_seed=5000 seeds=25 trials=8: 1/51 seed-window tracks finished"
     ));
 
     let fail_receipt_err = run_fake_nextest(

@@ -93,7 +93,7 @@ fn oid() -> Result<GitOid, SimError> {
     made(GitOid::try_new("a".repeat(40)))
 }
 
-const fn status_after(verdict: HumanVerdict) -> ClaimStatus {
+pub(crate) const fn status_after(verdict: HumanVerdict) -> ClaimStatus {
     match verdict {
         HumanVerdict::Accepted | HumanVerdict::Modified => ClaimStatus::Accepted,
         HumanVerdict::Superseded => ClaimStatus::Superseded,
@@ -103,7 +103,7 @@ const fn status_after(verdict: HumanVerdict) -> ClaimStatus {
     }
 }
 
-const fn may_become(from: ClaimStatus, to: ClaimStatus) -> bool {
+pub(crate) const fn may_become(from: ClaimStatus, to: ClaimStatus) -> bool {
     use ClaimStatus::{Accepted, Contested, Inferred, Observed, Proposed, Rejected, Superseded};
     match from {
         Observed => matches!(to, Inferred | Proposed | Contested | Rejected),

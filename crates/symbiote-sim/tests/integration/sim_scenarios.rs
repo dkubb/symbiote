@@ -59,9 +59,12 @@ mod response_stream;
 #[cfg(all(feature = "adapters", unix))]
 #[path = "sim_scenarios/runner_contract.rs"]
 mod runner_contract;
+
 #[cfg(all(feature = "adapters", feature = "file-store", unix))]
 #[path = "sim_scenarios/seed_window.rs"]
 mod seed_window;
+#[path = "sim_scenarios/shared_log.rs"]
+mod shared_log;
 #[cfg(feature = "file-store")]
 #[path = "sim_scenarios/tier0_reference_models.rs"]
 mod tier0_reference_models;

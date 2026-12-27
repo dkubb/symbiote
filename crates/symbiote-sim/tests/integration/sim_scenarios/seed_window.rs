@@ -27,6 +27,7 @@ use crate::noisy_reports::run_noisy_report_chaos;
 use crate::preference_rulings::run_preference_ruling_chaos;
 use crate::producer_descriptor::run_producer_descriptor_chaos;
 use crate::real_children::run_real_children_chaos;
+use crate::shared_log::run_shared_log_chaos;
 use crate::unconfirmed_stop::run_unconfirmed_stop_chaos;
 use crate::watch_loop::run_watch_loop_chaos;
 
@@ -165,6 +166,7 @@ seed_tracks! {
         })
     };
     unconfirmed_stop => |seed, _| check(run_unconfirmed_stop_chaos(seed));
+    shared_log => |seed, _| check(run_shared_log_chaos(seed));
     watch_loop => |seed, _| check(run_watch_loop_chaos(seed));
     clock_deadline => |seed, _| check(run_clock_deadline_and_stop_contract_track(seed));
     port_lifecycle => |seed, _| check(run_port_lifecycle_and_orphan_drain_track(seed));
