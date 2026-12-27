@@ -709,12 +709,12 @@ mod helper_edges {
         assert_eq!(extract_detector_command_stances("   && a && ruff check").len(), 1);
         assert_eq!(extract_detector_command_stances("ruff check && ruff check").len(), 1);
 
-        assert_eq!(parse_diff_name_status("\nM\nR100\ta\tb\n"), vec!["b".to_owned()]);
+        assert_eq!(parse_diff_name_status("R100\0a\0b\0"), Ok(vec!["b".to_owned()]));
         assert_eq!(
             parse_diff_added_lines(
-                "+before_header\n+++ /dev/null\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+line1\n"
+                "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+line1\n"
             ),
-            vec![("a.rs".to_owned(), "line1".to_owned())]
+            Ok(vec![("a.rs".to_owned(), "line1".to_owned())])
         );
 
         let too_many_crates: Vec<String> =
@@ -1086,8 +1086,8 @@ Intro bullet before heading ignored:
             // L4: mixed product + skills + governance + dylint tension
             let mut runner = scripted_git_runner(
                 oid,
-                "M\tcrates/symbiote-babl/src/lib.rs\nA\tskills/symbiote-sdlc/SKILL.md\nA\ttool.py\nM\tapps/symbiote/src/lib.rs\nM\txtask/src/lib.rs\n",
-                "+++ b/crates/symbiote-babl/src/lib.rs\n+// @REVIEW-03\n+unsafe { }\n",
+                "M\0crates/symbiote-babl/src/lib.rs\0A\0skills/symbiote-sdlc/SKILL.md\0A\0tool.py\0M\0apps/symbiote/src/lib.rs\0M\0xtask/src/lib.rs\0",
+                "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n--- a/crates/symbiote-babl/src/lib.rs\n+++ b/crates/symbiote-babl/src/lib.rs\n@@ -0,0 +1,2 @@\n+// @REVIEW-03\n+unsafe { }\ndiff --git a/skills/symbiote-sdlc/SKILL.md b/skills/symbiote-sdlc/SKILL.md\ndiff --git a/tool.py b/tool.py\ndiff --git a/apps/symbiote/src/lib.rs b/apps/symbiote/src/lib.rs\ndiff --git a/xtask/src/lib.rs b/xtask/src/lib.rs\n",
             );
             let summary = execute_review_with_runner(&opts, &mut runner).ok()?;
             assert!(summary.count_by_status(ClaimStatus::Observed) >= 2);
@@ -1099,25 +1099,41 @@ Intro bullet before heading ignored:
             for (stratum, names, patch) in [
                 (
                     WorkStratum::L1,
-                    "M\tcrates/symbiote-babl/src/lib.rs\n",
-                    "+++ b/crates/symbiote-babl/src/lib.rs\n+let x = y.unwrap();\n",
+                    "M\0crates/symbiote-babl/src/lib.rs\0",
+                    "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n--- a/crates/symbiote-babl/src/lib.rs\n+++ b/crates/symbiote-babl/src/lib.rs\n@@ -0,0 +1 @@\n+let x = y.unwrap();\n",
                 ),
-                (WorkStratum::L1, "M\tREADME.md\n", ""),
+                (WorkStratum::L1, "M\0README.md\0", "diff --git a/README.md b/README.md\n"),
                 (
                     WorkStratum::L2,
-                    "M\tcrates/symbiote-babl/src/lib.rs\n",
-                    "+++ b/crates/symbiote-babl/src/lib.rs\n+admit();\n",
+                    "M\0crates/symbiote-babl/src/lib.rs\0",
+                    "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n--- a/crates/symbiote-babl/src/lib.rs\n+++ b/crates/symbiote-babl/src/lib.rs\n@@ -0,0 +1 @@\n+admit();\n",
                 ),
                 (
                     WorkStratum::L2,
-                    "M\tcrates/symbiote-babl/src/lib.rs\nM\tspec/features/babl.feature\n",
-                    "",
+                    "M\0crates/symbiote-babl/src/lib.rs\0M\0spec/features/babl.feature\0",
+                    "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\ndiff --git a/spec/features/babl.feature b/spec/features/babl.feature\n",
                 ),
-                (WorkStratum::L2, "M\tcrates/symbiote-babl/src/README.md\nM\tREADME.md\n", ""),
-                (WorkStratum::L3, "M\tCargo.toml\n", "+++ b/Cargo.toml\n+dep = \"*\"\n"),
-                (WorkStratum::L3, "M\tCargo.toml\nM\tdocs/architecture.md\n", ""),
-                (WorkStratum::L3, "M\tREADME.md\n", ""),
-                (WorkStratum::L4, "M\tspec/PREFERENCES.md\n", ""),
+                (
+                    WorkStratum::L2,
+                    "M\0crates/symbiote-babl/src/README.md\0M\0README.md\0",
+                    "diff --git a/crates/symbiote-babl/src/README.md b/crates/symbiote-babl/src/README.md\ndiff --git a/README.md b/README.md\n",
+                ),
+                (
+                    WorkStratum::L3,
+                    "M\0Cargo.toml\0",
+                    "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -0,0 +1 @@\n+dep = \"*\"\n",
+                ),
+                (
+                    WorkStratum::L3,
+                    "M\0Cargo.toml\0M\0docs/architecture.md\0",
+                    "diff --git a/Cargo.toml b/Cargo.toml\ndiff --git a/docs/architecture.md b/docs/architecture.md\n",
+                ),
+                (WorkStratum::L3, "M\0README.md\0", "diff --git a/README.md b/README.md\n"),
+                (
+                    WorkStratum::L4,
+                    "M\0spec/PREFERENCES.md\0",
+                    "diff --git a/spec/PREFERENCES.md b/spec/PREFERENCES.md\n",
+                ),
             ] {
                 let mut r = scripted_git_runner(oid, names, patch);
                 let mut o = opts.clone();
@@ -1213,29 +1229,41 @@ Intro bullet before heading ignored:
             for (stratum, names, patch) in [
                 (
                     WorkStratum::L4,
-                    "M\tcrates/symbiote-babl/src/lib.rs\n",
-                    "+++ b/crates/symbiote-babl/src/lib.rs\n+unsafe { }\n",
+                    "M\0crates/symbiote-babl/src/lib.rs\0",
+                    "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n--- a/crates/symbiote-babl/src/lib.rs\n+++ b/crates/symbiote-babl/src/lib.rs\n@@ -0,0 +1 @@\n+unsafe { }\n",
                 ),
-                (WorkStratum::L4, "A\tbad.py\n", ""),
+                (WorkStratum::L4, "A\0bad.py\0", "diff --git a/bad.py b/bad.py\n"),
                 (
                     WorkStratum::L4,
-                    "M\tcrates/symbiote-babl/src/lib.rs\nM\tskills/symbiote-sdlc/SKILL.md\n",
-                    "",
+                    "M\0crates/symbiote-babl/src/lib.rs\0M\0skills/symbiote-sdlc/SKILL.md\0",
+                    "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\ndiff --git a/skills/symbiote-sdlc/SKILL.md b/skills/symbiote-sdlc/SKILL.md\n",
                 ),
                 (
                     WorkStratum::L1,
-                    "M\tcrates/symbiote-babl/src/lib.rs\n",
-                    "+++ b/crates/symbiote-babl/src/lib.rs\n+x.unwrap()\n",
+                    "M\0crates/symbiote-babl/src/lib.rs\0",
+                    "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n--- a/crates/symbiote-babl/src/lib.rs\n+++ b/crates/symbiote-babl/src/lib.rs\n@@ -0,0 +1 @@\n+x.unwrap()\n",
                 ),
                 (
                     WorkStratum::L2,
-                    "M\tcrates/symbiote-babl/src/lib.rs\n",
-                    "+++ b/crates/symbiote-babl/src/lib.rs\n+admit()\n",
+                    "M\0crates/symbiote-babl/src/lib.rs\0",
+                    "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n--- a/crates/symbiote-babl/src/lib.rs\n+++ b/crates/symbiote-babl/src/lib.rs\n@@ -0,0 +1 @@\n+admit()\n",
                 ),
-                (WorkStratum::L2, "M\tcrates/symbiote-babl/src/lib.rs\n", ""),
-                (WorkStratum::L3, "M\tCargo.toml\n", "+++ b/Cargo.toml\n+dep = \"*\"\n"),
-                (WorkStratum::L3, "M\tCargo.toml\n", ""),
-                (WorkStratum::L4, "M\tskills/symbiote-sdlc/SKILL.md\n", ""),
+                (
+                    WorkStratum::L2,
+                    "M\0crates/symbiote-babl/src/lib.rs\0",
+                    "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n",
+                ),
+                (
+                    WorkStratum::L3,
+                    "M\0Cargo.toml\0",
+                    "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -0,0 +1 @@\n+dep = \"*\"\n",
+                ),
+                (WorkStratum::L3, "M\0Cargo.toml\0", "diff --git a/Cargo.toml b/Cargo.toml\n"),
+                (
+                    WorkStratum::L4,
+                    "M\0skills/symbiote-sdlc/SKILL.md\0",
+                    "diff --git a/skills/symbiote-sdlc/SKILL.md b/skills/symbiote-sdlc/SKILL.md\n",
+                ),
             ] {
                 let mut o = opts.clone();
                 o.stratum = stratum;
@@ -1442,20 +1470,37 @@ Intro bullet before heading ignored:
                 Err(RunnerError::InvalidConfig { field: "rev", .. })
             ));
 
-            let mut over_crates = String::new();
-            for i in 0..65 {
-                let _ = writeln!(over_crates, "M\tcrates/c-{i}/src/lib.rs");
+            for (names, patch) in
+                [("M\tnot-nul\n", ""), ("M\0a.rs\0", "diff --git bad_header\n"), ("M\0a.rs\0", "")]
+            {
+                let mut r_bad = scripted_git_runner(oid, names, patch);
+                assert!(
+                    execute_review_with_runner_and_default_preferences(&opts, &mut r_bad, None)
+                        .is_err()
+                );
             }
-            let mut r_oc = scripted_git_runner(oid, &over_crates, "");
+
+            let mut over_crates = String::new();
+            let mut over_crates_patch = String::new();
+            for i in 0..65 {
+                let _ = write!(over_crates, "M\0crates/c-{i}/src/lib.rs\0");
+                let _ = writeln!(
+                    over_crates_patch,
+                    "diff --git a/crates/c-{i}/src/lib.rs b/crates/c-{i}/src/lib.rs"
+                );
+            }
+            let mut r_oc = scripted_git_runner(oid, &over_crates, &over_crates_patch);
             assert!(
                 execute_review_with_runner_and_default_preferences(&opts, &mut r_oc, None).is_err()
             );
 
-            let mut over_tags = String::from("+++ b/crates/a/src/lib.rs\n");
+            let mut over_tags = String::from(
+                "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -0,0 +1,65 @@\n",
+            );
             for i in 0..65 {
                 let _ = writeln!(over_tags, "+// @TAG-{i}");
             }
-            let mut tags_runner = scripted_git_runner(oid, "M\tcrates/a/src/lib.rs\n", &over_tags);
+            let mut tags_runner = scripted_git_runner(oid, "M\0crates/a/src/lib.rs\0", &over_tags);
             assert!(
                 execute_review_with_runner_and_default_preferences(&opts, &mut tags_runner, None)
                     .is_err()
@@ -1915,5 +1960,345 @@ mod append_signals_jsonl {
         })();
         assert_eq!(checked, Some(()));
         drop(fs::remove_dir_all(&dir));
+    }
+}
+
+mod hunk_remaining {
+    mod is_active {
+        use symbiote_babl_runner::review::HunkRemaining;
+
+        #[test]
+        fn reports_active_iff_either_remaining_count_is_positive() {
+            assert!(!HunkRemaining { old_remaining: 0, new_remaining: 0 }.is_active());
+            assert!(HunkRemaining { old_remaining: 1, new_remaining: 0 }.is_active());
+            assert!(HunkRemaining { old_remaining: 0, new_remaining: 1 }.is_active());
+            assert!(HunkRemaining { old_remaining: 2, new_remaining: 3 }.is_active());
+        }
+    }
+
+    mod step {
+        use symbiote_babl_runner::review::{HunkBodyLineKind, HunkRemaining, HunkStepOutcome};
+
+        #[test]
+        fn advances_remaining_counts_and_rejects_underflow_per_line_kind() {
+            let s = HunkRemaining { old_remaining: 2, new_remaining: 3 };
+            assert_eq!(
+                s.step(HunkBodyLineKind::Added),
+                HunkStepOutcome::Consumed {
+                    next: HunkRemaining { old_remaining: 2, new_remaining: 2 },
+                    record_added: true,
+                }
+            );
+            assert_eq!(
+                s.step(HunkBodyLineKind::Removed),
+                HunkStepOutcome::Consumed {
+                    next: HunkRemaining { old_remaining: 1, new_remaining: 3 },
+                    record_added: false,
+                }
+            );
+            assert_eq!(
+                s.step(HunkBodyLineKind::Context),
+                HunkStepOutcome::Consumed {
+                    next: HunkRemaining { old_remaining: 1, new_remaining: 2 },
+                    record_added: false,
+                }
+            );
+            assert_eq!(
+                s.step(HunkBodyLineKind::NoNewline),
+                HunkStepOutcome::Consumed { next: s, record_added: false }
+            );
+
+            let no_new = HunkRemaining { old_remaining: 1, new_remaining: 0 };
+            assert_eq!(no_new.step(HunkBodyLineKind::Added), HunkStepOutcome::CountUnderflow);
+            assert_eq!(no_new.step(HunkBodyLineKind::Context), HunkStepOutcome::CountUnderflow);
+
+            let no_old = HunkRemaining { old_remaining: 0, new_remaining: 1 };
+            assert_eq!(no_old.step(HunkBodyLineKind::Removed), HunkStepOutcome::CountUnderflow);
+            assert_eq!(no_old.step(HunkBodyLineKind::Context), HunkStepOutcome::CountUnderflow);
+        }
+    }
+}
+
+mod parse_diff_name_status {
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::parse_diff_name_status;
+
+    #[test]
+    fn parses_nul_delimited_statuses_and_rejects_malformed_records() {
+        assert_eq!(parse_diff_name_status(""), Ok(Vec::new()));
+        let input = concat!(
+            "A\0crates/one/src/\u{e9}.rs\0",
+            "M\0docs/a b.md\0",
+            "D\0old.rs\0",
+            "T\0link.rs\0",
+            "U\0conflict.rs\0",
+            "X\0unknown.rs\0",
+            "B\0broken.rs\0",
+            "R100\0src_ren.rs\0dst_ren.rs\0",
+            "C095\0src_cp.rs\0dst_cp.rs\0",
+            "M\0docs/a b.md\0",
+        );
+        assert_eq!(
+            parse_diff_name_status(input),
+            Ok(vec![
+                "broken.rs".to_owned(),
+                "conflict.rs".to_owned(),
+                "crates/one/src/\u{e9}.rs".to_owned(),
+                "docs/a b.md".to_owned(),
+                "dst_cp.rs".to_owned(),
+                "dst_ren.rs".to_owned(),
+                "link.rs".to_owned(),
+                "old.rs".to_owned(),
+                "unknown.rs".to_owned(),
+            ])
+        );
+
+        for bad in [
+            "M\ta.rs\n",
+            "M\0a.rs",
+            "Z\0a.rs\0",
+            "MM\0a.rs\0",
+            "R\0a.rs\0b.rs\0",
+            "Rbad\0a.rs\0b.rs\0",
+            "\0a.rs\0",
+            "M\0",
+            "M\0\0",
+            "R100\0",
+            "R100\0\0b.rs\0",
+            "R100\0a.rs\0",
+            "R100\0a.rs\0\0",
+        ] {
+            assert!(
+                matches!(
+                    parse_diff_name_status(bad),
+                    Err(RunnerError::InvalidConfig { field: "rev", .. })
+                ),
+                "expected Err for `{bad:?}`"
+            );
+        }
+    }
+}
+
+mod parse_diff_patch {
+    use std::collections::BTreeSet;
+
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::{ParsedDiffPatch, parse_diff_patch};
+
+    #[test]
+    fn parses_hunk_counted_bodies_quoted_paths_renames_and_metadata() {
+        let patch = concat!(
+            "diff --git a/crates/one/src/lib.rs b/crates/one/src/lib.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/crates/one/src/lib.rs\n",
+            "+++ b/crates/one/src/lib.rs\n",
+            "@@ -1,2 +1,4 @@ fn one()\n",
+            " ctx\n",
+            "-old\n",
+            "\\ No newline at end of file\n",
+            "+++ b/docs/notes.md\n",
+            "+diff --git a/fake.rs b/fake.rs\n",
+            "+unsafe { x() }\n",
+            "\\ No newline at end of file\n",
+            "diff --git \"a/crates/one/src/\\303\\251 \\\"\\\\\\a\\b\\f\\n\\r\\t\\v.rs\" \"b/crates/one/src/\\303\\251 \\\"\\\\\\a\\b\\f\\n\\r\\t\\v.rs\"\n",
+            "--- /dev/null\n",
+            "+++ \"b/crates/one/src/\\303\\251 \\\"\\\\\\a\\b\\f\\n\\r\\t\\v.rs\"\t2026-12-01\n",
+            "@@ -0,0 +1 @@\n",
+            "+unsafe { y() }\n",
+            "diff --git a/x b/y.rs b/x b/y.rs\n",
+            "--- a/x b/y.rs\t\n",
+            "+++ b/x b/y.rs\t\n",
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+b\n",
+            "diff --git a/old name.rs \"b/new \\303\\251.rs\"\n",
+            "similarity index 100%\n",
+            "rename from old name.rs\n",
+            "rename to \"new \\303\\251.rs\"\n",
+            "diff --git \"a/old \\303\\251.rs\" b/plain.rs\n",
+            "copy from \"old \\303\\251.rs\"\n",
+            "copy to plain.rs\n",
+            "diff --git a/src.rs b/dst.rs\n",
+            "rename from src.rs\n",
+            "rename to dst.rs\n",
+            "diff --git a/abcd b/ef\n",
+            "rename from abcd\n",
+            "rename to ef\n",
+            "diff --git a/src b/dest\n",
+            "diff --git a/del.rs b/del.rs\n",
+            "deleted file mode 100644\n",
+            "--- a/del.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-gone\n",
+        );
+        let parsed = parse_diff_patch(patch);
+        assert!(parsed.is_ok(), "{parsed:?}");
+        if let Ok(ParsedDiffPatch { seen_files, added_lines }) = parsed {
+            let special = "crates/one/src/\u{e9} \"\\\x07\x08\x0c\n\r\t\x0b.rs".to_owned();
+            let expected_seen: BTreeSet<String> = [
+                "crates/one/src/lib.rs".to_owned(),
+                special.clone(),
+                "x b/y.rs".to_owned(),
+                "new \u{e9}.rs".to_owned(),
+                "plain.rs".to_owned(),
+                "dst.rs".to_owned(),
+                "ef".to_owned(),
+                "dest".to_owned(),
+                "del.rs".to_owned(),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(seen_files, expected_seen);
+            assert_eq!(
+                added_lines,
+                vec![
+                    ("crates/one/src/lib.rs".to_owned(), "++ b/docs/notes.md".to_owned()),
+                    (
+                        "crates/one/src/lib.rs".to_owned(),
+                        "diff --git a/fake.rs b/fake.rs".to_owned()
+                    ),
+                    ("crates/one/src/lib.rs".to_owned(), "unsafe { x() }".to_owned()),
+                    (special, "unsafe { y() }".to_owned()),
+                    ("x b/y.rs".to_owned(), "b".to_owned()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_headers_quotes_hunks_and_underflows() {
+        let bad_cases = [
+            "diff --git lib.rs lib.rs\n",
+            "diff --git a/only\n",
+            "diff --git a/ b/\n",
+            "diff --git a/ b/x\n",
+            "diff --git a/x b/\n",
+            "diff --git \"a/unterminated\n",
+            "diff --git \"a/unterminated\\\n",
+            "diff --git \"a/ok\"b/nospace\n",
+            "diff --git \"x/wrong\" b/ok\n",
+            "diff --git a/bad\"quote\n",
+            "diff --git x/bad \"b/ok\"\n",
+            "diff --git a/ok \"x/wrong\"\n",
+            "diff --git a/ok \"b/a\"b\"\n",
+            "diff --git a/ok \"b/trail\\\"\n",
+            "diff --git a/ok \"b/trail\\\n",
+            "diff --git a/ok \"b/bad\\x\"\n",
+            "diff --git a/ok \"b/bad\\3\"\n",
+            "diff --git a/ok \"b/bad\\30\"\n",
+            "diff --git a/ok \"b/bad\\380\"\n",
+            "diff --git a/ok \"b/bad\\308\"\n",
+            "diff --git a/ok \"b/\\377\"\n",
+            "diff --git a/ok \"b/bad\\400\"\n",
+            "diff --git a/ok \"b/\"\n",
+            "diff --git a/ok \"b/unclosed\n",
+            "rename to \n",
+            "rename to \"unclosed\n",
+            "copy to \"\"\n",
+            "+++ no_prefix.rs\n",
+            "+++ b/\n",
+            "@@ -0,0 +1 @@\n+orphan\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ unclosed\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -1 @@\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ x1 +1 @@\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -1 x1 @@\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ - +1 @@\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -a,1 +1 @@\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -1,+1 +1 @@\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -999999999999999999999999999999 +1 @@\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\nweird_line\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n-extra_removed\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -1 +0,0 @@\n+extra_added\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n extra_ctx\n",
+            "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -0,0 +1,2 @@\n+only_one\n",
+        ];
+        for bad in bad_cases {
+            assert!(
+                matches!(
+                    parse_diff_patch(bad),
+                    Err(RunnerError::InvalidConfig { field: "rev", .. })
+                ),
+                "expected Err for patch:\n{bad}"
+            );
+        }
+    }
+}
+
+mod parse_diff_added_lines {
+    use symbiote_babl_runner::review::parse_diff_added_lines;
+
+    #[test]
+    fn extracts_added_lines_and_propagates_patch_errors() {
+        let patch = concat!(
+            "diff --git a/a.rs b/a.rs\n",
+            "--- a/a.rs\n",
+            "+++ b/a.rs\n",
+            "@@ -1 +1,2 @@\n",
+            "-old\n",
+            "+++ b/fake.md\n",
+            "+unsafe { }\n",
+        );
+        assert_eq!(
+            parse_diff_added_lines(patch),
+            Ok(vec![
+                ("a.rs".to_owned(), "++ b/fake.md".to_owned()),
+                ("a.rs".to_owned(), "unsafe { }".to_owned()),
+            ])
+        );
+        assert!(parse_diff_added_lines("@@ -0,0 +1 @@\n+orphan\n").is_err());
+    }
+}
+
+mod check_patch_accounts_for_changed_files {
+    use std::collections::BTreeSet;
+
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::{ParsedDiffPatch, check_patch_accounts_for_changed_files};
+
+    #[test]
+    fn accepts_complete_patch_and_rejects_missing_changed_file() {
+        let seen_files: BTreeSet<String> =
+            ["a.rs".to_owned(), "b.rs".to_owned()].into_iter().collect();
+        let patch = ParsedDiffPatch { seen_files, added_lines: Vec::new() };
+        assert_eq!(
+            check_patch_accounts_for_changed_files(&["a.rs".to_owned(), "b.rs".to_owned()], &patch),
+            Ok(())
+        );
+        assert_eq!(check_patch_accounts_for_changed_files(&[], &patch), Ok(()));
+        assert!(matches!(
+            check_patch_accounts_for_changed_files(&["a.rs".to_owned(), "missing.rs".to_owned()], &patch),
+            Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                if detail.contains("missing.rs")
+        ));
+    }
+}
+
+mod bounded_signal_summary {
+    use symbiote_babl::SignalSummary;
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::bounded_signal_summary;
+
+    #[test]
+    fn escapes_non_ascii_replaces_control_chars_and_bounds_to_512_bytes() {
+        let escaped = bounded_signal_summary("added\tunsafe in `crates/one/src/\u{e9}.rs`");
+        assert_eq!(
+            escaped.as_ref().map(SignalSummary::as_str),
+            Ok("added unsafe in `crates/one/src/\\u{e9}.rs`")
+        );
+
+        let exact = "a".repeat(512);
+        assert_eq!(bounded_signal_summary(&exact).as_ref().map(|s| s.as_str().len()), Ok(512));
+
+        let over = format!("{}Z", "a".repeat(512));
+        assert_eq!(
+            bounded_signal_summary(&over).as_ref().map(SignalSummary::as_str),
+            Ok(exact.as_str())
+        );
+
+        assert!(matches!(
+            bounded_signal_summary(" \t\n\u{85} "),
+            Err(RunnerError::InvalidConfig { field: "review", .. })
+        ));
     }
 }

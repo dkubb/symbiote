@@ -543,8 +543,19 @@ proptest! {
         if let Some(opts) = prop_opts(&manifest_path, Some(&log_path), Some(&prefs_path), WorkStratum::L4) {
             let mut r_l4 = prop_git_runner(
                 oid,
-                "M\tcrates/symbiote-babl/src/lib.rs\nA\tskills/symbiote-sdlc/SKILL.md\nA\ttool.py\nM\tapps/symbiote/src/lib.rs\nM\txtask/src/lib.rs\n",
-                "+++ b/crates/symbiote-babl/src/lib.rs\n+// @REVIEW-03\n+unsafe { }\n",
+                "M\0crates/symbiote-babl/src/lib.rs\0A\0skills/symbiote-sdlc/SKILL.md\0A\0tool.py\0M\0apps/symbiote/src/lib.rs\0M\0xtask/src/lib.rs\0",
+                concat!(
+                    "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n",
+                    "--- a/crates/symbiote-babl/src/lib.rs\n",
+                    "+++ b/crates/symbiote-babl/src/lib.rs\n",
+                    "@@ -0,0 +1,2 @@\n",
+                    "+// @REVIEW-03\n",
+                    "+unsafe { }\n",
+                    "diff --git a/skills/symbiote-sdlc/SKILL.md b/skills/symbiote-sdlc/SKILL.md\n",
+                    "diff --git a/tool.py b/tool.py\n",
+                    "diff --git a/apps/symbiote/src/lib.rs b/apps/symbiote/src/lib.rs\n",
+                    "diff --git a/xtask/src/lib.rs b/xtask/src/lib.rs\n",
+                ),
             );
             let res_l4 = execute_review_with_runner(&opts, &mut r_l4);
             prop_assert!(res_l4.is_ok());
@@ -555,15 +566,15 @@ proptest! {
             }
 
             for (stratum, names, patch) in [
-                (WorkStratum::L1, "M\tcrates/symbiote-babl/src/lib.rs\n", "+++ b/crates/symbiote-babl/src/lib.rs\n+x.unwrap()\n"),
-                (WorkStratum::L1, "M\tREADME.md\n", ""),
-                (WorkStratum::L2, "M\tcrates/symbiote-babl/src/lib.rs\n", "+++ b/crates/symbiote-babl/src/lib.rs\n+admit()\n"),
-                (WorkStratum::L2, "M\tcrates/symbiote-babl/src/lib.rs\nM\tspec/features/babl.feature\n", ""),
-                (WorkStratum::L2, "M\tcrates/symbiote-babl/src/README.md\nM\tREADME.md\n", ""),
-                (WorkStratum::L3, "M\tCargo.toml\n", "+++ b/Cargo.toml\n+dep = \"*\"\n"),
-                (WorkStratum::L3, "M\tCargo.toml\nM\tdocs/architecture.md\n", ""),
-                (WorkStratum::L3, "M\tREADME.md\n", ""),
-                (WorkStratum::L4, "M\tspec/PREFERENCES.md\n", ""),
+                (WorkStratum::L1, "M\0crates/symbiote-babl/src/lib.rs\0", "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n--- a/crates/symbiote-babl/src/lib.rs\n+++ b/crates/symbiote-babl/src/lib.rs\n@@ -0,0 +1 @@\n+x.unwrap()\n"),
+                (WorkStratum::L1, "M\0README.md\0", "diff --git a/README.md b/README.md\n"),
+                (WorkStratum::L2, "M\0crates/symbiote-babl/src/lib.rs\0", "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n--- a/crates/symbiote-babl/src/lib.rs\n+++ b/crates/symbiote-babl/src/lib.rs\n@@ -0,0 +1 @@\n+admit()\n"),
+                (WorkStratum::L2, "M\0crates/symbiote-babl/src/lib.rs\0M\0spec/features/babl.feature\0", "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\ndiff --git a/spec/features/babl.feature b/spec/features/babl.feature\n"),
+                (WorkStratum::L2, "M\0crates/symbiote-babl/src/README.md\0M\0README.md\0", "diff --git a/crates/symbiote-babl/src/README.md b/crates/symbiote-babl/src/README.md\ndiff --git a/README.md b/README.md\n"),
+                (WorkStratum::L3, "M\0Cargo.toml\0", "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -0,0 +1 @@\n+dep = \"*\"\n"),
+                (WorkStratum::L3, "M\0Cargo.toml\0M\0docs/architecture.md\0", "diff --git a/Cargo.toml b/Cargo.toml\ndiff --git a/docs/architecture.md b/docs/architecture.md\n"),
+                (WorkStratum::L3, "M\0README.md\0", "diff --git a/README.md b/README.md\n"),
+                (WorkStratum::L4, "M\0spec/PREFERENCES.md\0", "diff --git a/spec/PREFERENCES.md b/spec/PREFERENCES.md\n"),
             ] {
                 let mut o = opts.clone();
                 o.stratum = stratum;
@@ -580,15 +591,15 @@ proptest! {
             }
 
             for (stratum, names, patch) in [
-                (WorkStratum::L4, "M\tcrates/a/src/lib.rs\n", "+++ b/crates/a/src/lib.rs\n+unsafe { }\n"),
-                (WorkStratum::L4, "A\tbad.py\n", ""),
-                (WorkStratum::L4, "M\tcrates/a/src/lib.rs\nM\tskills/a.md\n", ""),
-                (WorkStratum::L1, "M\tcrates/a/src/lib.rs\n", "+++ b/crates/a/src/lib.rs\n+x.unwrap()\n"),
-                (WorkStratum::L2, "M\tcrates/a/src/lib.rs\n", "+++ b/crates/a/src/lib.rs\n+admit()\n"),
-                (WorkStratum::L2, "M\tcrates/a/src/lib.rs\n", ""),
-                (WorkStratum::L3, "M\tCargo.toml\n", "+++ b/Cargo.toml\n+dep = \"*\"\n"),
-                (WorkStratum::L3, "M\tCargo.toml\n", ""),
-                (WorkStratum::L4, "M\tskills/a.md\n", ""),
+                (WorkStratum::L4, "M\0crates/a/src/lib.rs\0", "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -0,0 +1 @@\n+unsafe { }\n"),
+                (WorkStratum::L4, "A\0bad.py\0", "diff --git a/bad.py b/bad.py\n"),
+                (WorkStratum::L4, "M\0crates/a/src/lib.rs\0M\0skills/a.md\0", "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\ndiff --git a/skills/a.md b/skills/a.md\n"),
+                (WorkStratum::L1, "M\0crates/a/src/lib.rs\0", "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -0,0 +1 @@\n+x.unwrap()\n"),
+                (WorkStratum::L2, "M\0crates/a/src/lib.rs\0", "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -0,0 +1 @@\n+admit()\n"),
+                (WorkStratum::L2, "M\0crates/a/src/lib.rs\0", "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n"),
+                (WorkStratum::L3, "M\0Cargo.toml\0", "diff --git a/Cargo.toml b/Cargo.toml\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -0,0 +1 @@\n+dep = \"*\"\n"),
+                (WorkStratum::L3, "M\0Cargo.toml\0", "diff --git a/Cargo.toml b/Cargo.toml\n"),
+                (WorkStratum::L4, "M\0skills/a.md\0", "diff --git a/skills/a.md b/skills/a.md\n"),
             ] {
                 let mut o = opts.clone();
                 o.stratum = stratum;
@@ -634,18 +645,29 @@ proptest! {
             r_s3.push_error(ProcessError::IoFailed("s3".to_owned()));
             prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_s3, None).is_err());
 
+            let mut r_bad_names = prop_git_runner(oid, "M\tnot-nul\n", "");
+            prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_bad_names, None).is_err());
+            let mut r_bad_patch = prop_git_runner(oid, "M\0a.rs\0", "diff --git bad\n");
+            prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_bad_patch, None).is_err());
+            let mut r_missing_patch = prop_git_runner(oid, "M\0a.rs\0", "");
+            prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_missing_patch, None).is_err());
+
             let mut over_crates = String::new();
+            let mut over_crates_patch = String::new();
             for i in 0..65 {
-                let _ = writeln!(over_crates, "M\tcrates/c-{i}/src/lib.rs");
+                let _ = write!(over_crates, "M\0crates/c-{i}/src/lib.rs\0");
+                let _ = writeln!(over_crates_patch, "diff --git a/crates/c-{i}/src/lib.rs b/crates/c-{i}/src/lib.rs");
             }
-            let mut r_oc = prop_git_runner(oid, &over_crates, "");
+            let mut r_oc = prop_git_runner(oid, &over_crates, &over_crates_patch);
             prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_oc, None).is_err());
 
-            let mut over_tags = String::from("+++ b/crates/a/src/lib.rs\n");
+            let mut over_tags = String::from(
+                "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -0,0 +1,65 @@\n",
+            );
             for i in 0..65 {
                 let _ = writeln!(over_tags, "+// @TAG-{i}");
             }
-            let mut r_ot = prop_git_runner(oid, "M\tcrates/a/src/lib.rs\n", &over_tags);
+            let mut r_ot = prop_git_runner(oid, "M\0crates/a/src/lib.rs\0", &over_tags);
             prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_ot, None).is_err());
 
             if let Some(o_dir_log) = prop_opts(&manifest_path, Some(&dir), None, WorkStratum::L4) {
@@ -785,8 +807,14 @@ proptest! {
         prop_assert_eq!(extract_policy_stances(&over64_stance).len(), 0);
         prop_assert_eq!(extract_policy_stances("Use `tool2 extra` now.").len(), 1);
         prop_assert_eq!(extract_detector_command_stances("  && a && ruff && ruff").len(), 1);
-        prop_assert_eq!(parse_diff_name_status("\nM\nR100\ta\tb\n"), vec!["b".to_owned()]);
-        prop_assert_eq!(parse_diff_added_lines("+x\n+++ /dev/null\n+++ b/a.rs\n-old\n+y\n").len(), 1);
+        prop_assert_eq!(parse_diff_name_status("R100\0a\0b\0"), Ok(vec!["b".to_owned()]));
+        prop_assert_eq!(
+            parse_diff_added_lines(
+                "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+y\n"
+            )
+            .map(|v| v.len()),
+            Ok(1)
+        );
         prop_assert!(derive_affected_crates(&["crates/BAD/src/lib.rs".to_owned(), "README.md".to_owned()]).is_ok());
         prop_assert!(extract_linked_tags(&[("a.rs".to_owned(), "@bad".to_owned())]).is_ok());
         let long_sum = format!("a\tb {}", "x".repeat(600));
@@ -1141,6 +1169,360 @@ mod append_signals_jsonl {
                 }
             }
             drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod hunk_remaining {
+    mod is_active {
+        use proptest::prelude::*;
+        use symbiote_babl_runner::review::HunkRemaining;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn active_iff_old_or_new_remaining_is_nonzero(old in 0usize..=4, new in 0usize..=4) {
+                let state = HunkRemaining { old_remaining: old, new_remaining: new };
+                prop_assert_eq!(state.is_active(), old > 0 || new > 0);
+            }
+        }
+    }
+
+    mod step {
+        use proptest::prelude::*;
+        use symbiote_babl_runner::review::{HunkBodyLineKind, HunkRemaining, HunkStepOutcome};
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn step_matches_exact_hunk_count_transition_laws(old in 0usize..=3, new in 0usize..=3) {
+                let state = HunkRemaining { old_remaining: old, new_remaining: new };
+                let expected_add = if new == 0 {
+                    HunkStepOutcome::CountUnderflow
+                } else {
+                    HunkStepOutcome::Consumed {
+                        next: HunkRemaining { old_remaining: old, new_remaining: new - 1 },
+                        record_added: true,
+                    }
+                };
+                prop_assert_eq!(state.step(HunkBodyLineKind::Added), expected_add);
+
+                let expected_rem = if old == 0 {
+                    HunkStepOutcome::CountUnderflow
+                } else {
+                    HunkStepOutcome::Consumed {
+                        next: HunkRemaining { old_remaining: old - 1, new_remaining: new },
+                        record_added: false,
+                    }
+                };
+                prop_assert_eq!(state.step(HunkBodyLineKind::Removed), expected_rem);
+
+                let expected_ctx = if old == 0 || new == 0 {
+                    HunkStepOutcome::CountUnderflow
+                } else {
+                    HunkStepOutcome::Consumed {
+                        next: HunkRemaining { old_remaining: old - 1, new_remaining: new - 1 },
+                        record_added: false,
+                    }
+                };
+                prop_assert_eq!(state.step(HunkBodyLineKind::Context), expected_ctx);
+
+                prop_assert_eq!(
+                    state.step(HunkBodyLineKind::NoNewline),
+                    HunkStepOutcome::Consumed { next: state, record_added: false }
+                );
+            }
+        }
+    }
+}
+
+mod parse_diff_name_status {
+    use proptest::prelude::*;
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::parse_diff_name_status;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn round_trips_valid_nul_records_and_rejects_malformed_inputs(
+            stem in "[a-z0-9_-]{1,12}",
+            score in 0u16..=100,
+        ) {
+            prop_assert_eq!(parse_diff_name_status(""), Ok(Vec::new()));
+            let p1 = format!("crates/{stem}/\u{e9}.rs");
+            let p2 = format!("docs/{stem} space.md");
+            let raw = format!(
+                "A\0{p1}\0M\0{p2}\0D\0del_{stem}.rs\0T\0t_{stem}\0U\0u_{stem}\0X\0x_{stem}\0B\0b_{stem}\0R{score:03}\0old_{stem}\0ren_{stem}\0C{score:03}\0cp_old_{stem}\0cp_{stem}\0"
+            );
+            let parsed = parse_diff_name_status(&raw);
+            prop_assert!(parsed.is_ok());
+            if let Ok(paths) = parsed {
+                let ren = format!("ren_{stem}");
+                let cp = format!("cp_{stem}");
+                let old = format!("old_{stem}");
+                let cp_old = format!("cp_old_{stem}");
+                prop_assert!(paths.contains(&p1));
+                prop_assert!(paths.contains(&p2));
+                prop_assert!(paths.contains(&ren));
+                prop_assert!(paths.contains(&cp));
+                prop_assert!(!paths.contains(&old));
+                prop_assert!(!paths.contains(&cp_old));
+            }
+            for bad in [
+                "M\ta.rs\n",
+                "M\0a.rs",
+                "Z\0a.rs\0",
+                "MM\0a.rs\0",
+                "R\0a\0b\0",
+                "Rbad\0a\0b\0",
+                "\0a.rs\0",
+                "M\0",
+                "M\0\0",
+                "R100\0",
+                "R100\0\0b\0",
+                "R100\0a\0",
+                "R100\0a\0\0",
+            ] {
+                let is_rev_err = matches!(
+                    parse_diff_name_status(bad),
+                    Err(RunnerError::InvalidConfig { field: "rev", .. })
+                );
+                prop_assert!(is_rev_err);
+            }
+        }
+    }
+}
+
+mod parse_diff_patch {
+    use proptest::prelude::*;
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::parse_diff_patch;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn header_like_added_lines_and_quoted_paths_attribute_accurately(
+            stem in "[a-z0-9_-]{1,10}",
+            fake_path in "[a-z0-9_-]{1,8}",
+        ) {
+            let file = format!("crates/{stem}/src/lib.rs");
+            let quoted_file = format!("crates/{stem}/src/\u{e9} \"\\\x07\x08\x0c\n\r\t\x0b.rs");
+            let space_file = format!("x b/{stem}.rs");
+            let patch = format!(
+                concat!(
+                    "diff --git a/{file} b/{file}\n",
+                    "--- a/{file}\n",
+                    "+++ b/{file}\n",
+                    "@@ -1,2 +1,4 @@ fn item()\n",
+                    " ctx\n",
+                    "-old\n",
+                    "\\ No newline at end of file\n",
+                    "+++ b/{fake_path}.md\n",
+                    "+diff --git a/{fake_path}.rs b/{fake_path}.rs\n",
+                    "+unsafe {{ }}\n",
+                    "\\ No newline at end of file\n",
+                    "diff --git \"a/crates/{stem}/src/\\303\\251 \\\"\\\\\\a\\b\\f\\n\\r\\t\\v.rs\" \"b/crates/{stem}/src/\\303\\251 \\\"\\\\\\a\\b\\f\\n\\r\\t\\v.rs\"\n",
+                    "--- /dev/null\n",
+                    "+++ \"b/crates/{stem}/src/\\303\\251 \\\"\\\\\\a\\b\\f\\n\\r\\t\\v.rs\"\t\n",
+                    "@@ -0,0 +1 @@\n",
+                    "+unsafe {{ }}\n",
+                    "diff --git a/{space_file} b/{space_file}\n",
+                    "+++ b/{space_file}\t\n",
+                    "@@ -1 +1 @@\n",
+                    "-1\n",
+                    "+2\n",
+                    "diff --git a/old {stem}.rs \"b/new \\303\\251_{stem}.rs\"\n",
+                    "rename to \"new \\303\\251_{stem}.rs\"\n",
+                    "diff --git \"a/old \\303\\251_{stem}.rs\" b/plain_{stem}.rs\n",
+                    "copy to plain_{stem}.rs\n",
+                    "diff --git a/s_{stem}.rs b/d_{stem}.rs\n",
+                    "diff --git a/abcd b/ef\n",
+                    "diff --git a/src b/dest\n",
+                    "diff --git a/del_{stem}.rs b/del_{stem}.rs\n",
+                    "--- a/del_{stem}.rs\n",
+                    "+++ /dev/null\n",
+                    "@@ -1 +0,0 @@\n",
+                    "-gone\n",
+                ),
+                file = file,
+                fake_path = fake_path,
+                stem = stem,
+                space_file = space_file,
+            );
+            let parsed = parse_diff_patch(&patch);
+            prop_assert!(parsed.is_ok());
+            if let Ok(p) = parsed {
+                let ren_path = format!("new \u{e9}_{stem}.rs");
+                let plain_path = format!("plain_{stem}.rs");
+                let dst_path = format!("d_{stem}.rs");
+                let del_path = format!("del_{stem}.rs");
+                let fake_md = format!("{fake_path}.md");
+                prop_assert!(p.seen_files.contains(&file));
+                prop_assert!(p.seen_files.contains(&quoted_file));
+                prop_assert!(p.seen_files.contains(&space_file));
+                prop_assert!(p.seen_files.contains(&ren_path));
+                prop_assert!(p.seen_files.contains(&plain_path));
+                prop_assert!(p.seen_files.contains(&dst_path));
+                prop_assert!(p.seen_files.contains("ef"));
+                prop_assert!(p.seen_files.contains("dest"));
+                prop_assert!(p.seen_files.contains(&del_path));
+                prop_assert!(!p.seen_files.contains(&fake_md));
+                prop_assert_eq!(
+                    p.added_lines,
+                    vec![
+                        (file.clone(), format!("++ b/{fake_path}.md")),
+                        (file.clone(), format!("diff --git a/{fake_path}.rs b/{fake_path}.rs")),
+                        (file, "unsafe { }".to_owned()),
+                        (quoted_file, "unsafe { }".to_owned()),
+                        (space_file, "2".to_owned()),
+                    ]
+                );
+            }
+
+            for bad in [
+                "diff --git lib.rs lib.rs\n",
+                "diff --git a/only\n",
+                "diff --git a/ b/\n",
+                "diff --git a/ b/x\n",
+                "diff --git a/x b/\n",
+                "diff --git \"a/unterminated\n",
+                "diff --git \"a/unterminated\\\n",
+                "diff --git \"a/ok\"b/nospace\n",
+                "diff --git \"x/wrong\" b/ok\n",
+                "diff --git a/bad\"quote\n",
+                "diff --git x/bad \"b/ok\"\n",
+                "diff --git a/ok \"x/wrong\"\n",
+                "diff --git a/ok \"b/a\"b\"\n",
+                "diff --git a/ok \"b/trail\\\"\n",
+                "diff --git a/ok \"b/trail\\\n",
+                "diff --git a/ok \"b/bad\\x\"\n",
+                "diff --git a/ok \"b/bad\\3\"\n",
+                "diff --git a/ok \"b/bad\\30\"\n",
+                "diff --git a/ok \"b/bad\\380\"\n",
+                "diff --git a/ok \"b/bad\\308\"\n",
+                "diff --git a/ok \"b/\\377\"\n",
+                "diff --git a/ok \"b/bad\\400\"\n",
+                "diff --git a/ok \"b/\"\n",
+                "diff --git a/ok \"b/unclosed\n",
+                "rename to \n",
+                "rename to \"unclosed\n",
+                "copy to \"\"\n",
+                "+++ no_prefix.rs\n",
+                "+++ b/\n",
+                "@@ -0,0 +1 @@\n+orphan\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ unclosed\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -1 @@\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ x1 +1 @@\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -1 x1 @@\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ - +1 @@\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -a,1 +1 @@\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -1,+1 +1 @@\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -999999999999999999999999999999 +1 @@\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\nweird\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n-extra\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -1 +0,0 @@\n+extra\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -0,0 +1 @@\n extra\n",
+                "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -0,0 +1,2 @@\n+one\n",
+            ] {
+                let is_err = matches!(
+                    parse_diff_patch(bad),
+                    Err(RunnerError::InvalidConfig { field: "rev", .. })
+                );
+                prop_assert!(is_err);
+            }
+        }
+    }
+}
+
+mod parse_diff_added_lines {
+    use proptest::prelude::*;
+    use symbiote_babl_runner::review::parse_diff_added_lines;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn returns_added_lines_or_propagates_errors(stem in "[a-z0-9]{1,8}") {
+            let patch = format!(
+                "diff --git a/{stem}.rs b/{stem}.rs\n--- a/{stem}.rs\n+++ b/{stem}.rs\n@@ -0,0 +1,2 @@\n+++ b/fake.md\n+body_{stem}\n"
+            );
+            prop_assert_eq!(
+                parse_diff_added_lines(&patch),
+                Ok(vec![
+                    (format!("{stem}.rs"), "++ b/fake.md".to_owned()),
+                    (format!("{stem}.rs"), format!("body_{stem}")),
+                ])
+            );
+            prop_assert!(parse_diff_added_lines("@@ -0,0 +1 @@\n+orphan\n").is_err());
+        }
+    }
+}
+
+mod check_patch_accounts_for_changed_files {
+    use std::collections::BTreeSet;
+
+    use proptest::prelude::*;
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::{ParsedDiffPatch, check_patch_accounts_for_changed_files};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn fails_closed_iff_any_changed_file_is_missing_from_patch(stem in "[a-z0-9]{1,8}") {
+            let present = format!("{stem}.rs");
+            let missing = format!("missing_{stem}.rs");
+            let seen_files: BTreeSet<String> = [present.clone()].into_iter().collect();
+            let patch = ParsedDiffPatch { seen_files, added_lines: Vec::new() };
+            prop_assert_eq!(check_patch_accounts_for_changed_files(&[], &patch), Ok(()));
+            prop_assert_eq!(
+                check_patch_accounts_for_changed_files(std::slice::from_ref(&present), &patch),
+                Ok(())
+            );
+            let is_err = matches!(
+                check_patch_accounts_for_changed_files(&[present, missing.clone()], &patch),
+                Err(RunnerError::InvalidConfig { field: "rev", ref detail }) if detail.contains(&missing)
+            );
+            prop_assert!(is_err);
+        }
+    }
+}
+
+mod bounded_signal_summary {
+    use proptest::prelude::*;
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::bounded_signal_summary;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn produces_printable_ascii_within_512_bytes_and_rejects_empty(
+            prefix in "[a-zA-Z0-9]{1,12}",
+            extra_len in 0usize..=540,
+        ) {
+            let raw = format!("{prefix}\t\u{e9}\u{85}{}", "x".repeat(extra_len));
+            let res = bounded_signal_summary(&raw);
+            prop_assert!(res.is_ok());
+            if let Ok(summary) = res {
+                let text = summary.as_str();
+                let expected_prefix = format!("{prefix} \\u{{e9}}");
+                prop_assert!(text.len() <= 512);
+                prop_assert!(text.starts_with(&expected_prefix));
+                prop_assert!(text.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+            }
+            let exact = "a".repeat(512);
+            let exact_res = bounded_signal_summary(&exact);
+            prop_assert_eq!(exact_res.as_ref().map(|s| s.as_str().len()), Ok(512));
+            let is_empty_err = matches!(
+                bounded_signal_summary(" \t\n\u{85} "),
+                Err(RunnerError::InvalidConfig { field: "review", .. })
+            );
+            prop_assert!(is_empty_err);
         }
     }
 }
