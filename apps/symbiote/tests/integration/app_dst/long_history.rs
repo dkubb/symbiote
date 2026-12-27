@@ -505,3 +505,53 @@ fn a_session_outlives_many_crashes_and_power_losses() {
     let counts = [all.process_crashes, all.lost_reconciles, all.lost_events, all.restarts, long];
     assert!(all.halted && counts.iter().all(|count| *count >= 2), "a case is rare: {all:?}");
 }
+
+/// Known flaw: `T-BUG-UNSTARTED-SESSION-IS-A-DEAD-END`. Remove `should_panic` with the fix, and
+/// the removal of the state directory in [`World::recover`].
+///
+/// Bound to `spec/features/app.feature` (`@APP-47`).
+#[test]
+#[should_panic(expected = "no command can start it")]
+fn a_session_that_never_started_can_be_started() {
+    let result = start_after_early_power_loss(false)
+        .and_then(|new| start_after_early_power_loss(true).map(|resumed| vec![new, resumed]));
+    assert!(result.is_ok(), "{result:?}");
+    let ends = result.unwrap_or_default();
+    let refused = |end: &Started| matches!(end, Err(field) if field == "state_dir");
+    assert!(ends.iter().any(|end| !refused(end)), "no command can start it");
+    assert!(ends.contains(&Ok(true)), "a command starts it, and gives a wrong result: {ends:?}");
+}
+
+/// Whether the plan gave its context, or the field that a refusal names.
+type Started = Result<bool, String>;
+
+/// Run or resume a plan over what is left if the power fails before the first event is stored.
+fn start_after_early_power_loss(resume: bool) -> Result<Started, String> {
+    let scratch = ScratchDir::new("never-started")?;
+    let mut session = Session {
+        plan_path: scratch.path().join("plan.yaml"),
+        state_dir: scratch.path().join("state"),
+        model: super::build_seeded_plan(1, false),
+        world: Arc::new(Mutex::new(AppWorldState::default())),
+        ports: AppDstPorts::new(scratch.path(), 1_700_000_000_000),
+        trace: Vec::new(),
+    };
+    fs::write(&session.plan_path, session.model.render_yaml())
+        .and_then(|()| fs::create_dir(&session.state_dir))
+        .and_then(|()| fs::write(session.state_dir.join("contexts.jsonl"), ""))
+        .map_err(|e| format!("write state: {e}"))?;
+    let status = session.status()?.0;
+    if status != StatusDisposition::NotStarted {
+        return Err(format!("sym status said {status:?}"));
+    }
+    let end = session.run(&Settings::new(), resume, usize::MAX)?;
+    match end.ok_or("a run crashed by itself")? {
+        Ok(output) => {
+            let initial = initial_context_item(&session.plan_path);
+            let expected = session.model.expected_ordered_context(&initial);
+            Ok(Ok(extract_final_context(&output)? == expected))
+        }
+        Err(AppError::InvalidConfig { field, .. }) => Ok(Err(field.to_owned())),
+        Err(error) => Err(format!("ended with {error:?}")),
+    }
+}
