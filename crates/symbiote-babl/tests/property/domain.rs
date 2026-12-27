@@ -38,16 +38,33 @@ fn arb_git_oid_str() -> impl Strategy<Value = String> {
 
 proptest! {
     #[test]
-    fn format_version_decode_wire_accepts_iff_one(raw in any::<u8>()) {
-        let decoded = FormatVersion::decode_wire(raw);
-        if raw == 1 {
-            prop_assert_eq!(decoded, Ok(FormatVersion::V1));
-            prop_assert_eq!(FormatVersion::CURRENT, FormatVersion::V1);
-            prop_assert_eq!(FormatVersion::from_str("1"), Ok(FormatVersion::V1));
-        } else {
-            prop_assert_eq!(decoded, Err(UnsupportedFormatVersion { found: raw }));
-            let raw_str = format!("{raw}");
-            prop_assert!(FormatVersion::from_str(&raw_str).is_err());
+    fn format_version_decode_wire_accepts_up_to_current(
+        raw in prop_oneof![
+            Just(0u8),
+            Just(FormatVersion::CURRENT.as_inner().get()),
+            Just(FormatVersion::CURRENT.as_inner().get() + 1),
+            any::<u8>(),
+        ]
+    ) {
+        let current = FormatVersion::CURRENT.as_inner().get();
+        for candidate in [raw, current, current + 1] {
+            let decoded = FormatVersion::decode_wire(candidate);
+            let candidate_str = format!("{candidate}");
+            if (1..=current).contains(&candidate) {
+                let Ok(ver) = decoded else {
+                    return Err(TestCaseError::fail(format!(
+                        "expected Ok for format_version {candidate}, got {decoded:?}"
+                    )));
+                };
+                prop_assert_eq!(ver.as_inner().get(), candidate);
+                if candidate == current {
+                    prop_assert_eq!(ver, FormatVersion::CURRENT);
+                }
+                prop_assert_eq!(FormatVersion::from_str(&candidate_str), Ok(ver));
+            } else {
+                prop_assert_eq!(decoded, Err(UnsupportedFormatVersion { found: candidate }));
+                prop_assert!(FormatVersion::from_str(&candidate_str).is_err());
+            }
         }
         prop_assert!(FormatVersion::from_str("abc").is_err());
     }

@@ -221,13 +221,8 @@ const fn class(decoded: &Decoded) -> Class {
     }
 }
 
-/// Format version as written, and what it means for a document without other defects.
-const VERSIONS: [(&str, Class); 19] = [
-    ("0", Class::Accepted),
-    ("1", Class::Accepted),
-    ("2", Class::Accepted),
-    ("3", Class::Accepted),
-    ("4", Class::Unsupported),
+/// High-future and syntactically invalid format versions, paired with their expected class.
+const EXTRA_VERSIONS: [(&str, Class); 14] = [
     ("256", Class::Unsupported),
     ("258", Class::Unsupported),
     ("18446744073709551615", Class::Unsupported),
@@ -243,6 +238,14 @@ const VERSIONS: [(&str, Class); 19] = [
     ("{}", Class::Invalid),
     ("", Class::Invalid),
 ];
+
+fn version_choices(current: u8) -> Vec<(String, Class)> {
+    let mut out: Vec<(String, Class)> =
+        (0..=current).map(|v| (v.to_string(), Class::Accepted)).collect();
+    out.push(((u16::from(current) + 1).to_string(), Class::Unsupported));
+    out.extend(EXTRA_VERSIONS.iter().map(|&(raw, cls)| (raw.to_owned(), cls)));
+    out
+}
 
 /// The value of one field as written, and what it says if it is a good one.
 fn value(rng: &mut SimRng, key: &str) -> Result<(String, Option<String>), SimError> {
@@ -382,18 +385,25 @@ fn document(rng: &mut SimRng) -> Result<Document, SimError> {
     let labeled = ["instruction_digest", "prompt_digest"]
         .iter()
         .any(|key| said.get(key).is_some_and(|id| id.contains(':')));
-    let version =
-        if rng.chance_percent(40) { ("3", Class::Accepted) } else { pick(rng, &VERSIONS) };
+    let current = FormatVersion::CURRENT.as_u8();
+    let versions = version_choices(current);
+    let version = if rng.chance_percent(40) {
+        (current.to_string(), Class::Accepted)
+    } else {
+        versions[rng.next_usize_below(versions.len())].clone()
+    };
     let is_written = rng.chance_percent(85);
-    let (raw, mut expected) = if is_written { version } else { ("0", Class::Accepted) };
-    if expected == Class::Accepted && (!good || labeled && !matches!(raw, "2" | "3")) {
+    let (raw, mut expected) = if is_written { version } else { ("0".to_owned(), Class::Accepted) };
+    if expected == Class::Accepted && (!good || labeled && !raw.parse::<u8>().is_ok_and(|v| v >= 2))
+    {
         expected = Class::Invalid;
     }
-    let _new = said.insert("format_version", raw.to_owned());
+    let _new = said.insert("format_version", raw.clone());
     if is_written {
-        fields.insert(0, ("format_version", raw.to_owned()));
+        fields.insert(0, ("format_version", raw));
         if rng.chance_percent(5) {
-            fields.push(("format_version", pick(rng, &["0", "2", "3", "4"]).to_owned()));
+            let dup_choices = [0u16, 2u16, u16::from(current), u16::from(current) + 1];
+            fields.push(("format_version", pick(rng, &dup_choices).to_string()));
             expected = Class::Invalid;
         }
     }
