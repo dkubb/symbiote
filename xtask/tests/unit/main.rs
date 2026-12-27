@@ -2108,6 +2108,18 @@ fn run_cli_handles_missing_unknown_repo_root_and_executor_outcomes() {
     assert!(super::dispatch(TaskCommand::Coverage, Path::new("."), &["--bad".to_owned()]).is_err());
 }
 
+/// Known flaw: `T-BUG-XTASK-VERIFY-IGNORES-CHECK-NAME`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the unknown check is not named")]
+fn dispatch_refuses_a_verify_check_that_does_not_exist() {
+    let words = ["--check".to_owned(), "no-such-check".to_owned()];
+    // Here is no repository, so that verify itself ends at once.
+    let nowhere = Path::new("/no-such-repository");
+    let told = super::dispatch(TaskCommand::Verify, nowhere, &words);
+    let error = told.expect_err("a check that does not exist");
+    assert!(error.contains("no-such-check"), "the unknown check is not named: {error}");
+}
+
 #[test]
 fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<(), String> {
     let ok_path: fn(&Path) -> Result<(), String> = |_| Ok(());
