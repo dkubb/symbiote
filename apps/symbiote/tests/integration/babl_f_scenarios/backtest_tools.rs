@@ -15,10 +15,10 @@ use symbiote_adapter_cli::{
     ProcessFailure, ProcessOutput, ProcessRunner,
 };
 use symbiote_babl::{
-    AffectedCrates, BurndownMode, CandidateDetectorKind, CandidateSpec, CausalParents, ClaimStatus,
-    FormatVersion, GitOid, HumanRulingPayload, HumanVerdict, LinkedTags, PreventionLayer,
-    ProposalPayload, RationaleText, RuleId, SignalBody, SignalEvent, SignalEventParams, SignalLog,
-    SignalSource, SignalSummary, WorkStratum,
+    AffectedCrates, BacktestVerdict, BurndownMode, CandidateDetectorKind, CandidateSpec,
+    CausalParents, ClaimStatus, FormatVersion, GitOid, HumanRulingPayload, HumanVerdict,
+    LinkedTags, PreventionLayer, ProposalPayload, RationaleText, RuleId, SignalBody, SignalEvent,
+    SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_babl_runner::backtest::{
     BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS, execute_babl_f_backtest_with_ports,
@@ -353,4 +353,18 @@ fn detector_that_does_not_run_gives_no_result() {
         refused == [true; 4] && is_same,
         "a detector did not run, and the backtest has a result: {refused:?}"
     );
+}
+
+/// Known flaw: `T-BUG-BACKTEST-PATTERN-NEVER-RUNS`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the pattern is in the parent only")]
+fn pattern_that_is_only_in_the_parent_is_a_clean_catch() {
+    let dir = fresh_dir("pattern");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let opts = workshop_opts(&dir, "$X.unwrap()").expect("options");
+    let mut tools = Workshop::new(dir.clone());
+    let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    drop(fs::remove_dir_all(&dir));
+    let verdict = told.map(|told| told.verdict);
+    assert_eq!(verdict, Ok(BacktestVerdict::CleanCatch), "the pattern is in the parent only");
 }
