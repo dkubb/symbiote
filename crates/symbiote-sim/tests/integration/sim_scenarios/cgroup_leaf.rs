@@ -268,12 +268,21 @@ fn leaf_step(
                 check(full == inside, "cgroup_leaf_tier")?;
                 let joined = fs.now().leaves.get(&dir).is_some_and(|all| all.contains_key(&LEADER));
                 check(joined, "cgroup_leaf_attached_nobody")?;
-            } else if state == CgroupLeafState::Prepared && fs.now().faults <= faults + 1 {
-                // Only the attach failed, so nothing kept the leaf from being removed.
-                check(fs.members(&dir).is_none(), "cgroup_leaf_failed_attach_left_it")?;
+            } else if state == CgroupLeafState::Prepared {
+                let gone = fs.members(&dir).is_none();
+                let next = leaf.state();
+                let valid_next =
+                    matches!(next, CgroupLeafState::AttachFailed | CgroupLeafState::CleanedUp);
+                check(valid_next, "cgroup_leaf_failed_attach_state")?;
+                check(!next.is_cleaned_up() || gone, "cgroup_leaf_failed_attach_left_it")?;
+                if fs.now().faults <= faults + 1 {
+                    check(gone, "cgroup_leaf_failed_attach_left_it")?;
+                }
+            } else {
+                check(leaf.state() == state, "cgroup_leaf_reattach_changed_state")?;
             }
         }
-        2 if state != CgroupLeafState::Prepared => {
+        2 if state.is_active_containment() => {
             fs.join(&dir, LEADER + 1 + u32::try_from(rng.next_usize_below(9)).unwrap_or(0));
         }
         3 => {
@@ -335,10 +344,18 @@ fn drive_leaf(
     let name = leaf_name(u64::try_from(number).unwrap_or(0))?;
     let dir = root()?.as_path().join(name.as_str());
     match CgroupV2Leaf::prepare(&root()?, &name, fs.clone()) {
-        Err(_) => {
+        Err(err) => {
             let faults = fs.now().faults;
             check(faults > 0 || !has_kill, "cgroup_leaf_not_prepared")?;
             check(faults > 0 || fs.members(&dir).is_none(), "cgroup_leaf_failed_prepare_left_it")?;
+            if fs.members(&dir).is_some() {
+                let reported = matches!(
+                    err,
+                    CgroupV2Error::KillControlUnsupported { ref detail }
+                        if detail.contains("leftover leaf")
+                );
+                check(reported, "cgroup_leaf_failed_prepare_hid_leftover")?;
+            }
         }
         Ok(mut leaf) => {
             check(has_kill, "cgroup_leaf_prepared_without_kill")?;
@@ -357,8 +374,7 @@ fn drive_leaf(
                 check(doomed, "cgroup_leaf_drop_left_a_process")?;
                 report.dropped += usize::from(inside > 0);
             }
-            // A cleanup is not tried again after a failed attach, so a fault there may leave it.
-            if clean && dying_ms == 0 && !state.is_cleaned_up() {
+            if state.is_cleaned_up() || (clean && dying_ms == 0) {
                 check(fs.members(&dir).is_none(), "cgroup_leaf_drop_left_the_leaf")?;
             }
         }

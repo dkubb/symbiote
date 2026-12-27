@@ -125,8 +125,12 @@ tasks:
     case. Check that prepare, which also ignores a failed removal, at least reports
     it. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped
     cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  git_branch: dkubb/fix/cgroup-failed-attach-forgets-leaf
+  git_base_revision: e400f311054e2b35bd6b2a61c253073a18c5aebb
+  git_head_revision: 526fe4389547b82605026f404f7f8b3ea2947ee6
+  evidence: 'Added closed CgroupLeafState::AttachFailed state, Verus transition helpers (can_attach, after_attach_failure, after_cleanup_attempt) and proofs (lemma_cleaned_up_requires_confirmed_removal, lemma_attach_failed_refuses_reattach_and_allows_cleanup), single checked removal path so failed attach stays AttachFailed until removal is confirmed and refuses re-attach while allowing cleanup_leaf and Drop retries, and leftover leaf reporting in CgroupV2Leaf::prepare (493c67eee). Removed should_panic from attach_pid::a_leaf_that_could_not_be_removed_after_a_failed_attach_is_removed_later, tightened cgroup_leaf DST oracles (cgroup_leaf_failed_attach_left_it, cgroup_leaf_drop_left_the_leaf, cgroup_leaf_failed_prepare_hid_leftover), updated @SIM-41 and docs/verification.md, and ratcheted symbiote-adapter-cli Verus floor 678 -> 683 (526fe4389). Verified on macOS arm64: cargo xtask fmt-check, lint, test (4920 workspace + xtask + doctests), doc-build, deny, verify, docs, verus (all 16 packages; symbiote-adapter-cli 683 verified, 0 errors, 0 auto-triggers), coverage --fixed and --property (workspace 63474/63474 regions, 8367/8367 functions, 65892/65892 lines, 6790/6790 branches; xtask 21158/21158 regions, 1731/1731 functions, 19348/19348 lines, 4860/4860 branches; 100.00% 4-axis), isolated RTI across all 11 changed/added public functions (unit=true, property=true, combined=true, 0 surviving mutants), and 1000-seed cgroup_leaf DST window. Independent read-only sibling sweep over crates/symbiote-adapter-cli/src/ reported for triage. Recorded head: 526fe4389547b82605026f404f7f8b3ea2947ee6.'
 - id: T-BUG-DST-SEED-WINDOW-IGNORED
   title: Fix cargo xtask dst seed windows never reaching the simulator
   description: 'Maturity: publishable. cargo xtask dst passes --start-seed, --seeds,

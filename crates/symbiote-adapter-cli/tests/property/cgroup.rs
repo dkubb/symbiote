@@ -1,7 +1,8 @@
 use core::num::NonZeroU32;
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use proptest::prelude::*;
 
@@ -12,31 +13,69 @@ use super::{
 use crate::runner::ContainmentTier;
 
 #[derive(Debug, Default)]
-struct PropCgroupFs {
+struct PropCgroupFsInner {
     has_procs: bool,
     has_kill: bool,
-    pids: Mutex<Vec<u32>>,
+    create_err: Option<io::ErrorKind>,
+    attach_err: Option<io::ErrorKind>,
+    remove_outcomes: VecDeque<Result<(), io::ErrorKind>>,
+    dir_present: bool,
+    remove_calls: usize,
+    kill_writes: usize,
+    pids: Vec<u32>,
 }
+
+#[derive(Debug, Default, Clone)]
+struct PropCgroupFs(Arc<Mutex<PropCgroupFsInner>>);
 
 impl PropCgroupFs {
     fn new(has_procs: bool, has_kill: bool) -> Self {
-        Self { has_procs, has_kill, pids: Mutex::new(Vec::new()) }
+        Self(Arc::new(Mutex::new(PropCgroupFsInner {
+            has_procs,
+            has_kill,
+            ..PropCgroupFsInner::default()
+        })))
+    }
+
+    fn with_state<Out>(&self, f: impl FnOnce(&mut PropCgroupFsInner) -> Out) -> Out {
+        let mut guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
     }
 }
 
 impl CgroupV2Fs for PropCgroupFs {
     fn create_leaf_dir(&self, _leaf_dir: &Path) -> io::Result<()> {
+        let mut guard = self.0.lock().map_err(|_| io::Error::other("prop cgroup lock poisoned"))?;
+        if let Some(kind) = guard.create_err.take() {
+            return Err(io::Error::new(kind, "prop create failed"));
+        }
+        guard.dir_present = true;
         Ok(())
     }
 
     fn remove_leaf_dir(&self, _leaf_dir: &Path) -> io::Result<()> {
+        let mut guard = self.0.lock().map_err(|_| io::Error::other("prop cgroup lock poisoned"))?;
+        guard.remove_calls += 1;
+        if let Some(outcome) = guard.remove_outcomes.pop_front() {
+            return match outcome {
+                Ok(()) => {
+                    guard.dir_present = false;
+                    Ok(())
+                }
+                Err(kind) => Err(io::Error::new(kind, "prop remove failed")),
+            };
+        }
+        guard.dir_present = false;
         Ok(())
     }
 
     fn control_file_exists(&self, _leaf_dir: &Path, file: CgroupControlFile) -> bool {
+        let Ok(guard) = self.0.lock() else {
+            return false;
+        };
         match file {
-            CgroupControlFile::Procs => self.has_procs,
-            CgroupControlFile::Kill => self.has_kill,
+            CgroupControlFile::Procs => guard.has_procs,
+            CgroupControlFile::Kill => guard.has_kill,
         }
     }
 
@@ -46,27 +85,30 @@ impl CgroupV2Fs for PropCgroupFs {
         file: CgroupControlFile,
         bytes: &[u8],
     ) -> io::Result<()> {
-        let mut guard =
-            self.pids.lock().map_err(|_| io::Error::other("prop cgroup lock poisoned"))?;
+        let mut guard = self.0.lock().map_err(|_| io::Error::other("prop cgroup lock poisoned"))?;
         match file {
             CgroupControlFile::Procs => {
+                if let Some(kind) = guard.attach_err.take() {
+                    return Err(io::Error::new(kind, "prop attach failed"));
+                }
                 let pid = core::str::from_utf8(bytes)
                     .ok()
                     .and_then(|s| s.trim().parse::<u32>().ok())
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad pid"))?;
-                guard.push(pid);
+                guard.pids.push(pid);
                 Ok(())
             }
             CgroupControlFile::Kill => {
-                guard.clear();
+                guard.kill_writes += 1;
+                guard.pids.clear();
                 Ok(())
             }
         }
     }
 
     fn read_control_file(&self, _leaf_dir: &Path, _file: CgroupControlFile) -> io::Result<String> {
-        let guard = self.pids.lock().map_err(|_| io::Error::other("prop cgroup lock poisoned"))?;
-        Ok(guard.iter().map(u32::to_string).collect::<Vec<_>>().join("\n"))
+        let guard = self.0.lock().map_err(|_| io::Error::other("prop cgroup lock poisoned"))?;
+        Ok(guard.pids.iter().map(u32::to_string).collect::<Vec<_>>().join("\n"))
     }
 }
 
@@ -107,6 +149,8 @@ mod cgroup_procs_state {
 }
 
 mod cgroup_leaf_state {
+    use verin::ClosedSet as _;
+
     use super::*;
 
     mod is_active_containment {
@@ -114,7 +158,7 @@ mod cgroup_leaf_state {
 
         proptest! {
             #[test]
-            fn active_and_cleaned_up_are_always_disjoint(idx in 0usize..4) {
+            fn active_and_cleaned_up_are_always_disjoint(idx in 0usize..CgroupLeafState::COUNT) {
                 let state = CgroupLeafState::members()[idx];
                 prop_assert_eq!(
                     state.is_active_containment(),
@@ -130,9 +174,63 @@ mod cgroup_leaf_state {
 
         proptest! {
             #[test]
-            fn matches_cleaned_up_variant_for_every_member(idx in 0usize..4) {
+            fn matches_cleaned_up_variant_for_every_member(idx in 0usize..CgroupLeafState::COUNT) {
                 let state = CgroupLeafState::members()[idx];
                 prop_assert_eq!(state.is_cleaned_up(), state == CgroupLeafState::CleanedUp);
+            }
+        }
+    }
+
+    mod can_attach {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_prepared_variant_only(idx in 0usize..CgroupLeafState::COUNT) {
+                let state = CgroupLeafState::members()[idx];
+                prop_assert_eq!(state.can_attach(), state == CgroupLeafState::Prepared);
+            }
+        }
+    }
+
+    mod after_attach_failure {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn cleans_up_iff_directory_removal_is_confirmed(dir_gone in any::<bool>()) {
+                let next = CgroupLeafState::after_attach_failure(dir_gone);
+                prop_assert_eq!(next.is_cleaned_up(), dir_gone);
+                prop_assert_eq!(
+                    next,
+                    if dir_gone {
+                        CgroupLeafState::CleanedUp
+                    } else {
+                        CgroupLeafState::AttachFailed
+                    }
+                );
+                prop_assert!(!next.can_attach());
+                prop_assert!(!next.is_active_containment());
+            }
+        }
+    }
+
+    mod after_cleanup_attempt {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn reaches_cleaned_up_iff_already_cleaned_up_or_removal_confirmed(
+                idx in 0usize..CgroupLeafState::COUNT,
+                dir_gone in any::<bool>(),
+            ) {
+                let state = CgroupLeafState::members()[idx];
+                let next = state.after_cleanup_attempt(dir_gone);
+                if dir_gone {
+                    prop_assert_eq!(next, CgroupLeafState::CleanedUp);
+                } else {
+                    prop_assert_eq!(next, state);
+                }
             }
         }
     }
@@ -252,7 +350,10 @@ mod cgroup_v2_leaf {
             fn full_lifecycle_empties_procs_and_cleans_up_for_any_pid(
                 raw_pid in 1u32..50_000,
                 seq in 0u64..1_000,
+                create_fails in any::<bool>(),
+                has_procs in any::<bool>(),
                 has_kill in any::<bool>(),
+                remove_mode in 0u8..3,
                 pre_exec in any::<bool>(),
             ) {
                 let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
@@ -262,12 +363,41 @@ mod cgroup_v2_leaf {
                     return Ok(());
                 };
                 let name = CgroupLeafName::for_spawn(pid, seq);
-                let fs = PropCgroupFs::new(true, has_kill);
-                let res = CgroupV2Leaf::prepare(&root, &name, fs);
-                if !has_kill {
-                    let unsupported =
-                        matches!(res, Err(CgroupV2Error::KillControlUnsupported { .. }));
-                    prop_assert!(unsupported);
+                let fs = PropCgroupFs::new(has_procs, has_kill);
+                fs.with_state(|s| {
+                    if create_fails {
+                        s.create_err = Some(io::ErrorKind::PermissionDenied);
+                    }
+                    match remove_mode {
+                        1 => s.remove_outcomes.push_back(Err(io::ErrorKind::NotFound)),
+                        2 => s.remove_outcomes.push_back(Err(io::ErrorKind::ResourceBusy)),
+                        _ => {}
+                    }
+                });
+                let res = CgroupV2Leaf::prepare(&root, &name, fs.clone());
+                if create_fails {
+                    let is_create_err = matches!(res, Err(CgroupV2Error::CreateLeafFailed { .. }));
+                    prop_assert!(is_create_err, "create error returns CreateLeafFailed");
+                    return Ok(());
+                }
+                if !has_procs || !has_kill {
+                    let expected_path = format!("/sys/fs/cgroup/symbiote/{}", name.as_str());
+                    match res {
+                        Err(CgroupV2Error::KillControlUnsupported { detail }) => {
+                            if remove_mode == 2 {
+                                prop_assert!(detail.contains("leftover leaf"));
+                                prop_assert!(detail.contains(&expected_path));
+                                prop_assert!(detail.contains("prop remove failed"));
+                            } else {
+                                prop_assert_eq!(
+                                    detail,
+                                    "leaf cgroup missing cgroup.procs or cgroup.kill"
+                                );
+                            }
+                        }
+                        other => prop_assert!(false, "unexpected prepare result: {other:?}"),
+                    }
+                    prop_assert_eq!(fs.with_state(|s| s.remove_calls), 1);
                     return Ok(());
                 }
                 prop_assert!(res.is_ok());
@@ -290,6 +420,13 @@ mod cgroup_v2_leaf {
                     prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
                     prop_assert_eq!(leaf.kill_cgroup(), Ok(()));
                     prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Empty));
+                    if remove_mode == 2 {
+                        let is_cleanup_err = matches!(
+                            leaf.cleanup_leaf(),
+                            Err(CgroupV2Error::CleanupFailed { .. })
+                        );
+                        prop_assert!(is_cleanup_err, "busy remove returns CleanupFailed");
+                    }
                     prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
                     prop_assert_eq!(leaf.state(), CgroupLeafState::CleanedUp);
                     prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
@@ -303,7 +440,12 @@ mod cgroup_v2_leaf {
 
         proptest! {
             #[test]
-            fn post_spawn_attach_always_stays_process_group_only(raw_pid in 1u32..50_000) {
+            fn post_spawn_attach_handles_success_reattach_and_failed_removal(
+                raw_pid in 1u32..50_000,
+                fail_write in any::<bool>(),
+                remove_mode in 0u8..3,
+                retry_via_drop in any::<bool>(),
+            ) {
                 let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
                     return Ok(());
                 };
@@ -312,12 +454,68 @@ mod cgroup_v2_leaf {
                 };
                 let name = CgroupLeafName::for_spawn(pid, 1);
                 let fs = PropCgroupFs::new(true, true);
-                if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs) {
-                    prop_assert_eq!(leaf.attach_pid(pid), Ok(()));
-                    prop_assert_eq!(leaf.state(), CgroupLeafState::Attached);
-                    prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
-                    prop_assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PostSpawn);
-                    prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) {
+                    if fail_write {
+                        fs.with_state(|s| {
+                            s.attach_err = Some(io::ErrorKind::PermissionDenied);
+                            match remove_mode {
+                                1 => s.remove_outcomes.push_back(Err(io::ErrorKind::NotFound)),
+                                2 => s.remove_outcomes.push_back(Err(io::ErrorKind::ResourceBusy)),
+                                _ => {}
+                            }
+                        });
+                        let err = leaf.attach_pid(pid);
+                        let is_attach_err = matches!(err, Err(CgroupV2Error::AttachFailed { .. }));
+                        prop_assert!(is_attach_err, "write failure returns AttachFailed");
+                        if let Err(CgroupV2Error::AttachFailed { detail }) = err {
+                            prop_assert!(detail.contains("prop attach failed"));
+                            if remove_mode == 2 {
+                                prop_assert!(detail.contains("prop remove failed"));
+                            } else {
+                                prop_assert!(!detail.contains("prop remove failed"));
+                            }
+                        }
+                        if remove_mode == 2 {
+                            prop_assert_eq!(leaf.state(), CgroupLeafState::AttachFailed);
+                            prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                            let refused_reattach = matches!(
+                                leaf.attach_pid(pid),
+                                Err(CgroupV2Error::AttachFailed { ref detail })
+                                    if detail.contains("attach_failed")
+                            );
+                            prop_assert!(refused_reattach, "AttachFailed refuses reattach");
+                            prop_assert!(fs.with_state(|s| s.dir_present));
+                            if retry_via_drop {
+                                drop(leaf);
+                                prop_assert!(!fs.with_state(|s| s.dir_present));
+                                prop_assert_eq!(fs.with_state(|s| s.kill_writes), 0);
+                            } else {
+                                prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
+                                prop_assert_eq!(leaf.state(), CgroupLeafState::CleanedUp);
+                                prop_assert!(!fs.with_state(|s| s.dir_present));
+                            }
+                        } else {
+                            prop_assert_eq!(leaf.state(), CgroupLeafState::CleanedUp);
+                            let refused_after_cleanup = matches!(
+                                leaf.attach_pid(pid),
+                                Err(CgroupV2Error::AttachFailed { ref detail })
+                                    if detail.contains("cleaned_up")
+                            );
+                            prop_assert!(refused_after_cleanup, "CleanedUp refuses reattach");
+                        }
+                    } else {
+                        prop_assert_eq!(leaf.attach_pid(pid), Ok(()));
+                        prop_assert_eq!(leaf.state(), CgroupLeafState::Attached);
+                        prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
+                        prop_assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PostSpawn);
+                        prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                        let refused_attached = matches!(
+                            leaf.attach_pid(pid),
+                            Err(CgroupV2Error::AttachFailed { ref detail })
+                                if detail.contains("attached")
+                        );
+                        prop_assert!(refused_attached, "Attached refuses reattach");
+                    }
                 }
             }
         }
@@ -328,7 +526,11 @@ mod cgroup_v2_leaf {
 
         proptest! {
             #[test]
-            fn pre_exec_attach_establishes_full_containment_while_active(raw_pid in 1u32..50_000) {
+            fn pre_exec_attach_establishes_full_containment_and_fails_closed(
+                raw_pid in 1u32..50_000,
+                fail_write in any::<bool>(),
+                remove_mode in 0u8..3,
+            ) {
                 let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
                     return Ok(());
                 };
@@ -337,12 +539,112 @@ mod cgroup_v2_leaf {
                 };
                 let name = CgroupLeafName::for_spawn(pid, 2);
                 let fs = PropCgroupFs::new(true, true);
-                if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs) {
-                    prop_assert_eq!(leaf.attach_pre_exec_pid(pid), Ok(()));
-                    prop_assert_eq!(leaf.state(), CgroupLeafState::Attached);
-                    prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
-                    prop_assert_eq!(leaf.attachment_timing(), CgroupAttachmentTiming::PreExecAtomic);
-                    prop_assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
+                if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) {
+                    if fail_write {
+                        fs.with_state(|s| {
+                            s.attach_err = Some(io::ErrorKind::PermissionDenied);
+                            match remove_mode {
+                                1 => s.remove_outcomes.push_back(Err(io::ErrorKind::NotFound)),
+                                2 => s.remove_outcomes.push_back(Err(io::ErrorKind::ResourceBusy)),
+                                _ => {}
+                            }
+                        });
+                        let err = leaf.attach_pre_exec_pid(pid);
+                        let is_attach_err = matches!(err, Err(CgroupV2Error::AttachFailed { .. }));
+                        prop_assert!(is_attach_err, "pre-exec write failure returns AttachFailed");
+                        if let Err(CgroupV2Error::AttachFailed { detail }) = err {
+                            prop_assert!(detail.contains("prop attach failed"));
+                            if remove_mode == 2 {
+                                prop_assert!(detail.contains("prop remove failed"));
+                            } else {
+                                prop_assert!(!detail.contains("prop remove failed"));
+                            }
+                        }
+                        if remove_mode == 2 {
+                            prop_assert_eq!(leaf.state(), CgroupLeafState::AttachFailed);
+                            prop_assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                            let refused_reattach = matches!(
+                                leaf.attach_pre_exec_pid(pid),
+                                Err(CgroupV2Error::AttachFailed { ref detail })
+                                    if detail.contains("attach_failed")
+                            );
+                            prop_assert!(refused_reattach, "AttachFailed refuses pre-exec reattach");
+                            prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
+                            prop_assert_eq!(leaf.state(), CgroupLeafState::CleanedUp);
+                        } else {
+                            prop_assert_eq!(leaf.state(), CgroupLeafState::CleanedUp);
+                        }
+                    } else {
+                        prop_assert_eq!(leaf.attach_pre_exec_pid(pid), Ok(()));
+                        prop_assert_eq!(leaf.state(), CgroupLeafState::Attached);
+                        prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
+                        prop_assert_eq!(
+                            leaf.attachment_timing(),
+                            CgroupAttachmentTiming::PreExecAtomic
+                        );
+                        prop_assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
+                        let refused_attached = matches!(
+                            leaf.attach_pre_exec_pid(pid),
+                            Err(CgroupV2Error::AttachFailed { ref detail })
+                                if detail.contains("attached")
+                        );
+                        prop_assert!(refused_attached, "Attached refuses pre-exec reattach");
+                    }
+                }
+            }
+        }
+    }
+
+    mod cleanup_leaf {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn marks_cleaned_up_only_after_confirmed_removal_and_is_idempotent(
+                raw_pid in 1u32..50_000,
+                start_attach_failed in any::<bool>(),
+                remove_mode in 0u8..3,
+            ) {
+                let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") else {
+                    return Ok(());
+                };
+                let Some(pid) = NonZeroU32::new(raw_pid) else {
+                    return Ok(());
+                };
+                let name = CgroupLeafName::for_spawn(pid, 5);
+                let fs = PropCgroupFs::new(true, true);
+                if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) {
+                    let expected_before = if start_attach_failed {
+                        fs.with_state(|s| {
+                            s.attach_err = Some(io::ErrorKind::PermissionDenied);
+                            s.remove_outcomes.push_back(Err(io::ErrorKind::ResourceBusy));
+                        });
+                        prop_assert!(leaf.attach_pid(pid).is_err());
+                        CgroupLeafState::AttachFailed
+                    } else {
+                        CgroupLeafState::Prepared
+                    };
+                    prop_assert_eq!(leaf.state(), expected_before);
+                    fs.with_state(|s| match remove_mode {
+                        1 => s.remove_outcomes.push_back(Err(io::ErrorKind::NotFound)),
+                        2 => s.remove_outcomes.push_back(Err(io::ErrorKind::ResourceBusy)),
+                        _ => {}
+                    });
+                    if remove_mode == 2 {
+                        let is_cleanup_err = matches!(
+                            leaf.cleanup_leaf(),
+                            Err(CgroupV2Error::CleanupFailed { .. })
+                        );
+                        prop_assert!(is_cleanup_err, "busy cleanup returns CleanupFailed");
+                        prop_assert_eq!(leaf.state(), expected_before);
+                        prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
+                    } else {
+                        prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
+                    }
+                    prop_assert_eq!(leaf.state(), CgroupLeafState::CleanedUp);
+                    let calls = fs.with_state(|s| s.remove_calls);
+                    prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
+                    prop_assert_eq!(fs.with_state(|s| s.remove_calls), calls);
                 }
             }
         }

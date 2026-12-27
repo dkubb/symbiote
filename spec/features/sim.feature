@@ -415,6 +415,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When a leaf is attached, killed, probed, cleaned, removed from outside and dropped in any order, or holds the child of a process runner
       Then a probe says what the leaf holds, or fails
       And a leaf counts as cleaned up only if its directory is gone, and a refused cleanup changes nothing
+      And a leaf whose attachment fails refuses re-attachment and remains eligible for cleanup until its directory is removed, while a failed prepare removal reports the leftover directory
       And an output or a confirmed stop comes only after the last member died and the leaf was removed
       And full containment is claimed only for a child that started inside its leaf
       And the stop of each run is confirmed in the end
