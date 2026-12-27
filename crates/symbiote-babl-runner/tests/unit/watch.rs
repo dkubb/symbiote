@@ -3162,3 +3162,86 @@ mod collect_pass_artifacts_with_tag {
         assert_eq!(checked, Some(()));
     }
 }
+
+/// What a run leaves in its signal log and on the disk when it is killed, finds much, or is not
+/// alone.
+mod execute_watch_with_ports {
+    use core::fmt::Write as _;
+
+    use symbiote_babl_runner::watch::WatchReport;
+
+    use super::*;
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    /// Run the watch once over a log with `bytes`, with one passing `verify`, or with a sweep that
+    /// has `failures`, each of a track and a seed. Returns how the run ended, and what the log
+    /// then has.
+    fn run_over(
+        label: &str,
+        bytes: &str,
+        failures: &[(u8, u64)],
+    ) -> Option<(Result<WatchReport, RunnerError>, String)> {
+        let dir = fresh_temp_dir(label);
+        let log = dir.join("signals.jsonl");
+        fs::write(&log, bytes).ok()?;
+        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        let mut options = make_watch_options(
+            Some(WatchScratchDir::try_new(text(dir.join("scratch"))).ok()?),
+            Some(SignalLogPath::try_new(text(log.clone())).ok()?),
+        )?;
+        if failures.is_empty() {
+            options.max_passes = WatchMaxPasses::const_new::<1>();
+        }
+        let clock = Arc::new(ManualClock::new());
+        let mut runner = ScriptedWatchRunner::new(Arc::clone(&clock));
+        runner.push_ok(&format!("{OID_A}\n"));
+        runner.push_worktree_add_ok();
+        runner.push_ok("");
+        runner.push_ok(&format!("{OID_A}\n"));
+        let mut output = String::new();
+        for (track, seed) in failures {
+            let _ = writeln!(
+                output,
+                "DST-FAILURE track=t{track} seed={seed} trials=1 repeats=true replay=\"r\" error=E"
+            );
+        }
+        output.push_str(
+            "dst: all 9 seed-window tracks finished start_seed=0 seeds=25 trials=1 (failed: some)",
+        );
+        runner.push_fail(1, &output);
+        let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+        let wait = ManualDrainWait::new(Arc::clone(&clock));
+        let ended = execute_watch_with_ports(
+            &options,
+            &mut runner,
+            &clock,
+            &ids,
+            &wait,
+            &AtomicBool::new(false),
+        );
+        let after = fs::read_to_string(&log).ok()?;
+        drop(fs::remove_dir_all(&dir));
+        Some((ended, after))
+    }
+
+    /// Known flaw: `T-BUG-WATCH-TORN-LINE-STOPS-IT`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "the watch does not start after a torn line")]
+    fn watch_starts_again_after_a_torn_last_line() {
+        let torn = &LOG[..LOG.len() - 20];
+        let (ended, _) = run_over("torn-line", torn, &[]).expect("a run");
+        assert!(ended.is_ok(), "the watch does not start after a torn line: {ended:?}");
+    }
+
+    /// Known flaw: `T-BUG-WATCH-TORN-LINE-STOPS-IT`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "the next signal spoiled the log")]
+    fn next_signal_starts_a_line_of_its_own_after_a_line_without_an_end() {
+        let (ended, after) = run_over("open-line", LOG.trim_end(), &[]).expect("a run");
+        assert!(ended.is_ok(), "{ended:?}");
+        let read = parse_and_replay_signal_log(&after);
+        assert!(read.is_ok(), "the next signal spoiled the log: {read:?}");
+    }
+}
