@@ -1025,16 +1025,36 @@ mod preference_changes {
     #[test]
     #[should_panic(expected = "a rule that wins and is superseded has one state")]
     fn a_ruling_that_supersedes_its_winner_is_refused_or_replays_the_same() {
-        let states = rule_on_contested_winner();
+        let states = rule_on_tension(1, HumanVerdict::Accepted, Some(WEAK));
         assert!(states.is_ok(), "the tension must be logged: {states:?}");
         // The fix may also refuse such a ruling.
         let is_same = states.is_ok_and(|states| states.is_none_or(|[now, later]| now == later));
         assert!(is_same, "a rule that wins and is superseded has one state");
     }
 
-    /// The states of the contested rule that a ruling lets win and supersedes: at once, and after a
-    /// replay. `None` if the ruling is refused.
-    fn rule_on_contested_winner() -> Result<Option<[PreferenceStatus; 2]>, String> {
+    /// Known flaw: `T-BUG-BABL-TRADE-OFF-OF-REFUSED-CLAIM`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "a trade-off changes no rule unless the ruling agrees")]
+    fn a_trade_off_of_a_ruling_that_does_not_agree_changes_no_rule() {
+        for verdict in [HumanVerdict::Rejected, HumanVerdict::Deferred, HumanVerdict::Contested] {
+            let states = rule_on_tension(2, verdict, None);
+            assert!(matches!(states, Ok(Some(_))), "the ruling must be recorded: {states:?}");
+            assert_eq!(
+                states,
+                Ok(Some([[PreferenceStatus::Contested; 2]; 2])),
+                "a trade-off changes no rule unless the ruling agrees"
+            );
+        }
+    }
+
+    /// The states of two contested rules after a ruling with a trade-off that the weak one wins: at
+    /// once, and after a replay. `None` if the ruling is refused. Event 1 is the tension between
+    /// the rules, and event 2 is an observation.
+    fn rule_on_tension(
+        target: u64,
+        verdict: HumanVerdict,
+        supersedes: Option<&str>,
+    ) -> Result<Option<[[PreferenceStatus; 2]; 2]>, String> {
         let mut log = SignalLog::with_defaults();
         let tension = PreferenceTension::try_new(
             rule_id(STRONG)?,
@@ -1055,6 +1075,7 @@ mod preference_changes {
         });
         let event = event.map_err(|e| format!("{e:?}"))?;
         log.admit(ev_id(1, 1)?, event).map(drop).map_err(|e| format!("{e:?}"))?;
+        observe(&mut log, 2, None)?;
         let study = TradeOffCaseStudy::try_new(
             rule_id(WEAK)?,
             rule_id(STRONG)?,
@@ -1064,18 +1085,19 @@ mod preference_changes {
         );
         let request = RulingRequest {
             event_id: ev_id(9, 1)?,
-            target_event: ev_id(1, 1)?,
-            verdict: HumanVerdict::Accepted,
+            target_event: ev_id(1, target)?,
+            verdict,
             commit_oid: oid()?,
             rationale: rationale("weak wins")?,
             trade_off: Some(study.map_err(|e| format!("{e:?}"))?),
-            supersedes_rule: Some(rule_id(WEAK)?),
+            supersedes_rule: supersedes.map(rule_id).transpose()?,
             retirement_gate: None,
         };
         let mut live = resolve_preference_states(&rules()?, &log);
         let is_recorded = apply_human_ruling(&mut log, &mut live, request).is_ok();
         let replayed = resolve_preference_states(&rules()?, &log);
-        Ok(is_recorded.then_some([live[1].status, replayed[1].status]))
+        let states = |rules: &[PreferenceRule]| [rules[0].status, rules[1].status];
+        Ok(is_recorded.then_some([states(&live), states(&replayed)]))
     }
 
     /// The gate for the weak rule when a mutant survived and a backtest was clean.
