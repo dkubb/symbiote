@@ -710,3 +710,41 @@ fn merge_pr_domain_types_enforce_bounds_and_wire_names() -> Result<(), String> {
     assert!(!filtered_sel.is_seed_tracks_only());
     Ok(())
 }
+
+#[test]
+fn verify_check_closed_sets_round_trip_and_classify_bijectively() -> Result<(), String> {
+    for &top in super::TopLevelVerifyCheck::members() {
+        assert_eq!(super::TopLevelVerifyCheck::parse(top.as_str()), Ok(top));
+        let full = super::VerifyCheck::parse(top.as_str()).map_err(|e| e.to_string())?;
+        assert_eq!(full.classify(), super::VerifyCheckKind::TopLevel(top));
+    }
+    assert!(super::TopLevelVerifyCheck::parse("check_unknown").is_err());
+
+    for &ratchet in super::RatchetVerifyCheck::members() {
+        assert_eq!(super::RatchetVerifyCheck::parse(ratchet.as_str()), Ok(ratchet));
+        let full = super::VerifyCheck::parse(ratchet.as_str()).map_err(|e| e.to_string())?;
+        assert_eq!(full.classify(), super::VerifyCheckKind::Ratchet(ratchet));
+    }
+    assert!(super::RatchetVerifyCheck::parse("check_unknown").is_err());
+
+    let mut top_count = 0usize;
+    let mut ratchet_count = 0usize;
+    for &check in super::VerifyCheck::members() {
+        assert_eq!(super::VerifyCheck::parse(check.as_str()), Ok(check));
+        match check.classify() {
+            super::VerifyCheckKind::TopLevel(top) => {
+                assert_eq!(top.as_str(), check.as_str());
+                top_count += 1;
+            }
+            super::VerifyCheckKind::Ratchet(ratchet) => {
+                assert_eq!(ratchet.as_str(), check.as_str());
+                ratchet_count += 1;
+            }
+        }
+    }
+    assert_eq!(top_count, super::TopLevelVerifyCheck::members().len());
+    assert_eq!(ratchet_count, super::RatchetVerifyCheck::members().len());
+    assert_eq!(top_count + ratchet_count, super::VerifyCheck::members().len());
+    assert!(super::VerifyCheck::parse("no-such-check").is_err());
+    Ok(())
+}

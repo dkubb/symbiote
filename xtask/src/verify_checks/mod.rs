@@ -117,7 +117,7 @@ pub(crate) use xtask_docs::{
     parse_opening_fence,
 };
 
-use crate::domain::WorkStratum;
+use crate::domain::{RatchetVerifyCheck, WorkStratum};
 
 /// Structured constraint provenance for a mechanical `cargo xtask verify` check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,39 +456,66 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
     },
 ];
 
-/// Run all mechanical SDLC ratchet checks against `repo_root`.
-pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
-    let checks: [&dyn Fn() -> Result<(), String>; 27] = [
-        &|| check_glossary_forbidden_synonyms(repo_root),
-        &|| check_no_personal_paths(repo_root),
-        &|| check_tests_before_proptests(repo_root),
-        &|| check_external_test_layout(repo_root),
-        &|| check_proptest_module_isolation(repo_root),
-        &|| check_blackbox_unit_prop_imports(repo_root),
-        &|| check_verus_feature_forwarding(repo_root),
-        &|| check_verin_crates_enable_verus(repo_root),
-        &|| check_no_load_snapshot_unwrap_or_default(repo_root),
-        &|| check_no_oracle_fingerprint_sort(repo_root),
-        &|| check_skills_artifacts(repo_root),
-        &|| check_gherkin_scenario_tag_parity(repo_root),
-        &|| check_gherkin_no_implementation_leakage(repo_root),
-        &|| check_generic_json_schema_id(repo_root),
-        &|| check_github_workflows_pinned(repo_root),
-        &|| check_verin_pin_parity(repo_root),
-        &|| check_port_parity(repo_root),
-        &|| check_architecture_doc_parity(repo_root),
-        &|| check_crate_tier_dependencies(repo_root),
-        &|| check_composition_root_isolation(repo_root),
-        &|| check_xtask_command_doc_parity(repo_root),
-        &|| check_plan_yaml_provenance(repo_root),
-        &|| check_plan_yaml_port_budget(repo_root),
-        &|| check_constraint_provenance(repo_root),
-        &|| crate::preferences::check_preferences_union_provenance(repo_root),
-        &|| check_doc_repo_path_references(repo_root),
-        &|| check_verin_domain_backing(repo_root),
-    ];
-    for check in checks {
-        check()?;
+/// Run all mechanical SDLC ratchet checks against `repo_root`, or only
+/// `selected` when `Some`.
+pub(crate) fn run_all(
+    repo_root: &Path,
+    selected: Option<RatchetVerifyCheck>,
+) -> Result<(), String> {
+    for &kind in RatchetVerifyCheck::members() {
+        if selected.is_some_and(|target| target != kind) {
+            continue;
+        }
+        let result = match kind {
+            RatchetVerifyCheck::GlossaryForbiddenSynonyms => {
+                check_glossary_forbidden_synonyms(repo_root)
+            }
+            RatchetVerifyCheck::NoPersonalPaths => check_no_personal_paths(repo_root),
+            RatchetVerifyCheck::TestsBeforeProptests => check_tests_before_proptests(repo_root),
+            RatchetVerifyCheck::ExternalTestLayout => check_external_test_layout(repo_root),
+            RatchetVerifyCheck::ProptestModuleIsolation => {
+                check_proptest_module_isolation(repo_root)
+            }
+            RatchetVerifyCheck::BlackboxUnitPropImports => {
+                check_blackbox_unit_prop_imports(repo_root)
+            }
+            RatchetVerifyCheck::VerusFeatureForwarding => check_verus_feature_forwarding(repo_root),
+            RatchetVerifyCheck::VerinCratesEnableVerus => {
+                check_verin_crates_enable_verus(repo_root)
+            }
+            RatchetVerifyCheck::NoLoadSnapshotUnwrapOrDefault => {
+                check_no_load_snapshot_unwrap_or_default(repo_root)
+            }
+            RatchetVerifyCheck::NoOracleFingerprintSort => {
+                check_no_oracle_fingerprint_sort(repo_root)
+            }
+            RatchetVerifyCheck::SkillsArtifacts => check_skills_artifacts(repo_root),
+            RatchetVerifyCheck::GherkinScenarioTagParity => {
+                check_gherkin_scenario_tag_parity(repo_root)
+            }
+            RatchetVerifyCheck::GherkinNoImplementationLeakage => {
+                check_gherkin_no_implementation_leakage(repo_root)
+            }
+            RatchetVerifyCheck::GenericJsonSchemaId => check_generic_json_schema_id(repo_root),
+            RatchetVerifyCheck::GithubWorkflowsPinned => check_github_workflows_pinned(repo_root),
+            RatchetVerifyCheck::VerinPinParity => check_verin_pin_parity(repo_root),
+            RatchetVerifyCheck::PortParity => check_port_parity(repo_root),
+            RatchetVerifyCheck::ArchitectureDocParity => check_architecture_doc_parity(repo_root),
+            RatchetVerifyCheck::CrateTierDependencies => check_crate_tier_dependencies(repo_root),
+            RatchetVerifyCheck::CompositionRootIsolation => {
+                check_composition_root_isolation(repo_root)
+            }
+            RatchetVerifyCheck::XtaskCommandDocParity => check_xtask_command_doc_parity(repo_root),
+            RatchetVerifyCheck::PlanYamlProvenance => check_plan_yaml_provenance(repo_root),
+            RatchetVerifyCheck::PlanYamlPortBudget => check_plan_yaml_port_budget(repo_root),
+            RatchetVerifyCheck::ConstraintProvenance => check_constraint_provenance(repo_root),
+            RatchetVerifyCheck::PreferencesUnionProvenance => {
+                crate::preferences::check_preferences_union_provenance(repo_root)
+            }
+            RatchetVerifyCheck::DocRepoPathReferences => check_doc_repo_path_references(repo_root),
+            RatchetVerifyCheck::VerinDomainBacking => check_verin_domain_backing(repo_root),
+        };
+        result?;
     }
     Ok(())
 }

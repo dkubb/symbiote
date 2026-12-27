@@ -122,6 +122,47 @@ enum TaskCommand {
     Ci,
 }
 
+verin::verus! {
+    impl TaskCommand {
+        /// Specification predicate: `true` when this subcommand parses or forwards trailing arguments.
+        spec fn spec_accepts_extra_args(self) -> bool {
+            !matches!(
+                self,
+                TaskCommand::Check
+                    | TaskCommand::FmtCheck
+                    | TaskCommand::Lint
+                    | TaskCommand::Test
+                    | TaskCommand::Docs
+                    | TaskCommand::DocBuild
+                    | TaskCommand::Verus
+                    | TaskCommand::Deny
+                    | TaskCommand::Ci
+            )
+        }
+
+        /// Return `true` when this subcommand parses or forwards trailing CLI arguments.
+        #[inline]
+        #[must_use]
+        const fn accepts_extra_args(self) -> (out: bool)
+            ensures
+                out == self.spec_accepts_extra_args(),
+        {
+            !matches!(
+                self,
+                Self::Check
+                    | Self::FmtCheck
+                    | Self::Lint
+                    | Self::Test
+                    | Self::Docs
+                    | Self::DocBuild
+                    | Self::Verus
+                    | Self::Deny
+                    | Self::Ci
+            )
+        }
+    }
+}
+
 pub(crate) fn is_valid_xtask_command(raw: &str) -> bool {
     TaskCommand::parse(raw).is_ok()
 }
@@ -168,7 +209,9 @@ fn print_usage() {
     eprintln!("Usage: cargo xtask <command>");
     eprintln!("Commands:");
     for &variant in TaskCommand::members() {
-        if variant == TaskCommand::Coverage {
+        if variant == TaskCommand::Verify {
+            eprintln!("  verify [--check <NAME>]");
+        } else if variant == TaskCommand::Coverage {
             eprintln!(
                 "  coverage [--floor|--report-only] [--suite <combined|fixed|property>|--fixed|--property|--combined]"
             );
@@ -219,7 +262,7 @@ struct CommandHandlers {
     test: fn(&Path) -> Result<(), String>,
     docs: fn(&Path) -> Result<(), String>,
     doc_build: fn(&Path) -> Result<(), String>,
-    verify: fn(&Path) -> Result<(), String>,
+    verify: fn(&Path, &[String]) -> Result<(), String>,
     commit_msg: fn(&Path, &[String]) -> Result<(), String>,
     verus: fn(&Path) -> Result<(), String>,
     coverage: fn(&Path, &[String]) -> Result<(), String>,
@@ -263,12 +306,27 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result
     dispatch_with(cmd, repo_root, extra_args, &LIVE_COMMAND_HANDLERS)
 }
 
+fn reject_unexpected_args(cmd: TaskCommand, extra_args: &[String]) -> Result<(), String> {
+    if !extra_args.is_empty() {
+        return Err(format!(
+            "`cargo xtask {}` does not accept extra arguments: `{}` (expected `cargo xtask {}`)",
+            cmd.as_str(),
+            extra_args.join(" "),
+            cmd.as_str(),
+        ));
+    }
+    Ok(())
+}
+
 fn dispatch_with(
     cmd: TaskCommand,
     repo_root: &Path,
     extra_args: &[String],
     handlers: &CommandHandlers,
 ) -> Result<(), String> {
+    if !cmd.accepts_extra_args() {
+        reject_unexpected_args(cmd, extra_args)?;
+    }
     match cmd {
         TaskCommand::Check => (handlers.check)(repo_root),
         TaskCommand::FmtCheck => (handlers.fmt_check)(repo_root),
@@ -276,7 +334,7 @@ fn dispatch_with(
         TaskCommand::Test => (handlers.test)(repo_root),
         TaskCommand::Docs => (handlers.docs)(repo_root),
         TaskCommand::DocBuild => (handlers.doc_build)(repo_root),
-        TaskCommand::Verify => (handlers.verify)(repo_root),
+        TaskCommand::Verify => (handlers.verify)(repo_root, extra_args),
         TaskCommand::CommitMsg => (handlers.commit_msg)(repo_root, extra_args),
         TaskCommand::Verus => (handlers.verus)(repo_root),
         TaskCommand::Coverage => (handlers.coverage)(repo_root, extra_args),
@@ -298,7 +356,7 @@ fn dispatch_with(
             (handlers.test)(repo_root)?;
             (handlers.docs)(repo_root)?;
             (handlers.doc_build)(repo_root)?;
-            (handlers.verify)(repo_root)?;
+            (handlers.verify)(repo_root, &[])?;
             (handlers.commit_msg)(repo_root, &[])?;
             (handlers.verus)(repo_root)
         }
@@ -346,12 +404,112 @@ pub(crate) const TOP_LEVEL_VERIFY_CHECK_DESCRIPTORS: &[verify_checks::VerifyChec
     },
 ];
 
-fn run_verify(repo_root: &Path) -> Result<(), String> {
-    hygiene::check_no_python(repo_root)?;
-    hygiene::check_tcb_manifest(repo_root)?;
-    hygiene::check_rust_hygiene(repo_root)?;
-    hygiene::check_tier0_isolation(repo_root)?;
-    run_verify_tail(repo_root, verify_checks::run_all)
+/// Parsed selection for `cargo xtask verify [--check <NAME>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifySelection {
+    /// Run every top-level hygiene check and every SDLC ratchet check.
+    All,
+    /// Run only the named check.
+    Single(domain::VerifyCheck),
+}
+
+fn valid_verify_check_names() -> String {
+    domain::VerifyCheck::members().iter().map(|check| check.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+fn parse_verify_check_name(raw: &str) -> Result<domain::VerifyCheck, String> {
+    if raw.is_empty() {
+        return Err(format!(
+            "missing value for `--check`; expected `cargo xtask verify [--check <NAME>]`; valid checks: {}",
+            valid_verify_check_names(),
+        ));
+    }
+    domain::VerifyCheck::parse(raw).map_err(|_| {
+        format!("unknown verify check `{raw}`; valid checks: {}", valid_verify_check_names())
+    })
+}
+
+fn parse_verify_args(extra_args: &[String]) -> Result<VerifySelection, String> {
+    match extra_args {
+        [] => Ok(VerifySelection::All),
+        [flag] if flag == "--check" => Err(format!(
+            "missing value for `--check`; expected `cargo xtask verify [--check <NAME>]`; valid checks: {}",
+            valid_verify_check_names(),
+        )),
+        [flag, raw] if flag == "--check" => {
+            parse_verify_check_name(raw).map(VerifySelection::Single)
+        }
+        [single] => {
+            if let Some(raw) = single.strip_prefix("--check=") {
+                parse_verify_check_name(raw).map(VerifySelection::Single)
+            } else {
+                Err(format!(
+                    "unsupported verify argument `{single}`; expected `cargo xtask verify [--check <NAME>]`; valid checks: {}",
+                    valid_verify_check_names(),
+                ))
+            }
+        }
+        _ => Err(format!(
+            "unsupported verify arguments `{}`; expected `cargo xtask verify [--check <NAME>]`; valid checks: {}",
+            extra_args.join(" "),
+            valid_verify_check_names(),
+        )),
+    }
+}
+
+fn format_verify_pass_message(selection: VerifySelection) -> String {
+    match selection {
+        VerifySelection::All => {
+            "verify: passed no-Python, TCB manifest (zero-escape policy & crate linkage parity), AST hygiene, Tier 0 isolation, and SDLC ratchets".to_owned()
+        }
+        VerifySelection::Single(check) => format!("verify: passed {}", check.as_str()),
+    }
+}
+
+fn run_verify(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    let selection = parse_verify_args(extra_args)?;
+    let top_filter = match selection {
+        VerifySelection::All => None,
+        VerifySelection::Single(check) => match check.classify() {
+            domain::VerifyCheckKind::TopLevel(top) => Some(top),
+            domain::VerifyCheckKind::Ratchet(ratchet) => {
+                verify_checks::run_all(repo_root, Some(ratchet))
+                    .map_err(|err| format!("verify check `{}` failed: {err}", check.as_str()))?;
+                println!("{}", format_verify_pass_message(selection));
+                return Ok(());
+            }
+        },
+    };
+    for &top in domain::TopLevelVerifyCheck::members() {
+        if top_filter.is_some_and(|target| target != top) {
+            continue;
+        }
+        let result = match top {
+            domain::TopLevelVerifyCheck::NoPython => hygiene::check_no_python(repo_root),
+            domain::TopLevelVerifyCheck::TcbManifest => hygiene::check_tcb_manifest(repo_root),
+            domain::TopLevelVerifyCheck::RustHygiene => hygiene::check_rust_hygiene(repo_root),
+            domain::TopLevelVerifyCheck::Tier0Isolation => {
+                hygiene::check_tier0_isolation(repo_root)
+            }
+        };
+        if let Err(err) = result {
+            return Err(match selection {
+                VerifySelection::All => err,
+                VerifySelection::Single(check) => {
+                    format!("verify check `{}` failed: {err}", check.as_str())
+                }
+            });
+        }
+    }
+    match selection {
+        VerifySelection::All => {
+            run_verify_tail(repo_root, |root| verify_checks::run_all(root, None))
+        }
+        VerifySelection::Single(_) => {
+            println!("{}", format_verify_pass_message(selection));
+            Ok(())
+        }
+    }
 }
 
 fn run_verify_tail(
@@ -359,9 +517,7 @@ fn run_verify_tail(
     run_all_checks: fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     run_all_checks(repo_root)?;
-    println!(
-        "verify: passed no-Python, TCB manifest (zero-escape policy & crate linkage parity), AST hygiene, Tier 0 isolation, and SDLC ratchets"
-    );
+    println!("{}", format_verify_pass_message(VerifySelection::All));
     Ok(())
 }
 
