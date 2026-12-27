@@ -990,6 +990,7 @@ fn write_proposed_and_ratified_log(path: &Path, commit: &GitOid) -> Result<(), S
             verdict: HumanVerdict::Accepted,
             rationale: RationaleText::try_new("ratified".to_owned()).map_err(|e| e.to_string())?,
             trade_off: None,
+            rule_transitions: None,
         }),
     })
     .map_err(|e| e.to_string())?;

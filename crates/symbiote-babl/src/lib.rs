@@ -31,9 +31,9 @@ pub use crate::backtest::{
 pub use crate::domain::{
     ClaimStatus, CrateName, FormatVersion, GitOid, GitOidError, GitSha1, GitSha256, HumanVerdict,
     LeadingLowercaseAscii, LeadingLowercaseError, MAX_AFFECTED_CRATES, MAX_CAUSAL_PARENTS,
-    MAX_LINKED_TAGS, MutantSpec, PreventionLayer, RationaleText, RequirementTag,
-    RequirementTagDigits, RequirementTagError, RequirementTagPrefix, RuleId, SignalSource,
-    SignalSummary, UnsupportedFormatVersion, WorkStratum,
+    MAX_LINKED_TAGS, MAX_RULE_TRANSITIONS, MutantSpec, PreventionLayer, RationaleText,
+    RequirementTag, RequirementTagDigits, RequirementTagError, RequirementTagPrefix, RuleId,
+    SignalSource, SignalSummary, UnsupportedFormatVersion, WorkStratum,
 };
 pub use crate::engine::{
     AlignmentEvidence, FailureClass, OrthogonalChallenge, OrthogonalChallengeKind, PromotionPlan,
@@ -44,8 +44,9 @@ pub use crate::engine::{
 pub use crate::event::{
     AffectedCrates, BoundedListError, BoundedUniqueList, CausalParents, HumanRulingPayload,
     LinkedTags, ObservationPayload, PreferenceTension, PreferenceTensionError, ProposalPayload,
-    ProposalPayloadError, ReproWitness, SignalBody, SignalBodyKind, SignalEvent, SignalEventError,
-    SignalEventParams, TradeOffCaseStudy, TradeOffCaseStudyError,
+    ProposalPayloadError, ReproWitness, RuleTransition, RuleTransitionKind, RuleTransitions,
+    SignalBody, SignalBodyKind, SignalEvent, SignalEventError, SignalEventParams,
+    TradeOffCaseStudy, TradeOffCaseStudyError,
 };
 pub use crate::log::{SignalAdmissionError, SignalLog};
 pub use crate::preference::{
@@ -60,5 +61,7 @@ pub use crate::proofs::{
     check_failure_class_target_layer, check_format_version_wire, check_human_verdict_status,
     check_layer_gain, check_layer_supersedes, check_orthogonal_challenge_kind,
     check_preference_transition, check_promote_one_layer, check_retirement_gate,
-    check_route_prevention_layer, check_source_allows_status,
+    check_route_prevention_layer, check_should_parse_legacy_rationale_markers,
+    check_source_allows_status, check_status_applies_rule_transitions,
+    check_verdict_applies_rule_transitions,
 };

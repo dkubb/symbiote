@@ -352,6 +352,7 @@ fn effective_rule_status_and_burndown_gate_require_ratified_proposal() -> Result
             verdict: HumanVerdict::Accepted,
             rationale: rationale("ratified after clean backtest")?,
             trade_off: None,
+            rule_transitions: None,
         }),
     })
     .map_err(|e| format!("{e:?}"))?;

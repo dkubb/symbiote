@@ -18,19 +18,20 @@ use crate::domain::{
 };
 use crate::event::{
     AffectedCrates, CausalParents, HumanRulingPayload, LinkedTags, ProposalPayload, ReproWitness,
-    SignalBody, SignalEvent, SignalEventError, SignalEventParams, TradeOffCaseStudy,
+    RuleTransition, RuleTransitionKind, RuleTransitions, SignalBody, SignalEvent, SignalEventError,
+    SignalEventParams, TradeOffCaseStudy,
 };
 use crate::log::{SignalAdmissionError, SignalLog};
 use crate::preference::{
     CompactionProposal, MutationExitCheck, PreferenceAlignmentFinding, PreferenceRule,
-    PreferenceStatus, RetirementGateStatus, bounded_rationale, bounded_rule_id, bounded_summary,
+    PreferenceStatus, RetirementGateStatus, bounded_rule_id, bounded_summary,
     check_cross_preference_alignment, resolve_preference_states,
 };
 use crate::proofs::{
     check_alignment_score, check_challenge_lane, check_claim_transition,
     check_failure_class_target_layer, check_human_verdict_status, check_layer_gain,
     check_orthogonal_challenge_kind, check_preference_transition, check_promote_one_layer,
-    check_route_prevention_layer,
+    check_route_prevention_layer, check_verdict_applies_rule_transitions,
 };
 
 /// Closed five-variant root weakness classification routing clusters along the
@@ -715,7 +716,7 @@ fn find_paired_compaction(
                 cluster.cluster_id.as_str(),
                 cluster.recommended_layer.as_str(),
             ));
-            let rationale = bounded_rationale(&format!(
+            let rationale = RationaleText::try_new(format!(
                 "Cluster `{}` promotes `{}` from `{}` to `{}`; retiring `{}` requires verified mutation exit evidence (`{}`).",
                 cluster.cluster_id.as_str(),
                 cluster.failure_class.as_str(),
@@ -723,7 +724,8 @@ fn find_paired_compaction(
                 cluster.recommended_layer.as_str(),
                 rule.rule_id.as_str(),
                 gate_status.as_str(),
-            ));
+            ))
+            .ok();
             return proposal_id.zip(summary).zip(rationale).map(
                 |((proposal_id, summary), rationale)| CompactionProposal {
                     proposal_id,
@@ -769,14 +771,15 @@ fn build_promotion_proposal(
         cluster.recommended_layer.as_str(),
         cluster.sample_summary.as_str(),
     ));
-    let rationale = bounded_rationale(&format!(
+    let rationale = RationaleText::try_new(format!(
         "Cluster `{}` recurred {} time(s) at `{}` with {} active preference match(es) (score={score}); promote to `{}`.",
         cluster.cluster_id.as_str(),
         cluster.recurrence_count,
         cluster.current_layer.as_str(),
         matched_count,
         cluster.recommended_layer.as_str(),
-    ));
+    ))
+    .ok();
     let supersedes_layer = if cluster.recommended_layer.is_stronger_than(cluster.current_layer) {
         Some(cluster.current_layer)
     } else {
@@ -851,7 +854,7 @@ pub fn plan_promotions(log: &SignalLog, preferences: &[PreferenceRule]) -> Promo
     }
 }
 
-type PlannedPreferenceTransitions = (Vec<(usize, RuleId, PreferenceStatus)>, String);
+type PlannedPreferenceTransitions = (Vec<(usize, RuleId, PreferenceStatus)>, RuleTransitions);
 
 fn plan_preference_transitions(
     preferences: &[PreferenceRule],
@@ -878,19 +881,14 @@ fn plan_preference_transitions(
         }
     }
 
-    let mut rationale_text = String::from(request.rationale.as_str());
-    if let Some(ref sup_rule) = request.supersedes_rule
-        && matches!(
-            request.verdict,
-            HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
-        )
+    let mut rule_transitions = RuleTransitions::empty();
+    if let Some(sup_rule) = request
+        .supersedes_rule
+        .as_ref()
+        .filter(|_| check_verdict_applies_rule_transitions(request.verdict))
     {
-        let next_pref_status =
-            if retirement_gate_status.is_some_and(RetirementGateStatus::is_satisfied) {
-                PreferenceStatus::Retired
-            } else {
-                PreferenceStatus::Superseded
-            };
+        let target_kind = RuleTransitionKind::for_retirement_gate(retirement_gate_status);
+        let next_pref_status = target_kind.target_status();
         for (idx, rule) in preferences.iter().enumerate() {
             if &rule.rule_id == sup_rule {
                 if !check_preference_transition(rule.status, next_pref_status) {
@@ -904,16 +902,14 @@ fn plan_preference_transitions(
                     planned.entry(idx).or_insert_with(|| (rule.rule_id.clone(), next_pref_status));
             }
         }
-        let marker = if next_pref_status == PreferenceStatus::Retired {
-            format!(" [retires={}]", sup_rule.as_str())
-        } else {
-            format!(" [supersedes={}]", sup_rule.as_str())
-        };
-        rationale_text.push_str(&marker);
+        rule_transitions = RuleTransitions::from_singleton(RuleTransition {
+            rule_id: sup_rule.clone(),
+            target: target_kind,
+        });
     }
 
     let transitions = planned.into_iter().map(|(idx, (id, status))| (idx, id, status)).collect();
-    Ok((transitions, rationale_text))
+    Ok((transitions, rule_transitions))
 }
 
 /// Apply an explicit human ruling into `log`, validating causal parent linkage,
@@ -952,19 +948,15 @@ pub fn apply_human_ruling(
 
     let retirement_gate_status =
         request.retirement_gate.as_ref().map(MutationExitCheck::gate_status);
-    if matches!(
-        request.verdict,
-        HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
-    ) && let Some(gate_status) = retirement_gate_status
-        && !gate_status.is_satisfied()
-    {
+    if let Some(gate_status) = retirement_gate_status.filter(|status| {
+        check_verdict_applies_rule_transitions(request.verdict) && !status.is_satisfied()
+    }) {
         return Err(RulingError::RetirementGateUnsatisfied { status: gate_status });
     }
 
-    let (planned_rule_transitions, rationale_text) =
+    let (planned_rule_transitions, rule_transitions) =
         plan_preference_transitions(preferences, &request, retirement_gate_status)?;
 
-    let rationale = bounded_rationale(&rationale_text).unwrap_or(request.rationale);
     let event = SignalEvent::from_human_ruling(
         target_stratum,
         request.commit_oid,
@@ -973,8 +965,9 @@ pub fn apply_human_ruling(
         HumanRulingPayload {
             target_event: request.target_event,
             verdict: request.verdict,
-            rationale,
+            rationale: request.rationale,
             trade_off: request.trade_off,
+            rule_transitions: Some(rule_transitions),
         },
     );
     let accepted = log

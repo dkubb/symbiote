@@ -8,12 +8,13 @@ use symbiote_kernel::ArtifactDigest;
 
 use symbiote_babl::{
     AffectedCrates, BoundedListError, BoundedUniqueList, CausalParents, ClaimStatus, CrateName,
-    FormatVersion, GitOid, HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec,
-    ObservationPayload, PreferenceTension, PreferenceTensionError, PreventionLayer,
-    ProposalPayload, ProposalPayloadError, RationaleText, ReproWitness, RequirementTag, RuleId,
-    SignalBody, SignalBodyKind, SignalEvent, SignalEventError, SignalEventParams, SignalSource,
-    SignalSummary, TradeOffCaseStudy, TradeOffCaseStudyError, UnsupportedFormatVersion,
-    WorkStratum,
+    FormatVersion, GitOid, HumanRulingPayload, HumanVerdict, LinkedTags, MAX_RULE_TRANSITIONS,
+    MutantSpec, ObservationPayload, PreferenceStatus, PreferenceTension, PreferenceTensionError,
+    PreventionLayer, ProposalPayload, ProposalPayloadError, RationaleText, ReproWitness,
+    RequirementTag, RetirementGateStatus, RuleId, RuleTransition, RuleTransitionKind,
+    RuleTransitions, SignalBody, SignalBodyKind, SignalEvent, SignalEventError, SignalEventParams,
+    SignalSource, SignalSummary, TradeOffCaseStudy, TradeOffCaseStudyError,
+    UnsupportedFormatVersion, WorkStratum,
 };
 
 fn ev_id(producer: u16, seq: u64) -> Result<EventId, String> {
@@ -444,6 +445,7 @@ fn signal_event_validates_observation_and_ruling_invariants() -> Result<(), Stri
         verdict: HumanVerdict::Deferred,
         rationale: sample_rationale("defer")?,
         trade_off: None,
+        rule_transitions: Some(RuleTransitions::empty()),
     });
     assert_eq!(deferred_ruling.kind(), SignalBodyKind::HumanRuling);
     assert_eq!(deferred_ruling.human_verdict(), Some(HumanVerdict::Deferred));
@@ -541,6 +543,11 @@ fn signal_event_validates_tension_proposal_and_format_version_wire() -> Result<(
         .is_ok()
     );
 
+    let ruling_transitions = RuleTransitions::try_new(vec![RuleTransition {
+        rule_id: sample_rule("r:old")?,
+        target: RuleTransitionKind::Superseded,
+    }])
+    .map_err(|e| format!("{e:?}"))?;
     let ruling_event = make_signal(
         SignalSource::HumanRuling,
         WorkStratum::L4,
@@ -551,24 +558,257 @@ fn signal_event_validates_tension_proposal_and_format_version_wire() -> Result<(
             verdict: HumanVerdict::Accepted,
             rationale: sample_rationale("accepted")?,
             trade_off: None,
+            rule_transitions: Some(ruling_transitions),
         }),
     );
     assert!(ruling_event.is_ok());
     #[cfg(feature = "serde")]
     if let Ok(ev) = ruling_event {
-        let json = serde_json::to_string(&ev);
-        assert!(json.is_ok());
-        if let Ok(raw) = json {
-            assert_eq!(serde_json::from_str::<SignalEvent>(&raw).ok(), Some(ev));
-            let v2 = raw.replacen("\"format_version\":1", "\"format_version\":2", 1);
-            assert!(serde_json::from_str::<SignalEvent>(&v2).is_err());
-            let v0 = raw.replacen("\"format_version\":1", "\"format_version\":0", 1);
-            assert!(serde_json::from_str::<SignalEvent>(&v0).is_err());
+        let raw = serde_json::to_string(&ev).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(serde_json::from_str::<SignalEvent>(&raw).ok(), Some(ev));
+        for bad in ["\"format_version\":2", "\"format_version\":0"] {
+            assert!(
+                serde_json::from_str::<SignalEvent>(&raw.replacen("\"format_version\":1", bad, 1))
+                    .is_err()
+            );
         }
     }
     let err_wrap: SignalEventError = UnsupportedFormatVersion { found: 2 }.into();
     assert!(format!("{err_wrap}").contains('2'));
-    let empty_vec: Vec<EventId> = Vec::new();
-    assert!(CausalParents::try_new(empty_vec).is_ok());
+    assert!(CausalParents::try_new(Vec::new()).is_ok());
     Ok(())
+}
+
+mod rule_transition_kind {
+    use super::*;
+
+    mod target_status {
+        use super::*;
+
+        #[test]
+        fn maps_each_kind_to_its_terminal_preference_status() {
+            assert_eq!(
+                RuleTransitionKind::Superseded.target_status(),
+                PreferenceStatus::Superseded
+            );
+            assert_eq!(RuleTransitionKind::Retired.target_status(), PreferenceStatus::Retired);
+            for &kind in RuleTransitionKind::members() {
+                assert_eq!(RuleTransitionKind::parse(kind.as_str()), Ok(kind));
+                assert!(kind.target_status().is_terminal());
+                assert!(!kind.target_status().is_active());
+            }
+        }
+    }
+
+    mod for_retirement_gate {
+        use super::*;
+
+        #[test]
+        fn selects_retired_only_when_gate_is_satisfied() {
+            assert_eq!(
+                RuleTransitionKind::for_retirement_gate(None),
+                RuleTransitionKind::Superseded
+            );
+            for &status in RetirementGateStatus::members() {
+                let expected = if status == RetirementGateStatus::Satisfied {
+                    RuleTransitionKind::Retired
+                } else {
+                    RuleTransitionKind::Superseded
+                };
+                assert_eq!(RuleTransitionKind::for_retirement_gate(Some(status)), expected);
+            }
+        }
+    }
+}
+
+mod rule_transitions {
+    use super::*;
+
+    mod empty {
+        use super::*;
+
+        #[test]
+        fn constructs_empty_list_matching_default() {
+            let empty = RuleTransitions::empty();
+            assert!(empty.is_empty());
+            assert_eq!(empty.len(), 0);
+            assert_eq!(empty.as_slice(), []);
+            assert_eq!(RuleTransitions::default(), empty);
+        }
+    }
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn enforces_capacity_and_distinct_rule_ids_across_targets() -> Result<(), String> {
+            let r1 = sample_rule("r:1")?;
+            let r2 = sample_rule("r:2")?;
+            let t1 = RuleTransition { rule_id: r1.clone(), target: RuleTransitionKind::Superseded };
+            let t2 = RuleTransition { rule_id: r2, target: RuleTransitionKind::Retired };
+            let list = RuleTransitions::try_new(vec![t1.clone(), t2.clone()])
+                .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(list.len(), 2);
+            assert!(!list.is_empty());
+            assert_eq!(list.as_slice(), &[t1.clone(), t2]);
+            assert_eq!(list.clone(), list);
+
+            // Duplicate rule_id even with conflicting target kind fails closed.
+            let conflict = RuleTransition { rule_id: r1, target: RuleTransitionKind::Retired };
+            assert_eq!(
+                RuleTransitions::try_new(vec![t1, conflict]),
+                Err(BoundedListError::DuplicateElement { index: 1 })
+            );
+
+            // Overflow beyond MAX_RULE_TRANSITIONS fails closed.
+            let mut too_many = Vec::with_capacity(MAX_RULE_TRANSITIONS + 1);
+            for idx in 0..=MAX_RULE_TRANSITIONS {
+                too_many.push(RuleTransition {
+                    rule_id: sample_rule(&format!("r:{idx}"))?,
+                    target: RuleTransitionKind::Superseded,
+                });
+            }
+            assert_eq!(
+                RuleTransitions::try_new(too_many),
+                Err(BoundedListError::TooManyElements {
+                    found: MAX_RULE_TRANSITIONS + 1,
+                    max: MAX_RULE_TRANSITIONS,
+                })
+            );
+
+            #[cfg(feature = "serde")]
+            {
+                let json = serde_json::to_string(&list).map_err(|e| format!("{e:?}"))?;
+                assert_eq!(serde_json::from_str::<RuleTransitions>(&json).ok(), Some(list));
+                assert!(
+                    serde_json::from_str::<RuleTransitions>(
+                        r#"[{"rule_id":"r:1","target":"superseded"},{"rule_id":"r:1","target":"retired"}]"#
+                    )
+                    .is_err()
+                );
+                assert!(
+                    serde_json::from_str::<RuleTransitions>(
+                        r#"[{"rule_id":"r:1","target":"superseded","extra":1}]"#
+                    )
+                    .is_err()
+                );
+                assert!(serde_json::from_str::<RuleTransitions>("42").is_err());
+            }
+            Ok(())
+        }
+    }
+
+    mod as_slice {
+        use super::*;
+
+        #[test]
+        fn returns_validated_transition_slice() -> Result<(), String> {
+            let t = RuleTransition {
+                rule_id: sample_rule("r:a")?,
+                target: RuleTransitionKind::Retired,
+            };
+            let list = RuleTransitions::try_new(vec![t.clone()]).map_err(|e| format!("{e:?}"))?;
+            assert_eq!(list.as_slice(), &[t]);
+            Ok(())
+        }
+    }
+
+    mod len {
+        use super::*;
+
+        #[test]
+        fn returns_exact_element_count() -> Result<(), String> {
+            assert_eq!(RuleTransitions::empty().len(), 0);
+            let t = RuleTransition {
+                rule_id: sample_rule("r:a")?,
+                target: RuleTransitionKind::Superseded,
+            };
+            let list = RuleTransitions::try_new(vec![t]).map_err(|e| format!("{e:?}"))?;
+            assert_eq!(list.len(), 1);
+            Ok(())
+        }
+    }
+
+    mod is_empty {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_zero_length_list() -> Result<(), String> {
+            assert!(RuleTransitions::empty().is_empty());
+            let t = RuleTransition {
+                rule_id: sample_rule("r:a")?,
+                target: RuleTransitionKind::Superseded,
+            };
+            let list = RuleTransitions::try_new(vec![t]).map_err(|e| format!("{e:?}"))?;
+            assert!(!list.is_empty());
+            Ok(())
+        }
+    }
+}
+
+mod signal_event {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn enforces_cross_field_and_ruling_rule_transitions_invariants() -> Result<(), String> {
+            signal_event_validates_observation_and_ruling_invariants()?;
+            signal_event_validates_tension_proposal_and_format_version_wire()?;
+
+            let parent_id = ev_id(1, 1)?;
+            let parents = CausalParents::try_new(vec![parent_id]).map_err(|e| format!("{e:?}"))?;
+            let non_empty = RuleTransitions::try_new(vec![RuleTransition {
+                rule_id: sample_rule("r:old")?,
+                target: RuleTransitionKind::Superseded,
+            }])
+            .map_err(|e| format!("{e:?}"))?;
+
+            for &verdict in HumanVerdict::members() {
+                let status = verdict.resulting_claim_status();
+                for transitions in [None, Some(RuleTransitions::empty())] {
+                    assert!(
+                        make_signal(
+                            SignalSource::HumanRuling,
+                            WorkStratum::L2,
+                            status,
+                            parents.clone(),
+                            SignalBody::HumanRuling(HumanRulingPayload {
+                                target_event: parent_id,
+                                verdict,
+                                rationale: sample_rationale("ok")?,
+                                trade_off: None,
+                                rule_transitions: transitions,
+                            }),
+                        )
+                        .is_ok()
+                    );
+                }
+
+                let res = make_signal(
+                    SignalSource::HumanRuling,
+                    WorkStratum::L2,
+                    status,
+                    parents.clone(),
+                    SignalBody::HumanRuling(HumanRulingPayload {
+                        target_event: parent_id,
+                        verdict,
+                        rationale: sample_rationale("with transition")?,
+                        trade_off: None,
+                        rule_transitions: Some(non_empty.clone()),
+                    }),
+                );
+                if matches!(
+                    verdict,
+                    HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+                ) {
+                    assert!(res.is_ok());
+                } else {
+                    assert_eq!(res, Err(SignalEventError::UnauthorizedRuleTransitions { verdict }));
+                }
+            }
+            Ok(())
+        }
+    }
 }

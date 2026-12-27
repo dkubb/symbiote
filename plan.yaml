@@ -1849,10 +1849,34 @@ tasks:
     that contains a marker or leaves no room for one. The property test enforces_projected_lifecycle_gates_and_preferences
     uses a rationale of 4096 bytes but never replays the log; let it compare the live
     states with resolve_preference_states.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-SWEEP-BABL-PROJECTION-LIFECYCLE
+  git_branch: dkubb/fix/babl-rule-change-kept-in-text
+  git_base_revision: 5a5c2f88af1ce10632e9b371dc4a7b32f30017dd
+  git_head_revision: f61e6d59f69123bd0cff351adfa4fc18f5bc00c5
+  evidence: 'Added Verus-verified closed RuleTransitionKind (Superseded|Retired),
+    RuleTransition, and bounded pairwise-distinct RuleTransitions (max 64) on HumanRulingPayload
+    as optional rule_transitions (#[serde(default, skip_serializing_if = "Option::is_none")]),
+    with SignalEvent::try_new rejecting non-empty transitions on non-agreeing verdicts
+    (UnauthorizedRuleTransitions). Updated apply_human_ruling and plan_preference_transitions
+    to always emit Some(rule_transitions) without mutating rationale, deleted dead
+    bounded_rationale, and updated resolve_preference_states to replay only explicit
+    rule_transitions when Some and fall back to legacy extract_ruling_rule_markers
+    only when None for V1 log compatibility (@BABL-04, @BABL-08, @BABL-16). Removed
+    #[should_panic] from a_ruling_with_a_long_rationale_keeps_its_rule_change and
+    a_rationale_that_quotes_a_marker_changes_no_rule, strengthened enforces_projected_lifecycle_gates_and_preferences
+    and preference_rulings DST with 4096-byte and marker-quoting rationales plus replay
+    parity checks, and raised symbiote-babl Verus obligation floor 507 -> 545 (0 errors/escapes/auto-triggers
+    across all 16 packages). Verified fmt-check, lint, test (workspace + schema_tests
+    + doctests + 563/563 xtask), 100.00% independent 4-axis --fixed and --property
+    coverage across workspace (63347/63347 regions, 8339/8339 functions, 65745/65745
+    lines, 6800/6800 branches) and xtask (21053/21053 regions, 1723/1723 functions,
+    19253/19253 lines, 4834/4834 branches), isolated rti --function PASS (7/7 changed
+    non-macro functions, 0 survivors) + cargo mutants on RuleTransitionKind|RuleTransitions
+    (0 missed), verify, docs, doc-build, deny, commit-msg, and clean independent read-only
+    sibling sweep across 78 production files (0 confirmed siblings).'
 - id: T-BUG-BABL-WINNER-SUPERSEDED-ON-REPLAY
   title: Fix a ruling that supersedes the winner of its own trade-off
   description: 'Maturity: publishable. plan_preference_transitions (crates/symbiote-babl/src/engine.rs)

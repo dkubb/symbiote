@@ -15,7 +15,8 @@ use crate::domain::{
 use crate::event::{AffectedCrates, CausalParents, LinkedTags, ReproWitness, SignalBody};
 use crate::log::SignalLog;
 use crate::proofs::{
-    check_preference_transition, check_retirement_gate, verified_preference_transition,
+    check_preference_transition, check_retirement_gate,
+    check_should_parse_legacy_rationale_markers, verified_preference_transition,
     verified_retirement_gate,
 };
 
@@ -682,15 +683,24 @@ pub fn resolve_preference_states(rules: &[PreferenceRule], log: &SignalLog) -> V
                         );
                     }
                 }
-                if matches!(
+                if check_should_parse_legacy_rationale_markers(
+                    ruling.rule_transitions.is_some(),
                     accepted.payload().status(),
-                    ClaimStatus::Accepted | ClaimStatus::Superseded
                 ) {
                     for (rule_id, target_status) in
                         extract_ruling_rule_markers(ruling.rationale.as_str())
                     {
                         if let Some(&idx) = index.get(&rule_id) {
                             apply_rule_transition(&mut resolved[idx], target_status);
+                        }
+                    }
+                } else if let Some(explicit) = &ruling.rule_transitions {
+                    for transition in explicit.as_slice() {
+                        if let Some(&idx) = index.get(&transition.rule_id) {
+                            apply_rule_transition(
+                                &mut resolved[idx],
+                                transition.target.target_status(),
+                            );
                         }
                     }
                 }
@@ -727,17 +737,6 @@ pub(crate) fn bounded_summary(raw: &str) -> Option<SignalSummary> {
         cleaned.push(normalized);
     }
     SignalSummary::try_new(String::from(cleaned.trim())).ok()
-}
-
-pub(crate) fn bounded_rationale(raw: &str) -> Option<RationaleText> {
-    let mut out = String::new();
-    for ch in raw.chars() {
-        if out.len() + ch.len_utf8() > 4096 {
-            break;
-        }
-        out.push(ch);
-    }
-    RationaleText::try_new(String::from(out.trim())).ok()
 }
 
 fn build_compaction_proposal(
@@ -809,7 +808,7 @@ fn build_compaction_proposal(
         stronger.rule_id.as_str(),
         stronger.layer.as_str(),
     ));
-    let rationale = bounded_rationale(&format!(
+    let rationale = RationaleText::try_new(format!(
         "Rule `{}` at `{}` strictly supersedes `{}` at `{}` on topic `{}`; retirement gate is `{}` (mutants_killed={}/{}).",
         stronger.rule_id.as_str(),
         stronger.layer.as_str(),
@@ -819,7 +818,8 @@ fn build_compaction_proposal(
         gate_status.as_str(),
         mutants_killed,
         mutants_tested,
-    ));
+    ))
+    .ok();
 
     let stratum = if stronger.stratum.rank() >= weaker.stratum.rank() {
         stronger.stratum

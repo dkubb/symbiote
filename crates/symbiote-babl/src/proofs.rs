@@ -5,6 +5,8 @@ use crate::backtest::{
 };
 use crate::domain::{ClaimStatus, HumanVerdict, PreventionLayer, SignalSource, WorkStratum};
 use crate::engine::{FailureClass, OrthogonalChallengeKind, SignalLane};
+#[cfg(verus_keep_ghost)]
+use crate::event::RuleTransitionKind;
 use crate::event::SignalBodyKind;
 use crate::preference::{PreferenceStatus, RetirementGateStatus};
 
@@ -1011,6 +1013,98 @@ verin::verus! {
             spec_body_status_compatible(SignalBodyKind::Observation, ClaimStatus::Observed, None),
     {}
 
+    /// Spec predicate identifying `HumanVerdict` values authorized to apply preference rule transitions.
+    pub open spec fn spec_verdict_applies_rule_transitions(verdict: HumanVerdict) -> bool {
+        matches!(
+            verdict,
+            HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+        )
+    }
+
+    /// Spec predicate identifying `ClaimStatus` values authorized to apply preference rule transitions.
+    pub open spec fn spec_status_applies_rule_transitions(status: ClaimStatus) -> bool {
+        matches!(status, ClaimStatus::Accepted | ClaimStatus::Superseded)
+    }
+
+    /// Spec predicate deciding whether replay falls back to legacy rationale marker parsing.
+    ///
+    /// Explicit `rule_transitions` (`has_explicit_rule_transitions == true`) never parse
+    /// free-form rationale text under any `ClaimStatus`.
+    pub open spec fn spec_should_parse_legacy_rationale_markers(
+        has_explicit_rule_transitions: bool,
+        status: ClaimStatus,
+    ) -> bool {
+        !has_explicit_rule_transitions && spec_status_applies_rule_transitions(status)
+    }
+
+    /// Verus-verified implementation of [`check_verdict_applies_rule_transitions`].
+    #[must_use]
+    pub(crate) const fn verified_verdict_applies_rule_transitions(
+        verdict: HumanVerdict,
+    ) -> (res: bool)
+        ensures
+            res == spec_verdict_applies_rule_transitions(verdict),
+            res <==> spec_status_applies_rule_transitions(spec_human_verdict_status(verdict)),
+    {
+        matches!(
+            verdict,
+            HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+        )
+    }
+
+    /// Verus-verified implementation of [`check_status_applies_rule_transitions`].
+    #[must_use]
+    pub(crate) const fn verified_status_applies_rule_transitions(
+        status: ClaimStatus,
+    ) -> (res: bool)
+        ensures
+            res == spec_status_applies_rule_transitions(status),
+    {
+        matches!(status, ClaimStatus::Accepted | ClaimStatus::Superseded)
+    }
+
+    /// Verus-verified implementation of [`check_should_parse_legacy_rationale_markers`].
+    #[must_use]
+    pub(crate) const fn verified_should_parse_legacy_rationale_markers(
+        has_explicit_rule_transitions: bool,
+        status: ClaimStatus,
+    ) -> (res: bool)
+        ensures
+            res == spec_should_parse_legacy_rationale_markers(
+                has_explicit_rule_transitions,
+                status,
+            ),
+            has_explicit_rule_transitions ==> !res,
+    {
+        !has_explicit_rule_transitions && verified_status_applies_rule_transitions(status)
+    }
+
+    /// Proof that verdict-level and claim-status-level rule-transition authorization agree
+    /// identically under `spec_human_verdict_status`.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_verdict_and_status_rule_transitions_agree(verdict: HumanVerdict)
+        ensures
+            spec_verdict_applies_rule_transitions(verdict)
+                <==> spec_status_applies_rule_transitions(spec_human_verdict_status(verdict)),
+    {}
+
+    /// Proof that any ruling carrying explicit `rule_transitions` never parses legacy
+    /// markers out of free-form rationale text under any `ClaimStatus`.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_explicit_rule_transitions_never_parse_rationale(status: ClaimStatus)
+        ensures
+            !spec_should_parse_legacy_rationale_markers(true, status),
+    {}
+
+    /// Proof that every `RuleTransitionKind` maps exclusively to an absorbing terminal
+    /// `PreferenceStatus` and never produces `Active` or `Contested`.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_rule_transition_kind_always_terminal(kind: RuleTransitionKind)
+        ensures
+            kind.spec_target_status().spec_is_terminal(),
+            !kind.spec_target_status().spec_is_active(),
+    {}
+
     /// Proof that sandboxed burn-down never executes when `Disabled`, never executes
     /// on unratified rules, and never executes `DraftBranch` on protected or invalid
     /// Git branch names.
@@ -1205,6 +1299,27 @@ pub const fn check_body_status_compatible(
     verdict: Option<HumanVerdict>,
 ) -> bool {
     verified_body_status_compatible(kind, status, verdict)
+}
+
+/// Verify whether `verdict` is authorized to apply preference rule transitions.
+#[must_use]
+pub const fn check_verdict_applies_rule_transitions(verdict: HumanVerdict) -> bool {
+    verified_verdict_applies_rule_transitions(verdict)
+}
+
+/// Verify whether a human ruling carrying `status` is authorized to apply preference rule transitions.
+#[must_use]
+pub const fn check_status_applies_rule_transitions(status: ClaimStatus) -> bool {
+    verified_status_applies_rule_transitions(status)
+}
+
+/// Verify whether replay should fall back to legacy rationale marker extraction.
+#[must_use]
+pub const fn check_should_parse_legacy_rationale_markers(
+    has_explicit_rule_transitions: bool,
+    status: ClaimStatus,
+) -> bool {
+    verified_should_parse_legacy_rationale_markers(has_explicit_rule_transitions, status)
 }
 
 /// Verify whether a historical backtest caught the pre-fix defect with zero post-fix

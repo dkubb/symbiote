@@ -443,12 +443,17 @@ impl World {
                 text("here")?,
             ))
         };
+        let rationale = match rng.next_usize_below(4) {
+            0 => text(&"r".repeat(4096))?,
+            1 => text("quotes [retires=rule:0] [supersedes=rule:1] without changing rules")?,
+            _ => text("the reason")?,
+        };
         let request = RulingRequest {
             event_id: ruling.id,
             target_event: ruling.target,
             verdict: ruling.verdict,
             commit_oid: oid()?,
-            rationale: text("the reason")?,
+            rationale,
             trade_off: ruling.trade_off.map(study).transpose()?,
             supersedes_rule: ruling.supersedes.map(rule_id).transpose()?,
             retirement_gate: ruling.evidence.map(|(new, old, tested, killed)| MutationExitCheck {

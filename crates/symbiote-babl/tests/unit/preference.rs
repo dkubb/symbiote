@@ -9,9 +9,10 @@ use symbiote_babl::{
     HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec, MutationEvidenceCounts,
     MutationExitCheck, ObservationPayload, PreferenceAlignmentKind, PreferenceRule,
     PreferenceStatus, PreferenceTension, PreventionLayer, ProposalPayload, RationaleText,
-    ReproWitness, RetirementGateStatus, RuleId, SignalBody, SignalEvent, SignalEventParams,
-    SignalLog, SignalSource, SignalSummary, TradeOffCaseStudy, WorkStratum,
-    check_cross_preference_alignment, resolve_preference_states,
+    ReproWitness, RetirementGateStatus, RuleId, RuleTransition, RuleTransitionKind,
+    RuleTransitions, SignalBody, SignalEvent, SignalEventParams, SignalLog, SignalSource,
+    SignalSummary, TradeOffCaseStudy, WorkStratum, check_cross_preference_alignment,
+    resolve_preference_states,
 };
 #[cfg(feature = "serde")]
 use symbiote_babl::{CompactionProposal, PreferenceAlignmentFinding};
@@ -134,6 +135,7 @@ fn long_rule_ids_and_ruling_markers_are_bounded_through_public_apis() -> Result<
                 "Adopted [supersedes=rule:old] [retires=rule:legacy] [retires=] [supersedes=unclosed",
             )?,
             trade_off: None,
+            rule_transitions: None,
         }),
     })
     .map_err(|e| format!("{e:?}"))?;
@@ -230,6 +232,7 @@ fn resolve_preference_states_replays_tensions_tradeoffs_and_markers() -> Result<
             verdict: HumanVerdict::Accepted,
             rationale: rationale("Decided [retires=pref:c] [supersedes=unknown:rule]")?,
             trade_off: Some(study),
+            rule_transitions: None,
         }),
     })
     .map_err(|e| format!("{e:?}"))?;
@@ -369,6 +372,7 @@ fn admit_tension_and_ruling(
             verdict,
             rationale: rationale("ruling")?,
             trade_off: None,
+            rule_transitions: None,
         }),
     })
     .map_err(|e| format!("{e:?}"))?;
@@ -918,6 +922,7 @@ mod check_cross_preference_alignment {
                 verdict: HumanVerdict::Contested,
                 rationale: rationale("re-contested by new evidence")?,
                 trade_off: None,
+                rule_transitions: Some(RuleTransitions::empty()),
             }),
         })
         .map_err(|e| format!("{e:?}"))?;
@@ -931,6 +936,36 @@ mod check_cross_preference_alignment {
 
 mod resolve_preference_states {
     use super::*;
+
+    fn admit_ruling(
+        log: &mut SignalLog,
+        id: EventId,
+        target_event: EventId,
+        verdict: HumanVerdict,
+        text: &str,
+        rule_transitions: Option<RuleTransitions>,
+    ) -> Result<(), String> {
+        let ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: verdict.resulting_claim_status(),
+            commit_oid: oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![target_event]).unwrap_or_default(),
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event,
+                verdict,
+                rationale: rationale(text)?,
+                trade_off: None,
+                rule_transitions,
+            }),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(log.admit(id, ev).is_ok());
+        Ok(())
+    }
 
     #[test]
     fn replays_tensions_tradeoffs_and_markers_on_accepted_and_superseded_rulings()
@@ -948,43 +983,22 @@ mod resolve_preference_states {
             None,
             None,
         )?;
-        let accept_ev = SignalEvent::try_new(SignalEventParams {
-            format_version: FormatVersion::V1,
-            source: SignalSource::HumanRuling,
-            stratum: WorkStratum::L2,
-            status: ClaimStatus::Accepted,
-            commit_oid: oid()?,
-            affected_crates: AffectedCrates::empty(),
-            linked_tags: LinkedTags::empty(),
-            causal_parents: CausalParents::try_new(vec![prop_id]).unwrap_or_default(),
-            body: SignalBody::HumanRuling(HumanRulingPayload {
-                target_event: prop_id,
-                verdict: HumanVerdict::Accepted,
-                rationale: rationale("accepted initially")?,
-                trade_off: None,
-            }),
-        })
-        .map_err(|e| format!("{e:?}"))?;
-        assert!(log.admit(accept_id, accept_ev).is_ok());
-
-        let supersede_ev = SignalEvent::try_new(SignalEventParams {
-            format_version: FormatVersion::V1,
-            source: SignalSource::HumanRuling,
-            stratum: WorkStratum::L2,
-            status: ClaimStatus::Superseded,
-            commit_oid: oid()?,
-            affected_crates: AffectedCrates::empty(),
-            linked_tags: LinkedTags::empty(),
-            causal_parents: CausalParents::try_new(vec![prop_id]).unwrap_or_default(),
-            body: SignalBody::HumanRuling(HumanRulingPayload {
-                target_event: prop_id,
-                verdict: HumanVerdict::Superseded,
-                rationale: rationale("replaced [supersedes=pref:old]")?,
-                trade_off: None,
-            }),
-        })
-        .map_err(|e| format!("{e:?}"))?;
-        assert!(log.admit(supersede_id, supersede_ev).is_ok());
+        admit_ruling(
+            &mut log,
+            accept_id,
+            prop_id,
+            HumanVerdict::Accepted,
+            "accepted initially",
+            Some(RuleTransitions::empty()),
+        )?;
+        admit_ruling(
+            &mut log,
+            supersede_id,
+            prop_id,
+            HumanVerdict::Superseded,
+            "replaced [supersedes=pref:old]",
+            None,
+        )?;
 
         let rules = vec![
             make_rule(
@@ -1015,28 +1029,116 @@ mod resolve_preference_states {
             None,
             None,
         )?;
-        let reject_ev = SignalEvent::try_new(SignalEventParams {
-            format_version: FormatVersion::V1,
-            source: SignalSource::HumanRuling,
-            stratum: WorkStratum::L2,
-            status: ClaimStatus::Rejected,
-            commit_oid: oid()?,
-            affected_crates: AffectedCrates::empty(),
-            linked_tags: LinkedTags::empty(),
-            causal_parents: CausalParents::try_new(vec![kept_prop_id]).unwrap_or_default(),
-            body: SignalBody::HumanRuling(HumanRulingPayload {
-                target_event: kept_prop_id,
-                verdict: HumanVerdict::Rejected,
-                rationale: rationale("rejected [supersedes=pref:kept]")?,
-                trade_off: None,
-            }),
-        })
-        .map_err(|e| format!("{e:?}"))?;
-        assert!(log.admit(reject_id, reject_ev).is_ok());
+        admit_ruling(
+            &mut log,
+            reject_id,
+            kept_prop_id,
+            HumanVerdict::Rejected,
+            "rejected [supersedes=pref:kept]",
+            None,
+        )?;
 
         let resolved = resolve_preference_states(&rules, &log);
         assert_eq!(resolved[0].status, PreferenceStatus::Superseded);
         assert_eq!(resolved[1].status, PreferenceStatus::Active);
+        Ok(())
+    }
+
+    #[test]
+    fn replays_explicit_rule_transitions_without_parsing_rationale_markers() -> Result<(), String> {
+        let mut explicit_log = SignalLog::with_defaults();
+        let (ep1, er1, ep2, er2) = (ev_id(6, 1)?, ev_id(6, 2)?, ev_id(6, 3)?, ev_id(6, 4)?);
+        admit_proposal(
+            &mut explicit_log,
+            ep1,
+            WorkStratum::L2,
+            "pref:explicit-ret",
+            PreventionLayer::TypeShape,
+            None,
+            None,
+        )?;
+        let explicit_ruling = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Accepted,
+            commit_oid: oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![ep1]).unwrap_or_default(),
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: ep1,
+                verdict: HumanVerdict::Accepted,
+                rationale: rationale("quotes [retires=pref:quoted] [supersedes=pref:quoted]")?,
+                trade_off: None,
+                rule_transitions: Some(
+                    RuleTransitions::try_new(vec![
+                        RuleTransition {
+                            rule_id: rule_id("pref:explicit-ret")?,
+                            target: RuleTransitionKind::Retired,
+                        },
+                        RuleTransition {
+                            rule_id: rule_id("pref:missing")?,
+                            target: RuleTransitionKind::Superseded,
+                        },
+                    ])
+                    .map_err(|e| format!("{e:?}"))?,
+                ),
+            }),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(explicit_log.admit(er1, explicit_ruling).is_ok());
+
+        admit_proposal(
+            &mut explicit_log,
+            ep2,
+            WorkStratum::L2,
+            "pref:quoted",
+            PreventionLayer::Guidance,
+            None,
+            None,
+        )?;
+        let empty_explicit = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Accepted,
+            commit_oid: oid()?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![ep2]).unwrap_or_default(),
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: ep2,
+                verdict: HumanVerdict::Accepted,
+                rationale: rationale("mentions [retires=pref:quoted] without acting")?,
+                trade_off: None,
+                rule_transitions: Some(RuleTransitions::empty()),
+            }),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(explicit_log.admit(er2, empty_explicit).is_ok());
+
+        let explicit_rules = vec![
+            make_rule(
+                "pref:explicit-ret",
+                WorkStratum::L2,
+                PreventionLayer::Guidance,
+                "topic:e1",
+                &[],
+                None,
+            )?,
+            make_rule(
+                "pref:quoted",
+                WorkStratum::L2,
+                PreventionLayer::Guidance,
+                "topic:e2",
+                &[],
+                None,
+            )?,
+        ];
+        let explicit_resolved = resolve_preference_states(&explicit_rules, &explicit_log);
+        assert_eq!(explicit_resolved[0].status, PreferenceStatus::Retired);
+        assert_eq!(explicit_resolved[1].status, PreferenceStatus::Active);
         Ok(())
     }
 }

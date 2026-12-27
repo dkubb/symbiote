@@ -9,12 +9,13 @@ use symbiote_kernel::ArtifactDigest;
 
 use symbiote_babl::{
     AffectedCrates, BoundedListError, BoundedUniqueList, CausalParents, ClaimStatus, CrateName,
-    FormatVersion, GitOid, HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec,
-    ObservationPayload, PreferenceTension, PreferenceTensionError, PreventionLayer,
-    ProposalPayload, ProposalPayloadError, RationaleText, ReproWitness, RequirementTag, RuleId,
-    SignalBody, SignalBodyKind, SignalEvent, SignalEventError, SignalEventParams, SignalSource,
-    SignalSummary, TradeOffCaseStudy, TradeOffCaseStudyError, UnsupportedFormatVersion,
-    WorkStratum,
+    FormatVersion, GitOid, HumanRulingPayload, HumanVerdict, LinkedTags, MAX_RULE_TRANSITIONS,
+    MutantSpec, ObservationPayload, PreferenceStatus, PreferenceTension, PreferenceTensionError,
+    PreventionLayer, ProposalPayload, ProposalPayloadError, RationaleText, ReproWitness,
+    RequirementTag, RetirementGateStatus, RuleId, RuleTransition, RuleTransitionKind,
+    RuleTransitions, SignalBody, SignalBodyKind, SignalEvent, SignalEventError, SignalEventParams,
+    SignalSource, SignalSummary, TradeOffCaseStudy, TradeOffCaseStudyError,
+    UnsupportedFormatVersion, WorkStratum,
 };
 
 fn ev_id(producer: u16, seq: u64) -> Result<EventId, TestCaseError> {
@@ -382,6 +383,7 @@ proptest! {
                 verdict,
                 rationale: rationale.clone(),
                 trade_off: None,
+                rule_transitions: Some(RuleTransitions::empty()),
             });
             prop_assert_eq!(r_body.kind(), SignalBodyKind::HumanRuling);
             prop_assert_eq!(r_body.human_verdict(), Some(verdict));
@@ -391,6 +393,7 @@ proptest! {
                 verdict: HumanVerdict::Deferred,
                 rationale,
                 trade_off: None,
+                rule_transitions: None,
             });
             prop_assert_eq!(
                 SignalEvent::try_new(SignalEventParams {
@@ -552,6 +555,419 @@ mod bounded_list_error {
                         format!("{dup}"),
                         format!("bounded list contains duplicate element at index {index}")
                     );
+                }
+            }
+        }
+    }
+}
+
+mod rule_transition_kind {
+    use super::*;
+
+    mod target_status {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn maps_every_variant_to_terminal_status(
+                kind in prop::sample::select(RuleTransitionKind::members()),
+            ) {
+                prop_assert_eq!(RuleTransitionKind::parse(kind.as_str()), Ok(kind));
+                let status = kind.target_status();
+                prop_assert!(status.is_terminal());
+                prop_assert!(!status.is_active());
+                let expected = match kind {
+                    RuleTransitionKind::Superseded => PreferenceStatus::Superseded,
+                    RuleTransitionKind::Retired => PreferenceStatus::Retired,
+                };
+                prop_assert_eq!(status, expected);
+            }
+        }
+    }
+
+    mod for_retirement_gate {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_retired_iff_gate_is_satisfied(
+                gate in prop::option::of(prop::sample::select(RetirementGateStatus::members())),
+            ) {
+                let kind = RuleTransitionKind::for_retirement_gate(gate);
+                let expected = if gate == Some(RetirementGateStatus::Satisfied) {
+                    RuleTransitionKind::Retired
+                } else {
+                    RuleTransitionKind::Superseded
+                };
+                prop_assert_eq!(kind, expected);
+            }
+        }
+    }
+}
+
+mod rule_transitions {
+    use super::*;
+
+    fn mk_transition(id_num: u8, retire: bool) -> Result<RuleTransition, TestCaseError> {
+        let rule_id = RuleId::try_new(format!("r:{id_num}"))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        let target =
+            if retire { RuleTransitionKind::Retired } else { RuleTransitionKind::Superseded };
+        Ok(RuleTransition { rule_id, target })
+    }
+
+    mod empty {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_empty_and_equal_to_default(_seed in any::<u8>()) {
+                let empty = RuleTransitions::empty();
+                prop_assert!(empty.is_empty());
+                prop_assert_eq!(empty.len(), 0);
+                prop_assert!(empty.as_slice().is_empty());
+                prop_assert_eq!(RuleTransitions::default(), empty);
+            }
+        }
+    }
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn enforces_distinct_rule_ids_capacity_and_serde_round_trip(
+                pairs in prop::collection::vec((0u8..8, any::<bool>()), 0..=6),
+                overflow in any::<bool>(),
+            ) {
+                if overflow {
+                    let mut elems = Vec::with_capacity(MAX_RULE_TRANSITIONS + 1);
+                    for i in 0..=MAX_RULE_TRANSITIONS {
+                        let rule_id = RuleId::try_new(format!("ov:{i}"))
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                        elems.push(RuleTransition {
+                            rule_id,
+                            target: RuleTransitionKind::Superseded,
+                        });
+                    }
+                    prop_assert_eq!(
+                        RuleTransitions::try_new(elems),
+                        Err(BoundedListError::TooManyElements {
+                            found: MAX_RULE_TRANSITIONS + 1,
+                            max: MAX_RULE_TRANSITIONS,
+                        })
+                    );
+                }
+
+                let mut elems = Vec::with_capacity(pairs.len());
+                for &(id_num, retire) in &pairs {
+                    elems.push(mk_transition(id_num, retire)?);
+                }
+                let first_dup = pairs
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, (id_num, _))| {
+                        pairs[..i].iter().any(|(prev, _)| prev == id_num).then_some(i)
+                    });
+                let res = RuleTransitions::try_new(elems.clone());
+                if let Some(index) = first_dup {
+                    prop_assert_eq!(res, Err(BoundedListError::DuplicateElement { index }));
+                } else {
+                    prop_assert!(res.is_ok());
+                    if let Ok(list) = res {
+                        prop_assert_eq!(list.as_slice(), elems.as_slice());
+                        prop_assert_eq!(list.len(), elems.len());
+                        prop_assert_eq!(list.is_empty(), elems.is_empty());
+                        prop_assert_eq!(&list.clone(), &list);
+                        #[cfg(feature = "serde")]
+                        {
+                            let raw = serde_json::to_string(&list)
+                                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                            prop_assert_eq!(
+                                serde_json::from_str::<RuleTransitions>(&raw).ok(),
+                                Some(list)
+                            );
+                            let dup_json = r#"[{"rule_id":"r:0","target":"superseded"},{"rule_id":"r:0","target":"retired"}]"#;
+                            prop_assert!(serde_json::from_str::<RuleTransitions>(dup_json).is_err());
+                            let extra_json = r#"[{"rule_id":"r:0","target":"superseded","extra":1}]"#;
+                            prop_assert!(serde_json::from_str::<RuleTransitions>(extra_json).is_err());
+                            prop_assert!(serde_json::from_str::<RuleTransitions>("42").is_err());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod as_slice {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_exact_validated_slice(
+                ids in prop::collection::btree_set(0u8..32, 0..=4),
+                retire in any::<bool>(),
+            ) {
+                let mut elems = Vec::with_capacity(ids.len());
+                for id_num in ids {
+                    elems.push(mk_transition(id_num, retire)?);
+                }
+                let list = RuleTransitions::try_new(elems.clone())
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                prop_assert_eq!(list.as_slice(), elems.as_slice());
+            }
+        }
+    }
+
+    mod len {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_element_count(ids in prop::collection::btree_set(0u8..32, 0..=4)) {
+                let mut elems = Vec::with_capacity(ids.len());
+                for id_num in ids {
+                    elems.push(mk_transition(id_num, false)?);
+                }
+                let list = RuleTransitions::try_new(elems.clone())
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                prop_assert_eq!(list.len(), elems.len());
+            }
+        }
+    }
+
+    mod is_empty {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_zero_len(ids in prop::collection::btree_set(0u8..32, 0..=3)) {
+                let mut elems = Vec::with_capacity(ids.len());
+                for id_num in ids {
+                    elems.push(mk_transition(id_num, true)?);
+                }
+                let list = RuleTransitions::try_new(elems.clone())
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                prop_assert_eq!(list.is_empty(), elems.is_empty());
+            }
+        }
+    }
+}
+
+mod signal_event {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn enforces_cross_field_and_ruling_rule_transitions_invariants(
+                verdict in prop::sample::select(HumanVerdict::members()),
+                stratum in prop::sample::select(WorkStratum::members()),
+                other_stratum in prop::sample::select(WorkStratum::members()),
+                with_transition in any::<bool>(),
+                retire in any::<bool>(),
+            ) {
+                let oid = GitOid::try_new("0123456789abcdef".repeat(4))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                let parent = ev_id(1, 1)?;
+                let parents = CausalParents::try_new(vec![parent])
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                let summary = SignalSummary::try_new(String::from("sum"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                let rationale = RationaleText::try_new(String::from("ruling"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                let r1 = RuleId::try_new(String::from("r:old"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                let r2 = RuleId::try_new(String::from("r:new"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+
+                // Observation valid + unauthorized source + incompatible body/status.
+                let obs_body = SignalBody::Observation(ObservationPayload {
+                    summary: summary.clone(),
+                    target_layer: None,
+                    witness: None,
+                });
+                let obs_ok = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::DstSweep,
+                    stratum,
+                    status: ClaimStatus::Observed,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: obs_body.clone(),
+                })
+                .is_ok();
+                prop_assert!(obs_ok);
+                prop_assert_eq!(
+                    SignalEvent::try_new(SignalEventParams {
+                        format_version: FormatVersion::V1,
+                        source: SignalSource::SoftLimit,
+                        stratum,
+                        status: ClaimStatus::Accepted,
+                        commit_oid: oid.clone(),
+                        affected_crates: AffectedCrates::empty(),
+                        linked_tags: LinkedTags::empty(),
+                        causal_parents: CausalParents::empty(),
+                        body: obs_body.clone(),
+                    }),
+                    Err(SignalEventError::UnauthorizedSourceStatus {
+                        signal_source: SignalSource::SoftLimit,
+                        status: ClaimStatus::Accepted,
+                    })
+                );
+                prop_assert_eq!(
+                    SignalEvent::try_new(SignalEventParams {
+                        format_version: FormatVersion::V1,
+                        source: SignalSource::DstSweep,
+                        stratum,
+                        status: ClaimStatus::Proposed,
+                        commit_oid: oid.clone(),
+                        affected_crates: AffectedCrates::empty(),
+                        linked_tags: LinkedTags::empty(),
+                        causal_parents: CausalParents::empty(),
+                        body: obs_body,
+                    }),
+                    Err(SignalEventError::IncompatibleBodyStatus {
+                        body: SignalBodyKind::Observation,
+                        status: ClaimStatus::Proposed,
+                    })
+                );
+
+                // Proposal valid.
+                let prop_body = SignalBody::Proposal(
+                    ProposalPayload::try_new(
+                        r1.clone(),
+                        PreventionLayer::TypeShape,
+                        None,
+                        summary,
+                        rationale.clone(),
+                        None,
+                    )
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                );
+                let prop_ok = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::StaticVerify,
+                    stratum,
+                    status: ClaimStatus::Proposed,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: prop_body,
+                })
+                .is_ok();
+                prop_assert!(prop_ok);
+
+                // PreferenceTension stratum match vs mismatch.
+                let tension_body = SignalBody::PreferenceTension(
+                    PreferenceTension::try_new(r1.clone(), r2, stratum, rationale.clone())
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                );
+                let tension_res = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::CrossReview,
+                    stratum: other_stratum,
+                    status: ClaimStatus::Contested,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: tension_body,
+                });
+                if other_stratum == stratum {
+                    prop_assert!(tension_res.is_ok());
+                } else {
+                    prop_assert_eq!(
+                        tension_res,
+                        Err(SignalEventError::TensionStratumMismatch {
+                            signal_stratum: other_stratum,
+                            body_stratum: stratum,
+                        })
+                    );
+                }
+
+                // HumanRuling: non-human source, missing parent, and rule_transitions verdict check.
+                let transitions = if with_transition {
+                    let target = if retire {
+                        RuleTransitionKind::Retired
+                    } else {
+                        RuleTransitionKind::Superseded
+                    };
+                    Some(
+                        RuleTransitions::try_new(vec![RuleTransition { rule_id: r1, target }])
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    )
+                } else {
+                    Some(RuleTransitions::empty())
+                };
+                let ruling_body = SignalBody::HumanRuling(HumanRulingPayload {
+                    target_event: parent,
+                    verdict,
+                    rationale: rationale.clone(),
+                    trade_off: None,
+                    rule_transitions: transitions,
+                });
+                prop_assert_eq!(
+                    SignalEvent::try_new(SignalEventParams {
+                        format_version: FormatVersion::V1,
+                        source: SignalSource::StaticVerify,
+                        stratum,
+                        status: ClaimStatus::Proposed,
+                        commit_oid: oid.clone(),
+                        affected_crates: AffectedCrates::empty(),
+                        linked_tags: LinkedTags::empty(),
+                        causal_parents: parents.clone(),
+                        body: SignalBody::HumanRuling(HumanRulingPayload {
+                            target_event: parent,
+                            verdict: HumanVerdict::Deferred,
+                            rationale,
+                            trade_off: None,
+                            rule_transitions: None,
+                        }),
+                    }),
+                    Err(SignalEventError::HumanRulingRequiresHumanSource {
+                        found: SignalSource::StaticVerify,
+                    })
+                );
+                prop_assert_eq!(
+                    SignalEvent::try_new(SignalEventParams {
+                        format_version: FormatVersion::V1,
+                        source: SignalSource::HumanRuling,
+                        stratum,
+                        status: verdict.resulting_claim_status(),
+                        commit_oid: oid.clone(),
+                        affected_crates: AffectedCrates::empty(),
+                        linked_tags: LinkedTags::empty(),
+                        causal_parents: CausalParents::empty(),
+                        body: ruling_body.clone(),
+                    }),
+                    Err(SignalEventError::MissingRulingParent { target_event: parent })
+                );
+
+                let res = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::HumanRuling,
+                    stratum,
+                    status: verdict.resulting_claim_status(),
+                    commit_oid: oid,
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: parents,
+                    body: ruling_body,
+                });
+                let agrees = matches!(
+                    verdict,
+                    HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+                );
+                if with_transition && !agrees {
+                    prop_assert_eq!(res, Err(SignalEventError::UnauthorizedRuleTransitions { verdict }));
+                } else {
+                    prop_assert!(res.is_ok());
                 }
             }
         }

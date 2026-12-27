@@ -128,6 +128,7 @@ proptest! {
                     verdict,
                     rationale,
                     trade_off: study.clone(),
+                    rule_transitions: None,
                 }),
             }) {
                 let res = log.admit(e4, ruling_ev);
@@ -185,6 +186,7 @@ mod signal_log {
                 verdict,
                 rationale,
                 trade_off: None,
+                rule_transitions: None,
             }),
         })
         .map_err(|e| TestCaseError::fail(alloc::format!("{e:?}")))

@@ -10,10 +10,10 @@ use symbiote_babl::{
     HumanVerdict, LinkedTags, MutantSpec, MutationExitCheck, ObservationPayload,
     OrthogonalChallengeKind, PreferenceRule, PreferenceStatus, PreferenceTension, PreventionLayer,
     ProposalPayload, RationaleText, ReproWitness, RequirementTag, RetirementGateStatus, RuleId,
-    RulingError, RulingRequest, SignalBody, SignalEvent, SignalEventParams, SignalLane, SignalLog,
-    SignalSource, SignalSummary, TradeOffCaseStudy, WorkStratum, analyze_signal_log,
-    apply_human_ruling, classify_observation_failure_class, effective_claim_status,
-    plan_promotions,
+    RuleTransition, RuleTransitionKind, RuleTransitions, RulingError, RulingRequest, SignalBody,
+    SignalEvent, SignalEventParams, SignalLane, SignalLog, SignalSource, SignalSummary,
+    TradeOffCaseStudy, WorkStratum, analyze_signal_log, apply_human_ruling,
+    classify_observation_failure_class, effective_claim_status, plan_promotions,
 };
 #[cfg(feature = "serde")]
 use symbiote_babl::{PromotionPlan, PromotionReport};
@@ -683,23 +683,34 @@ fn human_ruling_tradeoff_and_contestation_paths() -> Result<(), String> {
         )
         .is_ok()
     );
-    assert!(
-        apply_human_ruling(
-            &mut log,
-            &mut prefs,
-            RulingRequest {
-                event_id: ev_id(9, 4)?,
-                target_event: e5,
-                verdict: HumanVerdict::Rejected,
-                commit_oid: oid()?,
-                rationale: rationale("out of scope")?,
-                trade_off: None,
-                supersedes_rule: None,
-                retirement_gate: None,
-            },
-        )
-        .is_ok()
-    );
+    let rejected_outcome = apply_human_ruling(
+        &mut log,
+        &mut prefs,
+        RulingRequest {
+            event_id: ev_id(9, 4)?,
+            target_event: e5,
+            verdict: HumanVerdict::Rejected,
+            commit_oid: oid()?,
+            rationale: rationale("out of scope [retires=pref:alpha]")?,
+            trade_off: None,
+            supersedes_rule: Some(rule_id("pref:alpha")?),
+            retirement_gate: Some(MutationExitCheck {
+                replacement_layer: PreventionLayer::TypeShape,
+                retired_layer: PreventionLayer::Guidance,
+                mutants_tested: 0,
+                mutants_killed: 0,
+                witness: None,
+            }),
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(prefs[1].status, PreferenceStatus::Active);
+    assert_eq!(rejected_outcome.transitioned_rules, []);
+    assert!(matches!(
+        rejected_outcome.event.body(),
+        SignalBody::HumanRuling(payload)
+            if payload.rule_transitions == Some(RuleTransitions::empty())
+    ));
     let final_report = analyze_signal_log(&log, &prefs);
     assert!(
         final_report.orthogonal_challenges.iter().any(|c| c.event_id == ev_id(9, 3).unwrap_or(e3))
@@ -875,7 +886,8 @@ mod apply_human_ruling {
         );
 
         // Satisfied retirement gate supersedes the accepted proposal and retires the rule
-        // (using a 4096-byte rationale so marker appending exercises bounded truncation).
+        // while keeping a 4096-byte rationale intact via typed `rule_transitions`.
+        let long_text = "r".repeat(4096);
         let outcome = apply_human_ruling(
             &mut log,
             &mut prefs,
@@ -884,7 +896,7 @@ mod apply_human_ruling {
                 target_event: prop_id,
                 verdict: HumanVerdict::Superseded,
                 commit_oid: oid()?,
-                rationale: rationale(&"r".repeat(4096))?,
+                rationale: rationale(&long_text)?,
                 trade_off: None,
                 supersedes_rule: Some(rule_id("pref:boundary-prose")?),
                 retirement_gate: Some(MutationExitCheck {
@@ -901,12 +913,29 @@ mod apply_human_ruling {
         assert_eq!(outcome.resulting_status, ClaimStatus::Superseded);
         assert_eq!(effective_claim_status(&log, prop_id), Some(ClaimStatus::Superseded));
         assert_eq!(prefs[0].status, PreferenceStatus::Retired);
+        let expected_transitions = RuleTransitions::try_new(vec![RuleTransition {
+            rule_id: rule_id("pref:boundary-prose")?,
+            target: RuleTransitionKind::Retired,
+        }])
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(
+            outcome.event.body(),
+            SignalBody::HumanRuling(payload)
+                if payload.rationale.as_str() == long_text
+                    && payload.rule_transitions.as_ref() == Some(&expected_transitions)
+        ));
+        assert_post_superseded_blocked(&mut log, &mut prefs, prop_id)
+    }
 
-        // Terminal Superseded blocks any subsequent HumanRuling.
+    fn assert_post_superseded_blocked(
+        log: &mut SignalLog,
+        prefs: &mut [PreferenceRule],
+        prop_id: EventId,
+    ) -> Result<(), String> {
         assert_eq!(
             apply_human_ruling(
-                &mut log,
-                &mut prefs,
+                log,
+                prefs,
                 RulingRequest {
                     event_id: ev_id(9, 3)?,
                     target_event: prop_id,
@@ -994,9 +1023,7 @@ mod preference_changes {
         assert_eq!(rule_on_weak(HumanVerdict::Accepted, "short", true), superseded);
     }
 
-    /// Known flaw: `T-BUG-BABL-RULE-CHANGE-KEPT-IN-TEXT`. Remove `should_panic` with the fix.
     #[test]
-    #[should_panic(expected = "a rule change must survive a replay")]
     fn a_ruling_with_a_long_rationale_keeps_its_rule_change() {
         let states = rule_on_weak(HumanVerdict::Accepted, &"x".repeat(4096), true);
         assert!(states.is_ok(), "the ruling must be recorded: {states:?}");
@@ -1007,9 +1034,7 @@ mod preference_changes {
         );
     }
 
-    /// Known flaw: `T-BUG-BABL-RULE-CHANGE-KEPT-IN-TEXT`. Remove `should_panic` with the fix.
     #[test]
-    #[should_panic(expected = "the text of a rationale changes no rule")]
     fn a_rationale_that_quotes_a_marker_changes_no_rule() {
         let text = "This does not undo [retires=pref:weak].";
         let states = rule_on_weak(HumanVerdict::Accepted, text, false);

@@ -92,6 +92,7 @@ fn signal_log_rejects_illegal_lifecycle_and_missing_cause() -> Result<(), String
             verdict: HumanVerdict::Accepted,
             rationale: rat("cannot accept raw observation")?,
             trade_off: None,
+            rule_transitions: None,
         }),
     })
     .map_err(|e| format!("{e:?}"))?;
@@ -119,6 +120,7 @@ fn signal_log_rejects_illegal_lifecycle_and_missing_cause() -> Result<(), String
             verdict: HumanVerdict::Rejected,
             rationale: rat("missing")?,
             trade_off: None,
+            rule_transitions: None,
         }),
     })
     .map_err(|e| format!("{e:?}"))?;
@@ -215,6 +217,7 @@ fn signal_log_admits_causal_chain_and_supports_queries() -> Result<(), String> {
             verdict: HumanVerdict::Accepted,
             rationale: rat("approved")?,
             trade_off: Some(study.clone()),
+            rule_transitions: None,
         }),
     )?;
     assert!(log.admit(e4, ruling).is_ok());
@@ -254,6 +257,7 @@ mod signal_log {
                 verdict,
                 rationale: rat(rationale_text)?,
                 trade_off: None,
+                rule_transitions: None,
             }),
         )
     }

@@ -6892,6 +6892,7 @@ fn babl_12_raw_telemetry_cannot_auto_accept_or_mutate_policy_without_human_rulin
                 verdict: symbiote_babl::HumanVerdict::Accepted,
                 rationale,
                 trade_off: None,
+                rule_transitions: None,
             }),
         })
         .ok()?;
