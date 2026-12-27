@@ -10,6 +10,7 @@ mod gherkin;
 mod glossary;
 mod import_resolver;
 mod json_schema;
+mod plan_ports;
 mod plan_provenance;
 mod port_parity;
 mod provenance;
@@ -69,6 +70,12 @@ use import_resolver::{ImportTarget, push_unique_resolved_bounded, push_unique_ta
 pub(crate) use json_schema::check_generic_json_schema_id;
 #[cfg(test)]
 use json_schema::find_generic_json_schema_impl_missing_schema_id;
+pub(crate) use plan_ports::check_plan_yaml_port_budget;
+#[cfg(test)]
+use plan_ports::{
+    PLAN_PORT_HARD_LIMIT, PLAN_PORT_SOFT_LIMIT, PlanPortCounts, count_plan_yaml_ports,
+    evaluate_plan_port_budget,
+};
 pub(crate) use plan_provenance::check_plan_yaml_provenance;
 pub(crate) use port_parity::check_port_parity;
 #[cfg(test)]
@@ -348,6 +355,15 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         revisit_when: "dag-chart validate enforces reachable git_head_revision OIDs and mandatory evidence records natively",
     },
     VerifyCheckDescriptor {
+        name: "check_plan_yaml_port_budget",
+        stratum: WorkStratum::L4Governance,
+        rule: "Keep plan.yaml root (first task) and leaf (end task) counts within the 64-port PlanFork/PlanJoin hard limit and warn at the 48-task soft threshold to archive completed leaves into docs/plan-archive.yaml.",
+        distinction: "Prevents live plan.yaml from silently reaching the 64-port symbiote-petri ceiling and breaking dry-run compilation across branches.",
+        origin_task: "T-SDLC-ARCHIVE-COMPLETED-PLAN-LEAVES",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/plan_ports.rs::check_plan_yaml_port_budget) (active)",
+        revisit_when: "symbiote-plan compiles multi-layer PlanFork and PlanJoin trees that lift the flat 64-port ceiling",
+    },
+    VerifyCheckDescriptor {
         name: "check_constraint_provenance",
         stratum: WorkStratum::L4Governance,
         rule: "Require structured provenance (origin_task, enforcement_owner with active/planned status, and live Revisit when: triggers with zero completed task IDs) on all preferences, verify descriptors, and allowlists.",
@@ -442,7 +458,7 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
 
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
-    let checks: [&dyn Fn() -> Result<(), String>; 26] = [
+    let checks: [&dyn Fn() -> Result<(), String>; 27] = [
         &|| check_glossary_forbidden_synonyms(repo_root),
         &|| check_no_personal_paths(repo_root),
         &|| check_tests_before_proptests(repo_root),
@@ -465,6 +481,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
         &|| check_composition_root_isolation(repo_root),
         &|| check_xtask_command_doc_parity(repo_root),
         &|| check_plan_yaml_provenance(repo_root),
+        &|| check_plan_yaml_port_budget(repo_root),
         &|| check_constraint_provenance(repo_root),
         &|| crate::preferences::check_preferences_union_provenance(repo_root),
         &|| check_doc_repo_path_references(repo_root),
