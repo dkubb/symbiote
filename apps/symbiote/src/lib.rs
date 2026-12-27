@@ -8,19 +8,18 @@
 
 #![forbid(unsafe_code)]
 
-mod babl_f;
-mod backtest;
+#[cfg(test)]
+extern crate self as symbiote;
+
 mod cli;
 mod entry;
 mod format;
 mod plan_runner;
 mod provenance;
 mod reconcile;
-mod review;
 mod session;
 mod status;
 mod telemetry;
-mod watch;
 
 pub use crate::entry::run_main;
 
@@ -272,8 +271,10 @@ fn execute_command_dyn(
         CliCommand::Reconcile(opts) => reconcile_session_jobs(opts)
             .map(|summary| format_reconcile_summary(&summary, opts.format)),
         CliCommand::Review(opts) => execute_review_with_runner(opts, runner)
+            .map_err(AppError::from)
             .map(|summary| format_review_summary(&summary, opts.format)),
         CliCommand::BablF(cmd) => execute_babl_f_with_ports(cmd, runner, clock, temp_id)
+            .map_err(AppError::from)
             .map(|output| format_babl_f_output(&output, cmd.format())),
         CliCommand::RunPlan(opts) => {
             let spawner = SyncRunnerSpawner(runner);
@@ -288,10 +289,11 @@ fn execute_command_dyn(
             )?;
             Ok(format_plan_execution_output(&output, opts.format))
         }
-        CliCommand::Watch(opts) => {
-            crate::watch::execute_watch_dyn(opts, runner, clock, temp_id, drain_wait, interrupt)
-                .map(|report| format_watch_report(&report, opts.format))
-        }
+        CliCommand::Watch(opts) => symbiote_babl_runner::execute_watch_dyn(
+            opts, runner, clock, temp_id, drain_wait, interrupt,
+        )
+        .map_err(AppError::from)
+        .map(|report| format_watch_report(&report, opts.format)),
     }
 }
 
@@ -358,22 +360,6 @@ fn execute_cli_command_with_system(
     }
 }
 
-pub use crate::babl_f::{
-    BABLF_BACKTEST_PRODUCER_ID, BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID,
-    BABLF_HUMAN_RULING_PRODUCER_ID, BABLF_PROPOSAL_PRODUCER_ID, BABLF_SIGNAL_FORMAT_VERSION,
-    BablFAlignmentList, BablFChallengeList, BablFCommand, BablFCompactionList, BablFDecideOptions,
-    BablFDecideOutput, BablFOutput, BablFPreferenceCounts, BablFProposeOptions, BablFProposeOutput,
-    BablFRecordMode, BablFReportOptions, BablFReportOutput, BablFSubcommand, BablFTradeOffInput,
-    decode_babl_f_signal_log_str, execute_babl_f_decide, execute_babl_f_propose,
-    execute_babl_f_report, execute_babl_f_with_ports, parse_babl_f_preferences_markdown,
-    parse_event_id_arg, parse_human_verdict_arg,
-};
-pub use crate::backtest::{
-    BACKTEST_TARGET_PREFIX, BACKTEST_WORKTREE_PREFIX, BablFBacktestOptions, BablFBacktestOutput,
-    BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_REPO,
-    DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName, execute_babl_f_backtest_with_ports,
-    parse_autofix_tool_kind_arg, parse_burndown_mode_arg, parse_candidate_detector_kind_arg,
-};
 pub use crate::cli::{
     AppCommand, CatalogMode, CliCommand, CliEnvPassthrough, CliInfoText, CliParseError,
     CliProviderChoice, DEFAULT_DST_SEEDS, DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS,
@@ -419,19 +405,6 @@ pub use crate::reconcile::{
     ReconcileResolution, ReconcileSummary, ReconciledJobEntry, ReconciledJobList,
     reconcile_session_jobs,
 };
-pub use crate::review::{
-    ActiveStratumContext, CrossReviewProfile, CrossReviewReviewer, DEFAULT_PREFERENCES_REL_PATH,
-    DetectorTier, ExitSemantics, FindingDisposition, GitRefSpec, GitRefSpecShapeError,
-    HardConstraint, LoadedRubric, LocalPreference, MAX_AUTHORITY_ORDER_ENTRIES, MAX_PACK_DETECTORS,
-    MAX_PACK_HARD_CONSTRAINTS, MAX_PACK_MANIFEST_BYTES, MAX_PACK_REVIEWERS, MAX_PACK_RUBRIC_FILES,
-    MAX_PREFERENCES_BYTES, MAX_RUBRIC_FILE_BYTES, PACK_MANIFEST_FILE_NAME, PackDetector, PackId,
-    PackManifest, PackManifestPath, PackSchemaVersion, PackValidationError, PackVersion,
-    PackVersionShape, PackVersionShapeError, PreferencesPath, ReviewIsolation, ReviewMode,
-    ReviewOptions, ReviewSummary, RevisionRange, RevisionRangeError, RubricFileRef, SafeGitRefSpec,
-    StratumRubric, append_signals_jsonl, execute_review_with_runner,
-    execute_review_with_runner_and_default_preferences, load_active_stratum_rubrics,
-    parse_pack_manifest, parse_preferences_markdown, resolve_pack_paths,
-};
 pub use crate::session::{
     AppError, BudgetStopResumability, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE,
     CAP_TESTS, CAP_VERIFY, CliErrorKind, CliExitCode, DEFAULT_SESSION_CAPACITY, EXIT_CODE_FAILURE,
@@ -440,6 +413,51 @@ pub use crate::session::{
     PATTERN_REMEDIATION, ScopeRollupList, ScopeRollupListError, SessionSummary,
     build_cli_provider_config, build_starter_catalog, build_starter_workflow,
     execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
+};
+pub use symbiote_babl_runner::{
+    ActiveStratumContext, BABLF_BACKTEST_PRODUCER_ID, BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID,
+    BABLF_HUMAN_RULING_PRODUCER_ID, BABLF_PROPOSAL_PRODUCER_ID, BABLF_SIGNAL_FORMAT_VERSION,
+    BACKTEST_TARGET_PREFIX, BACKTEST_WORKTREE_PREFIX, BablFAlignmentList, BablFBacktestOptions,
+    BablFBacktestOutput, BablFChallengeList, BablFCommand, BablFCompactionList, BablFDecideOptions,
+    BablFDecideOutput, BablFOutput, BablFPreferenceCounts, BablFProposeOptions, BablFProposeOutput,
+    BablFRecordMode, BablFReportOptions, BablFReportOutput, BablFSubcommand, BablFTradeOffInput,
+    BurndownReport, CommonGitDir, CrossReviewProfile, CrossReviewReviewer,
+    DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_REPO, DEFAULT_BACKTEST_TIMEOUT_SECS,
+    DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS, DEFAULT_PREFERENCES_REL_PATH, DEFAULT_WATCH_DST_SEEDS,
+    DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
+    DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DetectorTier, DraftBranchName, DstCovReading,
+    DstCovReadingError, DstFailureScope, DstFailureWitness, DstFinishedWindowReceipt,
+    ExitSemantics, FindingDisposition, GitRefName, GitRefSpec, GitRefSpecShapeError,
+    HardConstraint, LoadedRubric, LocalPreference, MAX_AUTHORITY_ORDER_ENTRIES,
+    MAX_CONSECUTIVE_HARNESS_FAILURES, MAX_PACK_DETECTORS, MAX_PACK_HARD_CONSTRAINTS,
+    MAX_PACK_MANIFEST_BYTES, MAX_PACK_REVIEWERS, MAX_PACK_RUBRIC_FILES, MAX_PARSED_DST_FAILURES,
+    MAX_PREFERENCES_BYTES, MAX_RUBRIC_FILE_BYTES, MAX_SEED_CURSOR, MAX_SIGNAL_SUMMARY_BYTES,
+    MAX_WATCH_CYCLES, MAX_WATCH_PASS_BUDGET_SECS, MAX_WATCH_PASS_OUTPUT_BYTES, MAX_WATCH_PASSES,
+    MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, PACK_MANIFEST_FILE_NAME, PackDetector,
+    PackId, PackManifest, PackManifestPath, PackSchemaVersion, PackValidationError, PackVersion,
+    PackVersionShape, PackVersionShapeError, PreferencesPath, ReviewIsolation, ReviewMode,
+    ReviewOptions, ReviewSummary, RevisionRange, RevisionRangeError, RubricFileRef, RunnerError,
+    SafeGitRef, SafeGitRefError, SafeGitRefSpec, SeedWindow, SeedWindowError, SignalLogPath,
+    SignalLogRecord, StratumRubric, WATCH_ARTIFACTS_DIR_NAME, WATCH_DST_FAILURE_TAG,
+    WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME, WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX,
+    WATCH_WORKTREE_PREFIX, WatchBuildCacheAction, WatchCycleLimit, WatchDstSweepScope,
+    WatchExplorationMode, WatchExplorationSummary, WatchLogFormatVersion, WatchMaxCycles,
+    WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome,
+    WatchPassRecord, WatchProbeCadence, WatchRepoPath, WatchReport, WatchScratchDir,
+    WatchSignalLogDecodeError, WatchStopReason, WatchWindowBudgetMs, allows_harness_retry,
+    append_signals_jsonl, bounded_output_split_budgets, decode_babl_f_signal_log_str,
+    execute_babl_f_backtest_with_ports, execute_babl_f_decide, execute_babl_f_propose,
+    execute_babl_f_report, execute_babl_f_with_ports, execute_review_with_runner,
+    execute_review_with_runner_and_default_preferences, execute_watch_with_ports,
+    format_bounded_pass_output, has_dst_finished_window_receipt, load_active_stratum_rubrics,
+    load_signal_log, next_harness_failure_streak, parse_and_replay_signal_log,
+    parse_autofix_tool_kind_arg, parse_babl_f_preferences_markdown, parse_burndown_mode_arg,
+    parse_candidate_detector_kind_arg, parse_dst_cov_reading, parse_dst_failure_line,
+    parse_dst_failure_records, parse_dst_failure_witnesses, parse_dst_finished_window_receipt_line,
+    parse_event_id_arg, parse_human_verdict_arg, parse_pack_manifest, parse_preferences_markdown,
+    parse_surviving_mutant_witness, plan_build_cache_action, resolve_common_git_dir,
+    resolve_default_signal_log_path, resolve_pack_paths, resolve_signal_log_path,
+    watch_artifacts_dir,
 };
 pub use symbiote_plan::{MaxTaskTries, TaskAttempt, TaskTryNumber};
 pub use symbiote_runtime::LogTailHealth;
@@ -452,33 +470,14 @@ pub use crate::status::{
 };
 pub use crate::telemetry::{
     CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,
-    LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter, TelemetryBudget,
-    TokenBudgetLimit, build_operational_signal_event, is_provider_parse_rejection,
-    operational_signal_stratum, operational_signal_subgraph, operational_signal_subgraph_spec,
-    operational_signal_target_layer, resolve_telemetry_commit_oid, sanitize_signal_summary,
-};
-pub use crate::watch::{
-    CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS, DEFAULT_WATCH_DST_SEEDS,
-    DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
-    DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading, DstCovReadingError, DstFailureScope,
-    DstFailureWitness, DstFinishedWindowReceipt, GitRefName, MAX_CONSECUTIVE_HARNESS_FAILURES,
-    MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR, MAX_SIGNAL_SUMMARY_BYTES, MAX_WATCH_CYCLES,
-    MAX_WATCH_PASS_BUDGET_SECS, MAX_WATCH_PASS_OUTPUT_BYTES, MAX_WATCH_PASSES,
-    MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef, SafeGitRefError, SeedWindow,
-    SeedWindowError, SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME,
-    WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID, WATCH_SIGNAL_LOG_DIR_NAME,
-    WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchBuildCacheAction,
-    WatchCycleLimit, WatchDstSweepScope, WatchExplorationMode, WatchExplorationSummary,
-    WatchLogFormatVersion, WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs,
-    WatchPassKind, WatchPassOutcome, WatchPassRecord, WatchProbeCadence, WatchRepoPath,
-    WatchReport, WatchScratchDir, WatchSignalLogDecodeError, WatchStopReason, WatchWindowBudgetMs,
-    allows_harness_retry, bounded_output_split_budgets, execute_watch_with_ports,
-    format_bounded_pass_output, has_dst_finished_window_receipt, load_signal_log,
-    next_harness_failure_streak, parse_and_replay_signal_log, parse_dst_cov_reading,
-    parse_dst_failure_line, parse_dst_failure_records, parse_dst_failure_witnesses,
-    parse_dst_finished_window_receipt_line, parse_surviving_mutant_witness,
-    plan_build_cache_action, resolve_common_git_dir, resolve_default_signal_log_path,
-    resolve_signal_log_path, watch_artifacts_dir,
+    JobTelemetrySample, LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter,
+    TelemetryBudget, TokenBudgetLimit, build_operational_signal_event,
+    for_state_dir_telemetry_emitter, is_provider_parse_rejection,
+    observe_execution_soft_limits_with_log, observe_refusal_soft_limit_with_log,
+    open_durable_telemetry_emitter, operational_signal_stratum, operational_signal_subgraph,
+    operational_signal_subgraph_spec, operational_signal_target_layer,
+    persist_soft_limit_crossings, resolve_telemetry_commit_oid, sanitize_signal_summary,
+    worker_telemetry_to_sample,
 };
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
@@ -704,7 +703,7 @@ pub fn execute_babl_f(command: &BablFCommand) -> Result<BablFOutput, AppError> {
     let clock = SystemClock::new();
     let temp_id = OsTempIdPort::new();
     let mut runner = StdProcessRunner::with_clock(clock);
-    execute_babl_f_with_ports(command, &mut runner, &clock, &temp_id)
+    execute_babl_f_with_ports(command, &mut runner, &clock, &temp_id).map_err(AppError::from)
 }
 
 /// Parse CLI arguments and execute the selected [`AppCommand`] with production

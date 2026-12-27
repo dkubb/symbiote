@@ -2251,9 +2251,9 @@ mod review_flags {
         assert!(matches!(
             full,
             Ok(CliCommand::Review(ref opts))
-                if opts.output_log.as_ref().map(crate::review::SignalLogPath::as_str)
+                if opts.output_log.as_ref().map(symbiote_babl_runner::review::SignalLogPath::as_str)
                     == Some("signals.jsonl")
-                    && opts.preferences.as_ref().map(crate::review::PreferencesPath::as_str)
+                    && opts.preferences.as_ref().map(symbiote_babl_runner::review::PreferencesPath::as_str)
                         == Some("spec/PREFERENCES.md")
                     && opts.format == OutputFormat::Json
         ));
@@ -2331,7 +2331,7 @@ mod review_flags {
 
     #[test]
     fn parses_babl_f_report_propose_and_decide_flags_and_rejects_partial_groups() {
-        use crate::babl_f::{BablFCommand, BablFRecordMode};
+        use symbiote_babl_runner::babl_f::{BablFCommand, BablFRecordMode};
 
         let report = parse_cli_args([
             "babl-f",
@@ -2345,9 +2345,9 @@ mod review_flags {
         assert!(matches!(
             report,
             Ok(CliCommand::BablF(BablFCommand::Report(ref opts)))
-                if opts.signal_log.as_ref().map(crate::review::SignalLogPath::as_str)
+                if opts.signal_log.as_ref().map(symbiote_babl_runner::review::SignalLogPath::as_str)
                     == Some("signals.jsonl")
-                    && opts.preferences.as_ref().map(crate::review::PreferencesPath::as_str)
+                    && opts.preferences.as_ref().map(symbiote_babl_runner::review::PreferencesPath::as_str)
                         == Some("spec/PREFERENCES.md")
                     && opts.format == OutputFormat::Json
         ));
@@ -2405,7 +2405,7 @@ mod review_flags {
 
     #[test]
     fn parses_babl_f_decide_full_and_minimal_flags() {
-        use crate::babl_f::BablFCommand;
+        use symbiote_babl_runner::babl_f::BablFCommand;
 
         let decide_full = parse_cli_args([
             "babl-f",
@@ -2758,7 +2758,7 @@ mod review_flags {
         ]);
         assert!(matches!(
             minimal_default,
-            Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Backtest(ref opts)))
+            Ok(CliCommand::BablF(symbiote_babl_runner::babl_f::BablFCommand::Backtest(ref opts)))
                 if opts.signal_log.is_none()
         ));
         let minimal = parse_cli_args([

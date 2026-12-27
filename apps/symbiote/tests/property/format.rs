@@ -970,19 +970,19 @@ mod complete_text_and_json_formatters {
 
             // WatchReport in Json and Text modes (Some/None last_completed_commit & event_id)
             if let (Ok(git_ref), Ok(repo_path), Ok(scratch_dir), Ok(signal_log_path), Ok(oid), Ok(ev1)) = (
-                crate::watch::GitRefName::try_new("main".to_owned()),
-                crate::watch::WatchRepoPath::try_new(".".to_owned()),
-                crate::watch::WatchScratchDir::try_new("/tmp/w".to_owned()),
-                crate::watch::SignalLogPath::try_new("/tmp/w/s.jsonl".to_owned()),
+                symbiote_babl_runner::watch::GitRefName::try_new("main".to_owned()),
+                symbiote_babl_runner::watch::WatchRepoPath::try_new(".".to_owned()),
+                symbiote_babl_runner::watch::WatchScratchDir::try_new("/tmp/w".to_owned()),
+                symbiote_babl_runner::watch::SignalLogPath::try_new("/tmp/w/s.jsonl".to_owned()),
                 symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
                 EventId::try_new(7, 1),
             ) {
-                let watch = crate::watch::WatchReport {
+                let watch = symbiote_babl_runner::watch::WatchReport {
                     git_ref,
                     repo_path,
                     scratch_dir,
                     signal_log_path,
-                    stop_reason: crate::watch::WatchStopReason::CompletedOnce,
+                    stop_reason: symbiote_babl_runner::watch::WatchStopReason::CompletedOnce,
                     cycles_executed: 1,
                     commits_evaluated: 1,
                     preemptions: 0,
@@ -990,22 +990,22 @@ mod complete_text_and_json_formatters {
                     cleaned_worktrees: 1,
                     last_completed_commit: if has_warning { Some(oid.clone()) } else { None },
                     passes: vec![
-                        crate::watch::WatchPassRecord {
+                        symbiote_babl_runner::watch::WatchPassRecord {
                             commit_oid: oid.clone(),
-                            pass: crate::watch::WatchPassKind::StaticVerify,
-                            outcome: crate::watch::WatchPassOutcome::Passed,
+                            pass: symbiote_babl_runner::watch::WatchPassKind::StaticVerify,
+                            outcome: symbiote_babl_runner::watch::WatchPassOutcome::Passed,
                             elapsed_ms: 50,
                             event_id: Some(ev1),
                             seed_window: None,
                         },
-                        crate::watch::WatchPassRecord {
+                        symbiote_babl_runner::watch::WatchPassRecord {
                             commit_oid: oid,
-                            pass: crate::watch::WatchPassKind::DstSweep,
-                            outcome: crate::watch::WatchPassOutcome::Preempted,
+                            pass: symbiote_babl_runner::watch::WatchPassKind::DstSweep,
+                            outcome: symbiote_babl_runner::watch::WatchPassOutcome::Preempted,
                             elapsed_ms: 0,
                             event_id: None,
                             seed_window: if has_warning {
-                                crate::watch::SeedWindow::try_new(
+                                symbiote_babl_runner::watch::SeedWindow::try_new(
                                     0,
                                     crate::cli::SeedCount::const_new::<10>(),
                                 )
@@ -1015,8 +1015,8 @@ mod complete_text_and_json_formatters {
                         },
                     ],
                     exploration: if has_warning {
-                        Some(crate::watch::WatchExplorationSummary {
-                            mode: crate::watch::WatchExplorationMode::Continuous,
+                        Some(symbiote_babl_runner::watch::WatchExplorationSummary {
+                            mode: symbiote_babl_runner::watch::WatchExplorationMode::Continuous,
                             seed_windows_executed: 1,
                             coverage_plateaus_detected: 1,
                             surviving_mutants_detected: 0,
@@ -1036,20 +1036,20 @@ mod complete_text_and_json_formatters {
             }
 
             if let (Ok(pack_id), Ok(pack_version), Ok(rev_range), Ok(oid), Ok(krate), Ok(log_p)) = (
-                crate::review::PackId::try_new("foreign-pack".to_owned()),
-                crate::review::PackVersion::try_new("1.0.0".to_owned()),
-                crate::review::RevisionRange::parse("main..HEAD"),
+                symbiote_babl_runner::review::PackId::try_new("foreign-pack".to_owned()),
+                symbiote_babl_runner::review::PackVersion::try_new("1.0.0".to_owned()),
+                symbiote_babl_runner::review::RevisionRange::parse("main..HEAD"),
                 symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
                 symbiote_babl::CrateName::try_new("symbiote-babl".to_owned()),
-                crate::review::SignalLogPath::try_new("signals.jsonl".to_owned()),
+                symbiote_babl_runner::review::SignalLogPath::try_new("signals.jsonl".to_owned()),
             ) && let Ok(affected_crates) = symbiote_babl::AffectedCrates::try_new(vec![krate])
             {
-                let mut rev = crate::review::ReviewSummary {
+                let mut rev = symbiote_babl_runner::review::ReviewSummary {
                     pack_id,
                     pack_version,
-                    pack_schema_version: crate::review::PackSchemaVersion::V1,
-                    mode: crate::review::ReviewMode::ReadOnly,
-                    isolation: crate::review::ReviewIsolation::RevisionPinnedRange,
+                    pack_schema_version: symbiote_babl_runner::review::PackSchemaVersion::V1,
+                    mode: symbiote_babl_runner::review::ReviewMode::ReadOnly,
+                    isolation: symbiote_babl_runner::review::ReviewIsolation::RevisionPinnedRange,
                     rev_range,
                     head_commit_oid: oid,
                     stratum: symbiote_babl::WorkStratum::L4,
@@ -1081,7 +1081,7 @@ mod complete_text_and_json_formatters {
             if let (Ok(oid), Ok(krate), Ok(log_p), Ok(rule_id), Ok(title), Ok(topic), Ok(rat)) = (
                 symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
                 symbiote_babl::CrateName::try_new("symbiote-babl".to_owned()),
-                crate::review::SignalLogPath::try_new("babl.jsonl".to_owned()),
+                symbiote_babl_runner::review::SignalLogPath::try_new("babl.jsonl".to_owned()),
                 symbiote_babl::RuleId::try_new("local:old".to_owned()),
                 symbiote_babl::SignalSummary::try_new("Old".to_owned()),
                 symbiote_babl::RuleId::try_new("soft_limit_crossing".to_owned()),
@@ -1142,9 +1142,9 @@ mod complete_text_and_json_formatters {
                     supersedes_rule: None,
                 }];
                 let rep = symbiote_babl::analyze_signal_log(&log, &prefs);
-                let rep_out = crate::babl_f::BablFOutput::Report(crate::babl_f::BablFReportOutput {
+                let rep_out = symbiote_babl_runner::babl_f::BablFOutput::Report(symbiote_babl_runner::babl_f::BablFReportOutput {
                     signal_log: log_p.clone(),
-                    preference_counts: crate::babl_f::BablFPreferenceCounts::from_rules(
+                    preference_counts: symbiote_babl_runner::babl_f::BablFPreferenceCounts::from_rules(
                         &rep.preferences,
                     ),
                     report: rep,
@@ -1165,10 +1165,10 @@ mod complete_text_and_json_formatters {
                     drop(log.admit(id3, prop_ev));
                 }
                 let prop_out =
-                    crate::babl_f::BablFOutput::Propose(crate::babl_f::BablFProposeOutput {
+                    symbiote_babl_runner::babl_f::BablFOutput::Propose(symbiote_babl_runner::babl_f::BablFProposeOutput {
                         signal_log: log_p.clone(),
                         commit_oid: oid.clone(),
-                        record_mode: crate::babl_f::BablFRecordMode::AppendToLog,
+                        record_mode: symbiote_babl_runner::babl_f::BablFRecordMode::AppendToLog,
                         recorded_event_ids: vec![id3],
                         plan,
                     });
@@ -1196,7 +1196,7 @@ mod complete_text_and_json_formatters {
                     },
                 ) {
                     let dec_out =
-                        crate::babl_f::BablFOutput::Decide(crate::babl_f::BablFDecideOutput {
+                        symbiote_babl_runner::babl_f::BablFOutput::Decide(symbiote_babl_runner::babl_f::BablFDecideOutput {
                             signal_log: log_p,
                             event_id: outcome.accepted_event_id,
                             target_event: outcome.target_event,
@@ -1221,7 +1221,7 @@ mod complete_text_and_json_formatters {
                     );
 
                     if let (Ok(bt_sig), Ok(bt_id), Ok(bt_oid), Ok(bt_parent), Ok(bt_rule), Ok(bt_cand), Ok(bt_sum)) = (
-                        crate::review::SignalLogPath::try_new("signals.jsonl".to_owned()),
+                        symbiote_babl_runner::review::SignalLogPath::try_new("signals.jsonl".to_owned()),
                         symbiote_event_log::EventId::try_new(15, 1),
                         symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
                         symbiote_babl::GitOid::try_new("fedcba9876543210fedcba9876543210fedcba98"),
@@ -1250,8 +1250,8 @@ mod complete_text_and_json_formatters {
                                 causal_parents: symbiote_babl::CausalParents::empty(),
                             },
                         );
-                        let bt_out = crate::babl_f::BablFOutput::Backtest(Box::new(
-                            crate::backtest::BablFBacktestOutput {
+                        let bt_out = symbiote_babl_runner::babl_f::BablFOutput::Backtest(Box::new(
+                            symbiote_babl_runner::backtest::BablFBacktestOutput {
                                 signal_log: bt_sig,
                                 event_id: bt_id,
                                 fix_commit: bt_oid,
@@ -1265,7 +1265,7 @@ mod complete_text_and_json_formatters {
                                 verdict: symbiote_babl::check_backtest_verdict(has_warning, 0),
                                 footprint: bt_fp,
                                 cleaned_worktrees: 2,
-                                burndown: crate::backtest::BurndownReport {
+                                burndown: symbiote_babl_runner::backtest::BurndownReport {
                                     mode: symbiote_babl::BurndownMode::Disabled,
                                     gate_status: symbiote_babl::BurndownGateStatus::Disabled,
                                     autofix_tool: None,

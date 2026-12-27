@@ -23,16 +23,16 @@ use symbiote_babl::{
 use symbiote_event_log::{EventCapacity, EventId};
 use symbiote_runtime::sync_probe::write_and_sync_file;
 use symbiote_runtime::{
-    ClockPort, FALLBACK_COMMIT_OID_HEX, MAX_BABL_SIGNAL_LINE_BYTES, TempIdPort,
+    ClockPort, FALLBACK_COMMIT_OID_HEX, MAX_BABL_SIGNAL_LINE_BYTES, SignalLogStore, TempIdPort,
     decode_babl_signal_record, encode_babl_signal_record,
 };
 
 use crate::backtest::{
     BablFBacktestOptions, BablFBacktestOutput, execute_babl_f_backtest_with_ports,
 };
-use crate::cli::OutputFormat;
+use crate::error::RunnerError;
 use crate::review::{PreferencesPath, SignalLogPath};
-use crate::session::AppError;
+use crate::types::{OutputFormat, lock_exclusive_file};
 #[cfg(verus_keep_ghost)]
 use crate::watch::WATCH_PRODUCER_ID;
 use crate::watch::{
@@ -358,8 +358,8 @@ pub fn parse_human_verdict_arg(raw: &str) -> Result<HumanVerdict, String> {
     }
 }
 
-fn babl_f_err(field: &'static str, detail: impl Into<String>) -> AppError {
-    AppError::InvalidConfig { field, detail: detail.into() }
+fn babl_f_err(field: &'static str, detail: impl Into<String>) -> RunnerError {
+    RunnerError::InvalidConfig { field, detail: detail.into() }
 }
 
 fn slugify_pref_id(raw: &str) -> String {
@@ -412,7 +412,7 @@ fn build_parsed_preference_rule(
     line_no: usize,
     first: &str,
     rest: &[&str],
-) -> Result<PreferenceRule, AppError> {
+) -> Result<PreferenceRule, RunnerError> {
     let body = first[2..].trim();
     let title_str = body
         .strip_prefix("**")
@@ -487,10 +487,12 @@ fn build_parsed_preference_rule(
 ///
 /// # Errors
 ///
-/// Returns [`AppError::InvalidConfig`] when any preference bullet lacks a
+/// Returns [`RunnerError::InvalidConfig`] when any preference bullet lacks a
 /// valid `- `stratum`:` field or specifies an invalid `id`, `layer`, `topic`, or
 /// `supersedes` identifier.
-pub fn parse_babl_f_preferences_markdown(markdown: &str) -> Result<Vec<PreferenceRule>, AppError> {
+pub fn parse_babl_f_preferences_markdown(
+    markdown: &str,
+) -> Result<Vec<PreferenceRule>, RunnerError> {
     let mut in_section = false;
     let mut in_fence = false;
     let mut raw_entries: Vec<(usize, &str, Vec<&str>)> = Vec::new();
@@ -535,13 +537,20 @@ pub fn parse_babl_f_preferences_markdown(markdown: &str) -> Result<Vec<Preferenc
     Ok(rules)
 }
 
-pub(crate) type ProducerHeads = BTreeMap<u16, (u64, EventId)>;
+/// Map of producer IDs to their latest `(seq, EventId)` heads.
+pub type ProducerHeads = BTreeMap<u16, (u64, EventId)>;
 
-pub(crate) fn decode_signal_line(
+/// Decode one JSONL line from a `babl-f`, `sym watch`, or `sym review` signal log.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] on unsupported version, unknown field,
+/// or domain invariant violation.
+pub fn decode_signal_line(
     raw_line: &str,
     line_no: usize,
     import_seq: &mut u64,
-) -> Result<(EventId, Option<u16>, SignalEvent), AppError> {
+) -> Result<(EventId, Option<u16>, SignalEvent), RunnerError> {
     if let Ok(rec) = decode_babl_signal_record(raw_line, line_no) {
         return Ok((rec.event_id(), Some(rec.depth().as_u16()), rec.event().clone()));
     }
@@ -573,8 +582,10 @@ pub(crate) fn decode_signal_line(
 ///
 /// # Errors
 ///
-/// Returns [`AppError::InvalidConfig`] on any decoding or causal violation.
-pub fn decode_babl_f_signal_log_str(content: &str) -> Result<(SignalLog, ProducerHeads), AppError> {
+/// Returns [`RunnerError::InvalidConfig`] on any decoding or causal violation.
+pub fn decode_babl_f_signal_log_str(
+    content: &str,
+) -> Result<(SignalLog, ProducerHeads), RunnerError> {
     let mut log = SignalLog::new(EventCapacity::MAX, EventCapacity::MAX);
     let mut heads: ProducerHeads = BTreeMap::new();
     let mut import_seq = 1u64;
@@ -616,8 +627,8 @@ pub fn decode_babl_f_signal_log_str(content: &str) -> Result<(SignalLog, Produce
     Ok((log, heads))
 }
 
-fn load_signal_log_file(path: &SignalLogPath) -> Result<(SignalLog, ProducerHeads), AppError> {
-    let content = fs::read_to_string(Path::new(path.as_str())).map_err(|err| AppError::Io {
+fn load_signal_log_file(path: &SignalLogPath) -> Result<(SignalLog, ProducerHeads), RunnerError> {
+    let content = fs::read_to_string(Path::new(path.as_str())).map_err(|err| RunnerError::Io {
         operation: "read babl-f signal log",
         detail: err.to_string(),
     })?;
@@ -626,49 +637,66 @@ fn load_signal_log_file(path: &SignalLogPath) -> Result<(SignalLog, ProducerHead
 
 fn load_optional_preferences(
     path: Option<&PreferencesPath>,
-) -> Result<Vec<PreferenceRule>, AppError> {
+) -> Result<Vec<PreferenceRule>, RunnerError> {
     let Some(pref_path) = path else {
         return Ok(Vec::new());
     };
-    let raw = fs::read_to_string(Path::new(pref_path.as_str())).map_err(|err| AppError::Io {
+    let raw = fs::read_to_string(Path::new(pref_path.as_str())).map_err(|err| RunnerError::Io {
         operation: "read preferences file",
         detail: err.to_string(),
     })?;
     parse_babl_f_preferences_markdown(&raw)
 }
 
-pub(crate) fn append_line_durably(path: &Path, line: &str) -> Result<(), AppError> {
+/// Durably append one single-writer-locked JSONL line with `sync_data`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if directory creation, file open, exclusive
+/// locking, or write/sync fails.
+pub fn append_line_durably(path: &Path, line: &str) -> Result<(), RunnerError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|err| AppError::Io {
+        fs::create_dir_all(parent).map_err(|err| RunnerError::Io {
             operation: "create babl-f signal log parent directory",
             detail: err.to_string(),
         })?;
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path).map_err(|err| {
-        AppError::Io { operation: "open babl-f signal log for append", detail: err.to_string() }
+    let file = OpenOptions::new().create(true).append(true).open(path).map_err(|err| {
+        RunnerError::Io { operation: "open babl-f signal log for append", detail: err.to_string() }
     })?;
+    let mut lock = lock_exclusive_file(file, "lock babl-f signal log for append")?;
     let mut buf = String::with_capacity(line.len() + 1);
     buf.push_str(line);
     buf.push('\n');
-    write_and_sync_file(&mut file, buf.as_bytes()).map(|_| ()).map_err(|err| AppError::Io {
-        operation: "append and sync babl-f signal log",
-        detail: err.to_string(),
+    write_and_sync_file(lock.file_mut(), buf.as_bytes()).map(|_| ()).map_err(|err| {
+        RunnerError::Io { operation: "append and sync babl-f signal log", detail: err.to_string() }
     })
 }
 
-pub(crate) fn next_producer_event_id(
+/// Allocate the next monotonic [`EventId`] for `producer` from `heads`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if `producer` is zero or overflows.
+pub fn next_producer_event_id(
     heads: &ProducerHeads,
     producer: u16,
-) -> Result<EventId, AppError> {
+) -> Result<EventId, RunnerError> {
     let next_seq = heads.get(&producer).map_or(1, |(seq, _)| seq.saturating_add(1));
     EventId::try_new(producer, next_seq).map_err(|err| babl_f_err("signal_log", format!("{err:?}")))
 }
 
-pub(crate) fn resolve_propose_commit_oid(
+/// Resolve the commit OID stamped on synthesized `babl-f propose` events.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when neither an explicit OID, existing
+/// log entry, nor valid fallback hex is available.
+pub fn resolve_propose_commit_oid(
     explicit: Option<&GitOid>,
     log: &SignalLog,
     fallback_hex: Option<&str>,
-) -> Result<GitOid, AppError> {
+) -> Result<GitOid, RunnerError> {
     if let Some(oid) = explicit {
         return Ok(oid.clone());
     }
@@ -680,11 +708,16 @@ pub(crate) fn resolve_propose_commit_oid(
         .ok_or_else(|| babl_f_err("commit", "unable to resolve fallback commit OID"))
 }
 
-pub(crate) fn admit_and_encode_proposal_event(
+/// Admit a synthesized proposal event into `log` and return its `(EventId, JSON)` pair.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if ID allocation or causal admission fails.
+pub fn admit_and_encode_proposal_event(
     log: &mut SignalLog,
     heads: &mut ProducerHeads,
     event: SignalEvent,
-) -> Result<(EventId, String), AppError> {
+) -> Result<(EventId, String), RunnerError> {
     let id = next_producer_event_id(heads, BABLF_PROPOSAL_PRODUCER_ID)?;
     let accepted = log
         .admit(id, event)
@@ -709,7 +742,7 @@ fn resolve_babl_f_signal_log(
     explicit: Option<&SignalLogPath>,
     repo_path: &WatchRepoPath,
     runner: &mut dyn ProcessRunner,
-) -> Result<SignalLogPath, AppError> {
+) -> Result<SignalLogPath, RunnerError> {
     resolve_signal_log_path(
         explicit,
         runner,
@@ -725,12 +758,12 @@ fn resolve_babl_f_signal_log(
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] if resolving, reading, or validating the signal log or
+/// Returns [`RunnerError`] if resolving, reading, or validating the signal log or
 /// preferences fails.
 pub fn execute_babl_f_report(
     opts: &BablFReportOptions,
     runner: &mut dyn ProcessRunner,
-) -> Result<BablFReportOutput, AppError> {
+) -> Result<BablFReportOutput, RunnerError> {
     let signal_log = resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner)?;
     let (log, _) = load_signal_log_file(&signal_log)?;
     let prefs = load_optional_preferences(opts.preferences.as_ref())?;
@@ -748,11 +781,17 @@ fn proposal_already_recorded(log: &SignalLog, proposal: &PromotionProposal) -> b
     })
 }
 
-pub(crate) fn execute_babl_f_propose_with_fallback(
+/// Execute `sym babl-f propose` with an explicit fallback commit OID hex string.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if resolving, reading, validating, admitting, or
+/// syncing fails.
+pub fn execute_babl_f_propose_with_fallback(
     opts: &BablFProposeOptions,
     runner: &mut dyn ProcessRunner,
     fallback_hex: Option<&str>,
-) -> Result<BablFProposeOutput, AppError> {
+) -> Result<BablFProposeOutput, RunnerError> {
     let signal_log = resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner)?;
     let (mut log, mut heads) = load_signal_log_file(&signal_log)?;
     let prefs = load_optional_preferences(opts.preferences.as_ref())?;
@@ -792,12 +831,12 @@ pub(crate) fn execute_babl_f_propose_with_fallback(
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] if resolving, reading, validating, admitting, or
+/// Returns [`RunnerError`] if resolving, reading, validating, admitting, or
 /// syncing fails.
 pub fn execute_babl_f_propose(
     opts: &BablFProposeOptions,
     runner: &mut dyn ProcessRunner,
-) -> Result<BablFProposeOutput, AppError> {
+) -> Result<BablFProposeOutput, RunnerError> {
     execute_babl_f_propose_with_fallback(opts, runner, Some(FALLBACK_COMMIT_OID_HEX))
 }
 
@@ -807,13 +846,13 @@ pub fn execute_babl_f_propose(
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] fail-closed without mutating `--signal-log` if
+/// Returns [`RunnerError`] fail-closed without mutating `--signal-log` if
 /// resolution, target lookup, lifecycle transition, trade-off validation,
 /// preference transition, retirement gate, or file persistence fails.
 pub fn execute_babl_f_decide(
     opts: &BablFDecideOptions,
     runner: &mut dyn ProcessRunner,
-) -> Result<BablFDecideOutput, AppError> {
+) -> Result<BablFDecideOutput, RunnerError> {
     let signal_log = resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner)?;
     let (mut log, heads) = load_signal_log_file(&signal_log)?;
     let raw_prefs = load_optional_preferences(opts.preferences.as_ref())?;
@@ -878,19 +917,144 @@ pub fn execute_babl_f_decide(
     })
 }
 
+/// Execute `sym babl-f report` directly over an injected [`SignalLogStore`]
+/// without filesystem I/O, enabling direct Tier 4 `symbiote-sim` simulation.
+#[must_use]
+pub fn execute_babl_f_report_with_store(
+    store: &dyn SignalLogStore,
+    prefs: &[PreferenceRule],
+    signal_log: SignalLogPath,
+) -> BablFReportOutput {
+    let report = analyze_signal_log(store.signal_log(), prefs);
+    let preference_counts = BablFPreferenceCounts::from_rules(&report.preferences);
+    BablFReportOutput { signal_log, preference_counts, report }
+}
+
+/// Execute `sym babl-f propose` directly over an injected [`SignalLogStore`]
+/// without filesystem I/O, enabling direct Tier 4 `symbiote-sim` simulation.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if commit OID resolution or store persistence fails.
+pub fn execute_babl_f_propose_with_store(
+    store: &mut dyn SignalLogStore,
+    prefs: &[PreferenceRule],
+    signal_log: SignalLogPath,
+    commit_oid: Option<&GitOid>,
+    record_mode: BablFRecordMode,
+) -> Result<BablFProposeOutput, RunnerError> {
+    let commit_oid = resolve_propose_commit_oid(commit_oid, store.signal_log(), None)?;
+    let plan = plan_promotions(store.signal_log(), prefs);
+    let mut recorded_event_ids = Vec::new();
+    if record_mode.writes_to_log() {
+        let pending_events: Vec<SignalEvent> = plan
+            .proposals
+            .iter()
+            .filter(|proposal| !proposal_already_recorded(store.signal_log(), proposal))
+            .filter_map(|proposal| proposal.to_signal_event(commit_oid.clone()).ok())
+            .collect();
+        for event in pending_events {
+            let accepted = store.append_next(BABLF_PROPOSAL_PRODUCER_ID, event).map_err(|err| {
+                RunnerError::Io {
+                    operation: "append babl-f proposal to SignalLogStore",
+                    detail: err.to_string(),
+                }
+            })?;
+            recorded_event_ids.push(accepted.id());
+        }
+    }
+    Ok(BablFProposeOutput { signal_log, commit_oid, record_mode, recorded_event_ids, plan })
+}
+
+/// Execute `sym babl-f decide` directly over an injected [`SignalLogStore`]
+/// without filesystem I/O, enabling direct Tier 4 `symbiote-sim` simulation.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if target lookup, lifecycle validation, retirement
+/// gate checks, or store persistence fails.
+pub fn execute_babl_f_decide_with_store(
+    store: &mut dyn SignalLogStore,
+    prefs: &[PreferenceRule],
+    opts: &BablFDecideOptions,
+    signal_log: SignalLogPath,
+) -> Result<BablFDecideOutput, RunnerError> {
+    let mut working_log = store.signal_log().clone();
+    let mut resolved_prefs = symbiote_babl::resolve_preference_states(prefs, &working_log);
+    let target = working_log.get(opts.target_event).ok_or_else(|| {
+        babl_f_err("target", format!("unknown target event `{}` in signal log", opts.target_event))
+    })?;
+    let target_stratum = target.payload().stratum();
+    let commit_oid =
+        opts.commit_oid.clone().unwrap_or_else(|| target.payload().commit_oid().clone());
+    let trade_off = match &opts.trade_off {
+        Some(input) => Some(
+            TradeOffCaseStudy::try_new(
+                input.winning_rule.clone(),
+                input.yielding_rule.clone(),
+                target_stratum,
+                input.why.clone(),
+                input.context.clone(),
+            )
+            .map_err(|err| babl_f_err("trade_off", err.to_string()))?,
+        ),
+        None => None,
+    };
+    let next_seq = store.next_seq_for(BABLF_HUMAN_RULING_PRODUCER_ID);
+    let event_id = symbiote_runtime::allocate_next_signal_id(
+        store.signal_log().len(),
+        next_seq,
+        BABLF_HUMAN_RULING_PRODUCER_ID,
+    )
+    .map_err(|err| babl_f_err("signal_log", err.to_string()))?;
+    let outcome = apply_human_ruling(
+        &mut working_log,
+        &mut resolved_prefs,
+        RulingRequest {
+            event_id,
+            target_event: opts.target_event,
+            verdict: opts.verdict,
+            commit_oid,
+            rationale: opts.rationale.clone(),
+            trade_off,
+            supersedes_rule: opts.supersedes_rule.clone(),
+            retirement_gate: opts.retirement_gate.clone(),
+        },
+    )
+    .map_err(|err| babl_f_err("decide", err.to_string()))?;
+    let accepted =
+        store.append_event(outcome.accepted_event_id, outcome.event.clone()).map_err(|err| {
+            RunnerError::Io {
+                operation: "append babl-f ruling to SignalLogStore",
+                detail: err.to_string(),
+            }
+        })?;
+    Ok(BablFDecideOutput {
+        signal_log,
+        event_id: accepted.id(),
+        target_event: outcome.target_event,
+        verdict: outcome.verdict,
+        prior_status: outcome.prior_status,
+        resulting_status: outcome.resulting_status,
+        retirement_gate_status: outcome.retirement_gate_status,
+        transitioned_rules: outcome.transitioned_rules,
+        event: outcome.event,
+    })
+}
+
 /// Dispatch a validated [`BablFCommand`] into its report, propose, decide, or
 /// backtest handler using injectable [`ProcessRunner`], [`ClockPort`], and
 /// [`TempIdPort`] seams.
 ///
 /// # Errors
 ///
-/// Propagates [`AppError`] from the selected `babl-f` subcommand.
+/// Propagates [`RunnerError`] from the selected `babl-f` subcommand.
 pub fn execute_babl_f_with_ports(
     command: &BablFCommand,
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
-) -> Result<BablFOutput, AppError> {
+) -> Result<BablFOutput, RunnerError> {
     match command {
         BablFCommand::Report(opts) => execute_babl_f_report(opts, runner).map(BablFOutput::Report),
         BablFCommand::Propose(opts) => {

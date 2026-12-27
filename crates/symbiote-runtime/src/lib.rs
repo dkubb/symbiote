@@ -1,11 +1,12 @@
 //! Steppable `Runtime` `Coordinator` and injectable effect ports for Symbiote.
 //!
-//! This Tier 2 crate defines Verus-verified runtime domain types, nine
+//! This Tier 2 crate defines Verus-verified runtime domain types, ten
 //! injectable Sans-I/O effect ports (`EventLogStore`, `ContextStoreSink`,
 //! `WorkerPort`, `RuntimeEnv`, `ClockPort`, `DrainWaitPort`, `TempIdPort`,
-//! `ArtifactStore`, and `SoftLimitObserver`) plus re-exported `PatternCatalog`,
-//! a deterministic steppable `Coordinator` with zero Tokio, network, or
-//! filesystem I/O, and optional `serde`-gated durable on-disk persistence stores.
+//! `ArtifactStore`, `SoftLimitObserver`, and `SignalLogStore`) plus
+//! re-exported `PatternCatalog`, a deterministic steppable `Coordinator` with
+//! zero Tokio, network, or filesystem I/O, and optional `serde`-gated durable
+//! on-disk persistence stores.
 //!
 //! # Crate-Local Vocabulary
 //!
@@ -54,14 +55,15 @@ pub use crate::artifact_store::{
     InMemoryArtifactStore,
 };
 pub use crate::babl_signal::{
-    BABL_SIGNAL_LOG_FILE_NAME, EventLogSoftLimitObserver, FALLBACK_COMMIT_OID_HEX,
-    MAX_BABL_SIGNAL_LINE_BYTES, RUN_PLAN_TELEMETRY_PRODUCER_ID, SOFT_LIMIT_PRODUCER_ID,
-    build_signal_subgraph, build_soft_limit_signal_event, resolve_commit_oid, soft_limit_subgraph,
-    soft_limit_subgraph_spec,
+    BABL_SIGNAL_LOG_FILE_NAME, BablSignalLogError, EventLogSoftLimitObserver,
+    FALLBACK_COMMIT_OID_HEX, InMemorySignalLogStore, MAX_BABL_SIGNAL_LINE_BYTES,
+    RUN_PLAN_TELEMETRY_PRODUCER_ID, SOFT_LIMIT_PRODUCER_ID, SignalLogStore,
+    allocate_next_signal_id, build_signal_subgraph, build_soft_limit_signal_event,
+    resolve_commit_oid, soft_limit_subgraph, soft_limit_subgraph_spec,
 };
 #[cfg(feature = "serde")]
 pub use crate::babl_signal::{
-    BablSignalLogError, BablSignalLogRecord, FileSignalLog, decode_babl_signal_log,
+    BablSignalLogRecord, FileSignalLogStore, decode_babl_signal_log,
     decode_babl_signal_log_with_limits, decode_babl_signal_record, encode_babl_signal_record,
 };
 pub use crate::clock::{ClockPort, ManualClock, MonotonicInstant, SystemClock};

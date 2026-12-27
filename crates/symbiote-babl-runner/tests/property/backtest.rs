@@ -24,7 +24,8 @@ use symbiote_runtime::{
     ClockPort, ManualClock, ManualTempIdPort, MonotonicInstant, encode_babl_signal_record,
 };
 
-use super::{
+use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
+use symbiote_babl_runner::backtest::{
     BACKTEST_TARGET_PREFIX, BablFBacktestOptions, BacktestPrograms, BacktestRuntimeBins,
     BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
     admit_and_encode_backtest_event, autofix_command_spec, build_backtest_event_from_summary,
@@ -37,10 +38,9 @@ use super::{
     parse_backtest_summary, parse_backtest_working_dir, parse_burndown_mode_arg,
     parse_candidate_detector_kind_arg, parse_porcelain_changed_files, prepare_isolated_target_dir,
 };
-use crate::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
-use crate::cli::{OutputFormat, PlanPath};
-use crate::review::SignalLogPath;
-use crate::watch::{WatchRepoPath, WatchScratchDir};
+use symbiote_babl_runner::review::SignalLogPath;
+use symbiote_babl_runner::types::{OutputFormat, PlanPath};
+use symbiote_babl_runner::watch::{WatchRepoPath, WatchScratchDir};
 
 const FIX_OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PARENT_OID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

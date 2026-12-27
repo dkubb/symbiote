@@ -33,9 +33,9 @@ use crate::babl_f::{
     BABLF_BACKTEST_PRODUCER_ID, ProducerHeads, append_line_durably, decode_babl_f_signal_log_str,
     next_producer_event_id,
 };
-use crate::cli::{OutputFormat, PlanPath};
+use crate::error::RunnerError;
 use crate::review::SignalLogPath;
-use crate::session::AppError;
+use crate::types::{OutputFormat, PlanPath};
 use crate::watch::{
     WatchRepoPath, WatchScratchDir, resolve_signal_log_path, run_git_command_with_program,
 };
@@ -222,22 +222,27 @@ pub fn parse_burndown_mode_arg(raw: &str) -> Result<BurndownMode, String> {
     }
 }
 
-fn backtest_err(field: &'static str, detail: impl Into<String>) -> AppError {
-    AppError::InvalidConfig { field, detail: detail.into() }
+fn backtest_err(field: &'static str, detail: impl Into<String>) -> RunnerError {
+    RunnerError::InvalidConfig { field, detail: detail.into() }
 }
 
-/// Injectable executable names and rule prefix for deterministic test coverage of
+/// Injectable executable names and rule prefix for deterministic testing of
 /// program resolution and default rule-id derivation.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct BacktestRuntimeBins<'a> {
+pub struct BacktestRuntimeBins<'a> {
+    /// Cargo executable name.
     pub cargo: &'a str,
+    /// `ast-grep` executable name.
     pub ast_grep: &'a str,
+    /// `dag-chart` executable name.
     pub dag_chart: &'a str,
+    /// Prefix used when deriving default rule IDs.
     pub rule_prefix: &'a str,
 }
 
 impl BacktestRuntimeBins<'static> {
-    pub(crate) const DEFAULT: Self = Self {
+    /// Default production executable names and rule prefix.
+    pub const DEFAULT: Self = Self {
         cargo: "cargo",
         ast_grep: "ast-grep",
         dag_chart: "dag-chart",
@@ -247,14 +252,19 @@ impl BacktestRuntimeBins<'static> {
 
 /// Validated executable names resolved once at entry for a backtest invocation.
 #[derive(Debug, Clone)]
-pub(crate) struct BacktestPrograms {
+pub struct BacktestPrograms {
     cargo: ProgramName,
     ast_grep: ProgramName,
     dag_chart: ProgramName,
 }
 
 impl BacktestPrograms {
-    pub(crate) fn try_new(bins: BacktestRuntimeBins<'_>) -> Result<Self, AppError> {
+    /// Validate and resolve executable program names from `bins`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunnerError::InvalidConfig`] when any executable name is invalid.
+    pub fn try_new(bins: BacktestRuntimeBins<'_>) -> Result<Self, RunnerError> {
         let cargo = ProgramName::try_new(bins.cargo.to_owned())
             .map_err(|err| backtest_err("program", err.to_string()))?;
         let ast_grep = ProgramName::try_new(bins.ast_grep.to_owned())
@@ -265,27 +275,52 @@ impl BacktestPrograms {
     }
 }
 
-pub(crate) fn parse_backtest_working_dir(raw: String) -> Result<WorkingDir, AppError> {
+/// Parse a validated [`WorkingDir`] for backtest worktree execution.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when `raw` violates [`WorkingDir`] bounds.
+pub fn parse_backtest_working_dir(raw: String) -> Result<WorkingDir, RunnerError> {
     WorkingDir::try_new(raw).map_err(|err| backtest_err("working_dir", err.to_string()))
 }
 
-pub(crate) fn parse_backtest_repo_path(raw: String) -> Result<WatchRepoPath, AppError> {
+/// Parse a validated [`WatchRepoPath`] for backtest repository operations.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when `raw` violates [`WatchRepoPath`] bounds.
+pub fn parse_backtest_repo_path(raw: String) -> Result<WatchRepoPath, RunnerError> {
     WatchRepoPath::try_new(raw).map_err(|err| backtest_err("repo", err.to_string()))
 }
 
-pub(crate) fn parse_backtest_rule_id(raw: String) -> Result<RuleId, AppError> {
+/// Parse a validated [`RuleId`] for backtest observations.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when `raw` violates [`RuleId`] bounds.
+pub fn parse_backtest_rule_id(raw: String) -> Result<RuleId, RunnerError> {
     RuleId::try_new(raw).map_err(|err| backtest_err("rule_id", err.to_string()))
 }
 
-pub(crate) fn parse_backtest_summary(raw: String) -> Result<SignalSummary, AppError> {
+/// Parse a validated [`SignalSummary`] for backtest observations.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when `raw` violates [`SignalSummary`] bounds.
+pub fn parse_backtest_summary(raw: String) -> Result<SignalSummary, RunnerError> {
     SignalSummary::try_new(raw).map_err(|err| backtest_err("summary", err.to_string()))
 }
 
-pub(crate) fn admit_and_encode_backtest_event(
+/// Admit a backtest [`SignalEvent`] into `log` and return `(EventId, encoded_json)`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if ID allocation or causal admission fails.
+pub fn admit_and_encode_backtest_event(
     log: &mut SignalLog,
     heads: &mut ProducerHeads,
     event: SignalEvent,
-) -> Result<(EventId, String), AppError> {
+) -> Result<(EventId, String), RunnerError> {
     let event_id = next_producer_event_id(heads, BABLF_BACKTEST_PRODUCER_ID)?;
     let accepted = log
         .admit(event_id, event)
@@ -296,11 +331,15 @@ pub(crate) fn admit_and_encode_backtest_event(
     Ok((admitted_id, encoded))
 }
 
-pub(crate) fn clamp_finding_count(count: usize) -> u32 {
+/// Clamp a `usize` finding count into `u32` saturating at `u32::MAX`.
+#[must_use]
+pub fn clamp_finding_count(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-pub(crate) fn default_autofix_tool_for(kind: CandidateDetectorKind) -> AutofixToolKind {
+/// Return the default [`AutofixToolKind`] paired with `kind`.
+#[must_use]
+pub fn default_autofix_tool_for(kind: CandidateDetectorKind) -> AutofixToolKind {
     match kind {
         CandidateDetectorKind::AstGrepRule => AutofixToolKind::AstGrepRewrite,
         CandidateDetectorKind::ClippyConfig
@@ -330,21 +369,30 @@ fn slugify_ascii_token(raw: &str, max_len: usize) -> String {
     if out.is_empty() { "candidate".to_owned() } else { out }
 }
 
-pub(crate) fn derive_default_rule_id_with_prefix(
+/// Derive a deterministic default [`RuleId`] from `prefix`, `kind`, and `candidate`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when the derived rule identifier violates bounds.
+pub fn derive_default_rule_id_with_prefix(
     prefix: &str,
     kind: CandidateDetectorKind,
     candidate: &CandidateSpec,
-) -> Result<RuleId, AppError> {
+) -> Result<RuleId, RunnerError> {
     let slug = slugify_ascii_token(candidate.as_str(), 80);
     parse_backtest_rule_id(format!("{prefix}:{}:{slug}", kind.as_str()))
 }
 
-pub(crate) fn derive_burndown_task_id(rule_id: &RuleId) -> String {
+/// Derive a deterministic `dag-chart` burn-down task ID from `rule_id`.
+#[must_use]
+pub fn derive_burndown_task_id(rule_id: &RuleId) -> String {
     let slug = slugify_ascii_token(rule_id.as_str(), 48).to_ascii_uppercase();
     format!("T-BURNDOWN-{slug}")
 }
 
-pub(crate) fn measure_candidate_spec_footprint(
+/// Measure `(spec_lines, spec_bytes)` of a candidate detector spec file or inline spec.
+#[must_use]
+pub fn measure_candidate_spec_footprint(
     repo_path: &WatchRepoPath,
     candidate: &CandidateSpec,
 ) -> (usize, usize) {
@@ -363,13 +411,18 @@ pub(crate) fn measure_candidate_spec_footprint(
     (candidate.as_str().lines().count().max(1), candidate.as_str().len())
 }
 
-pub(crate) fn build_maintenance_footprint(
+/// Construct a validated [`MaintenanceFootprint`] from measured backtest metrics.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when any metric overflows its bounded domain.
+pub fn build_maintenance_footprint(
     spec_lines: usize,
     spec_bytes: usize,
     pre_ms: u64,
     post_ms: u64,
     kind: CandidateDetectorKind,
-) -> Result<MaintenanceFootprint, AppError> {
+) -> Result<MaintenanceFootprint, RunnerError> {
     let lines_u32 = u32::try_from(spec_lines)
         .map_err(|_| backtest_err("footprint", "spec line count overflow"))?;
     let bytes_u32 = u32::try_from(spec_bytes)
@@ -397,7 +450,9 @@ pub(crate) fn build_maintenance_footprint(
     })
 }
 
-pub(crate) fn count_detector_findings(stdout: &str, stderr: &str, exit_success: bool) -> u32 {
+/// Count non-empty diagnostic findings emitted by a failing detector process.
+#[must_use]
+pub fn count_detector_findings(stdout: &str, stderr: &str, exit_success: bool) -> u32 {
     if exit_success {
         return 0;
     }
@@ -406,11 +461,9 @@ pub(crate) fn count_detector_findings(stdout: &str, stderr: &str, exit_success: 
     clamp_finding_count(non_empty.max(1))
 }
 
-pub(crate) fn extract_catch_witness(
-    stdout: &str,
-    stderr: &str,
-    exit_success: bool,
-) -> Option<String> {
+/// Extract a bounded single-line printable catch witness from failing detector output.
+#[must_use]
+pub fn extract_catch_witness(stdout: &str, stderr: &str, exit_success: bool) -> Option<String> {
     if exit_success {
         return None;
     }
@@ -430,7 +483,9 @@ fn is_yaml_rule_path(spec: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
 }
 
-pub(crate) fn detector_command_spec(
+/// Build the bounded [`CommandSpec`] for evaluating `kind` against `worktree_dir`.
+#[must_use]
+pub fn detector_command_spec(
     kind: CandidateDetectorKind,
     candidate: &CandidateSpec,
     worktree_dir: WorkingDir,
@@ -502,7 +557,9 @@ pub(crate) fn detector_command_spec(
     CommandSpec { program, args, stdin: CommandStdin::empty(), working_dir: Some(worktree_dir) }
 }
 
-pub(crate) fn autofix_command_spec(
+/// Build the bounded [`CommandSpec`] for running sandboxed autofix `tool` in `worktree_dir`.
+#[must_use]
+pub fn autofix_command_spec(
     tool: AutofixToolKind,
     candidate: &CandidateSpec,
     worktree_dir: WorkingDir,
@@ -555,26 +612,28 @@ pub(crate) fn autofix_command_spec(
     CommandSpec { program, args, stdin: CommandStdin::empty(), working_dir: Some(worktree_dir) }
 }
 
-fn load_or_empty_signal_log(path: &SignalLogPath) -> Result<(SignalLog, ProducerHeads), AppError> {
+fn load_or_empty_signal_log(
+    path: &SignalLogPath,
+) -> Result<(SignalLog, ProducerHeads), RunnerError> {
     let p = Path::new(path.as_str());
     if !p.exists() {
         return Ok((SignalLog::new(EventCapacity::MAX, EventCapacity::MAX), ProducerHeads::new()));
     }
-    let content = fs::read_to_string(p).map_err(|err| AppError::Io {
+    let content = fs::read_to_string(p).map_err(|err| RunnerError::Io {
         operation: "read babl-f backtest signal log",
         detail: err.to_string(),
     })?;
     decode_babl_f_signal_log_str(&content)
 }
 
-fn create_dir_checked(path: &Path, operation: &'static str) -> Result<(), AppError> {
-    fs::create_dir_all(path).map_err(|err| AppError::Io { operation, detail: err.to_string() })
+fn create_dir_checked(path: &Path, operation: &'static str) -> Result<(), RunnerError> {
+    fs::create_dir_all(path).map_err(|err| RunnerError::Io { operation, detail: err.to_string() })
 }
 
 fn resolve_backtest_scratch_dir(
     opts: &BablFBacktestOptions,
     temp_id: &dyn TempIdPort,
-) -> Result<PathBuf, AppError> {
+) -> Result<PathBuf, RunnerError> {
     let path = match &opts.scratch_dir {
         Some(dir) => PathBuf::from(dir.as_str()),
         None => temp_id.temp_dir().join("symbiote-backtest"),
@@ -612,7 +671,7 @@ fn resolve_parent_commit_oid(
     repo_path: &WatchRepoPath,
     fix_commit: &GitOid,
     timeout: CliTimeoutSecs,
-) -> Result<GitOid, AppError> {
+) -> Result<GitOid, RunnerError> {
     let rev = format!("{}~1^{{commit}}", fix_commit.as_str());
     let stdout = run_git_command_with_program(
         runner,
@@ -632,29 +691,34 @@ fn run_with_isolated_target(
     spec: &CommandSpec,
     target_dir: &WorkingDir,
     timeout: CliTimeoutSecs,
-) -> Result<(ProcessOutput, u64), AppError> {
+) -> Result<(ProcessOutput, u64), RunnerError> {
     let env_policy = ChildEnvPolicy::minimal()
         .with_build_cache(SharedBuildCacheMode::SharedTargetDir(target_dir.clone()));
     let started = clock.now();
     let result = runner.run_with_env_policy(spec, &env_policy, Some(timeout), None, None);
     let elapsed_ms = clock.now().saturating_duration_since(started);
     let output = result
-        .map_err(|err| AppError::Io {
+        .map_err(|err| RunnerError::Io {
             operation: "run backtest command",
             detail: format!("{err:?}"),
         })?
-        .ok_or_else(|| AppError::Io {
+        .ok_or_else(|| RunnerError::Io {
             operation: "run backtest command",
             detail: "command returned without captured output".to_owned(),
         })?;
     Ok((output, elapsed_ms))
 }
 
-pub(crate) fn prepare_isolated_target_dir(
+/// Allocate and create an isolated `CARGO_TARGET_DIR` under `scratch_dir`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if path validation or directory creation fails.
+pub fn prepare_isolated_target_dir(
     scratch_dir: &Path,
     fix_commit: &GitOid,
     temp_id: &dyn TempIdPort,
-) -> Result<(PathBuf, WorkingDir), AppError> {
+) -> Result<(PathBuf, WorkingDir), RunnerError> {
     let short_oid = &fix_commit.as_str()[..12];
     let target_suffix = format!("{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
     let target_path = scratch_dir.join(format!("{BACKTEST_TARGET_PREFIX}{target_suffix}"));
@@ -663,11 +727,17 @@ pub(crate) fn prepare_isolated_target_dir(
     Ok((target_path, target_dir))
 }
 
+/// Pin a temporary detached worktree at `commit_oid`, run the candidate detector,
+/// and remove the scratch worktree unconditionally.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if worktree setup or detector execution fails.
 #[expect(
     clippy::too_many_arguments,
     reason = "single internal helper pairing detached worktree pin, detector execution, and guaranteed cleanup"
 )]
-pub(crate) fn evaluate_commit_in_detached_worktree(
+pub fn evaluate_commit_in_detached_worktree(
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
@@ -681,7 +751,7 @@ pub(crate) fn evaluate_commit_in_detached_worktree(
     candidate: &CandidateSpec,
     timeout: CliTimeoutSecs,
     cleaned_worktrees: &mut u32,
-) -> Result<(ProcessOutput, u64), AppError> {
+) -> Result<(ProcessOutput, u64), RunnerError> {
     let short_oid = &commit_oid.as_str()[..12];
     let suffix = format!("{label}-{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
     let wt_path = scratch_dir.join(format!("{BACKTEST_WORKTREE_PREFIX}{suffix}"));
@@ -714,7 +784,9 @@ pub(crate) fn evaluate_commit_in_detached_worktree(
     exec_res
 }
 
-fn parse_porcelain_changed_files(stdout: &str) -> Vec<String> {
+/// Parse repository-relative changed file paths from `git status --porcelain` stdout.
+#[must_use]
+pub fn parse_porcelain_changed_files(stdout: &str) -> Vec<String> {
     stdout
         .lines()
         .filter_map(|line| {
@@ -733,7 +805,7 @@ fn execute_queue_plan_task_burndown(
     programs: &BacktestPrograms,
     opts: &BablFBacktestOptions,
     rule_id: &RuleId,
-) -> Result<BurndownReport, AppError> {
+) -> Result<BurndownReport, RunnerError> {
     let plan_file = opts
         .plan_file
         .as_ref()
@@ -763,12 +835,11 @@ fn execute_queue_plan_task_burndown(
         stdin: CommandStdin::empty(),
         working_dir: None,
     };
-    let output = runner.run_with_timeout(&spec, opts.timeout_secs).map_err(|err| AppError::Io {
-        operation: "run dag-chart burn-down task queue",
-        detail: err.to_string(),
+    let output = runner.run_with_timeout(&spec, opts.timeout_secs).map_err(|err| {
+        RunnerError::Io { operation: "run dag-chart burn-down task queue", detail: err.to_string() }
     })?;
     if !output.exit.is_success() {
-        return Err(AppError::Io {
+        return Err(RunnerError::Io {
             operation: "run dag-chart burn-down task queue",
             detail: format!(
                 "dag-chart exited with {}: {}",
@@ -788,11 +859,16 @@ fn execute_queue_plan_task_burndown(
     })
 }
 
+/// Execute sandboxed draft-branch autofix burn-down in an isolated worktree.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if worktree creation, autofix execution, or commit fails.
 #[expect(
     clippy::too_many_arguments,
     reason = "single internal helper pairing isolated draft branch worktree creation, autofix execution, and unconditional cleanup"
 )]
-pub(crate) fn execute_draft_branch_burndown(
+pub fn execute_draft_branch_burndown(
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
@@ -803,7 +879,7 @@ pub(crate) fn execute_draft_branch_burndown(
     target_dir: &WorkingDir,
     branch_name: &str,
     cleaned_worktrees: &mut u32,
-) -> Result<BurndownReport, AppError> {
+) -> Result<BurndownReport, RunnerError> {
     let tool = opts.autofix_tool.unwrap_or_else(|| default_autofix_tool_for(opts.detector_kind));
     let short_oid = &opts.fix_commit.as_str()[..12];
     let suffix = format!("draft-{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
@@ -836,7 +912,7 @@ pub(crate) fn execute_draft_branch_burndown(
         let (fix_out, _) =
             run_with_isolated_target(runner, clock, &fix_spec, target_dir, opts.timeout_secs)?;
         if !fix_out.exit.is_success() {
-            return Err(AppError::Io {
+            return Err(RunnerError::Io {
                 operation: "run sandboxed autofix burn-down",
                 detail: format!(
                     "autofix exited with {}: {}",
@@ -904,13 +980,18 @@ struct EvaluatedBacktest {
     event: SignalEvent,
 }
 
-pub(crate) fn build_backtest_event_from_summary(
+/// Build a validated `ToolCandidateBacktested` [`SignalEvent`] from evaluated metrics.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when `summary_text` violates [`SignalSummary`] bounds.
+pub fn build_backtest_event_from_summary(
     opts: &BablFBacktestOptions,
     rule_id: &RuleId,
     pre_fix_caught: bool,
     post_fix_false_positives: u32,
     summary_text: String,
-) -> Result<SignalEvent, AppError> {
+) -> Result<SignalEvent, RunnerError> {
     let summary = parse_backtest_summary(summary_text)?;
     Ok(build_backtest_signal_event(BacktestEventParams {
         fix_commit: opts.fix_commit.clone(),
@@ -941,7 +1022,7 @@ fn run_pre_and_post_backtest(
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
     cleaned_worktrees: &mut u32,
-) -> Result<EvaluatedBacktest, AppError> {
+) -> Result<EvaluatedBacktest, RunnerError> {
     let (pre_out, pre_ms) = evaluate_commit_in_detached_worktree(
         runner,
         clock,
@@ -1014,7 +1095,7 @@ fn run_pre_and_post_backtest(
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] fail-closed if `--signal-log` decoding fails, burn-down
+/// Returns [`RunnerError`] fail-closed if `--signal-log` decoding fails, burn-down
 /// authorization fails (`UnratifiedRule` or `ProtectedBranchForbidden`), parent
 /// commit resolution fails, worktree creation or detector execution fails, or
 /// durable log persistence fails. Every temporary worktree and isolated target
@@ -1024,7 +1105,7 @@ pub fn execute_babl_f_backtest_with_ports(
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
-) -> Result<BablFBacktestOutput, AppError> {
+) -> Result<BablFBacktestOutput, RunnerError> {
     execute_babl_f_backtest_with_programs(
         opts,
         runner,
@@ -1039,7 +1120,7 @@ fn resolve_burndown_plan<'a>(
     rule_id: &RuleId,
     burndown_mode: BurndownMode,
     draft_branch: Option<&'a str>,
-) -> Result<VerifiedBurndownPlan<'a>, AppError> {
+) -> Result<VerifiedBurndownPlan<'a>, RunnerError> {
     let gate_status = evaluate_burndown_gate(log, rule_id, burndown_mode, draft_branch);
     match (burndown_mode, gate_status, draft_branch) {
         (BurndownMode::Disabled, _, _) => Ok(VerifiedBurndownPlan::Disabled),
@@ -1060,13 +1141,19 @@ fn resolve_burndown_plan<'a>(
     }
 }
 
-pub(crate) fn execute_babl_f_backtest_with_programs(
+/// Execute `sym babl-f backtest` with explicitly injected executable names.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if program resolution, worktree evaluation, signal
+/// persistence, or burn-down gating fails.
+pub fn execute_babl_f_backtest_with_programs(
     opts: &BablFBacktestOptions,
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
     bins: BacktestRuntimeBins<'_>,
-) -> Result<BablFBacktestOutput, AppError> {
+) -> Result<BablFBacktestOutput, RunnerError> {
     let programs = BacktestPrograms::try_new(bins)?;
     let signal_log = resolve_signal_log_path(
         opts.signal_log.as_ref(),

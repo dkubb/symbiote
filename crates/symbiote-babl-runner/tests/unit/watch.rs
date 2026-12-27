@@ -24,7 +24,9 @@ use symbiote_runtime::{
 };
 use verin::Predicate as _;
 
-use super::{
+use symbiote_babl_runner::error::RunnerError;
+use symbiote_babl_runner::types::{OutputFormat, PollIntervalMs, SeedCount};
+use symbiote_babl_runner::watch::{
     CommitBuildCache, CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_MAX_PASSES, DEFAULT_WATCH_PASS_BUDGET_SECS,
     DEFAULT_WATCH_POLL_MS, DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading,
@@ -56,8 +58,6 @@ use super::{
     resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
     write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
 };
-use crate::cli::{OutputFormat, PollIntervalMs, SeedCount};
-use crate::session::AppError;
 
 const OID_A: &str = "0123456789abcdef0123456789abcdef01234567";
 const OID_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
@@ -750,7 +750,7 @@ fn signal_writer_sync_and_replay_enforce_fail_closed_contracts() {
             append_signal_line_with_io(
                 &sync_target,
                 "{}",
-                |_, _| Err(AppError::Io { operation: "write", detail: "fail".to_owned() }),
+                |_, _| Err(RunnerError::Io { operation: "write", detail: "fail".to_owned() }),
                 |_| Ok(()),
             )
             .is_err()
@@ -765,14 +765,26 @@ fn signal_writer_sync_and_replay_enforce_fail_closed_contracts() {
             append_signal_line_with_io(&sync_target, "{}", write_signal_line_file, |_| Ok(()))
                 .is_ok()
         );
+        if let Ok(lf) =
+            fs::OpenOptions::new().create(true).read(true).append(true).open(&sync_target)
+            && let Ok(held) = symbiote_babl_runner::lock_exclusive_file(lf, "hold watch lock")
+        {
+            assert!(
+                append_signal_line_with_io(&sync_target, "{}", write_signal_line_file, |_| Ok(()))
+                    .is_err()
+            );
+            drop(held);
+        }
 
-        let valid_v2_jsonl = include_str!("../fixtures/watch_signal_log_v2.jsonl");
+        let valid_v2_jsonl =
+            include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v2.jsonl");
         let (records, log) = parse_and_replay_signal_log(&format!("\n{valid_v2_jsonl}\n")).ok()?;
         assert_eq!(records.len(), 2);
         assert_eq!(log.len(), 2);
         assert!(records.iter().all(|rec| rec.format_version == WatchLogFormatVersion::CURRENT));
 
-        let valid_v1_jsonl = include_str!("../fixtures/watch_signal_log_v1.jsonl");
+        let valid_v1_jsonl =
+            include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
         let (v1_records, v1_log) = parse_and_replay_signal_log(valid_v1_jsonl).ok()?;
         assert_eq!(v1_records.len(), 2);
         assert_eq!(v1_log.len(), 2);
@@ -790,8 +802,12 @@ fn signal_writer_sync_and_replay_enforce_fail_closed_contracts() {
 
         // Strict version-keyed seed_window validation (V1 rejects V2 shape & OOB/bad next_seed;
         // V2 rejects legacy V1 derived fields).
-        let cont_v1 = include_str!("../fixtures/watch_continuous_signal_log_v1.jsonl");
-        let cont_v2 = include_str!("../fixtures/watch_continuous_signal_log_v2.jsonl");
+        let cont_v1 = include_str!(
+            "../../../../apps/symbiote/tests/fixtures/watch_continuous_signal_log_v1.jsonl"
+        );
+        let cont_v2 = include_str!(
+            "../../../../apps/symbiote/tests/fixtures/watch_continuous_signal_log_v2.jsonl"
+        );
         let v1_bad_bounds = cont_v1.replacen("\"next_seed\":10", "\"next_seed\":11", 1);
         assert!(parse_and_replay_signal_log(&v1_bad_bounds).is_err());
         let v1_v2_shape = cont_v2.replacen(
@@ -829,10 +845,11 @@ fn execute_watch_runs_startup_cleanup_isolated_target_dir_and_emits_signals() {
         let common_git = dir.join("common-git");
         let durable_dir = common_git.join(WATCH_SIGNAL_LOG_DIR_NAME);
         fs::create_dir_all(&durable_dir).ok()?;
-        let foreign_line = include_str!("../fixtures/watch_signal_log_v1.jsonl")
-            .lines()
-            .next()?
-            .replacen("\"producer\":7", "\"producer\":1", 1);
+        let foreign_line =
+            include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl")
+                .lines()
+                .next()?
+                .replacen("\"producer\":7", "\"producer\":1", 1);
         fs::write(durable_dir.join(WATCH_SIGNAL_LOG_FILE_NAME), format!("{foreign_line}\n"))
             .ok()?;
 
@@ -1108,7 +1125,7 @@ fn execute_watch_propagates_git_and_path_errors_cleanly() {
                 &drain,
                 &interrupt
             ),
-            Err(AppError::Io { .. })
+            Err(RunnerError::Io { .. })
         ));
         let opts_sub_file = make_watch_options(
             Some(
@@ -1119,7 +1136,7 @@ fn execute_watch_propagates_git_and_path_errors_cleanly() {
         )?;
         assert!(matches!(
             execute_watch_with_ports(&opts_sub_file, &mut r0, &clock, &temp_id, &drain, &interrupt),
-            Err(AppError::Io { .. })
+            Err(RunnerError::Io { .. })
         ));
 
         drop(fs::remove_dir_all(&dir));
@@ -1216,17 +1233,31 @@ fn execute_watch_propagates_pin_target_and_log_io_errors() {
         let oid = GitOid::try_new(OID_A).ok()?;
         let t10 = CliTimeoutSecs::const_new::<10>();
         assert!(
-            super::pin_detached_worktree(&mut r_pin, &repo, &scratch, &oid, &pinned_temp, t10)
-                .is_err()
+            symbiote_babl_runner::watch::pin_detached_worktree(
+                &mut r_pin,
+                &repo,
+                &scratch,
+                &oid,
+                &pinned_temp,
+                t10
+            )
+            .is_err()
         );
         let wt_too_long = PathBuf::from("a".repeat(4070));
         assert!(
-            super::pin_detached_worktree(&mut r_pin, &repo, &wt_too_long, &oid, &pinned_temp, t10)
-                .is_err()
+            symbiote_babl_runner::watch::pin_detached_worktree(
+                &mut r_pin,
+                &repo,
+                &wt_too_long,
+                &oid,
+                &pinned_temp,
+                t10
+            )
+            .is_err()
         );
         let target_too_long = PathBuf::from("a".repeat(4060));
         assert!(
-            super::pin_detached_worktree(
+            symbiote_babl_runner::watch::pin_detached_worktree(
                 &mut r_pin,
                 &repo,
                 &target_too_long,
@@ -1420,11 +1451,11 @@ fn plan_cycle_passes_and_rehydration_handle_continuous_states() {
         assert_eq!(plan_cycle_passes(&opts, &halted_state), []);
 
         let (cont_records_v1, _) = parse_and_replay_signal_log(include_str!(
-            "../fixtures/watch_continuous_signal_log_v1.jsonl"
+            "../../../../apps/symbiote/tests/fixtures/watch_continuous_signal_log_v1.jsonl"
         ))
         .ok()?;
         let (cont_records_v2, _) = parse_and_replay_signal_log(include_str!(
-            "../fixtures/watch_continuous_signal_log_v2.jsonl"
+            "../../../../apps/symbiote/tests/fixtures/watch_continuous_signal_log_v2.jsonl"
         ))
         .ok()?;
         let oid = GitOid::try_new(OID_A).ok()?;
@@ -1923,7 +1954,7 @@ fn pass_output_artifact_persistence_enforces_atomic_sha256_contracts() {
                 b"wf",
                 MAX_WATCH_PASS_OUTPUT_BYTES,
                 ArtifactDigest::sha256_from_bytes,
-                |_, _| Err(AppError::Io { operation: "w", detail: "fail".to_owned() }),
+                |_, _| Err(RunnerError::Io { operation: "w", detail: "fail".to_owned() }),
                 |_| Ok(()),
             )
             .is_err()
@@ -2234,7 +2265,7 @@ fn watch_dst_sweep_scope_and_build_cache_lifecycle_enforce_reuse_and_single_slot
             let (pinned, cleaned) = cache
                 .ensure_for_commit(&mut runner, &repo, &scratch, &oid_a, &temp_id, t10)
                 .ok()?;
-            (pinned.worktree_path.clone(), pinned.target_path.clone(), cleaned)
+            (pinned.worktree_path().to_path_buf(), pinned.target_path().to_path_buf(), cleaned)
         };
         assert!(!cleaned_a);
         assert!(first_wt.exists());
@@ -2245,7 +2276,7 @@ fn watch_dst_sweep_scope_and_build_cache_lifecycle_enforce_reuse_and_single_slot
             let (pinned, cleaned) = cache
                 .ensure_for_commit(&mut runner, &repo, &scratch, &oid_a, &temp_id, t10)
                 .ok()?;
-            (pinned.worktree_path.clone(), pinned.target_path.clone(), cleaned)
+            (pinned.worktree_path().to_path_buf(), pinned.target_path().to_path_buf(), cleaned)
         };
         assert!(!cleaned_reuse);
         assert_eq!(reused_wt, first_wt);
@@ -2259,7 +2290,7 @@ fn watch_dst_sweep_scope_and_build_cache_lifecycle_enforce_reuse_and_single_slot
             let (pinned, cleaned) = cache
                 .ensure_for_commit(&mut runner, &repo, &scratch, &oid_b, &temp_id, t10)
                 .ok()?;
-            (pinned.worktree_path.clone(), pinned.target_path.clone(), cleaned)
+            (pinned.worktree_path().to_path_buf(), pinned.target_path().to_path_buf(), cleaned)
         };
         assert!(cleaned_b);
         assert!(!first_wt.exists());
@@ -2283,10 +2314,16 @@ fn watch_dst_sweep_scope_and_build_cache_lifecycle_enforce_reuse_and_single_slot
         // Direct Drop of PinnedCommitWorktree removes directories even without explicit clear()
         runner.push_worktree_add_ok();
         let dropped_paths = {
-            let pinned =
-                super::pin_detached_worktree(&mut runner, &repo, &scratch, &oid_a, &temp_id, t10)
-                    .ok()?;
-            let pair = (pinned.worktree_path.clone(), pinned.target_path.clone());
+            let pinned = symbiote_babl_runner::watch::pin_detached_worktree(
+                &mut runner,
+                &repo,
+                &scratch,
+                &oid_a,
+                &temp_id,
+                t10,
+            )
+            .ok()?;
+            let pair = (pinned.worktree_path().to_path_buf(), pinned.target_path().to_path_buf());
             assert!(pair.0.exists() && pair.1.exists());
             pair
         };

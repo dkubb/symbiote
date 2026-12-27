@@ -211,6 +211,10 @@ proptest! {
         prop_assert_eq!(scopes_for_source_path(Path::new("crates/symbiote-babl/src/lib.rs")), &[GlossaryScope::Babl]);
         prop_assert_eq!(scopes_for_source_path(Path::new("crates/symbiote-plan/src/lib.rs")), &[GlossaryScope::Plan]);
         prop_assert_eq!(
+            scopes_for_source_path(Path::new("crates/symbiote-babl-runner/src/lib.rs")),
+            &[GlossaryScope::Runtime, GlossaryScope::Babl]
+        );
+        prop_assert_eq!(
             scopes_for_source_path(Path::new("crates/symbiote-runtime/src/lib.rs")),
             &[GlossaryScope::Runtime, GlossaryScope::Babl]
         );

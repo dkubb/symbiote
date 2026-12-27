@@ -130,12 +130,6 @@ pub(in crate::verify_checks) const CONCRETE_REAL_WORLD_PORTS: &[ConcreteRealWorl
     },
     ConcreteRealWorldPort {
         crate_name: "symbiote-runtime",
-        type_name: "EventLogSoftLimitObserver",
-        defining_file: "crates/symbiote-runtime/src/babl_signal.rs",
-        implemented_ports: &["SoftLimitObserver"],
-    },
-    ConcreteRealWorldPort {
-        crate_name: "symbiote-runtime",
         type_name: "FileArtifactStore",
         defining_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
         implemented_ports: &["ArtifactStore"],
@@ -152,12 +146,11 @@ pub(in crate::verify_checks) const CONCRETE_REAL_WORLD_PORTS: &[ConcreteRealWorl
         defining_file: "crates/symbiote-runtime/src/file_store.rs",
         implemented_ports: &["EventLogStore"],
     },
-    // Concrete filesystem persistence facade appending `symbiote-babl` JSONL signal logs.
     ConcreteRealWorldPort {
         crate_name: "symbiote-runtime",
-        type_name: "FileSignalLog",
+        type_name: "FileSignalLogStore",
         defining_file: "crates/symbiote-runtime/src/babl_signal.rs",
-        implemented_ports: &[],
+        implemented_ports: &["SignalLogStore"],
     },
     ConcreteRealWorldPort {
         crate_name: "symbiote-runtime",
@@ -327,6 +320,12 @@ pub(in crate::verify_checks) const EXEMPT_PORT_IMPLEMENTATIONS: &[ExemptPortImpl
     },
     ExemptPortImplementation {
         crate_name: "symbiote-runtime",
+        type_name: "EventLogSoftLimitObserver",
+        port_trait: "SoftLimitObserver",
+        rationale: "injectable `SoftLimitObserver` delegating persistence to an injected `SignalLogStore` with no direct filesystem I/O",
+    },
+    ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
         type_name: "InMemoryArtifactStore",
         port_trait: "ArtifactStore",
         rationale: "deterministic in-memory `ArtifactStore` implementation with no filesystem I/O",
@@ -336,6 +335,12 @@ pub(in crate::verify_checks) const EXEMPT_PORT_IMPLEMENTATIONS: &[ExemptPortImpl
         type_name: "InMemoryEventLogStore",
         port_trait: "EventLogStore",
         rationale: "deterministic in-memory `EventLogStore` implementation with no filesystem I/O",
+    },
+    ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
+        type_name: "InMemorySignalLogStore",
+        port_trait: "SignalLogStore",
+        rationale: "deterministic in-memory `SignalLogStore` implementation with no filesystem I/O",
     },
     ExemptPortImplementation {
         crate_name: "symbiote-runtime",
@@ -433,7 +438,7 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
     // CLI operational telemetry composition-root boundary persisting `babl-f` JSONL signals.
     CompositionRootAllowance {
         rel_file: "apps/symbiote/src/telemetry.rs",
-        allowed_ports: &["EventLogSoftLimitObserver", "FileSignalLog"],
+        allowed_ports: &["FileSignalLogStore"],
     },
     // Linux cgroup leaf preparation convenience helper defaulting to `OsTempIdPort`.
     CompositionRootAllowance {
@@ -485,7 +490,7 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
     // Dedicated `symbiote-babl` soft-limit and telemetry observation simulator harness.
     CompositionRootAllowance {
         rel_file: "crates/symbiote-sim/src/babl_telemetry.rs",
-        allowed_ports: &["EventLogSoftLimitObserver"],
+        allowed_ports: &["FileSignalLogStore"],
     },
     // Dedicated real-adapter lifecycle and threaded-spawner parity harness in `symbiote-sim`.
     CompositionRootAllowance {

@@ -22,13 +22,23 @@ use symbiote_babl::{
     RationaleText, ReproWitness, RequirementTag, RuleId, SignalBody, SignalEvent,
     SignalEventParams, SignalSource, SignalSummary, WorkStratum,
 };
+use symbiote_event_log::EventId;
 use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
+use symbiote_runtime::SignalLogStore;
 use thiserror::Error;
 use yaml_rust2::{Yaml, YamlLoader};
 
-use crate::cli::OutputFormat;
-use crate::session::AppError;
-use crate::status::open_readonly_regular_file;
+use crate::babl_f::BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID;
+use crate::error::RunnerError;
+use crate::types::{OutputFormat, lock_exclusive_file};
+
+fn open_readonly_regular_file(path: &Path) -> std::io::Result<fs::File> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("path is not a regular file"));
+    }
+    fs::File::open(path)
+}
 
 /// Default manifest file name inside a pack directory (`babl-f.pack.yaml`).
 pub const PACK_MANIFEST_FILE_NAME: &str = "babl-f.pack.yaml";
@@ -555,16 +565,22 @@ pub struct ActiveStratumContext {
     pub skipped_strata: Vec<WorkStratum>,
 }
 
+/// Polarity of a policy rule stance extracted from preference or detector prose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StancePolarity {
+pub enum StancePolarity {
+    /// Policy requires the normalized subject token.
     Requires,
+    /// Policy forbids the normalized subject token.
     Forbids,
 }
 
+/// Normalized `(polarity, subject)` policy stance used for tension detection.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PolicyStance {
-    polarity: StancePolarity,
-    subject: String,
+pub struct PolicyStance {
+    /// Whether the rule requires or forbids `subject`.
+    pub polarity: StancePolarity,
+    /// Normalized lowercase subject token.
+    pub subject: String,
 }
 
 /// Parsed residual engineering preference from `spec/PREFERENCES.md`.
@@ -1104,35 +1120,45 @@ pub fn parse_pack_manifest(raw: &str) -> Result<PackManifest, PackValidationErro
     })
 }
 
-fn review_err(err: impl fmt::Display) -> AppError {
-    AppError::InvalidConfig { field: "review", detail: err.to_string() }
+fn review_err(err: impl fmt::Display) -> RunnerError {
+    RunnerError::InvalidConfig { field: "review", detail: err.to_string() }
 }
 
-fn read_bounded_utf8_reader(
+/// Read a bounded UTF-8 text payload from `reader`, failing closed above `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] on read failure, size overflow, or invalid UTF-8.
+pub fn read_bounded_utf8_reader(
     reader: &mut dyn std::io::Read,
     max_bytes: usize,
     label: &str,
-) -> Result<String, AppError> {
+) -> Result<String, RunnerError> {
     let mut buf = Vec::new();
     let limit = (max_bytes as u64).saturating_add(1);
-    reader.take(limit).read_to_end(&mut buf).map_err(|err| AppError::Io {
+    reader.take(limit).read_to_end(&mut buf).map_err(|err| RunnerError::Io {
         operation: "read review input file",
         detail: format!("{label}: {err}"),
     })?;
     if buf.len() > max_bytes {
-        return Err(AppError::InvalidConfig {
+        return Err(RunnerError::InvalidConfig {
             field: "pack",
             detail: format!("file `{label}` exceeds maximum size of {max_bytes} bytes"),
         });
     }
-    String::from_utf8(buf).map_err(|err| AppError::InvalidConfig {
+    String::from_utf8(buf).map_err(|err| RunnerError::InvalidConfig {
         field: "pack",
         detail: format!("file `{label}` is not valid UTF-8: {err}"),
     })
 }
 
-fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, AppError> {
-    let mut file = open_readonly_regular_file(path).map_err(|err| AppError::Io {
+/// Open and read a bounded UTF-8 regular file at `path`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if `path` is missing, non-regular, oversized, or invalid UTF-8.
+pub fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, RunnerError> {
+    let mut file = open_readonly_regular_file(path).map_err(|err| RunnerError::Io {
         operation: "open review input file",
         detail: format!("{}: {err:?}", path.display()),
     })?;
@@ -1146,9 +1172,9 @@ fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, AppEr
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] if the path does not exist or cannot be resolved.
-pub fn resolve_pack_paths(pack_path: &Path) -> Result<(PathBuf, PathBuf), AppError> {
-    let meta = fs::metadata(pack_path).map_err(|err| AppError::Io {
+/// Returns [`RunnerError`] if the path does not exist or cannot be resolved.
+pub fn resolve_pack_paths(pack_path: &Path) -> Result<(PathBuf, PathBuf), RunnerError> {
+    let meta = fs::metadata(pack_path).map_err(|err| RunnerError::Io {
         operation: "inspect pack path",
         detail: format!("{}: {err}", pack_path.display()),
     })?;
@@ -1221,7 +1247,9 @@ fn parse_flexible_stratum(raw: &str) -> Option<WorkStratum> {
     WorkStratum::parse(token.trim_matches('`')).ok()
 }
 
-fn slugify_rule_component(raw: &str, max_len: usize) -> String {
+/// Normalize arbitrary text into a lowercase ASCII rule-ID slug bounded to `max_len`.
+#[must_use]
+pub fn slugify_rule_component(raw: &str, max_len: usize) -> String {
     let mut slug = String::new();
     let mut prev_dash = true;
     for ch in raw.chars() {
@@ -1332,7 +1360,9 @@ fn extract_backtick_spans(text: &str) -> Vec<&str> {
     spans
 }
 
-fn extract_policy_stances(text: &str) -> Vec<PolicyStance> {
+/// Extract normalized [`PolicyStance`] entries from preference or rubric prose.
+#[must_use]
+pub fn extract_policy_stances(text: &str) -> Vec<PolicyStance> {
     let mut stances = Vec::new();
     for clause in text.split(['.', ';', ',', '(', ')', '\n']) {
         let lower = clause.to_ascii_lowercase();
@@ -1351,7 +1381,9 @@ fn extract_policy_stances(text: &str) -> Vec<PolicyStance> {
     stances
 }
 
-fn extract_detector_command_stances(command: &str) -> Vec<PolicyStance> {
+/// Extract required tool [`PolicyStance`] entries from a pack detector command string.
+#[must_use]
+pub fn extract_detector_command_stances(command: &str) -> Vec<PolicyStance> {
     let mut stances = Vec::new();
     for part in command.split("&&") {
         let mut tokens = part.split_ascii_whitespace();
@@ -1376,16 +1408,22 @@ fn extract_detector_command_stances(command: &str) -> Vec<PolicyStance> {
 ///
 /// # Errors
 ///
-/// Returns [`AppError::InvalidConfig`] if a residual preference bullet lacks a
+/// Returns [`RunnerError::InvalidConfig`] if a residual preference bullet lacks a
 /// valid `stratum` metadata line.
-pub fn parse_preferences_markdown(markdown: &str) -> Result<Vec<LocalPreference>, AppError> {
+pub fn parse_preferences_markdown(markdown: &str) -> Result<Vec<LocalPreference>, RunnerError> {
     parse_preferences_markdown_with(markdown, build_local_rule_id)
 }
 
-fn parse_preferences_markdown_with(
+/// Parse residual preferences Markdown using an injectable rule-ID builder.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when any bullet lacks a valid stratum
+/// or `id_builder` rejects a derived rule slug.
+pub fn parse_preferences_markdown_with(
     markdown: &str,
-    id_builder: fn(&str) -> Result<RuleId, AppError>,
-) -> Result<Vec<LocalPreference>, AppError> {
+    id_builder: fn(&str) -> Result<RuleId, RunnerError>,
+) -> Result<Vec<LocalPreference>, RunnerError> {
     let mut raw_entries: Vec<(usize, &str, Vec<&str>)> = Vec::new();
     let mut in_fence = false;
     let mut in_section = false;
@@ -1445,7 +1483,7 @@ fn parse_preferences_markdown_with(
                 prose_lines.push(trimmed);
             }
         }
-        let stratum = stratum.ok_or_else(|| AppError::InvalidConfig {
+        let stratum = stratum.ok_or_else(|| RunnerError::InvalidConfig {
             field: "preferences",
             detail: format!("preference `{title}` at line {line_no} lacks valid `- `stratum`:`"),
         })?;
@@ -1458,33 +1496,51 @@ fn parse_preferences_markdown_with(
     Ok(out)
 }
 
-fn build_local_rule_id(slug: &str) -> Result<RuleId, AppError> {
+/// Build a local preference [`RuleId`] (`local:<slug>`).
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when the resulting ID violates [`RuleId`] bounds.
+pub fn build_local_rule_id(slug: &str) -> Result<RuleId, RunnerError> {
     RuleId::try_new(format!("local:{slug}"))
-        .map_err(|err| AppError::InvalidConfig { field: "preferences", detail: err.to_string() })
+        .map_err(|err| RunnerError::InvalidConfig { field: "preferences", detail: err.to_string() })
 }
 
-struct GitRangeInspection {
-    head_commit_oid: GitOid,
-    changed_files: Vec<String>,
-    added_lines: Vec<(String, String)>,
-    affected_crates: AffectedCrates,
-    linked_tags: LinkedTags,
+/// Read-only inspection snapshot of a pinned `BASE..HEAD` Git revision range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRangeInspection {
+    /// Resolved commit OID of `HEAD` in the revision range.
+    pub head_commit_oid: GitOid,
+    /// Sorted repository-relative paths changed across the range.
+    pub changed_files: Vec<String>,
+    /// Added `(file, line)` pairs extracted from unified diff hunks.
+    pub added_lines: Vec<(String, String)>,
+    /// Derived bounded affected workspace crates.
+    pub affected_crates: AffectedCrates,
+    /// Derived bounded linked requirement tags.
+    pub linked_tags: LinkedTags,
 }
 
-fn run_readonly_git_with_program(
+/// Execute a read-only Git command with an explicit executable name via `runner`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if `program_name` is invalid, process execution fails,
+/// or Git exits non-zero.
+pub fn run_readonly_git_with_program(
     runner: &mut dyn ProcessRunner,
     program_name: &str,
     args: CommandArgs,
-) -> Result<String, AppError> {
+) -> Result<String, RunnerError> {
     let program = ProgramName::try_new(program_name)
-        .map_err(|err| AppError::InvalidConfig { field: "rev", detail: err.to_string() })?;
+        .map_err(|err| RunnerError::InvalidConfig { field: "rev", detail: err.to_string() })?;
     let spec = CommandSpec { program, args, stdin: CommandStdin::default(), working_dir: None };
-    let output = runner.run(&spec).map_err(|err| AppError::Io {
+    let output = runner.run(&spec).map_err(|err| RunnerError::Io {
         operation: "run read-only git inspection",
         detail: err.to_string(),
     })?;
     if !output.exit.is_success() {
-        return Err(AppError::InvalidConfig {
+        return Err(RunnerError::InvalidConfig {
             field: "rev",
             detail: format!(
                 "read-only git inspection failed ({}): {}",
@@ -1496,11 +1552,19 @@ fn run_readonly_git_with_program(
     Ok(output.stdout)
 }
 
-fn run_readonly_git(runner: &mut dyn ProcessRunner, args: CommandArgs) -> Result<String, AppError> {
+fn run_readonly_git(
+    runner: &mut dyn ProcessRunner,
+    args: CommandArgs,
+) -> Result<String, RunnerError> {
     run_readonly_git_with_program(runner, "git", args)
 }
 
-fn derive_affected_crates(changed_files: &[String]) -> Result<AffectedCrates, AppError> {
+/// Derive bounded affected workspace crates from changed repository paths.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if affected crates exceed bounds.
+pub fn derive_affected_crates(changed_files: &[String]) -> Result<AffectedCrates, RunnerError> {
     let mut names = BTreeSet::new();
     for path in changed_files {
         let candidate = if let Some(rest) = path.strip_prefix("crates/") {
@@ -1522,7 +1586,12 @@ fn derive_affected_crates(changed_files: &[String]) -> Result<AffectedCrates, Ap
     AffectedCrates::try_new(list).map_err(review_err)
 }
 
-fn extract_linked_tags(added_lines: &[(String, String)]) -> Result<LinkedTags, AppError> {
+/// Extract bounded linked `@TAG` requirement identifiers from added diff lines.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if extracted tags exceed bounds.
+pub fn extract_linked_tags(added_lines: &[(String, String)]) -> Result<LinkedTags, RunnerError> {
     let mut tags = BTreeSet::new();
     for (_, line) in added_lines {
         for token in line.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '@' | '-')) {
@@ -1537,7 +1606,9 @@ fn extract_linked_tags(added_lines: &[(String, String)]) -> Result<LinkedTags, A
     LinkedTags::try_new(list).map_err(review_err)
 }
 
-fn parse_diff_name_status(stdout: &str) -> Vec<String> {
+/// Parse sorted unique file paths from `git diff --name-status` stdout.
+#[must_use]
+pub fn parse_diff_name_status(stdout: &str) -> Vec<String> {
     let mut paths = BTreeSet::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -1553,7 +1624,9 @@ fn parse_diff_name_status(stdout: &str) -> Vec<String> {
     paths.into_iter().collect()
 }
 
-fn parse_diff_added_lines(stdout: &str) -> Vec<(String, String)> {
+/// Parse added `(file, line)` pairs from `git diff --unified=0` stdout.
+#[must_use]
+pub fn parse_diff_added_lines(stdout: &str) -> Vec<(String, String)> {
     let mut current_file = String::new();
     let mut added = Vec::new();
     for line in stdout.lines() {
@@ -1572,7 +1645,7 @@ fn parse_diff_added_lines(stdout: &str) -> Vec<(String, String)> {
 fn inspect_git_range(
     rev_range: &RevisionRange,
     runner: &mut dyn ProcessRunner,
-) -> Result<GitRangeInspection, AppError> {
+) -> Result<GitRangeInspection, RunnerError> {
     let head_spec = format!("{}^{{commit}}", rev_range.head().as_str());
     let head_out = run_readonly_git(
         runner,
@@ -1584,7 +1657,7 @@ fn inspect_git_range(
         ]),
     )?;
     let head_commit_oid = GitOid::try_new(&head_out)
-        .map_err(|err| AppError::InvalidConfig { field: "rev", detail: err.to_string() })?;
+        .map_err(|err| RunnerError::InvalidConfig { field: "rev", detail: err.to_string() })?;
 
     let range_arg = rev_range.to_string();
     let names_out = run_readonly_git(
@@ -1615,7 +1688,12 @@ fn inspect_git_range(
     })
 }
 
-fn bounded_signal_summary(raw: &str) -> Result<SignalSummary, AppError> {
+/// Sanitize and bound raw text into a valid [`SignalSummary`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when the sanitized string is empty.
+pub fn bounded_signal_summary(raw: &str) -> Result<SignalSummary, RunnerError> {
     let cleaned: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let trimmed = cleaned.trim();
     let bounded = if trimmed.len() > 512 {
@@ -1639,14 +1717,19 @@ fn has_extension_ci(file: &str, ext: &str) -> bool {
     Path::new(file).extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-fn try_build_observation_event(
+/// Construct a validated `SignalSource::CrossReview` observation [`SignalEvent`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] on summary or event invariant violations.
+pub fn try_build_observation_event(
     summary_text: &str,
     stratum: WorkStratum,
     status: ClaimStatus,
     inspection: &GitRangeInspection,
     target_layer: PreventionLayer,
     digest: ArtifactDigest,
-) -> Result<SignalEvent, AppError> {
+) -> Result<SignalEvent, RunnerError> {
     let summary = bounded_signal_summary(summary_text)?;
     SignalEvent::try_new(SignalEventParams {
         format_version: FormatVersion::V1,
@@ -1672,7 +1755,7 @@ fn build_observation_signal(
     rule_id: &str,
     target_layer: PreventionLayer,
     detail: &str,
-) -> Result<SignalEvent, AppError> {
+) -> Result<SignalEvent, RunnerError> {
     let summary_text = format!(
         "[source_pack={}@{} rule={rule_id}] {detail}",
         ctx.manifest.pack_id.as_str(),
@@ -1698,7 +1781,9 @@ fn build_observation_signal(
     )
 }
 
-fn is_added_unsafe_code_line(file: &str, line: &str) -> bool {
+/// Return `true` iff `line` in Rust source file `file` adds an `unsafe` construct.
+#[must_use]
+pub fn is_added_unsafe_code_line(file: &str, line: &str) -> bool {
     if !has_extension_ci(file, "rs") {
         return false;
     }
@@ -1711,7 +1796,9 @@ fn is_added_unsafe_code_line(file: &str, line: &str) -> bool {
         || trimmed.contains("unsafe impl")
 }
 
-fn is_added_panic_shortcut_line(file: &str, line: &str) -> bool {
+/// Return `true` iff `line` in Rust source file `file` adds a panic shortcut.
+#[must_use]
+pub fn is_added_panic_shortcut_line(file: &str, line: &str) -> bool {
     if !has_extension_ci(file, "rs") {
         return false;
     }
@@ -1725,7 +1812,9 @@ fn is_added_panic_shortcut_line(file: &str, line: &str) -> bool {
         || trimmed.contains("todo!(")
 }
 
-fn is_added_verus_escape_line(file: &str, line: &str) -> bool {
+/// Return `true` iff `line` in Rust source file `file` adds a Verus escape call.
+#[must_use]
+pub fn is_added_verus_escape_line(file: &str, line: &str) -> bool {
     if !has_extension_ci(file, "rs") {
         return false;
     }
@@ -1736,7 +1825,9 @@ fn is_added_verus_escape_line(file: &str, line: &str) -> bool {
     trimmed.contains("admit(") || trimmed.contains("assume(")
 }
 
-fn is_added_unpinned_manifest_line(file: &str, line: &str) -> bool {
+/// Return `true` iff `line` in a manifest file adds an unpinned version or tag.
+#[must_use]
+pub fn is_added_unpinned_manifest_line(file: &str, line: &str) -> bool {
     let is_manifest = file.ends_with("Cargo.toml")
         || has_extension_ci(file, "yml")
         || has_extension_ci(file, "yaml");
@@ -1753,7 +1844,7 @@ fn is_added_unpinned_manifest_line(file: &str, line: &str) -> bool {
 fn evaluate_hard_constraint_findings(
     ctx: &ObservationBuildContext<'_>,
     signals: &mut Vec<SignalEvent>,
-) -> Result<(), AppError> {
+) -> Result<(), RunnerError> {
     let touches_product = ctx
         .inspection
         .changed_files
@@ -1807,7 +1898,7 @@ fn evaluate_l2_findings(
     ctx: &ObservationBuildContext<'_>,
     primary_rule: &str,
     signals: &mut Vec<SignalEvent>,
-) -> Result<(), AppError> {
+) -> Result<(), RunnerError> {
     if let Some((file, _)) =
         ctx.inspection.added_lines.iter().find(|(f, l)| is_added_verus_escape_line(f, l))
     {
@@ -1841,7 +1932,7 @@ fn evaluate_l3_findings(
     ctx: &ObservationBuildContext<'_>,
     primary_rule: &str,
     signals: &mut Vec<SignalEvent>,
-) -> Result<(), AppError> {
+) -> Result<(), RunnerError> {
     if let Some((file, _)) =
         ctx.inspection.added_lines.iter().find(|(f, l)| is_added_unpinned_manifest_line(f, l))
     {
@@ -1870,7 +1961,7 @@ fn evaluate_l3_findings(
 fn evaluate_active_stratum_findings(
     ctx: &ObservationBuildContext<'_>,
     signals: &mut Vec<SignalEvent>,
-) -> Result<(), AppError> {
+) -> Result<(), RunnerError> {
     let active_detectors: Vec<&PackDetector> =
         ctx.manifest.detectors.iter().filter(|d| d.stratum == ctx.stratum).collect();
     if active_detectors.is_empty() {
@@ -1941,14 +2032,19 @@ fn collect_foreign_rule_stances(
     rules
 }
 
-fn try_build_tension_event(
+/// Construct a validated `SignalSource::CrossReview` [`PreferenceTension`] [`SignalEvent`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] on rationale, tension, or event invariant violations.
+pub fn try_build_tension_event(
     first_rule: RuleId,
     second_rule: RuleId,
     stratum: WorkStratum,
     status: ClaimStatus,
     context_text: &str,
     inspection: &GitRangeInspection,
-) -> Result<SignalEvent, AppError> {
+) -> Result<SignalEvent, RunnerError> {
     let context = RationaleText::try_new(context_text.to_owned()).map_err(review_err)?;
     let tension = PreferenceTension::try_new(first_rule, second_rule, stratum, context)
         .map_err(review_err)?;
@@ -1972,7 +2068,7 @@ fn evaluate_preference_tensions(
     local_preferences: &[LocalPreference],
     inspection: &GitRangeInspection,
     signals: &mut Vec<SignalEvent>,
-) -> Result<(), AppError> {
+) -> Result<(), RunnerError> {
     let foreign_rules = collect_foreign_rule_stances(manifest, active_ctx);
     let mut emitted_pairs: BTreeSet<(RuleId, RuleId)> = BTreeSet::new();
 
@@ -2027,62 +2123,73 @@ fn evaluate_preference_tensions(
     Ok(())
 }
 
-trait SignalLogSink {
-    fn write_line(&mut self, line: &str) -> std::io::Result<()>;
-    fn flush_sink(&mut self) -> std::io::Result<()>;
-    fn sync_sink(&mut self) -> std::io::Result<()>;
-}
-
-impl SignalLogSink for fs::File {
-    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
-        writeln!(self, "{line}")
-    }
-
-    fn flush_sink(&mut self) -> std::io::Result<()> {
-        self.flush()
-    }
-
-    fn sync_sink(&mut self) -> std::io::Result<()> {
-        self.sync_data()
-    }
-}
-
-fn write_signals_to_sink(
-    sink: &mut dyn SignalLogSink,
+/// Write serialized [`SignalEvent`] lines through injectable `write_line`,
+/// `flush_sink`, and `sync_sink` callbacks.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] when writing, flushing, or syncing fails.
+pub fn write_signals_with_io(
     signals: &[SignalEvent],
     label: &str,
-) -> Result<(), AppError> {
+    write_line: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    flush_sink: &mut dyn FnMut() -> std::io::Result<()>,
+    sync_sink: &mut dyn FnMut() -> std::io::Result<()>,
+) -> Result<(), RunnerError> {
     for event in signals {
         let line = serde_json::json!(event).to_string();
-        sink.write_line(&line).map_err(|err| AppError::Io {
+        write_line(&line).map_err(|err| RunnerError::Io {
             operation: "append signal event to JSONL log",
             detail: format!("{label}: {err}"),
         })?;
     }
-    sink.flush_sink().map_err(|err| AppError::Io {
+    flush_sink().map_err(|err| RunnerError::Io {
         operation: "flush signal log",
         detail: format!("{label}: {err}"),
     })?;
-    sink.sync_sink().map_err(|err| AppError::Io {
+    sync_sink().map_err(|err| RunnerError::Io {
         operation: "sync signal log",
         detail: format!("{label}: {err}"),
     })
 }
 
+/// Record cross-review [`SignalEvent`] items through an injected [`SignalLogStore`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if persisting any signal into `store` fails.
+pub fn record_review_signals_to_store(
+    store: &mut dyn SignalLogStore,
+    signals: &[SignalEvent],
+) -> Result<Vec<EventId>, RunnerError> {
+    let mut ids = Vec::with_capacity(signals.len());
+    for event in signals {
+        let accepted = store
+            .append_next(BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, event.clone())
+            .map_err(|err| RunnerError::Io {
+                operation: "append cross-review signal to SignalLogStore",
+                detail: err.to_string(),
+            })?;
+        ids.push(accepted.id());
+    }
+    Ok(ids)
+}
+
 /// Append validated `FormatVersion::V1` [`SignalEvent`] records to an
-/// append-only JSONL signal log file without truncating prior lines.
+/// append-only JSONL signal log file under an exclusive single-writer OS lock
+/// without truncating prior lines.
 ///
 /// Rejects symlinks and non-regular files fail-closed.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Io`] or [`AppError::InvalidConfig`] if `path` is a
-/// symlink or non-regular file or cannot be written and synced.
-pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), AppError> {
+/// Returns [`RunnerError::Io`] or [`RunnerError::InvalidConfig`] if `path` is a
+/// symlink or non-regular file, the exclusive lock is held, or writing/syncing fails.
+pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), RunnerError> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())
     {
-        return Err(AppError::InvalidConfig {
+        return Err(RunnerError::InvalidConfig {
             field: "output_log",
             detail: format!(
                 "`{}` must be a regular file, not a symlink or directory",
@@ -2090,18 +2197,27 @@ pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), 
             ),
         });
     }
-    let mut file =
-        OpenOptions::new().create(true).append(true).open(path).map_err(|err| AppError::Io {
+    let file =
+        OpenOptions::new().create(true).append(true).open(path).map_err(|err| RunnerError::Io {
             operation: "open signal log for append",
             detail: format!("{}: {err}", path.display()),
         })?;
-    write_signals_to_sink(&mut file, signals, &path.display().to_string())
+    let lock = lock_exclusive_file(file, "lock signal log for append")?;
+    let file_ref = lock.file();
+    let label = path.display().to_string();
+    write_signals_with_io(
+        signals,
+        &label,
+        &mut |line| writeln!(&mut (&*file_ref), "{line}"),
+        &mut || (&*file_ref).flush(),
+        &mut || file_ref.sync_data(),
+    )
 }
 
 fn load_local_preferences(
     explicit: Option<&PreferencesPath>,
     default_preferences_path: Option<&Path>,
-) -> Result<Vec<LocalPreference>, AppError> {
+) -> Result<Vec<LocalPreference>, RunnerError> {
     match explicit {
         Some(path) => {
             let raw = read_bounded_utf8_file(Path::new(path.as_str()), MAX_PREFERENCES_BYTES)?;
@@ -2122,14 +2238,14 @@ fn load_local_preferences(
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] on fail-closed pack validation failure, rubric path
+/// Returns [`RunnerError`] on fail-closed pack validation failure, rubric path
 /// escape, missing active rubric, read-only Git range inspection failure,
 /// preferences parsing error, or JSONL log append error.
 pub fn execute_review_with_runner_and_default_preferences(
     options: &ReviewOptions,
     runner: &mut dyn ProcessRunner,
     default_preferences_path: Option<&Path>,
-) -> Result<ReviewSummary, AppError> {
+) -> Result<ReviewSummary, RunnerError> {
     execute_review_internal(
         options,
         runner,
@@ -2138,18 +2254,24 @@ pub fn execute_review_with_runner_and_default_preferences(
     )
 }
 
-fn execute_review_internal(
+/// Execute read-only cross-review using an injectable [`ProcessRunner`], optional
+/// fallback preferences path, and injectable artifact `digester`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] on pack validation, Git inspection, digest, or log errors.
+pub fn execute_review_internal(
     options: &ReviewOptions,
     runner: &mut dyn ProcessRunner,
     default_preferences_path: Option<&Path>,
     digester: fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
-) -> Result<ReviewSummary, AppError> {
+) -> Result<ReviewSummary, RunnerError> {
     let (pack_root, manifest_path) = resolve_pack_paths(Path::new(options.pack.as_str()))?;
     let raw_manifest = read_bounded_utf8_file(&manifest_path, MAX_PACK_MANIFEST_BYTES)?;
     let manifest = parse_pack_manifest(&raw_manifest)
-        .map_err(|err| AppError::InvalidConfig { field: "pack", detail: err.to_string() })?;
+        .map_err(|err| RunnerError::InvalidConfig { field: "pack", detail: err.to_string() })?;
     let active_ctx = load_active_stratum_rubrics(&pack_root, &manifest, options.stratum)
-        .map_err(|err| AppError::InvalidConfig { field: "pack", detail: err.to_string() })?;
+        .map_err(|err| RunnerError::InvalidConfig { field: "pack", detail: err.to_string() })?;
     let local_preferences =
         load_local_preferences(options.preferences.as_ref(), default_preferences_path)?;
 
@@ -2206,12 +2328,12 @@ fn execute_review_internal(
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] on fail-closed pack validation, Git inspection,
+/// Returns [`RunnerError`] on fail-closed pack validation, Git inspection,
 /// preferences parsing, or JSONL log append failures.
 pub fn execute_review_with_runner(
     options: &ReviewOptions,
     runner: &mut dyn ProcessRunner,
-) -> Result<ReviewSummary, AppError> {
+) -> Result<ReviewSummary, RunnerError> {
     execute_review_with_runner_and_default_preferences(
         options,
         runner,

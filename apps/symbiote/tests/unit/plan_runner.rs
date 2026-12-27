@@ -10296,4 +10296,83 @@ mod execute_plan_with_ports_tests {
             AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(_))
         ));
     }
+
+    #[test]
+    fn budget_stop_completed_releases_telemetry_signal_log_lock_before_finalization() {
+        use symbiote_runtime::SignalLogStore as _;
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("budget-stop-lock-release").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-ONE\n  title: One task\n  status: pending\n",
+            )?;
+            let state_path = tmp.path.join("state");
+            let state_dir = StateDirPath::try_new(state_path.to_str()?.to_owned()).ok()?;
+            let log_path = state_path.join(symbiote_runtime::BABL_SIGNAL_LOG_FILE_NAME);
+
+            let clock = Arc::new(ManualClock::at_epoch(
+                symbiote_runtime::MonotonicInstant::ZERO,
+                EpochMillis::from_millis(1_700_000_000_000),
+            ));
+            let temp_id = Arc::new(
+                ManualTempIdPort::new(&tmp.path, NonZeroU32::MIN.saturating_add(91))
+                    .with_initial_seq(1),
+            );
+            let drain_wait = Arc::new(ManualDrainWait::new(Arc::clone(&clock)));
+            let interrupt = AtomicBool::new(false);
+
+            let mut opts = base_options(plan_path);
+            opts.state_dir = Some(state_dir);
+            // Tick 1: CreateJob, Tick 2: JobSubmitted -> enters LoopMode::Draining(Tick(2)).
+            // Worker finishes during drain and WorkflowCompleted transitions into
+            // finish_budget_stop_dyn -> BudgetStopDisposition::Completed -> finalize_plan_summary_dyn.
+            opts.max_ticks = MaxTicks::const_new::<2>();
+
+            let clock_for_cb = Arc::clone(&clock);
+            let log_path_for_cb = log_path.clone();
+            let mut saw_completed_event = false;
+            let mut reopen_during_finalize: Option<Result<usize, String>> = None;
+
+            let agy_ok = json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 1, "context_delta": ["step-done"] }
+            })
+            .to_string();
+
+            let output = execute_plan_with_ports(
+                &opts,
+                DelayedCompleteSpawner { polls_before_done: 1, stdout: agy_ok },
+                clock.as_ref(),
+                temp_id.as_ref(),
+                drain_wait.as_ref(),
+                &interrupt,
+                |line| {
+                    if line.contains("\"event\":\"job_submitted\"") {
+                        let _ = clock_for_cb.advance(core::time::Duration::from_secs(70));
+                    }
+                    if line.contains("\"event\":\"completed\"") {
+                        saw_completed_event = true;
+                        reopen_during_finalize = Some(
+                            symbiote_runtime::FileSignalLogStore::open(&log_path_for_cb)
+                                .map(|store| store.signal_log().len())
+                                .map_err(|err| err.to_string()),
+                        );
+                    }
+                },
+            );
+            assert!(output.is_ok(), "expected Completed on budget-stop drain, got {output:?}");
+            let Ok(PlanExecutionOutput::Executed(summary)) = output else {
+                return None;
+            };
+            assert_eq!(summary.task_count.as_usize(), 1);
+            assert!(saw_completed_event, "expected completed NDJSON event during finalization");
+            assert_eq!(
+                reopen_during_finalize,
+                Some(Ok(3)),
+                "finish_budget_stop_dyn must release FileSignalLogStore exclusive lock before finalize_plan_summary_dyn"
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

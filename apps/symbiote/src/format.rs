@@ -10,20 +10,19 @@ use symbiote_kernel::ScopeRollup;
 #[cfg(feature = "sim")]
 use symbiote_sim::{SimReport, SimSeed};
 
-use crate::babl_f::{
-    BablFDecideOutput, BablFOutput, BablFProposeOutput, BablFReportOutput, BablFSubcommand,
+use symbiote_babl_runner::{
+    BablFBacktestOutput, BablFDecideOutput, BablFOutput, BablFProposeOutput, BablFReportOutput,
+    BablFSubcommand, OutputFormat, ReviewSummary, WatchLogFormatVersion, WatchPassRecord,
+    WatchReport,
 };
-use crate::backtest::BablFBacktestOutput;
-use crate::cli::OutputFormat;
+
 use crate::plan_runner::{
     CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary,
 };
 use crate::provenance::{GitCommitOid, ReconcileRationaleProvenance, WorktreeCommitProvenance};
 use crate::reconcile::{ReconcileResolution, ReconcileSummary, ReconciledJobEntry};
-use crate::review::ReviewSummary;
 use crate::session::{AppError, SessionSummary};
 use crate::status::{JobProducerProvenance, JobStatusSummary, SessionStatusSummary};
-use crate::watch::{WatchLogFormatVersion, WatchPassRecord, WatchReport};
 
 /// Bounded machine-readable CLI output format version discriminator (`1..=1`).
 ///
@@ -954,7 +953,7 @@ pub fn format_review_summary(summary: &ReviewSummary, format: OutputFormat) -> S
             "active_detector_count": summary.active_detector_count,
             "changed_files": summary.changed_files,
             "affected_crates": crates,
-            "output_log": summary.output_log.as_ref().map(crate::review::SignalLogPath::as_str),
+            "output_log": summary.output_log.as_ref().map(symbiote_babl_runner::review::SignalLogPath::as_str),
             "signal_counts": {
                 "observed": observed,
                 "inferred": inferred,

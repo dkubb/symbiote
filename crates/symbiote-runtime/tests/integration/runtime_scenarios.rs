@@ -9365,15 +9365,18 @@ fn babl_09_event_log_soft_limit_observer_persists_subgraph_bound_observed_signal
                 std::env::temp_dir().join(format!("symbiote-rt-babl-09-{}", std::process::id()));
             drop(std::fs::remove_dir_all(&dir));
             let path = dir.join(symbiote_runtime::BABL_SIGNAL_LOG_FILE_NAME);
-            let mut obs =
-                symbiote_runtime::EventLogSoftLimitObserver::open(&path, oid.clone()).ok()?;
+            let store = symbiote_runtime::FileSignalLogStore::open(&path).ok()?;
+            let mut obs = symbiote_runtime::EventLogSoftLimitObserver::from_store(
+                Box::new(store),
+                oid.clone(),
+            );
             symbiote_runtime::SoftLimitObserver::observe_soft_limit(&mut obs, c1);
             symbiote_runtime::SoftLimitObserver::observe_soft_limit(&mut obs, c2);
             assert_eq!(obs.last_persist_error(), None);
             assert_eq!(obs.signal_log().len(), 2);
             drop(obs);
 
-            let replayed = symbiote_runtime::FileSignalLog::load_readonly(&path).ok()?;
+            let replayed = symbiote_runtime::FileSignalLogStore::load_readonly(&path).ok()?;
             assert_eq!(replayed.len(), 2);
             assert_eq!(replayed.accepted()[0].depth().as_u16(), 0);
             assert_eq!(replayed.accepted()[1].depth().as_u16(), 1);
@@ -9385,7 +9388,9 @@ fn babl_09_event_log_soft_limit_observer_persists_subgraph_bound_observed_signal
                 assert!(!acc.payload().linked_tags().is_empty());
             }
 
-            let mut obs2 = symbiote_runtime::EventLogSoftLimitObserver::open(&path, oid).ok()?;
+            let store2 = symbiote_runtime::FileSignalLogStore::open(&path).ok()?;
+            let mut obs2 =
+                symbiote_runtime::EventLogSoftLimitObserver::from_store(Box::new(store2), oid);
             let c3 = symbiote_runtime::SoftLimitCrossing::check(
                 symbiote_runtime::BoundedResourceKind::StoredRefusalsOfJob,
                 17,

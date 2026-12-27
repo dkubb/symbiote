@@ -16,7 +16,7 @@ verify = true
 
 [features]
 default    = ["adapters", "file-store"]
-adapters   = ["dep:serde_json", "dep:symbiote-adapter-cli", "dep:symbiote-adapter-llm"]
+adapters   = ["dep:serde_json", "dep:symbiote-adapter-cli", "dep:symbiote-adapter-llm", "dep:symbiote-babl-runner"]
 file-store = ["symbiote-babl/serde", "symbiote-runtime/serde", "symbiote-runtime/sync-probe"]
 proptest   = ["dep:proptest", "symbiote-plan/proptest"]
 verus    = [
@@ -32,6 +32,7 @@ verus    = [
     "symbiote-runtime/verus",
     "symbiote-adapter-cli?/verus",
     "symbiote-adapter-llm?/verus",
+    "symbiote-babl-runner?/verus",
     "dep:vstd",
 ]
 
@@ -42,6 +43,7 @@ symbiote-adapter-cli = { path = "../symbiote-adapter-cli", optional = true }
 symbiote-adapter-llm = { path = "../symbiote-adapter-llm", optional = true }
 symbiote-atlas       = { path = "../symbiote-atlas", default-features = false, features = ["routing"] }
 symbiote-babl        = { path = "../symbiote-babl", default-features = false }
+symbiote-babl-runner = { path = "../symbiote-babl-runner", optional = true }
 symbiote-context     = { path = "../symbiote-context", default-features = false }
 symbiote-event-log   = { path = "../symbiote-event-log", default-features = false }
 symbiote-kernel      = { path = "../symbiote-kernel", default-features = false }

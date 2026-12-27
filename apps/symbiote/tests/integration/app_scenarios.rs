@@ -6733,7 +6733,7 @@ fn babl_10_run_plan_telemetry_emitter_records_excursions_parse_rejections_and_re
             max_cost_micros: symbiote::CostBudgetMicros::const_new::<5_000>(),
         };
         let clock = ManualClock::new();
-        let mut emitter = symbiote::RunPlanTelemetryEmitter::open(&log_path, oid, budget).ok()?;
+        let mut emitter = symbiote::open_durable_telemetry_emitter(&log_path, oid, budget).ok()?;
 
         // 1. Latency excursion measured deterministically via injected ManualClock.
         let j1 = JobId::const_new::<1>();
@@ -6771,13 +6771,15 @@ fn babl_10_run_plan_telemetry_emitter_records_excursions_parse_rejections_and_re
             symbiote_adapter_llm::TokenCount::const_new::<0>(),
         )
         .ok()?;
-        emitter.observe_worker_telemetry(&symbiote::WorkerTelemetryEvent {
-            job_id: j1,
-            elapsed_ms: 20,
-            bytes_observed: 0,
-            token_usage: Some(usage),
-            cost_micros: Some(symbiote_adapter_llm::CostMicros::const_new::<9_000>()),
-        });
+        emitter.observe_job_telemetry(symbiote::worker_telemetry_to_sample(
+            &symbiote::WorkerTelemetryEvent {
+                job_id: j1,
+                elapsed_ms: 20,
+                bytes_observed: 0,
+                token_usage: Some(usage),
+                cost_micros: Some(symbiote_adapter_llm::CostMicros::const_new::<9_000>()),
+            },
+        ));
 
         // 3. Provider parse rejection.
         let diag = symbiote_adapter_cli::CliFailureDiagnostic::try_new(
@@ -6806,7 +6808,7 @@ fn babl_10_run_plan_telemetry_emitter_records_excursions_parse_rejections_and_re
         );
         drop(emitter);
 
-        let replayed = symbiote_runtime::FileSignalLog::load_readonly(&log_path).ok()?;
+        let replayed = symbiote_runtime::FileSignalLogStore::load_readonly(&log_path).ok()?;
         assert_eq!(replayed.len(), 4);
         for (idx, accepted) in replayed.accepted().iter().enumerate() {
             assert_eq!(usize::from(accepted.depth().as_u16()), idx);

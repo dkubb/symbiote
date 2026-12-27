@@ -24,6 +24,7 @@ verus = [
     "symbiote-adapter-llm/verus",
     "symbiote-atlas/verus",
     "symbiote-babl/verus",
+    "symbiote-babl-runner/verus",
     "symbiote-context/verus",
     "symbiote-event-log/verus",
     "symbiote-kernel/verus",
@@ -89,6 +90,7 @@ symbiote-adapter-cli = { path = "../../crates/symbiote-adapter-cli" }
 symbiote-adapter-llm = { path = "../../crates/symbiote-adapter-llm" }
 symbiote-atlas       = { path = "../../crates/symbiote-atlas" }
 symbiote-babl        = { path = "../../crates/symbiote-babl" }
+symbiote-babl-runner = { path = "../../crates/symbiote-babl-runner" }
 symbiote-context     = { path = "../../crates/symbiote-context" }
 symbiote-event-log   = { path = "../../crates/symbiote-event-log" }
 symbiote-kernel      = { path = "../../crates/symbiote-kernel" }

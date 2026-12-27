@@ -1,0 +1,50 @@
+[package]
+name                   = "symbiote-babl-runner"
+version                = "0.0.0"
+description            = "Tier 3 Wave B/C orchestration runners for sym watch, cross-review packs, babl-f workflows, backtesting, and operational telemetry."
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+publish.workspace      = true
+
+[package.metadata.symbiote]
+tier = 3
+
+[package.metadata.verus]
+verify = true
+
+[features]
+default = []
+verus = [
+    "verin/verus",
+    "symbiote-adapter-cli/verus",
+    "symbiote-babl/verus",
+    "symbiote-context/verus",
+    "symbiote-event-log/verus",
+    "symbiote-kernel/verus",
+    "symbiote-runtime/verus",
+    "dep:vstd",
+]
+
+[dependencies]
+serde                = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
+serde_json           = { version = "1.0", default-features = false, features = ["alloc"] }
+symbiote-adapter-cli = { path = "../symbiote-adapter-cli" }
+symbiote-babl        = { path = "../symbiote-babl", features = ["serde"] }
+symbiote-context     = { path = "../symbiote-context" }
+symbiote-event-log   = { path = "../symbiote-event-log", features = ["serde"] }
+symbiote-kernel      = { path = "../symbiote-kernel", features = ["serde"] }
+symbiote-runtime     = { path = "../symbiote-runtime" }
+thiserror            = { workspace = true }
+verin                = { workspace = true }
+vstd                 = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+yaml-rust2           = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+proptest         = { version = "1.6", default-features = false, features = ["std"] }
+symbiote-petri   = { path = "../symbiote-petri" }
+symbiote-runtime = { path = "../symbiote-runtime", features = ["sync-probe"] }
+
+[lints]
+workspace = true

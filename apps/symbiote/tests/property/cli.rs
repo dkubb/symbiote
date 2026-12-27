@@ -1129,19 +1129,19 @@ mod complete_cli_surface {
             // Cover babl-f subcommand parsing, value parsers, and flag-group validation
             let rep_default = matches!(
                 parse_cli_args(["babl-f", "report", "--repo", "/tmp/r"]),
-                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Report(ref o)))
+                Ok(CliCommand::BablF(symbiote_babl_runner::babl_f::BablFCommand::Report(ref o)))
                     if o.signal_log.is_none() && o.repo_path.as_str() == "/tmp/r"
             );
             prop_assert!(rep_default);
             let rep_ok = matches!(
                 parse_cli_args(["babl-f", "report", "--signal-log", "s.jsonl", "--json"]),
-                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Report(ref o)))
+                Ok(CliCommand::BablF(symbiote_babl_runner::babl_f::BablFCommand::Report(ref o)))
                     if o.format == OutputFormat::Json
             );
             prop_assert!(rep_ok);
             let rep_txt = matches!(
                 parse_cli_args(["babl-f", "report", "--signal-log", "s.jsonl"]),
-                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Report(ref o)))
+                Ok(CliCommand::BablF(symbiote_babl_runner::babl_f::BablFCommand::Report(ref o)))
                     if o.format == OutputFormat::Text
             );
             prop_assert!(rep_txt);
@@ -1156,21 +1156,21 @@ mod complete_cli_surface {
                     "--record",
                     "--json",
                 ]),
-                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Propose(ref o)))
-                    if o.record_mode == crate::babl_f::BablFRecordMode::AppendToLog
+                Ok(CliCommand::BablF(symbiote_babl_runner::babl_f::BablFCommand::Propose(ref o)))
+                    if o.record_mode == symbiote_babl_runner::babl_f::BablFRecordMode::AppendToLog
                         && o.format == OutputFormat::Json
             );
             prop_assert!(prop_rec);
             let prop_default = matches!(
                 parse_cli_args(["babl-f", "propose"]),
-                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Propose(ref o)))
+                Ok(CliCommand::BablF(symbiote_babl_runner::babl_f::BablFCommand::Propose(ref o)))
                     if o.signal_log.is_none()
             );
             prop_assert!(prop_default);
             let prop_dry = matches!(
                 parse_cli_args(["babl-f", "propose", "--signal-log", "s.jsonl"]),
-                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Propose(ref o)))
-                    if o.record_mode == crate::babl_f::BablFRecordMode::DryRun
+                Ok(CliCommand::BablF(symbiote_babl_runner::babl_f::BablFCommand::Propose(ref o)))
+                    if o.record_mode == symbiote_babl_runner::babl_f::BablFRecordMode::DryRun
                         && o.format == OutputFormat::Text
             );
             prop_assert!(prop_dry);
@@ -1206,7 +1206,7 @@ mod complete_cli_surface {
                     "2",
                     "--json",
                 ]),
-                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Decide(ref o)))
+                Ok(CliCommand::BablF(symbiote_babl_runner::babl_f::BablFCommand::Decide(ref o)))
                     if o.format == OutputFormat::Json
                         && o.trade_off.is_some()
                         && o.retirement_gate.is_some()
@@ -1217,7 +1217,7 @@ mod complete_cli_surface {
                     "babl-f", "decide", "--target", "13:1", "--verdict", "defer",
                     "--rationale", "later",
                 ]),
-                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Decide(ref o)))
+                Ok(CliCommand::BablF(symbiote_babl_runner::babl_f::BablFCommand::Decide(ref o)))
                     if o.signal_log.is_none()
             );
             prop_assert!(dec_default);
@@ -1226,7 +1226,7 @@ mod complete_cli_surface {
                     "babl-f", "decide", "--signal-log", "s.jsonl", "--target", "13:1",
                     "--verdict", "defer", "--rationale", "later",
                 ]),
-                Ok(CliCommand::BablF(crate::babl_f::BablFCommand::Decide(ref o)))
+                Ok(CliCommand::BablF(symbiote_babl_runner::babl_f::BablFCommand::Decide(ref o)))
                     if o.format == OutputFormat::Text
                         && o.trade_off.is_none()
                         && o.retirement_gate.is_none()
