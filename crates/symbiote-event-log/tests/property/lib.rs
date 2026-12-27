@@ -1,8 +1,11 @@
 use proptest::prelude::*;
-
-use super::{
+use symbiote_event_log::{
     CausalDepth, DiagnosticTimestamp, EventCapacity, EventId, LocalSeq, ProducerId, Proposal,
 };
+
+#[cfg(feature = "serde")]
+#[path = "../common/compact_serializer.rs"]
+mod compact_serializer;
 
 proptest! {
     #[test]
@@ -89,13 +92,13 @@ proptest! {
                 prop_assert!(serde_json::from_str::<EventId>(&bad_json).is_err());
                 let compact_ok = serde::Serialize::serialize(
                     &id,
-                    super::tests::CompactSerializer { fail_at: None },
+                    compact_serializer::CompactSerializer { fail_at: None },
                 );
                 prop_assert!(compact_ok.is_ok());
                 for fail in [0, 1, usize::MAX] {
                     let compact_err = serde::Serialize::serialize(
                         &id,
-                        super::tests::CompactSerializer { fail_at: Some(fail) },
+                        compact_serializer::CompactSerializer { fail_at: Some(fail) },
                     );
                     prop_assert!(compact_err.is_err());
                 }

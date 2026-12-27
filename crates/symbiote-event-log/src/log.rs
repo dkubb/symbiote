@@ -1548,11 +1548,3 @@ impl<E> EventLog<E> {
 fn is_fresh_refusal<D>(refusal: &Refusal<D>) -> bool {
     !matches!(refusal, Refusal::RepeatedAcceptedId(_) | Refusal::RepeatedRejectedId(_))
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/log.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/log.rs"]
-mod proptests;
