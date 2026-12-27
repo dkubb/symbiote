@@ -3280,4 +3280,107 @@ mod execute_watch_with_ports {
         let is_told = after.contains("track=t8 seed=7 ") || after.contains("72 failures");
         assert!(is_told || !is_done, "a failure is in no signal, and the sweep counts as done");
     }
+
+    /// Lets each cleanup by `git` work, whether there is something to clean up or not.
+    struct TidyRunner(ScriptedWatchRunner);
+
+    impl ProcessRunner for TidyRunner {
+        fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            if spec.args.as_slice().iter().any(|arg| arg == "remove" || arg == "prune") {
+                return Ok(ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new()));
+            }
+            self.0.run(spec)
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &CommandSpec,
+            env: &ChildEnvPolicy,
+            timeout: Option<CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+            cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            self.0.run_with_env_policy(spec, env, timeout, budget_ms, cancelled)
+        }
+    }
+
+    /// Runs a second watch, of another repository, while `cargo` runs for the first one.
+    struct TwoWatches {
+        first: TidyRunner,
+        second: Option<(WatchOptions, TidyRunner)>,
+        ids: ManualTempIdPort,
+        clock: Arc<ManualClock>,
+        /// Whether the worktree of the first one was there after the second one had run.
+        is_kept: Option<bool>,
+    }
+
+    impl ProcessRunner for TwoWatches {
+        fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            self.first.run(spec)
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &CommandSpec,
+            env: &ChildEnvPolicy,
+            timeout: Option<CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+            cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            if let Some((options, mut runner)) = self.second.take() {
+                let wait = ManualDrainWait::new(Arc::clone(&self.clock));
+                let go_on = AtomicBool::new(false);
+                let ended = execute_watch_with_ports(
+                    &options,
+                    &mut runner,
+                    &self.clock,
+                    &self.ids,
+                    &wait,
+                    &go_on,
+                );
+                assert!(ended.is_ok(), "{ended:?}");
+                let worktree = spec.working_dir.as_ref().map(|dir| Path::new(dir.as_str()));
+                self.is_kept = worktree.map(Path::is_dir);
+            }
+            self.first.run_with_env_policy(spec, env, timeout, budget_ms, cancelled)
+        }
+    }
+
+    /// Without `--scratch-dir`, all watches of one user use the same directory.
+    ///
+    /// Known flaw: `T-BUG-WATCH-SHARES-SCRATCH-DIR`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "the worktree of a running watch was removed")]
+    fn watch_leaves_the_worktree_of_a_watch_of_another_repository_alone() {
+        let dir = fresh_temp_dir("two-watches");
+        let clock = Arc::new(ManualClock::new());
+        let options = |name: &str| {
+            let log = dir.join(name).to_string_lossy().into_owned();
+            let mut options = make_watch_options(None, SignalLogPath::try_new(log).ok())?;
+            options.repo_path = WatchRepoPath::try_new(format!("/repositories/{name}")).ok()?;
+            options.max_passes = WatchMaxPasses::const_new::<1>();
+            Some(options)
+        };
+        let runner = |oid: &str| {
+            let mut runner = ScriptedWatchRunner::new(Arc::clone(&clock));
+            runner.push_ok(&format!("{oid}\n"));
+            runner.push_worktree_add_ok();
+            TidyRunner(runner)
+        };
+        let mut both = TwoWatches {
+            first: runner(OID_A),
+            second: options("second").map(|options| (options, runner(OID_B))),
+            ids: ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN.saturating_add(1)),
+            clock: Arc::clone(&clock),
+            is_kept: None,
+        };
+        let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+        let wait = ManualDrainWait::new(Arc::clone(&clock));
+        let options = options("first").expect("options");
+        let go_on = AtomicBool::new(false);
+        let ended = execute_watch_with_ports(&options, &mut both, &clock, &ids, &wait, &go_on);
+        drop(fs::remove_dir_all(&dir));
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(both.is_kept, Some(true), "the worktree of a running watch was removed");
+    }
 }
