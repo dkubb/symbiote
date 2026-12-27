@@ -17,6 +17,7 @@
 use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1099,19 +1100,142 @@ where
     )
 }
 
-fn run_app_crash_and_resume_seed(seed: u64) -> Result<(), String> {
+/// Crashes of one session. The run after them goes to the end.
+const MAX_APP_CRASHES: usize = 5;
+
+/// Part of the last progress line of a session.
+const AT_THE_END: &str = r#""event":"completed""#;
+
+/// What one seed of [`crash_and_resume_app`] reached.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AppCrashReport {
+    /// The event of the last progress line before each crash.
+    crashed_at: Vec<String>,
+    /// Crashes after some of the plan tasks were done, and before all were.
+    half_way: usize,
+    /// Crashes that left a job in doubt.
+    in_doubt: usize,
+    /// Tasks that were asked a second time in the same run.
+    asked_again: usize,
+}
+
+/// Follows which plan tasks have succeeded, and how often each had been started by then.
+#[derive(Debug, Default)]
+struct FinishedTasks {
+    task_of_job: BTreeMap<u64, String>,
+    starts: BTreeMap<String, u32>,
+    twice: Option<String>,
+}
+
+impl FinishedTasks {
+    /// Learn the jobs of the log, because `sym reconcile` replaces jobs without a progress line.
+    fn learn(&mut self, hints: DurableJobHints) {
+        for (job, _, task, is_plan_task) in hints.created {
+            if let Some(task) = task.filter(|_| is_plan_task) {
+                drop(self.task_of_job.insert(job, task));
+            }
+        }
+        for (superseded, replacement) in hints.retries {
+            self.replace(superseded, replacement);
+        }
+    }
+
+    fn replace(&mut self, superseded: u64, replacement: u64) {
+        if let Some(task) = self.task_of_job.get(&superseded).cloned() {
+            drop(self.task_of_job.insert(replacement, task));
+        }
+    }
+
+    fn note(&mut self, line: &str, world: &Mutex<AppWorldState>) {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let number = |key: &str| value[key].as_u64();
+        match value["event"].as_str() {
+            Some("job_created") if value["step_kind"] == "task" => {
+                if let (Some(job), Some(task)) = (number("job_id"), value["task_id"].as_str()) {
+                    drop(self.task_of_job.insert(job, task.to_owned()));
+                }
+            }
+            Some("job_retried") => {
+                if let (Some(old), Some(new)) =
+                    (number("superseded_job_id"), number("replacement_job_id"))
+                {
+                    self.replace(old, new);
+                }
+            }
+            Some("job_succeeded") => {
+                if let Some(task) = number("job_id").and_then(|job| self.task_of_job.get(&job)) {
+                    let starts = starts_of(world, task);
+                    if self.starts.insert(task.clone(), starts).is_some() {
+                        self.twice = Some(task.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// No task may succeed twice, or start again after it succeeded.
+    fn check(&self, world: &Mutex<AppWorldState>) -> Result<(), String> {
+        if let Some(task) = &self.twice {
+            return Err(format!("task `{task}` succeeded twice"));
+        }
+        match self.starts.iter().find(|(task, starts)| starts_of(world, task) != **starts) {
+            Some((task, _)) => Err(format!("task `{task}` was started again after it succeeded")),
+            None => Ok(()),
+        }
+    }
+}
+
+fn starts_of(world: &Mutex<AppWorldState>, task: &str) -> u32 {
+    world.lock().map_or(0, |guard| guard.dispatches.get(task).copied().unwrap_or(0))
+}
+
+/// `sym status` of a crashed session: it can go on, or it is done, and nothing else.
+fn check_status_after_crash(
+    disposition: StatusDisposition,
+    all_done: bool,
+    told_the_end: bool,
+) -> Result<(), String> {
+    let honest = match disposition {
+        StatusDisposition::Completed => all_done,
+        StatusDisposition::Active | StatusDisposition::InDoubt => !told_the_end,
+        StatusDisposition::NotStarted
+        | StatusDisposition::Stuck
+        | StatusDisposition::Idle
+        | StatusDisposition::Corrupt => false,
+    };
+    if honest { Ok(()) } else { Err(format!("status said {disposition:?}")) }
+}
+
+/// Run one session that crashes at random progress lines until it is done.
+///
+/// Its plan, its capacity, the crash points and the tasks that answer with a wrong tag at first
+/// are drawn from the seed. After each crash `sym status` must tell the truth, no task may start
+/// again after it succeeded, and in the end the whole trace and the final context must be those
+/// of the plan.
+#[allow(clippy::too_many_lines, reason = "one linear script of a session with its crashes")]
+fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
+    let mut rng = SimRng::from_u64(seed ^ 0x4150_505f_4352_5348);
+    let mut report = AppCrashReport::default();
     let scratch = ScratchDir::new(&format!("exec-{seed}"))?;
     let plan_path = scratch.path().join("plan.yaml");
     let state_dir = scratch.path().join("state");
-    let model = build_seeded_plan(seed, seed.is_multiple_of(2));
+    let mut model = build_seeded_plan(seed, rng.chance_percent(50));
+    for task in &mut model.tasks {
+        if task.splice_child_delta.is_none() && rng.chance_percent(50) {
+            task.expected = ExpectedTaskOutcome::AskAgainThenSucceed;
+        }
+    }
     fs::write(&plan_path, model.render_yaml()).map_err(|e| format!("write plan: {e}"))?;
 
     let plan_str = plan_path.to_str().ok_or("non-utf8 plan")?;
     let state_str = state_dir.to_str().ok_or("non-utf8 state")?;
-    let ports = AppDstPorts::new(scratch.path(), 1_700_000_000_000 + seed * 1000);
+    let capacity = (1 + rng.next_usize_below(4)).to_string();
+    let ports = AppDstPorts::new(scratch.path(), 1_700_000_000_000 + (seed % 1_000_000) * 1000);
     let world = Arc::new(Mutex::new(AppWorldState::default()));
-
-    let opts = parse_run_plan_opts(&[
+    let mut args = vec![
         "run-plan",
         plan_str,
         "--state-dir",
@@ -1119,53 +1243,52 @@ fn run_app_crash_and_resume_seed(seed: u64) -> Result<(), String> {
         "--catalog",
         "starter",
         "--capacity",
-        "2",
-    ])?;
-    let mut lines_1 = Vec::new();
-    let crash_res = run_until_simulated_crash(|| {
-        execute_plan_with_ports(
-            &opts,
-            AppDstSpawner {
-                model: model.clone(),
-                world: Arc::clone(&world),
-                clock: Arc::clone(&ports.clock),
-            },
-            ports.clock.as_ref(),
-            &ports.temp_id,
-            &ports.drain_wait,
-            &ports.interrupt,
-            |line| {
-                lines_1.push(line.to_owned());
-                if lines_1.len() >= 3 {
-                    simulate_crash();
-                }
-            },
-        )
-    });
-    if crash_res.is_ok() {
-        return Err(format!("seed {seed}: expected simulated crash after 3 lines"));
-    }
+        &capacity,
+    ];
+    let mut opts = parse_run_plan_opts(&args)?;
+    args.push("--resume");
+    let resume_opts = parse_run_plan_opts(&args)?;
 
-    let status = inspect_session_status(&opts.state_dir.clone().ok_or("missing state dir")?)
-        .map_err(|e| format!("status after crash: {e}"))?;
-    let resume_opts = parse_run_plan_opts(&[
-        "run-plan",
-        plan_str,
-        "--state-dir",
-        state_str,
-        "--catalog",
-        "starter",
-        "--capacity",
-        "2",
-        "--resume",
-    ])?;
-    let mut lines_2 = Vec::new();
-    let final_out = reconcile_and_resume_after_crash(
-        &format!("seed {seed}"),
-        &status,
-        || {
+    let mut trace: Vec<String> = Vec::new();
+    let mut finished = FinishedTasks::default();
+    // What happened so far, for the message of a failure.
+    let mut story = format!("seed {seed} capacity {capacity}");
+    // A run may also stop for a job in doubt, and is then resumed after a reconcile.
+    for round in 0..=2 * MAX_APP_CRASHES {
+        let may_crash = report.crashed_at.len() < MAX_APP_CRASHES;
+        let crash_after = if may_crash { 1 + rng.next_usize_below(18) } else { usize::MAX };
+        let crash_at_end = may_crash && rng.chance_percent(25);
+        let mut in_flight = BTreeSet::new();
+        let mut reconciled = false;
+        if round > 0 {
+            let dir = opts.state_dir.clone().ok_or("missing state dir")?;
+            let status =
+                inspect_session_status(&dir).map_err(|e| format!("{story} status: {e}"))?;
+            in_flight = crash_snapshot_in_flight_jobs(status.jobs.as_slice());
+            let all_done = finished.starts.len() == model.tasks.len();
+            let told_the_end = trace.last().is_some_and(|line| line.contains(AT_THE_END));
+            check_status_after_crash(status.disposition, all_done, told_the_end)
+                .map_err(|e| format!("{story}: {e}"))?;
+            if status.disposition == StatusDisposition::InDoubt {
+                drop(
+                    run_reconcile_command(
+                        state_str,
+                        ports.clock.as_ref(),
+                        &ports.temp_id,
+                        &ports.drain_wait,
+                    )
+                    .map_err(|e| format!("{story} reconcile: {e}"))?,
+                );
+                reconciled = true;
+                report.in_doubt += 1;
+            }
+            finished.learn(read_durable_job_hints(&state_dir)?);
+        }
+        let before: Vec<u32> = model.tasks.iter().map(|task| starts_of(&world, &task.id)).collect();
+        let mut lines: Vec<String> = Vec::new();
+        let run = run_until_simulated_crash(|| {
             execute_plan_with_ports(
-                &resume_opts,
+                &opts,
                 AppDstSpawner {
                     model: model.clone(),
                     world: Arc::clone(&world),
@@ -1175,31 +1298,91 @@ fn run_app_crash_and_resume_seed(seed: u64) -> Result<(), String> {
                 &ports.temp_id,
                 &ports.drain_wait,
                 &ports.interrupt,
-                |line| lines_2.push(line.to_owned()),
+                |line| {
+                    lines.push(line.to_owned());
+                    finished.note(line, &world);
+                    let at_end = crash_at_end && line.contains(AT_THE_END);
+                    if at_end || lines.len() >= crash_after {
+                        simulate_crash();
+                    }
+                },
             )
-        },
-        || {
-            run_reconcile_command(
-                state_str,
-                ports.clock.as_ref(),
-                &ports.temp_id,
-                &ports.drain_wait,
-            )
-        },
-    )?;
+        });
+        opts = resume_opts.clone();
+        let _ = write!(story, "; run {round} gave {} lines", lines.len());
+        finished.check(&world).map_err(|e| format!("{story}: {e}"))?;
+        for (task, before) in model.tasks.iter().zip(before) {
+            let twice = before == 0 && starts_of(&world, &task.id) > 1;
+            let wrong_first = task.expected == ExpectedTaskOutcome::AskAgainThenSucceed;
+            report.asked_again += usize::from(twice && wrong_first);
+        }
+        trace.extend(lines);
+        match run {
+            Err(_) => {
+                let last: Value = trace
+                    .last()
+                    .and_then(|line| serde_json::from_str(line).ok())
+                    .ok_or_else(|| format!("{story}: a crash without a progress line"))?;
+                report.crashed_at.push(last["event"].as_str().unwrap_or_default().to_owned());
+                let done = finished.starts.len();
+                report.half_way += usize::from(done > 0 && done < model.tasks.len());
+            }
+            Ok(Err(AppError::JobsInDoubt(jobs))) => {
+                validate_resume_in_doubt_stop(&story, reconciled, &in_flight, &jobs)?;
+            }
+            Ok(Err(e)) => return Err(format!("{story} failed: {e}")),
+            Ok(Ok(out)) => {
+                let final_ctx = extract_final_context(&out)?;
+                verify_plan_trace(
+                    &model,
+                    &initial_context_item(&plan_path),
+                    &trace,
+                    &read_durable_job_hints(&state_dir)?,
+                    Some(&final_ctx),
+                )
+                .map_err(|e| format!("{story}: {e}"))?;
+                verify_corrupt_bindings_rejected(
+                    seed,
+                    &state_dir,
+                    &resume_opts,
+                    model,
+                    world,
+                    &ports,
+                )?;
+                return Ok(report);
+            }
+        }
+    }
+    Err(format!("{story}: the session never completed"))
+}
 
-    let final_ctx = extract_final_context(&final_out)?;
-    let hints = read_durable_job_hints(&state_dir)?;
-    let mut combined = lines_1;
-    combined.extend(lines_2);
-    verify_plan_trace(
-        &model,
-        &initial_context_item(&plan_path),
-        &combined,
-        &hints,
-        Some(&final_ctx),
-    )?;
-    verify_corrupt_bindings_rejected(seed, &state_dir, &resume_opts, model, world, &ports)
+/// [`crash_and_resume_app`] for the seed window. The DST canary plants its defect at this call.
+fn run_app_crash_and_resume_seed(seed: u64) -> Result<(), String> {
+    crash_and_resume_app(seed).map(drop)
+}
+
+/// The seeds of the crash track crash at different events, in each part of a session.
+///
+/// Bound to `spec/features/app.feature` (`@APP-22`, `@APP-44`).
+#[test]
+fn app_crashes_come_at_many_points_of_a_session() {
+    let mut events = BTreeSet::new();
+    let mut sums = [0; 3];
+    for seed in 1..=12 {
+        let result = crash_and_resume_app(seed);
+        assert!(result.is_ok(), "{result:?}");
+        let report = result.unwrap_or_default();
+        for (sum, count) in
+            sums.iter_mut().zip([report.half_way, report.in_doubt, report.asked_again])
+        {
+            *sum += count;
+        }
+        events.extend(report.crashed_at);
+    }
+    for event in ["job_submitted", "job_running", "job_succeeded", "completed"] {
+        assert!(events.contains(event), "no crash at `{event}`: {events:?}");
+    }
+    assert!(sums.iter().all(|count| *count >= 3), "a case was not reached: {sums:?}");
 }
 
 /// In-process app execution track exercising outcome-1 re-ask/stop rules,
