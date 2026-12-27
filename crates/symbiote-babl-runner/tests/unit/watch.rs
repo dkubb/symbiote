@@ -3188,6 +3188,8 @@ mod collect_pass_artifacts_with_tag {
 mod execute_watch_with_ports {
     use core::fmt::Write as _;
 
+    use symbiote_babl::{HumanVerdict, RationaleText};
+    use symbiote_babl_runner::babl_f::{BablFDecideOptions, execute_babl_f_decide};
     use symbiote_babl_runner::watch::WatchReport;
 
     use super::*;
@@ -3476,5 +3478,40 @@ mod execute_watch_with_ports {
                 "the command starts in a directory that is not there"
             );
         }
+    }
+
+    /// `sym babl-f decide` and `sym babl-f propose` write into the log of `sym watch`.
+    ///
+    /// Known flaw: `T-BUG-WATCH-REFUSES-RULING-IN-LOG`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "the watch does not start after a ruling")]
+    fn watch_starts_again_after_a_ruling_on_one_of_its_signals() {
+        let dir = fresh_temp_dir("ruling");
+        let path = dir.join("signals.jsonl");
+        fs::write(&path, LOG).expect("a log");
+        let (records, _) = parse_and_replay_signal_log(LOG).expect("signals");
+        let mut runner = ScriptedWatchRunner::new(Arc::new(ManualClock::new()));
+        let ruled = execute_babl_f_decide(
+            &BablFDecideOptions {
+                repo_path: WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).expect("a path"),
+                signal_log: SignalLogPath::try_new(path.to_string_lossy().into_owned()).ok(),
+                target_event: records[0].event_id,
+                verdict: HumanVerdict::Rejected,
+                rationale: RationaleText::try_new("does not fail any more".to_owned())
+                    .expect("a text"),
+                preferences: None,
+                commit_oid: None,
+                supersedes_rule: None,
+                trade_off: None,
+                retirement_gate: None,
+                format: OutputFormat::Json,
+            },
+            &mut runner,
+        );
+        let log = fs::read_to_string(&path);
+        drop(fs::remove_dir_all(&dir));
+        assert!(ruled.is_ok(), "{ruled:?}");
+        let (ended, _) = run_over("after-ruling", &log.expect("a log"), &[]).expect("a run");
+        assert!(ended.is_ok(), "the watch does not start after a ruling: {ended:?}");
     }
 }
