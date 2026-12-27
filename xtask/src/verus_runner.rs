@@ -119,7 +119,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-plan",
-        min_verified: 204,
+        min_verified: 313,
         routing_min_verified: None,
     },
     VerusObligationFloor {
