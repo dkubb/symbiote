@@ -125,8 +125,6 @@ pub(super) const BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST: &[&str] = &[
     "crates/symbiote-atlas/tests/unit/routing.rs",
     "crates/symbiote-atlas/tests/unit/sdlc.rs",
     "crates/symbiote-atlas/tests/unit/sdlc_test_support.rs",
-    "crates/symbiote-context/tests/property/lib.rs",
-    "crates/symbiote-context/tests/unit/lib.rs",
     "crates/symbiote-event-log/tests/property/lib.rs",
     "crates/symbiote-event-log/tests/property/log.rs",
     "crates/symbiote-event-log/tests/unit/causal_index.rs",

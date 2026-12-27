@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use proptest::prelude::*;
 
-use super::{
+use symbiote_context::{
     BoundedSlices, BoundedStaticStr, Context, ContextError, ContextId, ContextItemBytes,
     ContextStore, ContextStoreError, EffectiveInput, MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES,
     MAX_CONTEXT_TOTAL_BYTES, check_slices_byte_limit, common_prefix_len,
@@ -719,7 +719,7 @@ mod context_store {
                 for _ in 0..clone_hops {
                     chained = chained.clone();
                 }
-                let expected = clone_hops < crate::MAX_STORE_LINEAGE_DEPTH;
+                let expected = clone_hops < 16usize;
                 prop_assert_eq!(chained.is_monotonic_extension_of(&w_left), expected);
             }
         }
