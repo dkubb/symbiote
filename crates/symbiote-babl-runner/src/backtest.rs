@@ -54,6 +54,9 @@ pub const BACKTEST_WORKTREE_PREFIX: &str = "symbiote-backtest-wt-";
 /// Prefix for isolated `CARGO_TARGET_DIR` directories created under `scratch_dir`.
 pub const BACKTEST_TARGET_PREFIX: &str = "symbiote-backtest-target-";
 
+/// Prefix for run-unique staged YAML rule directories created under `scratch_dir`.
+pub const BACKTEST_RULE_STAGE_PREFIX: &str = "symbiote-backtest-rule-";
+
 /// Default local repository path evaluated by `sym babl-f backtest` (`"."`).
 pub const DEFAULT_BACKTEST_REPO: &str = ".";
 
@@ -625,6 +628,229 @@ verin::verus! {
                 ==> spec_autofix_tool_fits_detector(kind, tool),
     {
     }
+
+    /// Closed two-state classification of whether a backtest candidate requires a
+    /// regular YAML rule file staged into the run's isolated scratch directory.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum CandidateRuleFileRequirement {
+        /// Inline or non-YAML-rule candidate (no run-local rule staging required).
+        InlineOrNonRuleFile,
+        /// `AstGrepRule` YAML rule file (`.yml`/`.yaml`) that must resolve to a regular
+        /// file relative to `--repo` and be staged into a run-unique scratch directory.
+        RequiredYamlRuleFile,
+    }
+
+    /// Closed three-state filesystem validation outcome for a candidate path resolved
+    /// strictly relative to `--repo`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum RuleFileTargetValidity {
+        /// Resolved path points to an existing regular file.
+        RegularFile,
+        /// Resolved path does not exist (including broken symlinks).
+        Missing,
+        /// Resolved path exists but is not a regular file (for example, a directory).
+        NotRegularFile,
+    }
+
+    /// Closed five-state upfront resolution decision for a candidate path against `--repo`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum RuleFileResolution {
+        /// Required YAML rule file is a regular file: read once and stage into scratch dir.
+        StageRequiredYamlFile,
+        /// Non-required candidate happens to point at a regular file: read bytes only.
+        ReadOptionalFile,
+        /// Inline or non-file candidate with no regular file on disk.
+        TreatAsInline,
+        /// Required YAML rule file does not exist (or is a broken symlink): fail closed.
+        RejectMissing,
+        /// Required YAML rule file exists but is not a regular file: fail closed.
+        RejectNotRegularFile,
+    }
+
+    /// Spec classification of whether `(kind, is_yaml_path)` requires a regular YAML rule file.
+    pub open spec fn spec_candidate_rule_file_requirement(
+        kind: CandidateDetectorKind,
+        is_yaml_path: bool,
+    ) -> CandidateRuleFileRequirement {
+        if kind == CandidateDetectorKind::AstGrepRule && is_yaml_path {
+            CandidateRuleFileRequirement::RequiredYamlRuleFile
+        } else {
+            CandidateRuleFileRequirement::InlineOrNonRuleFile
+        }
+    }
+
+    /// Classify whether `(kind, is_yaml_path)` requires a regular YAML rule file staged
+    /// into the run's isolated scratch directory.
+    #[must_use]
+    pub const fn candidate_rule_file_requirement(
+        kind: CandidateDetectorKind,
+        is_yaml_path: bool,
+    ) -> (out: CandidateRuleFileRequirement)
+        ensures
+            out == spec_candidate_rule_file_requirement(kind, is_yaml_path),
+            (out == CandidateRuleFileRequirement::RequiredYamlRuleFile)
+                <==> (kind == CandidateDetectorKind::AstGrepRule && is_yaml_path),
+    {
+        if matches!(kind, CandidateDetectorKind::AstGrepRule) && is_yaml_path {
+            CandidateRuleFileRequirement::RequiredYamlRuleFile
+        } else {
+            CandidateRuleFileRequirement::InlineOrNonRuleFile
+        }
+    }
+
+    /// Spec classification of filesystem metadata into [`RuleFileTargetValidity`].
+    pub open spec fn spec_classify_rule_file_target(
+        exists: bool,
+        is_regular_file: bool,
+    ) -> RuleFileTargetValidity {
+        if !exists {
+            RuleFileTargetValidity::Missing
+        } else if is_regular_file {
+            RuleFileTargetValidity::RegularFile
+        } else {
+            RuleFileTargetValidity::NotRegularFile
+        }
+    }
+
+    /// Classify filesystem metadata probes `(exists, is_regular_file)` into
+    /// [`RuleFileTargetValidity`].
+    #[must_use]
+    pub const fn classify_rule_file_target(
+        exists: bool,
+        is_regular_file: bool,
+    ) -> (out: RuleFileTargetValidity)
+        ensures
+            out == spec_classify_rule_file_target(exists, is_regular_file),
+            (out == RuleFileTargetValidity::RegularFile) <==> (exists && is_regular_file),
+            (out == RuleFileTargetValidity::Missing) <==> !exists,
+            (out == RuleFileTargetValidity::NotRegularFile) <==> (exists && !is_regular_file),
+    {
+        if !exists {
+            RuleFileTargetValidity::Missing
+        } else if is_regular_file {
+            RuleFileTargetValidity::RegularFile
+        } else {
+            RuleFileTargetValidity::NotRegularFile
+        }
+    }
+
+    /// Spec decision combining [`CandidateRuleFileRequirement`] and
+    /// [`RuleFileTargetValidity`] into a closed [`RuleFileResolution`].
+    pub open spec fn spec_decide_rule_file_resolution(
+        req: CandidateRuleFileRequirement,
+        validity: RuleFileTargetValidity,
+    ) -> RuleFileResolution {
+        match (req, validity) {
+            (
+                CandidateRuleFileRequirement::RequiredYamlRuleFile,
+                RuleFileTargetValidity::RegularFile,
+            ) => RuleFileResolution::StageRequiredYamlFile,
+            (
+                CandidateRuleFileRequirement::RequiredYamlRuleFile,
+                RuleFileTargetValidity::Missing,
+            ) => RuleFileResolution::RejectMissing,
+            (
+                CandidateRuleFileRequirement::RequiredYamlRuleFile,
+                RuleFileTargetValidity::NotRegularFile,
+            ) => RuleFileResolution::RejectNotRegularFile,
+            (
+                CandidateRuleFileRequirement::InlineOrNonRuleFile,
+                RuleFileTargetValidity::RegularFile,
+            ) => RuleFileResolution::ReadOptionalFile,
+            (
+                CandidateRuleFileRequirement::InlineOrNonRuleFile,
+                RuleFileTargetValidity::Missing | RuleFileTargetValidity::NotRegularFile,
+            ) => RuleFileResolution::TreatAsInline,
+        }
+    }
+
+    /// Decide the upfront fail-closed [`RuleFileResolution`] from `req` and `validity`.
+    #[must_use]
+    pub const fn decide_rule_file_resolution(
+        req: CandidateRuleFileRequirement,
+        validity: RuleFileTargetValidity,
+    ) -> (out: RuleFileResolution)
+        ensures
+            out == spec_decide_rule_file_resolution(req, validity),
+            (out == RuleFileResolution::StageRequiredYamlFile)
+                <==> (req == CandidateRuleFileRequirement::RequiredYamlRuleFile
+                    && validity == RuleFileTargetValidity::RegularFile),
+            (out == RuleFileResolution::ReadOptionalFile)
+                <==> (req == CandidateRuleFileRequirement::InlineOrNonRuleFile
+                    && validity == RuleFileTargetValidity::RegularFile),
+            (out == RuleFileResolution::TreatAsInline)
+                <==> (req == CandidateRuleFileRequirement::InlineOrNonRuleFile
+                    && validity != RuleFileTargetValidity::RegularFile),
+            (out == RuleFileResolution::RejectMissing)
+                <==> (req == CandidateRuleFileRequirement::RequiredYamlRuleFile
+                    && validity == RuleFileTargetValidity::Missing),
+            (out == RuleFileResolution::RejectNotRegularFile)
+                <==> (req == CandidateRuleFileRequirement::RequiredYamlRuleFile
+                    && validity == RuleFileTargetValidity::NotRegularFile),
+    {
+        match (req, validity) {
+            (
+                CandidateRuleFileRequirement::RequiredYamlRuleFile,
+                RuleFileTargetValidity::RegularFile,
+            ) => RuleFileResolution::StageRequiredYamlFile,
+            (
+                CandidateRuleFileRequirement::RequiredYamlRuleFile,
+                RuleFileTargetValidity::Missing,
+            ) => RuleFileResolution::RejectMissing,
+            (
+                CandidateRuleFileRequirement::RequiredYamlRuleFile,
+                RuleFileTargetValidity::NotRegularFile,
+            ) => RuleFileResolution::RejectNotRegularFile,
+            (
+                CandidateRuleFileRequirement::InlineOrNonRuleFile,
+                RuleFileTargetValidity::RegularFile,
+            ) => RuleFileResolution::ReadOptionalFile,
+            (
+                CandidateRuleFileRequirement::InlineOrNonRuleFile,
+                RuleFileTargetValidity::Missing | RuleFileTargetValidity::NotRegularFile,
+            ) => RuleFileResolution::TreatAsInline,
+        }
+    }
+
+    /// Formal proof that a required YAML rule file whose target is missing or not a regular
+    /// file is always rejected and never staged or treated as inline.
+    pub(crate) proof fn lemma_required_yaml_rule_rejects_missing_or_non_file(
+        validity: RuleFileTargetValidity,
+    )
+        requires
+            validity != RuleFileTargetValidity::RegularFile,
+        ensures
+            spec_decide_rule_file_resolution(
+                CandidateRuleFileRequirement::RequiredYamlRuleFile,
+                validity,
+            ) == RuleFileResolution::RejectMissing
+                || spec_decide_rule_file_resolution(
+                    CandidateRuleFileRequirement::RequiredYamlRuleFile,
+                    validity,
+                ) == RuleFileResolution::RejectNotRegularFile,
+    {
+    }
+
+    /// Formal proof that non-`AstGrepRule` detectors never require YAML rule staging or
+    /// fail closed as missing/non-regular rule files.
+    pub(crate) proof fn lemma_non_ast_grep_never_stages_or_rejects_rule_file(
+        kind: CandidateDetectorKind,
+        is_yaml_path: bool,
+        validity: RuleFileTargetValidity,
+    )
+        requires
+            kind != CandidateDetectorKind::AstGrepRule,
+        ensures
+            spec_decide_rule_file_resolution(
+                spec_candidate_rule_file_requirement(kind, is_yaml_path),
+                validity,
+            ) == RuleFileResolution::ReadOptionalFile
+                || spec_decide_rule_file_resolution(
+                    spec_candidate_rule_file_requirement(kind, is_yaml_path),
+                    validity,
+                ) == RuleFileResolution::TreatAsInline,
+    {
+    }
 }
 
 /// Closed four-state classification comparing a ratified [`RuleId`] in the signal
@@ -1111,33 +1337,136 @@ pub fn candidate_short_digest_hex(
     hex[..BACKTEST_SHORT_DIGEST_HEX_LEN].to_owned()
 }
 
-/// Read on-disk rule-file content bytes for candidate identity hashing.
+/// Validated candidate source content resolved once strictly against `--repo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedCandidateContent {
+    /// Required `AstGrepRule` YAML rule file verified as a regular file, with exact bytes
+    /// captured once for rule-ID hashing, run-local staging, autofix validation, and footprint.
+    RequiredRuleFile(Vec<u8>),
+    /// Optional regular-file bytes for a non-YAML or non-`AstGrepRule` candidate.
+    OptionalFile(Vec<u8>),
+    /// Inline specification with no backing regular file on disk.
+    Inline,
+}
+
+impl ResolvedCandidateContent {
+    /// Return the captured bytes when backed by a regular file on disk.
+    #[must_use]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::RequiredRuleFile(bytes) | Self::OptionalFile(bytes) => Some(bytes.as_slice()),
+            Self::Inline => None,
+        }
+    }
+
+    /// Return the captured bytes strictly when this candidate requires run-local
+    /// rule-file staging (`AstGrepRule` YAML rule file).
+    #[must_use]
+    pub fn required_rule_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::RequiredRuleFile(bytes) => Some(bytes.as_slice()),
+            Self::OptionalFile(_) | Self::Inline => None,
+        }
+    }
+
+    /// Consume `self` and return the captured file bytes, if any.
+    #[must_use]
+    pub fn into_bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Self::RequiredRuleFile(bytes) | Self::OptionalFile(bytes) => Some(bytes),
+            Self::Inline => None,
+        }
+    }
+}
+
+/// Run-unique staged copy of a required YAML rule file inside `scratch_dir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedRuleFile {
+    /// Run-unique directory holding the staged rule file (removed unconditionally on exit).
+    pub stage_dir: PathBuf,
+    /// Absolute path to the staged YAML rule file inside `stage_dir`.
+    pub rule_path: PathBuf,
+    /// Validated [`CandidateSpec`] wrapping `rule_path` for `ast-grep scan --rule`.
+    pub rule_spec: CandidateSpec,
+}
+
+/// Resolve and read candidate content once strictly against `repo_path`.
 ///
-/// Resolves `candidate` against `repo_path` (`Path::join` preserves absolute paths).
+/// Relative paths resolve strictly against `repo_path` (`Path::join` preserves
+/// absolute paths without ever falling back to the process working directory).
 /// When `kind` is [`CandidateDetectorKind::AstGrepRule`] and `candidate` names a YAML
-/// rule file (`.yml` or `.yaml`), fails closed if the file is missing or unreadable.
-/// When `candidate` names any existing regular file, reads its bytes; otherwise
-/// returns `Ok(None)` for inline candidate specifications.
+/// rule file (`.yml` or `.yaml`), fails closed with [`RunnerError::InvalidConfig`]
+/// before any worktree or branch is created if the resolved path does not exist
+/// (including broken symlinks) or is not a regular file (for example, a directory).
 ///
 /// # Errors
 ///
-/// Returns [`RunnerError::Io`] when a required YAML rule file or an existing rule
-/// file cannot be read.
+/// Returns [`RunnerError::InvalidConfig`] when a required YAML rule file is missing
+/// or not a regular file, or [`RunnerError::Io`] if reading an existing regular file fails.
+pub fn resolve_candidate_content(
+    repo_path: &WatchRepoPath,
+    kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+) -> Result<ResolvedCandidateContent, RunnerError> {
+    let candidate_path = Path::new(repo_path.as_str()).join(candidate.as_str());
+    let req = candidate_rule_file_requirement(kind, is_yaml_rule_path(candidate.as_str()));
+    let validity = match fs::metadata(&candidate_path) {
+        Ok(meta) => classify_rule_file_target(true, meta.is_file()),
+        Err(_) => classify_rule_file_target(false, false),
+    };
+    let resolution = decide_rule_file_resolution(req, validity);
+    match resolution {
+        RuleFileResolution::RejectMissing => Err(backtest_err(
+            "candidate",
+            format!(
+                "ast-grep rule file `{}` does not exist at `{}`",
+                candidate.as_str(),
+                candidate_path.display(),
+            ),
+        )),
+        RuleFileResolution::RejectNotRegularFile => Err(backtest_err(
+            "candidate",
+            format!(
+                "ast-grep rule file `{}` at `{}` is not a regular file",
+                candidate.as_str(),
+                candidate_path.display(),
+            ),
+        )),
+        RuleFileResolution::TreatAsInline => Ok(ResolvedCandidateContent::Inline),
+        RuleFileResolution::StageRequiredYamlFile | RuleFileResolution::ReadOptionalFile => {
+            let bytes = fs::read(&candidate_path).map_err(|err| RunnerError::Io {
+                operation: "read candidate rule file",
+                detail: err.to_string(),
+            })?;
+            Ok(if matches!(resolution, RuleFileResolution::StageRequiredYamlFile) {
+                ResolvedCandidateContent::RequiredRuleFile(bytes)
+            } else {
+                ResolvedCandidateContent::OptionalFile(bytes)
+            })
+        }
+    }
+}
+
+/// Read on-disk rule-file content bytes for candidate identity hashing.
+///
+/// Resolves `candidate` strictly against `repo_path` (`Path::join` preserves
+/// absolute paths without ever falling back to the process working directory).
+/// When `kind` is [`CandidateDetectorKind::AstGrepRule`] and `candidate` names a YAML
+/// rule file (`.yml` or `.yaml`), fails closed with [`RunnerError::InvalidConfig`]
+/// if the path is missing or is not a regular file. When `candidate` names any
+/// existing regular file, reads its bytes; otherwise returns `Ok(None)`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when a required YAML rule file is missing
+/// or not a regular file, or [`RunnerError::Io`] when an existing regular file
+/// cannot be read.
 pub fn read_candidate_rule_file_bytes(
     repo_path: &WatchRepoPath,
     kind: CandidateDetectorKind,
     candidate: &CandidateSpec,
 ) -> Result<Option<Vec<u8>>, RunnerError> {
-    let candidate_path = Path::new(repo_path.as_str()).join(candidate.as_str());
-    let requires_file =
-        kind == CandidateDetectorKind::AstGrepRule && is_yaml_rule_path(candidate.as_str());
-    if requires_file || candidate_path.is_file() {
-        return fs::read(&candidate_path).map(Some).map_err(|err| RunnerError::Io {
-            operation: "read candidate rule file",
-            detail: err.to_string(),
-        });
-    }
-    Ok(None)
+    resolve_candidate_content(repo_path, kind, candidate).map(ResolvedCandidateContent::into_bytes)
 }
 
 /// Derive a deterministic default [`RuleId`] from `prefix`, `kind`, `candidate`,
@@ -1313,25 +1642,33 @@ pub fn verify_ratified_rule_candidate(
     }
 }
 
+/// Measure `(spec_lines, spec_bytes)` from pre-read rule-file bytes when present
+/// and valid UTF-8, falling back to the inline `candidate` specification otherwise.
+#[must_use]
+pub fn measure_candidate_spec_footprint_from_bytes(
+    candidate: &CandidateSpec,
+    rule_file_bytes: Option<&[u8]>,
+) -> (usize, usize) {
+    if let Some(bytes) = rule_file_bytes
+        && let Ok(content) = core::str::from_utf8(bytes)
+    {
+        return (content.lines().count().max(1), content.len());
+    }
+    (candidate.as_str().lines().count().max(1), candidate.as_str().len())
+}
+
 /// Measure `(spec_lines, spec_bytes)` of a candidate detector spec file or inline spec.
+///
+/// Resolves relative paths strictly against `repo_path` (`Path::join` preserves
+/// absolute paths without ever falling back to the process working directory).
 #[must_use]
 pub fn measure_candidate_spec_footprint(
     repo_path: &WatchRepoPath,
     candidate: &CandidateSpec,
 ) -> (usize, usize) {
-    let direct = Path::new(candidate.as_str());
-    let candidate_path = if direct.is_file() {
-        Some(direct.to_path_buf())
-    } else {
-        let joined = Path::new(repo_path.as_str()).join(candidate.as_str());
-        joined.is_file().then_some(joined)
-    };
-    if let Some(path) = candidate_path
-        && let Ok(content) = fs::read_to_string(path)
-    {
-        return (content.lines().count().max(1), content.len());
-    }
-    (candidate.as_str().lines().count().max(1), candidate.as_str().len())
+    let candidate_path = Path::new(repo_path.as_str()).join(candidate.as_str());
+    let file_bytes = if candidate_path.is_file() { fs::read(&candidate_path).ok() } else { None };
+    measure_candidate_spec_footprint_from_bytes(candidate, file_bytes.as_deref())
 }
 
 /// Construct a validated [`MaintenanceFootprint`] from measured backtest metrics.
@@ -1955,8 +2292,79 @@ pub fn prepare_isolated_target_dir(
     Ok((target_path, target_dir))
 }
 
+/// Stage `rule_bytes` into a run-unique directory under `scratch_dir` using
+/// injectable directory-creation and file-write operations.
+///
+/// Validates the staged path against [`CandidateSpec`] before touching the
+/// filesystem, requires exclusive directory creation so concurrent backtests
+/// never collide, and removes the newly created directory if writing fails.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when the staged path violates
+/// [`CandidateSpec`] bounds, or [`RunnerError::Io`] on directory creation or
+/// file write failure.
+pub fn prepare_staged_rule_file_with_io(
+    scratch_dir: &Path,
+    fix_commit: &GitOid,
+    temp_id: &dyn TempIdPort,
+    rule_bytes: &[u8],
+    create_dir_fn: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+    write_fn: &mut dyn FnMut(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<StagedRuleFile, RunnerError> {
+    let abs_scratch = crate::watch::resolve_absolute_scratch_dir(scratch_dir)?;
+    let short_oid = &fix_commit.as_str()[..12];
+    let stage_suffix = format!("{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
+    let stage_dir =
+        Path::new(abs_scratch.as_str()).join(format!("{BACKTEST_RULE_STAGE_PREFIX}{stage_suffix}"));
+    let rule_path = stage_dir.join("rule.yml");
+    let rule_spec = CandidateSpec::try_new(rule_path.to_string_lossy().into_owned())
+        .map_err(|err| backtest_err("candidate", err.to_string()))?;
+    create_dir_fn(&stage_dir).map_err(|err| RunnerError::Io {
+        operation: "create staged rule directory",
+        detail: err.to_string(),
+    })?;
+    if let Err(err) = write_fn(&rule_path, rule_bytes) {
+        drop(fs::remove_dir_all(&stage_dir));
+        return Err(RunnerError::Io {
+            operation: "write staged rule file",
+            detail: err.to_string(),
+        });
+    }
+    Ok(StagedRuleFile { stage_dir, rule_path, rule_spec })
+}
+
+/// Allocate a run-unique directory under `scratch_dir` and write the exact
+/// candidate rule bytes into it so old-commit and draft worktrees always execute
+/// the exact candidate rule file without colliding across concurrent runs.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when the staged path violates
+/// [`CandidateSpec`] bounds, or [`RunnerError::Io`] if exclusive directory
+/// creation or file writing fails.
+pub fn prepare_staged_rule_file(
+    scratch_dir: &Path,
+    fix_commit: &GitOid,
+    temp_id: &dyn TempIdPort,
+    rule_bytes: &[u8],
+) -> Result<StagedRuleFile, RunnerError> {
+    prepare_staged_rule_file_with_io(
+        scratch_dir,
+        fix_commit,
+        temp_id,
+        rule_bytes,
+        &mut |path| fs::create_dir(path),
+        &mut |path, bytes| fs::write(path, bytes),
+    )
+}
+
 /// Pin a temporary detached worktree at `commit_oid`, run the candidate detector,
 /// and remove the scratch worktree unconditionally.
+///
+/// Direct callers evaluating an `AstGrepRule` YAML rule file should pass the
+/// pre-staged [`StagedRuleFile::rule_spec`] returned by [`prepare_staged_rule_file`]
+/// so `ast-grep` executes the repository's candidate rule file inside old commits.
 ///
 /// # Errors
 ///
@@ -2405,49 +2813,24 @@ fn commit_and_create_draft_branch(
     )?);
     Ok(branch_name.to_owned())
 }
-
-/// Execute sandboxed draft-branch autofix burn-down in an isolated detached worktree.
-///
-/// Fails closed before starting autofix if `branch_name` is protected/invalid or already
-/// exists, creates the draft branch only after commit succeeds (without `-f`, so a
-/// pre-existing branch is never deleted or moved), leaves no branch behind when autofix
-/// changes zero files or any step fails, and always removes the detached scratch worktree.
-///
-/// # Errors
-///
-/// Returns [`RunnerError`] if `branch_name` is unsafe or already exists, branch
-/// availability cannot be verified, worktree creation fails, autofix execution fails, or
-/// status, staging, commit, or branch creation fails.
 #[expect(
     clippy::too_many_arguments,
     reason = "single internal helper pairing detached draft worktree creation, autofix execution, post-commit branch creation, and unconditional cleanup"
 )]
-pub fn execute_draft_branch_burndown(
+fn execute_draft_branch_burndown_with_staged_rule(
     runner: &mut dyn ProcessRunner,
     clock: &dyn ClockPort,
     temp_id: &dyn TempIdPort,
     programs: &BacktestPrograms,
     opts: &BablFBacktestOptions,
     rule_id: &RuleId,
+    tool: AutofixToolKind,
+    effective_candidate: &CandidateSpec,
     scratch_dir: &Path,
     target_dir: &WorkingDir,
     branch_name: &str,
     cleaned_worktrees: &mut u32,
 ) -> Result<BurndownReport, RunnerError> {
-    if !classify_draft_branch_name(branch_name).is_safe_draft() {
-        return Err(backtest_err(
-            "draft_branch",
-            format!("draft branch `{branch_name}` is protected or invalid"),
-        ));
-    }
-    let rule_file_bytes =
-        read_candidate_rule_file_bytes(&opts.repo_path, opts.detector_kind, &opts.candidate)?;
-    let tool = resolve_draft_autofix_tool(
-        opts.detector_kind,
-        &opts.candidate,
-        opts.autofix_tool,
-        rule_file_bytes.as_deref(),
-    )?;
     let short_oid = &opts.fix_commit.as_str()[..12];
     let suffix = format!("draft-{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
     let wt_path = scratch_dir.join(format!("{BACKTEST_WORKTREE_PREFIX}{suffix}"));
@@ -2476,7 +2859,7 @@ pub fn execute_draft_branch_burndown(
 
     let wt_repo = parse_backtest_repo_path(wt_dir.as_str().to_owned());
     let work_res = wt_repo.and_then(|draft_repo| {
-        let fix_spec = autofix_command_spec(tool, &opts.candidate, wt_dir, programs);
+        let fix_spec = autofix_command_spec(tool, effective_candidate, wt_dir, programs);
         let (fix_out, _) =
             run_with_isolated_target(runner, clock, &fix_spec, target_dir, opts.timeout_secs)?;
         if !fix_out.exit.is_success() {
@@ -2526,11 +2909,82 @@ pub fn execute_draft_branch_burndown(
     })
 }
 
+/// Execute sandboxed draft-branch autofix burn-down in an isolated detached worktree.
+///
+/// Fails closed before starting autofix if `branch_name` is protected/invalid or already
+/// exists, stages any required `AstGrepRule` YAML rule file into a run-unique directory
+/// under `scratch_dir`, creates the draft branch only after commit succeeds (without `-f`,
+/// so a pre-existing branch is never deleted or moved), leaves no branch behind when
+/// autofix changes zero files or any step fails, and always removes the detached scratch
+/// worktree and any staged rule directory.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if `branch_name` is unsafe or already exists, rule-file
+/// resolution or staging fails, branch availability cannot be verified, worktree creation
+/// fails, autofix execution fails, or status, staging, commit, or branch creation fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal helper pairing detached draft worktree creation, autofix execution, post-commit branch creation, and unconditional cleanup"
+)]
+pub fn execute_draft_branch_burndown(
+    runner: &mut dyn ProcessRunner,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
+    programs: &BacktestPrograms,
+    opts: &BablFBacktestOptions,
+    rule_id: &RuleId,
+    scratch_dir: &Path,
+    target_dir: &WorkingDir,
+    branch_name: &str,
+    cleaned_worktrees: &mut u32,
+) -> Result<BurndownReport, RunnerError> {
+    if !classify_draft_branch_name(branch_name).is_safe_draft() {
+        return Err(backtest_err(
+            "draft_branch",
+            format!("draft branch `{branch_name}` is protected or invalid"),
+        ));
+    }
+    let resolved = resolve_candidate_content(&opts.repo_path, opts.detector_kind, &opts.candidate)?;
+    let tool = resolve_draft_autofix_tool(
+        opts.detector_kind,
+        &opts.candidate,
+        opts.autofix_tool,
+        resolved.as_bytes(),
+    )?;
+    let staged_rule = match resolved.required_rule_bytes() {
+        Some(bytes) => {
+            Some(prepare_staged_rule_file(scratch_dir, &opts.fix_commit, temp_id, bytes)?)
+        }
+        None => None,
+    };
+    let effective_candidate =
+        staged_rule.as_ref().map_or(&opts.candidate, |staged| &staged.rule_spec);
+    let res = execute_draft_branch_burndown_with_staged_rule(
+        runner,
+        clock,
+        temp_id,
+        programs,
+        opts,
+        rule_id,
+        tool,
+        effective_candidate,
+        scratch_dir,
+        target_dir,
+        branch_name,
+        cleaned_worktrees,
+    );
+    if let Some(staged) = &staged_rule {
+        drop(fs::remove_dir_all(&staged.stage_dir));
+    }
+    res
+}
+
 #[derive(Clone)]
 enum VerifiedBurndownPlan<'a> {
     Disabled,
     QueuePlanTask { plan_file: PlanPath, candidate_check: RatifiedCandidateCheck },
-    DraftBranch { branch: &'a str, candidate_check: RatifiedCandidateCheck },
+    DraftBranch { branch: &'a str, tool: AutofixToolKind, candidate_check: RatifiedCandidateCheck },
 }
 
 struct EvaluatedBacktest {
@@ -2575,6 +3029,8 @@ pub fn build_backtest_event_from_summary(
 )]
 fn run_pre_and_post_backtest(
     opts: &BablFBacktestOptions,
+    effective_candidate: &CandidateSpec,
+    rule_file_bytes: Option<&[u8]>,
     rule_id: &RuleId,
     candidate_digest: &str,
     parent_commit: &GitOid,
@@ -2597,7 +3053,7 @@ fn run_pre_and_post_backtest(
         "pre",
         parent_commit,
         opts.detector_kind,
-        &opts.candidate,
+        effective_candidate,
         opts.timeout_secs,
         cleaned_worktrees,
     )?;
@@ -2622,7 +3078,7 @@ fn run_pre_and_post_backtest(
         "post",
         &opts.fix_commit,
         opts.detector_kind,
-        &opts.candidate,
+        effective_candidate,
         opts.timeout_secs,
         cleaned_worktrees,
     )?;
@@ -2642,7 +3098,7 @@ fn run_pre_and_post_backtest(
     let post_fix_false_positives = eval.post_fix_false_positives;
     let verdict = eval.verdict;
     let (spec_lines, spec_bytes) =
-        measure_candidate_spec_footprint(&opts.repo_path, &opts.candidate);
+        measure_candidate_spec_footprint_from_bytes(&opts.candidate, rule_file_bytes);
     let footprint =
         build_maintenance_footprint(spec_lines, spec_bytes, pre_ms, post_ms, opts.detector_kind)?;
 
@@ -2770,13 +3226,13 @@ fn resolve_burndown_plan<'a>(
                 &opts.candidate,
                 rule_file_bytes,
             )?;
-            let _tool = resolve_draft_autofix_tool(
+            let tool = resolve_draft_autofix_tool(
                 opts.detector_kind,
                 &opts.candidate,
                 opts.autofix_tool,
                 rule_file_bytes,
             )?;
-            Ok(VerifiedBurndownPlan::DraftBranch { branch, candidate_check })
+            Ok(VerifiedBurndownPlan::DraftBranch { branch, tool, candidate_check })
         }
         (_, BurndownGateStatus::UnratifiedRule, _)
             if rule_id == derived_rule_id
@@ -2816,6 +3272,7 @@ fn execute_verified_burndown(
     temp_id: &dyn TempIdPort,
     programs: &BacktestPrograms,
     opts: &BablFBacktestOptions,
+    effective_candidate: &CandidateSpec,
     rule_id: &RuleId,
     scratch_dir: &Path,
     target_dir: &WorkingDir,
@@ -2838,14 +3295,16 @@ fn execute_verified_burndown(
             report.candidate_check = Some(candidate_check);
             Ok(report)
         }
-        VerifiedBurndownPlan::DraftBranch { branch, candidate_check } => {
-            let mut report = execute_draft_branch_burndown(
+        VerifiedBurndownPlan::DraftBranch { branch, tool, candidate_check } => {
+            let mut report = execute_draft_branch_burndown_with_staged_rule(
                 runner,
                 clock,
                 temp_id,
                 programs,
                 opts,
                 rule_id,
+                tool,
+                effective_candidate,
                 scratch_dir,
                 target_dir,
                 branch,
@@ -2857,12 +3316,36 @@ fn execute_verified_burndown(
     }
 }
 
+fn stage_required_rule_file(
+    resolved_content: &ResolvedCandidateContent,
+    scratch_dir: &Path,
+    fix_commit: &GitOid,
+    temp_id: &dyn TempIdPort,
+) -> Result<Option<StagedRuleFile>, RunnerError> {
+    match resolved_content.required_rule_bytes() {
+        Some(bytes) => prepare_staged_rule_file(scratch_dir, fix_commit, temp_id, bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn resolve_backtest_signal_log(
+    opts: &BablFBacktestOptions,
+    runner: &mut dyn ProcessRunner,
+) -> Result<(Option<CommonGitDir>, SignalLogPath), RunnerError> {
+    if let Some(explicit) = &opts.signal_log {
+        return Ok((None, explicit.clone()));
+    }
+    let common = resolve_common_git_dir(runner, &opts.repo_path, opts.timeout_secs)?;
+    let log = common.default_signal_log_path()?;
+    Ok((Some(common), log))
+}
+
 /// Execute `sym babl-f backtest` with explicitly injected executable names.
 ///
 /// # Errors
 ///
-/// Returns [`RunnerError`] if program resolution, worktree evaluation, signal
-/// persistence, or burn-down gating fails.
+/// Returns [`RunnerError`] if program resolution, candidate rule-file resolution
+/// or staging, worktree evaluation, signal persistence, or burn-down gating fails.
 pub fn execute_babl_f_backtest_with_programs(
     opts: &BablFBacktestOptions,
     runner: &mut dyn ProcessRunner,
@@ -2871,35 +3354,23 @@ pub fn execute_babl_f_backtest_with_programs(
     bins: BacktestRuntimeBins<'_>,
 ) -> Result<BablFBacktestOutput, RunnerError> {
     let programs = BacktestPrograms::try_new(bins)?;
-    let (common_git_dir, signal_log) = if let Some(explicit) = &opts.signal_log {
-        (None, explicit.clone())
-    } else {
-        let common = resolve_common_git_dir(runner, &opts.repo_path, opts.timeout_secs)?;
-        let log = common.default_signal_log_path()?;
-        (Some(common), log)
-    };
+    let resolved_content =
+        resolve_candidate_content(&opts.repo_path, opts.detector_kind, &opts.candidate)?;
+    let rule_file_bytes = resolved_content.as_bytes();
+    let (common_git_dir, signal_log) = resolve_backtest_signal_log(opts, runner)?;
     let (preflight_log, _) = load_or_empty_signal_log(&signal_log)?;
-    let rule_file_bytes =
-        read_candidate_rule_file_bytes(&opts.repo_path, opts.detector_kind, &opts.candidate)?;
     let candidate_digest =
-        candidate_short_digest_hex(opts.detector_kind, &opts.candidate, rule_file_bytes.as_deref());
+        candidate_short_digest_hex(opts.detector_kind, &opts.candidate, rule_file_bytes);
     let derived_rule_id = derive_default_rule_id_with_content(
         bins.rule_prefix,
         opts.detector_kind,
         &opts.candidate,
-        rule_file_bytes.as_deref(),
+        rule_file_bytes,
     )?;
     let rule_id = opts.rule_id.clone().unwrap_or_else(|| derived_rule_id.clone());
 
     let resolve_plan = |log: &SignalLog, rid: &RuleId| {
-        resolve_burndown_plan(
-            log,
-            bins.rule_prefix,
-            rid,
-            &derived_rule_id,
-            rule_file_bytes.as_deref(),
-            opts,
-        )
+        resolve_burndown_plan(log, bins.rule_prefix, rid, &derived_rule_id, rule_file_bytes, opts)
     };
     let _preflight_burndown = resolve_plan(&preflight_log, &rule_id)?;
 
@@ -2909,10 +3380,19 @@ pub fn execute_babl_f_backtest_with_programs(
     let (target_path, target_dir) =
         prepare_isolated_target_dir(&scratch_dir, &opts.fix_commit, temp_id)?;
 
+    let mut staged_rule_dir: Option<PathBuf> = None;
     let mut cleaned_worktrees = 0u32;
     let eval_res = (|| {
+        let staged_rule =
+            stage_required_rule_file(&resolved_content, &scratch_dir, &opts.fix_commit, temp_id)?;
+        staged_rule_dir = staged_rule.as_ref().map(|staged| staged.stage_dir.clone());
+        let effective_candidate =
+            staged_rule.as_ref().map_or(&opts.candidate, |staged| &staged.rule_spec);
+
         let eval = run_pre_and_post_backtest(
             opts,
+            effective_candidate,
+            rule_file_bytes,
             &rule_id,
             &candidate_digest,
             &parent_commit,
@@ -2940,6 +3420,7 @@ pub fn execute_babl_f_backtest_with_programs(
             temp_id,
             &programs,
             opts,
+            effective_candidate,
             &rule_id,
             &scratch_dir,
             &target_dir,
@@ -2967,6 +3448,9 @@ pub fn execute_babl_f_backtest_with_programs(
         })
     })();
 
+    if let Some(stage_dir) = &staged_rule_dir {
+        drop(fs::remove_dir_all(stage_dir));
+    }
     drop(fs::remove_dir_all(&target_path));
     eval_res
 }

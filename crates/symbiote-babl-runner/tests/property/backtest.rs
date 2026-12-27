@@ -26,29 +26,33 @@ use symbiote_runtime::{
 
 use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
 use symbiote_babl_runner::backtest::{
-    BACKTEST_INLINE_PATTERN_RULE_ID, BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_SCRATCH_ROOT_DIR_NAME,
-    BACKTEST_SHORT_DIGEST_HEX_LEN, BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN,
-    BablFBacktestOptions, BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins,
-    BurndownReport, ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE,
-    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchCommitAction, DraftBranchName,
-    DraftBranchRefAvailability, QueuePlanTaskDisposition, RatifiedCandidateCheck,
+    BACKTEST_INLINE_PATTERN_RULE_ID, BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_RULE_STAGE_PREFIX,
+    BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_SHORT_DIGEST_HEX_LEN, BACKTEST_TARGET_PREFIX,
+    BURNDOWN_TASK_ID_SLUG_MAX_LEN, BablFBacktestOptions, BacktestEvaluation, BacktestPrograms,
+    BacktestRuntimeBins, BurndownReport, CandidateRuleFileRequirement, ClassifiedDetectorRun,
+    DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome,
+    DraftBranchCommitAction, DraftBranchName, DraftBranchRefAvailability, QueuePlanTaskDisposition,
+    RatifiedCandidateCheck, ResolvedCandidateContent, RuleFileResolution, RuleFileTargetValidity,
     admit_and_encode_backtest_event, ast_grep_rule_yaml_has_fix, autofix_command_spec,
     autofix_tool_fits_detector, build_ast_grep_inline_pattern_rule,
-    build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
-    clamp_finding_count, classify_detector_outcome, classify_detector_run,
-    classify_draft_branch_ref_check, classify_queue_plan_task_outcome, dag_chart_add_command_spec,
+    build_backtest_event_from_summary, build_maintenance_footprint,
+    candidate_rule_file_requirement, candidate_short_digest_hex, clamp_finding_count,
+    classify_detector_outcome, classify_detector_run, classify_draft_branch_ref_check,
+    classify_queue_plan_task_outcome, classify_rule_file_target, dag_chart_add_command_spec,
     dag_chart_show_command_spec, decide_backtest_evaluation, decide_draft_branch_commit,
-    default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_content,
-    derive_default_rule_id_with_prefix, detector_command_spec,
+    decide_rule_file_resolution, default_autofix_tool_for, derive_burndown_task_id,
+    derive_default_rule_id_with_content, derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
     execute_babl_f_backtest_with_programs, execute_draft_branch_burndown,
     existing_burndown_task_matches_json, format_burndown_task_description,
     format_burndown_task_title, is_dag_chart_duplicate_task_stderr,
-    measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
-    parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
-    parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
-    prepare_isolated_target_dir, read_candidate_rule_file_bytes, resolve_autofix_tool,
-    resolve_backtest_plan_file, resolve_draft_autofix_tool, verify_ratified_rule_candidate,
+    measure_candidate_spec_footprint, measure_candidate_spec_footprint_from_bytes,
+    parse_autofix_tool_kind_arg, parse_backtest_repo_path, parse_backtest_rule_id,
+    parse_backtest_summary, parse_backtest_working_dir, parse_burndown_mode_arg,
+    parse_candidate_detector_kind_arg, parse_porcelain_changed_files, prepare_isolated_target_dir,
+    prepare_staged_rule_file, prepare_staged_rule_file_with_io, read_candidate_rule_file_bytes,
+    resolve_autofix_tool, resolve_backtest_plan_file, resolve_candidate_content,
+    resolve_draft_autofix_tool, verify_ratified_rule_candidate,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
@@ -2009,6 +2013,85 @@ mod execute_babl_f_backtest_with_programs {
                         .is_err()
                     );
                     prop_assert!(!dir.join("dnr.jsonl").exists());
+
+                    // Staged AstGrepRule YAML execution, cleanup, and collision refusal.
+                    let rule_bytes = "id: unwrap\nlanguage: rust\nseverity: error\nrule:\n  pattern: $X.unwrap()\nfix: $X.unwrap_or_default()\n";
+                    drop(fs::write(repo_dir.join("rule.yml"), rule_bytes));
+                    let ag_log = dir.join("ag-prop-rat.jsonl");
+                    let _ = seed_ratified_file(&ag_log, "rule:ag-prop");
+                    if let (
+                        Ok(ag_cand),
+                        Ok(ag_sig),
+                        Ok(ag_sc),
+                        Ok(ag_rid),
+                        Ok(ag_br),
+                        Some(nz77),
+                        Some(nz78),
+                    ) = (
+                        CandidateSpec::try_new("rule.yml".to_owned()),
+                        SignalLogPath::try_new(ag_log.to_string_lossy().into_owned()),
+                        WatchScratchDir::try_new(dir.join("sc").to_string_lossy().into_owned()),
+                        RuleId::try_new("rule:ag-prop".to_owned()),
+                        DraftBranchName::try_new("draft/ag-prop".to_owned()),
+                        NonZeroU32::new(77),
+                        NonZeroU32::new(78),
+                    ) {
+                        let mut ag_opts = dnr.clone();
+                        ag_opts.detector_kind = CandidateDetectorKind::AstGrepRule;
+                        ag_opts.candidate = ag_cand;
+                        ag_opts.scratch_dir = Some(ag_sc);
+                        ag_opts.signal_log = Some(ag_sig);
+                        ag_opts.rule_id = Some(ag_rid);
+                        ag_opts.burndown_mode = BurndownMode::DraftBranch;
+                        ag_opts.draft_branch = Some(ag_br);
+                        let ag_temp = ManualTempIdPort::new(dir.clone(), nz77);
+                        let mut ag_r = PropRunner::new(vec![
+                            PropRunner::ok(PARENT_OID),
+                            PropRunner::ok(""),
+                            PropRunner::env(1, "", "Error: 1 error(s) found in code.\n"),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::fail(1, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "Applied 1 changes\n", ""),
+                            PropRunner::ok(" M src/lib.rs\n"),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                        ]);
+                        let ag_res = execute_babl_f_backtest_with_programs(
+                            &ag_opts,
+                            &mut ag_r,
+                            &clock,
+                            &ag_temp,
+                            BacktestRuntimeBins::DEFAULT,
+                        );
+                        prop_assert!(ag_res.is_ok());
+
+                        let collide_temp = ManualTempIdPort::new(dir.clone(), nz78);
+                        let short_oid = &FIX_OID[..12];
+                        let colliding = dir
+                            .join("sc")
+                            .join(format!("{BACKTEST_RULE_STAGE_PREFIX}{short_oid}-78-2"));
+                        drop(fs::create_dir_all(&colliding));
+                        let mut collide_r = PropRunner::new(vec![PropRunner::ok(PARENT_OID)]);
+                        prop_assert!(
+                            execute_babl_f_backtest_with_programs(
+                                &ag_opts,
+                                &mut collide_r,
+                                &clock,
+                                &collide_temp,
+                                BacktestRuntimeBins::DEFAULT,
+                            )
+                            .is_err()
+                        );
+                    }
                 }
             }
             drop(fs::remove_dir_all(&dir));
@@ -2174,9 +2257,43 @@ mod read_candidate_rule_file_bytes {
                     read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::ClippyConfig, &missing_spec).ok(),
                     Some(None)
                 );
-                prop_assert!(
-                    read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &missing_spec).is_err()
+                let missing_is_invalid = matches!(
+                    read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &missing_spec),
+                    Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                        field: "candidate",
+                        ..
+                    })
                 );
+                prop_assert!(missing_is_invalid);
+                let dir_rule = dir.join(format!("dir_rule.{ext}"));
+                drop(fs::create_dir_all(&dir_rule));
+                if let Ok(dir_spec) = CandidateSpec::try_new(format!("dir_rule.{ext}")) {
+                    let dir_is_invalid = matches!(
+                        read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &dir_spec),
+                        Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                            field: "candidate",
+                            ..
+                        })
+                    );
+                    prop_assert!(dir_is_invalid);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let locked = dir.join(format!("locked.{ext}"));
+                    drop(fs::write(&locked, b"id: x\n"));
+                    if fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).is_ok()
+                        && let Ok(locked_spec) = CandidateSpec::try_new(format!("locked.{ext}"))
+                    {
+                        let res = read_candidate_rule_file_bytes(
+                            &repo,
+                            CandidateDetectorKind::AstGrepRule,
+                            &locked_spec,
+                        );
+                        drop(fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)));
+                        prop_assert!(res.is_err());
+                    }
+                }
             }
             drop(fs::remove_dir_all(&dir));
         }
@@ -2780,6 +2897,27 @@ mod execute_draft_branch_burndown {
                     );
                     prop_assert!(ag_res.is_ok());
                     prop_assert_eq!(ag_c, 1);
+
+                    // Oversized scratch_dir fails staging before git runs.
+                    let huge = PathBuf::from("a".repeat(4080));
+                    let mut huge_idle = PropRunner::new(Vec::new());
+                    let mut huge_c = 0u32;
+                    prop_assert!(
+                        execute_draft_branch_burndown(
+                            &mut huge_idle,
+                            &clock,
+                            &temp_id,
+                            &programs,
+                            &ag_opts,
+                            &rid,
+                            &huge,
+                            &target_dir,
+                            "draft/ag-huge",
+                            &mut huge_c,
+                        )
+                        .is_err()
+                    );
+                    prop_assert_eq!(huge_c, 0);
                 }
                 for (kind, spec, tool) in [
                     (CandidateDetectorKind::AstGrepRule, "missing.yml", None),
@@ -3848,6 +3986,462 @@ mod autofix_command_spec {
                     ag.args.as_slice(),
                     ["scan", "--rule", rule.as_str(), "--update-all", "."]
                 );
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod candidate_rule_file_requirement {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn classifies_all_detector_kinds_and_yaml_flags(
+            kind_idx in 0usize..4usize,
+            is_yaml in any::<bool>(),
+        ) {
+            let kind = CandidateDetectorKind::members()[kind_idx];
+            let expected = if kind == CandidateDetectorKind::AstGrepRule && is_yaml {
+                CandidateRuleFileRequirement::RequiredYamlRuleFile
+            } else {
+                CandidateRuleFileRequirement::InlineOrNonRuleFile
+            };
+            prop_assert_eq!(candidate_rule_file_requirement(kind, is_yaml), expected);
+        }
+    }
+}
+
+mod classify_rule_file_target {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn partitions_exists_and_regular_file_pairs(
+            exists in any::<bool>(),
+            is_regular in any::<bool>(),
+        ) {
+            let expected = if !exists {
+                RuleFileTargetValidity::Missing
+            } else if is_regular {
+                RuleFileTargetValidity::RegularFile
+            } else {
+                RuleFileTargetValidity::NotRegularFile
+            };
+            prop_assert_eq!(classify_rule_file_target(exists, is_regular), expected);
+        }
+    }
+}
+
+mod decide_rule_file_resolution {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn maps_every_requirement_and_validity_total_and_fail_closed(
+            req_yaml in any::<bool>(),
+            validity_idx in 0usize..3usize,
+        ) {
+            let req = if req_yaml {
+                CandidateRuleFileRequirement::RequiredYamlRuleFile
+            } else {
+                CandidateRuleFileRequirement::InlineOrNonRuleFile
+            };
+            let validity = [
+                RuleFileTargetValidity::RegularFile,
+                RuleFileTargetValidity::Missing,
+                RuleFileTargetValidity::NotRegularFile,
+            ][validity_idx];
+            let expected = match (req, validity) {
+                (
+                    CandidateRuleFileRequirement::RequiredYamlRuleFile,
+                    RuleFileTargetValidity::RegularFile,
+                ) => RuleFileResolution::StageRequiredYamlFile,
+                (
+                    CandidateRuleFileRequirement::RequiredYamlRuleFile,
+                    RuleFileTargetValidity::Missing,
+                ) => RuleFileResolution::RejectMissing,
+                (
+                    CandidateRuleFileRequirement::RequiredYamlRuleFile,
+                    RuleFileTargetValidity::NotRegularFile,
+                ) => RuleFileResolution::RejectNotRegularFile,
+                (
+                    CandidateRuleFileRequirement::InlineOrNonRuleFile,
+                    RuleFileTargetValidity::RegularFile,
+                ) => RuleFileResolution::ReadOptionalFile,
+                (
+                    CandidateRuleFileRequirement::InlineOrNonRuleFile,
+                    RuleFileTargetValidity::Missing | RuleFileTargetValidity::NotRegularFile,
+                ) => RuleFileResolution::TreatAsInline,
+            };
+            prop_assert_eq!(decide_rule_file_resolution(req, validity), expected);
+        }
+    }
+}
+
+mod resolved_candidate_content {
+    use super::*;
+
+    mod as_bytes {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            #[test]
+            fn returns_slice_for_file_variants_and_none_for_inline(
+                bytes in proptest::collection::vec(any::<u8>(), 0..32),
+            ) {
+                let req = ResolvedCandidateContent::RequiredRuleFile(bytes.clone());
+                let opt = ResolvedCandidateContent::OptionalFile(bytes.clone());
+                prop_assert_eq!(req.as_bytes(), Some(bytes.as_slice()));
+                prop_assert_eq!(opt.as_bytes(), Some(bytes.as_slice()));
+                prop_assert_eq!(ResolvedCandidateContent::Inline.as_bytes(), None);
+            }
+        }
+    }
+
+    mod required_rule_bytes {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            #[test]
+            fn returns_slice_strictly_for_required_rule_files(
+                bytes in proptest::collection::vec(any::<u8>(), 0..32),
+            ) {
+                let req = ResolvedCandidateContent::RequiredRuleFile(bytes.clone());
+                let opt = ResolvedCandidateContent::OptionalFile(bytes.clone());
+                prop_assert_eq!(req.required_rule_bytes(), Some(bytes.as_slice()));
+                prop_assert_eq!(opt.required_rule_bytes(), None);
+                prop_assert_eq!(ResolvedCandidateContent::Inline.required_rule_bytes(), None);
+            }
+        }
+    }
+
+    mod into_bytes {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            #[test]
+            fn returns_owned_vec_for_file_variants_and_none_for_inline(
+                bytes in proptest::collection::vec(any::<u8>(), 0..32),
+            ) {
+                prop_assert_eq!(
+                    ResolvedCandidateContent::RequiredRuleFile(bytes.clone()).into_bytes(),
+                    Some(bytes.clone())
+                );
+                prop_assert_eq!(
+                    ResolvedCandidateContent::OptionalFile(bytes.clone()).into_bytes(),
+                    Some(bytes)
+                );
+                prop_assert_eq!(ResolvedCandidateContent::Inline.into_bytes(), None);
+            }
+        }
+    }
+}
+
+mod resolve_candidate_content {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn classifies_required_optional_inline_missing_and_non_file(
+            bytes in proptest::collection::vec(any::<u8>(), 0..32),
+            use_yaml in any::<bool>(),
+        ) {
+            let dir = fresh_prop_dir("rti-resolve-cand");
+            let ext = if use_yaml { "yaml" } else { "yml" };
+            let rel_name = format!("rule.{ext}");
+            let full_path = dir.join(&rel_name);
+            let opt_path = dir.join("custom.txt");
+            let dir_path = dir.join(format!("folder.{ext}"));
+            drop(fs::write(&full_path, &bytes));
+            drop(fs::write(&opt_path, &bytes));
+            drop(fs::create_dir_all(&dir_path));
+
+            if let (Ok(repo), Ok(rel), Ok(abs), Ok(opt), Ok(inline), Ok(missing), Ok(dir_spec)) = (
+                WatchRepoPath::try_new(dir.to_string_lossy().into_owned()),
+                CandidateSpec::try_new(rel_name),
+                CandidateSpec::try_new(full_path.to_string_lossy().into_owned()),
+                CandidateSpec::try_new("custom.txt".to_owned()),
+                CandidateSpec::try_new("$X.unwrap()".to_owned()),
+                CandidateSpec::try_new(format!("missing.{ext}")),
+                CandidateSpec::try_new(format!("folder.{ext}")),
+            ) {
+                prop_assert_eq!(
+                    resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &rel).ok(),
+                    Some(ResolvedCandidateContent::RequiredRuleFile(bytes.clone()))
+                );
+                prop_assert_eq!(
+                    resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &abs).ok(),
+                    Some(ResolvedCandidateContent::RequiredRuleFile(bytes.clone()))
+                );
+                prop_assert_eq!(
+                    resolve_candidate_content(&repo, CandidateDetectorKind::ClippyConfig, &opt).ok(),
+                    Some(ResolvedCandidateContent::OptionalFile(bytes))
+                );
+                prop_assert_eq!(
+                    resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &inline).ok(),
+                    Some(ResolvedCandidateContent::Inline)
+                );
+                prop_assert_eq!(
+                    resolve_candidate_content(&repo, CandidateDetectorKind::ClippyConfig, &dir_spec).ok(),
+                    Some(ResolvedCandidateContent::Inline)
+                );
+                let missing_invalid = matches!(
+                    resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &missing),
+                    Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                        field: "candidate",
+                        ..
+                    })
+                );
+                prop_assert!(missing_invalid);
+                let dir_invalid = matches!(
+                    resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &dir_spec),
+                    Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                        field: "candidate",
+                        ..
+                    })
+                );
+                prop_assert!(dir_invalid);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let locked = dir.join(format!("locked.{ext}"));
+                    drop(fs::write(&locked, b"id: lock\n"));
+                    if fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).is_ok()
+                        && let Ok(locked_spec) = CandidateSpec::try_new(format!("locked.{ext}"))
+                    {
+                        let res = resolve_candidate_content(
+                            &repo,
+                            CandidateDetectorKind::AstGrepRule,
+                            &locked_spec,
+                        );
+                        drop(fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)));
+                        let is_read_io = matches!(
+                            res,
+                            Err(symbiote_babl_runner::error::RunnerError::Io {
+                                operation: "read candidate rule file",
+                                ..
+                            })
+                        );
+                        prop_assert!(is_read_io);
+                    }
+                }
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod measure_candidate_spec_footprint_from_bytes {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn measures_utf8_bytes_or_falls_back_to_inline_spec(
+            text in "[a-z0-9 \n]{0,40}",
+            spec_name in "[a-z0-9_.-]{1,20}",
+        ) {
+            if let Ok(spec) = CandidateSpec::try_new(spec_name) {
+                prop_assert_eq!(
+                    measure_candidate_spec_footprint_from_bytes(&spec, Some(text.as_bytes())),
+                    (text.lines().count().max(1), text.len())
+                );
+                prop_assert_eq!(
+                    measure_candidate_spec_footprint_from_bytes(&spec, Some(&[0xffu8, 0xfeu8])),
+                    (1, spec.as_str().len())
+                );
+                prop_assert_eq!(
+                    measure_candidate_spec_footprint_from_bytes(&spec, None),
+                    (1, spec.as_str().len())
+                );
+            }
+        }
+    }
+}
+
+mod measure_candidate_spec_footprint {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn resolves_strictly_relative_to_repo_and_never_cwd(
+            text in "[a-z0-9 \n]{1,32}",
+        ) {
+            let dir = fresh_prop_dir("rti-footprint");
+            let rule_file = dir.join("rule.yml");
+            let bin_file = dir.join("bin.rule");
+            drop(fs::write(&rule_file, &text));
+            drop(fs::write(&bin_file, [0xffu8, 0xfeu8]));
+            if let (Ok(repo), Ok(rel), Ok(abs), Ok(bin), Ok(cwd_only)) = (
+                WatchRepoPath::try_new(dir.to_string_lossy().into_owned()),
+                CandidateSpec::try_new("rule.yml".to_owned()),
+                CandidateSpec::try_new(rule_file.to_string_lossy().into_owned()),
+                CandidateSpec::try_new("bin.rule".to_owned()),
+                CandidateSpec::try_new("Cargo.toml".to_owned()),
+            ) {
+                let expected = (text.lines().count().max(1), text.len());
+                prop_assert_eq!(measure_candidate_spec_footprint(&repo, &rel), expected);
+                prop_assert_eq!(measure_candidate_spec_footprint(&repo, &abs), expected);
+                prop_assert_eq!(measure_candidate_spec_footprint(&repo, &bin), (1, 8));
+                prop_assert_eq!(
+                    measure_candidate_spec_footprint(&repo, &cwd_only),
+                    (1, "Cargo.toml".len())
+                );
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod prepare_staged_rule_file_with_io {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn stages_or_fails_closed_and_cleans_up_partial_dir(
+            bytes in proptest::collection::vec(any::<u8>(), 0..32),
+            owner in 1u32..500u32,
+        ) {
+            let dir = fresh_prop_dir("rti-stage-io");
+            if let (Ok(fix_oid), Some(nz)) = (GitOid::try_new(FIX_OID), NonZeroU32::new(owner)) {
+                let temp_id = ManualTempIdPort::new(dir.clone(), nz);
+                let ok_res = prepare_staged_rule_file_with_io(
+                    &dir,
+                    &fix_oid,
+                    &temp_id,
+                    &bytes,
+                    &mut |p| fs::create_dir(p),
+                    &mut |p, b| fs::write(p, b),
+                );
+                prop_assert!(ok_res.is_ok());
+                if let Ok(staged) = ok_res {
+                    let read_back = fs::read(&staged.rule_path).ok();
+                    prop_assert_eq!(read_back.as_deref(), Some(bytes.as_slice()));
+                }
+
+                let over_scratch = PathBuf::from(format!("/{}", "a".repeat(4100)));
+                prop_assert!(
+                    prepare_staged_rule_file_with_io(
+                        &over_scratch,
+                        &fix_oid,
+                        &temp_id,
+                        &bytes,
+                        &mut |_| Ok(()),
+                        &mut |_, _| Ok(()),
+                    )
+                    .is_err()
+                );
+                let huge = PathBuf::from(format!("/{}", "a".repeat(4080)));
+                prop_assert!(
+                    prepare_staged_rule_file_with_io(
+                        &huge,
+                        &fix_oid,
+                        &temp_id,
+                        &bytes,
+                        &mut |_| Ok(()),
+                        &mut |_, _| Ok(()),
+                    )
+                    .is_err()
+                );
+                let rel_res = prepare_staged_rule_file_with_io(
+                    std::path::Path::new("rel-prop-stage"),
+                    &fix_oid,
+                    &temp_id,
+                    &bytes,
+                    &mut |_| Ok(()),
+                    &mut |_, _| Ok(()),
+                );
+                prop_assert!(rel_res.is_ok());
+                if let Ok(rel_staged) = rel_res {
+                    prop_assert!(rel_staged.rule_path.is_absolute());
+                }
+                prop_assert!(
+                    prepare_staged_rule_file_with_io(
+                        &dir,
+                        &fix_oid,
+                        &temp_id,
+                        &bytes,
+                        &mut |_| Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "dup")),
+                        &mut |_, _| Ok(()),
+                    )
+                    .is_err()
+                );
+
+                let mut created = PathBuf::new();
+                let write_err = prepare_staged_rule_file_with_io(
+                    &dir,
+                    &fix_oid,
+                    &temp_id,
+                    &bytes,
+                    &mut |p| {
+                        created = p.to_path_buf();
+                        fs::create_dir(p)
+                    },
+                    &mut |_, _| Err(std::io::Error::other("io")),
+                );
+                prop_assert!(write_err.is_err());
+                prop_assert!(!created.exists());
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod prepare_staged_rule_file {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn isolates_concurrent_owners_and_refuses_collisions(
+            bytes_a in proptest::collection::vec(any::<u8>(), 0..32),
+            bytes_b in proptest::collection::vec(any::<u8>(), 0..32),
+            owner_a in 1u32..500u32,
+        ) {
+            let dir = fresh_prop_dir("rti-stage");
+            if let (Ok(fix_oid), Some(nz_a), Some(nz_b)) = (
+                GitOid::try_new(FIX_OID),
+                NonZeroU32::new(owner_a),
+                NonZeroU32::new(owner_a + 1),
+            ) {
+                let ta = ManualTempIdPort::new(dir.clone(), nz_a);
+                let tb = ManualTempIdPort::new(dir.clone(), nz_b);
+                let sa = prepare_staged_rule_file(&dir, &fix_oid, &ta, &bytes_a);
+                let sb = prepare_staged_rule_file(&dir, &fix_oid, &tb, &bytes_b);
+                prop_assert!(sa.is_ok());
+                prop_assert!(sb.is_ok());
+                if let (Ok(s1), Ok(s2)) = (sa, sb) {
+                    prop_assert_ne!(s1.stage_dir, s2.stage_dir);
+                    let read_1 = fs::read(&s1.rule_path).ok();
+                    let read_2 = fs::read(&s2.rule_path).ok();
+                    prop_assert_eq!(read_1.as_deref(), Some(bytes_a.as_slice()));
+                    prop_assert_eq!(read_2.as_deref(), Some(bytes_b.as_slice()));
+                }
+                let tdup = ManualTempIdPort::new(dir.clone(), nz_a);
+                prop_assert!(prepare_staged_rule_file(&dir, &fix_oid, &tdup, &bytes_b).is_err());
+                let huge = PathBuf::from("a".repeat(4080));
+                prop_assert!(prepare_staged_rule_file(&huge, &fix_oid, &ta, &bytes_a).is_err());
             }
             drop(fs::remove_dir_all(&dir));
         }

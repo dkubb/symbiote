@@ -21,8 +21,9 @@ use symbiote_babl::{
     SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_babl_runner::backtest::{
-    BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName, derive_burndown_task_id,
-    derive_default_rule_id_with_prefix, execute_babl_f_backtest_with_ports,
+    BACKTEST_RULE_STAGE_PREFIX, BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS,
+    DraftBranchName, derive_burndown_task_id, derive_default_rule_id_with_prefix,
+    execute_babl_f_backtest_with_ports,
 };
 use symbiote_babl_runner::error::RunnerError;
 use symbiote_babl_runner::review::SignalLogPath;
@@ -163,6 +164,10 @@ struct Workshop {
     has_changes: bool,
     /// Recorded autofix command specifications executed inside worktrees.
     autofix_specs: Vec<CommandSpec>,
+    /// Recorded detector command specifications executed inside worktrees.
+    detector_specs: Vec<CommandSpec>,
+    /// Optional files seeded into created detached worktrees keyed by `(commit, rel_path, content)`.
+    commit_files: Vec<(String, String, String)>,
     /// How the detector or the autofix ends in place of its real end, for the next runs.
     ends: VecDeque<ProcessExit>,
 }
@@ -177,6 +182,8 @@ impl Workshop {
             plan_tasks: Vec::new(),
             has_changes: false,
             autofix_specs: Vec::new(),
+            detector_specs: Vec::new(),
+            commit_files: Vec::new(),
             ends: VecDeque::new(),
         }
     }
@@ -243,6 +250,15 @@ impl Workshop {
     fn add(&mut self, path: &str, commit: &str, branch: Option<&str>) -> ProcessOutput {
         let path = self.repo.join(path);
         drop(fs::create_dir_all(&path));
+        for (file_commit, rel_path, content) in &self.commit_files {
+            if file_commit == commit {
+                let target = path.join(rel_path);
+                if let Some(parent) = target.parent() {
+                    drop(fs::create_dir_all(parent));
+                }
+                drop(fs::write(target, content));
+            }
+        }
         self.worktrees.push((path, commit.to_owned(), branch.map(str::to_owned)));
         Self::end(0, "")
     }
@@ -366,6 +382,8 @@ impl ProcessRunner for Workshop {
         let is_autofix = words.iter().any(|word| ["--fix", "--update-all"].contains(word));
         if is_autofix {
             self.autofix_specs.push(spec.clone());
+        } else {
+            self.detector_specs.push(spec.clone());
         }
         if let Some(exit) = self.ends.pop_front() {
             return Ok(Some(ProcessOutput::new(exit, "", "error: made to fail")));
@@ -492,11 +510,10 @@ fn pattern_that_is_only_in_the_parent_is_a_clean_catch() {
     assert_eq!(verdict, Ok(BacktestVerdict::CleanCatch), "the pattern is in the parent only");
 }
 
-/// A candidate is new, so that the old commits don't have its file.
-///
-/// Known flaw: `T-BUG-BACKTEST-MISSES-NEW-RULE-FILE`. Remove `should_panic` with the fix.
+/// `@BABL-21`: A brand-new `ast-grep` rule file absent from old commits is staged
+/// into a run-unique scratch directory so both old commits evaluate it and cleanup
+/// removes the staged copy on exit.
 #[test]
-#[should_panic(expected = "the rule is only in the repository")]
 fn new_rule_file_is_used_on_the_old_commits() {
     let dir = fresh_dir("new-rule");
     let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
@@ -504,9 +521,124 @@ fn new_rule_file_is_used_on_the_old_commits() {
     let opts = workshop_opts(&dir, "rule.yml").expect("options");
     let mut tools = Workshop::new(dir.clone());
     let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    let scratch_leftovers: Vec<String> = fs::read_dir(dir.join("scratch"))
+        .expect("scratch dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
     drop(fs::remove_dir_all(&dir));
-    let verdict = told.map(|told| told.verdict);
-    assert_eq!(verdict, Ok(BacktestVerdict::CleanCatch), "the rule is only in the repository");
+    let report = told.expect("the rule is only in the repository");
+    assert_eq!(report.verdict, BacktestVerdict::CleanCatch);
+    assert_eq!(
+        u32::try_from(RULE.lines().count()).ok(),
+        Some(report.footprint.spec_lines.as_u32())
+    );
+    assert_eq!(u32::try_from(RULE.len()).ok(), Some(report.footprint.spec_bytes.as_u32()));
+    assert_eq!(tools.detector_specs.len(), 2);
+    assert_eq!(
+        tools.detector_specs[0].args.as_slice()[2],
+        tools.detector_specs[1].args.as_slice()[2],
+        "both old commits must execute the exact same staged rule file"
+    );
+    assert!(
+        tools.detector_specs[0].args.as_slice()[2].contains(BACKTEST_RULE_STAGE_PREFIX),
+        "detector must run against staged rule copy, got {:?}",
+        tools.detector_specs[0].args.as_slice()
+    );
+    assert!(
+        scratch_leftovers.is_empty(),
+        "staged rule directory and target dir must be cleaned up: {scratch_leftovers:?}"
+    );
+}
+
+/// `@BABL-21`: When an older commit already contains a stale version of the rule file
+/// at the same relative path, the backtest evaluates the candidate rule file from
+/// `--repo` (via its run-staged copy), never the old commit's version.
+#[test]
+fn updated_rule_file_overrides_older_commit_version() {
+    let dir = fresh_dir("updated-rule");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    fs::write(dir.join("rule.yml"), RULE).expect("candidate rule");
+    let stale_rule = "id: stale\nlanguage: rust\nseverity: error\nrule:\n  pattern: $X.never()\n";
+    let opts = workshop_opts(&dir, "rule.yml").expect("options");
+    let mut tools = Workshop::new(dir.clone());
+    tools.commit_files.push((PARENT_OID.to_owned(), "rule.yml".to_owned(), stale_rule.to_owned()));
+    tools.commit_files.push((FIX_OID.to_owned(), "rule.yml".to_owned(), stale_rule.to_owned()));
+    let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    drop(fs::remove_dir_all(&dir));
+    let report = told.expect("new candidate rule file must override stale commit copy");
+    assert_eq!(
+        report.verdict,
+        BacktestVerdict::CleanCatch,
+        "stale rule in parent commit would miss $X.unwrap(); CleanCatch proves candidate rule ran"
+    );
+    assert_eq!(u32::try_from(RULE.len()).ok(), Some(report.footprint.spec_bytes.as_u32()));
+}
+
+/// `@BABL-21`: A missing rule file, broken symlink, or directory `.yml` path fails
+/// closed with `RunnerError::InvalidConfig` before any worktree, branch, or signal log
+/// write occurs.
+#[test]
+fn missing_or_non_file_rule_path_fails_before_creating_worktree() {
+    let dir = fresh_dir("missing-rule");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    fs::create_dir_all(dir.join("dir_rule.yml")).expect("dir rule");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("absent-target.yml"), dir.join("broken.yml"))
+        .expect("broken symlink");
+
+    let mut cases = vec!["missing.yml", "dir_rule.yml"];
+    #[cfg(unix)]
+    cases.push("broken.yml");
+
+    for candidate in cases {
+        let opts = workshop_opts(&dir, candidate).expect("options");
+        let log_before = fs::read(dir.join("signals.jsonl")).expect("log");
+        let mut tools = Workshop::new(dir.clone());
+        let res = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+        let log_after = fs::read(dir.join("signals.jsonl")).expect("log");
+        assert!(
+            matches!(res, Err(RunnerError::InvalidConfig { field: "candidate", .. })),
+            "invalid rule path `{candidate}` must fail closed with InvalidConfig: {res:?}"
+        );
+        assert!(tools.worktrees.is_empty(), "no worktree may be created for `{candidate}`");
+        assert!(tools.detector_specs.is_empty(), "no detector may run for `{candidate}`");
+        assert!(
+            !dir.join("scratch").exists(),
+            "scratch directory must not even be created for `{candidate}`"
+        );
+        assert_eq!(log_before, log_after, "signal log must remain untouched");
+    }
+    drop(fs::remove_dir_all(&dir));
+}
+
+/// `@BABL-21`: Two backtests sharing the same scratch directory stage into distinct
+/// run-unique directories and remove their staged rule directories on both success and failure.
+#[test]
+fn concurrent_backtests_use_distinct_staged_rule_dirs_and_clean_up_on_failure() {
+    let dir = fresh_dir("concurrent-stage");
+    let ids_a = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(1).expect("nz"));
+    let ids_b = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(2).expect("nz"));
+    fs::write(dir.join("rule.yml"), RULE).expect("rule");
+    let opts = workshop_opts(&dir, "rule.yml").expect("options");
+
+    let mut tools_a = Workshop::new(dir.clone());
+    let res_a =
+        execute_babl_f_backtest_with_ports(&opts, &mut tools_a, &ManualClock::new(), &ids_a);
+    assert!(res_a.is_ok(), "run A must succeed: {res_a:?}");
+
+    let mut tools_b = Workshop::new(dir.clone());
+    tools_b.ends.push_back(ProcessExit::Exited(ExitCode::new(6)));
+    let res_b =
+        execute_babl_f_backtest_with_ports(&opts, &mut tools_b, &ManualClock::new(), &ids_b);
+    assert!(res_b.is_err(), "run B must fail closed on detector error");
+
+    let staged_a = tools_a.detector_specs[0].args.as_slice()[2].clone();
+    let staged_b = tools_b.detector_specs[0].args.as_slice()[2].clone();
+    assert_ne!(staged_a, staged_b, "distinct owners must never collide on staged rule path");
+    assert!(!Path::new(&staged_a).exists(), "run A staged rule must be cleaned up");
+    assert!(!Path::new(&staged_b).exists(), "run B staged rule must be cleaned up on failure");
+    drop(fs::remove_dir_all(&dir));
 }
 
 /// Bound to `spec/features/babl.feature` (`@BABL-22`).
@@ -817,8 +949,9 @@ fn draft_clippy_fix_turns_off_other_warnings_and_forces_only_target_lint() {
     );
 }
 
-/// `@BABL-22`: An `AstGrepRule` YAML rule file with a `fix` rewrite executes
-/// `ast-grep scan --rule <file> --update-all .` inside the isolated draft worktree.
+/// `@BABL-22`: An `AstGrepRule` YAML rule file with a `fix` rewrite (both relative
+/// and absolute) executes `ast-grep scan --rule <staged-file> --update-all .` inside
+/// the isolated draft worktree using the same run-staged copy and cleans it up on exit.
 #[test]
 fn draft_ast_grep_rule_with_fix_runs_scan_update_all() {
     let dir = fresh_dir("ag-with-fix");
@@ -826,17 +959,28 @@ fn draft_ast_grep_rule_with_fix_runs_scan_update_all() {
     let rule_path = dir.join("rule.yml");
     fs::write(&rule_path, RULE_WITH_FIX).expect("rule with fix");
     let abs_rule = rule_path.to_string_lossy().into_owned();
-    let mut opts = workshop_opts(&dir, &abs_rule).expect("options");
-    opts.detector_kind = CandidateDetectorKind::AstGrepRule;
-    opts.burndown_mode = BurndownMode::DraftBranch;
-    opts.draft_branch = DraftBranchName::try_new("draft/ag-fix".to_owned()).ok();
-    let mut tools = Workshop::new(dir.clone());
-    let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    for (candidate, branch) in
+        [("rule.yml", "draft/ag-fix-rel"), (abs_rule.as_str(), "draft/ag-fix")]
+    {
+        let mut opts = workshop_opts(&dir, candidate).expect("options");
+        opts.detector_kind = CandidateDetectorKind::AstGrepRule;
+        opts.burndown_mode = BurndownMode::DraftBranch;
+        opts.draft_branch = DraftBranchName::try_new(branch.to_owned()).ok();
+        let mut tools = Workshop::new(dir.clone());
+        let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+        let report = told.expect("ast-grep YAML rule with fix must succeed");
+        assert_eq!(report.burndown.autofix_tool, Some(AutofixToolKind::AstGrepRewrite));
+        assert_eq!(tools.detector_specs.len(), 2);
+        assert_eq!(tools.autofix_specs.len(), 1);
+        let detector_staged = tools.detector_specs[0].args.as_slice()[2].as_str();
+        let args: Vec<&str> =
+            tools.autofix_specs[0].args.as_slice().iter().map(String::as_str).collect();
+        assert_eq!(args, ["scan", "--rule", detector_staged, "--update-all", "."]);
+        assert!(detector_staged.contains(BACKTEST_RULE_STAGE_PREFIX));
+        assert!(
+            !Path::new(detector_staged).exists(),
+            "staged rule copy must be removed after draft burn-down"
+        );
+    }
     drop(fs::remove_dir_all(&dir));
-    let report = told.expect("ast-grep YAML rule with fix must succeed");
-    assert_eq!(report.burndown.autofix_tool, Some(AutofixToolKind::AstGrepRewrite));
-    assert_eq!(tools.autofix_specs.len(), 1);
-    let args: Vec<&str> =
-        tools.autofix_specs[0].args.as_slice().iter().map(String::as_str).collect();
-    assert_eq!(args, ["scan", "--rule", abs_rule.as_str(), "--update-all", "."]);
 }

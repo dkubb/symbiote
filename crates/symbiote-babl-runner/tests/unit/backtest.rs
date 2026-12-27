@@ -25,29 +25,33 @@ use symbiote_runtime::{
 
 use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
 use symbiote_babl_runner::backtest::{
-    BACKTEST_INLINE_PATTERN_RULE_ID, BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_SCRATCH_ROOT_DIR_NAME,
-    BACKTEST_SHORT_DIGEST_HEX_LEN, BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN,
-    BablFBacktestOptions, BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins,
-    BurndownReport, ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE,
-    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchCommitAction, DraftBranchName,
-    DraftBranchRefAvailability, QueuePlanTaskDisposition, RatifiedCandidateCheck,
-    admit_and_encode_backtest_event, ast_grep_rule_yaml_has_fix, autofix_command_spec,
-    autofix_tool_fits_detector, build_ast_grep_inline_pattern_rule,
-    build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
-    clamp_finding_count, classify_detector_outcome, classify_detector_run,
-    classify_draft_branch_ref_check, classify_queue_plan_task_outcome, dag_chart_add_command_spec,
+    BACKTEST_INLINE_PATTERN_RULE_ID, BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_RULE_STAGE_PREFIX,
+    BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_SHORT_DIGEST_HEX_LEN, BACKTEST_TARGET_PREFIX,
+    BURNDOWN_TASK_ID_SLUG_MAX_LEN, BablFBacktestOptions, BacktestEvaluation, BacktestPrograms,
+    BacktestRuntimeBins, BurndownReport, CandidateRuleFileRequirement, ClassifiedDetectorRun,
+    DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome,
+    DraftBranchCommitAction, DraftBranchName, DraftBranchRefAvailability, QueuePlanTaskDisposition,
+    RatifiedCandidateCheck, ResolvedCandidateContent, RuleFileResolution, RuleFileTargetValidity,
+    StagedRuleFile, admit_and_encode_backtest_event, ast_grep_rule_yaml_has_fix,
+    autofix_command_spec, autofix_tool_fits_detector, build_ast_grep_inline_pattern_rule,
+    build_backtest_event_from_summary, build_maintenance_footprint,
+    candidate_rule_file_requirement, candidate_short_digest_hex, clamp_finding_count,
+    classify_detector_outcome, classify_detector_run, classify_draft_branch_ref_check,
+    classify_queue_plan_task_outcome, classify_rule_file_target, dag_chart_add_command_spec,
     dag_chart_show_command_spec, decide_backtest_evaluation, decide_draft_branch_commit,
-    default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_content,
-    derive_default_rule_id_with_prefix, detector_command_spec,
+    decide_rule_file_resolution, default_autofix_tool_for, derive_burndown_task_id,
+    derive_default_rule_id_with_content, derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
     execute_babl_f_backtest_with_programs, execute_draft_branch_burndown,
     existing_burndown_task_matches_json, format_burndown_task_description,
     format_burndown_task_title, is_dag_chart_duplicate_task_stderr,
-    measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
-    parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
-    parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
-    prepare_isolated_target_dir, read_candidate_rule_file_bytes, resolve_autofix_tool,
-    resolve_backtest_plan_file, resolve_draft_autofix_tool, verify_ratified_rule_candidate,
+    measure_candidate_spec_footprint, measure_candidate_spec_footprint_from_bytes,
+    parse_autofix_tool_kind_arg, parse_backtest_repo_path, parse_backtest_rule_id,
+    parse_backtest_summary, parse_backtest_working_dir, parse_burndown_mode_arg,
+    parse_candidate_detector_kind_arg, parse_porcelain_changed_files, prepare_isolated_target_dir,
+    prepare_staged_rule_file, prepare_staged_rule_file_with_io, read_candidate_rule_file_bytes,
+    resolve_autofix_tool, resolve_backtest_plan_file, resolve_candidate_content,
+    resolve_draft_autofix_tool, verify_ratified_rule_candidate,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
@@ -2443,6 +2447,93 @@ mod execute_babl_f_backtest_with_programs {
         drop(fs::remove_dir_all(&dir));
         Ok(())
     }
+
+    #[test]
+    fn stages_ast_grep_rule_file_once_and_cleans_up_on_success_and_collision() -> Result<(), String>
+    {
+        let dir = fresh_dir("rti-staged-rule");
+        let clock = ManualClock::new();
+        let rule_bytes = "id: unwrap\nlanguage: rust\nseverity: error\nrule:\n  pattern: $X.unwrap()\nfix: $X.unwrap_or_default()\n";
+        fs::write(dir.join("rule.yml"), rule_bytes).map_err(|e| e.to_string())?;
+        let ag_log = dir.join("ag-ratified.jsonl");
+        write_ratified_log(&ag_log, "rule:ag-staged")?;
+        let mut ag_opts = base_opts(&dir)?;
+        ag_opts.detector_kind = CandidateDetectorKind::AstGrepRule;
+        ag_opts.candidate =
+            CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+        ag_opts.signal_log = Some(
+            SignalLogPath::try_new(ag_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        ag_opts.rule_id =
+            Some(RuleId::try_new("rule:ag-staged".to_owned()).map_err(|e| e.to_string())?);
+        ag_opts.burndown_mode = BurndownMode::DraftBranch;
+        ag_opts.draft_branch = Some(
+            DraftBranchName::try_new("draft/ag-staged".to_owned()).map_err(|e| e.to_string())?,
+        );
+
+        let ag_temp = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(77).ok_or("nz")?);
+        let mut ag_runner = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "", "Error: 1 error(s) found in code.\n"),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::err_out(1, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "Applied 1 changes\n", ""),
+            ScriptedRunner::ok_out(" M src/lib.rs\n"),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ]);
+        let ag_out = execute_babl_f_backtest_with_programs(
+            &ag_opts,
+            &mut ag_runner,
+            &clock,
+            &ag_temp,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(ag_out.verdict, BacktestVerdict::CleanCatch);
+        assert_eq!(
+            u32::try_from(rule_bytes.len()).ok(),
+            Some(ag_out.footprint.spec_bytes.as_u32())
+        );
+        let ag_cmds: Vec<&CommandSpec> =
+            ag_runner.recorded.iter().filter(|spec| spec.program.as_str() == "ast-grep").collect();
+        assert_eq!(ag_cmds.len(), 3);
+        let staged_arg = ag_cmds[0].args.as_slice()[2].as_str();
+        assert!(staged_arg.contains(BACKTEST_RULE_STAGE_PREFIX));
+        assert_eq!(ag_cmds[1].args.as_slice()[2].as_str(), staged_arg);
+        assert_eq!(ag_cmds[2].args.as_slice()[2].as_str(), staged_arg);
+        assert!(!std::path::Path::new(staged_arg).exists());
+
+        let collide_temp = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(78).ok_or("nz")?);
+        let short_oid = &FIX_OID[..12];
+        let colliding_stage =
+            dir.join("scratch").join(format!("{BACKTEST_RULE_STAGE_PREFIX}{short_oid}-78-2"));
+        fs::create_dir_all(&colliding_stage).map_err(|e| e.to_string())?;
+        let mut collide_runner = ScriptedRunner::new(vec![ScriptedRunner::ok_out(PARENT_OID)]);
+        let collide_err = execute_babl_f_backtest_with_programs(
+            &ag_opts,
+            &mut collide_runner,
+            &clock,
+            &collide_temp,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .expect_err("colliding stage directory must fail closed");
+        assert!(collide_err.to_string().contains("create staged rule directory"));
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
 }
 
 mod ratified_candidate_check {
@@ -2578,13 +2669,60 @@ mod read_candidate_rule_file_bytes {
             None
         );
 
-        // Missing YAML rule file for AstGrepRule fails closed
+        // Missing YAML rule file, directory, and broken symlink fail closed with InvalidConfig
         let missing =
             CandidateSpec::try_new("missing.yaml".to_owned()).map_err(|e| e.to_string())?;
-        assert!(
-            read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &missing)
-                .is_err()
-        );
+        assert!(matches!(
+            read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &missing),
+            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig { field: "candidate", .. })
+        ));
+        let dir_rule = dir.join("subdir.yml");
+        fs::create_dir_all(&dir_rule).map_err(|e| e.to_string())?;
+        let dir_spec =
+            CandidateSpec::try_new("subdir.yml".to_owned()).map_err(|e| e.to_string())?;
+        assert!(matches!(
+            read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &dir_spec),
+            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig { field: "candidate", .. })
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            symlink(dir.join("absent.yml"), dir.join("broken.yml")).map_err(|e| e.to_string())?;
+            let broken_spec =
+                CandidateSpec::try_new("broken.yml".to_owned()).map_err(|e| e.to_string())?;
+            assert!(matches!(
+                read_candidate_rule_file_bytes(
+                    &repo,
+                    CandidateDetectorKind::AstGrepRule,
+                    &broken_spec
+                ),
+                Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                    field: "candidate",
+                    ..
+                })
+            ));
+
+            let locked = dir.join("locked.yml");
+            fs::write(&locked, b"id: locked\n").map_err(|e| e.to_string())?;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))
+                .map_err(|e| e.to_string())?;
+            let locked_spec =
+                CandidateSpec::try_new("locked.yml".to_owned()).map_err(|e| e.to_string())?;
+            let read_err = read_candidate_rule_file_bytes(
+                &repo,
+                CandidateDetectorKind::AstGrepRule,
+                &locked_spec,
+            );
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o644))
+                .map_err(|e| e.to_string())?;
+            assert!(matches!(
+                read_err,
+                Err(symbiote_babl_runner::error::RunnerError::Io {
+                    operation: "read candidate rule file",
+                    ..
+                })
+            ));
+        }
 
         drop(fs::remove_dir_all(&dir));
         Ok(())
@@ -3359,6 +3497,64 @@ mod execute_draft_branch_burndown {
         .map_err(|e| e.to_string())?;
         assert_eq!(ag_count, 1);
         assert_eq!(ag_rep.autofix_tool, Some(AutofixToolKind::AstGrepRewrite));
+        let staged_fix_arg = ag_runner
+            .recorded
+            .iter()
+            .find(|spec| spec.program.as_str() == "ast-grep")
+            .map(|spec| spec.args.as_slice()[2].clone())
+            .ok_or("ast-grep command must be recorded")?;
+        assert!(staged_fix_arg.contains(BACKTEST_RULE_STAGE_PREFIX));
+        assert!(!std::path::Path::new(&staged_fix_arg).exists());
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_incompatible_autofix_and_oversized_stage_dir_before_git() -> Result<(), String> {
+        let dir = fresh_dir("rti-draft-burndown-ag-refused");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(54).ok_or("nz")?);
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let opts = base_opts(&dir)?;
+        let rid = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let target_dir = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+        fs::write(
+            dir.join("fix.yml"),
+            "id: unwrap\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\nfix: $X.unwrap_or_default()\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            dir.join("nofix.yml"),
+            "id: unwrap\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut ag_ok = opts.clone();
+        ag_ok.detector_kind = CandidateDetectorKind::AstGrepRule;
+        ag_ok.candidate =
+            CandidateSpec::try_new("fix.yml".to_owned()).map_err(|e| e.to_string())?;
+        let huge = PathBuf::from("a".repeat(4080));
+        let mut huge_idle = ScriptedRunner::new(Vec::new());
+        let mut huge_count = 0u32;
+        assert!(
+            execute_draft_branch_burndown(
+                &mut huge_idle,
+                &clock,
+                &temp_id,
+                &programs,
+                &ag_ok,
+                &rid,
+                &huge,
+                &target_dir,
+                "draft/ag-huge",
+                &mut huge_count,
+            )
+            .is_err()
+        );
+        assert_eq!(huge_count, 0);
+        assert_eq!(huge_idle.recorded.len(), 0);
 
         let refused_cases = [
             (CandidateDetectorKind::AstGrepRule, "missing.yml", None),
@@ -4902,6 +5098,467 @@ mod autofix_command_spec {
         assert_eq!(ag.program.as_str(), "ast-grep");
         assert_eq!(ag.working_dir.as_ref(), Some(&wd));
         assert_eq!(ag.args.as_slice(), ["scan", "--rule", "rules/unwrap.yml", "--update-all", "."]);
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+}
+
+mod candidate_rule_file_requirement {
+    use super::*;
+
+    #[test]
+    fn requires_yaml_file_strictly_for_ast_grep_yaml_paths() {
+        for &kind in CandidateDetectorKind::members() {
+            for is_yaml in [false, true] {
+                let expected = if kind == CandidateDetectorKind::AstGrepRule && is_yaml {
+                    CandidateRuleFileRequirement::RequiredYamlRuleFile
+                } else {
+                    CandidateRuleFileRequirement::InlineOrNonRuleFile
+                };
+                assert_eq!(candidate_rule_file_requirement(kind, is_yaml), expected);
+            }
+        }
+    }
+}
+
+mod classify_rule_file_target {
+    use super::*;
+
+    #[test]
+    fn partitions_missing_regular_and_non_regular_targets() {
+        assert_eq!(classify_rule_file_target(false, false), RuleFileTargetValidity::Missing);
+        assert_eq!(classify_rule_file_target(false, true), RuleFileTargetValidity::Missing);
+        assert_eq!(classify_rule_file_target(true, true), RuleFileTargetValidity::RegularFile);
+        assert_eq!(classify_rule_file_target(true, false), RuleFileTargetValidity::NotRegularFile);
+    }
+}
+
+mod decide_rule_file_resolution {
+    use super::*;
+
+    #[test]
+    fn covers_every_requirement_and_target_validity_combination() {
+        use CandidateRuleFileRequirement::{InlineOrNonRuleFile, RequiredYamlRuleFile};
+        use RuleFileResolution::{
+            ReadOptionalFile, RejectMissing, RejectNotRegularFile, StageRequiredYamlFile,
+            TreatAsInline,
+        };
+        use RuleFileTargetValidity::{Missing, NotRegularFile, RegularFile};
+
+        assert_eq!(
+            decide_rule_file_resolution(RequiredYamlRuleFile, RegularFile),
+            StageRequiredYamlFile
+        );
+        assert_eq!(decide_rule_file_resolution(RequiredYamlRuleFile, Missing), RejectMissing);
+        assert_eq!(
+            decide_rule_file_resolution(RequiredYamlRuleFile, NotRegularFile),
+            RejectNotRegularFile
+        );
+        assert_eq!(decide_rule_file_resolution(InlineOrNonRuleFile, RegularFile), ReadOptionalFile);
+        assert_eq!(decide_rule_file_resolution(InlineOrNonRuleFile, Missing), TreatAsInline);
+        assert_eq!(decide_rule_file_resolution(InlineOrNonRuleFile, NotRegularFile), TreatAsInline);
+    }
+}
+
+mod resolved_candidate_content {
+    use super::*;
+
+    mod as_bytes {
+        use super::*;
+
+        #[test]
+        fn exposes_bytes_for_file_variants_and_none_for_inline() {
+            let req = ResolvedCandidateContent::RequiredRuleFile(b"id: r\n".to_vec());
+            let opt = ResolvedCandidateContent::OptionalFile(b"opt".to_vec());
+            let inl = ResolvedCandidateContent::Inline;
+            assert_eq!(req.as_bytes(), Some(&b"id: r\n"[..]));
+            assert_eq!(opt.as_bytes(), Some(&b"opt"[..]));
+            assert_eq!(inl.as_bytes(), None);
+        }
+    }
+
+    mod required_rule_bytes {
+        use super::*;
+
+        #[test]
+        fn exposes_bytes_strictly_for_required_rule_files() {
+            let req = ResolvedCandidateContent::RequiredRuleFile(b"id: r\n".to_vec());
+            let opt = ResolvedCandidateContent::OptionalFile(b"opt".to_vec());
+            let inl = ResolvedCandidateContent::Inline;
+            assert_eq!(req.required_rule_bytes(), Some(&b"id: r\n"[..]));
+            assert_eq!(opt.required_rule_bytes(), None);
+            assert_eq!(inl.required_rule_bytes(), None);
+        }
+    }
+
+    mod into_bytes {
+        use super::*;
+
+        #[test]
+        fn consumes_file_variants_and_returns_none_for_inline() {
+            assert_eq!(
+                ResolvedCandidateContent::RequiredRuleFile(b"id: r\n".to_vec()).into_bytes(),
+                Some(b"id: r\n".to_vec())
+            );
+            assert_eq!(
+                ResolvedCandidateContent::OptionalFile(b"opt".to_vec()).into_bytes(),
+                Some(b"opt".to_vec())
+            );
+            assert_eq!(ResolvedCandidateContent::Inline.into_bytes(), None);
+        }
+    }
+}
+
+mod resolve_candidate_content {
+    use super::*;
+
+    #[test]
+    fn resolves_strictly_against_repo_and_rejects_missing_or_non_file_yaml() -> Result<(), String> {
+        let dir = fresh_dir("rti-resolve-cand");
+        let repo = WatchRepoPath::try_new(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+        let yml = dir.join("rule.yml");
+        fs::write(&yml, b"id: test\n").map_err(|e| e.to_string())?;
+        let opt_file = dir.join("custom.txt");
+        fs::write(&opt_file, b"opt-bytes").map_err(|e| e.to_string())?;
+        let dir_yml = dir.join("folder.yaml");
+        fs::create_dir_all(&dir_yml).map_err(|e| e.to_string())?;
+
+        // Relative YAML -> RequiredRuleFile
+        let rel = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &rel)
+                .map_err(|e| e.to_string())?,
+            ResolvedCandidateContent::RequiredRuleFile(b"id: test\n".to_vec())
+        );
+
+        // Absolute YAML -> RequiredRuleFile
+        let abs = CandidateSpec::try_new(yml.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &abs)
+                .map_err(|e| e.to_string())?,
+            ResolvedCandidateContent::RequiredRuleFile(b"id: test\n".to_vec())
+        );
+
+        // Existing regular file for non-AstGrepRule -> OptionalFile
+        let opt = CandidateSpec::try_new("custom.txt".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolve_candidate_content(&repo, CandidateDetectorKind::ClippyConfig, &opt)
+                .map_err(|e| e.to_string())?,
+            ResolvedCandidateContent::OptionalFile(b"opt-bytes".to_vec())
+        );
+
+        // Inline spec and non-AstGrep directory -> Inline
+        let inline = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &inline)
+                .map_err(|e| e.to_string())?,
+            ResolvedCandidateContent::Inline
+        );
+        let dir_spec =
+            CandidateSpec::try_new("folder.yaml".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolve_candidate_content(&repo, CandidateDetectorKind::ClippyConfig, &dir_spec)
+                .map_err(|e| e.to_string())?,
+            ResolvedCandidateContent::Inline
+        );
+
+        // Missing YAML for AstGrepRule (even if Cargo.toml exists in CWD) -> InvalidConfig
+        let missing = CandidateSpec::try_new("absent.yml".to_owned()).map_err(|e| e.to_string())?;
+        assert!(matches!(
+            resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &missing),
+            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                field: "candidate",
+                ref detail,
+            }) if detail.contains("does not exist")
+        ));
+
+        // Directory YAML for AstGrepRule -> InvalidConfig
+        assert!(matches!(
+            resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &dir_spec),
+            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                field: "candidate",
+                ref detail,
+            }) if detail.contains("is not a regular file")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            symlink(dir.join("nowhere.yml"), dir.join("dangling.yml"))
+                .map_err(|e| e.to_string())?;
+            let dangling =
+                CandidateSpec::try_new("dangling.yml".to_owned()).map_err(|e| e.to_string())?;
+            assert!(matches!(
+                resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &dangling),
+                Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                    field: "candidate",
+                    ref detail,
+                }) if detail.contains("does not exist")
+            ));
+
+            let locked = dir.join("unreadable.yml");
+            fs::write(&locked, b"id: locked\n").map_err(|e| e.to_string())?;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))
+                .map_err(|e| e.to_string())?;
+            let locked_spec =
+                CandidateSpec::try_new("unreadable.yml".to_owned()).map_err(|e| e.to_string())?;
+            let read_err =
+                resolve_candidate_content(&repo, CandidateDetectorKind::AstGrepRule, &locked_spec);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o644))
+                .map_err(|e| e.to_string())?;
+            assert!(matches!(
+                read_err,
+                Err(symbiote_babl_runner::error::RunnerError::Io {
+                    operation: "read candidate rule file",
+                    ..
+                })
+            ));
+        }
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+}
+
+mod measure_candidate_spec_footprint_from_bytes {
+    use super::*;
+
+    #[test]
+    fn measures_valid_utf8_bytes_and_falls_back_for_none_or_binary() -> Result<(), String> {
+        let spec =
+            CandidateSpec::try_new("rules/unwrap.yml".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            measure_candidate_spec_footprint_from_bytes(&spec, Some(b"id: r\nlang: rust\n")),
+            (2, 17)
+        );
+        assert_eq!(measure_candidate_spec_footprint_from_bytes(&spec, Some(b"")), (1, 0));
+        assert_eq!(
+            measure_candidate_spec_footprint_from_bytes(&spec, Some(&[0xffu8, 0xfeu8])),
+            (1, 16)
+        );
+        assert_eq!(measure_candidate_spec_footprint_from_bytes(&spec, None), (1, 16));
+        Ok(())
+    }
+}
+
+mod measure_candidate_spec_footprint {
+    use super::*;
+
+    #[test]
+    fn resolves_strictly_against_repo_and_never_falls_back_to_cwd() -> Result<(), String> {
+        let dir = fresh_dir("rti-footprint");
+        let repo = WatchRepoPath::try_new(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+        let rule_file = dir.join("rule.yml");
+        fs::write(&rule_file, "id: test\nlanguage: rust\n").map_err(|e| e.to_string())?;
+        let bin_file = dir.join("bin.rule");
+        fs::write(&bin_file, [0xffu8, 0xfeu8]).map_err(|e| e.to_string())?;
+
+        let rel = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(measure_candidate_spec_footprint(&repo, &rel), (2, 24));
+        let abs = CandidateSpec::try_new(rule_file.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+        assert_eq!(measure_candidate_spec_footprint(&repo, &abs), (2, 24));
+        let bin = CandidateSpec::try_new("bin.rule".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(measure_candidate_spec_footprint(&repo, &bin), (1, 8));
+
+        // `Cargo.toml` exists in the test process CWD, NOT in `dir`: must NOT read CWD's file!
+        let cwd_only =
+            CandidateSpec::try_new("Cargo.toml".to_owned()).map_err(|e| e.to_string())?;
+        assert!(std::path::Path::new("Cargo.toml").is_file());
+        assert!(!dir.join("Cargo.toml").exists());
+        assert_eq!(measure_candidate_spec_footprint(&repo, &cwd_only), (1, "Cargo.toml".len()));
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+}
+
+mod prepare_staged_rule_file_with_io {
+    use super::*;
+
+    #[test]
+    fn stages_bytes_rejects_invalid_paths_and_cleans_up_on_write_failure() -> Result<(), String> {
+        let dir = fresh_dir("rti-stage-io");
+        let fix_oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(11).ok_or("nz")?);
+
+        // Happy path
+        let staged = prepare_staged_rule_file_with_io(
+            &dir,
+            &fix_oid,
+            &temp_id,
+            b"id: ok\n",
+            &mut |p| fs::create_dir(p),
+            &mut |p, b| fs::write(p, b),
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            staged,
+            StagedRuleFile {
+                stage_dir: staged.stage_dir.clone(),
+                rule_path: staged.stage_dir.join("rule.yml"),
+                rule_spec: CandidateSpec::try_new(
+                    staged.stage_dir.join("rule.yml").to_string_lossy().into_owned()
+                )
+                .map_err(|e| e.to_string())?,
+            }
+        );
+        assert_eq!(fs::read(&staged.rule_path).map_err(|e| e.to_string())?, b"id: ok\n");
+
+        // Oversized scratch_dir (>4096) fails scratch_dir absolutization; near-limit absolute
+        // scratch_dir (<=4096) overflows CandidateSpec once stage suffix + rule.yml are joined.
+        let over_scratch = PathBuf::from(format!("/{}", "a".repeat(4100)));
+        assert!(matches!(
+            prepare_staged_rule_file_with_io(
+                &over_scratch,
+                &fix_oid,
+                &temp_id,
+                b"id: x\n",
+                &mut |_| Ok(()),
+                &mut |_, _| Ok(()),
+            ),
+            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                field: "scratch_dir",
+                ..
+            })
+        ));
+        let huge = PathBuf::from(format!("/{}", "a".repeat(4080)));
+        let mut dir_called = false;
+        let mut write_called_huge = false;
+        let huge_err = prepare_staged_rule_file_with_io(
+            &huge,
+            &fix_oid,
+            &temp_id,
+            b"id: x\n",
+            &mut |_| {
+                dir_called = true;
+                Ok(())
+            },
+            &mut |_, _| {
+                write_called_huge = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            huge_err,
+            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig { field: "candidate", .. })
+        ));
+        assert!(!dir_called);
+        assert!(!write_called_huge);
+
+        // Relative scratch_dir is absolutized before constructing rule_path and rule_spec.
+        let rel_staged = prepare_staged_rule_file_with_io(
+            std::path::Path::new("relative-stage-root"),
+            &fix_oid,
+            &temp_id,
+            b"id: rel\n",
+            &mut |_| Ok(()),
+            &mut |_, _| Ok(()),
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(rel_staged.stage_dir.is_absolute());
+        assert!(rel_staged.rule_path.is_absolute());
+        assert!(std::path::Path::new(rel_staged.rule_spec.as_str()).is_absolute());
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn cleans_up_partial_dir_on_io_failures() -> Result<(), String> {
+        let dir = fresh_dir("rti-stage-io-err");
+        let fix_oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(12).ok_or("nz")?);
+
+        // create_dir failure -> Io error, write not called
+        let mut write_called = false;
+        let mkdir_err = prepare_staged_rule_file_with_io(
+            &dir,
+            &fix_oid,
+            &temp_id,
+            b"id: x\n",
+            &mut |_| Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists")),
+            &mut |_, _| {
+                write_called = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            mkdir_err,
+            Err(symbiote_babl_runner::error::RunnerError::Io {
+                operation: "create staged rule directory",
+                ..
+            })
+        ));
+        assert!(!write_called);
+
+        // write failure -> removes newly created stage_dir and returns Io error
+        let mut created_dir = PathBuf::new();
+        let write_err = prepare_staged_rule_file_with_io(
+            &dir,
+            &fix_oid,
+            &temp_id,
+            b"id: x\n",
+            &mut |p| {
+                created_dir = p.to_path_buf();
+                fs::create_dir(p)
+            },
+            &mut |_, _| Err(std::io::Error::other("disk full")),
+        );
+        assert!(matches!(
+            write_err,
+            Err(symbiote_babl_runner::error::RunnerError::Io {
+                operation: "write staged rule file",
+                ..
+            })
+        ));
+        assert!(!created_dir.exists(), "partial stage directory must be removed on write failure");
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+}
+
+mod prepare_staged_rule_file {
+    use super::*;
+
+    #[test]
+    fn creates_unique_staged_copy_and_refuses_collisions() -> Result<(), String> {
+        let dir = fresh_dir("rti-stage");
+        let fix_oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+        let temp_a = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(21).ok_or("nz")?);
+        let temp_b = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(22).ok_or("nz")?);
+
+        let s1 = prepare_staged_rule_file(&dir, &fix_oid, &temp_a, b"id: a\n")
+            .map_err(|e| e.to_string())?;
+        let s2 = prepare_staged_rule_file(&dir, &fix_oid, &temp_b, b"id: b\n")
+            .map_err(|e| e.to_string())?;
+        assert_ne!(s1.stage_dir, s2.stage_dir);
+        assert_eq!(fs::read(&s1.rule_path).map_err(|e| e.to_string())?, b"id: a\n");
+        assert_eq!(fs::read(&s2.rule_path).map_err(|e| e.to_string())?, b"id: b\n");
+
+        // Reusing the same owner/seq collides with s1.stage_dir and fails closed without overwriting.
+        let temp_dup = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(21).ok_or("nz")?);
+        let dup_err = prepare_staged_rule_file(&dir, &fix_oid, &temp_dup, b"id: clobber\n");
+        assert!(matches!(
+            dup_err,
+            Err(symbiote_babl_runner::error::RunnerError::Io {
+                operation: "create staged rule directory",
+                ..
+            })
+        ));
+        assert_eq!(fs::read(&s1.rule_path).map_err(|e| e.to_string())?, b"id: a\n");
+
+        // Near-limit absolute scratch_dir fails closed with InvalidConfig (candidate overflow).
+        let huge = PathBuf::from(format!("/{}", "a".repeat(4080)));
+        assert!(matches!(
+            prepare_staged_rule_file(&huge, &fix_oid, &temp_a, b"id: x\n"),
+            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig { field: "candidate", .. })
+        ));
+
         drop(fs::remove_dir_all(&dir));
         Ok(())
     }
