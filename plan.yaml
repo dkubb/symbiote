@@ -2541,6 +2541,25 @@ tasks:
     validate PASS, cargo xtask fmt-check PASS, cargo xtask docs PASS, cargo xtask
     verify PASS, and cargo test --manifest-path xtask/Cargo.toml (561/561 unit+property
     + 2/2 integration PASS).'
+- id: T-SDLC-CONSOLIDATED-RTI-WORKFLOW
+  title: Sync symbiote-sdlc with portable sdlc 2026-12-v4 consolidated RTI workflow
+  description: 'Maturity: publishable. SDLC-only change. Update skills/symbiote-sdlc/SKILL.md
+    (bump metadata.version to 2026-12-v8) and skills/symbiote-sdlc/references/gates.md
+    (§§ 3–5) to compose portable sdlc (2026-12-v4, references/verification-and-testing.md
+    §§ 3, 5, 8) for the consolidated rust-test-isolator (rti) workflow (--coverage
+    --mutate, --function with generic whitespace normalization, --all-functions --jobs
+    N --fail-fast, --verbose HEAD, --json A..B / A.. ranges, --capture-parent, exit
+    0/1/2 semantics, zero-mutant accounting, survivor source diffs, and default
+    PROPTEST_RNG_SEED=0 during --coverage) while keeping symbiote-sdlc a thin Symbiote-local
+    overlay retaining cargo xtask rti / rti-all wrappers, RTI_BIN / RTI_MUTANTS
+    (cargo-verus-mutants), and the transitional #[path] / check_blackbox_unit_prop_imports
+    bridge to T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS. Validate with lower-power
+    (flash) read-back probe, dag-chart validate, cargo xtask fmt-check, cargo xtask
+    docs, cargo xtask verify, cargo xtask commit-msg, plan_08, and app_11.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-SDLC-CURRENT-STATE-DOCS
 - id: T-DOC-RETIRE-VERIN-FEATURE-REQUESTS
   title: Retire resolved docs/verin-feature-requests.md and remove verin_pin doc check
   description: 'Maturity: publishable. Operationalizes the current-state documentation
