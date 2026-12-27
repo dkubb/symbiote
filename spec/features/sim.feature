@@ -459,9 +459,9 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
     @SIM-45 @DST
     Scenario: Many runs of sym watch over one signal log keep each failure and the position of each commit
       Given a repository whose watched ref moves to newer and older commits, and whose sweeps pass, fail with or without a receipt, reach their time limit, or are interrupted
-      When sym watch runs over it several times with one signal log, git fails now and then, and some runs are killed
+      When sym watch runs over it several times with one signal log, rulings and proposals are recorded between runs, git fails now and then, and some runs are killed
       Then the commands of each cycle run as planned, in a worktree of the commit that git named last
       And each sweep starts where the last finished sweep of its commit ended, and a commit gets no more cycles of commands in one run after three sweeps that broke without a finished one between
-      And the log gets exactly the failures that each command reports, with an artifact that has its output
+      And the log keeps all recorded rulings and proposals alongside the failures that each command reports, with an artifact that has its output
       And a kill loses nothing else than a torn last line and, until T-BUG-WATCH-KILL-LOSES-FAILURES is fixed, failures of the sweep that it splits
       And each run that ends reports what it did, and leaves no worktree and no target directory behind

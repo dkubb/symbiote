@@ -236,3 +236,12 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       When a second concurrent writer attempts to open or append to the same signal log before the active writer releases the lock
       Then the concurrent writer fails closed with lock contention without mutating committed signals or corrupting causal sequence heads
       And once the active writer releases the exclusive lock a subsequent writer opens and appends monotonically
+
+  Rule: Shared causal signal logs replay watch records, babl-f records, and bare review signals through one fail-closed decoder
+
+    @BABL-26
+    Scenario: Watch and babl-f replay shared signal logs containing watch records, human rulings, proposals, backtests, and bare review events
+      Given a shared append-only signal log containing FormatVersion 2 and legacy FormatVersion 1 watch records, FormatVersion 1 causal babl-f ruling, proposal, and backtest records with recorded depths, and bare review SignalEvent lines
+      When both sym watch and sym babl-f replay the shared signal log and sym watch resumes evaluation
+      Then both commands admit every valid SignalEvent into the causal SignalLog with full event capacity and matching causal depths while rejecting lines with mismatched depth, unsupported format versions, over-length payloads, unknown fields, or causal violations
+      And sym watch restores per-commit verification and seed-window state only from watch records while keeping its next watch EventId sequence monotonic across all admitted watch producer events

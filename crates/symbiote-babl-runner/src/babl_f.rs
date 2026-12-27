@@ -543,6 +543,49 @@ pub fn parse_babl_f_preferences_markdown(
 /// Map of producer IDs to their latest `(seq, EventId)` heads.
 pub type ProducerHeads = BTreeMap<u16, (u64, EventId)>;
 
+enum DecodedSignalLine {
+    BablRecord { event_id: EventId, expected_depth: u16, event: SignalEvent },
+    WatchRecord(Box<WatchSignalLogRecord>),
+    BareReviewEvent { event_id: EventId, event: SignalEvent },
+}
+
+/// Replayed contents of a shared `babl-f` / `sym watch` / `sym review` JSONL signal log.
+pub(crate) struct ReplayedSharedSignalLog {
+    pub(crate) watch_records: Vec<WatchSignalLogRecord>,
+    pub(crate) log: SignalLog,
+    pub(crate) heads: ProducerHeads,
+}
+
+fn decode_shared_signal_line(
+    raw_line: &str,
+    line_no: usize,
+    import_seq: &mut u64,
+) -> Result<DecodedSignalLine, RunnerError> {
+    if let Ok(rec) = decode_babl_signal_record(raw_line, line_no) {
+        return Ok(DecodedSignalLine::BablRecord {
+            event_id: rec.event_id(),
+            expected_depth: rec.depth().as_u16(),
+            event: rec.event().clone(),
+        });
+    }
+    if let Ok(watch_rec) = serde_json::from_str::<WatchSignalLogRecord>(raw_line) {
+        return Ok(DecodedSignalLine::WatchRecord(Box::new(watch_rec)));
+    }
+    if let Ok(event) = serde_json::from_str::<SignalEvent>(raw_line) {
+        let seq = *import_seq;
+        *import_seq = seq.saturating_add(1);
+        let id = EventId::try_new(BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, seq)
+            .map_err(|err| babl_f_err("signal_log", format!("line {line_no}: {err:?}")))?;
+        return Ok(DecodedSignalLine::BareReviewEvent { event_id: id, event });
+    }
+    Err(babl_f_err(
+        "signal_log",
+        format!(
+            "line {line_no} failed babl-f/watch signal log decoding (unsupported version, unknown field, or invariant violation)"
+        ),
+    ))
+}
+
 /// Decode one JSONL line from a `babl-f`, `sym watch`, or `sym review` signal log.
 ///
 /// # Errors
@@ -554,41 +597,24 @@ pub fn decode_signal_line(
     line_no: usize,
     import_seq: &mut u64,
 ) -> Result<(EventId, Option<u16>, SignalEvent), RunnerError> {
-    if let Ok(rec) = decode_babl_signal_record(raw_line, line_no) {
-        return Ok((rec.event_id(), Some(rec.depth().as_u16()), rec.event().clone()));
+    match decode_shared_signal_line(raw_line, line_no, import_seq)? {
+        DecodedSignalLine::BablRecord { event_id, expected_depth, event } => {
+            Ok((event_id, Some(expected_depth), event))
+        }
+        DecodedSignalLine::WatchRecord(watch_rec) => {
+            Ok((watch_rec.event_id, None, watch_rec.event))
+        }
+        DecodedSignalLine::BareReviewEvent { event_id, event } => Ok((event_id, None, event)),
     }
-    if let Ok(watch_rec) = serde_json::from_str::<WatchSignalLogRecord>(raw_line) {
-        return Ok((watch_rec.event_id, None, watch_rec.event));
-    }
-    if let Ok(event) = serde_json::from_str::<SignalEvent>(raw_line) {
-        let seq = *import_seq;
-        *import_seq = seq.saturating_add(1);
-        let id = EventId::try_new(BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID, seq)
-            .map_err(|err| babl_f_err("signal_log", format!("line {line_no}: {err:?}")))?;
-        return Ok((id, None, event));
-    }
-    Err(babl_f_err(
-        "signal_log",
-        format!(
-            "line {line_no} failed babl-f/watch signal log decoding (unsupported version, unknown field, or invariant violation)"
-        ),
-    ))
 }
 
-/// Replay a `babl-f` JSONL string into a validated causal [`SignalLog`] and
-/// per-producer monotonic sequence heads fail-closed.
-///
-/// Accepts canonical `BablSignalLogRecord` lines (verifying recorded `depth`),
-/// `sym watch` `SignalLogRecord` lines, and bare `sym review` `SignalEvent`
-/// lines while rejecting unsupported `format_version` discriminators, unknown
-/// fields, over-length lines, tampered causal depths, and causal violations.
-///
-/// # Errors
-///
-/// Returns [`RunnerError::InvalidConfig`] on any decoding or causal violation.
-pub fn decode_babl_f_signal_log_str(
+/// Replay a shared `babl-f` / `sym watch` / `sym review` JSONL string into
+/// watch records, a full-capacity causal [`SignalLog`], and per-producer heads
+/// fail-closed.
+pub(crate) fn replay_shared_signal_log_str(
     content: &str,
-) -> Result<(SignalLog, ProducerHeads), RunnerError> {
+) -> Result<ReplayedSharedSignalLog, RunnerError> {
+    let mut watch_records = Vec::new();
     let mut log = SignalLog::new(EventCapacity::MAX, EventCapacity::MAX);
     let mut heads: ProducerHeads = BTreeMap::new();
     let mut import_seq = 1u64;
@@ -604,8 +630,18 @@ pub fn decode_babl_f_signal_log_str(
                 format!("line {line_no} exceeds maximum {MAX_BABL_SIGNAL_LINE_BYTES} bytes"),
             ));
         }
-        let (event_id, expected_depth, event) =
-            decode_signal_line(raw_line, line_no, &mut import_seq)?;
+        let decoded = decode_shared_signal_line(raw_line, line_no, &mut import_seq)?;
+        let (event_id, expected_depth, event, maybe_watch_rec) = match decoded {
+            DecodedSignalLine::BablRecord { event_id, expected_depth, event } => {
+                (event_id, Some(expected_depth), event, None)
+            }
+            DecodedSignalLine::WatchRecord(watch_rec) => {
+                let id = watch_rec.event_id;
+                let event = watch_rec.event.clone();
+                (id, None, event, Some(*watch_rec))
+            }
+            DecodedSignalLine::BareReviewEvent { event_id, event } => (event_id, None, event, None),
+        };
         let accepted = log.admit(event_id, event).map_err(|refusal| {
             babl_f_err(
                 "signal_log",
@@ -623,11 +659,32 @@ pub fn decode_babl_f_signal_log_str(
                 ),
             ));
         }
+        if let Some(watch_rec) = maybe_watch_rec {
+            watch_records.push(watch_rec);
+        }
         let admitted = accepted.id();
         let _ = heads.insert(*admitted.producer(), (*admitted.seq(), admitted));
     }
 
-    Ok((log, heads))
+    Ok(ReplayedSharedSignalLog { watch_records, log, heads })
+}
+
+/// Replay a `babl-f` JSONL string into a validated causal [`SignalLog`] and
+/// per-producer monotonic sequence heads fail-closed.
+///
+/// Accepts canonical `BablSignalLogRecord` lines (verifying recorded `depth`),
+/// `sym watch` `SignalLogRecord` lines, and bare `sym review` `SignalEvent`
+/// lines while rejecting unsupported `format_version` discriminators, unknown
+/// fields, over-length lines, tampered causal depths, and causal violations.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] on any decoding or causal violation.
+pub fn decode_babl_f_signal_log_str(
+    content: &str,
+) -> Result<(SignalLog, ProducerHeads), RunnerError> {
+    let replayed = replay_shared_signal_log_str(content)?;
+    Ok((replayed.log, replayed.heads))
 }
 
 fn load_signal_log_file(path: &SignalLogPath) -> Result<(SignalLog, ProducerHeads), RunnerError> {

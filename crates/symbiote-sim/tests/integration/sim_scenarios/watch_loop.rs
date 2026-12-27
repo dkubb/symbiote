@@ -33,10 +33,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
-    ProcessFailure, ProcessOutput, ProcessRunner,
+    ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, FakeProcessRunner, ProcessError,
+    ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
 };
-use symbiote_babl::{ReproWitness, SignalBody};
+use symbiote_babl::{ClaimStatus, HumanVerdict, RationaleText, ReproWitness, SignalBody};
+use symbiote_babl_runner::babl_f::{
+    BablFDecideOptions, BablFProposeOptions, BablFRecordMode, execute_babl_f_decide,
+    execute_babl_f_propose,
+};
 use symbiote_babl_runner::types::{OutputFormat, PollIntervalMs, SeedCount};
 use symbiote_babl_runner::watch::{
     GitRefName, SignalLogPath, SignalLogRecord, WatchCycleLimit, WatchExplorationMode,
@@ -83,6 +87,10 @@ pub(crate) struct WatchLoopReport {
     torn: usize,
     /// Kills between two signals of one sweep.
     split: usize,
+    /// Human rulings recorded via `sym babl-f decide` between watch runs.
+    rulings: usize,
+    /// Proposals recorded via `sym babl-f propose --record` between watch runs.
+    proposals: usize,
 }
 
 /// Whether `seed` fails on `commit`.
@@ -692,19 +700,30 @@ fn lines(bytes: &[u8]) -> usize {
 fn check_log(
     places: &Places,
     before: &[SignalLogRecord],
+    non_watch_lines: usize,
     known: &Known,
     moments: &[Moment],
 ) -> Result<(Vec<SignalLogRecord>, Vec<EventId>), SimError> {
-    let (records, _) = load_signal_log(&places.log).map_err(|_| fail("watch_log_not_readable"))?;
+    let (records, signal_log) =
+        load_signal_log(&places.log).map_err(|_| fail("watch_log_not_readable"))?;
     check(records.starts_with(before), "watch_log_lost_signals")?;
+    check(signal_log.len() == records.len() + non_watch_lines, "watch_log_causal_count")?;
     let bytes = fs::read(&places.log).unwrap_or_default();
     let first = moments.first().map_or(bytes.len(), |moment| moment.log_len);
-    check(lines(&bytes[..first]) == before.len(), "watch_signal_before_a_command")?;
+    check(
+        lines(&bytes[..first]) == before.len() + non_watch_lines,
+        "watch_signal_before_a_command",
+    )?;
     let mut last_signals = Vec::new();
     for (at, moment) in moments.iter().enumerate() {
         let end = moments.get(at + 1).map_or(bytes.len(), |next| next.log_len);
-        let signals = lines(&bytes[..moment.log_len])..lines(&bytes[..end]);
-        let signals = records.get(signals).ok_or_else(|| fail("watch_log_lines"))?;
+        let start_watch = lines(&bytes[..moment.log_len])
+            .checked_sub(non_watch_lines)
+            .ok_or_else(|| fail("watch_log_lines"))?;
+        let end_watch = lines(&bytes[..end])
+            .checked_sub(non_watch_lines)
+            .ok_or_else(|| fail("watch_log_lines"))?;
+        let signals = records.get(start_watch..end_watch).ok_or_else(|| fail("watch_log_lines"))?;
         match &moment.effect {
             Some(effect) => {
                 check_signals(places, effect, signals)?;
@@ -784,11 +803,12 @@ fn check_report(report: &WatchReport, expected: &Expected<'_>) -> Result<(), Sim
 }
 
 /// Undo what a run did after it was killed in or after one of its commands. Returns what the log
-/// then has, how many lines that is, and the watched commit.
+/// then has, how many watch lines that is, and the watched commit.
 fn kill(
     rng: &mut SimRng,
     report: &mut WatchLoopReport,
     places: &Places,
+    non_watch_lines: usize,
     moments: &[Moment],
 ) -> Result<(Known, usize, usize), SimError> {
     let at = rng.next_usize_below(moments.len().max(1));
@@ -826,12 +846,158 @@ fn kill(
         }
     }
     report.killed += 1;
-    Ok((known, lines(&bytes[..whole]), moment.head))
+    let watch_count = lines(&bytes[..whole])
+        .checked_sub(non_watch_lines)
+        .ok_or_else(|| fail("watch_log_lines"))?;
+    Ok((known, watch_count, moment.head))
+}
+
+/// Record one human ruling (`sym babl-f decide`) targeting an open watch signal.
+fn record_ruling(
+    rng: &mut SimRng,
+    report: &mut WatchLoopReport,
+    places: &Places,
+    repo_path: WatchRepoPath,
+    signal_log_path: SignalLogPath,
+    before: &[SignalLogRecord],
+    non_watch_lines: &mut usize,
+) -> Result<(), SimError> {
+    let (_, causal_log) =
+        load_signal_log(&places.log).map_err(|_| fail("watch_log_not_readable"))?;
+    let open_candidates: Vec<(EventId, ClaimStatus)> = before
+        .iter()
+        .filter_map(|rec| {
+            let status = causal_log.effective_status(rec.event_id)?;
+            matches!(status, ClaimStatus::Observed | ClaimStatus::Proposed | ClaimStatus::Contested)
+                .then_some((rec.event_id, status))
+        })
+        .collect();
+    if open_candidates.is_empty() {
+        return Ok(());
+    }
+    let (target_event, status) = open_candidates[rng.next_usize_below(open_candidates.len())];
+    let verdicts: &[HumanVerdict] = match status {
+        ClaimStatus::Observed => {
+            &[HumanVerdict::Rejected, HumanVerdict::Contested, HumanVerdict::Deferred]
+        }
+        ClaimStatus::Proposed => &[
+            HumanVerdict::Accepted,
+            HumanVerdict::Modified,
+            HumanVerdict::Superseded,
+            HumanVerdict::Rejected,
+            HumanVerdict::Contested,
+        ],
+        ClaimStatus::Contested => &[
+            HumanVerdict::Accepted,
+            HumanVerdict::Modified,
+            HumanVerdict::Superseded,
+            HumanVerdict::Rejected,
+            HumanVerdict::Deferred,
+        ],
+        ClaimStatus::Inferred
+        | ClaimStatus::Accepted
+        | ClaimStatus::Superseded
+        | ClaimStatus::Rejected => &[],
+    };
+    if verdicts.is_empty() {
+        return Ok(());
+    }
+    let verdict = verdicts[rng.next_usize_below(verdicts.len())];
+    let rationale = RationaleText::try_new("dst watch loop ruling".to_owned())
+        .map_err(|_| fail("watch_fixture"))?;
+    let opts = BablFDecideOptions {
+        repo_path,
+        signal_log: Some(signal_log_path),
+        target_event,
+        verdict,
+        rationale,
+        preferences: None,
+        commit_oid: None,
+        supersedes_rule: None,
+        trade_off: None,
+        retirement_gate: None,
+        format: OutputFormat::Json,
+    };
+    let mut runner = FakeProcessRunner::new();
+    let ruled = with_sync(Rc::new(|_| Ok(())), || execute_babl_f_decide(&opts, &mut runner))
+        .map_err(|_| fail("watch_ruling_failed"))?;
+    *non_watch_lines += 1;
+    report.rulings += 1;
+    let (recs_after, log_after) =
+        load_signal_log(&places.log).map_err(|_| fail("watch_log_not_readable"))?;
+    check(recs_after == before, "watch_ruling_mutated_watch_records")?;
+    check(log_after.len() == before.len() + *non_watch_lines, "watch_log_causal_count")?;
+    check(
+        log_after.effective_status(target_event) == Some(ruled.resulting_status),
+        "watch_ruling_effective_status",
+    )
+}
+
+/// Record promotion proposals (`sym babl-f propose --record`) into the shared signal log.
+fn record_proposals(
+    report: &mut WatchLoopReport,
+    places: &Places,
+    repo_path: WatchRepoPath,
+    signal_log_path: SignalLogPath,
+    before: &[SignalLogRecord],
+    non_watch_lines: &mut usize,
+) -> Result<(), SimError> {
+    let opts = BablFProposeOptions {
+        repo_path,
+        signal_log: Some(signal_log_path),
+        preferences: None,
+        commit_oid: None,
+        record_mode: BablFRecordMode::AppendToLog,
+        format: OutputFormat::Json,
+    };
+    let mut runner = FakeProcessRunner::new();
+    let proposed = with_sync(Rc::new(|_| Ok(())), || execute_babl_f_propose(&opts, &mut runner))
+        .map_err(|_| fail("watch_propose_failed"))?;
+    let added = proposed.recorded_event_ids.len();
+    *non_watch_lines += added;
+    report.proposals += added;
+    let (recs_after, log_after) =
+        load_signal_log(&places.log).map_err(|_| fail("watch_log_not_readable"))?;
+    check(recs_after == before, "watch_propose_mutated_watch_records")?;
+    check(log_after.len() == before.len() + *non_watch_lines, "watch_log_causal_count")
+}
+
+/// Record a human ruling (`sym babl-f decide`) or promotion proposal (`sym babl-f propose`)
+/// into the shared signal log between watch runs, verifying that watch-log replay stays intact.
+fn interleave_babl_f_records(
+    rng: &mut SimRng,
+    report: &mut WatchLoopReport,
+    places: &Places,
+    before: &[SignalLogRecord],
+    non_watch_lines: &mut usize,
+) -> Result<(), SimError> {
+    if before.is_empty() {
+        return Ok(());
+    }
+    let log_str = places.log.to_string_lossy().into_owned();
+    let signal_log_path = SignalLogPath::try_new(log_str).map_err(|_| fail("watch_fixture"))?;
+    let repo_path = WatchRepoPath::try_new(".".to_owned()).map_err(|_| fail("watch_fixture"))?;
+    if rng.chance_percent(55) {
+        record_ruling(
+            rng,
+            report,
+            places,
+            repo_path.clone(),
+            signal_log_path.clone(),
+            before,
+            non_watch_lines,
+        )?;
+    }
+    if rng.chance_percent(40) {
+        record_proposals(report, places, repo_path, signal_log_path, before, non_watch_lines)?;
+    }
+    Ok(())
 }
 
 /// Run the watch several times over one repository.
 pub(crate) fn run_watch_loop_chaos(seed: u64) -> Result<WatchLoopReport, SimError> {
     let mut rng = SimRng::from_u64(seed ^ 0x3a7c_4100);
+    let mut babl_rng = SimRng::from_u64(seed ^ 0x9e37_79b9);
     let mut report = WatchLoopReport::default();
     let dir = Scratch::new().ok_or_else(|| fail("watch_fixture"))?;
     let (log, worktrees) = (dir.path().join("log/signals.jsonl"), dir.path().join("scratch"));
@@ -842,6 +1008,7 @@ pub(crate) fn run_watch_loop_chaos(seed: u64) -> Result<WatchLoopReport, SimErro
     let mut known = Known::default();
     let mut head = 0;
     let mut before: Vec<SignalLogRecord> = Vec::new();
+    let mut non_watch_lines = 0_usize;
     for _ in 0..RUNS {
         let options = options(&mut rng, &places).ok_or_else(|| fail("watch_fixture"))?;
         let interrupt = AtomicBool::new(false);
@@ -888,7 +1055,7 @@ pub(crate) fn run_watch_loop_chaos(seed: u64) -> Result<WatchLoopReport, SimErro
         if let Some(rule) = broken {
             return Err(fail(rule));
         }
-        let (records, last_signals) = check_log(&places, &before, &end, &moments)?;
+        let (records, last_signals) = check_log(&places, &before, non_watch_lines, &end, &moments)?;
         // Something else, such as a lock file, may stay.
         let left = fs::read_dir(&places.worktrees).into_iter().flatten().flatten().any(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -913,9 +1080,16 @@ pub(crate) fn run_watch_loop_chaos(seed: u64) -> Result<WatchLoopReport, SimErro
         (known, before) = (end, records);
         if rng.chance_percent(35) {
             let count;
-            (known, count, head) = kill(&mut rng, &mut report, &places, &moments)?;
+            (known, count, head) = kill(&mut rng, &mut report, &places, non_watch_lines, &moments)?;
             before.truncate(count);
         }
+        interleave_babl_f_records(
+            &mut babl_rng,
+            &mut report,
+            &places,
+            &before,
+            &mut non_watch_lines,
+        )?;
     }
     Ok(report)
 }
@@ -923,7 +1097,7 @@ pub(crate) fn run_watch_loop_chaos(seed: u64) -> Result<WatchLoopReport, SimErro
 /// Bound to `spec/features/sim.feature` (`@SIM-45`).
 #[test]
 fn watch_keeps_each_failure_and_seed_position_over_many_runs() {
-    let mut total = [0_usize; 12];
+    let mut total = [0_usize; 14];
     for seed in 1..=40 {
         let ran = run_watch_loop_chaos(seed);
         assert!(ran.is_ok(), "watch loop seed {seed}: {ran:?}");
@@ -941,6 +1115,8 @@ fn watch_keeps_each_failure_and_seed_position_over_many_runs() {
             ran.killed,
             ran.torn,
             ran.split,
+            ran.rulings,
+            ran.proposals,
         ]) {
             *sum += count;
         }
