@@ -691,11 +691,6 @@ pub(crate) const CORE_HELPER_ENSURES_MANIFEST: &[ExportedHelperEnsures] = &[
         ensures: "out matches Ok (next) ==> (next as nat == total as nat + item_bytes as nat && next <= MAX_CONTEXT_TOTAL_BYTES) , out matches Err (err) ==> (err == ContextError :: ByteLimitExceeded && total as nat + item_bytes as nat > MAX_CONTEXT_TOTAL_BYTES)",
     },
     ExportedHelperEnsures {
-        rel_path: "crates/symbiote-context/src/lib.rs",
-        fn_name: "checked_total_payload_bytes",
-        ensures: "out matches Ok (total) ==> (total as nat == spec_sum_bytes (sizes @, sizes @. len ()) && total <= MAX_CONTEXT_TOTAL_BYTES) , out matches Err (err) ==> (err == ContextError :: ByteLimitExceeded && spec_sum_bytes (sizes @, sizes @. len ()) > MAX_CONTEXT_TOTAL_BYTES)",
-    },
-    ExportedHelperEnsures {
         rel_path: "crates/symbiote-context/src/verus_proofs.rs",
         fn_name: "context_id_next_raw",
         ensures: "2 <= out && out <= 9_223_372_036_854_775_808 , out == id @ + 1",

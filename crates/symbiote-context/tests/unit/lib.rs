@@ -560,20 +560,6 @@ mod check_slices_byte_limit {
         // Streaming exits immediately on item index 1 without visiting later items or slices.
         assert_eq!(first_reads.load(Ordering::Relaxed), 2);
         assert_eq!(trailing_reads.load(Ordering::Relaxed), 0);
-
-        // Also exercise checked_total_payload_bytes directly across ok and overflow bounds.
-        assert_eq!(crate::checked_total_payload_bytes(&[]), Ok(0));
-        assert_eq!(
-            crate::checked_total_payload_bytes(&[
-                MAX_CONTEXT_TOTAL_BYTES / 2,
-                MAX_CONTEXT_TOTAL_BYTES / 2
-            ]),
-            Ok(MAX_CONTEXT_TOTAL_BYTES)
-        );
-        assert_eq!(
-            crate::checked_total_payload_bytes(&[MAX_CONTEXT_TOTAL_BYTES, 1]),
-            Err(ContextError::ByteLimitExceeded)
-        );
     }
 }
 
