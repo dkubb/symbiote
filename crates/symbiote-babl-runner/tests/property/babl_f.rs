@@ -1280,6 +1280,7 @@ mod execute_babl_f_propose_with_store {
 
 mod append_line_durably {
     use core::cell::Cell;
+    use std::collections::BTreeSet;
     use std::io;
     use std::path::Path;
     use std::rc::Rc;
@@ -1407,6 +1408,72 @@ mod append_line_durably {
                 prop_assert_eq!(fs::read_to_string(&log_file).unwrap_or_default(), expected);
             }
             drop(fs::remove_dir_all(&dir));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        /// Rulings one after the other get numbers of their own, and each one ends its claim, so
+        /// that a second ruling on it is refused and writes nothing.
+        #[test]
+        fn rulings_one_after_the_other_keep_the_log_readable(
+            targets in prop::collection::vec(1_u64..=4, 1..8),
+        ) {
+            let dir = fresh_prop_dir("babl-rulings");
+            let log = dir.join("signals.jsonl");
+            let mut text = String::new();
+            for seq in 1..=4 {
+                let line = EventId::try_new(7, seq).ok().zip(prop_obs(
+                    SignalSource::DstSweep,
+                    WorkStratum::L2,
+                    "seen",
+                    None,
+                ));
+                let line = line.and_then(|(id, event)| prop_jsonl_line(id, event));
+                prop_assert!(line.is_some());
+                text.push_str(&line.unwrap_or_default());
+                text.push('\n');
+            }
+            prop_assert!(fs::write(&log, &text).is_ok());
+            let options = |seq: u64| {
+                Some(BablFDecideOptions {
+                    repo_path: WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?,
+                    signal_log: SignalLogPath::try_new(log.to_string_lossy().into_owned()).ok(),
+                    target_event: EventId::try_new(7, seq).ok()?,
+                    verdict: HumanVerdict::Rejected,
+                    rationale: RationaleText::try_new("because".to_owned()).ok()?,
+                    preferences: None,
+                    commit_oid: None,
+                    supersedes_rule: None,
+                    trade_off: None,
+                    retirement_gate: None,
+                    format: OutputFormat::Json,
+                })
+            };
+            let mut decided = BTreeSet::new();
+            for seq in targets {
+                let before = fs::read(&log).unwrap_or_default();
+                let options = options(seq);
+                prop_assert!(options.is_some());
+                let told = options.and_then(|options| {
+                    execute_babl_f_decide(&options, &mut FakeProcessRunner::new()).ok()
+                });
+                let is_new = decided.insert(seq);
+                prop_assert_eq!(told.is_some(), is_new);
+                let next = u64::try_from(decided.len()).unwrap_or(0);
+                if let Some(told) = told {
+                    prop_assert_eq!(Some(told.event_id), EventId::try_new(14, next).ok());
+                } else {
+                    prop_assert_eq!(fs::read(&log).unwrap_or_default(), before);
+                }
+            }
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            drop(fs::remove_dir_all(&dir));
+            let read = decode_babl_f_signal_log_str(&text);
+            prop_assert!(read.is_ok());
+            let count = read.map_or(0, |(log, _)| log.accepted().len());
+            prop_assert_eq!(count, 4 + decided.len());
         }
     }
 }

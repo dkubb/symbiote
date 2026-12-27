@@ -1484,9 +1484,14 @@ mod execute_babl_f_propose_with_store {
 
 mod append_line_durably {
     use core::cell::Cell;
+    use core::time::Duration;
     use std::io;
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
     use std::path::Path;
     use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::thread;
 
     use super::*;
     use symbiote_babl_runner::RunnerError;
@@ -1585,6 +1590,69 @@ mod append_line_durably {
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    /// Rule on the observation `7:<seq>`.
+    fn ruling(
+        log: &std::path::Path,
+        preferences: Option<&std::path::Path>,
+        seq: u64,
+    ) -> Option<BablFDecideOptions> {
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        Some(BablFDecideOptions {
+            repo_path: WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?,
+            signal_log: Some(SignalLogPath::try_new(text(log)).ok()?),
+            target_event: EventId::try_new(7, seq).ok()?,
+            verdict: HumanVerdict::Rejected,
+            rationale: RationaleText::try_new("because".to_owned()).ok()?,
+            preferences: preferences.and_then(|path| PreferencesPath::try_new(text(path)).ok()),
+            commit_oid: None,
+            supersedes_rule: None,
+            trade_off: None,
+            retirement_gate: None,
+            format: OutputFormat::Json,
+        })
+    }
+
+    /// Someone rules while an earlier ruling still reads the preferences, after it read the log.
+    ///
+    /// Known flaw: `T-BUG-BABLF-SAME-NUMBER-TWICE`. Remove `should_panic` with the fix.
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "two rulings spoiled the log")]
+    fn ruling_during_another_one_keeps_the_log_readable() {
+        let dir = fresh_temp_dir("babl-two-rulings");
+        let log = dir.join("signals.jsonl");
+        fs::write(&log, LOG).expect("a log");
+        // The first ruling reads its preferences from a pipe, so that this test holds it there.
+        let (reader, mut writer) = std::io::pipe().expect("a pipe");
+        let preferences = format!("/dev/fd/{}", reader.as_raw_fd());
+        let first = ruling(&log, Some(preferences.as_ref()), 1).expect("options");
+        let second = ruling(&log, None, 2).expect("options");
+        thread::scope(|scope| {
+            drop(scope.spawn(move || {
+                drop(execute_babl_f_decide(&first, &mut FakeProcessRunner::new()));
+                // Without a reader the write below ends, too.
+                drop(reader);
+            }));
+            // This is more than a pipe holds, so that it ends only when the first ruling reads.
+            drop(writer.write_all(&vec![b'\n'; 1 << 18]));
+            let (done, is_done) = mpsc::channel::<()>();
+            drop(scope.spawn(move || {
+                drop(execute_babl_f_decide(&second, &mut FakeProcessRunner::new()));
+                drop(done);
+            }));
+            // With the fix, the second ruling may wait for the first one.
+            let _ = is_done.recv_timeout(Duration::from_secs(2));
+            drop(writer);
+        });
+        let text = fs::read_to_string(&log).expect("a log");
+        drop(fs::remove_dir_all(&dir));
+        let read = decode_babl_f_signal_log_str(&text).map(|_| ());
+        assert!(read.is_ok(), "two rulings spoiled the log: {read:?}");
     }
 }
 
