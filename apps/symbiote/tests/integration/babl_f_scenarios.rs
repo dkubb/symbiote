@@ -754,7 +754,7 @@ impl ProcessRunner for RealGitInspectingRunner {
                     )))
                 }
             }
-            ("ast-grep", _) => {
+            ("ast-grep", ["scan", ..]) => {
                 if has_bug {
                     let msg = r#"{"file":"src/lib.rs","range":{"start":{"line":0,"column":20}},"ruleId":"unwrap","text":"Some(1).unwrap()"}"#;
                     Ok(Some(ProcessOutput::new(

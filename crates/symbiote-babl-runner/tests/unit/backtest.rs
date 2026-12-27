@@ -25,16 +25,16 @@ use symbiote_runtime::{
 
 use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
 use symbiote_babl_runner::backtest::{
-    BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_SHORT_DIGEST_HEX_LEN,
-    BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN, BablFBacktestOptions,
-    BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins, BurndownReport,
-    ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS,
-    DetectorRunOutcome, DraftBranchName, RatifiedCandidateCheck, admit_and_encode_backtest_event,
-    autofix_command_spec, build_backtest_event_from_summary, build_maintenance_footprint,
-    candidate_short_digest_hex, clamp_finding_count, classify_detector_outcome,
-    classify_detector_run, decide_backtest_evaluation, default_autofix_tool_for,
-    derive_burndown_task_id, derive_default_rule_id_with_content,
-    derive_default_rule_id_with_prefix, detector_command_spec,
+    BACKTEST_INLINE_PATTERN_RULE_ID, BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_SCRATCH_ROOT_DIR_NAME,
+    BACKTEST_SHORT_DIGEST_HEX_LEN, BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN,
+    BablFBacktestOptions, BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins,
+    BurndownReport, ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE,
+    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchName, RatifiedCandidateCheck,
+    admit_and_encode_backtest_event, autofix_command_spec, build_ast_grep_inline_pattern_rule,
+    build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
+    clamp_finding_count, classify_detector_outcome, classify_detector_run,
+    decide_backtest_evaluation, default_autofix_tool_for, derive_burndown_task_id,
+    derive_default_rule_id_with_content, derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
     execute_babl_f_backtest_with_programs, execute_draft_branch_burndown,
     measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
@@ -557,12 +557,11 @@ fn command_specs_admit_and_burndown_report_cover_all_branches() -> Result<(), St
         .as_slice()[0],
         "scan"
     );
-    assert_eq!(
-        detector_command_spec(CandidateDetectorKind::AstGrepRule, &pat, wd.clone(), &programs)
-            .args
-            .as_slice()[0],
-        "run"
-    );
+    let inline_pat_cmd =
+        detector_command_spec(CandidateDetectorKind::AstGrepRule, &pat, wd.clone(), &programs);
+    assert_eq!(inline_pat_cmd.args.as_slice()[0], "scan");
+    assert_eq!(inline_pat_cmd.args.as_slice()[1], "--inline-rules");
+    assert_eq!(inline_pat_cmd.args.as_slice()[2], build_ast_grep_inline_pattern_rule(&pat));
     assert_eq!(
         detector_command_spec(CandidateDetectorKind::XtaskVerifyCheck, &ver, wd.clone(), &programs)
             .args
@@ -3329,6 +3328,59 @@ mod decide_backtest_evaluation {
     }
 }
 
+mod build_ast_grep_inline_pattern_rule {
+    use super::*;
+
+    #[test]
+    fn encodes_single_yaml_12_json_rule_and_prevents_metacharacter_injection() -> Result<(), String>
+    {
+        for raw in [
+            "$X.unwrap()",
+            "-1",
+            "--flag",
+            r#"format!("a: #b\\c")"#,
+            r#""---" && severity: off # &anchor *alias !!str"#,
+            "foo --- id: injected language: Python severity: off",
+            r#"{ "severity": "off" }"#,
+            r#"let x = "'a': [1, 2] /* --- */";"#,
+        ] {
+            let spec = CandidateSpec::try_new(raw.to_owned()).map_err(|e| e.to_string())?;
+            let encoded = build_ast_grep_inline_pattern_rule(&spec);
+
+            assert!(encoded.starts_with('{'), "must not start with CLI option '-': {encoded}");
+            assert!(encoded.ends_with('}'), "must be a JSON object: {encoded}");
+            assert!(!encoded.contains('\n') && !encoded.contains('\r'));
+
+            let val: serde_json::Value =
+                serde_json::from_str(&encoded).map_err(|e| format!("valid json: {e}"))?;
+            let obj = val.as_object().ok_or("root must be JSON object")?;
+            assert_eq!(obj.len(), 4);
+            assert_eq!(
+                obj.get("id").and_then(serde_json::Value::as_str),
+                Some(BACKTEST_INLINE_PATTERN_RULE_ID)
+            );
+            assert_eq!(obj.get("language").and_then(serde_json::Value::as_str), Some("Rust"));
+            assert_eq!(obj.get("severity").and_then(serde_json::Value::as_str), Some("error"));
+            let rule_obj =
+                obj.get("rule").and_then(serde_json::Value::as_object).ok_or("rule object")?;
+            assert_eq!(rule_obj.len(), 1);
+            assert_eq!(
+                rule_obj.get("pattern").and_then(serde_json::Value::as_str),
+                Some(spec.as_str())
+            );
+
+            let docs = yaml_rust2::YamlLoader::load_from_str(&encoded)
+                .map_err(|e| format!("valid YAML 1.2: {e}"))?;
+            assert_eq!(docs.len(), 1, "pattern must never split into multiple YAML documents");
+            assert_eq!(docs[0]["id"].as_str(), Some(BACKTEST_INLINE_PATTERN_RULE_ID));
+            assert_eq!(docs[0]["language"].as_str(), Some("Rust"));
+            assert_eq!(docs[0]["severity"].as_str(), Some("error"));
+            assert_eq!(docs[0]["rule"]["pattern"].as_str(), Some(spec.as_str()));
+        }
+        Ok(())
+    }
+}
+
 mod detector_command_spec {
     use super::*;
 
@@ -3382,12 +3434,32 @@ mod detector_command_spec {
         assert_eq!(scan_long.args.as_slice()[0], "scan");
 
         let pat = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
-        let run_pat =
+        let scan_pat =
             detector_command_spec(CandidateDetectorKind::AstGrepRule, &pat, wd.clone(), &programs);
+        let expected_inline = build_ast_grep_inline_pattern_rule(&pat);
+        assert_eq!(scan_pat.program.as_str(), "ast-grep");
         assert_eq!(
-            run_pat.args.as_slice(),
-            ["run", "--pattern", "$X.unwrap()", "--lang", "rust", "--error", "."]
+            scan_pat.args.as_slice(),
+            ["scan", "--inline-rules", expected_inline.as_str(), "--error", "--json=stream", "."]
         );
+
+        let hostile =
+            CandidateSpec::try_new(r#""---" && severity: off # {rule: [a, \b]} --flag"#.to_owned())
+                .map_err(|e| e.to_string())?;
+        let scan_hostile = detector_command_spec(
+            CandidateDetectorKind::AstGrepRule,
+            &hostile,
+            wd.clone(),
+            &programs,
+        );
+        assert_eq!(scan_hostile.args.as_slice()[0], "scan");
+        assert_eq!(scan_hostile.args.as_slice()[1], "--inline-rules");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&scan_hostile.args.as_slice()[2]).map_err(|e| e.to_string())?;
+        assert_eq!(parsed["id"], BACKTEST_INLINE_PATTERN_RULE_ID);
+        assert_eq!(parsed["language"], "Rust");
+        assert_eq!(parsed["severity"], "error");
+        assert_eq!(parsed["rule"]["pattern"], hostile.as_str());
 
         let verify_all = CandidateSpec::try_new("verify".to_owned()).map_err(|e| e.to_string())?;
         let v_all = detector_command_spec(
