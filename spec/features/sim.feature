@@ -459,10 +459,10 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
     @SIM-45 @DST
     Scenario: Many runs of sym watch over one signal log keep each failure and the position of each commit
       Given a repository whose watched ref moves to newer and older commits, and whose sweeps pass, fail with or without a receipt, reach their time limit, or are interrupted
-      When sym watch runs over it several times with one signal log, git fails now and then, and some runs are killed
+      When sym watch runs over it several times with one signal log, rulings and proposals are recorded between runs, git fails now and then, and some runs are killed
       Then the commands of each cycle run as planned, in a worktree of the commit that git named last
       And each sweep starts where the last finished sweep of its commit ended, and a commit gets no more cycles of commands in one run after three sweeps that broke without a finished one between
-      And the log gets exactly the failures that each command reports, with an artifact that has its output
+      And the log keeps all recorded rulings and proposals alongside the failures that each command reports, with an artifact that has its output
       And a kill loses nothing else than a torn last line
       And each run that ends reports what it did, and leaves no worktree and no target directory behind
 
@@ -472,7 +472,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
     Scenario: A mix of sym watch, sym review and sym babl-f keeps one signal log whole
       Given a repository in which sym watch, sym review and sym babl-f use the same signal log
       When they run in any order, with rulings that may not be allowed, and kills that cut the last lines of a command at any byte
-      Then each command uses that log, and sym watch and sym babl-f read what every other one wrote, except that sym watch runs only before the others until T-BUG-WATCH-REFUSES-RULING-IN-LOG is fixed
+      Then each command uses that log, and sym watch and sym babl-f read what every other one wrote
       And a command adds exactly its own signals, with their content, and changes no earlier one, and a refused or reading command writes nothing
       And the claims and preference rules that a later command sees follow from the rulings
       And each undecided observation has one proposal, which is recorded once

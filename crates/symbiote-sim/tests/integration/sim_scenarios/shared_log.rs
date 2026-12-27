@@ -14,9 +14,8 @@
 //!   a later command sees are those of the account;
 //! - each undecided observation is in one cluster, and recorded proposals are not recorded again.
 //!
-//! A known flaw is left out until it is fixed: `sym watch` can't read what the others wrote
-//! (`T-BUG-WATCH-REFUSES-RULING-IN-LOG`), so that it runs only before them. The commands run one
-//! after the other, never at the same time (`T-BUG-BABLF-SAME-NUMBER-TWICE`).
+//! The commands run one after the other, never at the same time
+//! (`T-BUG-BABLF-SAME-NUMBER-TWICE`).
 
 use core::fmt::Write as _;
 use core::num::NonZeroU32;
@@ -589,11 +588,9 @@ impl World {
 
     fn step(&mut self, rng: &mut SimRng) -> Result<(), SimError> {
         let (before, had) = (self.bytes()?, self.signals.len());
-        // Known flaw: `T-BUG-WATCH-REFUSES-RULING-IN-LOG`. With the fix, always let it run.
-        let can_watch = self.signals.iter().all(|signal| *signal.id.producer() == WATCH);
         match rng.next_usize_below(100) {
-            0..30 if can_watch => self.watch(rng)?,
-            0..45 => self.review(rng)?,
+            0..30 => self.watch(rng)?,
+            30..45 => self.review(rng)?,
             45..65 if had > 0 => self.propose(rng)?,
             65..90 if had > 0 => self.decide(rng)?,
             _ => self.look(rng)?,
