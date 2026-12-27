@@ -1890,10 +1890,34 @@ tasks:
     refuse such a ruling with a typed RulingError before anything changes, also if
     the winner is active, because the request contradicts itself. Best done with or
     after T-BUG-BABL-RULE-CHANGE-KEPT-IN-TEXT, which changes the same function.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-BABL-RULE-CHANGE-KEPT-IN-TEXT
+  git_branch: dkubb/fix/babl-winner-superseded-on-replay
+  git_base_revision: 3a987f959363eb4d566dad017239ae79a94f0e87
+  git_head_revision: 8a65a9ca06d8fcf0eb93a53151f317bada3385d9
+  evidence: 'Refused self-contradictory agreeing human rulings that both pick a rule
+    as the TradeOffCaseStudy winner and supersede or retire that same rule (whether
+    active or contested) at both SignalEvent::try_new / wire decode (SignalEventError::ContradictoryRuleTransition)
+    and plan_preference_transitions / apply_human_ruling (RulingError::ContradictoryRuleTransition)
+    before mutating the log or preference states. Added Verus-verified RuleTransitions::target_for_rule,
+    check_ruling_contradicts_trade_off_winner, and live-versus-replay parity and necessity
+    proofs (lemma_ruling_contradiction_blocks_agreeing_winner_transition, lemma_non_contradictory_ruling_live_equals_replay,
+    lemma_contested_winner_transition_witnesses_divergence), raising symbiote-babl
+    Verus obligation floor 561 -> 567 (0 errors, 0 escapes, 0 auto-triggers across
+    all 16 verified packages). Removed #[should_panic] from a_ruling_that_supersedes_its_winner_is_refused_or_replays_the_same,
+    removed the preference_rulings DST track workaround (1500/1500 seeds PASS via
+    cargo xtask dst), expanded unit, property, and integration tests, and updated
+    spec/features/babl.feature (@BABL-04, @BABL-08, @BABL-16) and docs/verification.md.
+    Verified fmt-check, lint, test (workspace + doctests + xtask), 100.00% independent
+    4-axis --fixed and --property coverage across workspace (63478/63478 regions,
+    8368/8368 functions, 65905/65905 lines, 6796/6796 branches) and xtask (21158/21158
+    regions, 1731/1731 functions, 19348/19348 lines, 4860/4860 branches), isolated
+    rti --function PASS (4/4 changed/added public functions, unit=true, property=true,
+    combined=true, 0 survivors), verify, docs, doc-build, deny, commit-msg, and independent
+    read-only sibling sweep across crates/symbiote-babl/src/ and crates/symbiote-babl-runner/src/
+    (6 adjacent follow-up candidates reported in handoff).'
 - id: T-BUG-BABL-TRADE-OFF-OF-REFUSED-CLAIM
   title: Fix a trade-off changing rules although its ruling does not agree
   description: 'Maturity: publishable. Decided by the owner: a trade-off changes rules
