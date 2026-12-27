@@ -7,10 +7,10 @@ use symbiote_runtime::{DispatchedJob, ExpansionProposal};
 
 use super::{
     ExpansionDto, ParseError, ProviderResponseDto, ResponseSchemaProfile, StrictJsonValue,
-    json_error_category_label, normalize_openai_strict_node, parse_provider_response,
-    parse_strict_json_value, provider_response_json_schema, provider_response_openai_strict_schema,
-    render_job_prompt, render_job_prompt_for_profile, schema_allows_null, serde_json_error_summary,
-    strip_null_inline_workflow_guards, validate_workflow_net_object_shapes,
+    json_error_category_label, normalize_and_validate_inline_workflow,
+    normalize_openai_strict_node, parse_provider_response, parse_strict_json_value,
+    provider_response_json_schema, provider_response_openai_strict_schema, render_job_prompt,
+    render_job_prompt_for_profile, schema_allows_null, serde_json_error_summary,
 };
 
 mod provider_response_json_schema {
@@ -743,31 +743,21 @@ mod inline_workflow_and_strict_schema_helpers {
             }
 
             // Partial objects pass shape check and fail WorkflowNet schema deserialization cleanly.
-            for partial in [
+            for mut partial in [
                 serde_json::json!({}),
                 serde_json::json!({"net": {}}),
                 serde_json::json!({"net": {"transitions": [{}]}}),
             ] {
-                prop_assert!(validate_workflow_net_object_shapes(&partial).is_ok());
+                prop_assert!(normalize_and_validate_inline_workflow(&mut partial).is_ok());
             }
 
-            // `strip_null_inline_workflow_guards` is idempotent and handles scalars, missing
-            // transitions, non-object transition/input entries, and nested Composite workflows.
-            let mut scalar = serde_json::json!(outcome);
-            strip_null_inline_workflow_guards(&mut scalar);
-            prop_assert_eq!(scalar, serde_json::json!(outcome));
-
-            let mut no_transitions = serde_json::json!({"net": {}});
-            strip_null_inline_workflow_guards(&mut no_transitions);
-            prop_assert_eq!(no_transitions, serde_json::json!({"net": {}}));
-
-            let mut mixed = serde_json::json!({
+            // `normalize_and_validate_inline_workflow` is idempotent and strips nested null guards.
+            let mut composite = serde_json::json!({
                 "net": {
                     "transitions": [
-                        outcome,
                         {},
                         {
-                            "inputs": [outcome, {"place": 1, "guard": null}],
+                            "inputs": [{"place": 1, "guard": null}],
                             "body": {
                                 "Composite": {
                                     "net": {
@@ -782,16 +772,16 @@ mod inline_workflow_and_strict_schema_helpers {
                     ]
                 }
             });
-            strip_null_inline_workflow_guards(&mut mixed);
-            let after_first = mixed.clone();
-            strip_null_inline_workflow_guards(&mut mixed);
-            prop_assert_eq!(&mixed, &after_first);
+            prop_assert!(normalize_and_validate_inline_workflow(&mut composite).is_ok());
+            let after_first = composite.clone();
+            prop_assert!(normalize_and_validate_inline_workflow(&mut composite).is_ok());
+            prop_assert_eq!(&composite, &after_first);
             prop_assert_eq!(
-                mixed["net"]["transitions"][2]["inputs"][1].get("guard"),
+                composite["net"]["transitions"][1]["inputs"][0].get("guard"),
                 None
             );
             prop_assert_eq!(
-                mixed["net"]["transitions"][2]["body"]["Composite"]["net"]["transitions"][0]
+                composite["net"]["transitions"][1]["body"]["Composite"]["net"]["transitions"][0]
                     ["inputs"][0]
                     .get("guard"),
                 None

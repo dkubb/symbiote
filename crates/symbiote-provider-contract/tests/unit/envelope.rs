@@ -960,8 +960,7 @@ mod parse_provider_response {
         use serde::de::value::{BytesDeserializer, Error as ValueError, F64Deserializer};
 
         use crate::envelope::{
-            StrictJsonValue, parse_strict_json_value, strip_null_inline_workflow_guards,
-            validate_workflow_net_object_shapes,
+            StrictJsonValue, normalize_and_validate_inline_workflow, parse_strict_json_value,
         };
 
         let bytes_de: BytesDeserializer<'_, ValueError> = BytesDeserializer::new(b"raw");
@@ -978,21 +977,12 @@ mod parse_provider_response {
         );
         assert!(parse_strict_json_value("{1: 2}").is_err());
 
-        let mut scalar = serde_json::json!(42);
-        strip_null_inline_workflow_guards(&mut scalar);
-        assert_eq!(scalar, serde_json::json!(42));
-
-        let mut no_transitions = serde_json::json!({"net": {}});
-        strip_null_inline_workflow_guards(&mut no_transitions);
-        assert_eq!(no_transitions, serde_json::json!({"net": {}}));
-
-        let mut mixed = serde_json::json!({
+        let mut composite = serde_json::json!({
             "net": {
                 "transitions": [
-                    123,
                     {},
                     {
-                        "inputs": [123, {"place": 1, "guard": null}],
+                        "inputs": [{"place": 1, "guard": null}],
                         "body": {
                             "Composite": {
                                 "net": {
@@ -1007,19 +997,23 @@ mod parse_provider_response {
                 ]
             }
         });
-        strip_null_inline_workflow_guards(&mut mixed);
+        assert!(normalize_and_validate_inline_workflow(&mut composite).is_ok());
         assert_eq!(
-            mixed["net"]["transitions"][2]["body"]["Composite"]["net"]["transitions"][0]["inputs"]
-                [0]
+            composite["net"]["transitions"][1]["body"]["Composite"]["net"]["transitions"][0]
+                ["inputs"][0]
             .get("guard"),
             None
         );
 
-        assert!(validate_workflow_net_object_shapes(&serde_json::json!({})).is_ok());
-        assert!(validate_workflow_net_object_shapes(&serde_json::json!({"net": {}})).is_ok());
+        assert!(normalize_and_validate_inline_workflow(&mut serde_json::json!({})).is_ok());
         assert!(
-            validate_workflow_net_object_shapes(&serde_json::json!({"net": {"transitions": [{}]}}))
-                .is_ok()
+            normalize_and_validate_inline_workflow(&mut serde_json::json!({"net": {}})).is_ok()
+        );
+        assert!(
+            normalize_and_validate_inline_workflow(
+                &mut serde_json::json!({"net": {"transitions": [{}]}})
+            )
+            .is_ok()
         );
     }
 }

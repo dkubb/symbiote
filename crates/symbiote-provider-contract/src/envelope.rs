@@ -646,8 +646,7 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
             Some(ExpansionProposal::PatternRef { id: pattern_id, version: pattern_version })
         }
         Some(ExpansionDto::InlineWorkflow(mut raw_workflow)) => {
-            validate_workflow_net_object_shapes(&raw_workflow)?;
-            strip_null_inline_workflow_guards(&mut raw_workflow);
+            normalize_and_validate_inline_workflow(&mut raw_workflow)?;
             let workflow: WorkflowNet<CapabilityId, GuardTag> =
                 serde_json::from_value(raw_workflow).map_err(|err| {
                     ParseError::InvalidInlineWorkflow(serde_json_error_summary(&err))
@@ -659,78 +658,49 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
     Ok(ParsedProviderOutput { outcome, context_delta, expansion })
 }
 
-fn strip_null_inline_workflow_guards(value: &mut serde_json::Value) {
+fn normalize_and_validate_inline_workflow(value: &mut serde_json::Value) -> Result<(), ParseError> {
     let Some(wf_obj) = value.as_object_mut() else {
-        return;
-    };
-    let Some(transitions) = wf_obj
-        .get_mut("net")
-        .and_then(serde_json::Value::as_object_mut)
-        .and_then(|net| net.get_mut("transitions"))
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return;
-    };
-    for transition in transitions {
-        let Some(tr_obj) = transition.as_object_mut() else {
-            continue;
-        };
-        if let Some(inputs) = tr_obj.get_mut("inputs").and_then(serde_json::Value::as_array_mut) {
-            for input in inputs {
-                if let Some(port_obj) = input.as_object_mut()
-                    && matches!(port_obj.get("guard"), Some(serde_json::Value::Null))
-                {
-                    drop(port_obj.remove("guard"));
-                }
-            }
-        }
-        if let Some(composite) = tr_obj
-            .get_mut("body")
-            .and_then(serde_json::Value::as_object_mut)
-            .and_then(|body| body.get_mut("Composite"))
-        {
-            strip_null_inline_workflow_guards(composite);
-        }
-    }
-}
-
-fn validate_workflow_net_object_shapes(value: &serde_json::Value) -> Result<(), ParseError> {
-    let Some(wf_obj) = value.as_object() else {
         return Err(ParseError::InvalidInlineWorkflow(
             "expected JSON object for WorkflowNet".to_owned(),
         ));
     };
-    if let Some(net_val) = wf_obj.get("net") {
-        let Some(net_obj) = net_val.as_object() else {
+    if let Some(net_val) = wf_obj.get_mut("net") {
+        let Some(net_obj) = net_val.as_object_mut() else {
             return Err(ParseError::InvalidInlineWorkflow(
                 "expected JSON object for PetriNet".to_owned(),
             ));
         };
-        if let Some(transitions) = net_obj.get("transitions").and_then(serde_json::Value::as_array)
+        if let Some(transitions) =
+            net_obj.get_mut("transitions").and_then(serde_json::Value::as_array_mut)
         {
             for transition in transitions {
-                let Some(tr_obj) = transition.as_object() else {
+                let Some(tr_obj) = transition.as_object_mut() else {
                     return Err(ParseError::InvalidInlineWorkflow(
                         "expected JSON object for Transition".to_owned(),
                     ));
                 };
-                if let Some(inputs) = tr_obj.get("inputs").and_then(serde_json::Value::as_array) {
+                if let Some(inputs) =
+                    tr_obj.get_mut("inputs").and_then(serde_json::Value::as_array_mut)
+                {
                     for input in inputs {
-                        if !input.is_object() {
+                        let Some(port_obj) = input.as_object_mut() else {
                             return Err(ParseError::InvalidInlineWorkflow(
                                 "expected JSON object for InputPort".to_owned(),
                             ));
+                        };
+                        if matches!(port_obj.get("guard"), Some(serde_json::Value::Null)) {
+                            drop(port_obj.remove("guard"));
                         }
                     }
                 }
-                if let Some(body) = tr_obj.get("body") {
-                    let Some(body_obj) = body.as_object() else {
+                if let Some(body) = tr_obj.get_mut("body") {
+                    let Some(body_obj) = body.as_object_mut() else {
                         return Err(ParseError::InvalidInlineWorkflow(
                             "expected JSON object for TransitionBody".to_owned(),
                         ));
                     };
-                    if let Some(composite) = body_obj.get("Composite") {
-                        validate_workflow_net_object_shapes(composite)?;
+                    if let Some(composite) = body_obj.get_mut("Composite") {
+                        normalize_and_validate_inline_workflow(composite)?;
                     }
                 }
             }
