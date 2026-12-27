@@ -977,6 +977,8 @@ pub fn format_review_summary(summary: &ReviewSummary, format: OutputFormat) -> S
             "active_detector_count": summary.active_detector_count,
             "changed_files": summary.changed_files,
             "affected_crates": crates,
+            "omitted_affected_crates": summary.omitted_affected_crates,
+            "omitted_linked_tags": summary.omitted_linked_tags,
             "output_log": summary.output_log.as_ref().map(symbiote_babl_runner::review::SignalLogPath::as_str),
             "signal_counts": {
                 "observed": observed,
@@ -1010,6 +1012,12 @@ pub fn format_review_summary(summary: &ReviewSummary, format: OutputFormat) -> S
     let _ = writeln!(out, "hard_constraints: {}", summary.hard_constraint_count);
     let _ = writeln!(out, "active_detectors: {}", summary.active_detector_count);
     let _ = writeln!(out, "changed_files: {}", summary.changed_files.len());
+    if summary.omitted_affected_crates > 0 {
+        let _ = writeln!(out, "omitted_affected_crates: {}", summary.omitted_affected_crates);
+    }
+    if summary.omitted_linked_tags > 0 {
+        let _ = writeln!(out, "omitted_linked_tags: {}", summary.omitted_linked_tags);
+    }
     let _ = writeln!(
         out,
         "signals: total={} observed={observed} inferred={inferred} contested={contested}",

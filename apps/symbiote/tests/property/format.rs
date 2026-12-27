@@ -1238,17 +1238,29 @@ mod complete_text_and_json_formatters {
                     active_detector_count: 1,
                     changed_files: vec!["crates/symbiote-babl/src/lib.rs".to_owned()],
                     affected_crates,
+                    omitted_affected_crates: 0,
+                    omitted_linked_tags: 0,
                     output_log: None,
                     signals: Vec::new(),
                 };
                 let text_none = super::super::format_review_summary(&rev, OutputFormat::Text);
                 prop_assert!(text_none.contains("output_log: none"));
+                prop_assert!(!text_none.contains("omitted_affected_crates:"));
+                prop_assert!(!text_none.contains("omitted_linked_tags:"));
                 let json_none = super::super::format_review_summary(&rev, OutputFormat::Json);
                 prop_assert!(json_none.contains("\"format_version\": 1"));
+                prop_assert!(json_none.contains("\"omitted_affected_crates\": 0"));
+                prop_assert!(json_none.contains("\"omitted_linked_tags\": 0"));
+                rev.omitted_affected_crates = 2;
+                rev.omitted_linked_tags = 9;
                 rev.output_log = Some(log_p);
                 let text_some = super::super::format_review_summary(&rev, OutputFormat::Text);
+                prop_assert!(text_some.contains("omitted_affected_crates: 2"));
+                prop_assert!(text_some.contains("omitted_linked_tags: 9"));
                 prop_assert!(text_some.contains("output_log: signals.jsonl"));
                 let json_some = super::super::format_review_summary(&rev, OutputFormat::Json);
+                prop_assert!(json_some.contains("\"omitted_affected_crates\": 2"));
+                prop_assert!(json_some.contains("\"omitted_linked_tags\": 9"));
                 prop_assert!(json_some.contains("\"output_log\": \"signals.jsonl\""));
             }
 
@@ -1577,6 +1589,96 @@ mod format_babl_f_backtest {
                     );
                 } else {
                     prop_assert!(false, "backtest JSON must parse");
+                }
+            }
+        }
+    }
+}
+
+mod format_review_summary {
+    use serde_json::Value;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn formats_omitted_counts_and_output_log_in_text_and_json(
+            omitted_crates in 0usize..=12,
+            omitted_tags in 0usize..=24,
+            has_log in any::<bool>(),
+        ) {
+            if let (Ok(pack_id), Ok(pack_version), Ok(rev_range), Ok(oid), Ok(krate), Ok(log_p)) = (
+                symbiote_babl_runner::review::PackId::try_new("foreign-pack".to_owned()),
+                symbiote_babl_runner::review::PackVersion::try_new("1.0.0".to_owned()),
+                symbiote_babl_runner::review::RevisionRange::parse("main..HEAD"),
+                symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
+                symbiote_babl::CrateName::try_new("symbiote-babl".to_owned()),
+                symbiote_babl_runner::review::SignalLogPath::try_new("signals.jsonl".to_owned()),
+            ) && let Ok(affected_crates) = symbiote_babl::AffectedCrates::try_new(vec![krate])
+            {
+                let summary = symbiote_babl_runner::review::ReviewSummary {
+                    pack_id,
+                    pack_version,
+                    pack_schema_version: symbiote_babl_runner::review::PackSchemaVersion::V1,
+                    mode: symbiote_babl_runner::review::ReviewMode::ReadOnly,
+                    isolation: symbiote_babl_runner::review::ReviewIsolation::RevisionPinnedRange,
+                    rev_range,
+                    head_commit_oid: oid,
+                    stratum: symbiote_babl::WorkStratum::L4,
+                    loaded_rubrics: vec!["rubrics/l4.md".to_owned()],
+                    skipped_strata: vec![
+                        symbiote_babl::WorkStratum::L3,
+                        symbiote_babl::WorkStratum::L2,
+                        symbiote_babl::WorkStratum::L1,
+                    ],
+                    hard_constraint_count: 1,
+                    active_detector_count: 1,
+                    changed_files: vec!["crates/symbiote-babl/src/lib.rs".to_owned()],
+                    affected_crates,
+                    omitted_affected_crates: omitted_crates,
+                    omitted_linked_tags: omitted_tags,
+                    output_log: has_log.then_some(log_p),
+                    signals: Vec::new(),
+                };
+                let text = super::super::format_review_summary(&summary, OutputFormat::Text);
+                prop_assert!(text.contains("Symbiote Cross-Review Summary"));
+                prop_assert!(text.contains("  - rubrics/l4.md"));
+                prop_assert_eq!(
+                    text.contains(&format!("omitted_affected_crates: {omitted_crates}")),
+                    omitted_crates > 0
+                );
+                prop_assert_eq!(
+                    text.contains("omitted_affected_crates:"),
+                    omitted_crates > 0
+                );
+                prop_assert_eq!(
+                    text.contains(&format!("omitted_linked_tags: {omitted_tags}")),
+                    omitted_tags > 0
+                );
+                prop_assert_eq!(text.contains("omitted_linked_tags:"), omitted_tags > 0);
+                prop_assert_eq!(text.contains("output_log: signals.jsonl"), has_log);
+                prop_assert_eq!(text.contains("output_log: none"), !has_log);
+
+                let json_str = super::super::format_review_summary(&summary, OutputFormat::Json);
+                if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
+                    prop_assert_eq!(val["format_version"].as_u64(), Some(1));
+                    prop_assert_eq!(
+                        val["omitted_affected_crates"].as_u64(),
+                        u64::try_from(omitted_crates).ok()
+                    );
+                    prop_assert_eq!(
+                        val["omitted_linked_tags"].as_u64(),
+                        u64::try_from(omitted_tags).ok()
+                    );
+                    if has_log {
+                        prop_assert_eq!(val["output_log"].as_str(), Some("signals.jsonl"));
+                    } else {
+                        prop_assert!(val["output_log"].is_null());
+                    }
+                } else {
+                    prop_assert!(false, "review JSON must parse");
                 }
             }
         }

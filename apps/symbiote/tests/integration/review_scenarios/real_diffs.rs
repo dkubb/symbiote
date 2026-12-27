@@ -6,15 +6,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
 use symbiote::{
     OutputFormat, PackManifestPath, ReviewOptions, ReviewSummary, RevisionRange,
-    execute_review_with_runner_and_default_preferences,
+    execute_review_with_runner_and_default_preferences, format_review_summary,
 };
 use symbiote_adapter_cli::{
-    CommandArgs, CommandSpec, CommandStdin, ProcessError, ProcessOutput, ProcessRunner,
-    ProgramName, StdProcessRunner,
+    CommandArgs, CommandSpec, CommandStdin, MAX_PROCESS_OUTPUT_BYTES, ProcessError, ProcessOutput,
+    ProcessRunner, ProgramName, StdProcessRunner,
 };
-use symbiote_babl::{SignalBody, WorkStratum};
+use symbiote_babl::{MAX_AFFECTED_CRATES, MAX_LINKED_TAGS, SignalBody, WorkStratum};
 use symbiote_runtime::SystemClock;
 
 use super::{FOREIGN_PACK_YAML, fresh_scenario_dir, write_foreign_pack};
@@ -271,17 +272,94 @@ fn each_panic_shortcut_and_proof_escape_form_is_found_outside_line_comments() {
     assert!(!finds(&clean_l2_told, "foreign-l2-verus"));
 }
 
-/// Known flaw: `T-BUG-REVIEW-FAILS-ON-MANY-TAGS`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/review.feature` (`@REVIEW-09`).
 #[test]
-#[should_panic(expected = "a change with many tags has no review")]
 fn change_with_many_tags_is_reviewed() {
     let mut repo = Repo::new("tags").expect("a repository");
     let tags: Vec<String> = (1..=80).map(|tag| format!("@TAG-{tag}\n")).collect();
     repo.write("docs/notes.md", &tags.concat()).expect("tags");
     repo.write("crates/one/src/lib.rs", UNSAFE_LINE).expect("a change");
-    let told = repo.review();
-    let is_found = told.as_ref().is_ok_and(|told| finds(told, "no-unsafe"));
-    assert!(is_found, "a change with many tags has no review: {:?}", told.err());
+    let told = repo.review().expect("a change with many tags must still be reviewed");
+    assert!(finds(&told, "no-unsafe"), "review must emit the no-unsafe finding");
+    assert_eq!(told.omitted_linked_tags, 80 - MAX_LINKED_TAGS);
+    assert_eq!(told.omitted_affected_crates, 0);
+
+    // The file-specific no-unsafe finding carries only linked tags from crates/one/src/lib.rs
+    // (none), not the 80 tags added in docs/notes.md.
+    let unsafe_signal = told.signals.iter().find(|signal| match signal.body() {
+        SignalBody::Observation(seen) => seen.summary.as_str().contains("rule=no-unsafe]"),
+        _ => false,
+    });
+    assert!(
+        unsafe_signal.is_some_and(|sig| sig.linked_tags().is_empty()),
+        "file-specific finding must carry only tags from its own file"
+    );
+
+    let text = format_review_summary(&told, OutputFormat::Text);
+    assert!(text.contains("omitted_linked_tags: 16"), "text summary missing omitted tags:\n{text}");
+    assert!(!text.contains("omitted_affected_crates:"), "text summary should stay clean when 0");
+
+    let json: Value =
+        serde_json::from_str(&format_review_summary(&told, OutputFormat::Json)).expect("json");
+    assert_eq!(json["omitted_linked_tags"], 16);
+    assert_eq!(json["omitted_affected_crates"], 0);
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-09`).
+#[test]
+fn change_with_many_crates_and_single_file_tag_overflow_is_reviewed_with_per_file_tags() {
+    let mut repo = Repo::new("many-crates-and-file-tags").expect("a repository");
+    for idx in 1..=70 {
+        repo.write(&format!("crates/crate-{idx:02}/src/lib.rs"), "pub fn ok() {}\n")
+            .expect("crate file");
+    }
+    let file_tags: Vec<String> = (1..=70).map(|tag| format!("// @FILE-{tag:02}\n")).collect();
+    let other_tags: Vec<String> = (1..=15).map(|tag| format!("@DOC-{tag:02}\n")).collect();
+    repo.write("docs/notes.md", &other_tags.concat()).expect("doc tags");
+    repo.write("crates/crate-01/src/lib.rs", &format!("{}{UNSAFE_LINE}", file_tags.concat()))
+        .expect("unsafe with 70 tags in same file");
+
+    let told = repo.review().expect("review with >64 crates and >64 tags must succeed");
+    assert!(finds(&told, "no-unsafe"));
+    assert_eq!(told.affected_crates.len(), MAX_AFFECTED_CRATES);
+    assert_eq!(told.omitted_affected_crates, 70 - MAX_AFFECTED_CRATES);
+    assert_eq!(told.omitted_linked_tags, 85 - MAX_LINKED_TAGS);
+
+    let unsafe_signal = told
+        .signals
+        .iter()
+        .find(|signal| match signal.body() {
+            SignalBody::Observation(seen) => seen.summary.as_str().contains("rule=no-unsafe]"),
+            _ => false,
+        })
+        .expect("no-unsafe signal");
+    assert_eq!(unsafe_signal.linked_tags().len(), MAX_LINKED_TAGS);
+    assert!(
+        unsafe_signal.linked_tags().as_slice().iter().all(|tag| tag.prefix().as_str() == "FILE"),
+        "file-specific finding must not inherit @DOC tags from docs/notes.md"
+    );
+
+    let text = format_review_summary(&told, OutputFormat::Text);
+    assert!(text.contains("omitted_affected_crates: 6"), "text:\n{text}");
+    assert!(text.contains("omitted_linked_tags: 21"), "text:\n{text}");
+    let json: Value =
+        serde_json::from_str(&format_review_summary(&told, OutputFormat::Json)).expect("json");
+    assert_eq!(json["omitted_affected_crates"], 6);
+    assert_eq!(json["omitted_linked_tags"], 21);
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-09`).
+#[test]
+fn oversized_git_diff_names_smaller_rev_range_option() {
+    let mut repo = Repo::new("oversized-diff").expect("a repository");
+    let big_line = format!("{}\n", "a".repeat(4095));
+    let repeats = (MAX_PROCESS_OUTPUT_BYTES / big_line.len()) + 32;
+    repo.write("docs/large.txt", &big_line.repeat(repeats)).expect("large file");
+    let err = repo.review().expect_err("diff above 4 MiB must fail closed");
+    assert!(
+        err.contains(&MAX_PROCESS_OUTPUT_BYTES.to_string()) && err.contains("--rev BASE..HEAD"),
+        "oversized diff error must explain limit and smaller --rev range option: {err}"
+    );
 }
 
 /// Bound to `spec/features/review.feature` (`@REVIEW-08`).

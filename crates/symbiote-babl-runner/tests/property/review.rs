@@ -669,7 +669,14 @@ proptest! {
                 let _ = writeln!(over_crates_patch, "diff --git a/crates/c-{i}/src/lib.rs b/crates/c-{i}/src/lib.rs");
             }
             let mut r_oc = prop_git_runner(oid, &over_crates, &over_crates_patch);
-            prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_oc, None).is_err());
+            let crates_res =
+                execute_review_with_runner_and_default_preferences(&opts, &mut r_oc, None);
+            prop_assert!(crates_res.is_ok());
+            if let Ok(crates_summary) = crates_res {
+                prop_assert_eq!(crates_summary.affected_crates.len(), 64);
+                prop_assert_eq!(crates_summary.omitted_affected_crates, 1);
+                prop_assert_eq!(crates_summary.omitted_linked_tags, 0);
+            }
 
             let mut over_tags = String::from(
                 "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -0,0 +1,65 @@\n",
@@ -678,7 +685,13 @@ proptest! {
                 let _ = writeln!(over_tags, "+// @TAG-{i}");
             }
             let mut r_ot = prop_git_runner(oid, "M\0crates/a/src/lib.rs\0", &over_tags);
-            prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_ot, None).is_err());
+            let tags_res =
+                execute_review_with_runner_and_default_preferences(&opts, &mut r_ot, None);
+            prop_assert!(tags_res.is_ok());
+            if let Ok(tags_summary) = tags_res {
+                prop_assert_eq!(tags_summary.omitted_affected_crates, 0);
+                prop_assert_eq!(tags_summary.omitted_linked_tags, 1);
+            }
 
             if let Some(o_dir_log) = prop_opts(&manifest_path, Some(&dir), None, WorkStratum::L4) {
                 let mut r_dl = prop_git_runner(oid, "", "");
@@ -840,8 +853,12 @@ proptest! {
         .into_iter()
         .filter_map(Result::ok)
         .collect();
-        prop_assert!(derive_affected_crates(&ignored_changes).is_ok());
-        prop_assert!(extract_linked_tags(&[("a.rs".to_owned(), "@bad".to_owned())]).is_ok());
+        let bad_crates = derive_affected_crates(&ignored_changes);
+        prop_assert!(bad_crates.crates.is_empty());
+        prop_assert_eq!(bad_crates.omitted, 0);
+        let bad_tags = extract_linked_tags(&[("a.rs".to_owned(), "@bad".to_owned())]);
+        prop_assert!(bad_tags.tags.is_empty());
+        prop_assert_eq!(bad_tags.omitted, 0);
         let long_sum = format!("a\tb {}", "x".repeat(600));
         prop_assert!(bounded_signal_summary(&long_sum).is_ok());
         prop_assert!(bounded_signal_summary("  ").is_err());
@@ -869,7 +886,9 @@ proptest! {
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
                 affected_crates: AffectedCrates::empty(),
+                omitted_affected_crates: 0,
                 linked_tags: LinkedTags::empty(),
+                omitted_linked_tags: 0,
             };
             prop_assert!(try_build_observation_event("", WorkStratum::L1, ClaimStatus::Observed, &insp, PreventionLayer::Evaluation, digest.clone()).is_err());
             prop_assert!(try_build_observation_event("ok", WorkStratum::L1, ClaimStatus::Accepted, &insp, PreventionLayer::Evaluation, digest.clone()).is_err());
@@ -950,7 +969,9 @@ mod record_review_signals_to_store {
                     changed_files: Vec::new(),
                     added_lines: Vec::new(),
                     affected_crates: AffectedCrates::empty(),
+                    omitted_affected_crates: 0,
                     linked_tags: LinkedTags::empty(),
+                    omitted_linked_tags: 0,
                 };
                 let signals: Vec<SignalEvent> = (0..count)
                     .filter_map(|i| {
@@ -1055,7 +1076,9 @@ mod append_signals_jsonl {
                     changed_files: Vec::new(),
                     added_lines: Vec::new(),
                     affected_crates: AffectedCrates::empty(),
+                    omitted_affected_crates: 0,
                     linked_tags: LinkedTags::empty(),
+                    omitted_linked_tags: 0,
                 };
                 if let (Ok(ev1), Ok(ev2)) = (
                     try_build_observation_event(
@@ -1558,6 +1581,7 @@ mod is_disallowed_python_file_change {
 
 mod derive_affected_crates {
     use proptest::prelude::*;
+    use symbiote_babl::MAX_AFFECTED_CRATES;
     use symbiote_babl_runner::review::{DiffFileChange, DiffFileStatus, derive_affected_crates};
 
     proptest! {
@@ -1605,21 +1629,20 @@ mod derive_affected_crates {
             .filter_map(Result::ok)
             .collect();
             let derived = derive_affected_crates(&changes);
-            prop_assert!(derived.is_ok());
-            if let Ok(crates) = derived {
-                let names: Vec<&str> =
-                    crates.as_slice().iter().map(symbiote_babl::CrateName::as_str).collect();
-                let del_crate = format!("del-{a}");
-                let old_crate = format!("old-{a}");
-                let new_crate = format!("new-{b}");
-                let src_crate = format!("src-{a}");
-                prop_assert!(names.contains(&del_crate.as_str()));
-                prop_assert!(names.contains(&old_crate.as_str()));
-                prop_assert!(names.contains(&new_crate.as_str()));
-                prop_assert!(names.contains(&"symbiote"));
-                prop_assert!(names.contains(&"xtask"));
-                prop_assert!(!names.contains(&src_crate.as_str()));
-            }
+            prop_assert_eq!(derived.omitted, 0);
+            let names: Vec<&str> =
+                derived.crates.as_slice().iter().map(symbiote_babl::CrateName::as_str).collect();
+            let del_crate = format!("del-{a}");
+            let old_crate = format!("old-{a}");
+            let new_crate = format!("new-{b}");
+            let src_crate = format!("src-{a}");
+            prop_assert!(names.contains(&del_crate.as_str()));
+            prop_assert!(names.contains(&old_crate.as_str()));
+            prop_assert!(names.contains(&new_crate.as_str()));
+            prop_assert!(names.contains(&"symbiote"));
+            prop_assert!(names.contains(&"xtask"));
+            prop_assert!(!names.contains(&src_crate.as_str()));
+
             let too_many: Vec<DiffFileChange> = (0..65)
                 .filter_map(|i| {
                     DiffFileChange::try_new(
@@ -1630,7 +1653,68 @@ mod derive_affected_crates {
                     .ok()
                 })
                 .collect();
-            prop_assert!(derive_affected_crates(&too_many).is_err());
+            let capped = derive_affected_crates(&too_many);
+            prop_assert_eq!(capped.crates.len(), MAX_AFFECTED_CRATES);
+            prop_assert_eq!(capped.omitted, 1);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn caps_unique_crates_deterministically_and_counts_omissions(count in 0usize..=80) {
+            let mut changes: Vec<DiffFileChange> = (0..count)
+                .rev()
+                .filter_map(|i| {
+                    DiffFileChange::try_new(
+                        DiffFileStatus::Modified,
+                        None,
+                        format!("crates/crate-{i:03}/src/lib.rs"),
+                    )
+                    .ok()
+                })
+                .collect();
+            for extra in ["crates/BAD_NAME/src/lib.rs", "README.md"] {
+                if let Ok(ch) = DiffFileChange::try_new(DiffFileStatus::Modified, None, extra.to_owned()) {
+                    changes.push(ch);
+                }
+            }
+            if count > 0
+                && let Ok(dup) = DiffFileChange::try_new(
+                    DiffFileStatus::Modified,
+                    None,
+                    "crates/crate-000/src/extra.rs".to_owned(),
+                )
+            {
+                changes.push(dup);
+            }
+            let res = derive_affected_crates(&changes);
+            let expected_kept = count.min(MAX_AFFECTED_CRATES);
+            let expected_omitted = count.saturating_sub(MAX_AFFECTED_CRATES);
+            prop_assert_eq!(res.crates.len(), expected_kept);
+            prop_assert_eq!(res.omitted, expected_omitted);
+            for (idx, krate) in res.crates.as_slice().iter().enumerate() {
+                prop_assert_eq!(krate.as_str(), format!("crate-{idx:03}"));
+            }
+            let app_and_xtask_changes: Vec<DiffFileChange> = [
+                DiffFileChange::try_new(
+                    DiffFileStatus::Modified,
+                    None,
+                    "apps/symbiote/src/lib.rs".to_owned(),
+                ),
+                DiffFileChange::try_new(
+                    DiffFileStatus::Modified,
+                    None,
+                    "xtask/src/main.rs".to_owned(),
+                ),
+            ]
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect();
+            let app_and_xtask = derive_affected_crates(&app_and_xtask_changes);
+            prop_assert_eq!(app_and_xtask.crates.len(), 2);
+            prop_assert_eq!(app_and_xtask.omitted, 0);
         }
     }
 }
@@ -2120,6 +2204,316 @@ mod is_added_verus_escape_line {
                 "axiom".to_owned(),
             ] {
                 prop_assert!(!is_added_verus_escape_line("a.rs", &benign));
+            }
+        }
+    }
+}
+
+mod capped_count {
+    mod compute {
+        use proptest::prelude::*;
+        use symbiote_babl_runner::review::CappedCount;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn conserves_total_and_caps_at_max(total in 0usize..=200, max in 0usize..=100) {
+                let c = CappedCount::compute(total, max);
+                prop_assert!(c.kept <= max);
+                prop_assert_eq!(c.kept + c.omitted, total);
+                if total <= max {
+                    prop_assert_eq!(c.kept, total);
+                    prop_assert_eq!(c.omitted, 0);
+                } else {
+                    prop_assert_eq!(c.kept, max);
+                    prop_assert_eq!(c.omitted, total - max);
+                }
+                let exact = CappedCount::compute(max, max);
+                prop_assert_eq!(exact, CappedCount { kept: max, omitted: 0 });
+            }
+        }
+    }
+
+    mod has_omissions {
+        use proptest::prelude::*;
+        use symbiote_babl_runner::review::CappedCount;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn agrees_with_positive_omitted_count(kept in 0usize..=64, omitted in 0usize..=64) {
+                let c = CappedCount { kept, omitted };
+                let zero = CappedCount { kept, omitted: 0 };
+                let one = CappedCount { kept, omitted: 1 };
+                prop_assert_eq!(c.has_omissions(), omitted > 0);
+                prop_assert!(!zero.has_omissions());
+                prop_assert!(one.has_omissions());
+            }
+        }
+    }
+}
+
+mod extract_linked_tags {
+    use proptest::prelude::*;
+    use symbiote_babl::MAX_LINKED_TAGS;
+    use symbiote_babl_runner::review::extract_linked_tags;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn caps_unique_tags_deterministically_and_counts_omissions(count in 0usize..=80) {
+            let mut lines: Vec<(String, String)> = (0..count)
+                .rev()
+                .map(|i| ("docs/spec.md".to_owned(), format!("@TAG-{i:03} @TAG-{i:03} @bad")))
+                .collect();
+            lines.push(("src/lib.rs".to_owned(), "no tag here".to_owned()));
+            let res = extract_linked_tags(&lines);
+            let expected_kept = count.min(MAX_LINKED_TAGS);
+            let expected_omitted = count.saturating_sub(MAX_LINKED_TAGS);
+            prop_assert_eq!(res.tags.len(), expected_kept);
+            prop_assert_eq!(res.omitted, expected_omitted);
+            for (idx, tag) in res.tags.as_slice().iter().enumerate() {
+                prop_assert_eq!(tag.to_string(), format!("@TAG-{idx:03}"));
+            }
+        }
+    }
+}
+
+mod extract_linked_tags_for_file {
+    use proptest::prelude::*;
+    use symbiote_babl::MAX_LINKED_TAGS;
+    use symbiote_babl_runner::review::extract_linked_tags_for_file;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn isolates_target_file_tags_and_caps_above_limit(
+            target_count in 0usize..=72,
+            other_count in 0usize..=20,
+        ) {
+            let mut lines = Vec::new();
+            for i in 0..other_count {
+                lines.push(("docs/other.md".to_owned(), format!("@OTHER-{i:03}")));
+            }
+            for i in 0..target_count {
+                lines.push(("crates/one/src/lib.rs".to_owned(), format!("// @TARGET-{i:03}")));
+            }
+            let res = extract_linked_tags_for_file(&lines, "crates/one/src/lib.rs");
+            prop_assert_eq!(res.tags.len(), target_count.min(MAX_LINKED_TAGS));
+            prop_assert_eq!(res.omitted, target_count.saturating_sub(MAX_LINKED_TAGS));
+            for tag in res.tags.as_slice() {
+                prop_assert_eq!(tag.prefix().as_str(), "TARGET");
+            }
+        }
+    }
+}
+
+mod run_readonly_git_with_program {
+    use proptest::prelude::*;
+    use symbiote_adapter_cli::{
+        CommandArgs, FakeProcessRunner, MAX_PROCESS_OUTPUT_BYTES, ProcessError, ProcessExit,
+        ProcessOutput,
+    };
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::run_readonly_git_with_program;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn reports_smaller_rev_range_guidance_only_on_output_limit_overflow(
+            payload in "[a-z0-9]{1,12}",
+        ) {
+            let mut limit_runner = FakeProcessRunner::new();
+            limit_runner.push_error(ProcessError::IoFailed(format!(
+                "process output stream exceeded {MAX_PROCESS_OUTPUT_BYTES} byte limit"
+            )));
+            let limit_err = run_readonly_git_with_program(
+                &mut limit_runner,
+                "git",
+                CommandArgs::from_array(["diff".to_owned()]),
+            );
+            let is_guided = matches!(
+                limit_err,
+                Err(RunnerError::Io { operation: "run read-only git inspection", ref detail })
+                    if detail.contains(&MAX_PROCESS_OUTPUT_BYTES.to_string())
+                        && detail.contains("--rev BASE..HEAD")
+            );
+            prop_assert!(is_guided);
+
+            let mut io_runner = FakeProcessRunner::new();
+            io_runner.push_error(ProcessError::IoFailed(payload.clone()));
+            let io_err = run_readonly_git_with_program(
+                &mut io_runner,
+                "git",
+                CommandArgs::from_array(["diff".to_owned()]),
+            );
+            let is_plain = matches!(
+                io_err,
+                Err(RunnerError::Io { operation: "run read-only git inspection", ref detail })
+                    if detail.contains(&payload) && !detail.contains("--rev BASE..HEAD")
+            );
+            prop_assert!(is_plain);
+
+            let mut ok_runner = FakeProcessRunner::new();
+            ok_runner.push_stdout(payload.clone());
+            prop_assert_eq!(
+                run_readonly_git_with_program(
+                    &mut ok_runner,
+                    "git",
+                    CommandArgs::from_array(["status".to_owned()]),
+                ),
+                Ok(payload.clone())
+            );
+
+            let mut fail_runner = FakeProcessRunner::new();
+            fail_runner.push_output(ProcessOutput::new(
+                ProcessExit::Signaled,
+                "",
+                payload.clone(),
+            ));
+            let is_exit_err = matches!(
+                run_readonly_git_with_program(
+                    &mut fail_runner,
+                    "git",
+                    CommandArgs::from_array(["rev-parse".to_owned()]),
+                ),
+                Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                    if detail.contains(&payload)
+            );
+            prop_assert!(is_exit_err);
+
+            let is_bad_prog = matches!(
+                run_readonly_git_with_program(
+                    &mut FakeProcessRunner::new(),
+                    "",
+                    CommandArgs::from_array(["status".to_owned()]),
+                ),
+                Err(RunnerError::InvalidConfig { field: "rev", .. })
+            );
+            prop_assert!(is_bad_prog);
+        }
+    }
+}
+
+mod try_build_observation_event_with_tags {
+    use proptest::prelude::*;
+    use symbiote_babl::{
+        AffectedCrates, ClaimStatus, GitOid, LinkedTags, PreventionLayer, RequirementTag,
+        WorkStratum,
+    };
+    use symbiote_babl_runner::review::{GitRangeInspection, try_build_observation_event_with_tags};
+    use symbiote_kernel::ArtifactDigest;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn preserves_explicit_tags_and_rejects_empty_summary_or_human_status(
+            tag_num in 1u32..=999,
+        ) {
+            if let (Ok(oid), Ok(digest), Ok(tag)) = (
+                GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
+                ArtifactDigest::sha256_from_bytes(b"prop-tags"),
+                RequirementTag::parse(&format!("@TAG-{tag_num}")),
+            ) && let Ok(tags) = LinkedTags::try_new(vec![tag.clone()])
+            {
+                let insp = GitRangeInspection {
+                    head_commit_oid: oid,
+                    changed_files: Vec::new(),
+                    added_lines: Vec::new(),
+                    affected_crates: AffectedCrates::empty(),
+                    omitted_affected_crates: 0,
+                    linked_tags: LinkedTags::empty(),
+                    omitted_linked_tags: 0,
+                };
+                let ok_ev = try_build_observation_event_with_tags(
+                    "valid observation",
+                    WorkStratum::L1,
+                    ClaimStatus::Observed,
+                    &insp,
+                    tags,
+                    PreventionLayer::TypeShape,
+                    digest.clone(),
+                );
+                prop_assert!(ok_ev.is_ok());
+                if let Ok(ev) = ok_ev {
+                    prop_assert_eq!(ev.linked_tags().as_slice(), &[tag]);
+                }
+                prop_assert!(
+                    try_build_observation_event_with_tags(
+                        "   ",
+                        WorkStratum::L1,
+                        ClaimStatus::Observed,
+                        &insp,
+                        LinkedTags::empty(),
+                        PreventionLayer::TypeShape,
+                        digest.clone(),
+                    )
+                    .is_err()
+                );
+                prop_assert!(
+                    try_build_observation_event_with_tags(
+                        "valid",
+                        WorkStratum::L1,
+                        ClaimStatus::Accepted,
+                        &insp,
+                        LinkedTags::empty(),
+                        PreventionLayer::TypeShape,
+                        digest,
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+}
+
+mod try_build_observation_event {
+    use proptest::prelude::*;
+    use symbiote_babl::{
+        AffectedCrates, ClaimStatus, GitOid, LinkedTags, PreventionLayer, RequirementTag,
+        WorkStratum,
+    };
+    use symbiote_babl_runner::review::{GitRangeInspection, try_build_observation_event};
+    use symbiote_kernel::ArtifactDigest;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn forwards_range_linked_tags_from_inspection(tag_num in 1u32..=999) {
+            if let (Ok(oid), Ok(digest), Ok(tag)) = (
+                GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
+                ArtifactDigest::sha256_from_bytes(b"prop-range-tags"),
+                RequirementTag::parse(&format!("@RANGE-{tag_num}")),
+            ) && let Ok(tags) = LinkedTags::try_new(vec![tag.clone()])
+            {
+                let insp = GitRangeInspection {
+                    head_commit_oid: oid,
+                    changed_files: Vec::new(),
+                    added_lines: Vec::new(),
+                    affected_crates: AffectedCrates::empty(),
+                    omitted_affected_crates: 0,
+                    linked_tags: tags,
+                    omitted_linked_tags: 0,
+                };
+                let ok_ev = try_build_observation_event(
+                    "range observation",
+                    WorkStratum::L4,
+                    ClaimStatus::Inferred,
+                    &insp,
+                    PreventionLayer::Guidance,
+                    digest,
+                );
+                prop_assert!(ok_ev.is_ok());
+                if let Ok(ev) = ok_ev {
+                    prop_assert_eq!(ev.linked_tags().as_slice(), &[tag]);
+                }
             }
         }
     }

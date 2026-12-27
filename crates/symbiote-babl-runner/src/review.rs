@@ -15,12 +15,15 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
-use symbiote_adapter_cli::{CommandArgs, CommandSpec, CommandStdin, ProcessRunner, ProgramName};
+use symbiote_adapter_cli::{
+    CommandArgs, CommandSpec, CommandStdin, MAX_PROCESS_OUTPUT_BYTES, ProcessError, ProcessRunner,
+    ProgramName,
+};
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid,
-    LeadingLowercaseAscii, LinkedTags, ObservationPayload, PreferenceTension, PreventionLayer,
-    RationaleText, ReproWitness, RequirementTag, RuleId, SignalBody, SignalEvent,
-    SignalEventParams, SignalSource, SignalSummary, WorkStratum,
+    LeadingLowercaseAscii, LinkedTags, MAX_AFFECTED_CRATES, MAX_LINKED_TAGS, ObservationPayload,
+    PreferenceTension, PreventionLayer, RationaleText, ReproWitness, RequirementTag, RuleId,
+    SignalBody, SignalEvent, SignalEventParams, SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_event_log::EventId;
 use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
@@ -905,6 +908,69 @@ verin::verus! {
             !spec_word_match_at(haystack, start, word, true),
     {
     }
+
+    /// Exact conservation accounting when capping a deduplicated collection
+    /// to a signal's fixed maximum capacity (`MAX_AFFECTED_CRATES` or `MAX_LINKED_TAGS`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CappedCount {
+        /// Number of distinct items retained (`kept <= max`).
+        pub kept: usize,
+        /// Number of distinct items omitted beyond the cap (`kept + omitted == total`).
+        pub omitted: usize,
+    }
+
+    impl CappedCount {
+        /// Spec predicate asserting exact capacity-bound and count-conservation invariants.
+        pub open spec fn spec_valid_for(self, total: usize, max: usize) -> bool {
+            self.kept <= max
+                && (self.kept as int) + (self.omitted as int) == (total as int)
+                && (self.omitted > 0 <==> total > max)
+                && (self.omitted > 0 ==> self.kept == max)
+                && (total <= max ==> self.kept == total && self.omitted == 0)
+        }
+
+        /// Compute the exact `(kept, omitted)` split for `total` distinct items
+        /// capped at `max` without aborting or dropping omission accounting.
+        #[inline]
+        #[must_use]
+        pub const fn compute(total: usize, max: usize) -> (out: Self)
+            ensures
+                out.spec_valid_for(total, max),
+        {
+            let omitted = total.saturating_sub(max);
+            Self { kept: total - omitted, omitted }
+        }
+
+        /// Return `true` iff at least one distinct item was omitted beyond `max`.
+        #[inline]
+        #[must_use]
+        pub const fn has_omissions(self) -> (out: bool)
+            ensures
+                out <==> (self.omitted > 0),
+        {
+            self.omitted > 0
+        }
+    }
+
+    /// Formal proof that capping any subset (such as one file's tags) never omits
+    /// more items than capping its superset (such as the full revision range's tags),
+    /// so zero range omissions guarantees zero per-file omissions.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_subset_omitted_le_superset_omitted(
+        subset_total: usize,
+        superset_total: usize,
+        max: usize,
+    )
+        requires
+            subset_total <= superset_total,
+        ensures
+            ({
+                let sub = if subset_total <= max { 0int } else { (subset_total - max) as int };
+                let sup = if superset_total <= max { 0int } else { (superset_total - max) as int };
+                sub <= sup && (sup == 0 ==> sub == 0)
+            }),
+    {
+    }
 }
 
 /// Validated options for the `sym review` subcommand.
@@ -1150,8 +1216,12 @@ pub struct ReviewSummary {
     /// Changed repository-relative destination file paths observed in `BASE..HEAD`.
     pub changed_files: Vec<String>,
     /// Affected workspace crate names derived from changed files (including both
-    /// source and destination paths of renamed files).
+    /// source and destination paths of renamed files, up to `MAX_AFFECTED_CRATES`).
     pub affected_crates: AffectedCrates,
+    /// Number of additional distinct affected crates omitted beyond `MAX_AFFECTED_CRATES`.
+    pub omitted_affected_crates: usize,
+    /// Number of additional distinct linked tags omitted beyond `MAX_LINKED_TAGS`.
+    pub omitted_linked_tags: usize,
     /// Optional append-only JSONL signal log written during this review.
     pub output_log: Option<SignalLogPath>,
     /// Emitted `FormatVersion::V1` [`SignalEvent`] payloads.
@@ -2120,6 +2190,24 @@ impl DiffFileChange {
     }
 }
 
+/// Bounded affected workspace crates paired with exact omitted crate count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedAffectedCrates {
+    /// Up to [`MAX_AFFECTED_CRATES`] deterministically sorted unique crate names.
+    pub crates: AffectedCrates,
+    /// Number of additional distinct crates omitted beyond [`MAX_AFFECTED_CRATES`].
+    pub omitted: usize,
+}
+
+/// Bounded linked requirement tags paired with exact omitted tag count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedLinkedTags {
+    /// Up to [`MAX_LINKED_TAGS`] deterministically sorted unique requirement tags.
+    pub tags: LinkedTags,
+    /// Number of additional distinct tags omitted beyond [`MAX_LINKED_TAGS`].
+    pub omitted: usize,
+}
+
 /// Read-only inspection snapshot of a pinned `BASE..HEAD` Git revision range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRangeInspection {
@@ -2129,10 +2217,26 @@ pub struct GitRangeInspection {
     pub changed_files: Vec<DiffFileChange>,
     /// Added `(file, line)` pairs extracted from unified diff hunks.
     pub added_lines: Vec<(String, String)>,
-    /// Derived bounded affected workspace crates.
+    /// Derived bounded affected workspace crates (up to `MAX_AFFECTED_CRATES`).
     pub affected_crates: AffectedCrates,
-    /// Derived bounded linked requirement tags.
+    /// Number of distinct affected crates omitted beyond `MAX_AFFECTED_CRATES`.
+    pub omitted_affected_crates: usize,
+    /// Derived bounded range-wide linked requirement tags (up to `MAX_LINKED_TAGS`).
     pub linked_tags: LinkedTags,
+    /// Number of distinct range-wide linked tags omitted beyond `MAX_LINKED_TAGS`.
+    pub omitted_linked_tags: usize,
+}
+
+fn format_git_inspection_process_error(err: &ProcessError) -> String {
+    let raw = err.to_string();
+    let limit_marker = format!("exceeded {MAX_PROCESS_OUTPUT_BYTES} byte limit");
+    if raw.contains(&limit_marker) {
+        format!(
+            "{raw}; git diff output exceeded the 4 MiB cap — split the commit range and review smaller `--rev BASE..HEAD` ranges"
+        )
+    } else {
+        raw
+    }
 }
 
 /// Execute a read-only Git command with an explicit executable name via `runner`.
@@ -2151,7 +2255,7 @@ pub fn run_readonly_git_with_program(
     let spec = CommandSpec { program, args, stdin: CommandStdin::default(), working_dir: None };
     let output = runner.run(&spec).map_err(|err| RunnerError::Io {
         operation: "run read-only git inspection",
-        detail: err.to_string(),
+        detail: format_git_inspection_process_error(&err),
     })?;
     if !output.exit.is_success() {
         return Err(RunnerError::InvalidConfig {
@@ -2191,12 +2295,11 @@ fn crate_name_for_path(path: &str) -> Option<CrateName> {
 /// Includes the destination path for every status (including deleted source
 /// files) and also includes the source path for [`DiffFileStatus::Renamed`].
 ///
-/// # Errors
-///
-/// Returns [`RunnerError::InvalidConfig`] if affected crates exceed bounds.
-pub fn derive_affected_crates(
-    changed_files: &[DiffFileChange],
-) -> Result<AffectedCrates, RunnerError> {
+/// Keeps up to [`MAX_AFFECTED_CRATES`] deterministically sorted unique crate
+/// names and records how many additional distinct crates were omitted without
+/// aborting the review.
+#[must_use]
+pub fn derive_affected_crates(changed_files: &[DiffFileChange]) -> BoundedAffectedCrates {
     let mut names = BTreeSet::new();
     for change in changed_files {
         if let Some(crate_name) = crate_name_for_path(change.path()) {
@@ -2208,28 +2311,60 @@ pub fn derive_affected_crates(
             let _ = names.insert(crate_name);
         }
     }
-    let list: Vec<CrateName> = names.into_iter().collect();
-    AffectedCrates::try_new(list).map_err(review_err)
+    let counts = CappedCount::compute(names.len(), MAX_AFFECTED_CRATES);
+    let list: Vec<CrateName> = names.into_iter().take(counts.kept).collect();
+    let crates = AffectedCrates::try_new(list).unwrap_or_default();
+    BoundedAffectedCrates { crates, omitted: counts.omitted }
 }
 
-/// Extract bounded linked `@TAG` requirement identifiers from added diff lines.
-///
-/// # Errors
-///
-/// Returns [`RunnerError::InvalidConfig`] if extracted tags exceed bounds.
-pub fn extract_linked_tags(added_lines: &[(String, String)]) -> Result<LinkedTags, RunnerError> {
-    let mut tags = BTreeSet::new();
-    for (_, line) in added_lines {
-        for token in line.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '@' | '-')) {
-            if token.starts_with('@')
-                && let Ok(tag) = RequirementTag::parse(token)
-            {
-                let _ = tags.insert(tag);
-            }
+fn collect_tags_from_line(line: &str, tags: &mut BTreeSet<RequirementTag>) {
+    for token in line.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '@' | '-')) {
+        if token.starts_with('@')
+            && let Ok(tag) = RequirementTag::parse(token)
+        {
+            let _ = tags.insert(tag);
         }
     }
-    let list: Vec<RequirementTag> = tags.into_iter().collect();
-    LinkedTags::try_new(list).map_err(review_err)
+}
+
+fn cap_linked_tags(tags: BTreeSet<RequirementTag>) -> BoundedLinkedTags {
+    let counts = CappedCount::compute(tags.len(), MAX_LINKED_TAGS);
+    let list: Vec<RequirementTag> = tags.into_iter().take(counts.kept).collect();
+    let bounded = LinkedTags::try_new(list).unwrap_or_default();
+    BoundedLinkedTags { tags: bounded, omitted: counts.omitted }
+}
+
+/// Extract bounded linked `@TAG` requirement identifiers across added diff lines.
+///
+/// Keeps up to [`MAX_LINKED_TAGS`] deterministically sorted unique requirement
+/// tags and records how many additional distinct tags were omitted without
+/// aborting the review.
+#[must_use]
+pub fn extract_linked_tags(added_lines: &[(String, String)]) -> BoundedLinkedTags {
+    let mut tags = BTreeSet::new();
+    for (_, line) in added_lines {
+        collect_tags_from_line(line, &mut tags);
+    }
+    cap_linked_tags(tags)
+}
+
+/// Extract bounded linked `@TAG` requirement identifiers strictly from added
+/// diff lines belonging to `target_file`.
+///
+/// Keeps up to [`MAX_LINKED_TAGS`] deterministically sorted unique requirement
+/// tags for `target_file` and records any per-file omissions without aborting.
+#[must_use]
+pub fn extract_linked_tags_for_file(
+    added_lines: &[(String, String)],
+    target_file: &str,
+) -> BoundedLinkedTags {
+    let mut tags = BTreeSet::new();
+    for (file, line) in added_lines {
+        if file == target_file {
+            collect_tags_from_line(line, &mut tags);
+        }
+    }
+    cap_linked_tags(tags)
 }
 
 /// Parsed file coverage and added lines extracted from a unified `git diff` patch.
@@ -2669,15 +2804,17 @@ fn inspect_git_range(
     let parsed_patch = parse_diff_patch(&patch_out)?;
     check_patch_accounts_for_changed_files(&changed_files, &parsed_patch)?;
     let added_lines = parsed_patch.added_lines;
-    let affected_crates = derive_affected_crates(&changed_files)?;
-    let linked_tags = extract_linked_tags(&added_lines)?;
+    let bounded_crates = derive_affected_crates(&changed_files);
+    let bounded_tags = extract_linked_tags(&added_lines);
 
     Ok(GitRangeInspection {
         head_commit_oid,
         changed_files,
         added_lines,
-        affected_crates,
-        linked_tags,
+        affected_crates: bounded_crates.crates,
+        omitted_affected_crates: bounded_crates.omitted,
+        linked_tags: bounded_tags.tags,
+        omitted_linked_tags: bounded_tags.omitted,
     })
 }
 
@@ -2720,7 +2857,42 @@ fn has_extension_ci(file: &str, ext: &str) -> bool {
     Path::new(file).extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-/// Construct a validated `SignalSource::CrossReview` observation [`SignalEvent`].
+/// Construct a validated `SignalSource::CrossReview` observation [`SignalEvent`]
+/// with explicit `linked_tags`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] on summary or event invariant violations.
+pub fn try_build_observation_event_with_tags(
+    summary_text: &str,
+    stratum: WorkStratum,
+    status: ClaimStatus,
+    inspection: &GitRangeInspection,
+    linked_tags: LinkedTags,
+    target_layer: PreventionLayer,
+    digest: ArtifactDigest,
+) -> Result<SignalEvent, RunnerError> {
+    let summary = bounded_signal_summary(summary_text)?;
+    SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::CrossReview,
+        stratum,
+        status,
+        commit_oid: inspection.head_commit_oid.clone(),
+        affected_crates: inspection.affected_crates.clone(),
+        linked_tags,
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Observation(ObservationPayload {
+            summary,
+            target_layer: Some(target_layer),
+            witness: Some(ReproWitness::ArtifactEvidence { digest }),
+        }),
+    })
+    .map_err(review_err)
+}
+
+/// Construct a validated `SignalSource::CrossReview` observation [`SignalEvent`]
+/// carrying the range-wide `inspection.linked_tags`.
 ///
 /// # Errors
 ///
@@ -2733,31 +2905,24 @@ pub fn try_build_observation_event(
     target_layer: PreventionLayer,
     digest: ArtifactDigest,
 ) -> Result<SignalEvent, RunnerError> {
-    let summary = bounded_signal_summary(summary_text)?;
-    SignalEvent::try_new(SignalEventParams {
-        format_version: FormatVersion::V1,
-        source: SignalSource::CrossReview,
+    try_build_observation_event_with_tags(
+        summary_text,
         stratum,
         status,
-        commit_oid: inspection.head_commit_oid.clone(),
-        affected_crates: inspection.affected_crates.clone(),
-        linked_tags: inspection.linked_tags.clone(),
-        causal_parents: CausalParents::empty(),
-        body: SignalBody::Observation(ObservationPayload {
-            summary,
-            target_layer: Some(target_layer),
-            witness: Some(ReproWitness::ArtifactEvidence { digest }),
-        }),
-    })
-    .map_err(review_err)
+        inspection,
+        inspection.linked_tags.clone(),
+        target_layer,
+        digest,
+    )
 }
 
-fn build_observation_signal(
+fn build_observation_signal_with_tags(
     ctx: &ObservationBuildContext<'_>,
     disposition: FindingDisposition,
     rule_id: &str,
     target_layer: PreventionLayer,
     detail: &str,
+    linked_tags: LinkedTags,
 ) -> Result<SignalEvent, RunnerError> {
     let summary_text = format!(
         "[source_pack={}@{} rule={rule_id}] {detail}",
@@ -2774,13 +2939,50 @@ fn build_observation_signal(
         detail
     );
     let digest = (ctx.digester)(witness_input.as_bytes()).map_err(review_err)?;
-    try_build_observation_event(
+    try_build_observation_event_with_tags(
         &summary_text,
         ctx.stratum,
         disposition.to_claim_status(),
         ctx.inspection,
+        linked_tags,
         target_layer,
         digest,
+    )
+}
+
+fn build_observation_signal(
+    ctx: &ObservationBuildContext<'_>,
+    disposition: FindingDisposition,
+    rule_id: &str,
+    target_layer: PreventionLayer,
+    detail: &str,
+) -> Result<SignalEvent, RunnerError> {
+    build_observation_signal_with_tags(
+        ctx,
+        disposition,
+        rule_id,
+        target_layer,
+        detail,
+        ctx.inspection.linked_tags.clone(),
+    )
+}
+
+fn build_file_observation_signal(
+    ctx: &ObservationBuildContext<'_>,
+    file: &str,
+    disposition: FindingDisposition,
+    rule_id: &str,
+    target_layer: PreventionLayer,
+    detail: &str,
+) -> Result<SignalEvent, RunnerError> {
+    let file_tags = extract_linked_tags_for_file(&ctx.inspection.added_lines, file);
+    build_observation_signal_with_tags(
+        ctx,
+        disposition,
+        rule_id,
+        target_layer,
+        detail,
+        file_tags.tags,
     )
 }
 
@@ -3039,8 +3241,9 @@ fn evaluate_hard_constraint_findings(
             if let Some((file, _)) =
                 ctx.inspection.added_lines.iter().find(|(f, l)| is_added_unsafe_code_line(f, l))
             {
-                signals.push(build_observation_signal(
+                signals.push(build_file_observation_signal(
                     ctx,
+                    file,
                     FindingDisposition::Observed,
                     constraint.id.as_str(),
                     PreventionLayer::TypeShape,
@@ -3084,8 +3287,9 @@ fn evaluate_l2_findings(
     if let Some((file, _)) =
         ctx.inspection.added_lines.iter().find(|(f, l)| is_added_verus_escape_line(f, l))
     {
-        signals.push(build_observation_signal(
+        signals.push(build_file_observation_signal(
             ctx,
+            file,
             FindingDisposition::Observed,
             primary_rule,
             PreventionLayer::BoundaryProof,
@@ -3120,8 +3324,9 @@ fn evaluate_l3_findings(
     if let Some((file, _)) =
         ctx.inspection.added_lines.iter().find(|(f, l)| is_added_unpinned_manifest_line(f, l))
     {
-        signals.push(build_observation_signal(
+        signals.push(build_file_observation_signal(
             ctx,
+            file,
             FindingDisposition::Observed,
             primary_rule,
             PreventionLayer::DeterministicTool,
@@ -3165,8 +3370,9 @@ fn evaluate_active_stratum_findings(
             if let Some((file, _)) =
                 ctx.inspection.added_lines.iter().find(|(f, l)| is_added_panic_shortcut_line(f, l))
             {
-                signals.push(build_observation_signal(
+                signals.push(build_file_observation_signal(
                     ctx,
+                    file,
                     FindingDisposition::Observed,
                     primary_rule,
                     PreventionLayer::DeterministicTool,
@@ -3535,6 +3741,8 @@ pub fn execute_review_internal(
         active_detector_count,
         changed_files,
         affected_crates: inspection.affected_crates,
+        omitted_affected_crates: inspection.omitted_affected_crates,
+        omitted_linked_tags: inspection.omitted_linked_tags,
         output_log: options.output_log.clone(),
         signals,
     })

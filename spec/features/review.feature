@@ -71,3 +71,14 @@ Feature: Read-Only Foreign Cross-Review Runner
       Then review emits no Python file finding for a deleted Python file or for a Python file renamed to a non-Python path
       And review emits an Observed Python file finding when a file is added, modified, or renamed to a Python path
       And deleted files and both paths of a renamed file remain visible to product-versus-SDLC separation and affected crate attribution
+
+  Rule: Bounded signal metadata never aborts cross-review, scopes file findings to file tags, and reports omissions and oversized diff guidance
+
+    @REVIEW-09
+    Scenario: Review caps affected crates and linked tags with omission counts, scopes file findings to file tags, and guides splitting oversized diffs
+      Given a pinned revision range whose added lines contain more than 64 distinct requirement tags or touch more than 64 distinct workspace crates
+      When review inspects the pinned revision range and formats text and JSON summaries
+      Then review completes and emits every finding instead of aborting on metadata caps
+      And each file-specific finding carries only bounded linked tags from its own file while range-level findings carry bounded range tags
+      And the review summary reports exact omitted affected crate and omitted linked tag counts in both text and JSON output
+      And when git diff exceeds the 4 MiB output limit review returns a clear error naming the option to review smaller revision ranges

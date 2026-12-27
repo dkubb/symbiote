@@ -1235,12 +1235,16 @@ mod format_review_summary {
                     CrateName::try_new("symbiote-babl".to_owned()).ok()?,
                 ])
                 .ok()?,
+                omitted_affected_crates: 0,
+                omitted_linked_tags: 0,
                 output_log: None,
                 signals: Vec::new(),
             };
             let text_none = super::super::format_review_summary(&summary, OutputFormat::Text);
             assert!(text_none.contains("Symbiote Cross-Review Summary"));
             assert!(text_none.contains("  - rubrics/l4.md"));
+            assert!(!text_none.contains("omitted_affected_crates:"));
+            assert!(!text_none.contains("omitted_linked_tags:"));
             assert!(text_none.contains("output_log: none"));
             let json_none: Value = serde_json::from_str(&super::super::format_review_summary(
                 &summary,
@@ -1248,16 +1252,24 @@ mod format_review_summary {
             ))
             .ok()?;
             assert_eq!(json_none["format_version"], 1);
+            assert_eq!(json_none["omitted_affected_crates"], 0);
+            assert_eq!(json_none["omitted_linked_tags"], 0);
             assert!(json_none["output_log"].is_null());
 
+            summary.omitted_affected_crates = 3;
+            summary.omitted_linked_tags = 16;
             summary.output_log = SignalLogPath::try_new("signals.jsonl".to_owned()).ok();
             let text_some = super::super::format_review_summary(&summary, OutputFormat::Text);
+            assert!(text_some.contains("omitted_affected_crates: 3"));
+            assert!(text_some.contains("omitted_linked_tags: 16"));
             assert!(text_some.contains("output_log: signals.jsonl"));
             let json_some: Value = serde_json::from_str(&super::super::format_review_summary(
                 &summary,
                 OutputFormat::Json,
             ))
             .ok()?;
+            assert_eq!(json_some["omitted_affected_crates"], 3);
+            assert_eq!(json_some["omitted_linked_tags"], 16);
             assert_eq!(json_some["output_log"], "signals.jsonl");
             Some(())
         })();

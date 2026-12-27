@@ -173,7 +173,9 @@ fn sample_inspection() -> Option<GitRangeInspection> {
         changed_files: Vec::new(),
         added_lines: Vec::new(),
         affected_crates: AffectedCrates::empty(),
+        omitted_affected_crates: 0,
         linked_tags: LinkedTags::empty(),
+        omitted_linked_tags: 0,
     })
 }
 
@@ -729,35 +731,27 @@ mod helper_edges {
             Ok(vec![("a.rs".to_owned(), "line1".to_owned())])
         );
 
-        let too_many_crates: Vec<DiffFileChange> = (0..65)
-            .filter_map(|i| {
-                DiffFileChange::try_new(
-                    DiffFileStatus::Modified,
-                    None,
-                    format!("crates/crate-{i}/src/lib.rs"),
-                )
-                .ok()
-            })
-            .collect();
+        let ch = |p: String| DiffFileChange::try_new(DiffFileStatus::Modified, None, p).ok();
+        let too_many_crates: Vec<_> =
+            (0..65).filter_map(|i| ch(format!("crates/crate-{i}/src/lib.rs"))).collect();
         assert_eq!(too_many_crates.len(), 65);
-        assert!(derive_affected_crates(&too_many_crates).is_err());
-        let ignored_changes: Vec<DiffFileChange> = [
-            DiffFileChange::try_new(
-                DiffFileStatus::Modified,
-                None,
-                "crates/BAD_UPPER/src/lib.rs".to_owned(),
-            ),
-            DiffFileChange::try_new(DiffFileStatus::Modified, None, "README.md".to_owned()),
-        ]
-        .into_iter()
-        .filter_map(Result::ok)
-        .collect();
-        assert!(derive_affected_crates(&ignored_changes).is_ok());
+        let capped_crates = derive_affected_crates(&too_many_crates);
+        assert_eq!((capped_crates.crates.len(), capped_crates.omitted), (64, 1));
+        let ignored_changes: Vec<_> = ["crates/BAD_UPPER/src/lib.rs", "README.md"]
+            .into_iter()
+            .filter_map(|p| ch(p.to_owned()))
+            .collect();
+        let ignored_crates = derive_affected_crates(&ignored_changes);
+        assert_eq!((ignored_crates.crates.len(), ignored_crates.omitted), (0, 0));
 
         let too_many_tags: Vec<(String, String)> =
             (0..65).map(|i| ("a.rs".to_owned(), format!("@TAG-{i}"))).collect();
-        assert!(extract_linked_tags(&too_many_tags).is_err());
-        assert!(extract_linked_tags(&[("a.rs".to_owned(), "@bad".to_owned())]).is_ok());
+        let capped_tags = extract_linked_tags(&too_many_tags);
+        assert_eq!(capped_tags.tags.len(), 64);
+        assert_eq!(capped_tags.omitted, 1);
+        let ignored_tags = extract_linked_tags(&[("a.rs".to_owned(), "@bad".to_owned())]);
+        assert!(ignored_tags.tags.is_empty());
+        assert_eq!(ignored_tags.omitted, 0);
 
         let long_summary = format!("hello\tworld {}", "x".repeat(600));
         assert!(bounded_signal_summary(&long_summary).is_ok());
@@ -1526,9 +1520,11 @@ Intro bullet before heading ignored:
                 );
             }
             let mut r_oc = scripted_git_runner(oid, &over_crates, &over_crates_patch);
-            assert!(
-                execute_review_with_runner_and_default_preferences(&opts, &mut r_oc, None).is_err()
-            );
+            let crates_summary =
+                execute_review_with_runner_and_default_preferences(&opts, &mut r_oc, None).ok()?;
+            assert_eq!(crates_summary.affected_crates.len(), 64);
+            assert_eq!(crates_summary.omitted_affected_crates, 1);
+            assert_eq!(crates_summary.omitted_linked_tags, 0);
 
             let mut over_tags = String::from(
                 "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -0,0 +1,65 @@\n",
@@ -1537,10 +1533,11 @@ Intro bullet before heading ignored:
                 let _ = writeln!(over_tags, "+// @TAG-{i}");
             }
             let mut tags_runner = scripted_git_runner(oid, "M\0crates/a/src/lib.rs\0", &over_tags);
-            assert!(
+            let tags_summary =
                 execute_review_with_runner_and_default_preferences(&opts, &mut tags_runner, None)
-                    .is_err()
-            );
+                    .ok()?;
+            assert_eq!(tags_summary.omitted_affected_crates, 0);
+            assert_eq!(tags_summary.omitted_linked_tags, 1);
 
             // Oversized preferences file fails closed; default preferences fallback (present/absent/unreadable)
             Some(())
@@ -1624,7 +1621,9 @@ mod record_review_signals_to_store {
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
                 affected_crates: AffectedCrates::empty(),
+                omitted_affected_crates: 0,
                 linked_tags: LinkedTags::empty(),
+                omitted_linked_tags: 0,
             };
             let digest = ArtifactDigest::sha256_from_bytes(b"rti-review").ok()?;
             let ev1 = try_build_observation_event(
@@ -1696,7 +1695,9 @@ mod append_signals_jsonl {
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
                 affected_crates: AffectedCrates::empty(),
+                omitted_affected_crates: 0,
                 linked_tags: LinkedTags::empty(),
+                omitted_linked_tags: 0,
             };
             let ev1 = try_build_observation_event(
                 "review jsonl 1",
@@ -1752,7 +1753,9 @@ mod append_signals_jsonl {
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
                 affected_crates: AffectedCrates::empty(),
+                omitted_affected_crates: 0,
                 linked_tags: LinkedTags::empty(),
+                omitted_linked_tags: 0,
             };
             let ev1 = try_build_observation_event(
                 "review jsonl 1",
@@ -1863,7 +1866,9 @@ mod append_signals_jsonl {
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
                 affected_crates: AffectedCrates::empty(),
+                omitted_affected_crates: 0,
                 linked_tags: LinkedTags::empty(),
+                omitted_linked_tags: 0,
             };
             let ev1 = try_build_observation_event(
                 "concurrent review 1",
@@ -1941,7 +1946,9 @@ mod append_signals_jsonl {
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
                 affected_crates: AffectedCrates::empty(),
+                omitted_affected_crates: 0,
                 linked_tags: LinkedTags::empty(),
+                omitted_linked_tags: 0,
             };
             let ev1 = try_build_observation_event(
                 "review torn 1",
@@ -2335,7 +2342,12 @@ mod is_disallowed_python_file_change {
 }
 
 mod derive_affected_crates {
+    use symbiote_babl::MAX_AFFECTED_CRATES;
     use symbiote_babl_runner::review::{DiffFileChange, DiffFileStatus, derive_affected_crates};
+
+    fn mod_change(path: impl Into<String>) -> DiffFileChange {
+        DiffFileChange::try_new(DiffFileStatus::Modified, None, path.into()).expect("valid change")
+    }
 
     #[test]
     fn includes_deleted_files_and_both_paths_of_renames_but_not_copy_sources() {
@@ -2378,12 +2390,10 @@ mod derive_affected_crates {
         assert_eq!(changes.len(), 7);
 
         let derived = derive_affected_crates(&changes);
-        assert!(derived.is_ok());
-        if let Ok(crates) = derived {
-            let names: Vec<&str> =
-                crates.as_slice().iter().map(symbiote_babl::CrateName::as_str).collect();
-            assert_eq!(names, vec!["alpha", "beta", "gamma", "symbiote", "xtask"]);
-        }
+        assert_eq!(derived.omitted, 0);
+        let names: Vec<&str> =
+            derived.crates.as_slice().iter().map(symbiote_babl::CrateName::as_str).collect();
+        assert_eq!(names, vec!["alpha", "beta", "gamma", "symbiote", "xtask"]);
 
         let too_many: Vec<DiffFileChange> = (0..65)
             .filter_map(|i| {
@@ -2395,7 +2405,33 @@ mod derive_affected_crates {
                 .ok()
             })
             .collect();
-        assert!(derive_affected_crates(&too_many).is_err());
+        let capped = derive_affected_crates(&too_many);
+        assert_eq!(capped.crates.len(), MAX_AFFECTED_CRATES);
+        assert_eq!(capped.omitted, 1);
+    }
+
+    #[test]
+    fn deduplicates_sorts_and_caps_crates_with_exact_omission_count() {
+        let exact: Vec<DiffFileChange> = (0..MAX_AFFECTED_CRATES)
+            .map(|i| mod_change(format!("crates/crate-{i:03}/src/lib.rs")))
+            .collect();
+        let exact_res = derive_affected_crates(&exact);
+        assert_eq!(exact_res.crates.len(), MAX_AFFECTED_CRATES);
+        assert_eq!(exact_res.omitted, 0);
+
+        let mut many: Vec<DiffFileChange> =
+            (0..70).rev().map(|i| mod_change(format!("crates/crate-{i:03}/src/lib.rs"))).collect();
+        many.push(mod_change("apps/symbiote/src/lib.rs"));
+        many.push(mod_change("xtask/src/main.rs"));
+        many.push(mod_change("crates/crate-000/src/other.rs"));
+        many.push(mod_change("crates/BAD_UPPER/src/lib.rs"));
+        many.push(mod_change("README.md"));
+
+        let capped = derive_affected_crates(&many);
+        assert_eq!(capped.crates.len(), MAX_AFFECTED_CRATES);
+        assert_eq!(capped.omitted, 72 - MAX_AFFECTED_CRATES);
+        assert_eq!(capped.crates.as_slice()[0].as_str(), "crate-000");
+        assert_eq!(capped.crates.as_slice()[MAX_AFFECTED_CRATES - 1].as_str(), "crate-063");
     }
 }
 
@@ -2930,5 +2966,366 @@ mod is_added_verus_escape_line {
 
         assert!(!is_added_verus_escape_line("notes.txt", "admit()"));
         assert!(!is_added_verus_escape_line("docs/verification.md", "#[verifier::external_body]"));
+    }
+}
+
+mod capped_count {
+    mod compute {
+        use symbiote_babl_runner::review::CappedCount;
+
+        #[test]
+        fn preserves_total_below_and_at_cap_and_records_exact_omissions_above_cap() {
+            assert_eq!(CappedCount::compute(0, 64), CappedCount { kept: 0, omitted: 0 });
+            assert_eq!(CappedCount::compute(10, 64), CappedCount { kept: 10, omitted: 0 });
+            assert_eq!(CappedCount::compute(64, 64), CappedCount { kept: 64, omitted: 0 });
+            assert_eq!(CappedCount::compute(65, 64), CappedCount { kept: 64, omitted: 1 });
+            assert_eq!(CappedCount::compute(80, 64), CappedCount { kept: 64, omitted: 16 });
+            assert_eq!(CappedCount::compute(5, 0), CappedCount { kept: 0, omitted: 5 });
+        }
+    }
+
+    mod has_omissions {
+        use symbiote_babl_runner::review::CappedCount;
+
+        #[test]
+        fn returns_true_iff_omitted_is_positive() {
+            assert!(!CappedCount::compute(64, 64).has_omissions());
+            assert!(CappedCount::compute(65, 64).has_omissions());
+            assert!(!CappedCount { kept: 0, omitted: 0 }.has_omissions());
+            assert!(CappedCount { kept: 64, omitted: 1 }.has_omissions());
+        }
+    }
+}
+
+mod extract_linked_tags {
+    use symbiote_babl::MAX_LINKED_TAGS;
+    use symbiote_babl_runner::review::extract_linked_tags;
+
+    #[test]
+    fn deduplicates_sorts_and_caps_tags_with_exact_omission_count() {
+        let exact: Vec<(String, String)> =
+            (0..MAX_LINKED_TAGS).map(|i| ("a.rs".to_owned(), format!("@TAG-{i:03}"))).collect();
+        let exact_res = extract_linked_tags(&exact);
+        assert_eq!(exact_res.tags.len(), MAX_LINKED_TAGS);
+        assert_eq!(exact_res.omitted, 0);
+
+        let mut many: Vec<(String, String)> = (0..80)
+            .rev()
+            .map(|i| ("docs/notes.md".to_owned(), format!("@TAG-{i:03} @TAG-{i:03} @bad")))
+            .collect();
+        many.push(("crates/a/src/lib.rs".to_owned(), "plain line without tags".to_owned()));
+
+        let capped = extract_linked_tags(&many);
+        assert_eq!(capped.tags.len(), MAX_LINKED_TAGS);
+        assert_eq!(capped.omitted, 80 - MAX_LINKED_TAGS);
+        assert_eq!(capped.tags.as_slice()[0].to_string(), format!("@{}-000", "TAG"));
+        assert_eq!(
+            capped.tags.as_slice()[MAX_LINKED_TAGS - 1].to_string(),
+            format!("@{}-063", "TAG")
+        );
+    }
+}
+
+mod extract_linked_tags_for_file {
+    use symbiote_babl::MAX_LINKED_TAGS;
+    use symbiote_babl_runner::review::extract_linked_tags_for_file;
+
+    #[test]
+    fn scopes_tags_strictly_to_target_file_and_caps_large_single_files() {
+        let one_tag = format!("@{}-01", "ONE");
+        let two_tag = format!("@{}-01", "TWO");
+        let doc_tag0 = format!("@{}-000", "DOC");
+        let mut lines: Vec<(String, String)> =
+            (0..70).map(|i| ("docs/notes.md".to_owned(), format!("@DOC-{i:03}"))).collect();
+        lines.push(("crates/one/src/lib.rs".to_owned(), format!("// {one_tag}")));
+        lines.push(("crates/two/src/lib.rs".to_owned(), format!("// {two_tag}")));
+
+        let one = extract_linked_tags_for_file(&lines, "crates/one/src/lib.rs");
+        assert_eq!(one.omitted, 0);
+        assert_eq!(
+            one.tags.as_slice().iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![one_tag]
+        );
+
+        let missing = extract_linked_tags_for_file(&lines, "crates/none/src/lib.rs");
+        assert!(missing.tags.is_empty());
+        assert_eq!(missing.omitted, 0);
+
+        let docs = extract_linked_tags_for_file(&lines, "docs/notes.md");
+        assert_eq!(docs.tags.len(), MAX_LINKED_TAGS);
+        assert_eq!(docs.omitted, 70 - MAX_LINKED_TAGS);
+        assert_eq!(docs.tags.as_slice()[0].to_string(), doc_tag0);
+    }
+}
+
+mod run_readonly_git_with_program {
+    use symbiote_adapter_cli::{
+        CommandArgs, FakeProcessRunner, MAX_PROCESS_OUTPUT_BYTES, ProcessError, ProcessExit,
+        ProcessOutput,
+    };
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::run_readonly_git_with_program;
+
+    #[test]
+    fn enriches_output_limit_error_with_smaller_rev_range_guidance() {
+        let mut runner = FakeProcessRunner::new();
+        runner.push_error(ProcessError::IoFailed(format!(
+            "process output stream exceeded {MAX_PROCESS_OUTPUT_BYTES} byte limit"
+        )));
+        let err = run_readonly_git_with_program(
+            &mut runner,
+            "git",
+            CommandArgs::from_array(["diff".to_owned()]),
+        );
+        assert!(matches!(
+            err,
+            Err(RunnerError::Io {
+                operation: "run read-only git inspection",
+                ref detail,
+            }) if detail.contains(&MAX_PROCESS_OUTPUT_BYTES.to_string())
+                && detail.contains("--rev BASE..HEAD")
+        ));
+
+        let mut other_runner = FakeProcessRunner::new();
+        other_runner.push_error(ProcessError::IoFailed("plain io error".to_owned()));
+        let other_err = run_readonly_git_with_program(
+            &mut other_runner,
+            "git",
+            CommandArgs::from_array(["diff".to_owned()]),
+        );
+        assert!(matches!(
+            other_err,
+            Err(RunnerError::Io {
+                operation: "run read-only git inspection",
+                ref detail,
+            }) if detail.contains("plain io error") && !detail.contains("--rev BASE..HEAD")
+        ));
+
+        let mut ok_runner = FakeProcessRunner::new();
+        ok_runner.push_stdout("ok\n".to_owned());
+        assert_eq!(
+            run_readonly_git_with_program(
+                &mut ok_runner,
+                "git",
+                CommandArgs::from_array(["status".to_owned()]),
+            ),
+            Ok("ok\n".to_owned())
+        );
+
+        let mut bad_exit_runner = FakeProcessRunner::new();
+        bad_exit_runner.push_output(ProcessOutput::new(
+            ProcessExit::Signaled,
+            "",
+            "fatal: bad revision",
+        ));
+        assert!(matches!(
+            run_readonly_git_with_program(
+                &mut bad_exit_runner,
+                "git",
+                CommandArgs::from_array(["rev-parse".to_owned()]),
+            ),
+            Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                if detail.contains("fatal: bad revision")
+        ));
+
+        assert!(matches!(
+            run_readonly_git_with_program(
+                &mut FakeProcessRunner::new(),
+                "",
+                CommandArgs::from_array(["status".to_owned()]),
+            ),
+            Err(RunnerError::InvalidConfig { field: "rev", .. })
+        ));
+    }
+}
+
+mod try_build_observation_event_with_tags {
+    use symbiote_babl::{ClaimStatus, LinkedTags, PreventionLayer, RequirementTag, WorkStratum};
+    use symbiote_babl_runner::review::try_build_observation_event_with_tags;
+    use symbiote_kernel::ArtifactDigest;
+
+    use super::sample_inspection;
+
+    #[test]
+    fn attaches_explicit_linked_tags_and_validates_event_invariants() {
+        let checked = (|| -> Option<()> {
+            let insp = sample_inspection()?;
+            let digest = ArtifactDigest::sha256_from_bytes(b"explicit-tags").ok()?;
+            let tag = RequirementTag::parse(&format!("@{}-01", "FILE")).ok()?;
+            let tags = LinkedTags::try_new(vec![tag.clone()]).ok()?;
+
+            let event = try_build_observation_event_with_tags(
+                "file finding",
+                WorkStratum::L1,
+                ClaimStatus::Observed,
+                &insp,
+                tags,
+                PreventionLayer::TypeShape,
+                digest.clone(),
+            )
+            .ok()?;
+            assert_eq!(event.linked_tags().as_slice(), &[tag]);
+
+            assert!(
+                try_build_observation_event_with_tags(
+                    "   ",
+                    WorkStratum::L1,
+                    ClaimStatus::Observed,
+                    &insp,
+                    LinkedTags::empty(),
+                    PreventionLayer::TypeShape,
+                    digest.clone(),
+                )
+                .is_err()
+            );
+            assert!(
+                try_build_observation_event_with_tags(
+                    "valid",
+                    WorkStratum::L1,
+                    ClaimStatus::Accepted,
+                    &insp,
+                    LinkedTags::empty(),
+                    PreventionLayer::TypeShape,
+                    digest,
+                )
+                .is_err()
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod try_build_observation_event {
+    use symbiote_babl::{ClaimStatus, LinkedTags, PreventionLayer, RequirementTag, WorkStratum};
+    use symbiote_babl_runner::review::try_build_observation_event;
+    use symbiote_kernel::ArtifactDigest;
+
+    use super::sample_inspection;
+
+    #[test]
+    fn forwards_range_linked_tags_from_inspection() {
+        let checked = (|| -> Option<()> {
+            let mut insp = sample_inspection()?;
+            let tag = RequirementTag::parse(&format!("@{}-01", "RANGE")).ok()?;
+            insp.linked_tags = LinkedTags::try_new(vec![tag.clone()]).ok()?;
+            let digest = ArtifactDigest::sha256_from_bytes(b"range-tags").ok()?;
+            let event = try_build_observation_event(
+                "range finding",
+                WorkStratum::L4,
+                ClaimStatus::Inferred,
+                &insp,
+                PreventionLayer::Guidance,
+                digest,
+            )
+            .ok()?;
+            assert_eq!(event.linked_tags().as_slice(), &[tag]);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod execute_review_with_runner_and_default_preferences {
+    use super::*;
+
+    #[test]
+    fn scopes_file_findings_to_file_tags_and_reports_omissions_without_aborting() {
+        let dir = fresh_temp_dir("file-scoped-tags");
+        let manifest_path = write_valid_pack(&dir);
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+
+        let mut name_status = String::new();
+        let mut patch = String::new();
+        for idx in 0..66 {
+            let rel_file = format!("crates/krate-{idx:02}/src/lib.rs");
+            let _ = write!(name_status, "M\0{rel_file}\0");
+            let _ = write!(
+                patch,
+                "diff --git a/{rel_file} b/{rel_file}\n--- a/{rel_file}\n+++ b/{rel_file}\n@@ -0,0 +1 @@\n+// @DOC-{idx:02}\n"
+            );
+        }
+        let _ = write!(
+            name_status,
+            "M\0crates/target/src/lib.rs\0M\0Cargo.toml\0M\0skills/symbiote-sdlc/SKILL.md\0"
+        );
+        let target_tag = format!("@{}-01", "TARGET");
+        let cargo_tag = format!("@{}-01", "CARGO");
+        let _ = write!(
+            patch,
+            concat!(
+                "diff --git a/crates/target/src/lib.rs b/crates/target/src/lib.rs\n",
+                "--- a/crates/target/src/lib.rs\n",
+                "+++ b/crates/target/src/lib.rs\n",
+                "@@ -0,0 +1,4 @@\n",
+                "+// {target_tag}\n",
+                "+unsafe {{ }}\n",
+                "+let _ = opt.unwrap();\n",
+                "+admit();\n",
+                "diff --git a/Cargo.toml b/Cargo.toml\n",
+                "--- a/Cargo.toml\n",
+                "+++ b/Cargo.toml\n",
+                "@@ -0,0 +1,2 @@\n",
+                "+# {cargo_tag}\n",
+                "+foo = \"*\"\n",
+                "diff --git a/skills/symbiote-sdlc/SKILL.md b/skills/symbiote-sdlc/SKILL.md\n",
+                "--- a/skills/symbiote-sdlc/SKILL.md\n",
+                "+++ b/skills/symbiote-sdlc/SKILL.md\n",
+                "@@ -0,0 +1 @@\n",
+                "+updated\n",
+            ),
+            target_tag = target_tag,
+            cargo_tag = cargo_tag
+        );
+
+        for stratum in [WorkStratum::L1, WorkStratum::L2, WorkStratum::L3] {
+            let mut runner = scripted_git_runner(oid, &name_status, &patch);
+            let opts = ReviewOptions {
+                pack: PackManifestPath::try_new(manifest_path.to_string_lossy().into_owned())
+                    .expect("pack"),
+                rev: RevisionRange::parse("main..HEAD").expect("rev"),
+                stratum,
+                output_log: None,
+                preferences: None,
+                format: OutputFormat::Json,
+            };
+            let summary =
+                execute_review_with_runner_and_default_preferences(&opts, &mut runner, None)
+                    .expect("review must succeed despite >64 crates and >64 tags");
+            assert_eq!(summary.affected_crates.len(), 64);
+            assert_eq!(summary.omitted_affected_crates, 3);
+            assert_eq!(summary.omitted_linked_tags, 4);
+
+            for signal in &summary.signals {
+                if let SignalBody::Observation(obs) = signal.body() {
+                    let s = obs.summary.as_str();
+                    if s.contains("crates/target/src/lib.rs") {
+                        assert_eq!(
+                            signal
+                                .linked_tags()
+                                .as_slice()
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>(),
+                            vec![target_tag.clone()]
+                        );
+                    } else if s.contains("Cargo.toml") && s.contains("unpinned") {
+                        assert_eq!(
+                            signal
+                                .linked_tags()
+                                .as_slice()
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>(),
+                            vec![cargo_tag.clone()]
+                        );
+                    } else {
+                        // Range-level inferred findings retain the bounded range-wide tags.
+                        assert_eq!(signal.linked_tags().len(), 64);
+                    }
+                }
+            }
+        }
+        drop(fs::remove_dir_all(&dir));
     }
 }

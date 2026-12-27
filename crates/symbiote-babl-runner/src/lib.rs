@@ -48,9 +48,10 @@ pub use crate::backtest::{
 };
 pub use crate::error::RunnerError;
 pub use crate::review::{
-    ActiveStratumContext, CrossReviewProfile, CrossReviewReviewer, DEFAULT_PREFERENCES_REL_PATH,
-    DetectorTier, ExitSemantics, FindingDisposition, GitRefSpec, GitRefSpecShapeError,
-    HardConstraint, LoadedRubric, LocalPreference, MAX_AUTHORITY_ORDER_ENTRIES, MAX_PACK_DETECTORS,
+    ActiveStratumContext, BoundedAffectedCrates, BoundedLinkedTags, CappedCount,
+    CrossReviewProfile, CrossReviewReviewer, DEFAULT_PREFERENCES_REL_PATH, DetectorTier,
+    ExitSemantics, FindingDisposition, GitRefSpec, GitRefSpecShapeError, HardConstraint,
+    LoadedRubric, LocalPreference, MAX_AUTHORITY_ORDER_ENTRIES, MAX_PACK_DETECTORS,
     MAX_PACK_HARD_CONSTRAINTS, MAX_PACK_MANIFEST_BYTES, MAX_PACK_REVIEWERS, MAX_PACK_RUBRIC_FILES,
     MAX_PREFERENCES_BYTES, MAX_RUBRIC_FILE_BYTES, PACK_MANIFEST_FILE_NAME, PackDetector, PackId,
     PackManifest, PackManifestPath, PackSchemaVersion, PackValidationError, PackVersion,

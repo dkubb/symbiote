@@ -549,6 +549,8 @@ fn core_cli_v1_golden_fixtures_match_canonical_formatter_outputs() {
                 "isolation",
                 "loaded_rubrics",
                 "mode",
+                "omitted_affected_crates",
+                "omitted_linked_tags",
                 "output_log",
                 "pack_id",
                 "pack_schema_version",
