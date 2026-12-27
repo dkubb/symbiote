@@ -24,6 +24,7 @@ use symbiote_babl_runner::backtest::{
     BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
     execute_babl_f_backtest_with_ports,
 };
+use symbiote_babl_runner::error::RunnerError;
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::OutputFormat;
 use symbiote_babl_runner::watch::{WatchRepoPath, WatchScratchDir};
@@ -424,4 +425,30 @@ fn draft_can_be_tried_again_after_a_failed_autofix() {
     assert!(first.is_err(), "the autofix failed: {first:?}");
     assert!(again.is_ok(), "the branch of the failed draft is in the way: {again:?}");
     assert_eq!(tools.branches, ["draft/unwrap"]);
+}
+
+/// Known flaw: `T-BUG-BACKTEST-RELATIVE-SCRATCH-DIR`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the detector starts in a directory that is not there")]
+fn relative_scratch_directory_is_the_same_one_for_git_and_for_the_detector() {
+    let dir = fresh_dir("relative");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let mut opts = workshop_opts(&dir, "clippy::unwrap_used").expect("options");
+    opts.detector_kind = CandidateDetectorKind::ClippyConfig;
+    // Below `target`, because the backtest makes it relative to the crate that is tested.
+    let scratch = format!("target/backtest-relative-{}", std::process::id());
+    opts.scratch_dir = WatchScratchDir::try_new(scratch.clone()).ok();
+    let mut tools = Workshop::new(dir.clone());
+    let log = fs::read(dir.join("signals.jsonl")).expect("a log");
+    let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    let is_written = fs::read(dir.join("signals.jsonl")).is_ok_and(|now| now != log);
+    let leaves = dir.join("target").exists();
+    drop(fs::remove_dir_all(&dir));
+    drop(fs::remove_dir_all(&scratch));
+    // The backtest may also refuse a relative path before it starts anything.
+    let is_refused = matches!(told, Err(RunnerError::InvalidConfig { .. }));
+    assert!(
+        !leaves && (is_refused || told.is_ok() && is_written),
+        "the detector starts in a directory that is not there: {told:?}"
+    );
 }
