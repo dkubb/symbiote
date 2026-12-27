@@ -1199,6 +1199,8 @@ fn watch_10_failed_dst_sweep_emits_seed_and_window_witnesses_persists_bounded_ar
         let d1 = assert_dst_seed_witness(&records[1], 3)?;
         let d2 = assert_dst_seed_witness(&records[2], 0)?;
         assert_eq!(d1, d2);
+        assert!(records[1].seed_window.is_none());
+        assert_eq!(records[2].seed_window, SeedWindow::try_new(0, SeedCount::const_new::<10>()));
 
         let store = FileArtifactStore::open_readonly(watch_artifacts_dir(&log_file));
         let ArtifactLookup::Available(bytes) = store.get(&d1) else {

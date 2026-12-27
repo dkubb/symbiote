@@ -463,5 +463,5 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then the commands of each cycle run as planned, in a worktree of the commit that git named last
       And each sweep starts where the last finished sweep of its commit ended, and a commit gets no more cycles of commands in one run after three sweeps that broke without a finished one between
       And the log gets exactly the failures that each command reports, with an artifact that has its output
-      And a kill loses nothing else than a torn last line and, until T-BUG-WATCH-KILL-LOSES-FAILURES is fixed, failures of the sweep that it splits
+      And a kill loses nothing else than a torn last line
       And each run that ends reports what it did, and leaves no worktree and no target directory behind

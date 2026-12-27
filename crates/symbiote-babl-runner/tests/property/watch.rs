@@ -55,8 +55,9 @@ use symbiote_babl_runner::watch::{
     parse_watch_scratch_dir, parse_watch_working_dir, persist_pass_output_artifact,
     persist_pass_output_artifact_with_io, plan_build_cache_action, plan_cycle_passes,
     rehydrate_commit_states, resolve_common_git_dir, resolve_default_signal_log_path,
-    resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
-    write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
+    resolve_signal_log_path, run_git_command_with_program, seed_window_for_pass_signal,
+    watch_artifacts_dir, write_artifact_bytes, write_artifact_bytes_file, write_signal_line,
+    write_signal_line_file,
 };
 
 const OID_1: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -2515,10 +2516,60 @@ mod execute_watch_with_ports {
                 }
                 prop_assert_eq!(records.len(), failed.len() + 1);
                 prop_assert_eq!(seeds, failed);
+                let expected_window = SeedWindow::try_new(0, SeedCount::const_new::<25>());
+                for prefix_len in 1..records.len() {
+                    prop_assert!(records[prefix_len - 1].seed_window.is_none());
+                    let partial_states = rehydrate_commit_states(&records[..prefix_len]);
+                    let partial_next: Vec<u64> =
+                        partial_states.values().map(|state| state.next_seed).collect();
+                    prop_assert_eq!(partial_next, vec![0]);
+                }
+                prop_assert_eq!(records.last().and_then(|rec| rec.seed_window), expected_window);
                 let states = rehydrate_commit_states(&records);
                 let next: Vec<u64> = states.values().map(|state| state.next_seed).collect();
                 prop_assert_eq!(next, vec![25]);
             }
+        }
+    }
+}
+
+mod seed_window_for_pass_signal {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn seed_window_attaches_only_at_final_signal_index(
+            start_seed in 0_u64..=MAX_SEED_CURSOR,
+            seed_count_raw in 1_u32..=100_000,
+            signal_count in 0_usize..=16,
+            extra_idx in 0_usize..=20,
+            has_window in any::<bool>(),
+        ) {
+            let count = NonZeroU32::new(seed_count_raw)
+                .and_then(|nz| SeedCount::try_new(nz).ok());
+            let persisted = if has_window {
+                count.and_then(|c| SeedWindow::try_new(start_seed, c))
+            } else {
+                None
+            };
+
+            // Explicit zero-batch boundary check.
+            prop_assert_eq!(seed_window_for_pass_signal(extra_idx, 0, persisted), None);
+
+            // Exhaustively verify every index in 0..=signal_count for the sampled batch length.
+            for sig_idx in 0..=signal_count {
+                let actual = seed_window_for_pass_signal(sig_idx, signal_count, persisted);
+                let expected = if signal_count > 0 && sig_idx + 1 == signal_count {
+                    persisted
+                } else {
+                    None
+                };
+                prop_assert_eq!(actual, expected);
+            }
+
+            // Out-of-bounds index check.
+            let oob = signal_count.saturating_add(extra_idx);
+            prop_assert_eq!(seed_window_for_pass_signal(oob, signal_count, persisted), None);
         }
     }
 }

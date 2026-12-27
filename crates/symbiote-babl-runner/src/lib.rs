@@ -86,5 +86,6 @@ pub use crate::watch::{
     parse_dst_cov_reading, parse_dst_failure_line, parse_dst_failure_records,
     parse_dst_failure_witnesses, parse_dst_finished_window_receipt_line,
     parse_surviving_mutant_witness, plan_build_cache_action, resolve_common_git_dir,
-    resolve_default_signal_log_path, resolve_signal_log_path, watch_artifacts_dir,
+    resolve_default_signal_log_path, resolve_signal_log_path, seed_window_for_pass_signal,
+    watch_artifacts_dir,
 };
