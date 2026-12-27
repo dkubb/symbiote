@@ -1207,9 +1207,22 @@ fn watch_10_failed_dst_sweep_emits_seed_and_window_witnesses_persists_bounded_ar
         let ArtifactLookup::Available(bytes) = store.get(&d1) else {
             return None;
         };
-        let persisted = String::from_utf8(bytes).ok()?;
+        let persisted = String::from_utf8(bytes.clone()).ok()?;
         assert!(persisted.contains("DST-FAILURE track=power_loss seed=3"));
         assert!(persisted.contains("DST-FAILURE track=continuous_sweep start_seed=0 seeds=10"));
+
+        // Corrupt the persisted artifact on disk and confirm a subsequent watch pass repairs it atomically.
+        let artifact_path = watch_artifacts_dir(&log_file).join(d1.storage_file_name());
+        fs::write(&artifact_path, b"corrupted").ok()?;
+        assert_eq!(
+            store.get(&d1),
+            ArtifactLookup::Unavailable(symbiote_runtime::ArtifactStatus::Invalid)
+        );
+        let repaired_digest =
+            symbiote_babl_runner::watch::persist_pass_output_artifact(&log_file, &temp_id, &bytes)
+                .ok()?;
+        assert_eq!(repaired_digest, d1);
+        assert_eq!(store.get(&d1), ArtifactLookup::Available(bytes));
 
         let (golden_v2_records, golden_v2_log) = parse_and_replay_signal_log(golden_v2).ok()?;
         assert_eq!((golden_v2_records.len(), golden_v2_log.len()), (3, 3));
