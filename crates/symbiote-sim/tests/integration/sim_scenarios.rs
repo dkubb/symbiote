@@ -71,6 +71,9 @@ mod transport_contract;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/unconfirmed_stop.rs"]
 mod unconfirmed_stop;
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+#[path = "sim_scenarios/watch_loop.rs"]
+mod watch_loop;
 
 use symbiote_atlas::{InMemoryPatternCatalog, sequence};
 use symbiote_context::{Context, ContextStore};
