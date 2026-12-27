@@ -368,3 +368,20 @@ fn pattern_that_is_only_in_the_parent_is_a_clean_catch() {
     let verdict = told.map(|told| told.verdict);
     assert_eq!(verdict, Ok(BacktestVerdict::CleanCatch), "the pattern is in the parent only");
 }
+
+/// A candidate is new, so that the old commits don't have its file.
+///
+/// Known flaw: `T-BUG-BACKTEST-MISSES-NEW-RULE-FILE`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the rule is only in the repository")]
+fn new_rule_file_is_used_on_the_old_commits() {
+    let dir = fresh_dir("new-rule");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    fs::write(dir.join("rule.yml"), RULE).expect("a rule");
+    let opts = workshop_opts(&dir, "rule.yml").expect("options");
+    let mut tools = Workshop::new(dir.clone());
+    let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    drop(fs::remove_dir_all(&dir));
+    let verdict = told.map(|told| told.verdict);
+    assert_eq!(verdict, Ok(BacktestVerdict::CleanCatch), "the rule is only in the repository");
+}
