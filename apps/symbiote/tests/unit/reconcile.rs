@@ -1251,6 +1251,7 @@ mod reconcile_session_jobs {
             assert!(matches!(
                 super::super::validate_reconcile_snapshot(
                     &empty_opts,
+                    Path::new(empty_opts.state_dir.as_str()),
                     &EventLogSnapshot::default(),
                     &ContextStore::new(),
                     symbiote_event_log::EventCapacity::const_new::<16>(),
@@ -1532,6 +1533,7 @@ mod reconcile_rationale_provenance {
             assert!(
                 super::super::validate_reconcile_contexts_and_targets(
                     &opts,
+                    &tmp.path,
                     &state,
                     session_id,
                     &snap,
@@ -1546,7 +1548,7 @@ mod reconcile_rationale_provenance {
             fs::write(&bindings_path, b"not-json").ok()?;
             assert!(
                 super::super::validate_reconcile_contexts_and_targets(
-                    &opts, &state, session_id, &snap, &ctxs, cap1024,
+                    &opts, &tmp.path, &state, session_id, &snap, &ctxs, cap1024,
                 )
                 .is_err()
             );
@@ -1557,7 +1559,7 @@ mod reconcile_rationale_provenance {
             fs::write(&prov_path, b"bad-prov\n").ok()?;
             assert!(
                 super::super::validate_reconcile_contexts_and_targets(
-                    &opts, &state, session_id, &snap, &ctxs, cap1024,
+                    &opts, &tmp.path, &state, session_id, &snap, &ctxs, cap1024,
                 )
                 .is_err()
             );
@@ -1571,6 +1573,7 @@ mod reconcile_rationale_provenance {
             assert!(
                 super::super::validate_reconcile_contexts_and_targets(
                     &bad_target,
+                    &tmp.path,
                     &state,
                     session_id,
                     &snap,
@@ -1581,7 +1584,7 @@ mod reconcile_rationale_provenance {
             );
             assert!(
                 super::super::validate_reconcile_contexts_and_targets(
-                    &opts, &state, session_id, &snap, &ctxs, cap1,
+                    &opts, &tmp.path, &state, session_id, &snap, &ctxs, cap1,
                 )
                 .is_err()
             );
@@ -1885,6 +1888,7 @@ mod reconcile_rationale_provenance {
             assert!(matches!(
                 validate_reconcile_snapshot(
                     &opts(ReconcileTarget::All),
+                    &tmp.path,
                     &unstarted,
                     &ContextStore::new(),
                     EventCapacity::MAX,
@@ -1921,6 +1925,7 @@ mod reconcile_rationale_provenance {
             assert!(matches!(
                 validate_reconcile_snapshot(
                     &opts(ReconcileTarget::Job(JobId::const_new::<9999>())),
+                    &tmp.path,
                     &snapshot,
                     &ctxs,
                     EventCapacity::MAX,
@@ -1932,6 +1937,7 @@ mod reconcile_rationale_provenance {
             assert!(matches!(
                 validate_reconcile_snapshot(
                     &opts(ReconcileTarget::Job(j2)),
+                    &tmp.path,
                     &snapshot,
                     &ctxs,
                     EventCapacity::MAX,
@@ -1945,6 +1951,7 @@ mod reconcile_rationale_provenance {
             assert!(matches!(
                 validate_reconcile_snapshot(
                     &opts(ReconcileTarget::Job(j3)),
+                    &tmp.path,
                     &snapshot,
                     &ctxs,
                     EventCapacity::const_new::<1>(),
@@ -1954,16 +1961,150 @@ mod reconcile_rationale_provenance {
 
             // 5. Corrupt provenance log rejected inside locked validation.
             fs::write(tmp.path.join("provenance.jsonl"), "{not-valid-json\n").ok()?;
+            let bad_prov = validate_reconcile_snapshot(
+                &opts(ReconcileTarget::Job(j3)),
+                &tmp.path,
+                &snapshot,
+                &ctxs,
+                EventCapacity::MAX,
+            );
+            assert!(bad_prov.is_err());
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn validate_reconcile_snapshot_rejects_missing_job_artifact_under_lock() {
+        use symbiote_event_log::EventCapacity;
+        use symbiote_runtime::EventLogStore as _;
+
+        use crate::reconcile::validate_reconcile_snapshot;
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("validate-snapshot-missing-art").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let ev = ReconcileEvidence::from_str("operator validation check").ok()?;
+            let j3 = JobId::const_new::<3>();
+            let opts = ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::Job(j3),
+                evidence: ev,
+                format: OutputFormat::Json,
+            };
+            let p = SessionPersistence::open(state_dir.as_str()).ok()?;
+            let (store, _ctx_log, ctxs) = p.open_session_logs::<String>().ok()?;
+            let snapshot = store.load_snapshot().ok()?;
+            drop(store);
+
+            let missing_digest =
+                symbiote_kernel::ArtifactDigest::from_bytes(b"missing-rec-art").ok()?;
+            crate::provenance::record_reconcile_rationale_provenance(
+                &tmp.path,
+                j3,
+                None,
+                &missing_digest,
+            )
+            .ok()?;
+            let res =
+                validate_reconcile_snapshot(&opts, &tmp.path, &snapshot, &ctxs, EventCapacity::MAX);
             assert!(
-                validate_reconcile_snapshot(
-                    &opts(ReconcileTarget::Job(j3)),
-                    &snapshot,
-                    &ctxs,
-                    EventCapacity::MAX,
-                )
-                .is_err()
+                matches!(
+                    res,
+                    Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                        if detail.contains("cannot reconcile with an unavailable reconciliation rationale artifact")
+                ),
+                "{res:?}"
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn reconcile_refuses_damaged_job_artifacts_readonly_before_locking_and_without_writing() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("damaged-artifacts-refuse").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let ev = ReconcileEvidence::from_str("operator confirmed worker exited").ok()?;
+
+            // First reconcile j2 cleanly so a persisted reconciliation rationale artifact exists.
+            let first = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::Job(j2),
+                evidence: ev.clone(),
+                format: OutputFormat::Json,
+            })
+            .ok()?;
+            assert_eq!(first.reconciled_jobs.len(), 1);
+            assert_eq!(
+                inspect_session_status(&state_dir).ok()?.disposition,
+                StatusDisposition::InDoubt
             );
 
+            // Tamper with the persisted reconciliation rationale artifact on disk.
+            let artifacts_dir = tmp.path.join("artifacts");
+            let mut tampered_any = false;
+            for entry in fs::read_dir(&artifacts_dir).ok()? {
+                let path = entry.ok()?.path();
+                if path.is_file() {
+                    fs::write(&path, b"corrupted-rationale-bytes").ok()?;
+                    tampered_any = true;
+                }
+            }
+            assert!(tampered_any);
+            assert_eq!(
+                inspect_session_status(&state_dir).ok()?.disposition,
+                StatusDisposition::Corrupt
+            );
+
+            let before = snapshot_dir(&tmp.path)?;
+            let res = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::Job(j3),
+                evidence: ev.clone(),
+                format: OutputFormat::Json,
+            });
+            assert!(
+                matches!(
+                    res,
+                    Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                        if detail.contains("cannot reconcile with an unavailable reconciliation rationale artifact")
+                ),
+                "{res:?}"
+            );
+            assert_eq!(snapshot_dir(&tmp.path)?, before);
+
+            // Even while contexts.jsonl is exclusively locked, read-only pre-validation refuses
+            // the corrupt artifact before attempting to acquire writer locks (never LockHeld).
+            let ctx_lock = fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(tmp.path.join("contexts.jsonl"))
+                .ok()?;
+            ctx_lock.try_lock().ok()?;
+            let locked_res = reconcile_session_jobs(&ReconcileOptions {
+                state_dir,
+                target: ReconcileTarget::Job(j3),
+                evidence: ev,
+                format: OutputFormat::Json,
+            });
+            drop(ctx_lock.unlock());
+            drop(ctx_lock);
+            assert!(
+                matches!(
+                    locked_res,
+                    Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                        if detail.contains("cannot reconcile with an unavailable reconciliation rationale artifact")
+                ),
+                "{locked_res:?}"
+            );
+            assert_eq!(snapshot_dir(&tmp.path)?, before);
             Some(())
         })();
         assert_eq!(checked, Some(()));

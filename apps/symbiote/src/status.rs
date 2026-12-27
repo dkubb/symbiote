@@ -17,7 +17,9 @@ use symbiote_runtime::{
 use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions};
 
 use crate::cli::StateDirPath;
-use crate::plan_runner::{BoundedList, BoundedListError, PersistedStatusPlan};
+use crate::plan_runner::{
+    BoundedList, BoundedListError, PersistedStatusPlan, SessionMutationAction,
+};
 use crate::provenance::{
     ProvenanceIndex, ReconcileProvenanceList, ReconcileRationaleProvenance,
     WorktreeCommitProvenance, load_provenance_index_readonly_with_health,
@@ -647,13 +649,15 @@ fn unavailable_job_artifact(
 }
 
 fn format_unavailable_artifact_detail(
+    action: SessionMutationAction,
     job_id: JobId,
     kind: &str,
     diagnostic: Option<&StatusDiagnostic>,
 ) -> String {
     let reason = diagnostic.map_or("no diagnostic", StatusDiagnostic::as_str);
     format!(
-        "cannot resume with an unavailable {kind} artifact for job {}: {reason}",
+        "cannot {} with an unavailable {kind} artifact for job {}: {reason}",
+        action.verb(),
         job_id.as_u64()
     )
 }
@@ -744,7 +748,7 @@ fn verify_leaf_artifact<A: ArtifactStore>(
 ) -> Option<ArtifactStatus> {
     match artifacts.get(digest) {
         ArtifactLookup::Available(bytes) => {
-            if ArtifactDigest::from_bytes(&bytes).ok().as_ref() == Some(digest) {
+            if digest.verify_bytes(&bytes) {
                 None
             } else {
                 Some(ArtifactStatus::Invalid)
@@ -899,7 +903,8 @@ fn collect_job_summaries<A: ArtifactStore>(
 
 /// Resolve every artifact that the replayed `Job`s reference, read-only.
 ///
-/// Shared by `sym status` and `run-plan --resume` so both judge the same artifacts.
+/// Shared by `sym status`, `run-plan --resume`, and `sym reconcile` so all three
+/// judge the same artifacts.
 fn resolve_job_statuses(
     state_dir: &std::path::Path,
     view: ExecutionView<'_>,
@@ -922,14 +927,17 @@ fn resolve_job_statuses(
 /// Refuse a `Session` whose `Job` artifacts make `sym status` report
 /// [`StatusDisposition::Corrupt`].
 ///
-/// Artifacts are stored before the `Fact` or index entry that references them, so a crash
-/// partway through writing them leaves only unreferenced files, which are not judged here.
+/// Shared by `run-plan --resume` and `sym reconcile` (both read-only pre-checks
+/// and under-lock re-checks). Artifacts are stored before the `Fact` or index
+/// entry that references them, so a crash partway through writing them leaves
+/// only unreferenced files, which are not judged here.
 ///
 /// # Errors
 ///
 /// Returns [`AppError`] if the artifact directory, the provenance index, or any
 /// referenced artifact is missing, unreadable, or damaged.
 pub(crate) fn require_intact_job_artifacts(
+    action: SessionMutationAction,
     state_dir: &std::path::Path,
     view: ExecutionView<'_>,
 ) -> Result<(), AppError> {
@@ -940,7 +948,7 @@ pub(crate) fn require_intact_job_artifacts(
     };
     Err(AppError::InvalidConfig {
         field: "state_dir",
-        detail: format_unavailable_artifact_detail(job_id, kind, diagnostic),
+        detail: format_unavailable_artifact_detail(action, job_id, kind, diagnostic),
     })
 }
 

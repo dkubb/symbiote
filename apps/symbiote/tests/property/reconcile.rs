@@ -623,6 +623,7 @@ mod complete_reconcile_surface {
                 prop_assert!(
                     validate_reconcile_contexts_and_targets(
                         &dummy_opts,
+                        &base,
                         &empty_exec,
                         SessionId::const_new::<1>(),
                         &symbiote_runtime::EventLogSnapshot::default(),
@@ -691,6 +692,7 @@ mod complete_reconcile_surface {
                     prop_assert!(
                         super::super::validate_reconcile_snapshot(
                             &ro_opts,
+                            &ro_dir,
                             &symbiote_runtime::EventLogSnapshot::default(),
                             valid_ctxs,
                             EventCapacity::MAX,
@@ -701,6 +703,7 @@ mod complete_reconcile_surface {
                     prop_assert!(
                         validate_reconcile_contexts_and_targets(
                             &ro_opts,
+                            &ro_dir,
                             st_exec,
                             SessionId::const_new::<1>(),
                             snap,
@@ -719,6 +722,7 @@ mod complete_reconcile_surface {
                     prop_assert!(
                         validate_reconcile_contexts_and_targets(
                             &bad_target_opts,
+                            &ro_dir,
                             st_exec,
                             SessionId::const_new::<1>(),
                             snap,
@@ -732,6 +736,7 @@ mod complete_reconcile_surface {
                     prop_assert!(
                         validate_reconcile_contexts_and_targets(
                             &ro_opts,
+                            &ro_dir,
                             st_exec,
                             SessionId::const_new::<1>(),
                             snap,
@@ -741,11 +746,53 @@ mod complete_reconcile_surface {
                         .is_err()
                     );
                     prop_assert!(fs::write(ro_dir.join("plan_bindings.json"), &orig_bindings).is_ok());
+                    // Missing referenced job artifact fails BOTH read-only (even while locked) AND under-lock!
+                    if let Ok(missing_art) = symbiote_kernel::ArtifactDigest::from_bytes(b"prop-missing-art") {
+                        prop_assert!(
+                            crate::provenance::record_reconcile_rationale_provenance(
+                                &ro_dir,
+                                JobId::const_new::<1>(),
+                                None,
+                                &missing_art,
+                            )
+                            .is_ok()
+                        );
+                        let under_lock_art_err = super::super::validate_reconcile_snapshot(
+                            &ro_opts,
+                            &ro_dir,
+                            snap,
+                            valid_ctxs,
+                            EventCapacity::MAX,
+                        );
+                        let is_locked_art_err = matches!(
+                            under_lock_art_err,
+                            Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                                if detail.contains("cannot reconcile with an unavailable reconciliation rationale artifact")
+                        );
+                        prop_assert!(is_locked_art_err);
+                        if let Ok(ctx_lock) = fs::OpenOptions::new()
+                            .read(true)
+                            .append(true)
+                            .open(ro_dir.join("contexts.jsonl"))
+                            && ctx_lock.try_lock().is_ok()
+                        {
+                            let ro_art_err = reconcile_session_jobs(&ro_opts);
+                            let is_ro_art_err = matches!(
+                                ro_art_err,
+                                Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                                    if detail.contains("cannot reconcile with an unavailable reconciliation rationale artifact")
+                            );
+                            prop_assert!(is_ro_art_err);
+                            drop(ctx_lock.unlock());
+                        }
+                        drop(fs::remove_file(ro_dir.join("provenance.jsonl")));
+                    }
                     // Corrupt provenance.jsonl with valid contexts -> line 539!
                     prop_assert!(fs::write(ro_dir.join("provenance.jsonl"), bad_jsonl).is_ok());
                     prop_assert!(
                         validate_reconcile_contexts_and_targets(
                             &ro_opts,
+                            &ro_dir,
                             st_exec,
                             SessionId::const_new::<1>(),
                             snap,

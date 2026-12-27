@@ -494,6 +494,58 @@ mod inspect_session_status {
             );
             prop_assert!(matches_unavailable);
         }
+
+        #[test]
+        fn fails_closed_on_missing_dir_and_corrupt_log_provenance_or_bindings(
+            corrupt_kind in 0u8..4,
+            junk in "[a-z0-9]{1,8}",
+        ) {
+            let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-status-err") else {
+                return Err(TestCaseError::fail("failed to create TempStatusDir"));
+            };
+            let Some(state_dir) = tmp.state_dir() else {
+                return Err(TestCaseError::fail("failed to build StateDirPath"));
+            };
+            let Ok(persistence) = SessionPersistence::open(state_dir.as_str()) else {
+                return Err(TestCaseError::fail("failed to open SessionPersistence"));
+            };
+            let Ok((store, ctx_log, _ctxs)) = persistence.open_session_logs::<String>() else {
+                return Err(TestCaseError::fail("failed to open session logs"));
+            };
+            drop(store);
+            drop(ctx_log);
+
+            let dir = std::path::Path::new(state_dir.as_str());
+            match corrupt_kind {
+                0 => {
+                    let missing = dir.join(format!("missing-{junk}"));
+                    let Ok(missing_sd) =
+                        crate::cli::StateDirPath::try_new(missing.to_string_lossy().into_owned())
+                    else {
+                        return Err(TestCaseError::fail("invalid missing StateDirPath"));
+                    };
+                    prop_assert!(inspect_session_status(&missing_sd).is_err());
+                }
+                1 => {
+                    let bad = format!("{{{junk}\n");
+                    let wrote = std::fs::write(dir.join("event_log.jsonl"), bad).is_ok();
+                    prop_assert!(wrote);
+                    prop_assert!(inspect_session_status(&state_dir).is_err());
+                }
+                2 => {
+                    let bad = format!("{{{junk}\n");
+                    let wrote = std::fs::write(dir.join("provenance.jsonl"), bad).is_ok();
+                    prop_assert!(wrote);
+                    prop_assert!(inspect_session_status(&state_dir).is_err());
+                }
+                _ => {
+                    let bad = format!("{{{junk}");
+                    let wrote = std::fs::write(dir.join("plan_bindings.json"), bad).is_ok();
+                    prop_assert!(wrote);
+                    prop_assert!(inspect_session_status(&state_dir).is_err());
+                }
+            }
+        }
     }
 }
 
@@ -747,9 +799,21 @@ mod complete_status_surface {
                     job.reconciliations = recs;
                     prop_assert_eq!(unavailable_job_artifact(&job).map(|(k, _)| k), Some("reconciliation rationale"));
                 }
-                let detail_some = format_unavailable_artifact_detail(JobId::const_new::<1>(), "producer", Some(&diag));
-                let detail_none = format_unavailable_artifact_detail(JobId::const_new::<1>(), "producer", None);
+                let detail_some = format_unavailable_artifact_detail(
+                    crate::plan_runner::SessionMutationAction::Resume,
+                    JobId::const_new::<1>(),
+                    "producer",
+                    Some(&diag),
+                );
+                let detail_none = format_unavailable_artifact_detail(
+                    crate::plan_runner::SessionMutationAction::Reconcile,
+                    JobId::const_new::<1>(),
+                    "producer",
+                    None,
+                );
+                prop_assert!(detail_some.contains("cannot resume with an unavailable producer artifact"));
                 prop_assert!(detail_some.contains("broken artifact"));
+                prop_assert!(detail_none.contains("cannot reconcile with an unavailable producer artifact"));
                 prop_assert!(detail_none.contains("no diagnostic"));
 
                 // checked_reconcile_provenance_list overflow
@@ -829,6 +893,28 @@ mod complete_status_surface {
                         prop_assert!(is_res);
                     }
                 }
+                // Labeled sha256: and fnv1a128: leaf digests verify cleanly when intact and fail when tampered.
+                for alg in [
+                    symbiote_kernel::DigestAlgorithm::Sha256,
+                    symbiote_kernel::DigestAlgorithm::Fnv1a128,
+                ] {
+                    if let Ok(labeled_d) = ArtifactDigest::from_bytes_with_algorithm(alg, b"labeled-leaf") {
+                        let mut s_labeled = StatusPropStore::new();
+                        drop(s_labeled.entries.insert(
+                            labeled_d.clone(),
+                            ArtifactLookup::Available(b"labeled-leaf".to_vec()),
+                        ));
+                        prop_assert_eq!(super::super::verify_leaf_artifact(&s_labeled, &labeled_d), None);
+                        drop(s_labeled.entries.insert(
+                            labeled_d.clone(),
+                            ArtifactLookup::Available(b"tampered-labeled-leaf".to_vec()),
+                        ));
+                        prop_assert_eq!(
+                            super::super::verify_leaf_artifact(&s_labeled, &labeled_d),
+                            Some(ArtifactStatus::Invalid)
+                        );
+                    }
+                }
 
                 let mut s_prop = StatusPropStore::new();
                 let res_unavail = resolve_job_producer(Some(&s_prop), Some(&d));
@@ -902,12 +988,26 @@ mod complete_status_surface {
                     let st = inspect_session_status(&sd);
                     prop_assert!(st.is_ok_and(|s| s.disposition == StatusDisposition::NotStarted));
                 }
-                prop_assert!(require_intact_job_artifacts(&unstarted, empty_state.view()).is_ok());
+                prop_assert!(
+                    require_intact_job_artifacts(
+                        crate::plan_runner::SessionMutationAction::Resume,
+                        &unstarted,
+                        empty_state.view(),
+                    )
+                    .is_ok()
+                );
 
                 // Corrupt provenance.jsonl -> both inspect_session_status and require_intact_job_artifacts fail!
                 let bad_jsonl = "{bad\n";
                 prop_assert!(fs::write(unstarted.join("provenance.jsonl"), bad_jsonl).is_ok());
-                prop_assert!(require_intact_job_artifacts(&unstarted, empty_state.view()).is_err());
+                prop_assert!(
+                    require_intact_job_artifacts(
+                        crate::plan_runner::SessionMutationAction::Resume,
+                        &unstarted,
+                        empty_state.view(),
+                    )
+                    .is_err()
+                );
                 if let Ok(sd) = StateDirPath::try_new(unstarted.to_string_lossy().into_owned()) {
                     prop_assert!(inspect_session_status(&sd).is_err());
                 }
@@ -916,12 +1016,26 @@ mod complete_status_surface {
                 // File at artifacts/ path -> check_directory_health fails!
                 drop(fs::remove_dir_all(unstarted.join("artifacts")));
                 prop_assert!(fs::write(unstarted.join("artifacts"), "not-a-dir").is_ok());
-                prop_assert!(require_intact_job_artifacts(&unstarted, empty_state.view()).is_err());
+                prop_assert!(
+                    require_intact_job_artifacts(
+                        crate::plan_runner::SessionMutationAction::Reconcile,
+                        &unstarted,
+                        empty_state.view(),
+                    )
+                    .is_err()
+                );
                 drop(fs::remove_file(unstarted.join("artifacts")));
 
                 // Missing state_dir -> open_readonly fails!
                 let missing_dir = base.join("no-such-state");
-                prop_assert!(require_intact_job_artifacts(&missing_dir, empty_state.view()).is_err());
+                prop_assert!(
+                    require_intact_job_artifacts(
+                        crate::plan_runner::SessionMutationAction::Resume,
+                        &missing_dir,
+                        empty_state.view(),
+                    )
+                    .is_err()
+                );
                 if let Ok(msd) = StateDirPath::try_new(missing_dir.to_string_lossy().into_owned()) {
                     prop_assert!(inspect_session_status(&msd).is_err());
                 }
@@ -972,8 +1086,23 @@ mod complete_status_surface {
                         missing_wt_d.as_str()
                     );
                     prop_assert!(fs::write(seeded_dir.join("provenance.jsonl"), &wt_line).is_ok());
-                    // Damaged worktree artifact fails require_intact_job_artifacts (lines 824, 901-903)!
-                    prop_assert!(require_intact_job_artifacts(&seeded_dir, coord.view()).is_err());
+                    // Damaged worktree artifact fails require_intact_job_artifacts for both Resume and Reconcile!
+                    prop_assert!(
+                        require_intact_job_artifacts(
+                            crate::plan_runner::SessionMutationAction::Resume,
+                            &seeded_dir,
+                            coord.view(),
+                        )
+                        .is_err()
+                    );
+                    prop_assert!(
+                        require_intact_job_artifacts(
+                            crate::plan_runner::SessionMutationAction::Reconcile,
+                            &seeded_dir,
+                            coord.view(),
+                        )
+                        .is_err()
+                    );
                 }
                 // Exercise collect_job_summaries::<FileArtifactStore> with:
                 // 1) job_id absent from view (branch 820 false)

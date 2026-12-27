@@ -462,7 +462,7 @@ fn decode_worktree_commit_span_bytes(
     digest: &ArtifactDigest,
     bytes: &[u8],
 ) -> Result<WorktreeCommitSpan, String> {
-    if ArtifactDigest::from_bytes(bytes).ok().as_ref() != Some(digest) {
+    if !digest.verify_bytes(bytes) {
         return Err(format!("worktree commit artifact {digest} digest mismatch"));
     }
     if bytes.len() > MAX_PROVENANCE_ARTIFACT_BYTES {
@@ -546,7 +546,7 @@ fn decode_reconcile_rationale_bytes(
     digest: &ArtifactDigest,
     bytes: &[u8],
 ) -> Result<ReconcileEvidence, String> {
-    if ArtifactDigest::from_bytes(bytes).ok().as_ref() != Some(digest) {
+    if !digest.verify_bytes(bytes) {
         return Err(format!("reconciliation rationale artifact {digest} digest mismatch"));
     }
     if bytes.len() > MAX_PROVENANCE_ARTIFACT_BYTES {
@@ -849,6 +849,7 @@ pub(crate) fn load_provenance_index_readonly_with_health(
 /// Returns [`AppError`] when `provenance.jsonl` is a non-regular file (such as a
 /// POSIX FIFO or directory), unreadable, oversized, malformed JSON on a complete
 /// line, or violates bounded provenance invariants.
+#[cfg(test)]
 pub(crate) fn load_provenance_index_readonly(
     state_dir: &Path,
 ) -> Result<ProvenanceIndex, AppError> {

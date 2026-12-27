@@ -79,8 +79,23 @@ mod worktree_commit_span {
             };
             prop_assert_eq!(
                 load_worktree_commit_span(&store, &digest),
-                WorktreeCommitProvenance::Resolved { artifact_digest: digest, span }
+                WorktreeCommitProvenance::Resolved { artifact_digest: digest, span: span.clone() }
             );
+            for alg in [
+                symbiote_kernel::DigestAlgorithm::Sha256,
+                symbiote_kernel::DigestAlgorithm::Fnv1a128,
+            ] {
+                let Ok(labeled) = store.put_with_algorithm(alg, &bytes) else {
+                    return Err(TestCaseError::fail("put labeled span"));
+                };
+                prop_assert_eq!(
+                    load_worktree_commit_span(&store, &labeled),
+                    WorktreeCommitProvenance::Resolved {
+                        artifact_digest: labeled,
+                        span: span.clone(),
+                    }
+                );
+            }
         }
     }
 }
@@ -122,9 +137,25 @@ mod reconcile_rationale_artifact {
                 ReconcileRationaleProvenance::Resolved {
                     witness_id: witness,
                     artifact_digest: digest,
-                    rationale: evidence,
+                    rationale: evidence.clone(),
                 }
             );
+            for alg in [
+                symbiote_kernel::DigestAlgorithm::Sha256,
+                symbiote_kernel::DigestAlgorithm::Fnv1a128,
+            ] {
+                let Ok(labeled) = store.put_with_algorithm(alg, &bytes) else {
+                    return Err(TestCaseError::fail("put labeled rationale"));
+                };
+                prop_assert_eq!(
+                    load_reconcile_rationale_artifact(&store, Some(sid), job, witness, &labeled),
+                    ReconcileRationaleProvenance::Resolved {
+                        witness_id: witness,
+                        artifact_digest: labeled,
+                        rationale: evidence.clone(),
+                    }
+                );
+            }
         }
     }
 }

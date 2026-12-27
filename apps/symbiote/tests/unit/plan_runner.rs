@@ -8254,6 +8254,7 @@ tasks:
 
     #[test]
     fn shared_validated_resume_state_witness_matches_status_and_resume_on_context_damage() {
+        use super::super::SessionMutationAction;
         use symbiote_runtime::CONTEXT_LOG_FILE_NAME;
 
         let checked = (|| -> Option<()> {
@@ -8290,13 +8291,15 @@ tasks:
             let intact = super::super::load_validated_resume_state_readonly(&state_dir).ok()?;
             assert_eq!(intact.context_status(), crate::status::ContextRecoveryStatus::Verified);
             assert_eq!(intact.context_warning(), None);
-            assert_eq!(intact.event_log_tail_health(), crate::status::EventLogTailHealth::Clean);
             assert_eq!(
-                intact.context_log_tail_health(),
-                crate::status::ContextLogTailHealth::Clean
+                (intact.event_log_tail_health(), intact.context_log_tail_health()),
+                (
+                    crate::status::EventLogTailHealth::Clean,
+                    crate::status::ContextLogTailHealth::Clean,
+                )
             );
             assert!(intact.verified_contexts().is_some());
-            assert_eq!(intact.require_verified_contexts(), Ok(()));
+            assert_eq!(intact.require_intact_session(SessionMutationAction::Resume), Ok(()));
             assert!(intact.state().view().session_id().is_some());
 
             let ctx_path = Path::new(state_dir.as_str()).join(CONTEXT_LOG_FILE_NAME);
@@ -8322,15 +8325,16 @@ tasks:
             assert!(non_mono.verified_contexts().is_none());
             assert!(non_mono.context_warning().is_some());
             assert!(matches!(
-                non_mono.require_verified_contexts(),
+                non_mono.require_intact_session(SessionMutationAction::Resume),
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(
                     symbiote_kernel::KernelError::JobOutputNotMonotonic { .. }
                 )))
             ));
-            assert_eq!(
-                crate::status::inspect_session_status(&state_dir).ok()?.disposition,
-                crate::status::StatusDisposition::Corrupt
-            );
+            let is_corrupt = || {
+                crate::status::inspect_session_status(&state_dir).ok().map(|s| s.disposition)
+                    == Some(crate::status::StatusDisposition::Corrupt)
+            };
+            assert!(is_corrupt());
             assert!(matches!(
                 run_resume(&resume_opts),
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(
@@ -8339,10 +8343,7 @@ tasks:
             ));
 
             fs::remove_file(&ctx_path).ok()?;
-            assert_eq!(
-                crate::status::inspect_session_status(&state_dir).ok()?.disposition,
-                crate::status::StatusDisposition::Corrupt
-            );
+            assert!(is_corrupt());
             assert!(matches!(
                 run_resume(&resume_opts),
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::IncompleteContextRecovery(
@@ -8351,10 +8352,7 @@ tasks:
             ));
 
             fs::write(&ctx_path, b"not-json\n").ok()?;
-            assert_eq!(
-                crate::status::inspect_session_status(&state_dir).ok()?.disposition,
-                crate::status::StatusDisposition::Corrupt
-            );
+            assert!(is_corrupt());
             assert!(matches!(
                 run_resume(&resume_opts),
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))

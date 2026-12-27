@@ -1430,7 +1430,9 @@ mod execute_plan_with_spawner_and_clock {
                 validated.context_status(),
                 crate::status::ContextRecoveryStatus::Unavailable
             );
-            prop_assert!(validated.require_verified_contexts().is_err());
+            prop_assert!(
+                validated.require_intact_session(super::super::SessionMutationAction::Resume).is_err()
+            );
 
             let Ok(status) = crate::status::inspect_session_status(&state_dir) else {
                 return Err(TestCaseError::fail("status unexpectedly errored"));
@@ -5451,7 +5453,7 @@ tasks:
                         );
                         prop_assert!(is_empty_resume);
                         let rec_empty = super::super::require_non_empty_event_snapshot(
-                            super::super::EmptyStateAction::Reconcile,
+                            super::super::SessionMutationAction::Reconcile,
                             &sd_ne,
                             &EventLogSnapshot::new(),
                         );

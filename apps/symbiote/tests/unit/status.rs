@@ -1631,6 +1631,56 @@ mod inspect_session_status {
     }
 
     #[test]
+    fn verify_leaf_artifact_accepts_labeled_sha256_and_fnv1a128_digests() {
+        use symbiote_kernel::{ArtifactDigest, DigestAlgorithm};
+        use symbiote_runtime::{ArtifactLookup, ArtifactStatus};
+
+        struct FixedStore(ArtifactDigest, Vec<u8>);
+        impl symbiote_runtime::ArtifactStore for FixedStore {
+            fn put(
+                &mut self,
+                _bytes: &[u8],
+            ) -> Result<ArtifactDigest, symbiote_runtime::ArtifactStoreError> {
+                Ok(self.0.clone())
+            }
+            fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {
+                if digest == &self.0 {
+                    ArtifactLookup::Available(self.1.clone())
+                } else {
+                    ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
+                }
+            }
+        }
+
+        let checked = (|| -> Option<()> {
+            let mut store = symbiote_runtime::InMemoryArtifactStore::new();
+            let payload = b"labeled-leaf-instruction-bytes";
+            for alg in [DigestAlgorithm::Sha256, DigestAlgorithm::Fnv1a128] {
+                let digest = store.put_with_algorithm(alg, payload).ok()?;
+                assert!(digest.is_labeled());
+                assert_eq!(super::super::verify_leaf_artifact(&store, &digest), None);
+
+                let bad_digest = ArtifactDigest::from_bytes_with_algorithm(alg, b"other").ok()?;
+                let mut mismatch = symbiote_runtime::InMemoryArtifactStore::new();
+                drop(mismatch.put_with_algorithm(alg, payload).ok()?);
+                assert_eq!(
+                    super::super::verify_leaf_artifact(&mismatch, &bad_digest),
+                    Some(ArtifactStatus::DurablyMissing)
+                );
+            }
+            let sha =
+                ArtifactDigest::from_bytes_with_algorithm(DigestAlgorithm::Sha256, payload).ok()?;
+            let tampered = FixedStore(sha.clone(), b"tampered-bytes".to_vec());
+            assert_eq!(
+                super::super::verify_leaf_artifact(&tampered, &sha),
+                Some(ArtifactStatus::Invalid)
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn fails_closed_when_artifacts_dir_is_regular_file_or_unreadable() {
         let checked = (|| -> Option<()> {
             let tmp = TempStatusDir::new("artifacts-dir-health").ok()?;
@@ -2207,7 +2257,11 @@ mod require_intact_job_artifacts {
             let dir = TempStatusDir::new("no-session-dir").ok()?;
             let state = ExecutionState::new();
             let missing = dir.path.join("missing");
-            let result = super::super::require_intact_job_artifacts(&missing, state.view());
+            let result = super::super::require_intact_job_artifacts(
+                crate::plan_runner::SessionMutationAction::Resume,
+                &missing,
+                state.view(),
+            );
             assert!(matches!(result, Err(AppError::Runtime(_))), "{result:?}");
             assert!(!missing.exists());
             Some(())
@@ -2217,8 +2271,15 @@ mod require_intact_job_artifacts {
 
     #[test]
     fn formats_unavailable_artifact_detail_with_and_without_diagnostic() {
+        use crate::plan_runner::SessionMutationAction;
+
         let job_id = JobId::const_new::<7>();
-        let without = super::super::format_unavailable_artifact_detail(job_id, "producer", None);
+        let without = super::super::format_unavailable_artifact_detail(
+            SessionMutationAction::Resume,
+            job_id,
+            "producer",
+            None,
+        );
         assert_eq!(
             without,
             "cannot resume with an unavailable producer artifact for job 7: no diagnostic"
@@ -2226,13 +2287,14 @@ mod require_intact_job_artifacts {
 
         let diag = bound_diagnostic("digest mismatch");
         let with = super::super::format_unavailable_artifact_detail(
+            SessionMutationAction::Reconcile,
             job_id,
             "worktree commit",
             diag.as_ref(),
         );
         assert_eq!(
             with,
-            "cannot resume with an unavailable worktree commit artifact for job 7: digest mismatch"
+            "cannot reconcile with an unavailable worktree commit artifact for job 7: digest mismatch"
         );
     }
 }

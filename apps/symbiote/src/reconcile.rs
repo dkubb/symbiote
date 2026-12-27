@@ -28,9 +28,12 @@ use symbiote_runtime::{
 };
 
 use crate::cli::{ReconcileEvidence, ReconcileOptions, ReconcileTarget, StateDirPath};
-use crate::plan_runner::{BoundedListError, EmptyStateAction, require_non_empty_event_snapshot};
+use crate::plan_runner::{
+    BoundedListError, SessionMutationAction, require_non_empty_event_snapshot,
+    verify_locked_session_integrity,
+};
 use crate::provenance::{
-    DurableProvenanceIndex, load_provenance_index_readonly, record_reconcile_rationale_provenance,
+    DurableProvenanceIndex, record_reconcile_rationale_provenance,
     store_reconcile_rationale_artifact,
 };
 use crate::session::{AppError, EventCount, checked_event_count, store_err_to_app};
@@ -494,7 +497,11 @@ fn validate_reconcile_event_snapshot(
     options: &ReconcileOptions,
     snapshot: &symbiote_runtime::EventLogSnapshot,
 ) -> Result<(ExecutionState, SessionId), AppError> {
-    require_non_empty_event_snapshot(EmptyStateAction::Reconcile, &options.state_dir, snapshot)?;
+    require_non_empty_event_snapshot(
+        SessionMutationAction::Reconcile,
+        &options.state_dir,
+        snapshot,
+    )?;
     let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
     crate::plan_runner::restore_rejected_ids(&mut state, &snapshot.rejected)?;
     let session_id = require_reconcile_session_id(state.view())?;
@@ -515,19 +522,20 @@ fn validate_reconcile_targets_and_capacity(
 
 fn validate_reconcile_contexts_and_targets(
     options: &ReconcileOptions,
+    canonical_dir: &Path,
     state: &ExecutionState,
     session_id: SessionId,
     snapshot: &symbiote_runtime::EventLogSnapshot,
     contexts: &symbiote_context::ContextStore<String>,
     max_events: EventCapacity,
 ) -> Result<(), AppError> {
-    drop(
-        ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
-            .map_err(RuntimeError::Kernel)?,
-    );
-    let state_dir_path = Path::new(options.state_dir.as_str());
-    drop(crate::plan_runner::load_persisted_status_plan(state_dir_path)?);
-    drop(load_provenance_index_readonly(state_dir_path)?);
+    drop(verify_locked_session_integrity(
+        SessionMutationAction::Reconcile,
+        canonical_dir,
+        snapshot,
+        contexts,
+    )?);
+    drop(crate::plan_runner::load_persisted_status_plan(canonical_dir)?);
     drop(validate_reconcile_targets_and_capacity(state.view(), session_id, options, max_events)?);
     Ok(())
 }
@@ -550,20 +558,14 @@ fn validate_reconcile_readonly(
         let validated =
             crate::plan_runner::validate_session_state_readonly(&options.state_dir, readonly)?;
         require_non_empty_event_snapshot(
-            EmptyStateAction::Reconcile,
+            SessionMutationAction::Reconcile,
             &options.state_dir,
             validated.snapshot(),
         )?;
         let view = validated.state().view();
         let session_id = require_reconcile_session_id(view)?;
-        validated.require_verified_contexts()?;
-        validated
-            .persistence()
-            .open_readonly_artifact_store()
-            .check_directory_health()
-            .map_err(RuntimeError::Store)?;
-        drop(crate::plan_runner::load_persisted_status_plan(dir)?);
-        drop(load_provenance_index_readonly(dir)?);
+        validated.require_intact_session(SessionMutationAction::Reconcile)?;
+        drop(crate::plan_runner::load_persisted_status_plan(validated.persistence().dir())?);
         drop(validate_reconcile_targets_and_capacity(view, session_id, options, max_events)?);
         Ok(())
     })
@@ -573,13 +575,17 @@ fn validate_reconcile_readonly(
 /// a durable `Session` state directory by recording explicit-policy retry
 /// evidence and admitting replacement `Job`s via [`Coordinator::retry_job`].
 ///
-/// Pre-validates read-only before opening any writable file so refused calls
-/// leave `state_dir` byte-for-byte unchanged.
+/// Pre-validates read-only before opening any writable file and re-verifies
+/// `ContextStore` and referenced `Job` artifact integrity under the exclusive
+/// writer locks so refused calls leave `state_dir` byte-for-byte unchanged.
+/// Fails closed without any force override on damaged or missing artifacts
+/// because `run-plan --resume` refuses corrupt sessions.
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] if `state_dir` is missing, empty, unstarted, corrupt,
-/// locked by an active writer, or has no matching reconcilable `Job`s.
+/// Returns [`AppError`] if `state_dir` is missing, empty, unstarted, corrupt
+/// (including any missing or damaged `Job` artifact), locked by an active
+/// writer, or has no matching reconcilable `Job`s.
 pub fn reconcile_session_jobs(options: &ReconcileOptions) -> Result<ReconcileSummary, AppError> {
     reconcile_session_jobs_with_max_events(options, EventCapacity::MAX)
 }
@@ -600,13 +606,20 @@ impl From<AppError> for LockedReconcileError {
 
 fn validate_reconcile_snapshot(
     options: &ReconcileOptions,
+    canonical_dir: &Path,
     snapshot: &symbiote_runtime::EventLogSnapshot,
     contexts: &symbiote_context::ContextStore<String>,
     max_events: EventCapacity,
 ) -> Result<(), AppError> {
     let (state, session_id) = validate_reconcile_event_snapshot(options, snapshot)?;
     validate_reconcile_contexts_and_targets(
-        options, &state, session_id, snapshot, contexts, max_events,
+        options,
+        canonical_dir,
+        &state,
+        session_id,
+        snapshot,
+        contexts,
+        max_events,
     )
 }
 
@@ -740,49 +753,55 @@ fn reconcile_session_jobs_with_max_events(
 
     SessionPersistence::open(options.state_dir.as_str()).map_err(store_err_to_app).and_then(
         |persistence| {
+            let dir_for_guard = persistence.dir().to_path_buf();
             let (store, context_log, contexts) = persistence
                 .open_session_logs_with_guard::<String, LockedReconcileError, _>(
                     |snapshot, contexts| {
-                        validate_reconcile_snapshot(options, snapshot, contexts, max_events)
-                            .map_err(LockedReconcileError)
+                        validate_reconcile_snapshot(
+                            options,
+                            &dir_for_guard,
+                            snapshot,
+                            contexts,
+                            max_events,
+                        )
+                        .map_err(LockedReconcileError)
                     },
                 )
                 .map_err(|err| err.0)?;
-            crate::plan_runner::load_persisted_status_plan(Path::new(options.state_dir.as_str()))
-                .and_then(|plan| {
-                    Coordinator::recover_with_context_sink(
-                        store,
-                        InMemoryPatternCatalog::<
-                            symbiote_kernel::CapabilityId,
-                            symbiote_petri::GuardTag,
-                        >::new(),
-                        symbiote_runtime::OrderedWorkerPort::new(ReconcileWorker::default()),
-                        DeterministicEnv::new(),
-                        plan.scheduler_policy(),
-                        contexts,
-                        context_log,
-                    )
-                    .map_err(AppError::from)
-                    .and_then(|mut coord| {
-                        let canonical_dir = coord.store().dir().to_path_buf();
-                        require_reconcile_session_id(coord.view()).and_then(|session_id| {
-                            validate_reconcile_targets_and_capacity(
-                                coord.view(),
-                                session_id,
-                                options,
-                                max_events,
-                            )
-                            .and_then(|targets| {
-                                DurableProvenanceIndex::load(&canonical_dir).and_then(|_| {
-                                    persistence
-                                        .open_artifact_store()
-                                        .map_err(store_err_to_app)
-                                        .and_then(|mut artifact_store| {
-                                            store_reconcile_rationale_artifact(
-                                                &mut artifact_store,
-                                                &options.evidence,
-                                            )
-                                        })
+            let canonical_dir = store.dir().to_path_buf();
+            crate::plan_runner::load_persisted_status_plan(&canonical_dir).and_then(|plan| {
+                Coordinator::recover_with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::<
+                        symbiote_kernel::CapabilityId,
+                        symbiote_petri::GuardTag,
+                    >::new(),
+                    symbiote_runtime::OrderedWorkerPort::new(ReconcileWorker::default()),
+                    DeterministicEnv::new(),
+                    plan.scheduler_policy(),
+                    contexts,
+                    context_log,
+                )
+                .map_err(AppError::from)
+                .and_then(|mut coord| {
+                    require_reconcile_session_id(coord.view()).and_then(|session_id| {
+                        validate_reconcile_targets_and_capacity(
+                            coord.view(),
+                            session_id,
+                            options,
+                            max_events,
+                        )
+                        .and_then(|targets| {
+                            DurableProvenanceIndex::load(&canonical_dir).and_then(|_| {
+                                SessionPersistence::open(&canonical_dir)
+                                    .and_then(|p| p.open_artifact_store())
+                                    .map_err(store_err_to_app)
+                                    .and_then(|mut artifact_store| {
+                                        store_reconcile_rationale_artifact(
+                                            &mut artifact_store,
+                                            &options.evidence,
+                                        )
+                                    })
                                         .and_then(|rationale_digest| {
                                             targets
                                                 .into_iter()
@@ -811,7 +830,7 @@ fn reconcile_session_jobs_with_max_events(
                             })
                         })
                     })
-                })
+            })
         },
     )
 }

@@ -81,16 +81,17 @@ pub(super) fn verify_resumed_plan(
     })
 }
 
-/// Closed action classification for refusing an unstarted empty state directory.
+/// Closed action classification for mutating `Session` commands (`run-plan --resume`
+/// and `sym reconcile`) used to format shared empty-state and damaged-artifact refusals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EmptyStateAction {
+pub(crate) enum SessionMutationAction {
     Resume,
     Reconcile,
 }
 
-impl EmptyStateAction {
+impl SessionMutationAction {
     #[inline]
-    const fn verb(self) -> &'static str {
+    pub(crate) const fn verb(self) -> &'static str {
         match self {
             Self::Resume => "resume",
             Self::Reconcile => "reconcile",
@@ -101,7 +102,7 @@ impl EmptyStateAction {
 /// Refuse an empty [`EventLogSnapshot`] with the canonical `state_dir` configuration
 /// error shared across `run-plan --resume` and `sym reconcile`.
 pub(crate) fn require_non_empty_event_snapshot(
-    action: EmptyStateAction,
+    action: SessionMutationAction,
     state_dir: &StateDirPath,
     snapshot: &EventLogSnapshot,
 ) -> Result<(), AppError> {
@@ -211,9 +212,22 @@ impl ValidatedResumeState {
         }
     }
 
-    pub(crate) fn require_verified_contexts(&self) -> Result<(), AppError> {
+    /// Verify that both `contexts.jsonl` and every referenced `Job` artifact are
+    /// intact before a mutating `Session` command (`run-plan --resume` or
+    /// `sym reconcile`) opens writable logs.
+    ///
+    /// Single shared read-only gate so mutating commands cannot verify contexts
+    /// without also verifying job artifacts.
+    pub(crate) fn require_intact_session(
+        &self,
+        action: SessionMutationAction,
+    ) -> Result<(), AppError> {
         match &self.context_replay {
-            ContextReplayOutcome::Verified { .. } => Ok(()),
+            ContextReplayOutcome::Verified { .. } => crate::status::require_intact_job_artifacts(
+                action,
+                self.persistence.dir(),
+                self.state.view(),
+            ),
             ContextReplayOutcome::Unavailable { error, .. } => Err(error.clone()),
         }
     }
@@ -445,7 +459,7 @@ pub(super) fn validate_resume_event_snapshot(
     expected_bindings: &PersistedPlanBindings,
     requested_capacity: PlanCapacity,
 ) -> Result<(SessionId, SessionRunConfig), AppError> {
-    require_non_empty_event_snapshot(EmptyStateAction::Resume, state_dir, snapshot)?;
+    require_non_empty_event_snapshot(SessionMutationAction::Resume, state_dir, snapshot)?;
     ExecutionState::replay(&snapshot.accepted).map_err(kernel_err_to_app).and_then(|mut state| {
         restore_rejected_ids(&mut state, &snapshot.rejected)?;
         verify_resumed_plan(
@@ -456,6 +470,29 @@ pub(super) fn validate_resume_event_snapshot(
             expected_bindings,
             requested_capacity,
         )
+    })
+}
+
+/// Re-verify `ContextStore` completeness, causal replay, and referenced `Job`
+/// artifact integrity while exclusive writer locks are held.
+///
+/// Shared by `run-plan --resume` and `sym reconcile` so neither mutating
+/// command can proceed if contexts or artifacts changed after its read-only
+/// pre-check.
+pub(crate) fn verify_locked_session_integrity(
+    action: SessionMutationAction,
+    canonical_dir: &Path,
+    snapshot: &symbiote_runtime::EventLogSnapshot,
+    contexts: &ContextStore<String>,
+) -> Result<ExecutionState, AppError> {
+    verify_snapshot_contexts_present(&snapshot.accepted, contexts).and_then(|()| {
+        ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
+            .map_err(kernel_err_to_app)
+            .and_then(|state| {
+                // Repeated under the writer locks, because artifacts can change after the read-only pass.
+                crate::status::require_intact_job_artifacts(action, canonical_dir, state.view())
+                    .map(|()| state)
+            })
     })
 }
 
@@ -483,14 +520,12 @@ pub(super) fn validate_resume_snapshot_and_plan(
         requested_capacity,
     )
     .and_then(|verified| {
-        verify_snapshot_contexts_present(&snapshot.accepted, contexts).and_then(|()| {
-            ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
-                .map_err(kernel_err_to_app)
-                .and_then(|state| {
-                    // Repeated under the writer locks, because artifacts can change after the read-only pass.
-                    crate::status::require_intact_job_artifacts(canonical_dir, state.view())
-                        .map(|()| verified)
-                })
-        })
+        verify_locked_session_integrity(
+            SessionMutationAction::Resume,
+            canonical_dir,
+            snapshot,
+            contexts,
+        )
+        .map(|_| verified)
     })
 }

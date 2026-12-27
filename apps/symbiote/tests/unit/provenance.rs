@@ -577,6 +577,80 @@ mod artifact_decoders {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn provenance_decoders_accept_labeled_sha256_and_fnv1a128_digests() {
+        let checked = (|| -> Option<()> {
+            let mut store = InMemoryArtifactStore::new();
+            let c1 = sha1_oid('a')?;
+            let sid = SessionId::const_new::<1>();
+            let job = JobId::const_new::<3>();
+            let evidence = ReconcileEvidence::from_str("operator confirmed worker exited").ok()?;
+            let witness = derive_retry_witness_id(sid, job, &evidence);
+            let wt_bytes = serde_json::to_vec(&json!({
+                "format_version": 1,
+                "kind": "worktree_commit_span",
+                "start_commit": c1.as_str(),
+                "end_commit": null,
+            }))
+            .ok()?;
+            let rec_bytes = serde_json::to_vec(&json!({
+                "format_version": 1,
+                "kind": "reconcile_rationale",
+                "rationale": evidence.as_str(),
+            }))
+            .ok()?;
+
+            for alg in [
+                symbiote_kernel::DigestAlgorithm::Sha256,
+                symbiote_kernel::DigestAlgorithm::Fnv1a128,
+            ] {
+                let wt_digest = store.put_with_algorithm(alg, &wt_bytes).ok()?;
+                assert!(wt_digest.is_labeled());
+                assert_eq!(
+                    load_worktree_commit_span(&store, &wt_digest),
+                    WorktreeCommitProvenance::Resolved {
+                        artifact_digest: wt_digest.clone(),
+                        span: WorktreeCommitSpan::started(c1.clone()),
+                    }
+                );
+                let mut bad_wt = MismatchArtifactStore { blobs: BTreeMap::new() };
+                drop(bad_wt.blobs.insert(wt_digest.clone(), b"tampered".to_vec()));
+                assert!(matches!(
+                    load_worktree_commit_span(&bad_wt, &wt_digest),
+                    WorktreeCommitProvenance::Unavailable { status: ArtifactStatus::Invalid, .. }
+                ));
+
+                let rec_digest = store.put_with_algorithm(alg, &rec_bytes).ok()?;
+                assert!(rec_digest.is_labeled());
+                assert_eq!(
+                    load_reconcile_rationale_artifact(
+                        &store,
+                        Some(sid),
+                        job,
+                        Some(witness),
+                        &rec_digest
+                    ),
+                    ReconcileRationaleProvenance::Resolved {
+                        witness_id: Some(witness),
+                        artifact_digest: rec_digest.clone(),
+                        rationale: evidence.clone(),
+                    }
+                );
+                let mut bad_rec = MismatchArtifactStore { blobs: BTreeMap::new() };
+                drop(bad_rec.blobs.insert(rec_digest.clone(), b"tampered".to_vec()));
+                assert!(matches!(
+                    load_reconcile_rationale_artifact(&bad_rec, Some(sid), job, None, &rec_digest),
+                    ReconcileRationaleProvenance::Unavailable {
+                        status: ArtifactStatus::Invalid,
+                        ..
+                    }
+                ));
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }
 
 mod provenance_index {
