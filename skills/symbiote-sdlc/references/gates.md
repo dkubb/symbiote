@@ -221,21 +221,22 @@ property suite alone:
   allowlisted white-box modules only, a crate-internal helper can be defined as
   `pub fn` inside a private submodule (`mod helpers;`) and re-exported with
   `pub(crate) use helpers::...;` in `lib.rs`.
-- **Out-of-line test layout policy (all-or-nothing, RTI-gated):** keep
-  extracted crate tests under `./tests/unit/`, `./tests/integration/`, and
-  `./tests/property/` (never ad-hoc `*_test.rs` siblings), and migrate from
-  transitional `#[path]` mounts to standalone external `[[test]]` binaries
-  **across the entire workspace (never halfway)** only once upstream `rti`
-  supports both `--coverage` and `--mutate` on external `[[test]]` targets.
+- **Out-of-line test layout policy (phased wave migration, RTI-verified):**
+  keep extracted crate tests under `./tests/unit/`, `./tests/integration/`, and
+  `./tests/property/` (never ad-hoc `*_test.rs` siblings), and migrate crates
+  off transitional `#[path]` mounts onto standalone external `[[test]]`
+  binaries (`tests/unit/main.rs` + `tests/property/main.rs`) in waves under
+  `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` (unblocked after `rti 0.1.0`
+  `2a631a86` fixed `CARGO_ENCODED_RUSTFLAGS=--cap-lints allow` in `harness.rs`
+  and passed live `--coverage --mutate` on `symbiote-babl` external `[[test]]`
+  binaries).
 - **Transitional `#[path]` bridge (`cargo xtask verify`
-  `check_blackbox_unit_prop_imports`, `active`):** while `#[path]` test
-  mounting remains in place — with `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS`
-  (`planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)`) paused pending the
-  upstream `rust-test-isolator` `a5edfbc2` `BuildTarget::ExternalTest`
-  `--cap-lints=allow` dependency fix for external `[[test]]` targets — all new
-  unit and property tests under `crates/*/tests/{unit,property}/` and
-  `apps/*/tests/{unit,property}/` must import strictly through the owning
-  crate's public API (`use <crate_name>::...;`, enabled inside `--lib` via
+  `check_blackbox_unit_prop_imports`, `active`):** while
+  `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` migration waves are in progress, all
+  unit and property tests remaining under `#[path]` mounts in
+  `crates/*/tests/{unit,property}/` and `apps/*/tests/{unit,property}/` must
+  import strictly through the owning crate's public API
+  (`use <crate_name>::...;`, enabled inside `--lib` via
   `#[cfg(test)] extern crate self as <crate_name>;`) with zero escaping
   `super::`, `crate::`, or crate-private root imports. Existing legacy
   white-box test files are tracked in the finite shrinking allowlist

@@ -283,11 +283,11 @@ and apply the triad according to task maturity and boundary criticality:
 - **Working-set hygiene and periodic compaction**: keep modules within
   comfortable single-session comprehension. Prefer compiler visibility,
   sealed types, or `verin` bounds over custom AST scanners in `xtask` whenever
-  the compiler can enforce the rule directly. When extracting inline tests out
-  of production files, prefer `./tests/unit/`, `./tests/integration/`, and
-  `./tests/property/` **across the entire workspace (never halfway)**, and only
-  after verifying that `rti` still discovers method-scoped unit and property
-  tests in that layout.
+  the compiler can enforce the rule directly. Keep extracted crate tests under
+  `./tests/unit/`, `./tests/integration/`, and `./tests/property/` across the
+  workspace (never ad-hoc `*_test.rs` siblings), following the
+  `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` migration in
+  [`references/gates.md`](references/gates.md) §4.
 - **Bug-fix representation gate and async sibling fan-out (`sdlc` §2)**:
   before implementing any bug fix, answer two explicit questions: *"What
   tighter type, closed set, typestate, or Verus invariant makes this bug
