@@ -427,9 +427,8 @@ fn draft_can_be_tried_again_after_a_failed_autofix() {
     assert_eq!(tools.branches, ["draft/unwrap"]);
 }
 
-/// Known flaw: `T-BUG-BACKTEST-RELATIVE-SCRATCH-DIR`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/babl.feature` (`@BABL-21`).
 #[test]
-#[should_panic(expected = "the detector starts in a directory that is not there")]
 fn relative_scratch_directory_is_the_same_one_for_git_and_for_the_detector() {
     let dir = fresh_dir("relative");
     let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
