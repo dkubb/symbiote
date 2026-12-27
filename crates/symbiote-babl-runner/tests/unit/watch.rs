@@ -3383,4 +3383,78 @@ mod execute_watch_with_ports {
         assert!(ended.is_ok(), "{ended:?}");
         assert_eq!(both.is_kept, Some(true), "the worktree of a running watch was removed");
     }
+
+    /// Makes and looks for a worktree where `git` and the system do.
+    struct PlacedRunner {
+        inner: TidyRunner,
+        repo: PathBuf,
+        /// Whether the directory in which each `cargo` starts was there.
+        is_there: Vec<bool>,
+    }
+
+    impl ProcessRunner for PlacedRunner {
+        fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            if let ["-C", _, "worktree", "add", "--detach", path, _] =
+                spec.args.as_slice().iter().map(String::as_str).collect::<Vec<_>>()[..]
+            {
+                // `git -C` takes a relative path from the repository.
+                let made = fs::create_dir_all(self.repo.join(path));
+                assert!(made.is_ok(), "{made:?}");
+                return Ok(ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new()));
+            }
+            self.inner.run(spec)
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &CommandSpec,
+            env: &ChildEnvPolicy,
+            timeout: Option<CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+            cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            let dir = spec.working_dir.as_ref().map(|dir| Path::new(dir.as_str()));
+            self.is_there.push(dir.is_some_and(Path::is_dir));
+            self.inner.run_with_env_policy(spec, env, timeout, budget_ms, cancelled)
+        }
+    }
+
+    /// `sym watch --repo <elsewhere> --scratch-dir <relative>`.
+    ///
+    /// Known flaw: `T-BUG-WATCH-RELATIVE-SCRATCH-DIR`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "the command starts in a directory that is not there")]
+    fn relative_scratch_directory_is_the_same_one_for_git_and_for_the_commands() {
+        let dir = fresh_temp_dir("relative-scratch");
+        // Below `target`, because the watch makes it relative to the crate that is tested.
+        let scratch = format!("target/watch-relative-{}", std::process::id());
+        let log = dir.join("signals.jsonl").to_string_lossy().into_owned();
+        let clock = Arc::new(ManualClock::new());
+        let mut options = make_watch_options(
+            WatchScratchDir::try_new(scratch.clone()).ok(),
+            SignalLogPath::try_new(log).ok(),
+        )
+        .expect("options");
+        options.repo_path =
+            WatchRepoPath::try_new(dir.to_string_lossy().into_owned()).expect("a repository");
+        options.max_passes = WatchMaxPasses::const_new::<1>();
+        let mut steps = ScriptedWatchRunner::new(Arc::clone(&clock));
+        steps.push_ok(&format!("{OID_A}\n"));
+        let mut runner =
+            PlacedRunner { inner: TidyRunner(steps), repo: dir.clone(), is_there: Vec::new() };
+        let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+        let wait = ManualDrainWait::new(Arc::clone(&clock));
+        let go_on = AtomicBool::new(false);
+        let ended = execute_watch_with_ports(&options, &mut runner, &clock, &ids, &wait, &go_on);
+        drop(fs::remove_dir_all(&dir));
+        drop(fs::remove_dir_all(&scratch));
+        // The watch may also refuse a relative path.
+        if ended.is_ok() {
+            assert_eq!(
+                runner.is_there,
+                [true],
+                "the command starts in a directory that is not there"
+            );
+        }
+    }
 }
