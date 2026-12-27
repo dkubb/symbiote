@@ -1090,6 +1090,7 @@ fn babl_16_human_ruling_validates_gates_and_updates_active_preference_ranking() 
     );
     assert_eq!(prefs[0].status, PreferenceStatus::Active);
     assert_contradictory_winner_ruling_refused(&mut log, &mut prefs, prop_id, &oid, &old_rule_id)?;
+    assert_non_agreeing_trade_off_kept_as_note(&mut log, &mut prefs, &oid, &old_rule_id)?;
 
     let initial_prefs = prefs.clone();
     assert_retire_with_long_rationale_replays(
@@ -1146,6 +1147,75 @@ fn assert_contradictory_winner_ruling_refused(
         })
     );
     assert_eq!(prefs[0].status, PreferenceStatus::Active);
+    Ok(())
+}
+
+fn assert_non_agreeing_trade_off_kept_as_note(
+    log: &mut SignalLog,
+    prefs: &mut [PreferenceRule],
+    oid: &GitOid,
+    old_rule_id: &RuleId,
+) -> Result<(), String> {
+    let note_obs_id = ev_id(4, 1)?;
+    let note_obs = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::SoftLimit,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Observed,
+        commit_oid: oid.clone(),
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Observation(ObservationPayload {
+            summary: SignalSummary::try_new(String::from("note observation"))
+                .map_err(|e| format!("{e:?}"))?,
+            target_layer: None,
+            witness: None,
+        }),
+    })
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(log.admit(note_obs_id, note_obs).is_ok());
+
+    let other_rule =
+        RuleId::try_new(String::from("babl:other-rule")).map_err(|e| format!("{e:?}"))?;
+    let note_study = TradeOffCaseStudy::try_new(
+        other_rule,
+        old_rule_id.clone(),
+        WorkStratum::L2,
+        RationaleText::try_new(String::from("note winner")).map_err(|e| format!("{e:?}"))?,
+        RationaleText::try_new(String::from("note ctx")).map_err(|e| format!("{e:?}"))?,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let before = prefs.to_vec();
+
+    // Deferred, Contested, and Rejected rulings keep the trade-off in the log as a note
+    // without changing any preference rule state live or on replay.
+    for (seq, verdict) in [
+        (10u64, HumanVerdict::Deferred),
+        (11u64, HumanVerdict::Contested),
+        (12u64, HumanVerdict::Rejected),
+    ] {
+        let outcome = apply_human_ruling(
+            log,
+            prefs,
+            RulingRequest {
+                event_id: ev_id(4, seq)?,
+                target_event: note_obs_id,
+                verdict,
+                commit_oid: oid.clone(),
+                rationale: RationaleText::try_new(String::from("non-agreeing trade-off note"))
+                    .map_err(|e| format!("{e:?}"))?,
+                trade_off: Some(note_study.clone()),
+                supersedes_rule: None,
+                retirement_gate: None,
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(outcome.transitioned_rules, []);
+        assert_eq!(prefs, before.as_slice());
+        assert_eq!(resolve_preference_states(&before, log), before);
+    }
+    assert_eq!(log.trade_off_case_studies().count(), 3);
     Ok(())
 }
 

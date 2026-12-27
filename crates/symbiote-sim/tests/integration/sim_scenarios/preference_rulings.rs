@@ -119,7 +119,7 @@ const fn is_over(status: PreferenceStatus) -> bool {
     matches!(status, PreferenceStatus::Superseded | PreferenceStatus::Retired)
 }
 
-/// Whether the verdict lets the ruling supersede a rule.
+/// Whether the verdict lets the ruling change preference rules (via trade-off or supersession).
 const fn agrees(verdict: HumanVerdict) -> bool {
     matches!(verdict, HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded)
 }
@@ -403,7 +403,7 @@ impl World {
             return Err(Refusal::Contradiction);
         }
         let mut changed = BTreeMap::new();
-        if let Some((wins, yields)) = ruling.trade_off {
+        if let Some((wins, yields)) = ruling.trade_off.filter(|_| agrees(ruling.verdict)) {
             if is_over(self.rules[yields]) {
                 return Err(Refusal::Rule);
             }

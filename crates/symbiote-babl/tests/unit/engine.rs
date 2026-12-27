@@ -989,7 +989,11 @@ mod apply_human_ruling {
             }
         }
 
-        // Non-agreeing verdicts ignore `supersedes_rule` and emit empty `rule_transitions`.
+        // Non-agreeing verdicts ignore `supersedes_rule` and `trade_off`, keeping the trade-off
+        // in the log as a note while emitting empty `rule_transitions`.
+        prefs[1].status = PreferenceStatus::Contested;
+        prefs[2].status = PreferenceStatus::Contested;
+        let non_agree_before = prefs.clone();
         let rejected = apply_human_ruling(
             &mut log,
             &mut prefs,
@@ -998,18 +1002,72 @@ mod apply_human_ruling {
                 target_event: e6,
                 verdict: HumanVerdict::Rejected,
                 commit_oid: oid()?,
-                rationale: rationale("rejected with ignored supersedes_rule")?,
-                trade_off: Some(study),
+                rationale: rationale("rejected with trade-off note and ignored supersedes_rule")?,
+                trade_off: Some(study.clone()),
                 supersedes_rule: Some(alpha),
                 retirement_gate: None,
             },
         )
         .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(rejected.transitioned_rules, []);
+        assert_eq!(prefs, non_agree_before);
         assert!(matches!(
             rejected.event.body(),
             SignalBody::HumanRuling(payload)
-                if payload.rule_transitions == Some(RuleTransitions::empty())
+                if payload.trade_off.as_ref() == Some(&study)
+                    && payload.rule_transitions == Some(RuleTransitions::empty())
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn non_agreeing_rulings_keep_trade_off_as_log_note_without_changing_preferences()
+    -> Result<(), String> {
+        let (mut log, mut prefs) = seed_engine_fixture()?;
+        let alpha = rule_id("pref:alpha")?;
+        let beta = rule_id("pref:beta")?;
+        let study = TradeOffCaseStudy::try_new(
+            alpha.clone(),
+            beta,
+            WorkStratum::L4,
+            rationale("alpha wins")?,
+            rationale("note context")?,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        prefs[1].status = PreferenceStatus::Contested;
+        prefs[2].status = PreferenceStatus::Contested;
+        let before = prefs.clone();
+
+        for (seq, target_ev, verdict) in [
+            (21u64, ev_id(1, 6)?, HumanVerdict::Rejected),
+            (22u64, ev_id(1, 1)?, HumanVerdict::Deferred),
+            (23u64, ev_id(1, 2)?, HumanVerdict::Contested),
+        ] {
+            let outcome = apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: ev_id(9, seq)?,
+                    target_event: target_ev,
+                    verdict,
+                    commit_oid: oid()?,
+                    rationale: rationale("non-agreeing ruling retains trade-off as a note")?,
+                    trade_off: Some(study.clone()),
+                    supersedes_rule: Some(alpha.clone()),
+                    retirement_gate: None,
+                },
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(outcome.transitioned_rules, []);
+            assert_eq!(prefs, before);
+            assert!(matches!(
+                outcome.event.body(),
+                SignalBody::HumanRuling(payload)
+                    if payload.trade_off.as_ref() == Some(&study)
+                        && payload.rule_transitions == Some(RuleTransitions::empty())
+            ));
+        }
+        assert_eq!(log.trade_off_case_studies().count(), 3);
         Ok(())
     }
 
@@ -1201,9 +1259,7 @@ mod preference_changes {
         Ok(())
     }
 
-    /// Known flaw: `T-BUG-BABL-TRADE-OFF-OF-REFUSED-CLAIM`. Remove `should_panic` with the fix.
     #[test]
-    #[should_panic(expected = "a trade-off changes no rule unless the ruling agrees")]
     fn a_trade_off_of_a_ruling_that_does_not_agree_changes_no_rule() {
         for verdict in [HumanVerdict::Rejected, HumanVerdict::Deferred, HumanVerdict::Contested] {
             let states = rule_on_tension(2, verdict, None);
@@ -1214,6 +1270,54 @@ mod preference_changes {
                 "a trade-off changes no rule unless the ruling agrees"
             );
         }
+    }
+
+    #[test]
+    fn a_trade_off_on_a_non_agreeing_ruling_stays_in_the_log_as_a_note_even_for_terminal_rules()
+    -> Result<(), String> {
+        let mut log = SignalLog::with_defaults();
+        observe(&mut log, 1, None)?;
+        observe(&mut log, 2, None)?;
+        observe(&mut log, 3, None)?;
+        let study = TradeOffCaseStudy::try_new(
+            rule_id(STRONG)?,
+            rule_id(WEAK)?,
+            WorkStratum::L2,
+            rationale("strong wins")?,
+            rationale("note context")?,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let mut live = rules()?;
+        live[0].status = PreferenceStatus::Contested;
+        live[1].status = PreferenceStatus::Retired;
+        let initial = live.clone();
+
+        for (seq, verdict) in [
+            (1u64, HumanVerdict::Rejected),
+            (2u64, HumanVerdict::Deferred),
+            (3u64, HumanVerdict::Contested),
+        ] {
+            let outcome = apply_human_ruling(
+                &mut log,
+                &mut live,
+                RulingRequest {
+                    event_id: ev_id(9, seq)?,
+                    target_event: ev_id(1, seq)?,
+                    verdict,
+                    commit_oid: oid()?,
+                    rationale: rationale("kept as note only")?,
+                    trade_off: Some(study.clone()),
+                    supersedes_rule: None,
+                    retirement_gate: None,
+                },
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(outcome.transitioned_rules, []);
+            assert_eq!(live, initial);
+            assert_eq!(resolve_preference_states(&initial, &log), initial);
+        }
+        assert_eq!(log.trade_off_case_studies().count(), 3);
+        Ok(())
     }
 
     /// The states of two contested rules after a ruling with a trade-off that the weak one wins: at

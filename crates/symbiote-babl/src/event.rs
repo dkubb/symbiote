@@ -1062,7 +1062,9 @@ pub struct HumanRulingPayload {
     pub verdict: HumanVerdict,
     /// Bounded human rationale explaining the ruling.
     pub rationale: RationaleText,
-    /// Optional resolved trade-off case study recorded alongside the ruling.
+    /// Optional [`TradeOffCaseStudy`] recorded alongside the ruling; transitions preference rules
+    /// only when `verdict` is `Accepted`, `Modified`, or `Superseded`, and otherwise stays in the
+    /// log as a note.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub trade_off: Option<TradeOffCaseStudy>,
     /// Optional structured preference-rule transitions recorded explicitly by this ruling.

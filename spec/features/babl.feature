@@ -150,6 +150,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Given a SignalLog with Observed, Proposed, and Contested claims and active preference rules
       When human rulings apply Accepted, Modified, Superseded, Rejected, Contested, and Deferred verdicts with rationale, optional TradeOffCaseStudy, supersession links, and mutation exit checks
       Then missing target events, illegal ClaimStatus transitions, unsatisfied retirement gates, and self-contradictory rulings that supersede or retire their own TradeOffCaseStudy winner (whether active or contested) fail closed without mutating the SignalLog or preference states
+      And a TradeOffCaseStudy changes preference states only when the HumanVerdict is Accepted, Modified, or Superseded (ClaimStatus Accepted or Superseded on replay), while Rejected, Deferred, and Contested rulings retain any TradeOffCaseStudy in the SignalLog as a note without changing preference states live or on replay
       And accepted superseding rulings record explicit RuleTransitions separately from rationale text so superseded or retired preferences transition to absorbing terminal PreferenceStatus values across replay even under maximum-length or marker-quoting rationales and no longer boost future alignment scores
 
   Rule: The babl-f CLI report command summarizes clusters, preference states, and orthogonal challenges

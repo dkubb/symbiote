@@ -1048,16 +1048,19 @@ verin::verus! {
     }
 
     /// Spec live `PreferenceStatus` planned by `plan_preference_transitions` for one rule
-    /// under a single accepted ruling (`trade_off` planned first, `supersedes_rule` inserted
-    /// via `entry().or_insert_with(...)`).
+    /// under a single human ruling (`verdict` gated via `spec_verdict_applies_rule_transitions`;
+    /// `trade_off` planned first, `supersedes_rule` inserted via `entry().or_insert_with(...)`).
     #[cfg(verus_keep_ghost)]
     pub open spec fn spec_live_ruling_preference_status(
+        verdict: HumanVerdict,
         initial: PreferenceStatus,
         is_trade_off_winner: bool,
         is_trade_off_yielding: bool,
         explicit_transition: Option<RuleTransitionKind>,
     ) -> PreferenceStatus {
-        if is_trade_off_yielding {
+        if !spec_verdict_applies_rule_transitions(verdict) {
+            initial
+        } else if is_trade_off_yielding {
             PreferenceStatus::Superseded
         } else if is_trade_off_winner && initial == PreferenceStatus::Contested {
             PreferenceStatus::Active
@@ -1070,27 +1073,33 @@ verin::verus! {
     }
 
     /// Spec replayed `PreferenceStatus` computed by `resolve_preference_states` for one rule
-    /// when applying `trade_off` followed by `explicit_transition`.
+    /// under a single human ruling carrying `status` (`status` gated via
+    /// `spec_status_applies_rule_transitions`; `trade_off` applied before `explicit_transition`).
     #[cfg(verus_keep_ghost)]
     pub open spec fn spec_replay_ruling_preference_status(
+        status: ClaimStatus,
         initial: PreferenceStatus,
         is_trade_off_winner: bool,
         is_trade_off_yielding: bool,
         explicit_transition: Option<RuleTransitionKind>,
     ) -> PreferenceStatus {
-        let after_trade_off = if is_trade_off_winner {
-            spec_apply_preference_transition(initial, PreferenceStatus::Active)
-        } else if is_trade_off_yielding {
-            spec_apply_preference_transition(initial, PreferenceStatus::Superseded)
-        } else {
+        if !spec_status_applies_rule_transitions(status) {
             initial
-        };
-        match explicit_transition {
-            Some(kind) => spec_apply_preference_transition(
-                after_trade_off,
-                kind.spec_target_status(),
-            ),
-            None => after_trade_off,
+        } else {
+            let after_trade_off = if is_trade_off_winner {
+                spec_apply_preference_transition(initial, PreferenceStatus::Active)
+            } else if is_trade_off_yielding {
+                spec_apply_preference_transition(initial, PreferenceStatus::Superseded)
+            } else {
+                initial
+            };
+            match explicit_transition {
+                Some(kind) => spec_apply_preference_transition(
+                    after_trade_off,
+                    kind.spec_target_status(),
+                ),
+                None => after_trade_off,
+            }
         }
     }
 
@@ -1176,12 +1185,15 @@ verin::verus! {
                 ==> !spec_ruling_contradicts_trade_off_winner(verdict, transition_targets_winner),
     {}
 
-    /// Proof that for every legal, non-contradictory single-ruling preference update
+    /// Proof that for every human verdict (agreeing or non-agreeing) and every legal,
+    /// non-contradictory single-ruling preference update
     /// (`!(is_trade_off_winner && is_trade_off_yielding)` from `TradeOffCaseStudy` and
-    /// `!(is_trade_off_winner && explicit_transition is Some)` from the contradiction guard),
-    /// live planning and log replay produce the exact same `PreferenceStatus`.
+    /// `!spec_ruling_contradicts_trade_off_winner(verdict, is_trade_off_winner && explicit_transition is Some)`
+    /// from the contradiction guard), live planning under `verdict` and log replay under
+    /// `spec_human_verdict_status(verdict)` produce the exact same `PreferenceStatus`.
     #[cfg(verus_keep_ghost)]
     pub proof fn lemma_non_contradictory_ruling_live_equals_replay(
+        verdict: HumanVerdict,
         initial: PreferenceStatus,
         is_trade_off_winner: bool,
         is_trade_off_yielding: bool,
@@ -1189,20 +1201,27 @@ verin::verus! {
     )
         requires
             !(is_trade_off_winner && is_trade_off_yielding),
-            !(is_trade_off_winner && explicit_transition is Some),
-            is_trade_off_yielding
-                ==> spec_preference_transition(initial, PreferenceStatus::Superseded),
-            match explicit_transition {
-                Some(kind) => spec_preference_transition(initial, kind.spec_target_status()),
-                None => true,
-            },
+            !spec_ruling_contradicts_trade_off_winner(
+                verdict,
+                is_trade_off_winner && explicit_transition is Some,
+            ),
+            spec_verdict_applies_rule_transitions(verdict) ==> (
+                (is_trade_off_yielding
+                    ==> spec_preference_transition(initial, PreferenceStatus::Superseded))
+                && match explicit_transition {
+                    Some(kind) => spec_preference_transition(initial, kind.spec_target_status()),
+                    None => true,
+                }
+            ),
         ensures
             spec_live_ruling_preference_status(
+                verdict,
                 initial,
                 is_trade_off_winner,
                 is_trade_off_yielding,
                 explicit_transition,
             ) == spec_replay_ruling_preference_status(
+                spec_human_verdict_status(verdict),
                 initial,
                 is_trade_off_winner,
                 is_trade_off_yielding,
@@ -1210,32 +1229,72 @@ verin::verus! {
             ),
     {}
 
+    /// Proof that a non-agreeing human ruling (`Rejected`, `Deferred`, or `Contested`) leaves
+    /// every preference rule in its exact `initial` `PreferenceStatus` across both live
+    /// planning and log replay, even when carrying a `TradeOffCaseStudy` (`is_trade_off_winner`
+    /// or `is_trade_off_yielding`) or any `explicit_transition`.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_non_agreeing_ruling_leaves_preferences_unchanged(
+        verdict: HumanVerdict,
+        initial: PreferenceStatus,
+        is_trade_off_winner: bool,
+        is_trade_off_yielding: bool,
+        explicit_transition: Option<RuleTransitionKind>,
+    )
+        requires
+            !spec_verdict_applies_rule_transitions(verdict),
+        ensures
+            !spec_status_applies_rule_transitions(spec_human_verdict_status(verdict)),
+            spec_live_ruling_preference_status(
+                verdict,
+                initial,
+                is_trade_off_winner,
+                is_trade_off_yielding,
+                explicit_transition,
+            ) == initial,
+            spec_replay_ruling_preference_status(
+                spec_human_verdict_status(verdict),
+                initial,
+                is_trade_off_winner,
+                is_trade_off_yielding,
+                explicit_transition,
+            ) == initial,
+    {}
+
     /// Proof that violating the non-contradiction guard on a `Contested` trade-off winner
-    /// strictly diverges between live planning (`Active`) and log replay (`Superseded` or
-    /// `Retired`), establishing necessity as well as sufficiency of the guard.
+    /// under any agreeing verdict strictly diverges between live planning (`Active`) and log
+    /// replay (`Superseded` or `Retired`), establishing necessity as well as sufficiency of the
+    /// guard.
     #[cfg(verus_keep_ghost)]
     pub proof fn lemma_contested_winner_transition_witnesses_divergence(
+        verdict: HumanVerdict,
         kind: RuleTransitionKind,
     )
+        requires
+            spec_verdict_applies_rule_transitions(verdict),
         ensures
             spec_live_ruling_preference_status(
+                verdict,
                 PreferenceStatus::Contested,
                 true,
                 false,
                 Some(kind),
             ) == PreferenceStatus::Active,
             spec_replay_ruling_preference_status(
+                spec_human_verdict_status(verdict),
                 PreferenceStatus::Contested,
                 true,
                 false,
                 Some(kind),
             ) == kind.spec_target_status(),
             spec_live_ruling_preference_status(
+                verdict,
                 PreferenceStatus::Contested,
                 true,
                 false,
                 Some(kind),
             ) != spec_replay_ruling_preference_status(
+                spec_human_verdict_status(verdict),
                 PreferenceStatus::Contested,
                 true,
                 false,

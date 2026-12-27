@@ -273,7 +273,9 @@ pub struct RulingRequest {
     pub commit_oid: GitOid,
     /// Bounded human rationale explaining the ruling.
     pub rationale: RationaleText,
-    /// Optional resolved [`TradeOffCaseStudy`] recorded alongside the ruling.
+    /// Optional [`TradeOffCaseStudy`] recorded alongside the ruling; transitions preference rules
+    /// only when `verdict` is `Accepted`, `Modified`, or `Superseded`, and otherwise stays in the
+    /// log as a note.
     pub trade_off: Option<TradeOffCaseStudy>,
     /// Optional older [`RuleId`] transitioned to `Superseded` or `Retired` by an `Accepted`, `Modified`, or `Superseded` ruling.
     pub supersedes_rule: Option<RuleId>,
@@ -872,6 +874,10 @@ fn plan_preference_transitions(
     request: &RulingRequest,
     retirement_gate_status: Option<RetirementGateStatus>,
 ) -> Result<PlannedPreferenceTransitions, RulingError> {
+    if !check_verdict_applies_rule_transitions(request.verdict) {
+        return Ok((Vec::new(), RuleTransitions::empty()));
+    }
+
     let target_kind = RuleTransitionKind::for_retirement_gate(retirement_gate_status);
     if let Some(sup_rule) = request.supersedes_rule.as_ref() {
         let targets_winner =
@@ -905,11 +911,7 @@ fn plan_preference_transitions(
     }
 
     let mut rule_transitions = RuleTransitions::empty();
-    if let Some(sup_rule) = request
-        .supersedes_rule
-        .as_ref()
-        .filter(|_| check_verdict_applies_rule_transitions(request.verdict))
-    {
+    if let Some(sup_rule) = request.supersedes_rule.as_ref() {
         let next_pref_status = target_kind.target_status();
         for (idx, rule) in preferences.iter().enumerate() {
             if &rule.rule_id == sup_rule {
