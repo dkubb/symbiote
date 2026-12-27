@@ -197,6 +197,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Given a local Git repository with a buggy parent commit and a fix commit alongside a causal signal log
       When the operator invokes babl-f backtest for ClippyConfig, AstGrepRule, XtaskVerifyCheck, and GeneratorImprovement candidates
       Then detached scratch worktrees evaluate the pre-fix parent commit and fix commit using isolated target directories without modifying main or the active working tree
+      And a relative scratch directory resolves once against the current working directory so Git worktree commands, isolated target directories, detector working directories, and cleanup all target the same absolute directory
       And every scratch worktree is removed deterministically even when detector execution fails
       And a format_version 1 ToolCandidateBacktested observation with ReproWitness HistoricalBacktest and MaintenanceFootprint is appended durably matching the checked-in V1 backtest golden fixture
 

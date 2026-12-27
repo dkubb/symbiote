@@ -634,10 +634,12 @@ fn resolve_backtest_scratch_dir(
     opts: &BablFBacktestOptions,
     temp_id: &dyn TempIdPort,
 ) -> Result<PathBuf, RunnerError> {
-    let path = match &opts.scratch_dir {
+    let raw = match &opts.scratch_dir {
         Some(dir) => PathBuf::from(dir.as_str()),
         None => temp_id.temp_dir().join("symbiote-backtest"),
     };
+    let resolved = crate::watch::resolve_absolute_scratch_dir(&raw)?;
+    let path = PathBuf::from(resolved.as_str());
     create_dir_checked(&path, "create backtest scratch directory")?;
     Ok(path)
 }

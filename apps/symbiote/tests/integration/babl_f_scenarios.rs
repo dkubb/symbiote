@@ -943,6 +943,68 @@ fn babl_21_backtest_real_git_worktree_lifecycle_and_golden_fixture() -> Result<(
     Ok(())
 }
 
+/// `@BABL-21`: Running `sym babl-f backtest` with `--repo <elsewhere>` and a
+/// relative `--scratch-dir` resolves the scratch directory once against the
+/// current working directory so real `git -C` worktrees, `CARGO_TARGET_DIR`,
+/// detector `working_dir`, and cleanup all target the same absolute directory.
+#[test]
+fn babl_21_backtest_real_git_relative_scratch_dir_unifies_paths_and_cleans_up() -> Result<(), String>
+{
+    let dir = fresh_scenario_dir("babl-21-backtest-rel");
+    let repo_dir = dir.join("repo");
+    let rel_scratch = format!("target/babl21-rel-scratch-{}", std::process::id());
+    let abs_scratch = std::path::absolute(Path::new(&rel_scratch)).map_err(|e| e.to_string())?;
+    drop(fs::remove_dir_all(&abs_scratch));
+    let log_file = dir.join("signals.jsonl");
+    let (_parent_oid, fix_oid) = init_bug_and_fix_git_repo(&repo_dir)?;
+
+    let clock = Arc::new(ManualClock::new());
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(22).ok_or("nz")?);
+    let drain = ManualDrainWait::new(Arc::clone(&clock));
+
+    let cmd = parse_cli_args([
+        "babl-f",
+        "backtest",
+        "--fix",
+        fix_oid.as_str(),
+        "--candidate",
+        "clippy::unwrap_used",
+        "--kind",
+        "clippy-config",
+        "--repo",
+        &repo_dir.to_string_lossy(),
+        "--scratch-dir",
+        &rel_scratch,
+        "--signal-log",
+        &log_file.to_string_lossy(),
+        "--json",
+    ])
+    .map_err(|e| e.to_string())?;
+
+    let json_out = execute_command_with_ports(
+        &cmd,
+        RealGitInspectingRunner::new(Arc::clone(&clock)),
+        |_| None,
+        clock.as_ref(),
+        &temp_id,
+        &drain,
+    )
+    .map_err(|e| e.to_string())?;
+    let parsed: GoldenBacktestV1 =
+        serde_json::from_str(&json_out).map_err(|e| format!("decode backtest: {e}"))?;
+    assert_eq!(parsed.verdict, BacktestVerdict::CleanCatch);
+    assert_eq!(parsed.cleaned_worktrees, 2);
+
+    let remaining: Vec<_> =
+        fs::read_dir(&abs_scratch).map_err(|e| e.to_string())?.flatten().collect();
+    assert_eq!(remaining.len(), 0);
+    assert!(!repo_dir.join("target").exists());
+
+    drop(fs::remove_dir_all(&dir));
+    drop(fs::remove_dir_all(&abs_scratch));
+    Ok(())
+}
+
 fn write_proposed_and_ratified_log(path: &Path, commit: &GitOid) -> Result<(), String> {
     let mut log = SignalLog::with_defaults();
     let mut lines = Vec::new();

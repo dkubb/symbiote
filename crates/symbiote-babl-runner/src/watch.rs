@@ -2499,15 +2499,61 @@ pub fn parse_common_git_dir(raw: String) -> Result<CommonGitDir, RunnerError> {
         .map_err(|err| RunnerError::InvalidConfig { field: "signal_log", detail: err.to_string() })
 }
 
+/// Resolve `raw` into an absolute, UTF-8, validated [`WatchScratchDir`] using
+/// an injectable path absolutizer.
+///
+/// Relative paths resolve once against the current working directory at the
+/// entry boundary so `git -C <repo> worktree add`, `CARGO_TARGET_DIR`, child
+/// `working_dir`, stale-worktree cleanup, and `fs::remove_dir_all` all target
+/// the exact same directory.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if path absolutization fails, or
+/// [`RunnerError::InvalidConfig`] if the resulting path is not absolute, is not
+/// valid UTF-8, or violates [`WatchScratchDir`] bounds.
+pub fn resolve_absolute_scratch_dir_with(
+    raw: &Path,
+    absolutize: fn(&Path) -> io::Result<PathBuf>,
+) -> Result<WatchScratchDir, RunnerError> {
+    let abs = absolutize(raw).map_err(|err| RunnerError::Io {
+        operation: "absolutize scratch directory",
+        detail: err.to_string(),
+    })?;
+    if !abs.is_absolute() {
+        return Err(RunnerError::InvalidConfig {
+            field: "scratch_dir",
+            detail: "resolved scratch directory path must be absolute".to_owned(),
+        });
+    }
+    let abs_str = abs.to_str().ok_or_else(|| RunnerError::InvalidConfig {
+        field: "scratch_dir",
+        detail: "resolved scratch directory path is not valid UTF-8".to_owned(),
+    })?;
+    parse_watch_scratch_dir(abs_str.to_owned())
+}
+
+/// Resolve `raw` into an absolute, UTF-8, validated [`WatchScratchDir`] via
+/// [`std::path::absolute`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if [`std::path::absolute`] fails, or
+/// [`RunnerError::InvalidConfig`] if the resulting path is not valid UTF-8 or
+/// violates [`WatchScratchDir`] bounds.
+pub fn resolve_absolute_scratch_dir(raw: &Path) -> Result<WatchScratchDir, RunnerError> {
+    resolve_absolute_scratch_dir_with(raw, |path| std::path::absolute(path))
+}
+
 fn resolve_scratch_dir(
     options: &WatchOptions,
     temp_id: &dyn TempIdPort,
 ) -> Result<WatchScratchDir, RunnerError> {
-    if let Some(dir) = &options.scratch_dir {
-        return Ok(dir.clone());
-    }
-    let default_path = temp_id.temp_dir().join("symbiote-watch");
-    parse_watch_scratch_dir(default_path.to_string_lossy().into_owned())
+    let raw = match &options.scratch_dir {
+        Some(dir) => PathBuf::from(dir.as_str()),
+        None => temp_id.temp_dir().join("symbiote-watch"),
+    };
+    resolve_absolute_scratch_dir(&raw)
 }
 
 /// Resolve the durable common Git directory (`git rev-parse --git-common-dir`)

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use proptest::prelude::*;
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
-    ProcessFailure, ProcessOutput, ProcessRunner,
+    ProcessFailure, ProcessOutput, ProcessRunner, SharedBuildCacheMode,
 };
 use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FormatVersion, GitOid, LinkedTags,
@@ -54,9 +54,10 @@ use symbiote_babl_runner::watch::{
     parse_surviving_mutant_witness, parse_surviving_mutant_witness_with_fallback,
     parse_watch_scratch_dir, parse_watch_working_dir, persist_pass_output_artifact,
     persist_pass_output_artifact_with_io, plan_build_cache_action, plan_cycle_passes,
-    rehydrate_commit_states, resolve_common_git_dir, resolve_default_signal_log_path,
-    resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
-    write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
+    rehydrate_commit_states, resolve_absolute_scratch_dir, resolve_absolute_scratch_dir_with,
+    resolve_common_git_dir, resolve_default_signal_log_path, resolve_signal_log_path,
+    run_git_command_with_program, watch_artifacts_dir, write_artifact_bytes,
+    write_artifact_bytes_file, write_signal_line, write_signal_line_file,
 };
 
 const OID_1: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -2520,6 +2521,253 @@ mod execute_watch_with_ports {
                 let next: Vec<u64> = states.values().map(|state| state.next_seed).collect();
                 prop_assert_eq!(next, vec![25]);
             }
+        }
+
+        #[test]
+        fn relative_scratch_dir_unifies_git_target_working_dir_and_cleanup_for_external_repo(
+            suffix in "[a-z0-9]{1,8}",
+            case in any::<u32>(),
+        ) {
+            struct RelInspectRunner {
+                inner: PropWatchRunner,
+                repo: PathBuf,
+                added_wt: Vec<String>,
+                removed_wt: Vec<String>,
+                working_dirs: Vec<(String, bool)>,
+                target_dirs: Vec<(String, bool)>,
+            }
+
+            impl ProcessRunner for RelInspectRunner {
+                fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                    let args: Vec<&str> =
+                        spec.args.as_slice().iter().map(String::as_str).collect();
+                    match args.as_slice() {
+                        ["-C", _, "worktree", "add", "--detach", path, _] => {
+                            self.added_wt.push((*path).to_owned());
+                            drop(fs::create_dir_all(self.repo.join(path)));
+                            return Ok(ProcessOutput::new(
+                                ProcessExit::SUCCESS,
+                                String::new(),
+                                String::new(),
+                            ));
+                        }
+                        ["-C", _, "worktree", "remove", "--force", path] => {
+                            self.removed_wt.push((*path).to_owned());
+                            return Ok(ProcessOutput::new(
+                                ProcessExit::SUCCESS,
+                                String::new(),
+                                String::new(),
+                            ));
+                        }
+                        ["-C", _, "worktree", "prune"] => {
+                            return Ok(ProcessOutput::new(
+                                ProcessExit::SUCCESS,
+                                String::new(),
+                                String::new(),
+                            ));
+                        }
+                        _ => {}
+                    }
+                    self.inner.run(spec)
+                }
+
+                fn run_with_env_policy(
+                    &mut self,
+                    spec: &CommandSpec,
+                    env: &ChildEnvPolicy,
+                    timeout: Option<CliTimeoutSecs>,
+                    budget_ms: Option<u64>,
+                    cancelled: Option<&AtomicBool>,
+                ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+                    if let Some(dir) = spec.working_dir.as_ref() {
+                        let s = dir.as_str().to_owned();
+                        self.working_dirs.push((s.clone(), Path::new(&s).is_dir()));
+                    }
+                    if let SharedBuildCacheMode::SharedTargetDir(target) = env.build_cache() {
+                        let s = target.as_str().to_owned();
+                        self.target_dirs.push((s.clone(), Path::new(&s).is_dir()));
+                    }
+                    self.inner.run_with_env_policy(spec, env, timeout, budget_ms, cancelled)
+                }
+            }
+
+            let dir = prop_temp_dir("rel-scratch", case);
+            let rel_scratch =
+                format!("target/watch-prop-rel-{}-{case}-{suffix}", std::process::id());
+            if let Ok(abs_scratch) = std::path::absolute(Path::new(&rel_scratch)) {
+                drop(fs::remove_dir_all(&abs_scratch));
+                let stale_wt = abs_scratch.join(format!("{WATCH_WORKTREE_PREFIX}stale-0"));
+                drop(fs::create_dir_all(&stale_wt));
+                let log = dir.join("signals.jsonl");
+                let text = |path: PathBuf| path.to_string_lossy().into_owned();
+                if let (Some(mut options), Ok(repo_path)) = (
+                    build_opts(
+                        WatchScratchDir::try_new(rel_scratch.clone()).ok(),
+                        SignalLogPath::try_new(text(log)).ok(),
+                        WatchMaxPasses::const_new::<1>(),
+                        WatchCycleLimit::Once,
+                    ),
+                    WatchRepoPath::try_new(text(dir.clone())),
+                ) {
+                    options.repo_path = repo_path;
+                    let clock = Arc::new(ManualClock::new());
+                    let mut inner = PropWatchRunner::new(Arc::clone(&clock));
+                    inner.push_ok(&format!("{OID_1}\n"));
+                    inner.push_ok("");
+                    let mut runner = RelInspectRunner {
+                        inner,
+                        repo: dir.clone(),
+                        added_wt: Vec::new(),
+                        removed_wt: Vec::new(),
+                        working_dirs: Vec::new(),
+                        target_dirs: Vec::new(),
+                    };
+                    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+                    let wait = ManualDrainWait::new(Arc::clone(&clock));
+                    let go_on = AtomicBool::new(false);
+                    let res =
+                        execute_watch_with_ports(&options, &mut runner, &clock, &ids, &wait, &go_on);
+                    prop_assert!(res.is_ok());
+                    if let Ok(report) = res {
+                        prop_assert_eq!(Path::new(report.scratch_dir.as_str()), abs_scratch.as_path());
+                        prop_assert_eq!(report.cleaned_worktrees, 2);
+                    }
+                    prop_assert!(!stale_wt.exists());
+                    prop_assert_eq!(runner.added_wt.len(), 1);
+                    if let Some(pinned) = runner.added_wt.first() {
+                        prop_assert!(Path::new(pinned).is_absolute());
+                        prop_assert!(Path::new(pinned).starts_with(&abs_scratch));
+                        prop_assert!(!Path::new(pinned).exists());
+                        prop_assert_eq!(runner.working_dirs, vec![(pinned.clone(), true)]);
+                        prop_assert_eq!(
+                            runner.removed_wt,
+                            vec![stale_wt.to_string_lossy().into_owned(), pinned.clone()]
+                        );
+                    }
+                    prop_assert_eq!(runner.target_dirs.len(), 1);
+                    if let Some((target, existed)) = runner.target_dirs.first() {
+                        prop_assert!(*existed);
+                        prop_assert!(Path::new(target).is_absolute());
+                        prop_assert!(Path::new(target).starts_with(&abs_scratch));
+                        prop_assert!(!Path::new(target).exists());
+                    }
+                }
+                drop(fs::remove_dir_all(&abs_scratch));
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod resolve_absolute_scratch_dir_with {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn covers_valid_and_fail_closed_absolutization_paths(seg in "[a-z0-9_-]{1,12}") {
+            let rel = PathBuf::from(&seg);
+            let ok = resolve_absolute_scratch_dir_with(&rel, |raw| {
+                Ok(PathBuf::from("/abs/prop-root").join(raw))
+            });
+            let expected = format!("/abs/prop-root/{seg}");
+            prop_assert_eq!(ok.as_ref().map(WatchScratchDir::as_str), Ok(expected.as_str()));
+
+            let io_err = resolve_absolute_scratch_dir_with(&rel, |_| {
+                Err(io::Error::other("cwd missing"))
+            });
+            let is_io = matches!(
+                io_err,
+                Err(RunnerError::Io { operation: "absolutize scratch directory", ref detail })
+                    if detail.contains("cwd missing")
+            );
+            prop_assert!(is_io);
+
+            let rel_err = resolve_absolute_scratch_dir_with(&rel, |raw| Ok(raw.to_path_buf()));
+            let is_rel = matches!(
+                rel_err,
+                Err(RunnerError::InvalidConfig { field: "scratch_dir", ref detail })
+                    if detail.contains("must be absolute")
+            );
+            prop_assert!(is_rel);
+
+            #[cfg(unix)]
+            {
+                use std::ffi::OsString;
+                use std::os::unix::ffi::OsStringExt as _;
+
+                let utf8_err = resolve_absolute_scratch_dir_with(&rel, |_| {
+                    Ok(PathBuf::from(OsString::from_vec(vec![b'/', 0xff, b'p'])))
+                });
+                let is_utf8 = matches!(
+                    utf8_err,
+                    Err(RunnerError::InvalidConfig { field: "scratch_dir", ref detail })
+                        if detail.contains("UTF-8")
+                );
+                prop_assert!(is_utf8);
+            }
+
+            let over_err = resolve_absolute_scratch_dir_with(&rel, |_| {
+                Ok(PathBuf::from(format!("/{}", "a".repeat(4096))))
+            });
+            let is_over = matches!(
+                over_err,
+                Err(RunnerError::InvalidConfig { field: "scratch_dir", .. })
+            );
+            prop_assert!(is_over);
+        }
+    }
+}
+
+mod resolve_absolute_scratch_dir {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn absolutizes_relative_and_absolute_paths_and_rejects_invalid_inputs(
+            seg in "[a-z0-9_-]{1,12}",
+        ) {
+            let rel = PathBuf::from("target").join(&seg);
+            if let Ok(expected_rel) = std::path::absolute(&rel) {
+                let resolved = resolve_absolute_scratch_dir(&rel);
+                prop_assert!(resolved.is_ok());
+                if let Ok(dir) = resolved {
+                    prop_assert!(Path::new(dir.as_str()).is_absolute());
+                    prop_assert_eq!(Path::new(dir.as_str()), expected_rel.as_path());
+                }
+            }
+
+            let abs_str = format!("/tmp/prop-abs-{seg}");
+            let resolved_abs = resolve_absolute_scratch_dir(Path::new(&abs_str));
+            prop_assert_eq!(
+                resolved_abs.as_ref().map(WatchScratchDir::as_str),
+                Ok(abs_str.as_str())
+            );
+
+            let empty_err = resolve_absolute_scratch_dir(Path::new(""));
+            let is_empty_io = matches!(
+                empty_err,
+                Err(RunnerError::Io { operation: "absolutize scratch directory", .. })
+            );
+            prop_assert!(is_empty_io);
+
+            let over = "a".repeat(4096);
+            let over_err = resolve_absolute_scratch_dir(Path::new(&over));
+            let is_over = matches!(
+                over_err,
+                Err(RunnerError::InvalidConfig { field: "scratch_dir", .. })
+            );
+            prop_assert!(is_over);
+
+            let ctrl_err = resolve_absolute_scratch_dir(Path::new("bad\ndir"));
+            let is_ctrl = matches!(
+                ctrl_err,
+                Err(RunnerError::InvalidConfig { field: "scratch_dir", .. })
+            );
+            prop_assert!(is_ctrl);
         }
     }
 }

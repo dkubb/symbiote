@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use proptest::prelude::*;
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
-    ProcessFailure, ProcessOutput, ProcessRunner,
+    ProcessFailure, ProcessOutput, ProcessRunner, SharedBuildCacheMode,
 };
 use symbiote_babl::{
     AffectedCrates, AutofixToolKind, BacktestVerdict, BurndownGateStatus, BurndownMode,
@@ -825,6 +825,133 @@ proptest! {
                     bo.scratch_dir = Some(bw);
                     let mut r = PropRunner::new(vec![PropRunner::ok(PARENT_OID)]);
                     prop_assert!(execute_babl_f_backtest_with_ports(&bo, &mut r, &clock, &temp_id).is_err());
+                }
+
+                // Invalid default scratch_dir from TempIdPort and oversized relative scratch_dir
+                let mut bad_def = opts.clone();
+                bad_def.scratch_dir = None;
+                let bad_tid = ManualTempIdPort::new(PathBuf::from("bad\ndir"), NonZeroU32::MIN);
+                let mut r_bad_tid = PropRunner::new(vec![PropRunner::ok(PARENT_OID)]);
+                prop_assert!(
+                    execute_babl_f_backtest_with_ports(&bad_def, &mut r_bad_tid, &clock, &bad_tid)
+                        .is_err()
+                );
+                if let Ok(over_rel) = WatchScratchDir::try_new("a".repeat(4096)) {
+                    let mut over_o = opts.clone();
+                    over_o.scratch_dir = Some(over_rel);
+                    let mut r_over = PropRunner::new(vec![PropRunner::ok(PARENT_OID)]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_ports(&over_o, &mut r_over, &clock, &temp_id)
+                            .is_err()
+                    );
+                }
+
+                // Relative scratch_dir with external repo unifies git worktree, CARGO_TARGET_DIR, working_dir, and cleanup
+                {
+                    struct PropPlacedRunner {
+                        inner: PropRunner,
+                        repo: PathBuf,
+                        added: Vec<String>,
+                        removed: Vec<String>,
+                        working_dirs: Vec<(String, bool)>,
+                        target_dirs: Vec<(String, bool)>,
+                    }
+
+                    impl ProcessRunner for PropPlacedRunner {
+                        fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                            let args: Vec<&str> =
+                                spec.args.as_slice().iter().map(String::as_str).collect();
+                            match args.as_slice() {
+                                ["-C", _, "worktree", "add", "--detach", path, _] => {
+                                    self.added.push((*path).to_owned());
+                                    drop(fs::create_dir_all(self.repo.join(path)));
+                                    return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
+                                }
+                                ["-C", _, "worktree", "remove", "--force", path] => {
+                                    self.removed.push((*path).to_owned());
+                                    return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
+                                }
+                                ["-C", _, "worktree", "prune"] => {
+                                    return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
+                                }
+                                _ => {}
+                            }
+                            self.inner.run(spec)
+                        }
+
+                        fn run_with_timeout(
+                            &mut self,
+                            spec: &CommandSpec,
+                            _timeout: CliTimeoutSecs,
+                        ) -> Result<ProcessOutput, ProcessError> {
+                            self.run(spec)
+                        }
+
+                        fn run_with_env_policy(
+                            &mut self,
+                            spec: &CommandSpec,
+                            env: &ChildEnvPolicy,
+                            timeout: Option<CliTimeoutSecs>,
+                            budget_ms: Option<u64>,
+                            cancelled: Option<&AtomicBool>,
+                        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+                            if let Some(d) = spec.working_dir.as_ref() {
+                                let s = d.as_str().to_owned();
+                                self.working_dirs.push((s.clone(), std::path::Path::new(&s).is_dir()));
+                            }
+                            if let SharedBuildCacheMode::SharedTargetDir(t) = env.build_cache() {
+                                let s = t.as_str().to_owned();
+                                self.target_dirs.push((s.clone(), std::path::Path::new(&s).is_dir()));
+                            }
+                            self.inner.run_with_env_policy(spec, env, timeout, budget_ms, cancelled)
+                        }
+                    }
+
+                    let seq = PROP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let rel_sc = format!("target/backtest-prop-rel-{}-{seq}", std::process::id());
+                    if let (Ok(abs_sc), Ok(rel_w)) = (
+                        std::path::absolute(std::path::Path::new(&rel_sc)),
+                        WatchScratchDir::try_new(rel_sc),
+                    ) {
+                        drop(fs::remove_dir_all(&abs_sc));
+                        let mut rel_opts = opts.clone();
+                        rel_opts.scratch_dir = Some(rel_w);
+                        let mut pr = PropPlacedRunner {
+                            inner: PropRunner::new(vec![
+                                PropRunner::ok(PARENT_OID),
+                                PropRunner::env(1, "", "caught"),
+                                PropRunner::env(0, "ok", ""),
+                            ]),
+                            repo: dir.clone(),
+                            added: Vec::new(),
+                            removed: Vec::new(),
+                            working_dirs: Vec::new(),
+                            target_dirs: Vec::new(),
+                        };
+                        let res = execute_babl_f_backtest_with_ports(
+                            &rel_opts,
+                            &mut pr,
+                            &clock,
+                            &temp_id,
+                        );
+                        prop_assert!(res.is_ok());
+                        prop_assert_eq!(pr.added.len(), 2);
+                        prop_assert_eq!(pr.removed, pr.added.clone());
+                        for (idx, wt) in pr.added.iter().enumerate() {
+                            prop_assert!(std::path::Path::new(wt).is_absolute());
+                            prop_assert!(std::path::Path::new(wt).starts_with(&abs_sc));
+                            prop_assert!(!std::path::Path::new(wt).exists());
+                            prop_assert_eq!(pr.working_dirs.get(idx), Some(&(wt.clone(), true)));
+                        }
+                        prop_assert_eq!(pr.target_dirs.len(), 2);
+                        for (t, existed) in &pr.target_dirs {
+                            prop_assert!(*existed);
+                            prop_assert!(std::path::Path::new(t).is_absolute());
+                            prop_assert!(std::path::Path::new(t).starts_with(&abs_sc));
+                            prop_assert!(!std::path::Path::new(t).exists());
+                        }
+                        drop(fs::remove_dir_all(&abs_sc));
+                    }
                 }
 
                 for fail_script in [
