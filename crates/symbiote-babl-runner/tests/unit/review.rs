@@ -1747,7 +1747,7 @@ mod append_signals_jsonl {
             let held = symbiote_babl_runner::lock_exclusive_file(lf, "hold review lock").ok()?;
             assert!(matches!(
                 symbiote_babl_runner::append_signals_jsonl(&log_path, std::slice::from_ref(&ev2)),
-                Err(RunnerError::Io { operation: "lock signal log for append", .. })
+                Err(RunnerError::SignalLogLocked { .. })
             ));
             drop(held);
 
@@ -1756,6 +1756,92 @@ mod append_signals_jsonl {
                 .ok()?;
             let final_text = fs::read_to_string(&log_path).ok()?;
             assert_eq!(final_text.lines().count(), 2);
+
+            // Empty signal batch leaves an uncommitted torn tail untouched without mutating disk.
+            let mut torn_noop = fs::read(&log_path).ok()?;
+            torn_noop.extend_from_slice(b"{\"noop_torn\":true");
+            fs::write(&log_path, &torn_noop).ok()?;
+            symbiote_babl_runner::append_signals_jsonl(&log_path, &[]).ok()?;
+            assert_eq!(fs::read(&log_path).ok()?, torn_noop);
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn concurrent_review_appends_never_interleave_or_corrupt_lines() {
+        let dir = fresh_temp_dir("rti-append-signals-race");
+        let checked = (|| -> Option<()> {
+            let log_path = dir.join("review-race.jsonl");
+            let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
+            let digest = ArtifactDigest::sha256_from_bytes(b"rti-review-jsonl-race").ok()?;
+            let insp = GitRangeInspection {
+                head_commit_oid: oid,
+                changed_files: Vec::new(),
+                added_lines: Vec::new(),
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+            };
+            let ev1 = try_build_observation_event(
+                "concurrent review 1",
+                WorkStratum::L2,
+                ClaimStatus::Observed,
+                &insp,
+                PreventionLayer::Evaluation,
+                digest.clone(),
+            )
+            .ok()?;
+            let ev2 = try_build_observation_event(
+                "concurrent review 2",
+                WorkStratum::L2,
+                ClaimStatus::Observed,
+                &insp,
+                PreventionLayer::Evaluation,
+                digest,
+            )
+            .ok()?;
+
+            let results: Vec<Result<(), RunnerError>> = std::thread::scope(|scope| {
+                let h1 = scope.spawn(|| {
+                    symbiote_babl_runner::append_signals_jsonl(
+                        &log_path,
+                        std::slice::from_ref(&ev1),
+                    )
+                });
+                let h2 = scope.spawn(|| {
+                    symbiote_babl_runner::append_signals_jsonl(
+                        &log_path,
+                        std::slice::from_ref(&ev2),
+                    )
+                });
+                vec![
+                    h1.join().unwrap_or(Err(RunnerError::Io {
+                        operation: "join",
+                        detail: "panic".to_owned(),
+                    })),
+                    h2.join().unwrap_or(Err(RunnerError::Io {
+                        operation: "join",
+                        detail: "panic".to_owned(),
+                    })),
+                ]
+            });
+            let mut succeeded = 0usize;
+            for res in results {
+                match res {
+                    Ok(()) => succeeded += 1,
+                    Err(RunnerError::SignalLogLocked { .. }) => {}
+                    Err(other) => {
+                        assert!(matches!(other, RunnerError::SignalLogLocked { .. }));
+                    }
+                }
+            }
+            assert!(succeeded >= 1);
+            let after_race = fs::read_to_string(&log_path).ok()?;
+            assert_eq!(after_race.lines().count(), succeeded);
+            let decoded = symbiote_babl_runner::decode_babl_f_signal_log_str(&after_race).ok()?;
+            assert_eq!(decoded.0.len(), succeeded);
 
             Some(())
         })();

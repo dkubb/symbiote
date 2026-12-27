@@ -30,8 +30,8 @@ use symbiote_event_log::EventId;
 use symbiote_runtime::{ClockPort, TempIdPort, encode_babl_signal_record};
 
 use crate::babl_f::{
-    BABLF_BACKTEST_PRODUCER_ID, ProducerHeads, append_line_durably, load_babl_f_signal_log_file,
-    next_producer_event_id,
+    BABLF_BACKTEST_PRODUCER_ID, LockedBablSignalLog, LockedSignalLogOps, ProducerHeads,
+    load_babl_f_signal_log_file, next_producer_event_id,
 };
 use crate::error::RunnerError;
 use crate::review::SignalLogPath;
@@ -1169,7 +1169,7 @@ pub fn execute_babl_f_backtest_with_programs(
         let log = common.default_signal_log_path()?;
         (Some(common), log)
     };
-    let (mut log, mut heads) = load_or_empty_signal_log(&signal_log)?;
+    let (preflight_log, _) = load_or_empty_signal_log(&signal_log)?;
     let rule_id = match &opts.rule_id {
         Some(explicit) => explicit.clone(),
         None => derive_default_rule_id_with_prefix(
@@ -1180,8 +1180,8 @@ pub fn execute_babl_f_backtest_with_programs(
     };
 
     let draft_branch_str = opts.draft_branch.as_ref().map(DraftBranchName::as_str);
-    let burndown_plan =
-        resolve_burndown_plan(&log, &rule_id, opts.burndown_mode, draft_branch_str)?;
+    let _preflight_burndown =
+        resolve_burndown_plan(&preflight_log, &rule_id, opts.burndown_mode, draft_branch_str)?;
 
     let parent_commit =
         resolve_parent_commit_oid(runner, &opts.repo_path, &opts.fix_commit, opts.timeout_secs)?;
@@ -1203,9 +1203,18 @@ pub fn execute_babl_f_backtest_with_programs(
             temp_id,
             &mut cleaned_worktrees,
         )?;
+        let mut locked = LockedBablSignalLog::open(
+            Path::new(signal_log.as_str()),
+            opts.burndown_mode == BurndownMode::Disabled,
+            LockedSignalLogOps::BABL_F,
+        )?;
+        let burndown_plan =
+            resolve_burndown_plan(locked.log(), &rule_id, opts.burndown_mode, draft_branch_str)?;
+        let (log_mut, heads_mut) = locked.parts_mut();
         let (event_id, encoded) =
-            admit_and_encode_backtest_event(&mut log, &mut heads, eval.event.clone())?;
-        append_line_durably(Path::new(signal_log.as_str()), &encoded)?;
+            admit_and_encode_backtest_event(log_mut, heads_mut, eval.event.clone())?;
+        locked.append_line(&encoded)?;
+        drop(locked);
 
         let burndown = match burndown_plan {
             VerifiedBurndownPlan::Disabled => BurndownReport {

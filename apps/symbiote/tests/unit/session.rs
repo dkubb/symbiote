@@ -468,6 +468,15 @@ mod app_error {
                         AppError::Io { operation: "lock watch scratch directory", ref detail }
                             if detail.contains("/tmp/watch") && detail.contains("already locked")
                     ));
+
+                    let log_locked = AppError::from(RunnerError::SignalLogLocked {
+                        signal_log: "/tmp/babl.jsonl".to_owned(),
+                    });
+                    assert!(matches!(
+                        log_locked,
+                        AppError::Io { operation: "lock signal log", ref detail }
+                            if detail.contains("/tmp/babl.jsonl") && detail.contains("already locked")
+                    ));
                 }
             }
         }

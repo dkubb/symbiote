@@ -15,17 +15,28 @@
 //! - each undecided observation is in one cluster, and recorded proposals are not recorded again.
 //!
 //! A known flaw is left out until it is fixed: `sym watch` can't read what the others wrote
-//! (`T-BUG-WATCH-REFUSES-RULING-IN-LOG`), so that it runs only before them. The commands run one
-//! after the other, never at the same time (`T-BUG-BABLF-SAME-NUMBER-TWICE`).
+//! (`T-BUG-WATCH-REFUSES-RULING-IN-LOG`), so that it runs only before them. Commands also run
+//! concurrently on the shared log (including pairs of rulings, proposals, reviews, and reads),
+//! proving exclusive locking prevents duplicate producer numbers while read-only commands stay
+//! non-blocking.
 
 use core::fmt::Write as _;
 use core::num::NonZeroU32;
 use core::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(unix)]
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::mpsc;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ProcessError, ProcessExit, ProcessFailure,
@@ -86,6 +97,10 @@ pub(crate) struct SharedLogReport {
     killed: usize,
     /// Kills that left a part of a line.
     torn: usize,
+    /// Concurrent multi-thread steps executed against the shared log.
+    concurrent: usize,
+    /// Concurrent writers refused cleanly with `RunnerError::SignalLogLocked`.
+    contended: usize,
 }
 
 fn made<T, E>(result: Result<T, E>) -> Result<T, SimError> {
@@ -198,6 +213,267 @@ impl ProcessRunner for Repo {
             "dst: all 9 seed-window tracks finished start_seed=0 seeds=25 trials=1 (failed: t)\n",
         );
         Ok(Some(ProcessOutput::new(ProcessExit::Exited(1.into()), out, String::new())))
+    }
+}
+
+/// One prepared operation that participates in a concurrent two-thread race.
+enum RaceOp {
+    Decide {
+        target: EventId,
+        verdict: HumanVerdict,
+        old: Option<usize>,
+        log_opt: Option<SignalLogPath>,
+        repo: Repo,
+    },
+    ProposeRecord {
+        log_opt: Option<SignalLogPath>,
+        repo: Repo,
+    },
+    Review {
+        events: Vec<SignalEvent>,
+    },
+    Report {
+        log_opt: Option<SignalLogPath>,
+        repo: Repo,
+    },
+    ProposeDry {
+        log_opt: Option<SignalLogPath>,
+        repo: Repo,
+    },
+}
+
+/// Output captured from executing one [`RaceOp`] on a thread.
+enum RaceOut {
+    BablF(Box<BablFOutput>),
+    Review,
+}
+
+type RacePair = (Result<RaceOut, RunnerError>, Result<RaceOut, RunnerError>);
+
+impl RaceOp {
+    const fn is_read_only(&self) -> bool {
+        matches!(self, Self::Report { .. } | Self::ProposeDry { .. })
+    }
+}
+
+fn claims_of(signals: &[Signal]) -> BTreeMap<EventId, ClaimStatus> {
+    let mut claims = BTreeMap::new();
+    for signal in signals {
+        let _ = claims.insert(signal.id, signal.status);
+        if let About::Ruling(target, ..) = &signal.about {
+            let _ = claims.insert(*target, signal.status);
+        }
+    }
+    claims
+}
+
+fn superseded_of(signals: &[Signal]) -> BTreeSet<usize> {
+    signals
+        .iter()
+        .filter_map(|signal| match &signal.about {
+            About::Ruling(.., rule) => *rule,
+            About::Passed | About::Failed(_) | About::Review(_) | About::Proposal(_) => None,
+        })
+        .collect()
+}
+
+fn next_id_in(signals: &[Signal], producer: u16) -> Result<EventId, SimError> {
+    let known = signals.iter().filter(|signal| *signal.id.producer() == producer).count();
+    let next = u64::try_from(known + 1).unwrap_or(u64::MAX);
+    made(EventId::try_new(producer, next))
+}
+
+fn expected_matches_disk(log: &SignalLog, signals: &[Signal]) -> bool {
+    if log.accepted().len() != signals.len() {
+        return false;
+    }
+    let claims = claims_of(signals);
+    log.accepted()
+        .iter()
+        .zip(signals)
+        .all(|(read, signal)| read.id() == signal.id && signal.is_in(read.payload()))
+        && claims.iter().all(|(id, status)| log.effective_status(*id) == Some(*status))
+}
+
+fn try_apply_propose_race(
+    before: &[Signal],
+    expected_log: &Path,
+    is_recorded: bool,
+    out: &BablFOutput,
+) -> Result<Option<Vec<Signal>>, SimError> {
+    let BablFOutput::Propose(told) = out else {
+        return Err(fail("shared_log_other_output"));
+    };
+    check(Path::new(told.signal_log.as_str()) == expected_log, "shared_log_other_place")?;
+    let claims = claims_of(before);
+    let open: BTreeSet<EventId> = before
+        .iter()
+        .filter(|signal| signal.is_observation() && !is_decided(&claims, signal.id))
+        .map(|signal| signal.id)
+        .collect();
+    let count: usize = told
+        .plan
+        .proposals
+        .iter()
+        .map(|proposal| usize::from(proposal.evidence.recurrence_count))
+        .sum();
+    let named: BTreeSet<EventId> = told
+        .plan
+        .proposals
+        .iter()
+        .flat_map(|proposal| proposal.evidence.causal_parents.as_slice().iter().copied())
+        .collect();
+    let is_whole =
+        if open.len() <= MAX_CAUSAL_PARENTS { named == open } else { named.is_subset(&open) };
+    if count != open.len() || !is_whole {
+        return Ok(None);
+    }
+    let mut known: BTreeSet<RuleId> = before
+        .iter()
+        .filter_map(|signal| match &signal.about {
+            About::Proposal(id) => Some(id.clone()),
+            About::Passed | About::Failed(_) | About::Review(_) | About::Ruling(..) => None,
+        })
+        .collect();
+    let commit = before.last().map_or_else(String::new, |signal| signal.commit.clone());
+    let mut after = before.to_vec();
+    let mut recorded = Vec::new();
+    for proposal in told.plan.proposals.iter().filter(|_| is_recorded) {
+        let id = proposal.proposal.rule_id();
+        if known.insert(id.clone()) {
+            let event = next_id_in(&after, PROPOSAL)?;
+            recorded.push(event);
+            after.push(Signal {
+                id: event,
+                status: ClaimStatus::Proposed,
+                commit: commit.clone(),
+                about: About::Proposal(id.clone()),
+            });
+        }
+    }
+    Ok((told.recorded_event_ids == recorded).then_some(after))
+}
+
+fn try_apply_decide_race(
+    before: &[Signal],
+    expected_log: &Path,
+    target: EventId,
+    verdict: HumanVerdict,
+    old: Option<usize>,
+    result: &Result<RaceOut, RunnerError>,
+) -> Result<Option<Vec<Signal>>, SimError> {
+    let status = status_after(verdict);
+    let agrees = matches!(status, ClaimStatus::Accepted | ClaimStatus::Superseded);
+    let effective_old = old.filter(|_| agrees);
+    let from = claims_of(before).get(&target).copied();
+    let may = from.is_some_and(|from| may_become(from, status))
+        && effective_old.is_none_or(|idx| !superseded_of(before).contains(&idx));
+    match result {
+        Err(RunnerError::InvalidConfig { field, .. }) => {
+            let expected_field = if from.is_some() { "decide" } else { "target" };
+            Ok((!may && *field == expected_field).then(|| before.to_vec()))
+        }
+        Ok(RaceOut::BablF(out)) => {
+            let BablFOutput::Decide(told) = out.as_ref() else {
+                return Err(fail("shared_log_other_output"));
+            };
+            check(Path::new(told.signal_log.as_str()) == expected_log, "shared_log_other_place")?;
+            if !may {
+                return Ok(None);
+            }
+            let id = next_id_in(before, PERSON)?;
+            let mut changed = Vec::new();
+            if let Some(idx) = effective_old {
+                changed.push((rule(idx)?, PreferenceStatus::Superseded));
+            }
+            let matches_out = told.event_id == id
+                && Some(told.prior_status) == from
+                && told.resulting_status == status
+                && told.transitioned_rules == changed;
+            if !matches_out {
+                return Ok(None);
+            }
+            let decided = before.iter().find(|signal| signal.id == target);
+            let commit = decided.map_or_else(String::new, |signal| signal.commit.clone());
+            let mut after = before.to_vec();
+            after.push(Signal {
+                id,
+                status,
+                commit,
+                about: About::Ruling(target, verdict, effective_old),
+            });
+            Ok(Some(after))
+        }
+        _ => Err(fail("shared_log_concurrent_unexpected_error")),
+    }
+}
+
+/// Check whether `(op, res)` is a valid linearizable step starting from `before`,
+/// returning `Ok(Some(after))` on match, `Ok(None)` if this ordering does not
+/// explain `res`, or `Err` on a structurally illegal error.
+fn try_apply_race_step(
+    before: &[Signal],
+    expected_log: &Path,
+    op: &RaceOp,
+    res: &Result<RaceOut, RunnerError>,
+) -> Result<Option<Vec<Signal>>, SimError> {
+    match (op, res) {
+        (
+            RaceOp::Report { .. } | RaceOp::ProposeDry { .. },
+            Err(RunnerError::SignalLogLocked { .. }),
+        ) => Err(fail("shared_log_readonly_blocked_by_lock")),
+        (
+            RaceOp::Decide { .. } | RaceOp::ProposeRecord { .. } | RaceOp::Review { .. },
+            Err(RunnerError::SignalLogLocked { .. }),
+        ) => Ok(Some(before.to_vec())),
+        (RaceOp::Review { events }, Ok(RaceOut::Review)) => {
+            let mut after = before.to_vec();
+            for event in events {
+                let id = next_id_in(&after, REVIEW)?;
+                let commit = event.commit_oid().as_str().to_owned();
+                after.push(Signal {
+                    id,
+                    status: ClaimStatus::Observed,
+                    commit,
+                    about: About::Review(Box::new(event.clone())),
+                });
+            }
+            Ok(Some(after))
+        }
+        (RaceOp::Report { .. }, Ok(RaceOut::BablF(out))) => {
+            let BablFOutput::Report(told) = out.as_ref() else {
+                return Err(fail("shared_log_other_output"));
+            };
+            check(Path::new(told.signal_log.as_str()) == expected_log, "shared_log_other_place")?;
+            if told.report.total_events != before.len() {
+                return Ok(None);
+            }
+            let gone = superseded_of(before);
+            let rules_match = told.report.preferences.len() == RULES
+                && told.preference_counts.superseded == gone.len()
+                && told.preference_counts.active == RULES - gone.len()
+                && told.report.preferences.iter().enumerate().all(|(index, read)| {
+                    let expected_status = if gone.contains(&index) {
+                        PreferenceStatus::Superseded
+                    } else {
+                        PreferenceStatus::Active
+                    };
+                    rule(index).is_ok_and(|id| read.rule_id == id) && read.status == expected_status
+                });
+            Ok(rules_match.then(|| before.to_vec()))
+        }
+        (RaceOp::ProposeDry { .. } | RaceOp::ProposeRecord { .. }, Ok(RaceOut::BablF(out))) => {
+            try_apply_propose_race(
+                before,
+                expected_log,
+                matches!(op, RaceOp::ProposeRecord { .. }),
+                out.as_ref(),
+            )
+        }
+        (RaceOp::Decide { target, verdict, old, .. }, result) => {
+            try_apply_decide_race(before, expected_log, *target, *verdict, *old, result)
+        }
+        _ => Err(fail("shared_log_concurrent_unexpected_error")),
     }
 }
 
@@ -587,15 +863,315 @@ impl World {
         self.check_log(Some(cut), self.signals.len())
     }
 
+    fn make_review_events(rng: &mut SimRng) -> Result<Vec<SignalEvent>, SimError> {
+        let mut events = Vec::new();
+        for _ in 0..=rng.next_usize_below(2) {
+            let name = CRATES[rng.next_usize_below(CRATES.len())];
+            let name = made(CrateName::try_new(name.to_owned()))?;
+            events.push(made(SignalEvent::try_new(SignalEventParams {
+                format_version: FormatVersion::V1,
+                source: SignalSource::CrossReview,
+                stratum: WorkStratum::L2,
+                status: ClaimStatus::Observed,
+                commit_oid: made(GitOid::try_new(oid(rng.next_usize_below(3))))?,
+                affected_crates: made(AffectedCrates::try_new(vec![name]))?,
+                linked_tags: LinkedTags::empty(),
+                causal_parents: CausalParents::empty(),
+                body: SignalBody::Observation(ObservationPayload {
+                    summary: made(SignalSummary::try_new(
+                        "seen in a concurrent review".to_owned(),
+                    ))?,
+                    target_layer: None,
+                    witness: None,
+                }),
+            }))?);
+        }
+        Ok(events)
+    }
+
+    fn build_race_op(&self, rng: &mut SimRng, kind: usize) -> Result<RaceOp, SimError> {
+        match kind {
+            0 => {
+                let target = if self.signals.is_empty() || rng.chance_percent(10) {
+                    made(EventId::try_new(99, 1))?
+                } else {
+                    self.signals[rng.next_usize_below(self.signals.len())].id
+                };
+                let verdict =
+                    HumanVerdict::members()[rng.next_usize_below(HumanVerdict::members().len())];
+                let old = rng.chance_percent(35).then(|| rng.next_usize_below(RULES));
+                Ok(RaceOp::Decide {
+                    target,
+                    verdict,
+                    old,
+                    log_opt: self.log_option(rng)?,
+                    repo: self.repo(rng),
+                })
+            }
+            1 => Ok(RaceOp::ProposeRecord { log_opt: self.log_option(rng)?, repo: self.repo(rng) }),
+            2 => Ok(RaceOp::Review { events: Self::make_review_events(rng)? }),
+            3 => Ok(RaceOp::Report { log_opt: self.log_option(rng)?, repo: self.repo(rng) }),
+            _ => Ok(RaceOp::ProposeDry { log_opt: self.log_option(rng)?, repo: self.repo(rng) }),
+        }
+    }
+
+    fn run_babl_f_race_cmd(&self, cmd: &BablFCommand, repo: &Repo) -> Result<RaceOut, RunnerError> {
+        let clock = ManualClock::new();
+        let ids = ManualTempIdPort::new(&self.root, NonZeroU32::MIN);
+        let mut runner = Repo {
+            dir: repo.dir.clone(),
+            commit: repo.commit,
+            is_relative: repo.is_relative,
+            failed: Vec::new(),
+        };
+        execute_babl_f_with_ports(cmd, &mut runner, &clock, &ids)
+            .map(|out| RaceOut::BablF(Box::new(out)))
+    }
+
+    fn run_race_op(
+        &self,
+        op: &RaceOp,
+        prefs_override: Option<PreferencesPath>,
+    ) -> Result<RaceOut, RunnerError> {
+        let repo_path = WatchRepoPath::try_new(self.root.to_string_lossy().into_owned())
+            .map_err(|err| RunnerError::InvalidConfig { field: "repo", detail: err.to_string() })?;
+        let prefs = match prefs_override {
+            Some(path) => Some(path),
+            None => PreferencesPath::try_new(
+                self.root.join("PREFERENCES.md").to_string_lossy().into_owned(),
+            )
+            .ok(),
+        };
+        with_sync(Rc::new(|_| Ok(())), || match op {
+            RaceOp::Decide { target, verdict, old, log_opt, repo } => {
+                let supersedes_rule = old
+                    .map(|idx| RuleId::try_new(format!("local:rule-{idx}")))
+                    .transpose()
+                    .map_err(|err| RunnerError::InvalidConfig {
+                        field: "supersedes",
+                        detail: err.to_string(),
+                    })?;
+                let rationale = RationaleText::try_new(WHY.to_owned()).map_err(|err| {
+                    RunnerError::InvalidConfig { field: "rationale", detail: err.to_string() }
+                })?;
+                let cmd = BablFCommand::Decide(Box::new(BablFDecideOptions {
+                    repo_path,
+                    signal_log: log_opt.clone(),
+                    target_event: *target,
+                    verdict: *verdict,
+                    rationale,
+                    preferences: prefs,
+                    commit_oid: None,
+                    supersedes_rule,
+                    trade_off: None,
+                    retirement_gate: None,
+                    format: OutputFormat::Json,
+                }));
+                self.run_babl_f_race_cmd(&cmd, repo)
+            }
+            RaceOp::ProposeRecord { log_opt, repo } => {
+                let cmd = BablFCommand::Propose(BablFProposeOptions {
+                    repo_path,
+                    signal_log: log_opt.clone(),
+                    preferences: prefs,
+                    commit_oid: None,
+                    record_mode: BablFRecordMode::AppendToLog,
+                    format: OutputFormat::Json,
+                });
+                self.run_babl_f_race_cmd(&cmd, repo)
+            }
+            RaceOp::Review { events } => {
+                if let Some(dir) = self.log.parent() {
+                    drop(fs::create_dir_all(dir));
+                }
+                append_signals_jsonl(&self.log, events).map(|()| RaceOut::Review)
+            }
+            RaceOp::Report { log_opt, repo } => {
+                let cmd = BablFCommand::Report(BablFReportOptions {
+                    repo_path,
+                    signal_log: log_opt.clone(),
+                    preferences: prefs,
+                    format: OutputFormat::Json,
+                });
+                self.run_babl_f_race_cmd(&cmd, repo)
+            }
+            RaceOp::ProposeDry { log_opt, repo } => {
+                let cmd = BablFCommand::Propose(BablFProposeOptions {
+                    repo_path,
+                    signal_log: log_opt.clone(),
+                    preferences: prefs,
+                    commit_oid: None,
+                    record_mode: BablFRecordMode::DryRun,
+                    format: OutputFormat::Json,
+                });
+                self.run_babl_f_race_cmd(&cmd, repo)
+            }
+        })
+    }
+
+    fn execute_barrier_race(&self, first_op: &RaceOp, second_op: &RaceOp) -> RacePair {
+        let barrier = Barrier::new(2);
+        thread::scope(|scope| {
+            let world = self;
+            let b_ref = &barrier;
+            let h1 = scope.spawn(move || {
+                let _ = b_ref.wait();
+                world.run_race_op(first_op, None)
+            });
+            let h2 = scope.spawn(move || {
+                let _ = b_ref.wait();
+                world.run_race_op(second_op, None)
+            });
+            let ra = h1.join().unwrap_or(Err(RunnerError::Io {
+                operation: "join race thread a",
+                detail: "panicked".to_owned(),
+            }));
+            let rb = h2.join().unwrap_or(Err(RunnerError::Io {
+                operation: "join race thread b",
+                detail: "panicked".to_owned(),
+            }));
+            (ra, rb)
+        })
+    }
+
+    #[cfg(unix)]
+    fn execute_pipe_race(
+        &self,
+        first_op: &RaceOp,
+        second_op: &RaceOp,
+    ) -> Result<RacePair, SimError> {
+        let (reader, mut writer) = made(std::io::pipe())?;
+        let pipe_pref = made(PreferencesPath::try_new(format!("/dev/fd/{}", reader.as_raw_fd())))?;
+        Ok(thread::scope(|scope| {
+            let world = self;
+            let h1 = scope.spawn(move || {
+                let res = world.run_race_op(first_op, Some(pipe_pref));
+                drop(reader);
+                res
+            });
+            drop(writer.write_all(&vec![b'\n'; 1 << 18]));
+            let (done, is_done) = mpsc::channel::<()>();
+            let h2 = scope.spawn(move || {
+                let res = world.run_race_op(second_op, None);
+                drop(done);
+                res
+            });
+            let _ = is_done.recv_timeout(Duration::from_secs(2));
+            drop(writer);
+            let ra = h1.join().unwrap_or(Err(RunnerError::Io {
+                operation: "join race thread a",
+                detail: "panicked".to_owned(),
+            }));
+            let rb = h2.join().unwrap_or(Err(RunnerError::Io {
+                operation: "join race thread b",
+                detail: "panicked".to_owned(),
+            }));
+            (ra, rb)
+        }))
+    }
+
+    /// Run two commands concurrently on threads and verify linearizability against the account.
+    fn race(&mut self, rng: &mut SimRng) -> Result<(), SimError> {
+        let first_kind = rng.next_usize_below(3);
+        let second_kind = rng.next_usize_below(5);
+        let mut first_op = self.build_race_op(rng, first_kind)?;
+        let second_op = self.build_race_op(rng, second_kind)?;
+
+        #[cfg(unix)]
+        let use_pipe = rng.chance_percent(50)
+            && matches!(first_op, RaceOp::Decide { .. } | RaceOp::ProposeRecord { .. });
+        #[cfg(not(unix))]
+        let use_pipe = false;
+
+        if use_pipe && let RaceOp::Decide { ref mut old, .. } = first_op {
+            *old = None;
+        }
+
+        let (res_a, res_b) = if use_pipe {
+            #[cfg(unix)]
+            {
+                self.execute_pipe_race(&first_op, &second_op)?
+            }
+            #[cfg(not(unix))]
+            {
+                self.execute_barrier_race(&first_op, &second_op)
+            }
+        } else {
+            self.execute_barrier_race(&first_op, &second_op)
+        };
+
+        let bytes = self.bytes()?.unwrap_or_default();
+        let text = String::from_utf8(whole_lines(&bytes).to_vec())
+            .map_err(|_err| fail("shared_log_text"))?;
+        let (disk_log, _): (SignalLog, _) =
+            decode_babl_f_signal_log_str(&text).map_err(|_err| fail("shared_log_not_readable"))?;
+
+        let next_signals = if second_op.is_read_only() {
+            check(
+                !matches!(res_a, Err(RunnerError::SignalLogLocked { .. })),
+                "shared_log_readonly_blocked_writer",
+            )?;
+            let after = try_apply_race_step(&self.signals, &self.log, &first_op, &res_a)?
+                .filter(|after| expected_matches_disk(&disk_log, after))
+                .ok_or_else(|| fail("shared_log_concurrent_not_linearizable"))?;
+            // A lock-free reader racing a multi-line writer observes any committed line prefix
+            // between `before` and `after` without blocking or mutating the log.
+            let mut reader_matched = false;
+            for prefix_len in self.signals.len()..=after.len() {
+                if try_apply_race_step(&after[..prefix_len], &self.log, &second_op, &res_b)?
+                    .is_some()
+                {
+                    reader_matched = true;
+                    break;
+                }
+            }
+            check(reader_matched, "shared_log_concurrent_not_linearizable")?;
+            after
+        } else {
+            let ab = try_apply_race_step(&self.signals, &self.log, &first_op, &res_a)?
+                .map(|mid| try_apply_race_step(&mid, &self.log, &second_op, &res_b))
+                .transpose()?
+                .flatten()
+                .filter(|after| expected_matches_disk(&disk_log, after));
+            let ba = if ab.is_some() {
+                None
+            } else {
+                try_apply_race_step(&self.signals, &self.log, &second_op, &res_b)?
+                    .map(|mid| try_apply_race_step(&mid, &self.log, &first_op, &res_a))
+                    .transpose()?
+                    .flatten()
+                    .filter(|after| expected_matches_disk(&disk_log, after))
+            };
+            ab.or(ba).ok_or_else(|| fail("shared_log_concurrent_not_linearizable"))?
+        };
+        self.signals = next_signals;
+        self.report.concurrent += 1;
+        if matches!(res_a, Err(RunnerError::SignalLogLocked { .. })) {
+            self.report.contended += 1;
+        }
+        if matches!(res_b, Err(RunnerError::SignalLogLocked { .. })) {
+            self.report.contended += 1;
+        }
+        if second_op.is_read_only() && res_b.is_ok() {
+            if matches!(second_op, RaceOp::Report { .. }) {
+                self.report.reported += 1;
+            } else {
+                self.report.only_planned += 1;
+            }
+        }
+        Ok(())
+    }
+
     fn step(&mut self, rng: &mut SimRng) -> Result<(), SimError> {
         let (before, had) = (self.bytes()?, self.signals.len());
         // Known flaw: `T-BUG-WATCH-REFUSES-RULING-IN-LOG`. With the fix, always let it run.
         let can_watch = self.signals.iter().all(|signal| *signal.id.producer() == WATCH);
         match rng.next_usize_below(100) {
             0..30 if can_watch => self.watch(rng)?,
-            0..45 => self.review(rng)?,
-            45..65 if had > 0 => self.propose(rng)?,
-            65..90 if had > 0 => self.decide(rng)?,
+            0..40 => self.review(rng)?,
+            40..56 if had > 0 => self.propose(rng)?,
+            56..74 if had > 0 => self.decide(rng)?,
+            74..92 if had > 0 => self.race(rng)?,
             _ => self.look(rng)?,
         }
         self.check_log(before.as_deref(), had)?;
@@ -633,7 +1209,7 @@ pub(crate) fn run_shared_log_chaos(seed: u64) -> Result<SharedLogReport, SimErro
 /// Bound to `spec/features/sim.feature` (`@SIM-46`).
 #[test]
 fn commands_that_share_a_signal_log_read_and_keep_each_others_signals() {
-    let mut total = [0_usize; 12];
+    let mut total = [0_usize; 14];
     for seed in 1..=30 {
         let ran = run_shared_log_chaos(seed);
         assert!(ran.is_ok(), "shared log seed {seed}: {ran:?}");
@@ -651,6 +1227,8 @@ fn commands_that_share_a_signal_log_read_and_keep_each_others_signals() {
             ran.reported,
             ran.killed,
             ran.torn,
+            ran.concurrent,
+            ran.contended,
         ]) {
             *sum += count;
         }

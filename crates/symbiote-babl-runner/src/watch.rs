@@ -37,14 +37,15 @@ use symbiote_babl::{
 };
 use symbiote_event_log::EventId;
 use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
-use symbiote_runtime::sync_probe::{sync_all, sync_data};
+use symbiote_runtime::sync_probe::sync_all;
 use symbiote_runtime::{ClockPort, DrainWaitKind, DrainWaitPort, TempIdPort};
 
+use crate::babl_f::{LockedBablSignalLog, LockedSignalLogOps};
 use crate::error::RunnerError;
 use crate::types::{
     ExclusiveFileGuard, LockedAppendOps, LockedAppendResult, LockedTailRepairOps, OutputFormat,
     PollIntervalMs, SeedCount, append_locked_file, committed_jsonl_prefix_utf8,
-    load_and_repair_locked_jsonl, lock_exclusive_file, read_and_repair_locked_jsonl_with_io,
+    load_and_repair_locked_jsonl, lock_signal_log_file, read_and_repair_locked_jsonl_with_io,
 };
 
 /// Subdirectory name under the system temporary directory holding per-repository `sym watch` scratch roots.
@@ -2684,7 +2685,7 @@ pub fn repair_and_load_signal_log(
             });
         }
     };
-    let mut lock = lock_exclusive_file(file, "lock watch signal log")?;
+    let mut lock = lock_signal_log_file(file, path, "lock watch signal log")?;
     let (replayed, _) = load_and_repair_locked_jsonl(
         lock.file_mut(),
         "signal_log",
@@ -2719,7 +2720,7 @@ fn append_signal_line_result_with_io(
         OpenOptions::new().create(true).read(true).append(true).open(path).map_err(|err| {
             RunnerError::Io { operation: "open watch signal log", detail: err.to_string() }
         })?;
-    let mut lock = lock_exclusive_file(file, "lock watch signal log")?;
+    let mut lock = lock_signal_log_file(file, path, "lock watch signal log")?;
     drop(read_and_repair_locked_jsonl_with_io(
         lock.file_mut(),
         LockedTailRepairOps {
@@ -3188,11 +3189,19 @@ fn run_verification_pass(
     PassRunOutput { outcome, elapsed_ms, stdout, stderr, detail }
 }
 
-/// Assemble, validate, and durably append one `sym watch` [`SignalLogRecord`].
+/// Assemble, validate, and durably append one `sym watch` [`SignalLogRecord`]
+/// under the exclusive signal-log writer lock.
+///
+/// Acquires the exclusive lock before reading the latest committed
+/// [`WATCH_PRODUCER_ID`] sequence head from disk, allocating the next monotonic
+/// `EventId`, repairing any uncommitted torn trailing line, and appending +
+/// syncing under that same held lock.
 ///
 /// # Errors
 ///
-/// Returns [`RunnerError`] if signal validation or locked JSONL append fails.
+/// Returns [`RunnerError::SignalLogLocked`] if another active writer holds the
+/// exclusive lock, or [`RunnerError`] if signal validation, log decoding, or
+/// locked JSONL append fails.
 #[expect(
     clippy::too_many_arguments,
     reason = "single internal helper assembling and appending one WatchLogFormatVersion::CURRENT SignalLogRecord"
@@ -3210,7 +3219,7 @@ pub fn emit_signal_record_from_parts(
     seed_window: Option<SeedWindow>,
     coverage_reading: Option<DstCovReading>,
 ) -> Result<EventId, RunnerError> {
-    let event_id = next_watch_event_id(*last_seq)?;
+    let _ = next_watch_event_id(*last_seq)?;
     let summary = parse_signal_summary(summary_raw)?;
     let causal_parents = build_causal_parents(parent_ids)?;
     let linked_tags = build_linked_tags(linked_tag_ids)?;
@@ -3230,6 +3239,9 @@ pub fn emit_signal_record_from_parts(
             witness: witness.cloned(),
         }),
     })?;
+    let mut locked = LockedBablSignalLog::open(signal_log_path, true, LockedSignalLogOps::WATCH)?;
+    let disk_last_seq = locked.heads().get(&WATCH_PRODUCER_ID).map_or(0, |(seq, _)| *seq);
+    let event_id = next_watch_event_id((*last_seq).max(disk_last_seq))?;
     let line = encode_observation_record_json(
         event_id,
         &event,
@@ -3239,12 +3251,7 @@ pub fn emit_signal_record_from_parts(
         seed_window,
         coverage_reading,
     );
-    let outcome = append_signal_line_result_with_io(
-        signal_log_path,
-        &line,
-        write_signal_line_file,
-        sync_data,
-    )?;
+    let outcome = locked.append_line_result(&line)?;
     let _settlement = outcome.settle_cursor(last_seq, *event_id.seq())?;
     Ok(event_id)
 }

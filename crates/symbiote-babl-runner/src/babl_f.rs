@@ -22,7 +22,7 @@ use symbiote_babl::{
     plan_promotions,
 };
 use symbiote_event_log::{EventCapacity, EventId};
-use symbiote_runtime::sync_probe::sync_data;
+use symbiote_runtime::sync_probe::{sync_data, truncate_and_sync_file};
 use symbiote_runtime::{
     ClockPort, FALLBACK_COMMIT_OID_HEX, MAX_BABL_SIGNAL_LINE_BYTES, SignalLogStore, TempIdPort,
     decode_babl_signal_record, encode_babl_signal_record,
@@ -34,9 +34,9 @@ use crate::backtest::{
 use crate::error::RunnerError;
 use crate::review::{PreferencesPath, SignalLogPath};
 use crate::types::{
-    LockedAppendOps, LockedAppendResult, LockedTailRepairOps, OutputFormat, append_locked_file,
-    committed_jsonl_prefix_utf8, lock_exclusive_file, read_and_repair_locked_jsonl,
-    write_locked_bytes,
+    ExclusiveFileGuard, LockedAppendOps, LockedAppendResult, LockedTailRepairOps, OutputFormat,
+    append_locked_file, committed_jsonl_prefix_utf8, lock_signal_log_file,
+    read_and_repair_locked_jsonl, read_locked_jsonl_prefix, write_locked_bytes,
 };
 #[cfg(verus_keep_ghost)]
 use crate::watch::WATCH_PRODUCER_ID;
@@ -685,12 +685,149 @@ fn load_optional_preferences(
     parse_babl_f_preferences_markdown(&raw)
 }
 
+/// Operation labels reported in [`RunnerError::Io`] for a [`LockedBablSignalLog`] session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LockedSignalLogOps {
+    pub(crate) create_parent: &'static str,
+    pub(crate) open: &'static str,
+    pub(crate) lock: &'static str,
+    pub(crate) read: &'static str,
+    pub(crate) truncate_tail: &'static str,
+    pub(crate) inspect: &'static str,
+    pub(crate) write: &'static str,
+    pub(crate) sync: &'static str,
+    pub(crate) rollback: &'static str,
+}
+
+impl LockedSignalLogOps {
+    pub(crate) const BABL_F: Self = Self {
+        create_parent: "create babl-f signal log parent directory",
+        open: "open babl-f signal log for append",
+        lock: "lock babl-f signal log for append",
+        read: "read babl-f signal log",
+        truncate_tail: "truncate torn babl-f signal log tail",
+        inspect: "inspect babl-f signal log length",
+        write: "append babl-f signal log",
+        sync: "sync babl-f signal log",
+        rollback: "rollback babl-f signal log",
+    };
+
+    pub(crate) const WATCH: Self = Self {
+        create_parent: "create signal log parent directory",
+        open: "open watch signal log",
+        lock: "lock watch signal log",
+        read: "read watch signal log",
+        truncate_tail: "truncate torn watch signal log tail",
+        inspect: "inspect watch signal log length",
+        write: "append watch signal log",
+        sync: "sync watch signal log",
+        rollback: "rollback watch signal log",
+    };
+}
+
+/// Exclusively locked `babl-f` signal log session binding the held OS writer lock
+/// to the replayed [`SignalLog`] and [`ProducerHeads`].
+///
+/// Acquires the exclusive writer lock before reading, decoding, allocating
+/// producer sequence numbers, or appending. Any uncommitted torn trailing line
+/// is truncated and synced only when the caller actually appends, so refused
+/// validations or no-op invocations release the lock without mutating disk.
+#[derive(Debug)]
+pub(crate) struct LockedBablSignalLog {
+    lock: ExclusiveFileGuard,
+    ops: LockedSignalLogOps,
+    log: SignalLog,
+    heads: ProducerHeads,
+    pending_torn_tail_len: Option<u64>,
+}
+
+impl LockedBablSignalLog {
+    pub(crate) fn open(
+        path: &Path,
+        create_if_missing: bool,
+        ops: LockedSignalLogOps,
+    ) -> Result<Self, RunnerError> {
+        if create_if_missing
+            && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|err| RunnerError::Io {
+                operation: ops.create_parent,
+                detail: err.to_string(),
+            })?;
+        }
+        let file = OpenOptions::new()
+            .create(create_if_missing)
+            .read(true)
+            .append(true)
+            .open(path)
+            .map_err(|err| RunnerError::Io { operation: ops.open, detail: err.to_string() })?;
+        let mut lock = lock_signal_log_file(file, path, ops.lock)?;
+        let ((log, heads), pending_torn_tail_len) = read_locked_jsonl_prefix(
+            lock.file_mut(),
+            "signal_log",
+            ops.read,
+            &mut decode_babl_f_signal_log_str,
+        )?;
+        Ok(Self { lock, ops, log, heads, pending_torn_tail_len })
+    }
+
+    pub(crate) const fn log(&self) -> &SignalLog {
+        &self.log
+    }
+
+    pub(crate) const fn log_mut(&mut self) -> &mut SignalLog {
+        &mut self.log
+    }
+
+    pub(crate) const fn heads(&self) -> &ProducerHeads {
+        &self.heads
+    }
+
+    pub(crate) const fn parts_mut(&mut self) -> (&mut SignalLog, &mut ProducerHeads) {
+        (&mut self.log, &mut self.heads)
+    }
+
+    pub(crate) fn append_line_result(
+        &mut self,
+        line: &str,
+    ) -> Result<LockedAppendResult, RunnerError> {
+        if let Some(committed_len) = self.pending_torn_tail_len {
+            let _ = truncate_and_sync_file(self.lock.file_mut(), committed_len)
+                .and_then(|_| io::Seek::seek(self.lock.file_mut(), io::SeekFrom::End(0)))
+                .map_err(|err| RunnerError::Io {
+                    operation: self.ops.truncate_tail,
+                    detail: err.to_string(),
+                })?;
+            self.pending_torn_tail_len = None;
+        }
+        let mut buf = String::with_capacity(line.len() + 1);
+        buf.push_str(line);
+        buf.push('\n');
+        let write_op = self.ops.write;
+        append_locked_file(
+            self.lock.file_mut(),
+            LockedAppendOps {
+                inspect: self.ops.inspect,
+                sync: self.ops.sync,
+                rollback: self.ops.rollback,
+            },
+            &mut |f| write_locked_bytes(f, buf.as_bytes(), write_op),
+            &mut sync_data,
+        )
+    }
+
+    pub(crate) fn append_line(&mut self, line: &str) -> Result<(), RunnerError> {
+        self.append_line_result(line).and_then(LockedAppendResult::into_result)
+    }
+}
+
 /// Durably append one single-writer-locked JSONL line with `sync_data` and
 /// automatic truncation rollback on write or sync failure.
 ///
 /// # Errors
 ///
-/// Returns [`RunnerError::Io`] if directory creation, file open, exclusive
+/// Returns [`RunnerError::SignalLogLocked`] if another active writer holds the
+/// exclusive lock, or [`RunnerError::Io`] if directory creation, file open, OS
 /// locking, pre-append length inspection, write/sync, or rollback fails.
 pub fn append_line_durably(path: &Path, line: &str) -> Result<(), RunnerError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -706,7 +843,7 @@ pub fn append_line_durably(path: &Path, line: &str) -> Result<(), RunnerError> {
                 detail: err.to_string(),
             }
         })?;
-    let mut lock = lock_exclusive_file(file, "lock babl-f signal log for append")?;
+    let mut lock = lock_signal_log_file(file, path, "lock babl-f signal log for append")?;
     drop(read_and_repair_locked_jsonl(
         lock.file_mut(),
         LockedTailRepairOps {
@@ -840,37 +977,61 @@ fn proposal_already_recorded(log: &SignalLog, proposal: &PromotionProposal) -> b
 
 /// Execute `sym babl-f propose` with an explicit fallback commit OID hex string.
 ///
+/// In [`BablFRecordMode::DryRun`], reads the signal log strictly read-only
+/// without acquiring a writer lock or mutating the file. In
+/// [`BablFRecordMode::AppendToLog`], acquires the exclusive writer lock before
+/// reading, planning, allocating producer sequence numbers, repairing any torn
+/// trailing line, and appending new proposals durably under that single lock.
+///
 /// # Errors
 ///
-/// Returns [`RunnerError`] if resolving, reading, validating, admitting, or
-/// syncing fails.
+/// Returns [`RunnerError::SignalLogLocked`] if recording contends with another
+/// active writer, or [`RunnerError`] if resolving, reading, validating,
+/// admitting, or syncing fails.
 pub fn execute_babl_f_propose_with_fallback(
     opts: &BablFProposeOptions,
     runner: &mut dyn ProcessRunner,
     fallback_hex: Option<&str>,
 ) -> Result<BablFProposeOutput, RunnerError> {
     let signal_log = resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner)?;
-    let (mut log, mut heads) = load_signal_log_file(&signal_log)?;
-    let prefs = load_optional_preferences(opts.preferences.as_ref())?;
-    let commit_oid = resolve_propose_commit_oid(opts.commit_oid.as_ref(), &log, fallback_hex)?;
-    let plan = plan_promotions(&log, &prefs);
     let mut recorded_event_ids = Vec::new();
 
     if opts.record_mode.writes_to_log() {
-        let log_path = Path::new(signal_log.as_str());
+        let mut locked = LockedBablSignalLog::open(
+            Path::new(signal_log.as_str()),
+            false,
+            LockedSignalLogOps::BABL_F,
+        )?;
+        let prefs = load_optional_preferences(opts.preferences.as_ref())?;
+        let commit_oid =
+            resolve_propose_commit_oid(opts.commit_oid.as_ref(), locked.log(), fallback_hex)?;
+        let plan = plan_promotions(locked.log(), &prefs);
         let pending_events: Vec<SignalEvent> = plan
             .proposals
             .iter()
-            .filter(|proposal| !proposal_already_recorded(&log, proposal))
+            .filter(|proposal| !proposal_already_recorded(locked.log(), proposal))
             .filter_map(|proposal| proposal.to_signal_event(commit_oid.clone()).ok())
             .collect();
         for event in pending_events {
+            let (log_mut, heads_mut) = locked.parts_mut();
             let (admitted_id, encoded) =
-                admit_and_encode_proposal_event(&mut log, &mut heads, event)?;
-            append_line_durably(log_path, &encoded)?;
+                admit_and_encode_proposal_event(log_mut, heads_mut, event)?;
+            locked.append_line(&encoded)?;
             recorded_event_ids.push(admitted_id);
         }
+        return Ok(BablFProposeOutput {
+            signal_log,
+            commit_oid,
+            record_mode: opts.record_mode,
+            recorded_event_ids,
+            plan,
+        });
     }
+
+    let (log, _) = load_signal_log_file(&signal_log)?;
+    let prefs = load_optional_preferences(opts.preferences.as_ref())?;
+    let commit_oid = resolve_propose_commit_oid(opts.commit_oid.as_ref(), &log, fallback_hex)?;
+    let plan = plan_promotions(&log, &prefs);
 
     Ok(BablFProposeOutput {
         signal_log,
@@ -897,25 +1058,33 @@ pub fn execute_babl_f_propose(
     execute_babl_f_propose_with_fallback(opts, runner, Some(FALLBACK_COMMIT_OID_HEX))
 }
 
-/// Execute `sym babl-f decide`: validate causal parent linkage, `ClaimStatus`
-/// transitions, optional trade-off case study, preference supersession, and
-/// retirement mutation exit gate, then durably append the `HumanRuling` signal.
+/// Execute `sym babl-f decide`: acquire the exclusive writer lock on
+/// `--signal-log` first, then read and replay the log, validate causal parent
+/// linkage, `ClaimStatus` transitions, optional trade-off case study,
+/// preference supersession, and retirement mutation exit gate, allocate the
+/// next monotonic ruling sequence number, and durably append the `HumanRuling`
+/// signal under that same held exclusive lock.
 ///
 /// # Errors
 ///
-/// Returns [`RunnerError`] fail-closed without mutating `--signal-log` if
-/// resolution, target lookup, lifecycle transition, trade-off validation,
-/// preference transition, retirement gate, or file persistence fails.
+/// Returns [`RunnerError::SignalLogLocked`] if another active writer already
+/// holds the exclusive lock, or [`RunnerError`] fail-closed without mutating
+/// `--signal-log` if resolution, target lookup, lifecycle transition, trade-off
+/// validation, preference transition, retirement gate, or file persistence fails.
 pub fn execute_babl_f_decide(
     opts: &BablFDecideOptions,
     runner: &mut dyn ProcessRunner,
 ) -> Result<BablFDecideOutput, RunnerError> {
     let signal_log = resolve_babl_f_signal_log(opts.signal_log.as_ref(), &opts.repo_path, runner)?;
-    let (mut log, heads) = load_signal_log_file(&signal_log)?;
+    let mut locked = LockedBablSignalLog::open(
+        Path::new(signal_log.as_str()),
+        false,
+        LockedSignalLogOps::BABL_F,
+    )?;
     let raw_prefs = load_optional_preferences(opts.preferences.as_ref())?;
-    let mut resolved_prefs = symbiote_babl::resolve_preference_states(&raw_prefs, &log);
+    let mut resolved_prefs = symbiote_babl::resolve_preference_states(&raw_prefs, locked.log());
 
-    let target = log.get(opts.target_event).ok_or_else(|| {
+    let target = locked.log().get(opts.target_event).ok_or_else(|| {
         babl_f_err("target", format!("unknown target event `{}` in signal log", opts.target_event))
     })?;
     let target_stratum = target.payload().stratum();
@@ -937,9 +1106,9 @@ pub fn execute_babl_f_decide(
         None => None,
     };
 
-    let event_id = next_producer_event_id(&heads, BABLF_HUMAN_RULING_PRODUCER_ID)?;
+    let event_id = next_producer_event_id(locked.heads(), BABLF_HUMAN_RULING_PRODUCER_ID)?;
     let outcome = apply_human_ruling(
-        &mut log,
+        locked.log_mut(),
         &mut resolved_prefs,
         RulingRequest {
             event_id,
@@ -959,7 +1128,7 @@ pub fn execute_babl_f_decide(
         target_depth.saturating_add(1),
         &outcome.event,
     );
-    append_line_durably(Path::new(signal_log.as_str()), &encoded)?;
+    locked.append_line(&encoded)?;
 
     Ok(BablFDecideOutput {
         signal_log,

@@ -1784,7 +1784,7 @@ mod append_signal_line_with_io {
                 );
                 let is_locked_err = matches!(
                     locked,
-                    Err(RunnerError::Io { operation: "lock watch signal log", .. })
+                    Err(RunnerError::SignalLogLocked { .. })
                 );
                 prop_assert!(is_locked_err);
                 drop(held);
@@ -1935,7 +1935,7 @@ mod repair_and_load_signal_log {
             {
                 let lock_err = matches!(
                     repair_and_load_signal_log(&log_path),
-                    Err(RunnerError::Io { operation: "lock watch signal log", .. })
+                    Err(RunnerError::SignalLogLocked { .. })
                 );
                 prop_assert!(lock_err);
                 prop_assert_eq!(fs::read(&log_path).ok(), Some(torn.as_bytes().to_vec()));
@@ -2236,6 +2236,183 @@ mod emit_signal_record_from_parts {
                             prop_assert_eq!(*rec.event_id.seq(), (idx as u64) + 1);
                         }
                     }
+                }
+
+                // Stale caller cursor reads latest producer-7 head under lock and advances monotonically.
+                let mut stale_seq = 0u64;
+                let expected_next = last_seq + 1;
+                let stale_res = symbiote_babl_runner::watch::emit_signal_record_from_parts(
+                    &log_file,
+                    &mut stale_seq,
+                    &oid,
+                    WatchPassKind::StaticVerify,
+                    ClaimStatus::Observed,
+                    "stale watcher".to_owned(),
+                    vec![],
+                    vec![],
+                    None,
+                    None,
+                    None,
+                );
+                prop_assert!(stale_res.is_ok());
+                if let Ok(emitted) = stale_res {
+                    prop_assert_eq!(*emitted.seq(), expected_next);
+                    prop_assert_eq!(stale_seq, expected_next);
+                }
+
+                // Held lock fails closed with SignalLogLocked without advancing cursor.
+                if let Ok(lf) = fs::OpenOptions::new().read(true).append(true).open(&log_file)
+                    && let Ok(held) = symbiote_babl_runner::lock_exclusive_file(lf, "prop emit lock")
+                {
+                    let mut contended_seq = expected_next;
+                    let is_locked = matches!(
+                        symbiote_babl_runner::watch::emit_signal_record_from_parts(
+                            &log_file,
+                            &mut contended_seq,
+                            &oid,
+                            WatchPassKind::StaticVerify,
+                            ClaimStatus::Observed,
+                            "contended".to_owned(),
+                            vec![],
+                            vec![],
+                            None,
+                            None,
+                            None,
+                        ),
+                        Err(RunnerError::SignalLogLocked { .. })
+                    );
+                    prop_assert!(is_locked);
+                    prop_assert_eq!(contended_seq, expected_next);
+                    drop(held);
+                }
+
+                // Torn tail sync failure fails closed; clean sync repairs torn tail before append.
+                let mut with_torn = fs::read(&log_file).unwrap_or_default();
+                with_torn.extend_from_slice(b"{\"torn\":true");
+                if fs::write(&log_file, &with_torn).is_ok() {
+                    let mut torn_seq = expected_next;
+                    let torn_err = symbiote_runtime::sync_probe::with_sync(
+                        Rc::new(|_| Err(io::Error::other("prop watch tail fail"))),
+                        || {
+                            symbiote_babl_runner::watch::emit_signal_record_from_parts(
+                                &log_file,
+                                &mut torn_seq,
+                                &oid,
+                                WatchPassKind::StaticVerify,
+                                ClaimStatus::Observed,
+                                "torn fail".to_owned(),
+                                vec![],
+                                vec![],
+                                None,
+                                None,
+                                None,
+                            )
+                        },
+                    );
+                    let is_torn_err = matches!(
+                        torn_err,
+                        Err(RunnerError::Io {
+                            operation: "truncate torn watch signal log tail",
+                            ..
+                        })
+                    );
+                    prop_assert!(is_torn_err);
+                    drop(fs::write(&log_file, &with_torn));
+                    let after_torn = symbiote_babl_runner::watch::emit_signal_record_from_parts(
+                        &log_file,
+                        &mut torn_seq,
+                        &oid,
+                        WatchPassKind::StaticVerify,
+                        ClaimStatus::Observed,
+                        "torn ok".to_owned(),
+                        vec![],
+                        vec![],
+                        None,
+                        None,
+                        None,
+                    );
+                    prop_assert!(after_torn.is_ok());
+                    prop_assert_eq!(torn_seq, expected_next + 1);
+                }
+
+                // Blocked parent directory and disk overflow fail closed.
+                let blk = dir.join("blk");
+                drop(fs::write(&blk, b"x"));
+                let mut blk_seq = 0u64;
+                let is_parent_err = matches!(
+                    symbiote_babl_runner::watch::emit_signal_record_from_parts(
+                        &blk.join("w.jsonl"),
+                        &mut blk_seq,
+                        &oid,
+                        WatchPassKind::StaticVerify,
+                        ClaimStatus::Observed,
+                        "blk".to_owned(),
+                        vec![],
+                        vec![],
+                        None,
+                        None,
+                        None,
+                    ),
+                    Err(RunnerError::Io { operation: "create signal log parent directory", .. })
+                );
+                prop_assert!(is_parent_err);
+
+                let corrupt_file = dir.join("corrupt.jsonl");
+                drop(fs::write(&corrupt_file, "{bad}\n"));
+                let mut corrupt_seq = 0u64;
+                let is_corrupt_err = matches!(
+                    symbiote_babl_runner::watch::emit_signal_record_from_parts(
+                        &corrupt_file,
+                        &mut corrupt_seq,
+                        &oid,
+                        WatchPassKind::StaticVerify,
+                        ClaimStatus::Observed,
+                        "corrupt".to_owned(),
+                        vec![],
+                        vec![],
+                        None,
+                        None,
+                        None,
+                    ),
+                    Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+                );
+                prop_assert!(is_corrupt_err);
+
+                let ov_file = dir.join("ov.jsonl");
+                let mut max_minus_one = (i64::MAX as u64) - 1;
+                if symbiote_babl_runner::watch::emit_signal_record_from_parts(
+                    &ov_file,
+                    &mut max_minus_one,
+                    &oid,
+                    WatchPassKind::StaticVerify,
+                    ClaimStatus::Observed,
+                    "max".to_owned(),
+                    vec![],
+                    vec![],
+                    None,
+                    None,
+                    None,
+                )
+                .is_ok()
+                {
+                    let mut fresh = 0u64;
+                    let is_ov_err = matches!(
+                        symbiote_babl_runner::watch::emit_signal_record_from_parts(
+                            &ov_file,
+                            &mut fresh,
+                            &oid,
+                            WatchPassKind::StaticVerify,
+                            ClaimStatus::Observed,
+                            "ov".to_owned(),
+                            vec![],
+                            vec![],
+                            None,
+                            None,
+                            None,
+                        ),
+                        Err(RunnerError::InvalidConfig { field: "watch_event_id", .. })
+                    );
+                    prop_assert!(is_ov_err);
                 }
             }
             drop(fs::remove_dir_all(&dir));

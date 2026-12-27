@@ -247,3 +247,14 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Then watch startup and runner appends acquire the exclusive writer lock, truncate and sync the signal log after its last newline, and write subsequent signals cleanly on new lines without clobbering concurrent writers
       And read-only inspection ignores the uncommitted trailing line without modifying the log while preserving every committed signal
       And any damaged line that ends with a newline still fails closed and refuses the signal log
+
+  Rule: Concurrent runner commands serialize signal log reads, numbering, and appends under one writer lock
+
+    @BABL-27
+    Scenario: Concurrent writers acquire the exclusive writer lock before reading and numbering while read-only commands stay non-blocking
+      Given an append-only causal signal log shared by concurrent babl-f decide, babl-f propose, babl-f backtest, watch, and cross-review commands
+      When a writing command opens the signal log to append while another active writer already holds the exclusive writer lock
+      Then the active writer reads the log, validates its transition, allocates the next monotonic producer sequence number, repairs any uncommitted torn trailing line, and appends and syncs under that single held exclusive lock
+      And the contending writer fails closed with a signal-log lock error without writing bytes or duplicating any producer event identifier
+      And a refused or no-op writing command drops the exclusive lock without mutating the signal log file
+      And read-only report and dry-run propose commands still read the committed signal log without acquiring a write lock or modifying the file

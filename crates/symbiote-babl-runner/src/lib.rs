@@ -66,7 +66,8 @@ pub use crate::types::{
     LockedAppendSettlement, LockedTailRepairOps, OutputFormat, PlanPath, PollIntervalMs, SeedCount,
     append_locked_file, append_locked_file_with_io, committed_jsonl_prefix_len,
     committed_jsonl_prefix_utf8, load_and_repair_locked_jsonl, lock_exclusive_file,
-    read_and_repair_locked_jsonl, read_and_repair_locked_jsonl_with_io, write_locked_bytes,
+    lock_signal_log_file, map_signal_log_lock_error, read_and_repair_locked_jsonl,
+    read_and_repair_locked_jsonl_with_io, read_locked_jsonl_prefix, write_locked_bytes,
 };
 pub use crate::watch::{
     CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS, DEFAULT_WATCH_DST_SEEDS,

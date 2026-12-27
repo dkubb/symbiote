@@ -370,6 +370,34 @@ pub fn read_and_repair_locked_jsonl(
     )
 }
 
+/// Read a locked JSONL file from offset `0` and decode its committed
+/// `\n`-terminated UTF-8 prefix via `decode_fn` without mutating the file.
+///
+/// Returns the decoded value together with the committed prefix byte length
+/// when an uncommitted torn trailing line is present (`Some(len)`), or `None`
+/// when the file ends cleanly on a newline (or is empty).
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if seeking or reading fails, or propagates
+/// [`RunnerError`] from UTF-8 validation or `decode_fn`.
+pub fn read_locked_jsonl_prefix<T>(
+    file: &mut File,
+    field: &'static str,
+    read_op: &'static str,
+    decode_fn: &mut dyn FnMut(&str) -> Result<T, RunnerError>,
+) -> Result<(T, Option<u64>), RunnerError> {
+    let mut bytes = Vec::new();
+    let _ = io::Seek::seek(file, io::SeekFrom::Start(0))
+        .and_then(|_| io::Read::read_to_end(file, &mut bytes))
+        .map_err(|err| RunnerError::Io { operation: read_op, detail: err.to_string() })?;
+    let (committed, tail_health) = committed_jsonl_prefix_utf8(&bytes, field)?;
+    let decoded = decode_fn(committed)?;
+    let torn_len =
+        tail_health.is_torn().then(|| u64::try_from(committed.len()).unwrap_or(u64::MAX));
+    Ok((decoded, torn_len))
+}
+
 /// Read a locked JSONL file from offset `0`, decode and validate its committed
 /// `\n`-terminated UTF-8 prefix via `decode_fn`, and only if `decode_fn` succeeds
 /// and an uncommitted trailing line without `\n` is present, durably truncate and
@@ -388,19 +416,14 @@ pub fn load_and_repair_locked_jsonl<T>(
     ops: LockedTailRepairOps,
     decode_fn: &mut dyn FnMut(&str) -> Result<T, RunnerError>,
 ) -> Result<(T, LogTailHealth), RunnerError> {
-    let mut bytes = Vec::new();
-    let _ = io::Seek::seek(file, io::SeekFrom::Start(0))
-        .and_then(|_| io::Read::read_to_end(file, &mut bytes))
-        .map_err(|err| RunnerError::Io { operation: ops.read, detail: err.to_string() })?;
-    let (committed, tail_health) = committed_jsonl_prefix_utf8(&bytes, field)?;
-    let decoded = decode_fn(committed)?;
-    if tail_health.is_torn() {
-        let committed_u64 = u64::try_from(committed.len()).unwrap_or(u64::MAX);
+    let (decoded, torn_len) = read_locked_jsonl_prefix(file, field, ops.read, decode_fn)?;
+    if let Some(committed_u64) = torn_len {
         let _ = truncate_and_sync_file(file, committed_u64)
             .and_then(|_| io::Seek::seek(file, io::SeekFrom::End(0)))
             .map_err(|err| RunnerError::Io { operation: ops.truncate, detail: err.to_string() })?;
+        return Ok((decoded, LogTailHealth::TornTrailingLine));
     }
-    Ok((decoded, tail_health))
+    Ok((decoded, LogTailHealth::Clean))
 }
 
 /// Write `bytes` to `writer`, mapping I/O failures into [`RunnerError::Io`].
@@ -523,6 +546,43 @@ pub fn lock_exclusive_file(
     file.try_lock()
         .map_err(|err| RunnerError::Io { operation, detail: err.to_string() })
         .map(|()| ExclusiveFileGuard(file))
+}
+
+/// Map a non-blocking exclusive signal-log lock failure into
+/// [`RunnerError::SignalLogLocked`] on lock contention (`WouldBlock`) or
+/// [`RunnerError::Io`] on underlying OS locking errors.
+#[must_use]
+pub fn map_signal_log_lock_error(
+    signal_log: &str,
+    operation: &'static str,
+    err: std::fs::TryLockError,
+) -> RunnerError {
+    match err {
+        std::fs::TryLockError::WouldBlock => {
+            RunnerError::SignalLogLocked { signal_log: signal_log.to_owned() }
+        }
+        std::fs::TryLockError::Error(io_err) => {
+            RunnerError::Io { operation, detail: io_err.to_string() }
+        }
+    }
+}
+
+/// Acquire a non-blocking exclusive OS file lock on `file` for `signal_log`,
+/// returning [`RunnerError::SignalLogLocked`] on contention or
+/// [`RunnerError::Io`] on underlying OS locking failure.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::SignalLogLocked`] when another active writer holds
+/// the exclusive lock, or [`RunnerError::Io`] on OS locking failure.
+pub fn lock_signal_log_file(
+    file: File,
+    signal_log: &std::path::Path,
+    operation: &'static str,
+) -> Result<ExclusiveFileGuard, RunnerError> {
+    let label = signal_log.display().to_string();
+    ExclusiveFileGuard::try_lock(file)
+        .map_err(|err| map_signal_log_lock_error(&label, operation, err))
 }
 
 #[cfg(test)]

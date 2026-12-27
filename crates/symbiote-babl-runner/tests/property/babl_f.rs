@@ -1376,7 +1376,7 @@ mod append_line_durably {
             {
                 let is_lock_err = matches!(
                     symbiote_babl_runner::babl_f::append_line_durably(&log_file, "{}"),
-                    Err(RunnerError::Io { operation: "lock babl-f signal log for append", .. })
+                    Err(RunnerError::SignalLogLocked { .. })
                 );
                 prop_assert!(is_lock_err);
                 drop(held);
@@ -1549,6 +1549,533 @@ mod load_babl_f_signal_log_file {
                 prop_assert!(bad_err);
             }
 
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod execute_babl_f_propose_with_fallback {
+    use super::*;
+    use symbiote_babl_runner::RunnerError;
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn covers_dry_run_recording_lock_contention_torn_tail_and_errors(
+            use_json in any::<bool>(),
+            explicit_oid in any::<bool>(),
+            case_id in 0u32..10_000,
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "symbiote-prop-babl-f-propose-{}-{case_id}",
+                std::process::id()
+            ));
+            drop(fs::remove_dir_all(&dir));
+            drop(fs::create_dir_all(&dir));
+            let format = if use_json { OutputFormat::Json } else { OutputFormat::Text };
+            let log_file = dir.join("signals.jsonl");
+            let pref_file = dir.join("PREFERENCES.md");
+            let empty_file = dir.join("empty.jsonl");
+            let sync_file = dir.join("sync.jsonl");
+            let ov_file = dir.join("ov13.jsonl");
+            drop(fs::write(&log_file, LOG));
+            drop(fs::write(&pref_file, "## L2\n- **Rule**\n  - `stratum`: L2\n"));
+            drop(fs::write(&empty_file, ""));
+            drop(fs::write(&sync_file, LOG));
+
+            if let (
+                Ok(repo_path),
+                Ok(log_path),
+                Ok(pref_path),
+                Ok(empty_path),
+                Ok(sync_path),
+                Ok(absent_log),
+                Ok(absent_pref),
+            ) = (
+                WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()),
+                SignalLogPath::try_new(log_file.to_string_lossy().into_owned()),
+                PreferencesPath::try_new(pref_file.to_string_lossy().into_owned()),
+                SignalLogPath::try_new(empty_file.to_string_lossy().into_owned()),
+                SignalLogPath::try_new(sync_file.to_string_lossy().into_owned()),
+                SignalLogPath::try_new(dir.join("absent.jsonl").to_string_lossy().into_owned()),
+                PreferencesPath::try_new(dir.join("absent.md").to_string_lossy().into_owned()),
+            ) {
+                let mut runner = FakeProcessRunner::new();
+                let make_opts = |sig, pref, oid, mode| BablFProposeOptions {
+                    repo_path: repo_path.clone(),
+                    signal_log: sig,
+                    preferences: pref,
+                    commit_oid: oid,
+                    record_mode: mode,
+                    format,
+                };
+                let oid_opt = if explicit_oid { prop_oid() } else { None };
+
+                prop_assert!(
+                    execute_babl_f_propose_with_fallback(
+                        &make_opts(None, None, None, BablFRecordMode::DryRun),
+                        &mut runner,
+                        Some(FALLBACK_COMMIT_OID_HEX),
+                    )
+                    .is_err()
+                );
+                prop_assert!(
+                    execute_babl_f_propose_with_fallback(
+                        &make_opts(Some(absent_log.clone()), None, None, BablFRecordMode::DryRun),
+                        &mut runner,
+                        Some(FALLBACK_COMMIT_OID_HEX),
+                    )
+                    .is_err()
+                );
+                prop_assert!(
+                    execute_babl_f_propose_with_fallback(
+                        &make_opts(
+                            Some(log_path.clone()),
+                            Some(absent_pref.clone()),
+                            None,
+                            BablFRecordMode::DryRun,
+                        ),
+                        &mut runner,
+                        Some(FALLBACK_COMMIT_OID_HEX),
+                    )
+                    .is_err()
+                );
+                prop_assert!(
+                    execute_babl_f_propose_with_fallback(
+                        &make_opts(Some(empty_path.clone()), None, None, BablFRecordMode::DryRun),
+                        &mut runner,
+                        None,
+                    )
+                    .is_err()
+                );
+                prop_assert!(
+                    execute_babl_f_propose_with_fallback(
+                        &make_opts(Some(absent_log), None, None, BablFRecordMode::AppendToLog),
+                        &mut runner,
+                        Some(FALLBACK_COMMIT_OID_HEX),
+                    )
+                    .is_err()
+                );
+
+                let corrupt_file = dir.join("corrupt.jsonl");
+                drop(fs::write(&corrupt_file, "{bad}\n"));
+                if let Ok(corrupt_path) =
+                    SignalLogPath::try_new(corrupt_file.to_string_lossy().into_owned())
+                {
+                    prop_assert!(
+                        execute_babl_f_propose_with_fallback(
+                            &make_opts(Some(corrupt_path), None, None, BablFRecordMode::AppendToLog),
+                            &mut runner,
+                            Some(FALLBACK_COMMIT_OID_HEX),
+                        )
+                        .is_err()
+                    );
+                }
+
+                // Held lock: DryRun succeeds read-only; AppendToLog fails with SignalLogLocked.
+                if let Ok(lf) = fs::OpenOptions::new().read(true).append(true).open(&log_file)
+                    && let Ok(held) = symbiote_babl_runner::lock_exclusive_file(lf, "prop hold")
+                {
+                    let dry_ok = execute_babl_f_propose_with_fallback(
+                        &make_opts(
+                            Some(log_path.clone()),
+                            Some(pref_path.clone()),
+                            oid_opt.clone(),
+                            BablFRecordMode::DryRun,
+                        ),
+                        &mut runner,
+                        Some(FALLBACK_COMMIT_OID_HEX),
+                    );
+                    prop_assert!(dry_ok.is_ok());
+                    if let Ok(out) = dry_ok {
+                        prop_assert!(out.recorded_event_ids.is_empty());
+                    }
+                    let rec_locked = matches!(
+                        execute_babl_f_propose_with_fallback(
+                            &make_opts(
+                                Some(log_path.clone()),
+                                None,
+                                oid_opt.clone(),
+                                BablFRecordMode::AppendToLog,
+                            ),
+                            &mut runner,
+                            Some(FALLBACK_COMMIT_OID_HEX),
+                        ),
+                        Err(RunnerError::SignalLogLocked { .. })
+                    );
+                    prop_assert!(rec_locked);
+                    drop(held);
+                }
+
+                prop_assert!(
+                    execute_babl_f_propose_with_fallback(
+                        &make_opts(
+                            Some(log_path.clone()),
+                            Some(absent_pref),
+                            None,
+                            BablFRecordMode::AppendToLog,
+                        ),
+                        &mut runner,
+                        Some(FALLBACK_COMMIT_OID_HEX),
+                    )
+                    .is_err()
+                );
+                prop_assert!(
+                    execute_babl_f_propose_with_fallback(
+                        &make_opts(Some(empty_path), None, None, BablFRecordMode::AppendToLog),
+                        &mut runner,
+                        None,
+                    )
+                    .is_err()
+                );
+
+                let mut with_torn = fs::read(&log_file).unwrap_or_default();
+                with_torn.extend_from_slice(b"{\"torn\":true");
+                drop(fs::write(&log_file, &with_torn));
+                let tail_err = symbiote_runtime::sync_probe::with_sync(
+                    std::rc::Rc::new(|_| Err(std::io::Error::other("prop tail sync fail"))),
+                    || {
+                        execute_babl_f_propose_with_fallback(
+                            &make_opts(
+                                Some(log_path.clone()),
+                                Some(pref_path.clone()),
+                                oid_opt.clone(),
+                                BablFRecordMode::AppendToLog,
+                            ),
+                            &mut runner,
+                            Some(FALLBACK_COMMIT_OID_HEX),
+                        )
+                    },
+                );
+                prop_assert!(tail_err.is_err());
+
+                drop(fs::write(&log_file, &with_torn));
+                let rec = execute_babl_f_propose_with_fallback(
+                    &make_opts(
+                        Some(log_path.clone()),
+                        Some(pref_path.clone()),
+                        oid_opt.clone(),
+                        BablFRecordMode::AppendToLog,
+                    ),
+                    &mut runner,
+                    Some(FALLBACK_COMMIT_OID_HEX),
+                );
+                prop_assert!(rec.is_ok());
+                if let Ok(out) = rec {
+                    prop_assert!(!out.recorded_event_ids.is_empty());
+                }
+
+                // No-op recording preserves any torn tail without writing.
+                let mut noop_torn = fs::read(&log_file).unwrap_or_default();
+                noop_torn.extend_from_slice(b"{\"noop\":true");
+                drop(fs::write(&log_file, &noop_torn));
+                let again = execute_babl_f_propose_with_fallback(
+                    &make_opts(
+                        Some(log_path),
+                        Some(pref_path),
+                        oid_opt,
+                        BablFRecordMode::AppendToLog,
+                    ),
+                    &mut runner,
+                    Some(FALLBACK_COMMIT_OID_HEX),
+                );
+                prop_assert!(again.is_ok());
+                if let Ok(out) = again {
+                    prop_assert!(out.recorded_event_ids.is_empty());
+                }
+                prop_assert_eq!(fs::read(&log_file).ok(), Some(noop_torn));
+
+                let sync_err = symbiote_runtime::sync_probe::with_sync(
+                    std::rc::Rc::new(|_| Err(std::io::Error::other("prop sync fail"))),
+                    || {
+                        execute_babl_f_propose_with_fallback(
+                            &make_opts(Some(sync_path), None, None, BablFRecordMode::AppendToLog),
+                            &mut runner,
+                            Some(FALLBACK_COMMIT_OID_HEX),
+                        )
+                    },
+                );
+                prop_assert!(sync_err.is_err());
+
+                if let (Ok(id13m), Some(o13)) = (
+                    EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, i64::MAX as u64),
+                    prop_obs(
+                        SignalSource::SoftLimit,
+                        WorkStratum::L2,
+                        "max 13",
+                        Some(PreventionLayer::Evaluation),
+                    ),
+                ) && let Some(line) = prop_jsonl_line(id13m, o13)
+                    && fs::write(&ov_file, format!("{line}\n")).is_ok()
+                    && let Ok(ov_path) =
+                        SignalLogPath::try_new(ov_file.to_string_lossy().into_owned())
+                {
+                    prop_assert!(
+                        execute_babl_f_propose_with_fallback(
+                            &make_opts(Some(ov_path), None, None, BablFRecordMode::AppendToLog),
+                            &mut runner,
+                            Some(FALLBACK_COMMIT_OID_HEX),
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod execute_babl_f_decide {
+    use super::*;
+    use symbiote_babl_runner::RunnerError;
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn covers_locked_read_validation_torn_tail_deferral_and_monotonic_ruling_ids(
+            use_json in any::<bool>(),
+            explicit_oid in any::<bool>(),
+            case_id in 0u32..10_000,
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "symbiote-prop-babl-f-decide-{}-{case_id}",
+                std::process::id()
+            ));
+            drop(fs::remove_dir_all(&dir));
+            drop(fs::create_dir_all(&dir));
+            let format = if use_json { OutputFormat::Json } else { OutputFormat::Text };
+            let log_file = dir.join("signals.jsonl");
+            let pref_file = dir.join("PREFERENCES.md");
+            let ov_file = dir.join("ov14.jsonl");
+            drop(fs::write(&log_file, LOG));
+            drop(fs::write(
+                &pref_file,
+                concat!(
+                    "## L2\n",
+                    "- **New**\n  - `id`: `local:new`\n  - `stratum`: L2\n  - `layer`: `boundary_proof`\n",
+                    "- **Old**\n  - `id`: `local:old`\n  - `stratum`: L2\n  - `layer`: `guidance`\n",
+                ),
+            ));
+
+            if let (
+                Ok(repo_path),
+                Ok(log_path),
+                Ok(pref_path),
+                Ok(absent_log),
+                Ok(absent_pref),
+                Ok(t1),
+                Ok(t2),
+                Ok(t_missing),
+                Ok(rat),
+                Ok(r_new),
+                Ok(r_old),
+                Ok(why),
+                Ok(ctx),
+            ) = (
+                WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()),
+                SignalLogPath::try_new(log_file.to_string_lossy().into_owned()),
+                PreferencesPath::try_new(pref_file.to_string_lossy().into_owned()),
+                SignalLogPath::try_new(dir.join("absent.jsonl").to_string_lossy().into_owned()),
+                PreferencesPath::try_new(dir.join("absent.md").to_string_lossy().into_owned()),
+                EventId::try_new(7, 1),
+                EventId::try_new(7, 2),
+                EventId::try_new(99, 99),
+                RationaleText::try_new("prop decide".to_owned()),
+                RuleId::try_new("local:new".to_owned()),
+                RuleId::try_new("local:old".to_owned()),
+                RationaleText::try_new("why".to_owned()),
+                RationaleText::try_new("ctx".to_owned()),
+            ) {
+                let mut runner = FakeProcessRunner::new();
+                let make_opts = |sig, target, verdict, pref| BablFDecideOptions {
+                    repo_path: repo_path.clone(),
+                    signal_log: sig,
+                    target_event: target,
+                    verdict,
+                    rationale: rat.clone(),
+                    preferences: pref,
+                    commit_oid: if explicit_oid { prop_oid() } else { None },
+                    supersedes_rule: None,
+                    trade_off: None,
+                    retirement_gate: None,
+                    format,
+                };
+
+                prop_assert!(
+                    execute_babl_f_decide(
+                        &make_opts(None, t1, HumanVerdict::Deferred, None),
+                        &mut runner,
+                    )
+                    .is_err()
+                );
+                prop_assert!(
+                    execute_babl_f_decide(
+                        &make_opts(Some(absent_log), t1, HumanVerdict::Deferred, None),
+                        &mut runner,
+                    )
+                    .is_err()
+                );
+
+                let corrupt_file = dir.join("corrupt.jsonl");
+                drop(fs::write(&corrupt_file, "{bad}\n"));
+                if let Ok(corrupt_path) =
+                    SignalLogPath::try_new(corrupt_file.to_string_lossy().into_owned())
+                {
+                    prop_assert!(
+                        execute_babl_f_decide(
+                            &make_opts(Some(corrupt_path), t1, HumanVerdict::Deferred, None),
+                            &mut runner,
+                        )
+                        .is_err()
+                    );
+                }
+
+                // Contended lock fails closed with SignalLogLocked.
+                if let Ok(lf) = fs::OpenOptions::new().read(true).append(true).open(&log_file)
+                    && let Ok(held) = symbiote_babl_runner::lock_exclusive_file(lf, "prop hold")
+                {
+                    let is_locked = matches!(
+                        execute_babl_f_decide(
+                            &make_opts(Some(log_path.clone()), t1, HumanVerdict::Deferred, None),
+                            &mut runner,
+                        ),
+                        Err(RunnerError::SignalLogLocked { .. })
+                    );
+                    prop_assert!(is_locked);
+                    drop(held);
+                }
+
+                // Append torn tail and verify refused rulings never mutate disk.
+                let mut torn = fs::read(&log_file).unwrap_or_default();
+                torn.extend_from_slice(b"{\"torn\":true");
+                drop(fs::write(&log_file, &torn));
+
+                prop_assert!(
+                    execute_babl_f_decide(
+                        &make_opts(
+                            Some(log_path.clone()),
+                            t1,
+                            HumanVerdict::Deferred,
+                            Some(absent_pref),
+                        ),
+                        &mut runner,
+                    )
+                    .is_err()
+                );
+                prop_assert!(
+                    execute_babl_f_decide(
+                        &make_opts(Some(log_path.clone()), t_missing, HumanVerdict::Deferred, None),
+                        &mut runner,
+                    )
+                    .is_err()
+                );
+                let mut bad_trade =
+                    make_opts(Some(log_path.clone()), t1, HumanVerdict::Deferred, None);
+                bad_trade.trade_off = Some(BablFTradeOffInput {
+                    winning_rule: r_new.clone(),
+                    yielding_rule: r_new.clone(),
+                    why: why.clone(),
+                    context: ctx.clone(),
+                });
+                prop_assert!(execute_babl_f_decide(&bad_trade, &mut runner).is_err());
+                prop_assert!(
+                    execute_babl_f_decide(
+                        &make_opts(Some(log_path.clone()), t1, HumanVerdict::Accepted, None),
+                        &mut runner,
+                    )
+                    .is_err()
+                );
+                prop_assert_eq!(fs::read(&log_file).ok(), Some(torn.clone()));
+
+                let tail_err = symbiote_runtime::sync_probe::with_sync(
+                    std::rc::Rc::new(|_| Err(std::io::Error::other("prop decide tail fail"))),
+                    || {
+                        execute_babl_f_decide(
+                            &make_opts(Some(log_path.clone()), t1, HumanVerdict::Rejected, None),
+                            &mut runner,
+                        )
+                    },
+                );
+                prop_assert!(tail_err.is_err());
+
+                drop(fs::write(&log_file, &torn));
+                let mut ok1 = make_opts(
+                    Some(log_path.clone()),
+                    t1,
+                    HumanVerdict::Rejected,
+                    Some(pref_path.clone()),
+                );
+                ok1.trade_off = Some(BablFTradeOffInput {
+                    winning_rule: r_new,
+                    yielding_rule: r_old,
+                    why,
+                    context: ctx,
+                });
+                let r1 = execute_babl_f_decide(&ok1, &mut runner);
+                prop_assert!(r1.is_ok());
+                if let Ok(out1) = r1 {
+                    prop_assert_eq!(
+                        Some(out1.event_id),
+                        EventId::try_new(BABLF_HUMAN_RULING_PRODUCER_ID, 1).ok()
+                    );
+                }
+
+                let sync_err = symbiote_runtime::sync_probe::with_sync(
+                    std::rc::Rc::new(|_| Err(std::io::Error::other("prop decide sync fail"))),
+                    || {
+                        execute_babl_f_decide(
+                            &make_opts(Some(log_path.clone()), t2, HumanVerdict::Deferred, None),
+                            &mut runner,
+                        )
+                    },
+                );
+                prop_assert!(sync_err.is_err());
+
+                let r2 = execute_babl_f_decide(
+                    &make_opts(Some(log_path), t2, HumanVerdict::Deferred, Some(pref_path)),
+                    &mut runner,
+                );
+                prop_assert!(r2.is_ok());
+                if let Ok(out2) = r2 {
+                    prop_assert_eq!(
+                        Some(out2.event_id),
+                        EventId::try_new(BABLF_HUMAN_RULING_PRODUCER_ID, 2).ok()
+                    );
+                }
+                let decoded =
+                    decode_babl_f_signal_log_str(&fs::read_to_string(&log_file).unwrap_or_default());
+                prop_assert!(decoded.is_ok());
+
+                if let (Ok(id14m), Some(o14)) = (
+                    EventId::try_new(BABLF_HUMAN_RULING_PRODUCER_ID, i64::MAX as u64),
+                    prop_obs(
+                        SignalSource::SoftLimit,
+                        WorkStratum::L2,
+                        "max 14",
+                        Some(PreventionLayer::Evaluation),
+                    ),
+                ) && let Some(line) = prop_jsonl_line(id14m, o14)
+                    && fs::write(&ov_file, format!("{line}\n")).is_ok()
+                    && let Ok(ov_path) =
+                        SignalLogPath::try_new(ov_file.to_string_lossy().into_owned())
+                {
+                    prop_assert!(
+                        execute_babl_f_decide(
+                            &make_opts(Some(ov_path), id14m, HumanVerdict::Deferred, None),
+                            &mut runner,
+                        )
+                        .is_err()
+                    );
+                }
+            }
             drop(fs::remove_dir_all(&dir));
         }
     }
