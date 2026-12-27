@@ -38,8 +38,9 @@ use symbiote_runtime::{ClockPort, DrainWaitKind, DrainWaitPort, TempIdPort};
 
 use crate::error::RunnerError;
 use crate::types::{
-    LockedAppendOps, LockedAppendResult, OutputFormat, PollIntervalMs, SeedCount,
-    append_locked_file, lock_exclusive_file,
+    LockedAppendOps, LockedAppendResult, LockedTailRepairOps, OutputFormat, PollIntervalMs,
+    SeedCount, append_locked_file, committed_jsonl_prefix_utf8, load_and_repair_locked_jsonl,
+    lock_exclusive_file, read_and_repair_locked_jsonl_with_io,
 };
 
 /// Prefix for scratch detached worktree directories created under `scratch_dir`.
@@ -2395,24 +2396,74 @@ pub fn parse_and_replay_signal_log(
     Ok((records, log))
 }
 
-/// Load and replay an existing `babl-f` JSONL signal log file from disk.
+/// Load and replay an existing `babl-f` JSONL signal log file read-only from disk.
 ///
 /// Returns an empty list and empty [`SignalLog`] when `path` does not yet exist.
+/// Ignores any uncommitted trailing line without a terminating `\n` without
+/// mutating the file, while failing closed on any damaged `\n`-terminated line.
 ///
 /// # Errors
 ///
 /// Returns [`RunnerError::Io`] on filesystem read failure or
-/// [`RunnerError::InvalidConfig`] when existing content fails fail-closed decoding
-/// or causal admission.
+/// [`RunnerError::InvalidConfig`] when any committed `\n`-terminated line fails
+/// UTF-8, fail-closed decoding, or causal admission.
 pub fn load_signal_log(path: &Path) -> Result<(Vec<SignalLogRecord>, SignalLog), RunnerError> {
-    if !path.exists() {
-        return Ok((Vec::new(), SignalLog::with_defaults()));
-    }
-    let content = fs::read_to_string(path).map_err(|err| RunnerError::Io {
-        operation: "read watch signal log",
-        detail: err.to_string(),
-    })?;
-    parse_and_replay_signal_log(&content)
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), SignalLog::with_defaults()));
+        }
+        Err(err) => {
+            return Err(RunnerError::Io {
+                operation: "read watch signal log",
+                detail: err.to_string(),
+            });
+        }
+    };
+    let (committed, _) = committed_jsonl_prefix_utf8(&bytes, "signal_log")?;
+    parse_and_replay_signal_log(committed)
+}
+
+/// Acquire the exclusive single-writer lock on an existing `babl-f` watch signal
+/// log, replay every committed `\n`-terminated line fail-closed into [`SignalLog`],
+/// and durably truncate and sync any uncommitted trailing line after the final `\n`.
+///
+/// Returns an empty list and empty [`SignalLog`] when `path` does not yet exist.
+/// A trailing line without `\n` was never acknowledged and is dropped even if
+/// syntactically complete JSON, while any damaged line that ends with `\n` fails
+/// closed and refuses the log without mutating the file on disk.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if opening, locking, reading, or truncating/syncing
+/// a torn tail fails, or [`RunnerError::InvalidConfig`] when any committed
+/// `\n`-terminated line fails UTF-8, fail-closed decoding, or causal admission.
+pub fn repair_and_load_signal_log(
+    path: &Path,
+) -> Result<(Vec<SignalLogRecord>, SignalLog), RunnerError> {
+    let file = match OpenOptions::new().read(true).append(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), SignalLog::with_defaults()));
+        }
+        Err(err) => {
+            return Err(RunnerError::Io {
+                operation: "open watch signal log",
+                detail: err.to_string(),
+            });
+        }
+    };
+    let mut lock = lock_exclusive_file(file, "lock watch signal log")?;
+    let (replayed, _) = load_and_repair_locked_jsonl(
+        lock.file_mut(),
+        "signal_log",
+        LockedTailRepairOps {
+            read: "read watch signal log",
+            truncate: "truncate torn watch signal log tail",
+        },
+        &mut parse_and_replay_signal_log,
+    )?;
+    Ok(replayed)
 }
 
 /// Write one newline-terminated JSONL line to `file`.
@@ -2433,10 +2484,27 @@ fn append_signal_line_result_with_io(
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         create_dir_checked(parent, "create signal log parent directory")?;
     }
-    let file = OpenOptions::new().create(true).append(true).open(path).map_err(|err| {
-        RunnerError::Io { operation: "open watch signal log", detail: err.to_string() }
-    })?;
+    let file =
+        OpenOptions::new().create(true).read(true).append(true).open(path).map_err(|err| {
+            RunnerError::Io { operation: "open watch signal log", detail: err.to_string() }
+        })?;
     let mut lock = lock_exclusive_file(file, "lock watch signal log")?;
+    drop(read_and_repair_locked_jsonl_with_io(
+        lock.file_mut(),
+        LockedTailRepairOps {
+            read: "read watch signal log",
+            truncate: "truncate torn watch signal log tail",
+        },
+        &mut |f, buf| {
+            io::Seek::seek(f, io::SeekFrom::Start(0)).and_then(|_| io::Read::read_to_end(f, buf))
+        },
+        &mut |f, len| {
+            f.set_len(len)
+                .and_then(|()| sync_fn(f))
+                .and_then(|()| io::Seek::seek(f, io::SeekFrom::End(0)))
+                .map(|_| ())
+        },
+    )?);
     append_locked_file(
         lock.file_mut(),
         LockedAppendOps {
@@ -3695,7 +3763,7 @@ pub fn execute_watch_dyn_with_cargo(
     let scratch_path = Path::new(scratch_dir.as_str());
     let log_path = Path::new(signal_log_path.as_str());
 
-    let (existing_records, _) = load_signal_log(log_path)?;
+    let (existing_records, _) = repair_and_load_signal_log(log_path)?;
     let mut last_seq = existing_records
         .iter()
         .filter(|rec| *rec.event_id.producer() == WATCH_PRODUCER_ID)

@@ -1380,6 +1380,108 @@ mod append_line_durably {
                 prop_assert!(is_lock_err);
                 drop(held);
             }
+
+            // Torn trailing line on disk: sync failure fails closed; clean sync truncates before append.
+            let torn_payload = format!("{expected}{{\"torn\":true");
+            if fs::write(&log_file, torn_payload.as_bytes()).is_ok() {
+                let tail_err = symbiote_runtime::sync_probe::with_sync(
+                    Rc::new(|_| Err(io::Error::other("prop babl_f tail sync fail"))),
+                    || symbiote_babl_runner::babl_f::append_line_durably(&log_file, "{\"after\":1}"),
+                );
+                let is_tail_err = matches!(
+                    tail_err,
+                    Err(RunnerError::Io {
+                        operation: "truncate torn babl-f signal log tail",
+                        ..
+                    })
+                );
+                prop_assert!(is_tail_err);
+            }
+            if fs::write(&log_file, torn_payload.as_bytes()).is_ok() {
+                let after_line = "{\"after\":1}";
+                let ok = symbiote_babl_runner::babl_f::append_line_durably(&log_file, after_line)
+                    .is_ok();
+                prop_assert!(ok);
+                expected.push_str(after_line);
+                expected.push('\n');
+                prop_assert_eq!(fs::read_to_string(&log_file).unwrap_or_default(), expected);
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod load_babl_f_signal_log_file {
+    use super::*;
+    use symbiote_babl_runner::RunnerError;
+
+    const WATCH_LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn honors_missing_policy_ignores_uncommitted_tails_and_refuses_damaged_complete_lines(
+            cut_offset in 0usize..80,
+            case_id in 0u32..10_000,
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "symbiote-prop-babl-f-load-file-{}-{case_id}",
+                std::process::id()
+            ));
+            drop(fs::remove_dir_all(&dir));
+            drop(fs::create_dir_all(&dir));
+
+            let missing = dir.join("missing.jsonl");
+            let allow_res = symbiote_babl_runner::load_babl_f_signal_log_file(&missing, true);
+            prop_assert!(allow_res.is_ok());
+            if let Ok((log, heads)) = allow_res {
+                prop_assert_eq!(log.len(), 0);
+                prop_assert_eq!(heads.len(), 0);
+            }
+            let disallow_err = matches!(
+                symbiote_babl_runner::load_babl_f_signal_log_file(&missing, false),
+                Err(RunnerError::Io { operation: "read babl-f signal log", .. })
+            );
+            prop_assert!(disallow_err);
+            let dir_err = matches!(
+                symbiote_babl_runner::load_babl_f_signal_log_file(&dir, true),
+                Err(RunnerError::Io { operation: "read babl-f signal log", .. })
+            );
+            prop_assert!(dir_err);
+
+            let first = WATCH_LOG.lines().next().unwrap_or("");
+            let second = WATCH_LOG.lines().nth(1).unwrap_or("");
+            let cut = cut_offset.min(second.len());
+            let torn = format!("{first}\n{}", &second[..cut]);
+            let log_path = dir.join("signals.jsonl");
+            if fs::write(&log_path, torn.as_bytes()).is_ok() {
+                let loaded = symbiote_babl_runner::load_babl_f_signal_log_file(&log_path, false);
+                prop_assert!(loaded.is_ok());
+                if let Ok((log, heads)) = loaded {
+                    prop_assert_eq!(log.len(), 1);
+                    prop_assert_eq!(heads.len(), 1);
+                }
+                prop_assert_eq!(fs::read(&log_path).ok(), Some(torn.into_bytes()));
+            }
+
+            if fs::write(&log_path, b"\xff\xfe\n").is_ok() {
+                let utf8_err = matches!(
+                    symbiote_babl_runner::load_babl_f_signal_log_file(&log_path, false),
+                    Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+                );
+                prop_assert!(utf8_err);
+            }
+
+            if fs::write(&log_path, format!("{first}\n{{bad}}\n")).is_ok() {
+                let bad_err = matches!(
+                    symbiote_babl_runner::load_babl_f_signal_log_file(&log_path, false),
+                    Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+                );
+                prop_assert!(bad_err);
+            }
+
             drop(fs::remove_dir_all(&dir));
         }
     }

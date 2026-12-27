@@ -1094,11 +1094,41 @@ mod append_signals_jsonl {
                             symbiote_babl_runner::lock_exclusive_file(lf, "prop review hold")
                     {
                         let is_lock_err = matches!(
-                            symbiote_babl_runner::append_signals_jsonl(&log_path, &[ev1]),
+                            symbiote_babl_runner::append_signals_jsonl(&log_path, std::slice::from_ref(&ev1)),
                             Err(RunnerError::Io { operation: "lock signal log for append", .. })
                         );
                         prop_assert!(is_lock_err);
                         drop(held);
+                    }
+
+                    // Torn trailing line on disk: failing sync fails closed; clean sync truncates before append.
+                    let before_torn = fs::read(&log_path).unwrap_or_default();
+                    let mut with_torn = before_torn.clone();
+                    with_torn.extend_from_slice(b"{\"torn_prop_review\":true");
+                    if fs::write(&log_path, &with_torn).is_ok() {
+                        let tail_err = symbiote_runtime::sync_probe::with_sync(
+                            Rc::new(|_| Err(io::Error::other("prop review tail sync err"))),
+                            || {
+                                symbiote_babl_runner::append_signals_jsonl(
+                                    &log_path,
+                                    std::slice::from_ref(&ev1),
+                                )
+                            },
+                        );
+                        let is_tail_err = matches!(
+                            tail_err,
+                            Err(RunnerError::Io { operation: "truncate torn signal log tail", .. })
+                        );
+                        prop_assert!(is_tail_err);
+                    }
+                    if fs::write(&log_path, &with_torn).is_ok() {
+                        prop_assert!(
+                            symbiote_babl_runner::append_signals_jsonl(&log_path, &[ev1]).is_ok()
+                        );
+                        committed_lines += 1;
+                        let after = fs::read_to_string(&log_path).unwrap_or_default();
+                        prop_assert_eq!(after.lines().count(), committed_lines);
+                        prop_assert!(!after.contains("torn_prop_review"));
                     }
                 }
             }

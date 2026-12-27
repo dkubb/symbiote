@@ -54,9 +54,10 @@ use symbiote_babl_runner::watch::{
     parse_surviving_mutant_witness, parse_surviving_mutant_witness_with_fallback,
     parse_watch_scratch_dir, parse_watch_working_dir, persist_pass_output_artifact,
     persist_pass_output_artifact_with_io, plan_build_cache_action, plan_cycle_passes,
-    rehydrate_commit_states, resolve_common_git_dir, resolve_default_signal_log_path,
-    resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
-    write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
+    rehydrate_commit_states, repair_and_load_signal_log, resolve_common_git_dir,
+    resolve_default_signal_log_path, resolve_signal_log_path, run_git_command_with_program,
+    watch_artifacts_dir, write_artifact_bytes, write_artifact_bytes_file, write_signal_line,
+    write_signal_line_file,
 };
 
 const OID_A: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1268,22 +1269,20 @@ fn execute_watch_propagates_pin_target_and_log_io_errors() {
             .is_err()
         );
 
-        // 2) Signal log parent is a regular file -> append_signal_record fails mid-pass
-        let file_blocker = dir.join("not-a-dir");
-        fs::write(&file_blocker, "x").ok()?;
+        // 2) Signal log swapped to a directory mid-run -> emit_pass_signal fails mid-pass
+        let swap_log = dir.join("mid-pass-swap.jsonl");
+        fs::write(&swap_log, "").ok()?;
         let opts_bad_log = make_watch_options(
             Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
-            Some(
-                SignalLogPath::try_new(file_blocker.join("s.jsonl").to_string_lossy().into_owned())
-                    .ok()?,
-            ),
+            Some(SignalLogPath::try_new(swap_log.to_string_lossy().into_owned()).ok()?),
         )?;
-        let mut r_log = ScriptedWatchRunner::new(Arc::clone(&clock));
-        r_log.push_ok(&format!("{OID_A}\n"));
-        r_log.push_worktree_add_ok();
-        r_log.push_ok("verify ok");
-        r_log.push_ok("");
-        r_log.push_ok("");
+        let mut r_log_inner = ScriptedWatchRunner::new(Arc::clone(&clock));
+        r_log_inner.push_ok(&format!("{OID_A}\n"));
+        r_log_inner.push_worktree_add_ok();
+        r_log_inner.push_ok("verify ok");
+        r_log_inner.push_ok("");
+        r_log_inner.push_ok("");
+        let mut r_log = SwapToDirRunner { inner: r_log_inner, swap_path: swap_log, swapped: false };
         assert!(
             execute_watch_with_ports(
                 &opts_bad_log,
@@ -2196,13 +2195,14 @@ fn execute_watch_emits_multiple_dst_failure_witnesses_and_propagates_artifact_st
         assert!(records[1].seed_window.is_some());
         assert!(records[2].seed_window.is_none());
 
-        // Artifact store failure (log parent is a regular file) propagates cleanly on Failed pass.
-        let blocker = dir.join("blocker");
-        fs::write(&blocker, "not a dir").ok()?;
+        // Artifact store failure (artifacts path is a regular file) propagates cleanly on Failed pass.
+        let art_parent = dir.join("art-blocked");
+        fs::create_dir_all(&art_parent).ok()?;
+        fs::write(art_parent.join(WATCH_ARTIFACTS_DIR_NAME), "not a dir").ok()?;
         let opts_err = make_watch_options(
             Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
             Some(
-                SignalLogPath::try_new(blocker.join("s.jsonl").to_string_lossy().into_owned())
+                SignalLogPath::try_new(art_parent.join("s.jsonl").to_string_lossy().into_owned())
                     .ok()?,
             ),
         )?;
@@ -2474,6 +2474,387 @@ mod append_signal_line_with_io {
             )
             .ok()?;
             assert_eq!(fs::read(&nested).ok()?, b"{\"seq\":1}\n{\"seq\":2}\n");
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn truncates_torn_tail_before_appending_and_fails_closed_on_tail_sync_error() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-append-signal-line-torn");
+            let nested = dir.join("signals.jsonl");
+
+            // Torn trailing line on disk: failing sync during tail truncation fails closed.
+            fs::write(&nested, b"{\"seq\":1}\n{\"torn\":true").ok()?;
+            let torn_sync_err = symbiote_babl_runner::watch::append_signal_line_with_io(
+                &nested,
+                "{\"seq\":2}",
+                write_signal_line_file,
+                |_| Err(io::Error::other("tail sync fail")),
+            );
+            assert!(matches!(
+                torn_sync_err,
+                Err(RunnerError::Io {
+                    operation: "truncate torn watch signal log tail",
+                    ref detail,
+                }) if detail.contains("tail sync fail")
+            ));
+
+            // Torn trailing line on disk (even complete JSON missing `\n`) is truncated before append.
+            fs::write(&nested, b"{\"seq\":1}\n{\"complete_no_newline\":true}").ok()?;
+            symbiote_babl_runner::watch::append_signal_line_with_io(
+                &nested,
+                "{\"seq\":2}",
+                write_signal_line_file,
+                |_| Ok(()),
+            )
+            .ok()?;
+            assert_eq!(fs::read(&nested).ok()?, b"{\"seq\":1}\n{\"seq\":2}\n");
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod load_signal_log {
+    use super::*;
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    /// Bound to `spec/features/babl.feature` (`@BABL-26`).
+    #[test]
+    fn reads_committed_lines_ignores_uncommitted_tail_readonly_and_refuses_damaged_complete_lines()
+    {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-load-signal-log");
+            let missing = dir.join("missing.jsonl");
+            let (empty_recs, empty_log) = load_signal_log(&missing).ok()?;
+            assert_eq!(empty_recs.len(), 0);
+            assert_eq!(empty_log.len(), 0);
+            assert!(!missing.exists());
+
+            assert!(matches!(
+                load_signal_log(&dir),
+                Err(RunnerError::Io { operation: "read watch signal log", .. })
+            ));
+
+            // Torn partial line is ignored read-only without modifying file bytes.
+            let log_path = dir.join("signals.jsonl");
+            let torn = &LOG[..LOG.len() - 20];
+            fs::write(&log_path, torn).ok()?;
+            let (torn_recs, torn_log) = load_signal_log(&log_path).ok()?;
+            assert_eq!(torn_recs.len(), 1);
+            assert_eq!(torn_log.len(), 1);
+            assert_eq!(fs::read(&log_path).ok()?, torn.as_bytes());
+
+            // Complete JSON line missing terminating newline is also dropped read-only.
+            let no_nl = LOG.trim_end();
+            fs::write(&log_path, no_nl).ok()?;
+            let (no_nl_recs, _) = load_signal_log(&log_path).ok()?;
+            assert_eq!(no_nl_recs.len(), 1);
+            assert_eq!(fs::read(&log_path).ok()?, no_nl.as_bytes());
+
+            // Invalid UTF-8 strictly inside torn tail is ignored; inside committed line fails closed.
+            let first_line = LOG.lines().next()?;
+            let mut bad_tail = format!("{first_line}\n").into_bytes();
+            bad_tail.extend_from_slice(b"\xff\xfe");
+            fs::write(&log_path, &bad_tail).ok()?;
+            let (utf8_tail_recs, _) = load_signal_log(&log_path).ok()?;
+            assert_eq!(utf8_tail_recs.len(), 1);
+
+            fs::write(&log_path, b"\xff\xfe\n").ok()?;
+            assert!(matches!(
+                load_signal_log(&log_path),
+                Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+            ));
+
+            // Damaged JSON that DOES end with newline fails closed.
+            fs::write(&log_path, format!("{first_line}\n{{damaged}}\n")).ok()?;
+            assert!(matches!(
+                load_signal_log(&log_path),
+                Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+            ));
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod repair_and_load_signal_log {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    /// Bound to `spec/features/babl.feature` (`@BABL-26`).
+    #[test]
+    fn truncates_and_syncs_torn_tails_under_lock_while_refusing_damaged_complete_lines() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-repair-load-signal-log");
+            let missing = dir.join("missing.jsonl");
+            let (empty_recs, empty_log) = repair_and_load_signal_log(&missing).ok()?;
+            assert_eq!(empty_recs.len(), 0);
+            assert_eq!(empty_log.len(), 0);
+            assert!(!missing.exists());
+
+            assert!(matches!(
+                repair_and_load_signal_log(&dir),
+                Err(RunnerError::Io { operation: "open watch signal log", .. })
+            ));
+
+            let log_path = dir.join("signals.jsonl");
+            let first_line = LOG.lines().next()?;
+            let expected_committed = format!("{first_line}\n");
+
+            // Clean file succeeds without issuing any truncation sync.
+            fs::write(&log_path, LOG).ok()?;
+            let clean_syncs = Rc::new(Cell::new(0usize));
+            let clean_syncs_ref = Rc::clone(&clean_syncs);
+            let (clean_recs, _) = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(move |_| {
+                    clean_syncs_ref.set(clean_syncs_ref.get() + 1);
+                    Ok(())
+                }),
+                || repair_and_load_signal_log(&log_path),
+            )
+            .ok()?;
+            assert_eq!(clean_recs.len(), 2);
+            assert_eq!(clean_syncs.get(), 0);
+
+            // Held writer lock fails closed without modifying torn tail on disk.
+            let torn = &LOG[..LOG.len() - 20];
+            fs::write(&log_path, torn).ok()?;
+            let lf = fs::OpenOptions::new().read(true).append(true).open(&log_path).ok()?;
+            let held = symbiote_babl_runner::lock_exclusive_file(lf, "hold startup lock").ok()?;
+            assert!(matches!(
+                repair_and_load_signal_log(&log_path),
+                Err(RunnerError::Io { operation: "lock watch signal log", .. })
+            ));
+            assert_eq!(fs::read(&log_path).ok()?, torn.as_bytes());
+            drop(held);
+
+            // Sync failure during torn-tail truncation fails closed.
+            let sync_err = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(|_| Err(io::Error::other("repair sync fail"))),
+                || repair_and_load_signal_log(&log_path),
+            );
+            assert!(matches!(
+                sync_err,
+                Err(RunnerError::Io {
+                    operation: "truncate torn watch signal log tail",
+                    ref detail,
+                }) if detail.contains("repair sync fail")
+            ));
+
+            // Truncated partial line is cut after last newline and synced durably.
+            fs::write(&log_path, torn).ok()?;
+            let syncs = Rc::new(Cell::new(0usize));
+            let syncs_ref = Rc::clone(&syncs);
+            let (repaired_recs, repaired_log) = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(move |_| {
+                    syncs_ref.set(syncs_ref.get() + 1);
+                    Ok(())
+                }),
+                || repair_and_load_signal_log(&log_path),
+            )
+            .ok()?;
+            assert_eq!(repaired_recs.len(), 1);
+            assert_eq!(repaired_log.len(), 1);
+            assert_eq!(syncs.get(), 1);
+            assert_eq!(fs::read_to_string(&log_path).ok()?, expected_committed);
+
+            // Syntactically complete trailing JSON without `\n` is also dropped and truncated.
+            fs::write(&log_path, LOG.trim_end()).ok()?;
+            let (dropped_recs, _) = repair_and_load_signal_log(&log_path).ok()?;
+            assert_eq!(dropped_recs.len(), 1);
+            assert_eq!(fs::read_to_string(&log_path).ok()?, expected_committed);
+
+            // Invalid UTF-8 in committed line fails closed.
+            fs::write(&log_path, b"\xff\xfe\n").ok()?;
+            assert!(matches!(
+                repair_and_load_signal_log(&log_path),
+                Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+            ));
+
+            // Damaged JSON WITH terminating `\n` (even followed by a torn tail) fails closed
+            // without mutating the file on disk.
+            let damaged_with_torn = format!("{first_line}\n{{damaged}}\n{{\"torn\"");
+            fs::write(&log_path, &damaged_with_torn).ok()?;
+            assert!(matches!(
+                repair_and_load_signal_log(&log_path),
+                Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+            ));
+            assert_eq!(fs::read_to_string(&log_path).ok()?, damaged_with_torn);
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod execute_watch_dyn_with_cargo {
+    use super::*;
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    #[test]
+    fn fails_closed_on_invalid_setup_and_damaged_logs() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-exec-watch-dyn-err");
+            let scratch = dir.join("scratch");
+            let log = dir.join("signals.jsonl");
+            let clock = Arc::new(ManualClock::new());
+            let drain = ManualDrainWait::new(Arc::clone(&clock));
+            let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+            let interrupt = AtomicBool::new(false);
+
+            let mut opts = make_watch_options(
+                Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
+                Some(SignalLogPath::try_new(log.to_string_lossy().into_owned()).ok()?),
+            )?;
+            opts.max_passes = WatchMaxPasses::const_new::<1>();
+
+            // Invalid cargo_bin fails closed.
+            let mut r_bad = ScriptedWatchRunner::new(Arc::clone(&clock));
+            assert!(matches!(
+                execute_watch_dyn_with_cargo(
+                    &opts, &mut r_bad, &clock, &temp_id, &drain, &interrupt, ""
+                ),
+                Err(RunnerError::InvalidConfig { field: "watch_command", .. })
+            ));
+
+            // Invalid default scratch dir via oversized temp_id path fails closed.
+            let mut opts_no_scratch = opts.clone();
+            opts_no_scratch.scratch_dir = None;
+            let huge_temp = ManualTempIdPort::new(PathBuf::from("x".repeat(4100)), NonZeroU32::MIN);
+            assert!(
+                execute_watch_dyn_with_cargo(
+                    &opts_no_scratch,
+                    &mut r_bad,
+                    &clock,
+                    &huge_temp,
+                    &drain,
+                    &interrupt,
+                    "cargo",
+                )
+                .is_err()
+            );
+
+            // Failed default signal log discovery fails closed.
+            let mut opts_no_log = opts.clone();
+            opts_no_log.signal_log_path = None;
+            let mut r_no_git = ScriptedWatchRunner::new(Arc::clone(&clock));
+            r_no_git.push_fail(128, "not a repo");
+            assert!(
+                execute_watch_dyn_with_cargo(
+                    &opts_no_log,
+                    &mut r_no_git,
+                    &clock,
+                    &temp_id,
+                    &drain,
+                    &interrupt,
+                    "cargo",
+                )
+                .is_err()
+            );
+
+            // Damaged committed line fails closed before running any passes.
+            fs::write(&log, "{bad}\n").ok()?;
+            assert!(
+                execute_watch_dyn_with_cargo(
+                    &opts, &mut r_bad, &clock, &temp_id, &drain, &interrupt, "cargo"
+                )
+                .is_err()
+            );
+
+            // Non-directory scratch file causes startup cleanup error.
+            let bad_scratch = dir.join("scratch-file");
+            fs::write(&bad_scratch, b"x").ok()?;
+            let mut opts_bad_scratch = opts;
+            opts_bad_scratch.scratch_dir =
+                Some(WatchScratchDir::try_new(bad_scratch.to_string_lossy().into_owned()).ok()?);
+            fs::write(&log, LOG).ok()?;
+            assert!(
+                execute_watch_dyn_with_cargo(
+                    &opts_bad_scratch,
+                    &mut r_bad,
+                    &clock,
+                    &temp_id,
+                    &drain,
+                    &interrupt,
+                    "cargo",
+                )
+                .is_err()
+            );
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn repairs_torn_log_continues_seq_and_cleans_build_cache_on_error() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-exec-watch-dyn-ok");
+            let scratch = dir.join("scratch");
+            let log = dir.join("signals.jsonl");
+            let clock = Arc::new(ManualClock::new());
+            let drain = ManualDrainWait::new(Arc::clone(&clock));
+            let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+            let interrupt = AtomicBool::new(false);
+
+            let mut opts = make_watch_options(
+                Some(WatchScratchDir::try_new(scratch.to_string_lossy().into_owned()).ok()?),
+                Some(SignalLogPath::try_new(log.to_string_lossy().into_owned()).ok()?),
+            )?;
+            opts.max_passes = WatchMaxPasses::const_new::<1>();
+
+            // Torn log with foreign producer (seq=5) + watch producer (seq=1): truncates torn tail
+            // and continues strictly from watch producer seq=2 (not foreign seq=6).
+            let first_line = LOG.lines().next()?;
+            let foreign = first_line.replacen("\"producer\":7", "\"producer\":1", 1).replacen(
+                "\"seq\":1",
+                "\"seq\":5",
+                1,
+            );
+            fs::write(&log, format!("{foreign}\n{first_line}\n{{\"torn\"")).ok()?;
+            let mut r_ok = ScriptedWatchRunner::new(Arc::clone(&clock));
+            r_ok.push_ok(&format!("{OID_A}\n"));
+            r_ok.push_worktree_add_ok();
+            r_ok.push_ok("verify ok");
+            r_ok.push_ok("");
+            r_ok.push_ok("");
+            let report = execute_watch_dyn_with_cargo(
+                &opts, &mut r_ok, &clock, &temp_id, &drain, &interrupt, "cargo",
+            )
+            .ok()?;
+            assert_eq!(report.stop_reason, WatchStopReason::CompletedOnce);
+            assert_eq!(report.signals_emitted, 1);
+            assert_eq!(report.passes[0].event_id.map(|id| *id.seq()), Some(2));
+
+            // Loop error propagates cleanly after clearing build cache.
+            let mut r_err = ScriptedWatchRunner::new(Arc::clone(&clock));
+            r_err.push_fail(128, "rev-parse failed");
+            assert!(
+                execute_watch_dyn_with_cargo(
+                    &opts, &mut r_err, &clock, &temp_id, &drain, &interrupt, "cargo",
+                )
+                .is_err()
+            );
 
             drop(fs::remove_dir_all(&dir));
             Some(())
@@ -3226,23 +3607,37 @@ mod execute_watch_with_ports {
         Some((ended, after))
     }
 
-    /// Known flaw: `T-BUG-WATCH-TORN-LINE-STOPS-IT`. Remove `should_panic` with the fix.
+    /// Bound to `spec/features/babl.feature` (`@BABL-26`).
     #[test]
-    #[should_panic(expected = "the watch does not start after a torn line")]
     fn watch_starts_again_after_a_torn_last_line() {
         let torn = &LOG[..LOG.len() - 20];
-        let (ended, _) = run_over("torn-line", torn, &[]).expect("a run");
+        let (ended, after) = run_over("torn-line", torn, &[]).expect("a run");
         assert!(ended.is_ok(), "the watch does not start after a torn line: {ended:?}");
+        let (records, _) = parse_and_replay_signal_log(&after).expect("repaired log");
+        assert_eq!(records.len(), 2);
+        assert_eq!(*records[1].event_id.seq(), 2);
     }
 
-    /// Known flaw: `T-BUG-WATCH-TORN-LINE-STOPS-IT`. Remove `should_panic` with the fix.
+    /// Bound to `spec/features/babl.feature` (`@BABL-26`).
     #[test]
-    #[should_panic(expected = "the next signal spoiled the log")]
     fn next_signal_starts_a_line_of_its_own_after_a_line_without_an_end() {
         let (ended, after) = run_over("open-line", LOG.trim_end(), &[]).expect("a run");
         assert!(ended.is_ok(), "{ended:?}");
-        let read = parse_and_replay_signal_log(&after);
-        assert!(read.is_ok(), "the next signal spoiled the log: {read:?}");
+        let (records, _) =
+            parse_and_replay_signal_log(&after).expect("the next signal spoiled the log");
+        // The unacknowledged trailing line without `\n` is dropped even when syntactically valid,
+        // so the newly appended verify pass takes sequence 2 on its own line.
+        assert_eq!(records.len(), 2);
+        assert_eq!(*records[1].event_id.seq(), 2);
+    }
+
+    /// A damaged line that DOES end with `\n` must still refuse the log (`@BABL-26`).
+    #[test]
+    fn damaged_line_with_newline_still_refuses_watch_startup() {
+        let first_line = LOG.lines().next().expect("first line");
+        let damaged = format!("{first_line}\n{{damaged}}\n");
+        let (ended, _) = run_over("damaged-complete-line", &damaged, &[]).expect("a run");
+        assert!(matches!(ended, Err(RunnerError::InvalidConfig { field: "signal_log", .. })));
     }
 
     /// The log has the first of two failures of one sweep. The sweep must run again, because the

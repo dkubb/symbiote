@@ -26,11 +26,11 @@ use symbiote_babl::{
     SignalEvent, SignalLog, SignalSummary, WorkStratum, build_backtest_signal_event,
     check_backtest_verdict, evaluate_burndown_gate, format_backtest_summary_text,
 };
-use symbiote_event_log::{EventCapacity, EventId};
+use symbiote_event_log::EventId;
 use symbiote_runtime::{ClockPort, TempIdPort, encode_babl_signal_record};
 
 use crate::babl_f::{
-    BABLF_BACKTEST_PRODUCER_ID, ProducerHeads, append_line_durably, decode_babl_f_signal_log_str,
+    BABLF_BACKTEST_PRODUCER_ID, ProducerHeads, append_line_durably, load_babl_f_signal_log_file,
     next_producer_event_id,
 };
 use crate::error::RunnerError;
@@ -615,15 +615,7 @@ pub fn autofix_command_spec(
 fn load_or_empty_signal_log(
     path: &SignalLogPath,
 ) -> Result<(SignalLog, ProducerHeads), RunnerError> {
-    let p = Path::new(path.as_str());
-    if !p.exists() {
-        return Ok((SignalLog::new(EventCapacity::MAX, EventCapacity::MAX), ProducerHeads::new()));
-    }
-    let content = fs::read_to_string(p).map_err(|err| RunnerError::Io {
-        operation: "read babl-f backtest signal log",
-        detail: err.to_string(),
-    })?;
-    decode_babl_f_signal_log_str(&content)
+    load_babl_f_signal_log_file(Path::new(path.as_str()), true)
 }
 
 fn create_dir_checked(path: &Path, operation: &'static str) -> Result<(), RunnerError> {

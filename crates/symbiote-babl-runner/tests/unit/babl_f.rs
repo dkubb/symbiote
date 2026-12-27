@@ -1562,6 +1562,94 @@ mod append_line_durably {
             symbiote_babl_runner::babl_f::append_line_durably(&nested, "{\"seq\":2}").ok()?;
             assert_eq!(fs::read(&nested).ok()?, b"{\"seq\":1}\n{\"seq\":2}\n");
 
+            // Torn trailing line on disk: failing sync during tail truncation fails closed.
+            fs::write(&nested, b"{\"seq\":1}\n{\"torn\":true").ok()?;
+            let torn_sync_err = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(|_| Err(io::Error::other("babl_f tail sync fail"))),
+                || symbiote_babl_runner::babl_f::append_line_durably(&nested, "{\"seq\":2}"),
+            );
+            assert!(matches!(
+                torn_sync_err,
+                Err(RunnerError::Io {
+                    operation: "truncate torn babl-f signal log tail",
+                    ref detail,
+                }) if detail.contains("babl_f tail sync fail")
+            ));
+
+            // Torn trailing line on disk (even complete JSON missing `\n`) is truncated before append.
+            fs::write(&nested, b"{\"seq\":1}\n{\"unterminated\":true}").ok()?;
+            symbiote_babl_runner::babl_f::append_line_durably(&nested, "{\"seq\":2}").ok()?;
+            assert_eq!(fs::read(&nested).ok()?, b"{\"seq\":1}\n{\"seq\":2}\n");
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod load_babl_f_signal_log_file {
+    use std::path::Path;
+
+    use super::*;
+    use symbiote_babl_runner::RunnerError;
+
+    const WATCH_LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    /// Bound to `spec/features/babl.feature` (`@BABL-26`).
+    #[test]
+    fn enforces_missing_policy_ignores_torn_tail_readonly_and_refuses_damaged_complete_lines() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("symbiote-unit-babl-f-load-file");
+            let missing = dir.join("missing.jsonl");
+
+            // Missing file allowed when `allow_missing == true`, refused when `false`.
+            let (empty_log, empty_heads) =
+                symbiote_babl_runner::load_babl_f_signal_log_file(&missing, true).ok()?;
+            assert_eq!(empty_log.len(), 0);
+            assert_eq!(empty_heads.len(), 0);
+            assert!(matches!(
+                symbiote_babl_runner::load_babl_f_signal_log_file(&missing, false),
+                Err(RunnerError::Io { operation: "read babl-f signal log", .. })
+            ));
+            assert!(matches!(
+                symbiote_babl_runner::load_babl_f_signal_log_file(&dir, true),
+                Err(RunnerError::Io { operation: "read babl-f signal log", .. })
+            ));
+
+            // Torn partial line & complete JSON missing `\n` are ignored read-only without mutating disk.
+            let log_path = dir.join("signals.jsonl");
+            let torn = &WATCH_LOG[..WATCH_LOG.len() - 20];
+            fs::write(&log_path, torn).ok()?;
+            let (torn_log, torn_heads) =
+                symbiote_babl_runner::load_babl_f_signal_log_file(&log_path, false).ok()?;
+            assert_eq!(torn_log.len(), 1);
+            assert_eq!(torn_heads.len(), 1);
+            assert_eq!(fs::read(&log_path).ok()?, torn.as_bytes());
+
+            let no_nl = WATCH_LOG.trim_end();
+            fs::write(&log_path, no_nl).ok()?;
+            let (no_nl_log, _) =
+                symbiote_babl_runner::load_babl_f_signal_log_file(&log_path, true).ok()?;
+            assert_eq!(no_nl_log.len(), 1);
+            assert_eq!(fs::read(&log_path).ok()?, no_nl.as_bytes());
+
+            // Invalid UTF-8 in committed `\n`-terminated line fails closed.
+            fs::write(&log_path, b"\xff\xfe\n").ok()?;
+            assert!(matches!(
+                symbiote_babl_runner::load_babl_f_signal_log_file(&log_path, false),
+                Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+            ));
+
+            // Damaged JSON in `\n`-terminated line fails closed.
+            let first = WATCH_LOG.lines().next()?;
+            fs::write(&log_path, format!("{first}\n{{damaged}}\n")).ok()?;
+            assert!(matches!(
+                symbiote_babl_runner::load_babl_f_signal_log_file(Path::new(&log_path), false),
+                Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+            ));
+
             drop(fs::remove_dir_all(&dir));
             Some(())
         })();

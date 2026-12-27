@@ -4,10 +4,13 @@ use std::fs::{self, OpenOptions};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use symbiote_babl_runner::{
-    LockedAppendOps, LockedAppendOutcome, LockedAppendResult, LockedAppendSettlement, OutputFormat,
-    PlanPath, PollIntervalMs, RunnerError, SeedCount, append_locked_file,
-    append_locked_file_with_io, lock_exclusive_file, write_locked_bytes,
+    LockedAppendOps, LockedAppendOutcome, LockedAppendResult, LockedAppendSettlement,
+    LockedTailRepairOps, OutputFormat, PlanPath, PollIntervalMs, RunnerError, SeedCount,
+    append_locked_file, append_locked_file_with_io, committed_jsonl_prefix_len,
+    committed_jsonl_prefix_utf8, load_and_repair_locked_jsonl, lock_exclusive_file,
+    read_and_repair_locked_jsonl, read_and_repair_locked_jsonl_with_io, write_locked_bytes,
 };
+use symbiote_runtime::LogTailHealth;
 
 static TYPES_UNIT_TMP: AtomicU64 = AtomicU64::new(0);
 
@@ -392,6 +395,311 @@ mod append_locked_file {
                 Ok(LockedAppendResult::RolledBack(RunnerError::Io { operation: "sync", .. }))
             ));
             assert_eq!(fs::read(&path).ok()?, b"seed\nline1\n");
+
+            Some(())
+        })();
+        drop(fs::remove_file(&path));
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod committed_jsonl_prefix_len {
+    use super::*;
+
+    #[test]
+    fn finds_last_newline_boundary_or_zero_when_unterminated() {
+        assert_eq!(committed_jsonl_prefix_len(b""), 0);
+        assert_eq!(committed_jsonl_prefix_len(b"no-newline"), 0);
+        assert_eq!(committed_jsonl_prefix_len(b"\n"), 1);
+        assert_eq!(committed_jsonl_prefix_len(b"a\nb\n"), 4);
+        assert_eq!(committed_jsonl_prefix_len(b"a\nb\ntorn"), 4);
+        assert_eq!(committed_jsonl_prefix_len(b"a\n\xff\xfe"), 2);
+    }
+}
+
+mod committed_jsonl_prefix_utf8 {
+    use super::*;
+
+    #[test]
+    fn splits_clean_and_torn_prefixes_and_rejects_invalid_committed_utf8() {
+        assert_eq!(committed_jsonl_prefix_utf8(b"", "log"), Ok(("", LogTailHealth::Clean)));
+        assert_eq!(
+            committed_jsonl_prefix_utf8(b"{\"a\":1}\n", "log"),
+            Ok(("{\"a\":1}\n", LogTailHealth::Clean))
+        );
+        assert_eq!(
+            committed_jsonl_prefix_utf8(b"{\"a\":1}\n{\"b\":2}", "log"),
+            Ok(("{\"a\":1}\n", LogTailHealth::TornTrailingLine))
+        );
+        assert_eq!(
+            committed_jsonl_prefix_utf8(b"{\"a\":1}\n\xff\xfe", "log"),
+            Ok(("{\"a\":1}\n", LogTailHealth::TornTrailingLine))
+        );
+        assert!(matches!(
+            committed_jsonl_prefix_utf8(b"\xff\xfe\n", "signal_log"),
+            Err(RunnerError::InvalidConfig { field: "signal_log", ref detail })
+                if detail.contains("invalid UTF-8")
+        ));
+    }
+}
+
+mod read_and_repair_locked_jsonl_with_io {
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn covers_read_error_clean_tail_torn_repair_and_truncate_error() {
+        let ops = LockedTailRepairOps { read: "read log", truncate: "truncate log" };
+        let n = TYPES_UNIT_TMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("symbiote-babl-runner-repair-io-unit-{}-{n}.jsonl", std::process::id()));
+        let checked = (|| -> Option<()> {
+            fs::write(&path, b"a\n").ok()?;
+            let mut file = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+
+            let read_err = read_and_repair_locked_jsonl_with_io(
+                &mut file,
+                ops,
+                &mut |_, _| Err(io::Error::other("read boom")),
+                &mut |_, _| Ok(()),
+            );
+            assert!(matches!(
+                read_err,
+                Err(RunnerError::Io { operation: "read log", ref detail })
+                    if detail.contains("read boom")
+            ));
+
+            let mut trunc_called = false;
+            let clean = read_and_repair_locked_jsonl_with_io(
+                &mut file,
+                ops,
+                &mut |_, buf| {
+                    buf.extend_from_slice(b"line1\n");
+                    Ok(6)
+                },
+                &mut |_, _| {
+                    trunc_called = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(clean, Ok((b"line1\n".to_vec(), LogTailHealth::Clean)));
+            assert!(!trunc_called);
+
+            let trunc_err = read_and_repair_locked_jsonl_with_io(
+                &mut file,
+                ops,
+                &mut |_, buf| {
+                    buf.extend_from_slice(b"line1\ntorn");
+                    Ok(10)
+                },
+                &mut |_, _| Err(io::Error::other("sync boom")),
+            );
+            assert!(matches!(
+                trunc_err,
+                Err(RunnerError::Io { operation: "truncate log", ref detail })
+                    if detail.contains("sync boom")
+            ));
+
+            let mut truncated_to = None;
+            let repaired = read_and_repair_locked_jsonl_with_io(
+                &mut file,
+                ops,
+                &mut |_, buf| {
+                    buf.extend_from_slice(b"line1\n{\"complete\":true}");
+                    Ok(23)
+                },
+                &mut |_, len| {
+                    truncated_to = Some(len);
+                    Ok(())
+                },
+            );
+            assert_eq!(repaired, Ok((b"line1\n".to_vec(), LogTailHealth::TornTrailingLine)));
+            assert_eq!(truncated_to, Some(6));
+
+            Some(())
+        })();
+        drop(fs::remove_file(&path));
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod read_and_repair_locked_jsonl {
+    use core::cell::Cell;
+    use std::io;
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[test]
+    fn truncates_and_syncs_torn_tail_on_disk_and_propagates_io_errors() {
+        let ops = LockedTailRepairOps { read: "read log", truncate: "truncate log" };
+        let n = TYPES_UNIT_TMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "symbiote-babl-runner-repair-file-unit-{}-{n}.jsonl",
+            std::process::id()
+        ));
+        let checked = (|| -> Option<()> {
+            fs::write(&path, b"first\n").ok()?;
+            let mut clean_file = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            let syncs = Rc::new(Cell::new(0usize));
+            let syncs_ref = Rc::clone(&syncs);
+            let clean = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(move |_| {
+                    syncs_ref.set(syncs_ref.get() + 1);
+                    Ok(())
+                }),
+                || read_and_repair_locked_jsonl(&mut clean_file, ops),
+            );
+            assert_eq!(clean, Ok((b"first\n".to_vec(), LogTailHealth::Clean)));
+            assert_eq!(syncs.get(), 0);
+            drop(clean_file);
+
+            // Write-only handle exercises read failure.
+            let mut wo_file = OpenOptions::new().write(true).open(&path).ok()?;
+            assert!(matches!(
+                read_and_repair_locked_jsonl(&mut wo_file, ops),
+                Err(RunnerError::Io { operation: "read log", .. })
+            ));
+            drop(wo_file);
+
+            // Torn tail with failing sync propagates truncate error.
+            fs::write(&path, b"first\n{\"unterminated\":true}").ok()?;
+            let mut sync_fail_file = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            let sync_fail = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(|_| Err(io::Error::other("disk sync failed"))),
+                || read_and_repair_locked_jsonl(&mut sync_fail_file, ops),
+            );
+            assert!(matches!(
+                sync_fail,
+                Err(RunnerError::Io { operation: "truncate log", ref detail })
+                    if detail.contains("disk sync failed")
+            ));
+            drop(sync_fail_file);
+
+            // Torn tail with succeeding sync truncates file durably on disk.
+            fs::write(&path, b"first\n{\"unterminated\":true}").ok()?;
+            let mut torn_file = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            let syncs_ok = Rc::new(Cell::new(0usize));
+            let syncs_ok_ref = Rc::clone(&syncs_ok);
+            let repaired = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(move |_| {
+                    syncs_ok_ref.set(syncs_ok_ref.get() + 1);
+                    Ok(())
+                }),
+                || read_and_repair_locked_jsonl(&mut torn_file, ops),
+            );
+            assert_eq!(repaired, Ok((b"first\n".to_vec(), LogTailHealth::TornTrailingLine)));
+            assert_eq!(syncs_ok.get(), 1);
+            assert_eq!(fs::read(&path).ok()?, b"first\n");
+
+            Some(())
+        })();
+        drop(fs::remove_file(&path));
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod load_and_repair_locked_jsonl {
+    use core::cell::Cell;
+    use std::io;
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[test]
+    fn validates_before_truncating_and_covers_all_error_and_repair_paths() {
+        let ops = LockedTailRepairOps { read: "read log", truncate: "truncate log" };
+        let n = TYPES_UNIT_TMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "symbiote-babl-runner-load-repair-unit-{}-{n}.jsonl",
+            std::process::id()
+        ));
+        let checked = (|| -> Option<()> {
+            fs::write(&path, b"ok\n").ok()?;
+
+            // Write-only file exercises read error.
+            let mut wo = OpenOptions::new().write(true).open(&path).ok()?;
+            assert!(matches!(
+                load_and_repair_locked_jsonl(&mut wo, "log", ops, &mut |s| Ok(s.to_owned())),
+                Err(RunnerError::Io { operation: "read log", .. })
+            ));
+            drop(wo);
+
+            // Invalid committed UTF-8 fails closed without mutating torn tail.
+            let bad_utf8 = b"\xff\xfe\ntorn";
+            fs::write(&path, bad_utf8).ok()?;
+            let mut f_utf8 = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            assert!(matches!(
+                load_and_repair_locked_jsonl(&mut f_utf8, "log", ops, &mut |s| Ok(s.to_owned())),
+                Err(RunnerError::InvalidConfig { field: "log", .. })
+            ));
+            assert_eq!(fs::read(&path).ok()?, bad_utf8);
+            drop(f_utf8);
+
+            // Decoder error fails closed without mutating torn tail on disk.
+            let bad_decode = b"bad\ntorn";
+            fs::write(&path, bad_decode).ok()?;
+            let mut f_dec = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            assert!(matches!(
+                load_and_repair_locked_jsonl::<String>(&mut f_dec, "log", ops, &mut |_| {
+                    Err(RunnerError::InvalidConfig { field: "log", detail: "bad".to_owned() })
+                }),
+                Err(RunnerError::InvalidConfig { field: "log", .. })
+            ));
+            assert_eq!(fs::read(&path).ok()?, bad_decode);
+            drop(f_dec);
+
+            // Clean file succeeds without sync.
+            fs::write(&path, b"good\n").ok()?;
+            let mut f_clean = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            let syncs = Rc::new(Cell::new(0usize));
+            let syncs_ref = Rc::clone(&syncs);
+            let clean =
+                symbiote_runtime::sync_probe::with_sync(
+                    Rc::new(move |_| {
+                        syncs_ref.set(syncs_ref.get() + 1);
+                        Ok(())
+                    }),
+                    || {
+                        load_and_repair_locked_jsonl(&mut f_clean, "log", ops, &mut |s| {
+                            Ok(s.to_owned())
+                        })
+                    },
+                );
+            assert_eq!(clean, Ok(("good\n".to_owned(), LogTailHealth::Clean)));
+            assert_eq!(syncs.get(), 0);
+            drop(f_clean);
+
+            // Torn tail with failing sync propagates truncate error.
+            fs::write(&path, b"good\ntorn").ok()?;
+            let mut f_fail = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            let sync_fail = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(|_| Err(io::Error::other("sync dead"))),
+                || load_and_repair_locked_jsonl(&mut f_fail, "log", ops, &mut |s| Ok(s.to_owned())),
+            );
+            assert!(matches!(
+                sync_fail,
+                Err(RunnerError::Io { operation: "truncate log", ref detail })
+                    if detail.contains("sync dead")
+            ));
+            drop(f_fail);
+
+            // Torn tail with valid committed prefix truncates and syncs once.
+            fs::write(&path, b"good\ntorn").ok()?;
+            let mut f_ok = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            let syncs_ok = Rc::new(Cell::new(0usize));
+            let syncs_ok_ref = Rc::clone(&syncs_ok);
+            let repaired = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(move |_| {
+                    syncs_ok_ref.set(syncs_ok_ref.get() + 1);
+                    Ok(())
+                }),
+                || load_and_repair_locked_jsonl(&mut f_ok, "log", ops, &mut |s| Ok(s.to_owned())),
+            );
+            assert_eq!(repaired, Ok(("good\n".to_owned(), LogTailHealth::TornTrailingLine)));
+            assert_eq!(syncs_ok.get(), 1);
+            assert_eq!(fs::read(&path).ok()?, b"good\n");
 
             Some(())
         })();

@@ -236,3 +236,13 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       When a second concurrent writer attempts to open or append to the same signal log before the active writer releases the lock
       Then the concurrent writer fails closed with lock contention without mutating committed signals or corrupting causal sequence heads
       And once the active writer releases the exclusive lock a subsequent writer opens and appends monotonically
+
+  Rule: Watch and runner signal log commands recover cleanly from uncommitted torn trailing lines
+
+    @BABL-26
+    Scenario: Watch startup and runner appends truncate uncommitted torn trailing lines under the writer lock while refusing damaged complete lines
+      Given an append-only causal signal log containing committed signals followed by an uncommitted trailing line without a newline, whether truncated mid-line or syntactically complete
+      When watch startup loads the signal log, read-only babl-f inspection reads it, or watch, babl-f, and cross-review commands append new signals
+      Then watch startup and runner appends acquire the exclusive writer lock, truncate and sync the signal log after its last newline, and write subsequent signals cleanly on new lines without clobbering concurrent writers
+      And read-only inspection ignores the uncommitted trailing line without modifying the log while preserving every committed signal
+      And any damaged line that ends with a newline still fails closed and refuses the signal log
