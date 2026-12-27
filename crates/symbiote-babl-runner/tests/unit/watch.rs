@@ -2912,6 +2912,26 @@ mod persist_pass_output_artifact {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    /// A signal must not name an artifact that does not have the output.
+    ///
+    /// Known flaw: `T-BUG-WATCH-TRUSTS-DAMAGED-ARTIFACT`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "a new signal names a damaged artifact")]
+    fn damaged_artifact_is_not_taken_for_the_output() {
+        let dir = fresh_temp_dir("damaged-artifact");
+        let log = dir.join("signals.jsonl");
+        let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+        let first = persist_pass_output_artifact(&log, &ids, b"pass-bytes").expect("an artifact");
+        let path = watch_artifacts_dir(&log).join(first.storage_file_name());
+        fs::write(&path, b"pass").expect("damage");
+        let again = persist_pass_output_artifact(&log, &ids, b"pass-bytes");
+        let bytes = fs::read(&path);
+        drop(fs::remove_dir_all(&dir));
+        // The watch may repair the file or refuse to go on.
+        let is_whole = bytes.is_ok_and(|bytes| bytes == b"pass-bytes");
+        assert!(again.is_err() || is_whole, "a new signal names a damaged artifact");
+    }
 }
 
 mod collect_pass_artifacts_with_tag {
