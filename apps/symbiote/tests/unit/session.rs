@@ -429,6 +429,50 @@ mod app_error {
         }
     }
 
+    use symbiote_babl_runner::RunnerError;
+
+    mod from {
+        use super::*;
+
+        mod symbiote_babl_runner {
+            use super::*;
+
+            mod runner_error {
+                use super::*;
+
+                #[test]
+                fn maps_all_runner_error_variants_to_app_error() {
+                    let invalid = AppError::from(RunnerError::InvalidConfig {
+                        field: "scratch_dir",
+                        detail: "empty".to_owned(),
+                    });
+                    assert!(matches!(
+                        invalid,
+                        AppError::InvalidConfig { field: "scratch_dir", ref detail } if detail == "empty"
+                    ));
+
+                    let io_err = AppError::from(RunnerError::Io {
+                        operation: "read log",
+                        detail: "boom".to_owned(),
+                    });
+                    assert!(matches!(
+                        io_err,
+                        AppError::Io { operation: "read log", ref detail } if detail == "boom"
+                    ));
+
+                    let locked = AppError::from(RunnerError::ScratchDirLocked {
+                        scratch_dir: "/tmp/watch".to_owned(),
+                    });
+                    assert!(matches!(
+                        locked,
+                        AppError::Io { operation: "lock watch scratch directory", ref detail }
+                            if detail.contains("/tmp/watch") && detail.contains("already locked")
+                    ));
+                }
+            }
+        }
+    }
+
     #[test]
     fn cli_exit_code_closed_set_and_event_count_accessors_preserve_invariants() {
         use verin::ClosedSet as _;

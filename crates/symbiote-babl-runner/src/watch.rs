@@ -42,9 +42,15 @@ use symbiote_runtime::{ClockPort, DrainWaitKind, DrainWaitPort, TempIdPort};
 
 use crate::error::RunnerError;
 use crate::types::{
-    LockedAppendOps, LockedAppendResult, OutputFormat, PollIntervalMs, SeedCount,
-    append_locked_file, lock_exclusive_file,
+    ExclusiveFileGuard, LockedAppendOps, LockedAppendResult, OutputFormat, PollIntervalMs,
+    SeedCount, append_locked_file, lock_exclusive_file,
 };
+
+/// Subdirectory name under the system temporary directory holding per-repository `sym watch` scratch roots.
+pub const WATCH_SCRATCH_ROOT_DIR_NAME: &str = "symbiote-watch";
+
+/// Lock file name held exclusively inside a `sym watch` scratch directory for the full run.
+pub const WATCH_SCRATCH_LOCK_FILE_NAME: &str = ".symbiote-watch.lock";
 
 /// Prefix for scratch detached worktree directories created under `scratch_dir`.
 pub const WATCH_WORKTREE_PREFIX: &str = "symbiote-watch-wt-";
@@ -244,6 +250,133 @@ impl CommonGitDir {
             .join(WATCH_SIGNAL_LOG_DIR_NAME)
             .join(WATCH_SIGNAL_LOG_FILE_NAME);
         parse_signal_log_path(default_path.to_string_lossy().into_owned())
+    }
+
+    /// Compute a deterministic, filesystem-safe SHA-256 directory key for this
+    /// common Git directory, canonicalizing on-disk paths when present so main
+    /// checkouts and linked worktrees of the same repository share one key
+    /// while distinct repositories stay isolated.
+    #[must_use]
+    pub fn scratch_dir_key(&self) -> String {
+        let path = Path::new(self.as_str());
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let normalized = canonical.to_string_lossy();
+        symbiote_kernel::sha256_hex(normalized.as_bytes())
+    }
+
+    /// Derive a per-repository default scratch directory under `temp_root/<root_dir>/<key>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunnerError::InvalidConfig`] if the resulting path violates [`WatchScratchDir`] bounds.
+    pub fn default_scratch_dir_under(
+        &self,
+        temp_root: &Path,
+        root_dir: &str,
+    ) -> Result<WatchScratchDir, RunnerError> {
+        let default_path = temp_root.join(root_dir).join(self.scratch_dir_key());
+        parse_watch_scratch_dir(default_path.to_string_lossy().into_owned())
+    }
+
+    /// Derive the per-repository default `sym watch` scratch directory under `temp_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunnerError::InvalidConfig`] if the resulting path violates [`WatchScratchDir`] bounds.
+    pub fn default_watch_scratch_dir(
+        &self,
+        temp_root: &Path,
+    ) -> Result<WatchScratchDir, RunnerError> {
+        self.default_scratch_dir_under(temp_root, WATCH_SCRATCH_ROOT_DIR_NAME)
+    }
+}
+
+/// Map a non-blocking exclusive scratch-lock failure into
+/// [`RunnerError::ScratchDirLocked`] on lock contention (`WouldBlock`) or
+/// [`RunnerError::Io`] on underlying OS locking errors.
+#[must_use]
+pub fn map_watch_scratch_lock_error(scratch_dir: &str, err: fs::TryLockError) -> RunnerError {
+    match err {
+        fs::TryLockError::WouldBlock => {
+            RunnerError::ScratchDirLocked { scratch_dir: scratch_dir.to_owned() }
+        }
+        fs::TryLockError::Error(io_err) => RunnerError::Io {
+            operation: "lock watch scratch directory",
+            detail: io_err.to_string(),
+        },
+    }
+}
+
+/// Exclusively locked `sym watch` scratch directory capability.
+///
+/// Holds an OS exclusive file lock ([`WATCH_SCRATCH_LOCK_FILE_NAME`]) inside
+/// the resolved scratch directory for the full lifetime of a `sym watch` run.
+/// Dropping this capability releases the OS lock automatically (including on
+/// process exit or kill) without unlinking the lock file, avoiding POSIX
+/// unlink-and-recreate lock races. Requiring `&LockedWatchScratchDir` for
+/// startup cleanup prevents unguarded deletion of another watcher's scratch
+/// worktrees.
+#[derive(Debug)]
+pub struct LockedWatchScratchDir {
+    dir: WatchScratchDir,
+    lock: ExclusiveFileGuard,
+}
+
+impl LockedWatchScratchDir {
+    /// Create `dir` if needed and acquire the non-blocking exclusive scratch
+    /// directory lock before any stale-worktree cleanup runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunnerError::Io`] if directory creation, lock-file opening,
+    /// or OS locking fails, or [`RunnerError::ScratchDirLocked`] if another
+    /// active watcher already holds the exclusive lock on `dir`.
+    pub fn acquire(dir: WatchScratchDir) -> Result<Self, RunnerError> {
+        let scratch_path = Path::new(dir.as_str());
+        create_dir_checked(scratch_path, "create watch scratch directory")?;
+        let lock_path = scratch_path.join(WATCH_SCRATCH_LOCK_FILE_NAME);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| RunnerError::Io {
+                operation: "open watch scratch lock",
+                detail: err.to_string(),
+            })?;
+        let lock = ExclusiveFileGuard::try_lock(file)
+            .map_err(|err| map_watch_scratch_lock_error(dir.as_str(), err))?;
+        Ok(Self { dir, lock })
+    }
+
+    /// Return the locked scratch directory path.
+    #[inline]
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        Path::new(self.dir.as_str())
+    }
+
+    /// Remove stale `symbiote-watch-wt-*` and `symbiote-watch-target-*` entries
+    /// inside this exclusively locked scratch directory, returning the count of
+    /// stale worktrees cleaned.
+    #[must_use]
+    pub fn cleanup_stale_worktrees(
+        &self,
+        runner: &mut dyn ProcessRunner,
+        repo_path: &WatchRepoPath,
+        timeout: CliTimeoutSecs,
+    ) -> u32 {
+        cleanup_stale_scratch_worktrees(runner, repo_path, self.path(), timeout)
+    }
+
+    /// Release the exclusive OS lock and return the underlying [`WatchScratchDir`].
+    #[inline]
+    #[must_use]
+    pub fn into_scratch_dir(self) -> WatchScratchDir {
+        let Self { dir, lock } = self;
+        drop(lock);
+        dir
     }
 }
 
@@ -2561,17 +2694,6 @@ pub fn parse_common_git_dir(raw: String) -> Result<CommonGitDir, RunnerError> {
         .map_err(|err| RunnerError::InvalidConfig { field: "signal_log", detail: err.to_string() })
 }
 
-fn resolve_scratch_dir(
-    options: &WatchOptions,
-    temp_id: &dyn TempIdPort,
-) -> Result<WatchScratchDir, RunnerError> {
-    if let Some(dir) = &options.scratch_dir {
-        return Ok(dir.clone());
-    }
-    let default_path = temp_id.temp_dir().join("symbiote-watch");
-    parse_watch_scratch_dir(default_path.to_string_lossy().into_owned())
-}
-
 /// Resolve the durable common Git directory (`git rev-parse --git-common-dir`)
 /// for `repo_path` through an injectable [`ProcessRunner`].
 ///
@@ -2722,15 +2844,10 @@ fn cleanup_stale_scratch_worktrees(
     repo_path: &WatchRepoPath,
     scratch_dir: &Path,
     timeout: CliTimeoutSecs,
-) -> Result<u32, RunnerError> {
-    if !scratch_dir.exists() {
-        create_dir_checked(scratch_dir, "create watch scratch directory")?;
-        return Ok(0);
-    }
-    let entries = fs::read_dir(scratch_dir).map_err(|err| RunnerError::Io {
-        operation: "read watch scratch directory",
-        detail: err.to_string(),
-    })?;
+) -> u32 {
+    let Ok(entries) = fs::read_dir(scratch_dir) else {
+        return 0;
+    };
     let mut stale_worktrees = Vec::new();
     let mut stale_targets = Vec::new();
     for entry in entries.flatten() {
@@ -2767,7 +2884,7 @@ fn cleanup_stale_scratch_worktrees(
             timeout,
         ));
     }
-    Ok(cleaned)
+    cleaned
 }
 
 /// Pin an isolated detached Git worktree and paired Cargo target directory for `commit_oid`.
@@ -3749,14 +3866,23 @@ pub fn execute_watch_dyn_with_cargo(
     let cargo_program = ProgramName::try_new(cargo_bin.to_owned()).map_err(|err| {
         RunnerError::InvalidConfig { field: "watch_command", detail: err.to_string() }
     })?;
-    let scratch_dir = resolve_scratch_dir(options, temp_id)?;
-    let signal_log_path = resolve_signal_log_path(
-        options.signal_log_path.as_ref(),
-        runner,
-        &options.repo_path,
-        options.pass_budget_secs,
-    )?;
-    let scratch_path = Path::new(scratch_dir.as_str());
+    let (scratch_dir, signal_log_path) = match (&options.scratch_dir, &options.signal_log_path) {
+        (Some(scratch), Some(log)) => (scratch.clone(), log.clone()),
+        (scratch_opt, log_opt) => {
+            let common =
+                resolve_common_git_dir(runner, &options.repo_path, options.pass_budget_secs)?;
+            let scratch = match scratch_opt {
+                Some(explicit) => explicit.clone(),
+                None => common.default_watch_scratch_dir(&temp_id.temp_dir())?,
+            };
+            let log = match log_opt {
+                Some(explicit) => explicit.clone(),
+                None => common.default_signal_log_path()?,
+            };
+            (scratch, log)
+        }
+    };
+    let locked_scratch = LockedWatchScratchDir::acquire(scratch_dir)?;
     let log_path = Path::new(signal_log_path.as_str());
 
     let (existing_records, _) = load_signal_log(log_path)?;
@@ -3767,12 +3893,11 @@ pub fn execute_watch_dyn_with_cargo(
         .max()
         .unwrap_or(0);
     let mut commit_states = rehydrate_commit_states(&existing_records);
-    let cleaned_worktrees = cleanup_stale_scratch_worktrees(
+    let cleaned_worktrees = locked_scratch.cleanup_stale_worktrees(
         runner,
         &options.repo_path,
-        scratch_path,
         options.pass_budget_secs,
-    )?;
+    );
     let mut acc = WatchRunAccum::new(cleaned_worktrees);
     let mut build_cache = CommitBuildCache::empty();
 
@@ -3783,7 +3908,7 @@ pub fn execute_watch_dyn_with_cargo(
         temp_id,
         drain_wait,
         &cargo_program,
-        scratch_path,
+        locked_scratch.path(),
         log_path,
         &mut commit_states,
         &mut last_seq,
@@ -3797,6 +3922,7 @@ pub fn execute_watch_dyn_with_cargo(
         options.pass_budget_secs,
     ));
     let stop_reason = loop_result?;
+    let scratch_dir = locked_scratch.into_scratch_dir();
 
     Ok(acc.into_report(options, scratch_dir, signal_log_path, stop_reason))
 }

@@ -25,21 +25,22 @@ use symbiote_runtime::{
 
 use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
 use symbiote_babl_runner::backtest::{
-    BACKTEST_TARGET_PREFIX, BablFBacktestOptions, BacktestPrograms, BacktestRuntimeBins,
-    BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
-    admit_and_encode_backtest_event, autofix_command_spec, build_backtest_event_from_summary,
-    build_maintenance_footprint, clamp_finding_count, count_detector_findings,
-    default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_prefix,
-    detector_command_spec, evaluate_commit_in_detached_worktree,
-    execute_babl_f_backtest_with_ports, execute_babl_f_backtest_with_programs,
-    execute_draft_branch_burndown, extract_catch_witness, measure_candidate_spec_footprint,
-    parse_autofix_tool_kind_arg, parse_backtest_repo_path, parse_backtest_rule_id,
-    parse_backtest_summary, parse_backtest_working_dir, parse_burndown_mode_arg,
-    parse_candidate_detector_kind_arg, parse_porcelain_changed_files, prepare_isolated_target_dir,
+    BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_TARGET_PREFIX, BablFBacktestOptions, BacktestPrograms,
+    BacktestRuntimeBins, BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS,
+    DraftBranchName, admit_and_encode_backtest_event, autofix_command_spec,
+    build_backtest_event_from_summary, build_maintenance_footprint, clamp_finding_count,
+    count_detector_findings, default_autofix_tool_for, derive_burndown_task_id,
+    derive_default_rule_id_with_prefix, detector_command_spec,
+    evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
+    execute_babl_f_backtest_with_programs, execute_draft_branch_burndown, extract_catch_witness,
+    measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
+    parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
+    parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
+    prepare_isolated_target_dir,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
-use symbiote_babl_runner::watch::{WatchRepoPath, WatchScratchDir};
+use symbiote_babl_runner::watch::{CommonGitDir, WatchRepoPath, WatchScratchDir};
 
 const FIX_OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PARENT_OID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -674,7 +675,8 @@ fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<
     opts.scratch_dir = None;
     let mut runner = ScriptedRunner::new(vec![
         ScriptedRunner::ok_out(PARENT_OID),
-        ScriptedRunner::ok_out(""), // pre worktree add
+        ScriptedRunner::ok_out(".git\n"), // common git dir for default scratch isolation
+        ScriptedRunner::ok_out(""),       // pre worktree add
         ScriptedRunner::env_out(1, "", "error: unwrap_used found"),
         ScriptedRunner::ok_out(""), // pre worktree remove
         ScriptedRunner::ok_out(""), // pre worktree prune
@@ -688,6 +690,12 @@ fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<
     assert_eq!(out.verdict, BacktestVerdict::CleanCatch);
     assert_eq!(out.cleaned_worktrees, 2);
     assert_eq!(out.burndown.gate_status, BurndownGateStatus::Disabled);
+    let expected_common = CommonGitDir::try_new(dir.join(".git").to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())?;
+    let expected_sc = expected_common
+        .default_scratch_dir_under(&dir, BACKTEST_SCRATCH_ROOT_DIR_NAME)
+        .map_err(|e| e.to_string())?;
+    assert!(std::path::Path::new(expected_sc.as_str()).is_dir());
 
     // 2. Ratified QueuePlanTask (default plan_file and explicit plan_file)
     let log_path = dir.join("ratified.jsonl");
@@ -1133,6 +1141,510 @@ fn execute_backtest_resolves_default_signal_log_and_fails_closed() -> Result<(),
         .map_err(|e| e.to_string())?;
     assert!(std::path::Path::new(out.signal_log.as_str()).starts_with(&common_git));
 
+    // Both signal_log and scratch_dir omitted -> single --git-common-dir call shared by both.
+    let mut both_none = opts;
+    both_none.scratch_dir = None;
+    let mut r_both = ScriptedRunner::new(vec![
+        ScriptedRunner::ok_out(&format!("{}\n", common_git.display())),
+        ScriptedRunner::ok_out(PARENT_OID),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(1, "caught", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::env_out(0, "", ""),
+        ScriptedRunner::ok_out(""),
+        ScriptedRunner::ok_out(""),
+    ]);
+    let out_both = execute_babl_f_backtest_with_ports(&both_none, &mut r_both, &clock, &temp_id)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(out_both.verdict, BacktestVerdict::CleanCatch);
+
+    // Default signal_log error on oversized common_git_dir and invalid temp_dir for default scratch_dir.
+    let bad_temp = ManualTempIdPort::new(PathBuf::from("bad\ntemp"), NonZeroU32::MIN);
+    let mut r_bad_temp = ScriptedRunner::new(vec![
+        ScriptedRunner::ok_out(&format!("{}\n", common_git.display())),
+        ScriptedRunner::ok_out(PARENT_OID),
+    ]);
+    assert!(
+        execute_babl_f_backtest_with_ports(&both_none, &mut r_bad_temp, &clock, &bad_temp).is_err()
+    );
+
+    let mut scratch_none_only = base_opts(&dir)?;
+    scratch_none_only.scratch_dir = None;
+    let mut r_sc_fail = ScriptedRunner::new(vec![
+        ScriptedRunner::ok_out(PARENT_OID),
+        ScriptedRunner::err_out(128, "", "not git"),
+    ]);
+    assert!(
+        execute_babl_f_backtest_with_ports(&scratch_none_only, &mut r_sc_fail, &clock, &temp_id)
+            .is_err()
+    );
+    let mut r_sc_bad_temp = ScriptedRunner::new(vec![
+        ScriptedRunner::ok_out(PARENT_OID),
+        ScriptedRunner::ok_out(".git\n"),
+    ]);
+    assert!(
+        execute_babl_f_backtest_with_ports(
+            &scratch_none_only,
+            &mut r_sc_bad_temp,
+            &clock,
+            &bad_temp
+        )
+        .is_err()
+    );
+    let mut long_repo = base_opts(&dir)?;
+    long_repo.signal_log = None;
+    long_repo.repo_path = WatchRepoPath::try_new("r".repeat(4080)).map_err(|e| e.to_string())?;
+    let mut r_long = ScriptedRunner::new(vec![ScriptedRunner::ok_out(&"g".repeat(12))]);
+    assert!(execute_babl_f_backtest_with_ports(&long_repo, &mut r_long, &clock, &temp_id).is_err());
+
     drop(fs::remove_dir_all(&dir));
     Ok(())
+}
+
+mod execute_babl_f_backtest_with_programs {
+    use super::*;
+
+    #[test]
+    fn covers_program_validation_repo_isolated_scratch_burndown_and_errors() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(31).ok_or("nz")?);
+
+        let opts = base_opts(&dir)?;
+        let mut r_idle = ScriptedRunner::new(Vec::new());
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &opts,
+                &mut r_idle,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins { cargo: "", ..BacktestRuntimeBins::DEFAULT }
+            )
+            .is_err()
+        );
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &opts,
+                &mut r_idle,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins { rule_prefix: "bad\nprefix", ..BacktestRuntimeBins::DEFAULT }
+            )
+            .is_err()
+        );
+
+        // Two distinct repositories without --scratch-dir create distinct per-repo backtest scratch dirs.
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        fs::create_dir_all(repo_a.join(".git")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(repo_b.join(".git")).map_err(|e| e.to_string())?;
+        for (idx, repo_path) in [&repo_a, &repo_b].into_iter().enumerate() {
+            let mut o = base_opts(&dir)?;
+            o.repo_path = WatchRepoPath::try_new(repo_path.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?;
+            o.scratch_dir = None;
+            o.signal_log = if idx == 0 { None } else { o.signal_log };
+            let mut steps = Vec::new();
+            if idx == 0 {
+                steps.push(ScriptedRunner::ok_out(".git\n"));
+                steps.push(ScriptedRunner::ok_out(PARENT_OID));
+            } else {
+                steps.push(ScriptedRunner::ok_out(PARENT_OID));
+                steps.push(ScriptedRunner::ok_out(".git\n"));
+            }
+            steps.extend([
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::env_out(1, "", "caught"),
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::env_out(0, "ok", ""),
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::ok_out(""),
+            ]);
+            let mut r = ScriptedRunner::new(steps);
+            let out = execute_babl_f_backtest_with_programs(
+                &o,
+                &mut r,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT,
+            )
+            .map_err(|e| e.to_string())?;
+            assert_eq!(out.verdict, BacktestVerdict::CleanCatch);
+            assert_eq!(out.cleaned_worktrees, 2);
+        }
+        let key_a = CommonGitDir::try_new(repo_a.join(".git").to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?
+            .scratch_dir_key();
+        let key_b = CommonGitDir::try_new(repo_b.join(".git").to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?
+            .scratch_dir_key();
+        assert_ne!(key_a, key_b);
+        assert!(dir.join(BACKTEST_SCRATCH_ROOT_DIR_NAME).join(&key_a).is_dir());
+        assert!(dir.join(BACKTEST_SCRATCH_ROOT_DIR_NAME).join(&key_b).is_dir());
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn covers_burndown_modes_and_burndown_error_paths() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-burndown");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(33).ok_or("nz")?);
+
+        // Ratified QueuePlanTask and DraftBranch plus error propagation paths.
+        let rat_log = dir.join("rat.jsonl");
+        write_ratified_log(&rat_log, "rule:unwrap")?;
+        let mut q_opts = base_opts(&dir)?;
+        q_opts.signal_log = Some(
+            SignalLogPath::try_new(rat_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        q_opts.rule_id =
+            Some(RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?);
+        q_opts.burndown_mode = BurndownMode::QueuePlanTask;
+        let mut qr = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out("queued"),
+        ]);
+        let q_out = execute_babl_f_backtest_with_programs(
+            &q_opts,
+            &mut qr,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(q_out.burndown.gate_status, BurndownGateStatus::Permitted);
+
+        let mut d_opts = q_opts.clone();
+        d_opts.burndown_mode = BurndownMode::DraftBranch;
+        d_opts.draft_branch =
+            Some(DraftBranchName::try_new("draft/ok".to_owned()).map_err(|e| e.to_string())?);
+        let mut dr = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "fixed", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ]);
+        let d_out = execute_babl_f_backtest_with_programs(
+            &d_opts,
+            &mut dr,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(d_out.cleaned_worktrees, 3);
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn covers_burndown_error_paths() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-burndown-err");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(36).ok_or("nz")?);
+        let rat_log = dir.join("rat.jsonl");
+        write_ratified_log(&rat_log, "rule:unwrap")?;
+        let mut q_opts = base_opts(&dir)?;
+        q_opts.signal_log = Some(
+            SignalLogPath::try_new(rat_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        q_opts.rule_id =
+            Some(RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?);
+        q_opts.burndown_mode = BurndownMode::QueuePlanTask;
+        let mut d_opts = q_opts.clone();
+        d_opts.burndown_mode = BurndownMode::DraftBranch;
+        d_opts.draft_branch =
+            Some(DraftBranchName::try_new("draft/ok".to_owned()).map_err(|e| e.to_string())?);
+
+        let mut queue_fail_runner = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::err_out(1, "", "qfail"),
+        ]);
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &q_opts,
+                &mut queue_fail_runner,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+
+        let mut draft_fail_runner = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::err_out(128, "", "dfail"),
+        ]);
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &d_opts,
+                &mut draft_fail_runner,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn covers_discovery_setup_and_persistence_error_paths() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-errors");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(34).ok_or("nz")?);
+        let opts = base_opts(&dir)?;
+        let mut r_idle = ScriptedRunner::new(Vec::new());
+
+        let mut none_log = base_opts(&dir)?;
+        none_log.signal_log = None;
+        let mut r_no_git = ScriptedRunner::new(vec![ScriptedRunner::err_out(128, "", "no git")]);
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &none_log,
+                &mut r_no_git,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+        let mut long_log = none_log;
+        long_log.repo_path = WatchRepoPath::try_new("r".repeat(4080)).map_err(|e| e.to_string())?;
+        let mut r_long_common = ScriptedRunner::new(vec![ScriptedRunner::ok_out(&"g".repeat(12))]);
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &long_log,
+                &mut r_long_common,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+
+        let mut dir_log = base_opts(&dir)?;
+        dir_log.signal_log = Some(
+            SignalLogPath::try_new(dir.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &dir_log,
+                &mut r_idle,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+
+        let mut unrat = base_opts(&dir)?;
+        unrat.burndown_mode = BurndownMode::QueuePlanTask;
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &unrat,
+                &mut r_idle,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+
+        let mut r_bad_parent = ScriptedRunner::new(vec![ScriptedRunner::err_out(128, "", "bad")]);
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &opts,
+                &mut r_bad_parent,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn covers_scratch_target_and_eval_error_paths() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-setup-err");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(37).ok_or("nz")?);
+        let opts = base_opts(&dir)?;
+
+        let blocker = dir.join("blk");
+        fs::write(&blocker, "x").map_err(|e| e.to_string())?;
+        let mut bad_sc = base_opts(&dir)?;
+        bad_sc.scratch_dir = Some(
+            WatchScratchDir::try_new(blocker.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        let mut r_sc = ScriptedRunner::new(vec![ScriptedRunner::ok_out(PARENT_OID)]);
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &bad_sc,
+                &mut r_sc,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+
+        let t_sc = dir.join("t-sc");
+        fs::create_dir_all(&t_sc).map_err(|e| e.to_string())?;
+        let tid_t = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(32).ok_or("nz")?);
+        fs::write(t_sc.join(format!("{BACKTEST_TARGET_PREFIX}{}-32-1", &FIX_OID[..12])), "blk")
+            .map_err(|e| e.to_string())?;
+        let mut t_opts = base_opts(&dir)?;
+        t_opts.scratch_dir = Some(
+            WatchScratchDir::try_new(t_sc.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        let mut r_t = ScriptedRunner::new(vec![ScriptedRunner::ok_out(PARENT_OID)]);
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &t_opts,
+                &mut r_t,
+                &clock,
+                &tid_t,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+
+        let mut r_eval_err = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::err_out(128, "", "wt"),
+        ]);
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &opts,
+                &mut r_eval_err,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn covers_admit_overflow_and_append_error_paths() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-append");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(35).ok_or("nz")?);
+        let blocker = dir.join("blk");
+        fs::write(&blocker, "x").map_err(|e| e.to_string())?;
+
+        let ov_log = dir.join("ov.jsonl");
+        write_overflow_log(&ov_log)?;
+        let mut ov_o = base_opts(&dir)?;
+        ov_o.signal_log = Some(
+            SignalLogPath::try_new(ov_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        let mut r_ov = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "h", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ]);
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &ov_o,
+                &mut r_ov,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+
+        let mut unw_o = base_opts(&dir)?;
+        unw_o.signal_log = Some(
+            SignalLogPath::try_new(blocker.join("s.jsonl").to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        let mut r_unw = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "h", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ]);
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &unw_o,
+                &mut r_unw,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
 }

@@ -321,6 +321,15 @@ pub fn append_locked_file(
 pub struct ExclusiveFileGuard(File);
 
 impl ExclusiveFileGuard {
+    /// Acquire a non-blocking exclusive OS file lock on `file`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::fs::TryLockError`] on lock contention or OS locking failure.
+    pub fn try_lock(file: File) -> Result<Self, std::fs::TryLockError> {
+        file.try_lock().map(|()| Self(file))
+    }
+
     /// Borrow the underlying locked [`File`].
     #[inline]
     #[must_use]

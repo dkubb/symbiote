@@ -26,21 +26,22 @@ use symbiote_runtime::{
 
 use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
 use symbiote_babl_runner::backtest::{
-    BACKTEST_TARGET_PREFIX, BablFBacktestOptions, BacktestPrograms, BacktestRuntimeBins,
-    BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
-    admit_and_encode_backtest_event, autofix_command_spec, build_backtest_event_from_summary,
-    build_maintenance_footprint, clamp_finding_count, count_detector_findings,
-    default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_prefix,
-    detector_command_spec, evaluate_commit_in_detached_worktree,
-    execute_babl_f_backtest_with_ports, execute_babl_f_backtest_with_programs,
-    execute_draft_branch_burndown, extract_catch_witness, measure_candidate_spec_footprint,
-    parse_autofix_tool_kind_arg, parse_backtest_repo_path, parse_backtest_rule_id,
-    parse_backtest_summary, parse_backtest_working_dir, parse_burndown_mode_arg,
-    parse_candidate_detector_kind_arg, parse_porcelain_changed_files, prepare_isolated_target_dir,
+    BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_TARGET_PREFIX, BablFBacktestOptions, BacktestPrograms,
+    BacktestRuntimeBins, BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS,
+    DraftBranchName, admit_and_encode_backtest_event, autofix_command_spec,
+    build_backtest_event_from_summary, build_maintenance_footprint, clamp_finding_count,
+    count_detector_findings, default_autofix_tool_for, derive_burndown_task_id,
+    derive_default_rule_id_with_prefix, detector_command_spec,
+    evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
+    execute_babl_f_backtest_with_programs, execute_draft_branch_burndown, extract_catch_witness,
+    measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
+    parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
+    parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
+    prepare_isolated_target_dir,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
-use symbiote_babl_runner::watch::{WatchRepoPath, WatchScratchDir};
+use symbiote_babl_runner::watch::{CommonGitDir, WatchRepoPath, WatchScratchDir};
 
 const FIX_OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PARENT_OID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -487,7 +488,7 @@ proptest! {
                     detector_kind: CandidateDetectorKind::ClippyConfig,
                     rule_id: None,
                     repo_path: repo.clone(),
-                    scratch_dir: if use_custom_scratch { Some(scratch_w.clone()) } else { None },
+                    scratch_dir: Some(scratch_w.clone()),
                     signal_log: Some(sig_path),
                     timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
                     stratum: WorkStratum::L2,
@@ -501,8 +502,15 @@ proptest! {
                 };
                 let pre_code = u8::from(pre_caught);
                 let post_code = u8::from(post_fp_flag);
-                let mut runner = PropRunner::new(vec![
-                    PropRunner::ok(PARENT_OID),
+                let mut primary_opts = opts.clone();
+                if !use_custom_scratch {
+                    primary_opts.scratch_dir = None;
+                }
+                let mut primary_steps = vec![PropRunner::ok(PARENT_OID)];
+                if !use_custom_scratch {
+                    primary_steps.push(PropRunner::ok(".git\n"));
+                }
+                primary_steps.extend([
                     PropRunner::ok(""),
                     PropRunner::env(pre_code, "", if pre_caught { "caught" } else { "" }),
                     PropRunner::ok(""),
@@ -512,7 +520,8 @@ proptest! {
                     PropRunner::ok(""),
                     PropRunner::ok(""),
                 ]);
-                let out = execute_babl_f_backtest_with_ports(&opts, &mut runner, &clock, &temp_id);
+                let mut runner = PropRunner::new(primary_steps);
+                let out = execute_babl_f_backtest_with_ports(&primary_opts, &mut runner, &clock, &temp_id);
                 prop_assert!(out.is_ok());
                 if let Ok(res) = out {
                     let expected_v = if !pre_caught {
@@ -641,6 +650,7 @@ proptest! {
                 // Error paths: default signal_log discovery fail/ok, directory signal_log, corrupt log, unratified burn-down, bad parent OID, blocker scratch_dir, wt add fail, env err, env None, post fail
                 let mut def_log = opts.clone();
                 def_log.signal_log = None;
+                def_log.scratch_dir = if use_custom_scratch { Some(scratch_w.clone()) } else { None };
                 let mut r_def_fail = PropRunner::new(vec![PropRunner::fail(128, "", "not git")]);
                 prop_assert!(execute_babl_f_backtest_with_ports(&def_log, &mut r_def_fail, &clock, &temp_id).is_err());
                 let mut r_def_ok = PropRunner::new(vec![
@@ -656,6 +666,37 @@ proptest! {
                     PropRunner::ok(""),
                 ]);
                 prop_assert!(execute_babl_f_backtest_with_ports(&def_log, &mut r_def_ok, &clock, &temp_id).is_ok());
+
+                // Default scratch_dir errors (both with and without pre-resolved common_git_dir) and oversized common dir for default signal_log
+                let bad_temp = ManualTempIdPort::new(PathBuf::from("bad\ntemp"), nz);
+                let mut both_none = opts.clone();
+                both_none.signal_log = None;
+                both_none.scratch_dir = None;
+                let mut r_bt1 = PropRunner::new(vec![
+                    PropRunner::ok(&format!("{}\n", dir.join("common-git").display())),
+                    PropRunner::ok(PARENT_OID),
+                ]);
+                prop_assert!(execute_babl_f_backtest_with_ports(&both_none, &mut r_bt1, &clock, &bad_temp).is_err());
+
+                let mut sc_none_only = opts.clone();
+                sc_none_only.scratch_dir = None;
+                let mut r_sc_nf = PropRunner::new(vec![
+                    PropRunner::ok(PARENT_OID),
+                    PropRunner::fail(128, "", "no git"),
+                ]);
+                prop_assert!(execute_babl_f_backtest_with_ports(&sc_none_only, &mut r_sc_nf, &clock, &temp_id).is_err());
+                let mut r_sc_bt = PropRunner::new(vec![
+                    PropRunner::ok(PARENT_OID),
+                    PropRunner::ok(".git\n"),
+                ]);
+                prop_assert!(execute_babl_f_backtest_with_ports(&sc_none_only, &mut r_sc_bt, &clock, &bad_temp).is_err());
+                if let Ok(long_r) = WatchRepoPath::try_new("r".repeat(4080)) {
+                    let mut lo = opts.clone();
+                    lo.signal_log = None;
+                    lo.repo_path = long_r;
+                    let mut r_lo = PropRunner::new(vec![PropRunner::ok(&"g".repeat(12))]);
+                    prop_assert!(execute_babl_f_backtest_with_ports(&lo, &mut r_lo, &clock, &temp_id).is_err());
+                }
 
                 let mut dir_log = opts.clone();
                 if let Ok(dp) = SignalLogPath::try_new(dir.to_string_lossy().into_owned()) {
@@ -854,5 +895,420 @@ proptest! {
         }
 
         drop(fs::remove_dir_all(&dir));
+    }
+}
+
+mod execute_babl_f_backtest_with_programs {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn covers_programs_repo_isolated_scratch_burndown_and_errors(
+            explicit_scratch in any::<bool>(),
+            explicit_log in any::<bool>(),
+        ) {
+            let dir = fresh_prop_dir("rti-exec-prog");
+            let clock = ManualClock::new();
+            let Some(nz) = NonZeroU32::new(41) else {
+                prop_assert!(false);
+                return Ok(());
+            };
+            let temp_id = ManualTempIdPort::new(dir.clone(), nz);
+            let repo_dir = dir.join("repo");
+            drop(fs::create_dir_all(repo_dir.join(".git")));
+
+            if let (Ok(fix_commit), Ok(candidate), Ok(repo_path), Ok(sig_path), Ok(sc_w)) = (
+                GitOid::try_new(FIX_OID),
+                CandidateSpec::try_new("clippy::unwrap_used".to_owned()),
+                WatchRepoPath::try_new(repo_dir.to_string_lossy().into_owned()),
+                SignalLogPath::try_new(dir.join("sig.jsonl").to_string_lossy().into_owned()),
+                WatchScratchDir::try_new(dir.join("sc").to_string_lossy().into_owned()),
+            ) {
+                let base = BablFBacktestOptions {
+                    fix_commit,
+                    candidate,
+                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                    rule_id: None,
+                    repo_path,
+                    scratch_dir: Some(sc_w.clone()),
+                    signal_log: Some(sig_path),
+                    timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                    stratum: WorkStratum::L2,
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    burndown_mode: BurndownMode::Disabled,
+                    plan_file: None,
+                    draft_branch: None,
+                    autofix_tool: None,
+                    format: OutputFormat::Json,
+                };
+
+                // Invalid bins and rule prefix
+                let mut r_idle = PropRunner::new(Vec::new());
+                let bad_cargo = BacktestRuntimeBins { cargo: "", ..BacktestRuntimeBins::DEFAULT };
+                let bad_prefix = BacktestRuntimeBins { rule_prefix: "bad\nprefix", ..BacktestRuntimeBins::DEFAULT };
+                prop_assert!(
+                    execute_babl_f_backtest_with_programs(
+                        &base,
+                        &mut r_idle,
+                        &clock,
+                        &temp_id,
+                        bad_cargo,
+                    )
+                    .is_err()
+                );
+                prop_assert!(
+                    execute_babl_f_backtest_with_programs(
+                        &base,
+                        &mut r_idle,
+                        &clock,
+                        &temp_id,
+                        bad_prefix,
+                    )
+                    .is_err()
+                );
+
+                // All 4 combinations of explicit_scratch x explicit_log
+                let mut combo = base.clone();
+                if !explicit_scratch {
+                    combo.scratch_dir = None;
+                }
+                if !explicit_log {
+                    combo.signal_log = None;
+                }
+                let mut steps = Vec::new();
+                if explicit_log {
+                    steps.push(PropRunner::ok(PARENT_OID));
+                    if !explicit_scratch {
+                        steps.push(PropRunner::ok(".git\n"));
+                    }
+                } else {
+                    steps.push(PropRunner::ok(".git\n"));
+                    steps.push(PropRunner::ok(PARENT_OID));
+                }
+                steps.extend([
+                    PropRunner::ok(""),
+                    PropRunner::env(1, "", "caught"),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                    PropRunner::env(0, "ok", ""),
+                    PropRunner::ok(""),
+                    PropRunner::ok(""),
+                ]);
+                let mut r_combo = PropRunner::new(steps);
+                let out = execute_babl_f_backtest_with_programs(
+                    &combo,
+                    &mut r_combo,
+                    &clock,
+                    &temp_id,
+                    BacktestRuntimeBins::DEFAULT,
+                );
+                prop_assert!(out.is_ok());
+                if !explicit_scratch
+                    && let Ok(common) = CommonGitDir::try_new(
+                        repo_dir.join(".git").to_string_lossy().into_owned(),
+                    )
+                {
+                    prop_assert!(
+                        dir.join(BACKTEST_SCRATCH_ROOT_DIR_NAME)
+                            .join(common.scratch_dir_key())
+                            .is_dir()
+                    );
+                }
+
+                // Ratified QueuePlanTask and DraftBranch + error branches
+                let rat_file = dir.join("rat.jsonl");
+                let _ = seed_ratified_file(&rat_file, "rule:unwrap");
+                if let (Ok(rat_sig), Ok(rat_rule), Ok(safe_br)) = (
+                    SignalLogPath::try_new(rat_file.to_string_lossy().into_owned()),
+                    RuleId::try_new("rule:unwrap".to_owned()),
+                    DraftBranchName::try_new("draft/p".to_owned()),
+                ) {
+                    let mut q_opts = base.clone();
+                    q_opts.signal_log = Some(rat_sig.clone());
+                    q_opts.rule_id = Some(rat_rule.clone());
+                    q_opts.burndown_mode = BurndownMode::QueuePlanTask;
+                    let mut qr = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "h", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok("ok"),
+                    ]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &q_opts,
+                            &mut qr,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_ok()
+                    );
+                    let mut qf = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "h", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::fail(1, "", "qfail"),
+                    ]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &q_opts,
+                            &mut qf,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+
+                    let mut d_opts = base.clone();
+                    d_opts.signal_log = Some(rat_sig);
+                    d_opts.rule_id = Some(rat_rule);
+                    d_opts.burndown_mode = BurndownMode::DraftBranch;
+                    d_opts.draft_branch = Some(safe_br);
+                    let mut dr = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "h", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                    ]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &d_opts,
+                            &mut dr,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_ok()
+                    );
+                    let mut df = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "h", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::fail(128, "", "dfail"),
+                    ]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &d_opts,
+                            &mut df,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                }
+
+                // Error paths: default signal_log fail, oversized common dir, dir log, unratified burndown, parent fail, scratch fail, target blocker, eval fail, overflow admit, unwritable log
+                let mut nl = base.clone();
+                nl.signal_log = None;
+                let mut r_nf = PropRunner::new(vec![PropRunner::fail(128, "", "no git")]);
+                prop_assert!(
+                    execute_babl_f_backtest_with_programs(
+                        &nl,
+                        &mut r_nf,
+                        &clock,
+                        &temp_id,
+                        BacktestRuntimeBins::DEFAULT
+                    )
+                    .is_err()
+                );
+                if let Ok(lr) = WatchRepoPath::try_new("r".repeat(4080)) {
+                    let mut lo = nl;
+                    lo.repo_path = lr;
+                    let mut r_ll = PropRunner::new(vec![PropRunner::ok(&"g".repeat(12))]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &lo,
+                            &mut r_ll,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                }
+                if let Ok(dp) = SignalLogPath::try_new(dir.to_string_lossy().into_owned()) {
+                    let mut dl = base.clone();
+                    dl.signal_log = Some(dp);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &dl,
+                            &mut r_idle,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                }
+                let mut unrat = base.clone();
+                unrat.burndown_mode = BurndownMode::QueuePlanTask;
+                prop_assert!(
+                    execute_babl_f_backtest_with_programs(
+                        &unrat,
+                        &mut r_idle,
+                        &clock,
+                        &temp_id,
+                        BacktestRuntimeBins::DEFAULT
+                    )
+                    .is_err()
+                );
+                let mut r_pf = PropRunner::new(vec![PropRunner::fail(128, "", "pf")]);
+                prop_assert!(
+                    execute_babl_f_backtest_with_programs(
+                        &base,
+                        &mut r_pf,
+                        &clock,
+                        &temp_id,
+                        BacktestRuntimeBins::DEFAULT
+                    )
+                    .is_err()
+                );
+                let blk = dir.join("blk");
+                drop(fs::write(&blk, "x"));
+                if let Ok(bw) = WatchScratchDir::try_new(blk.to_string_lossy().into_owned()) {
+                    let mut bo = base.clone();
+                    bo.scratch_dir = Some(bw);
+                    let mut r_b = PropRunner::new(vec![PropRunner::ok(PARENT_OID)]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &bo,
+                            &mut r_b,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                }
+                let tsc = dir.join("tsc");
+                drop(fs::create_dir_all(&tsc));
+                if let (Some(nz42), Ok(tsw)) = (
+                    NonZeroU32::new(42),
+                    WatchScratchDir::try_new(tsc.to_string_lossy().into_owned()),
+                ) {
+                    let tid42 = ManualTempIdPort::new(dir.clone(), nz42);
+                    drop(fs::write(
+                        tsc.join(format!("{BACKTEST_TARGET_PREFIX}{}-42-1", &FIX_OID[..12])),
+                        "blk",
+                    ));
+                    let mut to = base.clone();
+                    to.scratch_dir = Some(tsw);
+                    let mut r_t = PropRunner::new(vec![PropRunner::ok(PARENT_OID)]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &to,
+                            &mut r_t,
+                            &clock,
+                            &tid42,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                }
+                let mut r_evf = PropRunner::new(vec![
+                    PropRunner::ok(PARENT_OID),
+                    PropRunner::fail(128, "", "wt"),
+                ]);
+                prop_assert!(
+                    execute_babl_f_backtest_with_programs(
+                        &base,
+                        &mut r_evf,
+                        &clock,
+                        &temp_id,
+                        BacktestRuntimeBins::DEFAULT
+                    )
+                    .is_err()
+                );
+                let ov_p = dir.join("ov.jsonl");
+                let _ = seed_overflow_file(&ov_p);
+                if let Ok(ov_s) = SignalLogPath::try_new(ov_p.to_string_lossy().into_owned()) {
+                    let mut ovo = base.clone();
+                    ovo.signal_log = Some(ov_s);
+                    let mut r_ov = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "h", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                    ]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &ovo,
+                            &mut r_ov,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                }
+                if let Ok(us) =
+                    SignalLogPath::try_new(blk.join("u.jsonl").to_string_lossy().into_owned())
+                {
+                    let mut uo = base;
+                    uo.signal_log = Some(us);
+                    let mut r_u = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "h", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                    ]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &uo,
+                            &mut r_u,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
     }
 }

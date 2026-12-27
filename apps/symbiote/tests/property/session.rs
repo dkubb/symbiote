@@ -108,6 +108,60 @@ mod app_error {
             }
         }
     }
+
+    mod from {
+        use super::*;
+
+        mod symbiote_babl_runner {
+            use super::*;
+
+            mod runner_error {
+                use ::symbiote_babl_runner::RunnerError;
+
+                use super::*;
+
+                proptest! {
+                    #[test]
+                    fn maps_all_runner_error_variants(
+                        detail in "[a-z0-9 _-]{1,24}",
+                        scratch_dir in "/tmp/[a-z0-9_-]{1,16}",
+                    ) {
+                        let invalid = AppError::from(RunnerError::InvalidConfig {
+                            field: "watch",
+                            detail: detail.clone(),
+                        });
+                        let invalid_ok = matches!(
+                            invalid,
+                            AppError::InvalidConfig { field: "watch", ref detail } if !detail.is_empty()
+                        );
+                        prop_assert!(invalid_ok);
+
+                        let io_err = AppError::from(RunnerError::Io {
+                            operation: "watch io",
+                            detail: detail.clone(),
+                        });
+                        let io_ok = matches!(
+                            io_err,
+                            AppError::Io { operation: "watch io", ref detail } if !detail.is_empty()
+                        );
+                        prop_assert!(io_ok);
+
+                        let locked = AppError::from(
+                            RunnerError::ScratchDirLocked {
+                                scratch_dir: scratch_dir.clone(),
+                            },
+                        );
+                        let locked_ok = matches!(
+                            locked,
+                            AppError::Io { operation: "lock watch scratch directory", ref detail }
+                                if detail.contains(&scratch_dir) && detail.contains("already locked")
+                        );
+                        prop_assert!(locked_ok);
+                    }
+                }
+            }
+        }
+    }
 }
 
 mod event_count {

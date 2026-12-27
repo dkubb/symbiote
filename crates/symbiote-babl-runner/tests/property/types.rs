@@ -456,3 +456,61 @@ mod append_locked_file {
         }
     }
 }
+
+mod exclusive_file_guard {
+    use symbiote_babl_runner::ExclusiveFileGuard;
+
+    use super::*;
+
+    mod try_lock {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn rejects_contending_open_until_guard_drops(tag in "[a-z0-9]{1,8}") {
+                let n = TYPES_PROP_TMP.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "symbiote-babl-runner-try-lock-prop-{}-{tag}-{n}.lock",
+                    std::process::id()
+                ));
+                if let Ok(first) = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path)
+                    && let Ok(guard) = ExclusiveFileGuard::try_lock(first)
+                {
+                    if let Ok(second) = OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&path)
+                    {
+                        let would_block = matches!(
+                            ExclusiveFileGuard::try_lock(second),
+                            Err(fs::TryLockError::WouldBlock)
+                        );
+                        prop_assert!(would_block);
+                    }
+                    drop(guard);
+                    if let Ok(third) = OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&path)
+                    {
+                        let reacquired = ExclusiveFileGuard::try_lock(third);
+                        prop_assert!(reacquired.is_ok());
+                        drop(reacquired);
+                    }
+                }
+                drop(fs::remove_file(&path));
+            }
+        }
+    }
+}
