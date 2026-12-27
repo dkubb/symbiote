@@ -61,7 +61,9 @@ pub use crate::telemetry::{
     persist_soft_limit_crossings_with_store, sanitize_signal_summary, write_soft_limit_warnings,
 };
 pub use crate::types::{
-    ExclusiveFileGuard, OutputFormat, PlanPath, PollIntervalMs, SeedCount, lock_exclusive_file,
+    ExclusiveFileGuard, LockedAppendOps, LockedAppendOutcome, LockedAppendResult,
+    LockedAppendSettlement, OutputFormat, PlanPath, PollIntervalMs, SeedCount, append_locked_file,
+    append_locked_file_with_io, lock_exclusive_file, write_locked_bytes,
 };
 pub use crate::watch::{
     CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS, DEFAULT_WATCH_DST_SEEDS,

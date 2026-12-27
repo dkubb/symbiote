@@ -1277,3 +1277,110 @@ mod execute_babl_f_propose_with_store {
         }
     }
 }
+
+mod append_line_durably {
+    use core::cell::Cell;
+    use std::io;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use super::*;
+    use symbiote_babl_runner::RunnerError;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn mixed_appends_and_sync_failures_preserve_exact_committed_lines(
+            ops in prop::collection::vec(0u8..3, 1..6),
+            case_id in 0u32..10_000,
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "symbiote-prop-babl-f-append-durably-{}-{case_id}",
+                std::process::id()
+            ));
+            drop(fs::remove_dir_all(&dir));
+            drop(fs::create_dir_all(&dir));
+
+            let is_open_err = matches!(
+                symbiote_babl_runner::babl_f::append_line_durably(Path::new(""), "{}"),
+                Err(RunnerError::Io { operation: "open babl-f signal log for append", .. })
+            );
+            prop_assert!(is_open_err);
+            let blocker = dir.join("blocker");
+            drop(fs::write(&blocker, b"x"));
+            let is_parent_err = matches!(
+                symbiote_babl_runner::babl_f::append_line_durably(&blocker.join("c.jsonl"), "{}"),
+                Err(RunnerError::Io { operation: "create babl-f signal log parent directory", .. })
+            );
+            prop_assert!(is_parent_err);
+
+            let log_file = dir.join("sub").join("log.jsonl");
+            let mut expected = String::new();
+            for (idx, op) in ops.into_iter().enumerate() {
+                let line = format!("{{\"i\":{idx}}}");
+                match op {
+                    0 => {
+                        prop_assert!(
+                            symbiote_babl_runner::babl_f::append_line_durably(&log_file, &line)
+                                .is_ok()
+                        );
+                        expected.push_str(&line);
+                        expected.push('\n');
+                    }
+                    1 => {
+                        let calls = Rc::new(Cell::new(0usize));
+                        let calls_ref = Rc::clone(&calls);
+                        let res = symbiote_runtime::sync_probe::with_sync(
+                            Rc::new(move |_| {
+                                let n = calls_ref.get();
+                                calls_ref.set(n + 1);
+                                if n == 0 {
+                                    Err(io::Error::other("prop babl_f sync fail"))
+                                } else {
+                                    Ok(())
+                                }
+                            }),
+                            || symbiote_babl_runner::babl_f::append_line_durably(&log_file, &line),
+                        );
+                        let is_sync_err = matches!(
+                            res,
+                            Err(RunnerError::Io { operation: "sync babl-f signal log", .. })
+                        );
+                        prop_assert!(is_sync_err);
+                        prop_assert_eq!(calls.get(), 2);
+                    }
+                    _ => {
+                        let res = symbiote_runtime::sync_probe::with_sync(
+                            Rc::new(|_| Err(io::Error::other("prop babl_f rollback fail"))),
+                            || symbiote_babl_runner::babl_f::append_line_durably(&log_file, &line),
+                        );
+                        let is_rb_err = matches!(
+                            res,
+                            Err(RunnerError::Io {
+                                operation: "rollback babl-f signal log",
+                                ref detail,
+                            }) if detail.contains("prop babl_f rollback fail")
+                                && detail.contains("rollback to ")
+                        );
+                        prop_assert!(is_rb_err);
+                    }
+                }
+                let actual = fs::read_to_string(&log_file).unwrap_or_default();
+                prop_assert_eq!(actual, expected.clone());
+            }
+
+            if let Ok(lf) = fs::OpenOptions::new().create(true).read(true).append(true).open(&log_file)
+                && let Ok(held) = symbiote_babl_runner::lock_exclusive_file(lf, "prop hold")
+            {
+                let is_lock_err = matches!(
+                    symbiote_babl_runner::babl_f::append_line_durably(&log_file, "{}"),
+                    Err(RunnerError::Io { operation: "lock babl-f signal log for append", .. })
+                );
+                prop_assert!(is_lock_err);
+                drop(held);
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}

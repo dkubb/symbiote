@@ -946,3 +946,163 @@ mod record_review_signals_to_store {
         }
     }
 }
+
+mod append_signals_jsonl {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+    use symbiote_babl_runner::RunnerError;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn mixed_batches_and_sync_failures_preserve_exact_committed_line_count(
+            ops in prop::collection::vec(0u8..3, 1..6),
+            case_id in 0u32..10_000,
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "symbiote-prop-review-append-jsonl-{}-{case_id}",
+                std::process::id()
+            ));
+            drop(fs::remove_dir_all(&dir));
+            drop(fs::create_dir_all(&dir));
+
+            let is_dir_err = matches!(
+                symbiote_babl_runner::append_signals_jsonl(&dir, &[]),
+                Err(RunnerError::InvalidConfig { field: "output_log", .. })
+            );
+            prop_assert!(is_dir_err);
+            #[cfg(unix)]
+            {
+                let t = dir.join("sym-target.jsonl");
+                drop(fs::write(&t, b""));
+                let l = dir.join("sym-link.jsonl");
+                if std::os::unix::fs::symlink(&t, &l).is_ok() {
+                    let is_link_err = matches!(
+                        symbiote_babl_runner::append_signals_jsonl(&l, &[]),
+                        Err(RunnerError::InvalidConfig { field: "output_log", .. })
+                    );
+                    prop_assert!(is_link_err);
+                }
+            }
+            let is_missing_err = matches!(
+                symbiote_babl_runner::append_signals_jsonl(&dir.join("missing/log.jsonl"), &[]),
+                Err(RunnerError::Io { operation: "open signal log for append", .. })
+            );
+            prop_assert!(is_missing_err);
+
+            if let (Ok(oid), Ok(digest)) = (
+                GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
+                ArtifactDigest::sha256_from_bytes(b"prop-review-jsonl"),
+            ) {
+                let insp = GitRangeInspection {
+                    head_commit_oid: oid,
+                    changed_files: Vec::new(),
+                    added_lines: Vec::new(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                };
+                if let (Ok(ev1), Ok(ev2)) = (
+                    try_build_observation_event(
+                        "prop review 1",
+                        WorkStratum::L2,
+                        ClaimStatus::Observed,
+                        &insp,
+                        PreventionLayer::Evaluation,
+                        digest.clone(),
+                    ),
+                    try_build_observation_event(
+                        "prop review 2",
+                        WorkStratum::L2,
+                        ClaimStatus::Observed,
+                        &insp,
+                        PreventionLayer::Evaluation,
+                        digest,
+                    ),
+                ) {
+                    let log_path = dir.join("review.jsonl");
+                    let mut committed_lines = 0usize;
+                    for op in ops {
+                        match op {
+                            0 => {
+                                prop_assert!(
+                                    symbiote_babl_runner::append_signals_jsonl(
+                                        &log_path,
+                                        std::slice::from_ref(&ev1),
+                                    )
+                                    .is_ok()
+                                );
+                                committed_lines += 1;
+                            }
+                            1 => {
+                                let calls = Rc::new(Cell::new(0usize));
+                                let calls_ref = Rc::clone(&calls);
+                                let res = symbiote_runtime::sync_probe::with_sync(
+                                    Rc::new(move |_| {
+                                        let n = calls_ref.get();
+                                        calls_ref.set(n + 1);
+                                        if n == 0 {
+                                            Err(io::Error::other("prop review sync err"))
+                                        } else {
+                                            Ok(())
+                                        }
+                                    }),
+                                    || {
+                                        symbiote_babl_runner::append_signals_jsonl(
+                                            &log_path,
+                                            &[ev1.clone(), ev2.clone()],
+                                        )
+                                    },
+                                );
+                                let is_sync_err = matches!(
+                                    res,
+                                    Err(RunnerError::Io { operation: "sync signal log", .. })
+                                );
+                                prop_assert!(is_sync_err);
+                                prop_assert_eq!(calls.get(), 2);
+                            }
+                            _ => {
+                                let res = symbiote_runtime::sync_probe::with_sync(
+                                    Rc::new(|_| Err(io::Error::other("prop review rollback err"))),
+                                    || {
+                                        symbiote_babl_runner::append_signals_jsonl(
+                                            &log_path,
+                                            std::slice::from_ref(&ev2),
+                                        )
+                                    },
+                                );
+                                let is_rb_err = matches!(
+                                    res,
+                                    Err(RunnerError::Io {
+                                        operation: "rollback signal log",
+                                        ref detail,
+                                    }) if detail.contains("prop review rollback err")
+                                        && detail.contains("rollback to ")
+                                );
+                                prop_assert!(is_rb_err);
+                            }
+                        }
+                        let text = fs::read_to_string(&log_path).unwrap_or_default();
+                        prop_assert_eq!(text.lines().count(), committed_lines);
+                    }
+
+                    if let Ok(lf) =
+                        fs::OpenOptions::new().create(true).read(true).append(true).open(&log_path)
+                        && let Ok(held) =
+                            symbiote_babl_runner::lock_exclusive_file(lf, "prop review hold")
+                    {
+                        let is_lock_err = matches!(
+                            symbiote_babl_runner::append_signals_jsonl(&log_path, &[ev1]),
+                            Err(RunnerError::Io { operation: "lock signal log for append", .. })
+                        );
+                        prop_assert!(is_lock_err);
+                        drop(held);
+                    }
+                }
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}

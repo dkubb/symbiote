@@ -27,6 +27,7 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       When both passes finish across passing, oracle-failing, harness-failing, and timed-out outcomes
       Then each pass appends one watch signal log record with FormatVersion 2 carrying a FormatVersion 1 Observed SignalEvent linked to the commit OID in the append-only JSONL signal log
       And replaying the signal log admits every emitted SignalEvent cleanly into SignalLog with intact causal parent links
+      And any failed write or sync rolls the signal log back to its pre-append byte length without advancing the sequence cursor or leaving duplicate EventId sequences, and fails closed if rollback itself fails
 
   Rule: Mid-cycle preemption checkpoints completed signals, cleans up the superseded worktree, and switches to the newer commit
 

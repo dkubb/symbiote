@@ -1597,3 +1597,169 @@ mod record_review_signals_to_store {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod append_signals_jsonl {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[test]
+    fn enforces_regular_file_locking_batch_rollback_and_fail_closed_rollback_errors() {
+        let dir = fresh_temp_dir("rti-append-signals-jsonl");
+        let checked = (|| -> Option<()> {
+            let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
+            let digest = ArtifactDigest::sha256_from_bytes(b"rti-review-jsonl").ok()?;
+            let insp = GitRangeInspection {
+                head_commit_oid: oid,
+                changed_files: Vec::new(),
+                added_lines: Vec::new(),
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+            };
+            let ev1 = try_build_observation_event(
+                "review jsonl 1",
+                WorkStratum::L2,
+                ClaimStatus::Observed,
+                &insp,
+                PreventionLayer::Evaluation,
+                digest,
+            )
+            .ok()?;
+
+            // Directory path fails closed as non-regular file.
+            assert!(matches!(
+                symbiote_babl_runner::append_signals_jsonl(&dir, &[]),
+                Err(RunnerError::InvalidConfig { field: "output_log", .. })
+            ));
+
+            // Symlink fails closed.
+            let target = dir.join("target.jsonl");
+            fs::write(&target, b"").ok()?;
+            let link = dir.join("link.jsonl");
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &link).ok()?;
+                assert!(matches!(
+                    symbiote_babl_runner::append_signals_jsonl(&link, &[]),
+                    Err(RunnerError::InvalidConfig { field: "output_log", .. })
+                ));
+            }
+
+            // Missing parent directory fails closed on open.
+            assert!(matches!(
+                symbiote_babl_runner::append_signals_jsonl(
+                    &dir.join("missing/out.jsonl"),
+                    std::slice::from_ref(&ev1)
+                ),
+                Err(RunnerError::Io { operation: "open signal log for append", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn rolls_back_failed_sync_batches_and_fails_closed_on_rollback_or_lock_errors() {
+        let dir = fresh_temp_dir("rti-append-signals-jsonl-rb");
+        let checked = (|| -> Option<()> {
+            let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
+            let digest = ArtifactDigest::sha256_from_bytes(b"rti-review-jsonl-rb").ok()?;
+            let insp = GitRangeInspection {
+                head_commit_oid: oid,
+                changed_files: Vec::new(),
+                added_lines: Vec::new(),
+                affected_crates: AffectedCrates::empty(),
+                linked_tags: LinkedTags::empty(),
+            };
+            let ev1 = try_build_observation_event(
+                "review jsonl 1",
+                WorkStratum::L2,
+                ClaimStatus::Observed,
+                &insp,
+                PreventionLayer::Evaluation,
+                digest.clone(),
+            )
+            .ok()?;
+            let ev2 = try_build_observation_event(
+                "review jsonl 2",
+                WorkStratum::L2,
+                ClaimStatus::Observed,
+                &insp,
+                PreventionLayer::Evaluation,
+                digest,
+            )
+            .ok()?;
+
+            // Fresh file creation + commit.
+            let log_path = dir.join("review.jsonl");
+            symbiote_babl_runner::append_signals_jsonl(&log_path, std::slice::from_ref(&ev1))
+                .ok()?;
+            let baseline = fs::read(&log_path).ok()?;
+            assert_eq!(String::from_utf8_lossy(&baseline).lines().count(), 1);
+
+            // Failed append sync rolls back entire multi-signal batch to pre-append baseline.
+            let calls = Rc::new(Cell::new(0usize));
+            let calls_ref = Rc::clone(&calls);
+            let rolled_back = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(move |_| {
+                    let n = calls_ref.get();
+                    calls_ref.set(n + 1);
+                    if n == 0 { Err(io::Error::other("review sync fail")) } else { Ok(()) }
+                }),
+                || {
+                    symbiote_babl_runner::append_signals_jsonl(
+                        &log_path,
+                        &[ev1.clone(), ev2.clone()],
+                    )
+                },
+            );
+            assert!(matches!(
+                rolled_back,
+                Err(RunnerError::Io { operation: "sync signal log", ref detail })
+                    if detail.contains("review sync fail")
+            ));
+            assert_eq!(calls.get(), 2);
+            assert_eq!(fs::read(&log_path).ok()?, baseline);
+
+            // Failed append sync with failed rollback sync fails closed explicitly.
+            let rollback_fail = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(|_| Err(io::Error::other("review persistent sync fail"))),
+                || {
+                    symbiote_babl_runner::append_signals_jsonl(
+                        &log_path,
+                        std::slice::from_ref(&ev2),
+                    )
+                },
+            );
+            assert!(matches!(
+                rollback_fail,
+                Err(RunnerError::Io { operation: "rollback signal log", ref detail })
+                    if detail.contains("review persistent sync fail")
+                        && detail.contains("rollback to ")
+            ));
+            assert_eq!(fs::read(&log_path).ok()?, baseline);
+
+            // Contended lock fails closed.
+            let lf =
+                fs::OpenOptions::new().create(true).read(true).append(true).open(&log_path).ok()?;
+            let held = symbiote_babl_runner::lock_exclusive_file(lf, "hold review lock").ok()?;
+            assert!(matches!(
+                symbiote_babl_runner::append_signals_jsonl(&log_path, std::slice::from_ref(&ev2)),
+                Err(RunnerError::Io { operation: "lock signal log for append", .. })
+            ));
+            drop(held);
+
+            // Subsequent valid append succeeds cleanly with exact 2 lines.
+            symbiote_babl_runner::append_signals_jsonl(&log_path, std::slice::from_ref(&ev2))
+                .ok()?;
+            let final_text = fs::read_to_string(&log_path).ok()?;
+            assert_eq!(final_text.lines().count(), 2);
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+}

@@ -1947,6 +1947,7 @@ fn pass_output_artifact_persistence_enforces_atomic_sha256_contracts() {
             .join(format!(".{}-113-1.tmp", d_col.storage_file_name()));
         fs::write(&col_tmp, "exists").ok()?;
         assert!(persist_pass_output_artifact(&log_file, &pinned_tmp, b"collide").is_err());
+        assert_eq!(fs::read_to_string(&col_tmp).ok().as_deref(), Some("exists"));
         assert!(
             persist_pass_output_artifact_with_io(
                 &log_file,
@@ -2007,7 +2008,7 @@ fn pass_summary_clamping_and_artifact_collection_fallbacks_enforce_invariants() 
         assert!(s_long.len() <= MAX_SIGNAL_SUMMARY_BYTES);
 
         // Pure artifact collection edge cases (invalid tag fallback, failed with None detail & None digest).
-        let mut state = CommitExplorationState::default();
+        let state = CommitExplorationState::default();
         let dst_line =
             "DST-FAILURE track=power_loss seed=9 trials=2 repeats=false replay=\"cmd\" error=E";
         let fallback_art = collect_pass_artifacts_with_tag(
@@ -2019,7 +2020,7 @@ fn pass_summary_clamping_and_artifact_collection_fallbacks_enforce_invariants() 
             None,
             Some(&digest),
             "invalid-tag",
-            &mut state,
+            &state,
         );
         assert_eq!(fallback_art.signals.len(), 1);
         assert!(matches!(
@@ -2036,7 +2037,7 @@ fn pass_summary_clamping_and_artifact_collection_fallbacks_enforce_invariants() 
             None,
             None,
             WATCH_DST_FAILURE_TAG,
-            &mut state,
+            &state,
         );
         assert_eq!(no_digest_art.signals.len(), 1);
         assert_eq!(no_digest_art.signals[0].witness, None);
@@ -2334,4 +2335,830 @@ fn watch_dst_sweep_scope_and_build_cache_lifecycle_enforce_reuse_and_single_slot
         Some(())
     })();
     assert_eq!(checked, Some(()));
+}
+
+mod append_signal_line_with_io {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::io::Write as _;
+
+    use super::*;
+
+    fn partial_write_then_fail(file: &mut fs::File, line: &str) -> Result<(), RunnerError> {
+        drop(file.write_all(line.as_bytes()));
+        Err(RunnerError::Io {
+            operation: "write watch signal log",
+            detail: "mid-write failure".to_owned(),
+        })
+    }
+
+    static FAIL_FIRST_SYNC_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn fail_first_sync_then_ok(_file: &fs::File) -> io::Result<()> {
+        if FAIL_FIRST_SYNC_COUNTER.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(io::Error::other("append sync failure"))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rolls_back_failed_writes_and_syncs_and_fails_closed_on_rollback_failure() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-append-signal-line");
+
+            // Empty path exercises empty parent filter + open error.
+            let empty_err = symbiote_babl_runner::watch::append_signal_line_with_io(
+                Path::new(""),
+                "{}",
+                write_signal_line_file,
+                |_| Ok(()),
+            );
+            assert!(matches!(
+                empty_err,
+                Err(RunnerError::Io { operation: "open watch signal log", .. })
+            ));
+
+            // Regular file blocker exercises parent directory creation error.
+            let blocker = dir.join("blocker");
+            fs::write(&blocker, b"x").ok()?;
+            let parent_err = symbiote_babl_runner::watch::append_signal_line_with_io(
+                &blocker.join("nested.jsonl"),
+                "{}",
+                write_signal_line_file,
+                |_| Ok(()),
+            );
+            assert!(matches!(
+                parent_err,
+                Err(RunnerError::Io { operation: "create signal log parent directory", .. })
+            ));
+
+            // Nested non-existent parent dir creates parent cleanly and commits line.
+            let nested = dir.join("sub").join("signals.jsonl");
+            symbiote_babl_runner::watch::append_signal_line_with_io(
+                &nested,
+                "{\"seq\":1}",
+                write_signal_line_file,
+                |_| Ok(()),
+            )
+            .ok()?;
+            let baseline = fs::read(&nested).ok()?;
+            assert_eq!(baseline, b"{\"seq\":1}\n");
+
+            // Partial mid-write failure rolls back file length cleanly to pre-append baseline.
+            let mid_write_err = symbiote_babl_runner::watch::append_signal_line_with_io(
+                &nested,
+                "{\"partial\":true",
+                partial_write_then_fail,
+                |_| Ok(()),
+            );
+            assert!(matches!(
+                mid_write_err,
+                Err(RunnerError::Io { operation: "write watch signal log", ref detail })
+                    if detail.contains("mid-write failure")
+            ));
+            assert_eq!(fs::read(&nested).ok()?, baseline);
+
+            // Sync failure followed by clean rollback sync restores pre-append baseline.
+            FAIL_FIRST_SYNC_COUNTER.store(0, Ordering::SeqCst);
+            let sync_err = symbiote_babl_runner::watch::append_signal_line_with_io(
+                &nested,
+                "{\"seq\":2,\"unsynced\":true}",
+                write_signal_line_file,
+                fail_first_sync_then_ok,
+            );
+            assert!(matches!(
+                sync_err,
+                Err(RunnerError::Io { operation: "sync watch signal log", ref detail })
+                    if detail.contains("append sync failure")
+            ));
+            assert_eq!(FAIL_FIRST_SYNC_COUNTER.load(Ordering::SeqCst), 2);
+            assert_eq!(fs::read(&nested).ok()?, baseline);
+
+            // Sync failure followed by rollback sync failure fails closed explicitly.
+            let rollback_err = symbiote_babl_runner::watch::append_signal_line_with_io(
+                &nested,
+                "{\"seq\":2,\"rollback_fail\":true}",
+                write_signal_line_file,
+                |_| Err(io::Error::other("persistent sync failure")),
+            );
+            assert!(matches!(
+                rollback_err,
+                Err(RunnerError::Io { operation: "rollback watch signal log", ref detail })
+                    if detail.contains("rollback to 10 bytes failed")
+                        && detail.contains("persistent sync failure")
+            ));
+
+            // Contended exclusive lock fails closed without modifying file.
+            let lock_file =
+                fs::OpenOptions::new().create(true).read(true).append(true).open(&nested).ok()?;
+            let held = symbiote_babl_runner::lock_exclusive_file(lock_file, "hold lock").ok()?;
+            let lock_err = symbiote_babl_runner::watch::append_signal_line_with_io(
+                &nested,
+                "{\"seq\":2}",
+                write_signal_line_file,
+                |_| Ok(()),
+            );
+            assert!(matches!(
+                lock_err,
+                Err(RunnerError::Io { operation: "lock watch signal log", .. })
+            ));
+            drop(held);
+            assert_eq!(fs::read(&nested).ok()?, baseline);
+
+            // Next valid append succeeds with exact expected lines.
+            symbiote_babl_runner::watch::append_signal_line_with_io(
+                &nested,
+                "{\"seq\":2}",
+                write_signal_line_file,
+                |_| Ok(()),
+            )
+            .ok()?;
+            assert_eq!(fs::read(&nested).ok()?, b"{\"seq\":1}\n{\"seq\":2}\n");
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+mod emit_signal_record_from_parts {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    fn emit_basic(
+        path: &Path,
+        seq: &mut u64,
+        oid: &GitOid,
+        pass_status: (WatchPassKind, ClaimStatus),
+        summary: &str,
+        parents_tags: (Vec<EventId>, Vec<RequirementTag>),
+    ) -> Result<EventId, RunnerError> {
+        symbiote_babl_runner::watch::emit_signal_record_from_parts(
+            path,
+            seq,
+            oid,
+            pass_status.0,
+            pass_status.1,
+            summary.to_owned(),
+            parents_tags.0,
+            parents_tags.1,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn rejects_invalid_inputs_without_advancing_cursor() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-emit-parts");
+            let log_file = dir.join("signals.jsonl");
+            let oid = GitOid::try_new(OID_A).ok()?;
+            let sim_tag = RequirementTag::parse(WATCH_DST_FAILURE_TAG).ok()?;
+            let e1_ref = EventId::try_new(WATCH_PRODUCER_ID, 1).ok()?;
+            let ok_ps = (WatchPassKind::StaticVerify, ClaimStatus::Observed);
+
+            let mut max_seq = i64::MAX as u64;
+            assert!(
+                emit_basic(&log_file, &mut max_seq, &oid, ok_ps, "ok", (vec![], vec![])).is_err()
+            );
+            assert_eq!(max_seq, i64::MAX as u64);
+
+            let mut seq = 0u64;
+            assert!(emit_basic(&log_file, &mut seq, &oid, ok_ps, "", (vec![], vec![])).is_err());
+            assert!(
+                emit_basic(&log_file, &mut seq, &oid, ok_ps, "ok", (vec![e1_ref, e1_ref], vec![]))
+                    .is_err()
+            );
+            assert!(
+                emit_basic(
+                    &log_file,
+                    &mut seq,
+                    &oid,
+                    ok_ps,
+                    "ok",
+                    (vec![], vec![sim_tag.clone(), sim_tag]),
+                )
+                .is_err()
+            );
+            assert!(
+                emit_basic(
+                    &log_file,
+                    &mut seq,
+                    &oid,
+                    (WatchPassKind::StaticVerify, ClaimStatus::Accepted),
+                    "ok",
+                    (vec![], vec![]),
+                )
+                .is_err()
+            );
+            assert!(
+                emit_basic(Path::new(""), &mut seq, &oid, ok_ps, "ok", (vec![], vec![])).is_err()
+            );
+            assert_eq!(seq, 0);
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn rolls_back_failed_syncs_and_keeps_seq_parity_without_duplicate_event_ids() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-emit-parts-rb");
+            let log_file = dir.join("signals.jsonl");
+            let oid = GitOid::try_new(OID_A).ok()?;
+            let sim_tag = RequirementTag::parse(WATCH_DST_FAILURE_TAG).ok()?;
+            let e1_ref = EventId::try_new(WATCH_PRODUCER_ID, 1).ok()?;
+            let mut seq = 0u64;
+
+            let e1 = emit_basic(
+                &log_file,
+                &mut seq,
+                &oid,
+                (WatchPassKind::StaticVerify, ClaimStatus::Observed),
+                "first ok",
+                (vec![], vec![sim_tag.clone()]),
+            )
+            .ok()?;
+            assert_eq!(seq, 1);
+            assert_eq!(e1, e1_ref);
+            let bytes_after_e1 = fs::read(&log_file).ok()?;
+
+            let calls = Rc::new(Cell::new(0usize));
+            let calls_ref = Rc::clone(&calls);
+            let rolled_back = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(move |_| {
+                    let n = calls_ref.get();
+                    calls_ref.set(n + 1);
+                    if n == 0 {
+                        Err(io::Error::other("injected append sync failure"))
+                    } else {
+                        Ok(())
+                    }
+                }),
+                || {
+                    emit_basic(
+                        &log_file,
+                        &mut seq,
+                        &oid,
+                        (WatchPassKind::DstSweep, ClaimStatus::Observed),
+                        "failed sync",
+                        (vec![e1], vec![]),
+                    )
+                },
+            );
+            assert!(matches!(
+                rolled_back,
+                Err(RunnerError::Io { operation: "sync watch signal log", ref detail })
+                    if detail.contains("injected append sync failure")
+            ));
+            assert_eq!(calls.get(), 2);
+            assert_eq!(seq, 1);
+            assert_eq!(fs::read(&log_file).ok()?, bytes_after_e1);
+
+            let w = SeedWindow::try_new(0, SeedCount::const_new::<10>())?;
+            let cov = DstCovReading::try_new(10, 20)?;
+            let e2 = symbiote_babl_runner::watch::emit_signal_record_from_parts(
+                &log_file,
+                &mut seq,
+                &oid,
+                WatchPassKind::DstSweep,
+                ClaimStatus::Observed,
+                "second ok".to_owned(),
+                vec![e1],
+                vec![sim_tag],
+                None,
+                Some(w),
+                Some(cov),
+            )
+            .ok()?;
+            assert_eq!(seq, 2);
+            assert_eq!(*e2.seq(), 2);
+
+            let (records, log) = load_signal_log(&log_file).ok()?;
+            assert_eq!(records.len(), 2);
+            assert_eq!(log.len(), 2);
+            assert_eq!(records[0].event_id, e1);
+            assert_eq!(records[1].event_id, e2);
+            assert_eq!(records[1].seed_window, Some(w));
+            assert_eq!(records[1].coverage_reading, Some(cov));
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fails_closed_when_rollback_sync_also_fails() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-emit-parts-rb-fail");
+            let log_file = dir.join("signals.jsonl");
+            let oid = GitOid::try_new(OID_A).ok()?;
+            let mut seq = 0u64;
+
+            let e1 = emit_basic(
+                &log_file,
+                &mut seq,
+                &oid,
+                (WatchPassKind::StaticVerify, ClaimStatus::Observed),
+                "first ok",
+                (vec![], vec![]),
+            )
+            .ok()?;
+            let bytes_after_e1 = fs::read(&log_file).ok()?;
+
+            let rollback_failed = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(|_| Err(io::Error::other("persistent sync error"))),
+                || {
+                    emit_basic(
+                        &log_file,
+                        &mut seq,
+                        &oid,
+                        (WatchPassKind::DstSweep, ClaimStatus::Observed),
+                        "rollback fail",
+                        (vec![e1], vec![]),
+                    )
+                },
+            );
+            assert!(matches!(
+                rollback_failed,
+                Err(RunnerError::Io { operation: "rollback watch signal log", ref detail })
+                    if detail.contains("persistent sync error") && detail.contains("rollback to ")
+            ));
+            assert_eq!(seq, 1);
+            assert_eq!(fs::read(&log_file).ok()?, bytes_after_e1);
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod persist_pass_output_artifact_with_io {
+    use super::*;
+
+    #[test]
+    fn enforces_bounds_preserves_colliding_temp_file_and_cleans_up_on_write_sync_or_rename_error() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-persist-artifact-io");
+            let log_file = dir.join("signals.jsonl");
+            let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(201)?);
+
+            assert!(matches!(
+                persist_pass_output_artifact_with_io(
+                    &log_file,
+                    &temp_id,
+                    b"1234",
+                    3,
+                    ArtifactDigest::sha256_from_bytes,
+                    write_artifact_bytes_file,
+                    |_| Ok(()),
+                ),
+                Err(RunnerError::Io { operation: "persist watch pass output artifact", .. })
+            ));
+            assert!(matches!(
+                persist_pass_output_artifact_with_io(
+                    &log_file,
+                    &temp_id,
+                    b"dig",
+                    MAX_WATCH_PASS_OUTPUT_BYTES,
+                    |_| Err(ArtifactDigestError::InvalidHex),
+                    write_artifact_bytes_file,
+                    |_| Ok(()),
+                ),
+                Err(RunnerError::InvalidConfig { field: "watch_artifact_digest", .. })
+            ));
+
+            let blocker = dir.join("blocker");
+            fs::write(&blocker, b"x").ok()?;
+            assert!(
+                persist_pass_output_artifact_with_io(
+                    &blocker.join("s.jsonl"),
+                    &temp_id,
+                    b"hi",
+                    MAX_WATCH_PASS_OUTPUT_BYTES,
+                    ArtifactDigest::sha256_from_bytes,
+                    write_artifact_bytes_file,
+                    |_| Ok(()),
+                )
+                .is_err()
+            );
+
+            // Commit at exact max_bytes boundary + deduplication hit.
+            let d = persist_pass_output_artifact_with_io(
+                &log_file,
+                &temp_id,
+                b"hello",
+                5,
+                ArtifactDigest::sha256_from_bytes,
+                write_artifact_bytes_file,
+                |_| Ok(()),
+            )
+            .ok()?;
+            assert_eq!(
+                persist_pass_output_artifact_with_io(
+                    &log_file,
+                    &temp_id,
+                    b"hello",
+                    MAX_WATCH_PASS_OUTPUT_BYTES,
+                    ArtifactDigest::sha256_from_bytes,
+                    write_artifact_bytes_file,
+                    |_| Ok(()),
+                )
+                .ok(),
+                Some(d.clone())
+            );
+            assert_eq!(
+                FileArtifactStore::open_readonly(watch_artifacts_dir(&log_file)).get(&d),
+                ArtifactLookup::Available(b"hello".to_vec())
+            );
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn preserves_colliding_temp_file_and_cleans_up_owned_temp_on_failure() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-persist-artifact-io-cleanup");
+            let log_file = dir.join("signals.jsonl");
+            fs::create_dir_all(watch_artifacts_dir(&log_file)).ok()?;
+
+            // Colliding pre-existing temp file must NOT be deleted on AlreadyExists error.
+            let pinned = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(202)?);
+            let d_col = ArtifactDigest::sha256_from_bytes(b"collide").ok()?;
+            let col_tmp = watch_artifacts_dir(&log_file)
+                .join(format!(".{}-202-1.tmp", d_col.storage_file_name()));
+            fs::write(&col_tmp, b"keep-me").ok()?;
+            assert!(
+                persist_pass_output_artifact_with_io(
+                    &log_file,
+                    &pinned,
+                    b"collide",
+                    MAX_WATCH_PASS_OUTPUT_BYTES,
+                    ArtifactDigest::sha256_from_bytes,
+                    write_artifact_bytes_file,
+                    |_| Ok(()),
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&col_tmp).ok().as_deref(), Some(&b"keep-me"[..]));
+
+            // Write failure cleans up created temp file.
+            let write_fail_tmp = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(203)?);
+            let write_fail_digest = ArtifactDigest::sha256_from_bytes(b"wf-clean").ok()?;
+            let write_fail_path = watch_artifacts_dir(&log_file)
+                .join(format!(".{}-203-1.tmp", write_fail_digest.storage_file_name()));
+            assert!(
+                persist_pass_output_artifact_with_io(
+                    &log_file,
+                    &write_fail_tmp,
+                    b"wf-clean",
+                    MAX_WATCH_PASS_OUTPUT_BYTES,
+                    ArtifactDigest::sha256_from_bytes,
+                    |_, _| Err(RunnerError::Io { operation: "w", detail: "w".to_owned() }),
+                    |_| Ok(()),
+                )
+                .is_err()
+            );
+            assert!(!write_fail_path.exists());
+
+            // Sync failure cleans up created temp file.
+            let sync_fail_tmp = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(204)?);
+            let sync_fail_digest = ArtifactDigest::sha256_from_bytes(b"sf-clean").ok()?;
+            let sync_fail_path = watch_artifacts_dir(&log_file)
+                .join(format!(".{}-204-1.tmp", sync_fail_digest.storage_file_name()));
+            assert!(
+                persist_pass_output_artifact_with_io(
+                    &log_file,
+                    &sync_fail_tmp,
+                    b"sf-clean",
+                    MAX_WATCH_PASS_OUTPUT_BYTES,
+                    ArtifactDigest::sha256_from_bytes,
+                    write_artifact_bytes_file,
+                    |_| Err(io::Error::other("sync")),
+                )
+                .is_err()
+            );
+            assert!(!sync_fail_path.exists());
+
+            // Rename failure cleans up created temp file.
+            let ren_tmp = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(205)?);
+            let d_ren = ArtifactDigest::sha256_from_bytes(b"ren-clean").ok()?;
+            fs::create_dir_all(watch_artifacts_dir(&log_file).join(d_ren.storage_file_name()))
+                .ok()?;
+            let ren_path = watch_artifacts_dir(&log_file)
+                .join(format!(".{}-205-1.tmp", d_ren.storage_file_name()));
+            assert!(
+                persist_pass_output_artifact_with_io(
+                    &log_file,
+                    &ren_tmp,
+                    b"ren-clean",
+                    MAX_WATCH_PASS_OUTPUT_BYTES,
+                    ArtifactDigest::sha256_from_bytes,
+                    write_artifact_bytes_file,
+                    |_| Ok(()),
+                )
+                .is_err()
+            );
+            assert!(!ren_path.exists());
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod persist_pass_output_artifact {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[test]
+    fn persists_sha256_bytes_via_sync_all_and_enforces_size_limit() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-persist-artifact");
+            let log_file = dir.join("signals.jsonl");
+            let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(211)?);
+            let syncs = Rc::new(Cell::new(0usize));
+            let syncs_ref = Rc::clone(&syncs);
+            let digest = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(move |_| {
+                    syncs_ref.set(syncs_ref.get() + 1);
+                    Ok(())
+                }),
+                || persist_pass_output_artifact(&log_file, &temp_id, b"pass-bytes"),
+            )
+            .ok()?;
+            assert_eq!(syncs.get(), 1);
+            assert_eq!(
+                FileArtifactStore::open_readonly(watch_artifacts_dir(&log_file)).get(&digest),
+                ArtifactLookup::Available(b"pass-bytes".to_vec())
+            );
+            let oversized = vec![b'x'; MAX_WATCH_PASS_OUTPUT_BYTES + 1];
+            assert!(persist_pass_output_artifact(&log_file, &temp_id, &oversized).is_err());
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod collect_pass_artifacts_with_tag {
+    use super::*;
+
+    #[test]
+    fn builds_pure_pass_artifacts_across_dst_cov_mutants_and_failures() {
+        let checked = (|| -> Option<()> {
+            let digest = ArtifactDigest::sha256_from_bytes(b"collect-bytes").ok()?;
+            let w = SeedWindow::try_new(0, SeedCount::const_new::<10>())?;
+            let state = CommitExplorationState::default();
+
+            // DstSweep passing ignores stale DST-FAILURE markers and advances window without witnesses.
+            let fail_line =
+                "DST-FAILURE track=power_loss seed=9 trials=2 repeats=false replay=\"cmd\" error=E";
+            let ok_sweep = collect_pass_artifacts_with_tag(
+                WatchPassKind::DstSweep,
+                WatchPassOutcome::Passed,
+                Some(w),
+                "",
+                fail_line,
+                None,
+                None,
+                WATCH_DST_FAILURE_TAG,
+                &state,
+            );
+            assert_eq!(ok_sweep.persisted_window, Some(w));
+            assert_eq!(ok_sweep.signals.len(), 1);
+            assert_eq!(ok_sweep.signals[0].witness, None);
+
+            // DstSweep OracleFailed with DST-FAILURE markers emits typed DstSeed signals.
+            let failed_sweep = collect_pass_artifacts_with_tag(
+                WatchPassKind::DstSweep,
+                WatchPassOutcome::OracleFailed,
+                Some(w),
+                "",
+                fail_line,
+                None,
+                Some(&digest),
+                WATCH_DST_FAILURE_TAG,
+                &state,
+            );
+            assert_eq!(failed_sweep.persisted_window, Some(w));
+            assert_eq!(failed_sweep.signals.len(), 1);
+            assert!(matches!(
+                failed_sweep.signals[0].witness,
+                Some(ReproWitness::DstSeed { seed: 9, .. })
+            ));
+
+            // Invalid tag falls back to ArtifactEvidence; empty failure markers & HarnessFailed preserve detail.
+            let bad_tag = collect_pass_artifacts_with_tag(
+                WatchPassKind::DstSweep,
+                WatchPassOutcome::OracleFailed,
+                None,
+                "",
+                fail_line,
+                None,
+                Some(&digest),
+                "bad-tag",
+                &state,
+            );
+            assert!(matches!(
+                bad_tag.signals[0].witness,
+                Some(ReproWitness::ArtifactEvidence { .. })
+            ));
+            assert!(
+                bad_tag.signals[0].detail.as_deref().is_some_and(|d| d.starts_with("artifact="))
+            );
+
+            let harness_fail = collect_pass_artifacts_with_tag(
+                WatchPassKind::DstSweep,
+                WatchPassOutcome::HarnessFailed,
+                Some(w),
+                "",
+                "build failed",
+                Some("compile error".to_owned()),
+                None,
+                WATCH_DST_FAILURE_TAG,
+                &state,
+            );
+            assert_eq!(harness_fail.persisted_window, None);
+            assert_eq!(harness_fail.signals[0].witness, None);
+            assert_eq!(harness_fail.signals[0].detail.as_deref(), Some("compile error"));
+
+            let static_fail = collect_pass_artifacts_with_tag(
+                WatchPassKind::StaticVerify,
+                WatchPassOutcome::OracleFailed,
+                None,
+                "MISSED crates/symbiote-kernel/src/lib.rs:1:1: x",
+                fail_line,
+                Some("verify failed".to_owned()),
+                Some(&digest),
+                WATCH_DST_FAILURE_TAG,
+                &state,
+            );
+            assert!(!static_fail.surviving_mutant_detected);
+            assert!(matches!(
+                static_fail.signals[0].witness,
+                Some(ReproWitness::ArtifactEvidence { .. })
+            ));
+            assert!(
+                static_fail.signals[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("verify failed") && d.starts_with("artifact="))
+            );
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn builds_cov_probe_artifacts_without_mutating_state() {
+        let state = CommitExplorationState::default();
+
+        // DstCovProbe without reading, first reading, improved reading, and plateau without mutating state.
+        let cov_none = collect_pass_artifacts_with_tag(
+            WatchPassKind::DstCovProbe,
+            WatchPassOutcome::Passed,
+            None,
+            "no total line",
+            "",
+            Some("keep".to_owned()),
+            None,
+            WATCH_DST_FAILURE_TAG,
+            &state,
+        );
+        assert_eq!(cov_none.persisted_cov_reading, None);
+        assert!(!cov_none.plateau_detected);
+        assert_eq!(cov_none.signals[0].detail.as_deref(), Some("keep"));
+
+        let cov1 = collect_pass_artifacts_with_tag(
+            WatchPassKind::DstCovProbe,
+            WatchPassOutcome::Passed,
+            None,
+            "TOTAL 50% (lines: 10/20)",
+            "",
+            None,
+            None,
+            WATCH_DST_FAILURE_TAG,
+            &state,
+        );
+        assert_eq!(cov1.persisted_cov_reading, DstCovReading::try_new(10, 20));
+        assert!(!cov1.plateau_detected);
+        assert!(cov1.signals[0].detail.as_deref().is_some_and(|d| d.contains("coverage reading")));
+        assert_eq!(state.last_cov_reading, None);
+
+        let prev_state = CommitExplorationState {
+            last_cov_reading: DstCovReading::try_new(10, 20),
+            ..CommitExplorationState::default()
+        };
+        let cov_improved = collect_pass_artifacts_with_tag(
+            WatchPassKind::DstCovProbe,
+            WatchPassOutcome::Passed,
+            None,
+            "TOTAL 60% (lines: 12/20)",
+            "",
+            None,
+            None,
+            WATCH_DST_FAILURE_TAG,
+            &prev_state,
+        );
+        assert!(!cov_improved.plateau_detected);
+        assert!(
+            cov_improved.signals[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("coverage reading"))
+        );
+
+        let cov_plateau = collect_pass_artifacts_with_tag(
+            WatchPassKind::DstCovProbe,
+            WatchPassOutcome::Passed,
+            None,
+            "TOTAL 50% (lines: 10/20)",
+            "",
+            None,
+            None,
+            WATCH_DST_FAILURE_TAG,
+            &prev_state,
+        );
+        assert!(cov_plateau.plateau_detected);
+        assert!(
+            cov_plateau.signals[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("uncovered plateau detected"))
+        );
+    }
+
+    #[test]
+    fn builds_mutant_probe_artifacts_for_pass_hit_and_fallback() {
+        let checked = (|| -> Option<()> {
+            let digest = ArtifactDigest::sha256_from_bytes(b"collect-bytes-mut").ok()?;
+            let state = CommitExplorationState::default();
+
+            // DstMutantsProbe passing ignores stale MISSED markers, surviving mutant, and fallback.
+            let mut_pass = collect_pass_artifacts_with_tag(
+                WatchPassKind::DstMutantsProbe,
+                WatchPassOutcome::Passed,
+                None,
+                "MISSED crates/symbiote-kernel/src/lib.rs:1:1: x",
+                "",
+                None,
+                None,
+                WATCH_DST_FAILURE_TAG,
+                &state,
+            );
+            assert!(!mut_pass.surviving_mutant_detected);
+            assert_eq!(mut_pass.signals[0].witness, None);
+            let mut_hit = collect_pass_artifacts_with_tag(
+                WatchPassKind::DstMutantsProbe,
+                WatchPassOutcome::OracleFailed,
+                None,
+                "MISSED crates/symbiote-kernel/src/lib.rs:1:1: x",
+                "",
+                Some("mutants".to_owned()),
+                Some(&digest),
+                WATCH_DST_FAILURE_TAG,
+                &state,
+            );
+            assert!(mut_hit.surviving_mutant_detected);
+            assert!(matches!(
+                mut_hit.signals[0].witness,
+                Some(ReproWitness::SurvivingMutant { .. })
+            ));
+
+            let mut_miss = collect_pass_artifacts_with_tag(
+                WatchPassKind::DstMutantsProbe,
+                WatchPassOutcome::HarnessFailed,
+                None,
+                "build error",
+                "",
+                None,
+                Some(&digest),
+                WATCH_DST_FAILURE_TAG,
+                &state,
+            );
+            assert!(!mut_miss.surviving_mutant_detected);
+            assert!(matches!(
+                mut_miss.signals[0].witness,
+                Some(ReproWitness::ArtifactEvidence { .. })
+            ));
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }
