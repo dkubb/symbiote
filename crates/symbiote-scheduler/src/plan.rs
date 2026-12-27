@@ -300,7 +300,7 @@ verin::verus! {
     /// `CausalDepth` and the `JobId` of one `Job`. Two distinct `Job`s never compare as
     /// `Equal`, because their `JobId`s differ.
     #[must_use]
-    pub(crate) fn compare_job_order(
+    fn compare_job_order(
         rank_order: Ordering,
         lhs: (u16, JobId),
         rhs: (u16, JobId),

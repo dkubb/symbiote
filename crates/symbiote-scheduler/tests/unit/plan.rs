@@ -297,26 +297,46 @@ mod rank_created_jobs {
             ]
         );
     }
-}
-
-mod compare_job_order {
-    use core::cmp::Ordering;
-
-    use symbiote_kernel::JobId;
-
-    use super::super::compare_job_order;
 
     #[test]
-    fn orders_by_rank_then_causal_depth_then_job_id() {
-        let (low, high) = (JobId::const_new::<1>(), JobId::const_new::<2>());
+    fn resolves_rank_depth_job_id_and_equal_entry_comparisons() {
+        let rank_low = summary(2, 1, 1);
+        let rank_high = summary(1, 2, 0);
+        assert_eq!(
+            rank_created_jobs(&[rank_high, rank_low], &CapabilityPriorityRanker),
+            vec![rank_low.job_id, rank_high.job_id]
+        );
+        assert_eq!(
+            rank_created_jobs(&[rank_low, rank_high], &CapabilityPriorityRanker),
+            vec![rank_low.job_id, rank_high.job_id]
+        );
 
-        assert_eq!(compare_job_order(Ordering::Less, (1, high), (0, low)), Ordering::Less);
-        assert_eq!(compare_job_order(Ordering::Greater, (0, low), (1, high)), Ordering::Greater);
-        assert_eq!(compare_job_order(Ordering::Equal, (0, high), (1, low)), Ordering::Less);
-        assert_eq!(compare_job_order(Ordering::Equal, (1, low), (0, high)), Ordering::Greater);
-        assert_eq!(compare_job_order(Ordering::Equal, (1, low), (1, high)), Ordering::Less);
-        assert_eq!(compare_job_order(Ordering::Equal, (1, high), (1, low)), Ordering::Greater);
-        assert_eq!(compare_job_order(Ordering::Equal, (1, low), (1, low)), Ordering::Equal);
+        let depth_low = summary(2, 1, 0);
+        let depth_high = summary(1, 1, 1);
+        assert_eq!(
+            rank_created_jobs(&[depth_high, depth_low], &CapabilityPriorityRanker),
+            vec![depth_low.job_id, depth_high.job_id]
+        );
+        assert_eq!(
+            rank_created_jobs(&[depth_low, depth_high], &CapabilityPriorityRanker),
+            vec![depth_low.job_id, depth_high.job_id]
+        );
+
+        let id_low = summary(1, 1, 1);
+        let id_high = summary(2, 1, 1);
+        assert_eq!(
+            rank_created_jobs(&[id_high, id_low], &CapabilityPriorityRanker),
+            vec![id_low.job_id, id_high.job_id]
+        );
+        assert_eq!(
+            rank_created_jobs(&[id_low, id_high], &CapabilityPriorityRanker),
+            vec![id_low.job_id, id_high.job_id]
+        );
+
+        assert_eq!(
+            rank_created_jobs(&[id_low, id_low], &CapabilityPriorityRanker),
+            vec![id_low.job_id, id_low.job_id]
+        );
     }
 }
 

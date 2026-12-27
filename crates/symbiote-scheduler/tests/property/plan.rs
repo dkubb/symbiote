@@ -299,27 +299,77 @@ mod rank_created_jobs {
                 prop_assert!(ordered);
             }
         }
-    }
-}
 
-mod compare_job_order {
-    use symbiote_kernel::JobId;
-
-    use super::super::compare_job_order;
-    use super::*;
-
-    proptest! {
         #[test]
-        fn matches_tuple_order_of_rank_depth_and_job_id(
-            lhs in (0u8..=2, 0u16..=2, 1u64..=3),
-            rhs in (0u8..=2, 0u16..=2, 1u64..=3),
+        fn orders_distinct_pairs_by_rank_depth_job_id_and_preserves_equal_entries(
+            lhs_cap in 1u16..=3,
+            lhs_depth in 0u16..=3,
+            lhs_id_raw in 1u64..=4,
+            rhs_cap in 1u16..=3,
+            rhs_depth in 0u16..=3,
+            rhs_id_delta in 1u64..=4,
         ) {
-            let order = JobId::try_from_u64(lhs.2).zip(JobId::try_from_u64(rhs.2)).map(
-                |(lhs_id, rhs_id)| {
-                    compare_job_order(lhs.0.cmp(&rhs.0), (lhs.1, lhs_id), (rhs.1, rhs_id))
-                },
+            let rhs_id_raw = lhs_id_raw + rhs_id_delta;
+            let lhs_id = JobId::try_from_u64(lhs_id_raw);
+            let rhs_id = JobId::try_from_u64(rhs_id_raw);
+            let lhs_cap_id = CapabilityId::try_from_u16(lhs_cap);
+            let rhs_cap_id = CapabilityId::try_from_u16(rhs_cap);
+            let lhs_depth_val = CausalDepth::try_new(lhs_depth).ok();
+            let rhs_depth_val = CausalDepth::try_new(rhs_depth).ok();
+            prop_assert!(
+                lhs_id.is_some()
+                    && rhs_id.is_some()
+                    && lhs_cap_id.is_some()
+                    && rhs_cap_id.is_some()
+                    && lhs_depth_val.is_some()
+                    && rhs_depth_val.is_some()
             );
-            prop_assert_eq!(order, Some(lhs.cmp(&rhs)));
+            if let (
+                Some(lhs_id),
+                Some(rhs_id),
+                Some(lhs_cap_id),
+                Some(rhs_cap_id),
+                Some(lhs_depth_val),
+                Some(rhs_depth_val),
+            ) = (lhs_id, rhs_id, lhs_cap_id, rhs_cap_id, lhs_depth_val, rhs_depth_val)
+            {
+                let lhs = CreatedJobSummary {
+                    job_id: lhs_id,
+                    session_id: symbiote_kernel::SessionId::const_new::<1>(),
+                    scope: ROOT_SCOPE_ID,
+                    revision: INITIAL_REVISION_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: lhs_cap_id,
+                    causal_depth: lhs_depth_val,
+                };
+                let rhs = CreatedJobSummary {
+                    job_id: rhs_id,
+                    session_id: symbiote_kernel::SessionId::const_new::<1>(),
+                    scope: ROOT_SCOPE_ID,
+                    revision: INITIAL_REVISION_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: rhs_cap_id,
+                    causal_depth: rhs_depth_val,
+                };
+                let expected = if (lhs_cap, lhs_depth, lhs_id_raw) < (rhs_cap, rhs_depth, rhs_id_raw)
+                {
+                    [lhs_id, rhs_id]
+                } else {
+                    [rhs_id, lhs_id]
+                };
+                prop_assert_eq!(
+                    rank_created_jobs(&[lhs, rhs], &CapabilityPriorityRanker),
+                    expected.to_vec()
+                );
+                prop_assert_eq!(
+                    rank_created_jobs(&[rhs, lhs], &CapabilityPriorityRanker),
+                    expected.to_vec()
+                );
+                prop_assert_eq!(
+                    rank_created_jobs(&[lhs, lhs], &CapabilityPriorityRanker),
+                    vec![lhs_id, lhs_id]
+                );
+            }
         }
     }
 }
