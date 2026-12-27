@@ -1,6 +1,7 @@
 //! Pure read-only `Scheduler` ranking, submission planning, and prefix verification
 //! over [`symbiote_kernel::ExecutionView`].
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::ops::Deref;
 
@@ -11,9 +12,10 @@ use crate::domain::{
     UnmatchedTokenState,
 };
 use crate::policy::{Ranker, SchedulerPolicy};
+#[cfg(verus_keep_ghost)]
+use crate::proofs::spec_job_precedes;
 use crate::proofs::{
-    EligibleQueueCounts, PlannedDisposition, compare_job_order,
-    plan_disposition_action_with_eligible, selected_count,
+    EligibleQueueCounts, PlannedDisposition, plan_disposition_action_with_eligible, selected_count,
 };
 
 /// Maximum number of `JobId`s permitted in one [`SelectedBatch`] (`1024`, matching `Capacity`).
@@ -291,10 +293,44 @@ impl SessionDisposition {
     }
 }
 
+verin::verus! {
+    /// Order two `Job`s by `Ranker` key, then `CausalDepth`, then `JobId`.
+    ///
+    /// `rank_order` is the order of the two `Ranker` keys. Each pair holds the raw
+    /// `CausalDepth` and the `JobId` of one `Job`. Two distinct `Job`s never compare as
+    /// `Equal`, because their `JobId`s differ.
+    #[must_use]
+    pub(crate) fn compare_job_order(
+        rank_order: Ordering,
+        lhs: (u16, JobId),
+        rhs: (u16, JobId),
+    ) -> (out: Ordering)
+        ensures
+            out == Ordering::Less <==> spec_job_precedes(rank_order, lhs, rhs),
+            out == Ordering::Equal
+                <==> (rank_order == Ordering::Equal && lhs.0 == rhs.0 && lhs.1@ == rhs.1@),
+    {
+        match rank_order {
+            Ordering::Less => Ordering::Less,
+            Ordering::Greater => Ordering::Greater,
+            Ordering::Equal => {
+                let (lhs_id, rhs_id) = (lhs.1.as_u64(), rhs.1.as_u64());
+                if lhs.0 < rhs.0 || (lhs.0 == rhs.0 && lhs_id < rhs_id) {
+                    Ordering::Less
+                } else if lhs.0 == rhs.0 && lhs_id == rhs_id {
+                    Ordering::Equal
+                } else {
+                    Ordering::Greater
+                }
+            }
+        }
+    }
+}
+
 fn cmp_ranked_jobs<K: Ord>(
     lhs: &(K, &CreatedJobSummary),
     rhs: &(K, &CreatedJobSummary),
-) -> std::cmp::Ordering {
+) -> Ordering {
     let ((lhs_key, lhs_job), (rhs_key, rhs_job)) = (lhs, rhs);
     compare_job_order(
         lhs_key.cmp(rhs_key),

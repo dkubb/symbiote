@@ -299,6 +299,27 @@ mod rank_created_jobs {
     }
 }
 
+mod compare_job_order {
+    use core::cmp::Ordering;
+
+    use symbiote_kernel::JobId;
+
+    use super::super::compare_job_order;
+
+    #[test]
+    fn orders_by_rank_then_causal_depth_then_job_id() {
+        let (low, high) = (JobId::const_new::<1>(), JobId::const_new::<2>());
+
+        assert_eq!(compare_job_order(Ordering::Less, (1, high), (0, low)), Ordering::Less);
+        assert_eq!(compare_job_order(Ordering::Greater, (0, low), (1, high)), Ordering::Greater);
+        assert_eq!(compare_job_order(Ordering::Equal, (0, high), (1, low)), Ordering::Less);
+        assert_eq!(compare_job_order(Ordering::Equal, (1, low), (0, high)), Ordering::Greater);
+        assert_eq!(compare_job_order(Ordering::Equal, (1, low), (1, high)), Ordering::Less);
+        assert_eq!(compare_job_order(Ordering::Equal, (1, high), (1, low)), Ordering::Greater);
+        assert_eq!(compare_job_order(Ordering::Equal, (1, low), (1, low)), Ordering::Equal);
+    }
+}
+
 mod plan_submissions {
     use super::*;
 
