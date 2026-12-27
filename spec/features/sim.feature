@@ -477,3 +477,15 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And commands that run at the same time never write the same event identifier twice, with any contended writer refused cleanly and read-only commands still succeeding
       And the claims and preference rules that a later command sees follow from the rulings
       And each undecided observation has one proposal, which is recorded once
+
+  Rule: A backtest changes something only for a result and an accepted rule
+
+    @SIM-47 @DST
+    Scenario: Many backtests over one repository and one signal log keep to what the detector and a person said
+      Given detectors that find something, find nothing or are broken, commands that fail at any point, and rules that a person accepts, rejects or contests
+      When sym babl-f backtest runs many times with one signal log, with and without a burn-down, while others save the rule file or propose the rule again
+      Then a run has a result exactly if both detector runs worked, each command that counts worked, and the burn-down is allowed before and after them
+      And the detector sees the parent and then the fix, each in a worktree of its own, with the rule file as it was at the start
+      And a result adds one signal with what the detector told, and a run without a result adds none
+      And a branch or a task is made only for a rule that was accepted for this candidate, and no other one changes
+      And no worktree, target directory or copy of the rule file is left

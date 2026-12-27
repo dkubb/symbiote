@@ -63,6 +63,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "atlas_routing",
     "atlas_routing_contract",
     "atlas_worlds",
+    "backtest_loop",
     "cancel_wait",
     "cgroup_leaf",
     "cli_stop_contract",
