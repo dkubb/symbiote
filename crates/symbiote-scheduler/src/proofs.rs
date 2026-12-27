@@ -386,7 +386,7 @@ verin::verus! {
     /// Compute the verified [`AvailableCapacity`] (`0..=1024`) from `capacity` and `admitted`.
     #[inline]
     #[must_use]
-    pub fn available_capacity(
+    fn available_capacity(
         capacity: Capacity,
         admitted: AdmissionCount,
     ) -> (out: AvailableCapacity)
@@ -398,7 +398,8 @@ verin::verus! {
         AvailableCapacity::remaining(capacity, admitted)
     }
 
-    /// Verified payload-carrying disposition action returned by [`plan_disposition_action`].
+    /// Verified payload-carrying disposition action returned by
+    /// [`plan_disposition_action_with_eligible`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum PlannedDisposition {
         /// Select `1..=1024` ranked `Created` `Job`s bounded by remaining capacity and queue length,
@@ -417,90 +418,7 @@ verin::verus! {
         Waiting,
     }
 
-    /// Plan the verified four-state [`PlannedDisposition`] directly through [`classify_disposition`].
-    ///
-    /// Connects production `plan_submissions` and `plan_diagnosis` directly to the Verus-verified
-    /// disposition priority law (`Selected` > `Blocked` > `Stuck` > `Waiting`) and proven non-empty
-    /// batch/count invariants without unreachable fallback branches.
-    #[inline]
-    #[must_use]
-    pub fn plan_disposition_action(
-        capacity: Capacity,
-        admitted: AdmissionCount,
-        created: CreatedJobCount,
-        unmatched_tokens: UnmatchedTokenState,
-        ready_work: ReadyWorkState,
-    ) -> (out: PlannedDisposition)
-        ensures
-            ({
-                let created_queue = if created@ > 0 {
-                    CreatedQueueState::NonEmpty
-                } else {
-                    CreatedQueueState::Empty
-                };
-                let avail = spec_remaining_capacity(capacity@ as int, admitted@ as int);
-                let kind = spec_classify_disposition(
-                    created_queue,
-                    avail,
-                    admitted@ as int,
-                    unmatched_tokens,
-                    ready_work,
-                );
-                match out {
-                    PlannedDisposition::Selected { batch_len, counts } => (
-                        kind == DispositionKind::Selected
-                        && batch_len == spec_selected_count(
-                            capacity@ as int,
-                            admitted@ as int,
-                            created@ as int,
-                        )
-                        && 1 <= batch_len && batch_len <= 1024
-                        && batch_len <= created@
-                        && counts.spec_admitted() == admitted
-                        && counts.spec_queued() == created
-                        && BlockedCounts::spec_non_empty(admitted, created)
-                    ),
-                    PlannedDisposition::Blocked(counts) => (
-                        kind == DispositionKind::Blocked
-                        && counts.spec_admitted() == admitted
-                        && counts.spec_queued() == created
-                        && BlockedCounts::spec_non_empty(admitted, created)
-                    ),
-                    PlannedDisposition::Stuck => (
-                        kind == DispositionKind::Stuck
-                        && created@ == 0
-                        && admitted@ == 0
-                        && unmatched_tokens == UnmatchedTokenState::Present
-                        && ready_work == ReadyWorkState::None
-                    ),
-                    PlannedDisposition::Waiting => (
-                        kind == DispositionKind::Waiting
-                        && created@ == 0
-                        && admitted@ == 0
-                    ),
-                }
-            }),
-    {
-        let created_queue = if created.as_usize() > 0 {
-            CreatedQueueState::NonEmpty
-        } else {
-            CreatedQueueState::Empty
-        };
-        let avail = available_capacity(capacity, admitted);
-        match classify_disposition(created_queue, avail, admitted, unmatched_tokens, ready_work) {
-            DispositionKind::Selected => PlannedDisposition::Selected {
-                batch_len: selected_count(capacity, admitted, created),
-                counts: BlockedCounts::from_proven_non_empty(admitted, created),
-            },
-            DispositionKind::Blocked => {
-                PlannedDisposition::Blocked(BlockedCounts::from_proven_non_empty(admitted, created))
-            }
-            DispositionKind::Stuck => PlannedDisposition::Stuck,
-            DispositionKind::Waiting => PlannedDisposition::Waiting,
-        }
-    }
-
-    /// Plan the verified four-state `PlannedDisposition` when only `eligible_created`
+    /// Plan the verified four-state [`PlannedDisposition`] when only `eligible_created`
     /// of `total_created` `Created` `Job`s belong to `Active`, unpaused `Session`s.
     ///
     /// Enforces per-`Session` pause and cancellation isolation:
@@ -510,7 +428,7 @@ verin::verus! {
     /// - When `eligible_created == 0` while `total_created > 0` (all queued jobs belong to
     ///   paused or cancelled `Session`s) or `admitted > 0`, returns `Blocked` with
     ///   Verus-proven non-empty `(admitted, total_created)`.
-    /// - Otherwise reduces identically to `plan_disposition_action`.
+    /// - Otherwise dispatches `Stuck` or `Waiting` directly through [`classify_disposition`].
     #[inline]
     #[must_use]
     pub fn plan_disposition_action_with_eligible(
@@ -609,7 +527,7 @@ verin::verus! {
 
     /// Prove that when all `Created` `Job`s are eligible (`eligible_created == total_created`),
     /// [`plan_disposition_action_with_eligible`] produces the exact same disposition kind as
-    /// [`plan_disposition_action`].
+    /// [`classify_disposition`].
     pub proof fn lemma_eligible_disposition_agrees_when_all_eligible(
         capacity: Capacity,
         admitted: AdmissionCount,
