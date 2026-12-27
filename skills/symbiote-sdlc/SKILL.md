@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v7"
+  version: "2026-12-v8"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -90,10 +90,11 @@ Compose these existing skills for their owned methods:
   re-observation loop, question tasks, and Git reconciliation.
 - `daas` — governing engineering principles, trade-off discipline, and audit
   approval rules.
-- `sdlc` — portable architectures, verification ladder, bug-to-class fan-out,
-  probe-first flag-and-fix promotion, cluster escalation, current-state
-  documentation, and dual-adversarial convergence rules (this SOP supplies only
-  Symbiote-local bindings).
+- `sdlc` — portable architectures, verification ladder, consolidated
+  `rust-test-isolator` (`rti`) coverage/mutation workflow, bug-to-class
+  fan-out, probe-first flag-and-fix promotion, cluster escalation,
+  current-state documentation, and dual-adversarial convergence rules (this SOP
+  supplies only Symbiote-local bindings).
 - `data-modelling` — domain allowlists, state-space reduction, type-driven
   invariants, execution coverage, and mutation evidence.
 - `state-space-minimization` and `state-space-minimization-formal` — shrinking
@@ -128,7 +129,8 @@ Load these local references when needed:
   manifest, and CI SHA pinning.
 - [`references/gates.md`](references/gates.md) — exact trigger-to-gate matrix,
   Direct Atomic, `[WIP]`-to-atomic, and `trailblazer` lane strategies, Gate
-  Honesty rules, RTI test layout, and failure diagnosis.
+  Honesty rules, `rust-test-isolator` (`rti`) commands and transitional test
+  layout, and failure diagnosis.
 - [`references/triad-and-glossary.md`](references/triad-and-glossary.md) —
   lockstep rules for Glossary, Gherkin-first STE specs, `verin` + Verus (with
   sparing Lean at edges), Rust docstrings, tiering by maturity, and
@@ -153,14 +155,15 @@ Fresh workers load their active Work Stratum rubric (plus one adjacent stratum
 when explicitly referenced by a cross-boundary task contract) and compact hard
 constraints (`#![forbid(unsafe_code)]`, zero Python, zero Verus escapes,
 product-vs-SDLC commit separation, `Task:` trailers, current-state-only docs on
-`main`) instead of reading all references wholesale:
+`main`, sequential `rti --mutate` per checkout, never treat `rti` exit `2` as
+pass) instead of reading all references wholesale:
 
 | Work Stratum | Load These Rubrics |
 | --- | --- |
 | `L4 Governance` | Process §§ 1, 5; `recursive-ratchet.md`; `babl-f-pack-schema.md`; `dst-hunt-loop.md` § 1; `L4` rules in `spec/PREFERENCES.md` |
 | `L3 Architecture and Boundaries` | `repo-baseline.md`; `gates.md` §§ 1, 3, 9; `dst-hunt-loop.md` §§ 1, 6; `L3` rules in `spec/PREFERENCES.md` |
 | `L2 Contracts and Data Models` | Process § 3; `triad-and-glossary.md`; `gates.md` § 8; `dst-hunt-loop.md` §§ 1, 2, 4, 5; `L2` rules in `spec/PREFERENCES.md` |
-| `L1 Concrete Execution and Triage` | Process §§ 2, 4; `gates.md` §§ 1, 2, 4, 5, 6, 7; `dst-hunt-loop.md` §§ 1, 3, 6; `L1` rules in `spec/PREFERENCES.md` |
+| `L1 Concrete Execution and Triage` | Process §§ 2, 4; `gates.md` §§ 1–7; `dst-hunt-loop.md` §§ 1, 3, 6; `L1` rules in `spec/PREFERENCES.md` |
 
 ## Process
 
