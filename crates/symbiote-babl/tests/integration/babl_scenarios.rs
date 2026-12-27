@@ -8,15 +8,16 @@ use symbiote_babl::{
     MutationExitCheck, ObservationPayload, OrthogonalChallengeKind, PreferenceAlignmentKind,
     PreferenceRule, PreferenceStatus, PreferenceTension, PreferenceTensionError, PreventionLayer,
     ProposalPayload, ProposalPayloadError, RationaleText, ReproWitness, RequirementTag,
-    RequirementTagError, RetirementGateStatus, RuleId, RulingError, RulingRequest,
-    SignalAdmissionError, SignalBody, SignalBodyKind, SignalEvent, SignalEventError,
-    SignalEventParams, SignalLane, SignalLog, SignalSource, SignalSummary, TradeOffCaseStudy,
-    TradeOffCaseStudyError, UnsupportedFormatVersion, WorkStratum, analyze_signal_log,
-    apply_human_ruling, build_backtest_signal_event, check_backtest_verdict, check_burndown_gate,
-    check_claim_transition, check_clean_backtest_catch, check_cross_preference_alignment,
-    check_human_verdict_status, check_layer_supersedes, check_source_allows_status,
-    classify_draft_branch_name, evaluate_burndown_gate, format_backtest_summary_text,
-    plan_promotions,
+    RequirementTagError, RetirementGateStatus, RuleId, RuleTransition, RuleTransitionKind,
+    RuleTransitions, RulingError, RulingRequest, SignalAdmissionError, SignalBody, SignalBodyKind,
+    SignalEvent, SignalEventError, SignalEventParams, SignalLane, SignalLog, SignalSource,
+    SignalSummary, TradeOffCaseStudy, TradeOffCaseStudyError, UnsupportedFormatVersion,
+    WorkStratum, analyze_signal_log, apply_human_ruling, build_backtest_signal_event,
+    check_backtest_verdict, check_burndown_gate, check_claim_transition,
+    check_clean_backtest_catch, check_cross_preference_alignment, check_human_verdict_status,
+    check_layer_supersedes, check_source_allows_status, classify_draft_branch_name,
+    evaluate_burndown_gate, format_backtest_summary_text, plan_promotions,
+    resolve_preference_states,
 };
 use symbiote_event_log::{CausalDepth, EventId, Refusal};
 use symbiote_kernel::ArtifactDigest;
@@ -208,8 +209,9 @@ fn babl_04_signal_event_cross_field_invariants_reject_illegal_combinations() -> 
     let ruling = SignalBody::HumanRuling(HumanRulingPayload {
         target_event: parent,
         verdict: HumanVerdict::Deferred,
-        rationale,
+        rationale: rationale.clone(),
         trade_off: None,
+        rule_transitions: Some(RuleTransitions::empty()),
     });
     assert_eq!(
         make_event(
@@ -224,7 +226,7 @@ fn babl_04_signal_event_cross_field_invariants_reject_illegal_combinations() -> 
     );
     assert_eq!(
         make_event(
-            oid,
+            oid.clone(),
             SignalSource::HumanRuling,
             WorkStratum::L3,
             ClaimStatus::Proposed,
@@ -232,6 +234,36 @@ fn babl_04_signal_event_cross_field_invariants_reject_illegal_combinations() -> 
             ruling,
         ),
         Err(SignalEventError::MissingRulingParent { target_event: parent })
+    );
+    assert_unauthorized_rule_transitions_rejected(oid, parent, rationale)
+}
+
+fn assert_unauthorized_rule_transitions_rejected(
+    oid: GitOid,
+    parent: EventId,
+    rationale: RationaleText,
+) -> Result<(), String> {
+    let illegal_transitions = RuleTransitions::try_new(vec![RuleTransition {
+        rule_id: RuleId::try_new(String::from("r:old")).map_err(|e| format!("{e:?}"))?,
+        target: RuleTransitionKind::Superseded,
+    }])
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        make_event(
+            oid,
+            SignalSource::HumanRuling,
+            WorkStratum::L3,
+            ClaimStatus::Rejected,
+            CausalParents::try_new(vec![parent]).ok().unwrap_or_default(),
+            SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: parent,
+                verdict: HumanVerdict::Rejected,
+                rationale,
+                trade_off: None,
+                rule_transitions: Some(illegal_transitions),
+            }),
+        ),
+        Err(SignalEventError::UnauthorizedRuleTransitions { verdict: HumanVerdict::Rejected })
     );
     Ok(())
 }
@@ -322,7 +354,13 @@ fn ruling_body(
     rationale: RationaleText,
     trade_off: Option<TradeOffCaseStudy>,
 ) -> SignalBody {
-    SignalBody::HumanRuling(HumanRulingPayload { target_event, verdict, rationale, trade_off })
+    SignalBody::HumanRuling(HumanRulingPayload {
+        target_event,
+        verdict,
+        rationale,
+        trade_off,
+        rule_transitions: None,
+    })
 }
 
 fn assert_projected_terminal_refusal(
@@ -580,6 +618,18 @@ fn babl_08_tampered_wire_payloads_fail_closed() {
                 1,
             ),
             base_ruling.replacen("{ \"producer\": 1, \"seq\": 2 }", "", 1),
+            base_ruling.replacen(
+                "\"verdict\": \"accepted\",",
+                "\"verdict\": \"accepted\", \"rule_transitions\": [{\"rule_id\": \"pref:a\", \"target\": \"superseded\"}, {\"rule_id\": \"pref:a\", \"target\": \"retired\"}],",
+                1,
+            ),
+            base_ruling
+                .replacen("\"status\": \"accepted\",", "\"status\": \"rejected\",", 1)
+                .replacen(
+                    "\"verdict\": \"accepted\",",
+                    "\"verdict\": \"rejected\", \"rule_transitions\": [{\"rule_id\": \"pref:a\", \"target\": \"retired\"}],",
+                    1,
+                ),
             base_obs.replacen(
                 "\"causal_parents\": [],",
                 "\"causal_parents\": [], \"extra_unknown\": 1,",
@@ -910,17 +960,39 @@ fn babl_16_human_ruling_validates_gates_and_updates_active_preference_ranking() 
     );
     assert_eq!(prefs[0].status, PreferenceStatus::Active);
 
-    // Verified mutation exit gate succeeds and retires the superseded preference.
-    let accepted = apply_human_ruling(
+    let initial_prefs = prefs.clone();
+    assert_retire_with_long_rationale_replays(
         &mut log,
         &mut prefs,
+        &initial_prefs,
+        prop_id,
+        oid.clone(),
+        old_rule_id,
+    )?;
+
+    let after = plan_promotions(&log, &prefs);
+    assert!(after.proposals[0].evidence.score < score_before);
+    assert_superseded_accepted_proposal(&mut log, &mut prefs, prop_id, oid)?;
+    Ok(())
+}
+
+fn assert_retire_with_long_rationale_replays(
+    log: &mut SignalLog,
+    prefs: &mut [PreferenceRule],
+    initial_prefs: &[PreferenceRule],
+    prop_id: EventId,
+    oid: GitOid,
+    old_rule_id: RuleId,
+) -> Result<(), String> {
+    let accepted = apply_human_ruling(
+        log,
+        prefs,
         RulingRequest {
             event_id: ev_id(3, 1)?,
             target_event: prop_id,
             verdict: HumanVerdict::Accepted,
-            commit_oid: oid.clone(),
-            rationale: RationaleText::try_new(String::from("all mutants killed"))
-                .map_err(|e| format!("{e:?}"))?,
+            commit_oid: oid,
+            rationale: RationaleText::try_new("a".repeat(4096)).map_err(|e| format!("{e:?}"))?,
             trade_off: None,
             supersedes_rule: Some(old_rule_id),
             retirement_gate: Some(MutationExitCheck {
@@ -935,10 +1007,7 @@ fn babl_16_human_ruling_validates_gates_and_updates_active_preference_ranking() 
     .map_err(|e| format!("{e:?}"))?;
     assert_eq!(accepted.resulting_status, ClaimStatus::Accepted);
     assert_eq!(prefs[0].status, PreferenceStatus::Retired);
-
-    let after = plan_promotions(&log, &prefs);
-    assert!(after.proposals[0].evidence.score < score_before);
-    assert_superseded_accepted_proposal(&mut log, &mut prefs, prop_id, oid)?;
+    assert_eq!(resolve_preference_states(initial_prefs, log)[0].status, PreferenceStatus::Retired);
     Ok(())
 }
 
@@ -1054,6 +1123,7 @@ fn babl_20_backtest_verdict_footprint_and_burndown_gate_enforce_safety_bounds() 
             rationale: RationaleText::try_new(String::from("ratified"))
                 .map_err(|e| format!("{e:?}"))?,
             trade_off: None,
+            rule_transitions: None,
         }),
     )
     .map_err(|e| format!("{e:?}"))?;

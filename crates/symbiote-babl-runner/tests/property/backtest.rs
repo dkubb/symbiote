@@ -197,6 +197,7 @@ fn seed_ratified_file(path: &std::path::Path, rule_name: &str) -> Option<()> {
             verdict: HumanVerdict::Accepted,
             rationale: RationaleText::try_new("ratified".to_owned()).ok()?,
             trade_off: None,
+            rule_transitions: None,
         }),
     })
     .ok()?;

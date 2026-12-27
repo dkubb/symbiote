@@ -9,9 +9,9 @@ use symbiote_babl::{
     HumanRulingPayload, HumanVerdict, LinkedTags, MutantSpec, MutationExitCheck,
     ObservationPayload, PreferenceAlignmentKind, PreferenceRule, PreferenceStatus,
     PreferenceTension, PreventionLayer, ProposalPayload, RationaleText, ReproWitness,
-    RetirementGateStatus, RuleId, SignalBody, SignalEvent, SignalEventParams, SignalLog,
-    SignalSource, SignalSummary, TradeOffCaseStudy, WorkStratum, check_cross_preference_alignment,
-    resolve_preference_states,
+    RetirementGateStatus, RuleId, RuleTransition, RuleTransitionKind, RuleTransitions, SignalBody,
+    SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, TradeOffCaseStudy,
+    WorkStratum, check_cross_preference_alignment, resolve_preference_states,
 };
 #[cfg(feature = "serde")]
 use symbiote_babl::{CompactionProposal, PreferenceAlignmentFinding};
@@ -142,6 +142,7 @@ proptest! {
                 rationale: RationaleText::try_new(marked)
                     .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                 trade_off: None,
+                rule_transitions: None,
             }),
         })
         .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -333,6 +334,7 @@ proptest! {
                     rationale: RationaleText::try_new(String::from("ok [retires=r:ret] [supersedes=r:missing]"))
                         .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                     trade_off: Some(study),
+                    rule_transitions: None,
                 }),
             })
             .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -357,6 +359,7 @@ proptest! {
                     rationale: RationaleText::try_new(String::from("deferred"))
                         .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                     trade_off: None,
+                    rule_transitions: None,
                 }),
             })
             .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -479,6 +482,7 @@ mod check_cross_preference_alignment {
                     verdict: first_verdict,
                     rationale: RationaleText::try_new(String::from("r1")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                     trade_off: None,
+                    rule_transitions: Some(RuleTransitions::empty()),
                 }),
             })
             .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -499,6 +503,7 @@ mod check_cross_preference_alignment {
                         verdict: HumanVerdict::Contested,
                         rationale: RationaleText::try_new(String::from("r2")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                         trade_off: None,
+                        rule_transitions: Some(RuleTransitions::empty()),
                     }),
                 })
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -555,6 +560,7 @@ mod resolve_preference_states {
             verdict in prop::sample::select(HumanVerdict::members()),
             include_trade_off in any::<bool>(),
             retire_marker in any::<bool>(),
+            use_explicit in any::<bool>(),
         ) {
             let oid = GitOid::try_new("b".repeat(40))
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -632,6 +638,38 @@ mod resolve_preference_states {
             } else {
                 None
             };
+            let applies_transitions = matches!(
+                verdict,
+                HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+            );
+            let explicit_transitions = if use_explicit {
+                if applies_transitions {
+                    let target = if retire_marker {
+                        RuleTransitionKind::Retired
+                    } else {
+                        RuleTransitionKind::Superseded
+                    };
+                    Some(
+                        RuleTransitions::try_new(vec![
+                            RuleTransition {
+                                rule_id: RuleId::try_new(String::from("r:explicit"))
+                                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                                target,
+                            },
+                            RuleTransition {
+                                rule_id: RuleId::try_new(String::from("r:missing"))
+                                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                                target: RuleTransitionKind::Superseded,
+                            },
+                        ])
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    )
+                } else {
+                    Some(RuleTransitions::empty())
+                }
+            } else {
+                None
+            };
             if verdict != HumanVerdict::Contested {
                 let r_ev = SignalEvent::try_new(SignalEventParams {
                     format_version: FormatVersion::V1,
@@ -648,6 +686,7 @@ mod resolve_preference_states {
                         rationale: RationaleText::try_new(String::from(marker_text))
                             .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                         trade_off: study,
+                        rule_transitions: explicit_transitions,
                     }),
                 })
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -658,14 +697,11 @@ mod resolve_preference_states {
                 rule("r:win", WorkStratum::L2, PreventionLayer::TypeShape, "t:1", &[], None)?,
                 rule("r:yield", WorkStratum::L2, PreventionLayer::Guidance, "t:1", &[], None)?,
                 rule("r:marked", WorkStratum::L2, PreventionLayer::Evaluation, "t:2", &[], None)?,
+                rule("r:explicit", WorkStratum::L2, PreventionLayer::Guidance, "t:3", &[], None)?,
             ];
             let resolved = resolve_preference_states(&rules, &log);
             prop_assert!(resolve_preference_states(&[], &log).is_empty());
 
-            let applies_markers = matches!(
-                verdict,
-                HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
-            );
             if include_trade_off && verdict != HumanVerdict::Contested {
                 prop_assert_eq!(resolved[0].status, PreferenceStatus::Active);
                 prop_assert_eq!(resolved[1].status, PreferenceStatus::Superseded);
@@ -673,15 +709,29 @@ mod resolve_preference_states {
                 prop_assert_eq!(resolved[0].status, PreferenceStatus::Contested);
                 prop_assert_eq!(resolved[1].status, PreferenceStatus::Contested);
             }
-            if applies_markers {
-                let expected_marked = if retire_marker {
-                    PreferenceStatus::Retired
+            let expected_target = if retire_marker {
+                PreferenceStatus::Retired
+            } else {
+                PreferenceStatus::Superseded
+            };
+            if use_explicit {
+                // Explicit rule_transitions never parse `[retires=...]` / `[supersedes=...]` from text.
+                prop_assert_eq!(resolved[2].status, PreferenceStatus::Active);
+                let expected_explicit = if applies_transitions {
+                    expected_target
                 } else {
-                    PreferenceStatus::Superseded
+                    PreferenceStatus::Active
+                };
+                prop_assert_eq!(resolved[3].status, expected_explicit);
+            } else {
+                // Legacy V1 fallback (rule_transitions == None) replays markers only on agreeing verdicts.
+                let expected_marked = if applies_transitions {
+                    expected_target
+                } else {
+                    PreferenceStatus::Active
                 };
                 prop_assert_eq!(resolved[2].status, expected_marked);
-            } else {
-                prop_assert_eq!(resolved[2].status, PreferenceStatus::Active);
+                prop_assert_eq!(resolved[3].status, PreferenceStatus::Active);
             }
         }
     }

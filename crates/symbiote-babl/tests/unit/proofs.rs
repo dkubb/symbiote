@@ -8,7 +8,9 @@ use symbiote_babl::{
     check_failure_class_target_layer, check_format_version_wire, check_human_verdict_status,
     check_layer_gain, check_layer_supersedes, check_orthogonal_challenge_kind,
     check_preference_transition, check_promote_one_layer, check_retirement_gate,
-    check_route_prevention_layer, check_source_allows_status,
+    check_route_prevention_layer, check_should_parse_legacy_rationale_markers,
+    check_source_allows_status, check_status_applies_rule_transitions,
+    check_verdict_applies_rule_transitions,
 };
 
 mod check_format_version_wire {
@@ -476,6 +478,49 @@ mod check_burndown_gate {
                     assert_eq!(check_burndown_gate(mode, status, branch), expected);
                 }
             }
+        }
+    }
+}
+
+mod check_verdict_applies_rule_transitions {
+    use super::*;
+
+    #[test]
+    fn permits_only_accepted_modified_and_superseded() {
+        assert!(check_verdict_applies_rule_transitions(HumanVerdict::Accepted));
+        assert!(check_verdict_applies_rule_transitions(HumanVerdict::Modified));
+        assert!(check_verdict_applies_rule_transitions(HumanVerdict::Superseded));
+        assert!(!check_verdict_applies_rule_transitions(HumanVerdict::Rejected));
+        assert!(!check_verdict_applies_rule_transitions(HumanVerdict::Contested));
+        assert!(!check_verdict_applies_rule_transitions(HumanVerdict::Deferred));
+    }
+}
+
+mod check_status_applies_rule_transitions {
+    use super::*;
+
+    #[test]
+    fn permits_only_accepted_and_superseded() {
+        for &status in ClaimStatus::members() {
+            assert_eq!(
+                check_status_applies_rule_transitions(status),
+                matches!(status, ClaimStatus::Accepted | ClaimStatus::Superseded)
+            );
+        }
+    }
+}
+
+mod check_should_parse_legacy_rationale_markers {
+    use super::*;
+
+    #[test]
+    fn parses_legacy_markers_only_when_explicit_transitions_absent_and_status_applies() {
+        for &status in ClaimStatus::members() {
+            assert!(!check_should_parse_legacy_rationale_markers(true, status));
+            assert_eq!(
+                check_should_parse_legacy_rationale_markers(false, status),
+                check_status_applies_rule_transitions(status)
+            );
         }
     }
 }

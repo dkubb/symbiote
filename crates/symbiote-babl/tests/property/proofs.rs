@@ -10,7 +10,9 @@ use symbiote_babl::{
     check_failure_class_target_layer, check_format_version_wire, check_human_verdict_status,
     check_layer_gain, check_layer_supersedes, check_orthogonal_challenge_kind,
     check_preference_transition, check_promote_one_layer, check_retirement_gate,
-    check_route_prevention_layer, check_source_allows_status,
+    check_route_prevention_layer, check_should_parse_legacy_rationale_markers,
+    check_source_allows_status, check_status_applies_rule_transitions,
+    check_verdict_applies_rule_transitions,
 };
 
 mod check_format_version_wire {
@@ -482,6 +484,62 @@ mod check_burndown_gate {
             } else {
                 prop_assert_eq!(gate, BurndownGateStatus::Permitted);
                 prop_assert!(gate.permits_execution());
+            }
+        }
+    }
+}
+
+mod check_verdict_applies_rule_transitions {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn agrees_with_resulting_claim_status(
+            verdict in prop::sample::select(HumanVerdict::members()),
+        ) {
+            let expected = matches!(
+                verdict,
+                HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
+            );
+            prop_assert_eq!(check_verdict_applies_rule_transitions(verdict), expected);
+            prop_assert_eq!(
+                check_verdict_applies_rule_transitions(verdict),
+                check_status_applies_rule_transitions(check_human_verdict_status(verdict))
+            );
+        }
+    }
+}
+
+mod check_status_applies_rule_transitions {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn matches_accepted_and_superseded_only(
+            status in prop::sample::select(ClaimStatus::members()),
+        ) {
+            prop_assert_eq!(
+                check_status_applies_rule_transitions(status),
+                matches!(status, ClaimStatus::Accepted | ClaimStatus::Superseded)
+            );
+        }
+    }
+}
+
+mod check_should_parse_legacy_rationale_markers {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn never_parses_when_explicit_rule_transitions_present(
+            has_explicit in any::<bool>(),
+            status in prop::sample::select(ClaimStatus::members()),
+        ) {
+            let parse_legacy = check_should_parse_legacy_rationale_markers(has_explicit, status);
+            if has_explicit {
+                prop_assert!(!parse_legacy);
+            } else {
+                prop_assert_eq!(parse_legacy, check_status_applies_rule_transitions(status));
             }
         }
     }

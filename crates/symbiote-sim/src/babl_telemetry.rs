@@ -516,6 +516,7 @@ fn verify_direct_observed_to_accepted_refused(log: &mut SignalLog, oid: GitOid) 
                         verdict: HumanVerdict::Accepted,
                         rationale,
                         trade_off: None,
+                        rule_transitions: None,
                     }),
                 })
                 .ok()

@@ -210,6 +210,7 @@ fn write_ratified_log(path: &std::path::Path, rule_name: &str) -> Result<(), Str
             verdict: HumanVerdict::Accepted,
             rationale: RationaleText::try_new("ratified".to_owned()).map_err(|e| e.to_string())?,
             trade_off: None,
+            rule_transitions: None,
         }),
     })
     .map_err(|e| e.to_string())?;

@@ -5,7 +5,13 @@
     ],
     "body": {
       "kind": "human_ruling",
-      "rationale": "Promote soft-limit handling to boundary proof and retire manual checklist. [retires=local:manual-soft-limit-checklist]",
+      "rationale": "Promote soft-limit handling to boundary proof and retire manual checklist.",
+      "rule_transitions": [
+        {
+          "rule_id": "local:manual-soft-limit-checklist",
+          "target": "retired"
+        }
+      ],
       "target_event": {
         "producer": 13,
         "seq": 1

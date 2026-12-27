@@ -190,6 +190,9 @@ pub struct GitSha1(String);
 pub struct GitSha256(String);
 
 verin::verus! {
+    /// Maximum number of distinct [`RuleId`] transitions recorded on one human ruling.
+    pub const MAX_RULE_TRANSITIONS: usize = 64;
+
     /// Validated immutable Git object identifier (exact 40-hex SHA-1 or 64-hex SHA-256).
     ///
     /// Intermediate lengths (`41..=63`) and non-hex characters are unrepresentable by

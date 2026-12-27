@@ -13,12 +13,14 @@ use vstd::prelude::{Seq, View, int, use_type_invariant};
 
 use crate::domain::{
     ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MAX_AFFECTED_CRATES,
-    MAX_CAUSAL_PARENTS, MAX_LINKED_TAGS, MutantSpec, PreventionLayer, RationaleText,
-    RequirementTag, RuleId, SignalSource, SignalSummary, UnsupportedFormatVersion, WorkStratum,
+    MAX_CAUSAL_PARENTS, MAX_LINKED_TAGS, MAX_RULE_TRANSITIONS, MutantSpec, PreventionLayer,
+    RationaleText, RequirementTag, RuleId, SignalSource, SignalSummary, UnsupportedFormatVersion,
+    WorkStratum,
 };
+use crate::preference::{PreferenceStatus, RetirementGateStatus};
 use crate::proofs::{
     check_body_status_compatible, check_clean_backtest_catch, check_layer_supersedes,
-    check_source_allows_status,
+    check_source_allows_status, check_verdict_applies_rule_transitions,
 };
 
 /// Closed four-variant discriminator classifying a [`SignalBody`].
@@ -680,6 +682,313 @@ impl ProposalPayload {
     }
 }
 
+/// Closed two-variant absorbing preference transition recorded explicitly on a
+/// [`HumanRulingPayload`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleTransitionKind {
+    /// Transition the target preference rule to [`PreferenceStatus::Superseded`].
+    #[verin(wire = "superseded")]
+    Superseded,
+    /// Transition the target preference rule to [`PreferenceStatus::Retired`].
+    #[verin(wire = "retired")]
+    Retired,
+}
+
+verin::verus! {
+    impl RuleTransitionKind {
+        /// Spec mapping from `RuleTransitionKind` to its absorbing terminal `PreferenceStatus`.
+        pub open spec fn spec_target_status(self) -> PreferenceStatus {
+            match self {
+                Self::Superseded => PreferenceStatus::Superseded,
+                Self::Retired => PreferenceStatus::Retired,
+            }
+        }
+
+        /// Spec selection of `RuleTransitionKind` from an optional `RetirementGateStatus`.
+        pub open spec fn spec_for_retirement_gate(
+            gate: Option<RetirementGateStatus>,
+        ) -> Self {
+            match gate {
+                Some(status) if status.spec_is_satisfied() => Self::Retired,
+                _ => Self::Superseded,
+            }
+        }
+
+        /// Return the absorbing terminal [`PreferenceStatus`] targeted by this rule transition.
+        #[must_use]
+        pub const fn target_status(self) -> (res: PreferenceStatus)
+            ensures
+                res == self.spec_target_status(),
+                res.spec_is_terminal(),
+                !res.spec_is_active(),
+        {
+            match self {
+                Self::Superseded => PreferenceStatus::Superseded,
+                Self::Retired => PreferenceStatus::Retired,
+            }
+        }
+
+        /// Select [`Self::Retired`] iff `gate` is `Some(RetirementGateStatus::Satisfied)`,
+        /// otherwise [`Self::Superseded`].
+        #[must_use]
+        pub const fn for_retirement_gate(gate: Option<RetirementGateStatus>) -> (res: Self)
+            ensures
+                res == Self::spec_for_retirement_gate(gate),
+                (res == Self::Retired) <==> (gate == Some(RetirementGateStatus::Satisfied)),
+                (res == Self::Superseded) <==> (gate != Some(RetirementGateStatus::Satisfied)),
+        {
+            match gate {
+                Some(status) if status.is_satisfied() => Self::Retired,
+                _ => Self::Superseded,
+            }
+        }
+    }
+
+    /// Typed preference-rule transition recorded explicitly on a [`HumanRulingPayload`].
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct RuleTransition {
+        /// Target preference [`RuleId`] transitioned by the human ruling.
+        pub rule_id: RuleId,
+        /// Absorbing terminal [`RuleTransitionKind`] applied to `rule_id`.
+        pub target: RuleTransitionKind,
+    }
+
+    /// Verus-verified bounded list of [`RuleTransition`] entries capped at
+    /// [`MAX_RULE_TRANSITIONS`] with pairwise-distinct target [`RuleId`]s.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct RuleTransitions {
+        elements: Vec<RuleTransition>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for RuleTransitions {
+        type V = Seq<RuleTransition>;
+
+        closed spec fn view(&self) -> Seq<RuleTransition> {
+            self.elements@
+        }
+    }
+
+    impl RuleTransitions {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.elements@.len() <= MAX_RULE_TRANSITIONS
+                && (forall|i: int, j: int|
+                    0 <= i < j < self.elements@.len()
+                        ==> (#[trigger] self.elements@[i]).rule_id
+                            != (#[trigger] self.elements@[j]).rule_id)
+        }
+
+        /// Construct an empty [`RuleTransitions`] list.
+        #[must_use]
+        pub fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+        {
+            Self { elements: Vec::new() }
+        }
+
+        /// Construct a single-element [`RuleTransitions`] list.
+        #[must_use]
+        #[expect(
+            clippy::vec_init_then_push,
+            reason = "Verus proves Vec::with_capacity + push directly without vec! macro"
+        )]
+        pub(crate) fn from_singleton(transition: RuleTransition) -> (out: Self)
+            ensures
+                out@.len() == 1,
+                out@[0] == transition,
+        {
+            let mut elements = Vec::with_capacity(1);
+            elements.push(transition);
+            Self { elements }
+        }
+
+        /// Validate transition count (`<= MAX_RULE_TRANSITIONS`) and distinct target
+        /// [`RuleId`]s, constructing a [`RuleTransitions`] list.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`BoundedListError::TooManyElements`] if `elements.len() > MAX_RULE_TRANSITIONS`
+        /// or [`BoundedListError::DuplicateElement`] if any target [`RuleId`] repeats.
+        pub fn try_new(elements: Vec<RuleTransition>) -> (out: Result<Self, BoundedListError>)
+            requires
+                obeys_concrete_eq::<RuleId>(),
+            ensures
+                match out {
+                    Ok(list) => list@ == elements@
+                        && list@.len() <= MAX_RULE_TRANSITIONS
+                        && (forall|i: int, j: int|
+                            0 <= i < j < list@.len()
+                                ==> (#[trigger] list@[i]).rule_id
+                                    != (#[trigger] list@[j]).rule_id),
+                    Err(BoundedListError::TooManyElements { found, max }) => {
+                        elements@.len() > MAX_RULE_TRANSITIONS
+                            && found == elements@.len()
+                            && max == MAX_RULE_TRANSITIONS
+                    }
+                    Err(BoundedListError::DuplicateElement { index }) => {
+                        elements@.len() <= MAX_RULE_TRANSITIONS
+                            && index < elements@.len()
+                            && (exists|prev: int|
+                                0 <= prev < index as int
+                                    && (#[trigger] elements@[prev]).rule_id
+                                        == elements@[index as int].rule_id)
+                    }
+                },
+        {
+            let len = elements.len();
+            if len > MAX_RULE_TRANSITIONS {
+                return Err(BoundedListError::TooManyElements {
+                    found: len,
+                    max: MAX_RULE_TRANSITIONS,
+                });
+            }
+            let mut i: usize = 0;
+            while i < len
+                invariant
+                    i <= len,
+                    len == elements@.len(),
+                    len <= MAX_RULE_TRANSITIONS,
+                    obeys_concrete_eq::<RuleId>(),
+                    forall|a: int, b: int|
+                        0 <= a < b < i as int
+                            ==> (#[trigger] elements@[a]).rule_id
+                                != (#[trigger] elements@[b]).rule_id,
+                decreases len - i,
+            {
+                let mut j: usize = 0;
+                while j < i
+                    invariant
+                        j <= i,
+                        i < len,
+                        len == elements@.len(),
+                        len <= MAX_RULE_TRANSITIONS,
+                        obeys_concrete_eq::<RuleId>(),
+                        forall|a: int, b: int|
+                            0 <= a < b < i as int
+                                ==> (#[trigger] elements@[a]).rule_id
+                                    != (#[trigger] elements@[b]).rule_id,
+                        forall|prev: int|
+                            0 <= prev < j as int
+                                ==> (#[trigger] elements@[prev]).rule_id
+                                    != elements@[i as int].rule_id,
+                    decreases i - j,
+                {
+                    #[cfg(verus_keep_ghost)]
+                    proof {
+                        reveal(obeys_concrete_eq);
+                    }
+                    if elements[j].rule_id == elements[i].rule_id {
+                        return Err(BoundedListError::DuplicateElement { index: i });
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+            Ok(Self { elements })
+        }
+
+        /// Borrow the underlying validated transition slice.
+        #[must_use]
+        pub fn as_slice(&self) -> (out: &[RuleTransition])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_RULE_TRANSITIONS,
+                forall|i: int, j: int|
+                    0 <= i < j < out@.len()
+                        ==> (#[trigger] out@[i]).rule_id != (#[trigger] out@[j]).rule_id,
+        {
+            #[cfg(verus_keep_ghost)]
+            proof {
+                use_type_invariant(self);
+            }
+            self.elements.as_slice()
+        }
+
+        /// Return the number of transitions in this list (`<= MAX_RULE_TRANSITIONS`).
+        #[must_use]
+        pub fn len(&self) -> (out: usize)
+            ensures
+                out == self@.len(),
+                out <= MAX_RULE_TRANSITIONS,
+        {
+            #[cfg(verus_keep_ghost)]
+            proof {
+                use_type_invariant(self);
+            }
+            self.elements.len()
+        }
+
+        /// Return `true` iff this list contains zero rule transitions.
+        #[must_use]
+        pub fn is_empty(&self) -> (out: bool)
+            ensures
+                out <==> (self@.len() == 0),
+        {
+            self.len() == 0
+        }
+    }
+}
+
+impl Clone for RuleTransition {
+    fn clone(&self) -> Self {
+        Self { rule_id: self.rule_id.clone(), target: self.target }
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleTransitionWireDto {
+    rule_id: RuleId,
+    target: RuleTransitionKind,
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for RuleTransition {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RuleTransitionWireDto { rule_id: self.rule_id.clone(), target: self.target }
+            .serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for RuleTransition {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let dto = RuleTransitionWireDto::deserialize(deserializer)?;
+        Ok(Self { rule_id: dto.rule_id, target: dto.target })
+    }
+}
+
+impl Clone for RuleTransitions {
+    fn clone(&self) -> Self {
+        Self { elements: self.elements.clone() }
+    }
+}
+
+impl Default for RuleTransitions {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for RuleTransitions {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.elements.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for RuleTransitions {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Vec::<RuleTransition>::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Typed explicit human ruling payload targeting a causal parent signal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -694,6 +1003,14 @@ pub struct HumanRulingPayload {
     /// Optional resolved trade-off case study recorded alongside the ruling.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub trade_off: Option<TradeOffCaseStudy>,
+    /// Optional structured preference-rule transitions recorded explicitly by this ruling.
+    ///
+    /// Newly emitted rulings always populate `Some(...)` (including an empty list when
+    /// no preference rule transitioned) so replay never parses markers out of `rationale`.
+    /// Legacy V1 records lacking this field decode as `None` and fall back to historical
+    /// rationale marker extraction on replay.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub rule_transitions: Option<RuleTransitions>,
 }
 
 /// Closed discriminated payload carried by one [`SignalEvent`].
@@ -790,6 +1107,12 @@ pub enum SignalEventError {
     MissingRulingParent {
         /// Referenced target `EventId` absent from `causal_parents`.
         target_event: EventId,
+    },
+    /// A `HumanRuling` with a non-agreeing [`HumanVerdict`] cannot carry non-empty `rule_transitions`.
+    #[error("human_ruling verdict `{verdict}` cannot carry explicit rule_transitions")]
+    UnauthorizedRuleTransitions {
+        /// Non-agreeing human verdict declared alongside non-empty `rule_transitions`.
+        verdict: HumanVerdict,
     },
     /// A `PreferenceTension` body's stratum must match the enclosing signal's stratum.
     #[error(
@@ -888,6 +1211,17 @@ impl SignalEvent {
                 if !params.causal_parents.contains(&ruling.target_event) {
                     return Err(SignalEventError::MissingRulingParent {
                         target_event: ruling.target_event,
+                    });
+                }
+                let has_explicit_transitions = ruling
+                    .rule_transitions
+                    .as_ref()
+                    .is_some_and(|transitions| !transitions.is_empty());
+                if has_explicit_transitions
+                    && !check_verdict_applies_rule_transitions(ruling.verdict)
+                {
+                    return Err(SignalEventError::UnauthorizedRuleTransitions {
+                        verdict: ruling.verdict,
                     });
                 }
             }

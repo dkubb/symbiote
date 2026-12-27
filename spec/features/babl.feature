@@ -41,7 +41,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       And mismatched body and ClaimStatus combinations fail with IncompatibleBodyStatus
       And PreferenceTension and TradeOffCaseStudy reject identical competing rules
       And ProposalPayload rejects superseding a strictly stronger PreventionLayer
-      And HumanRuling fails closed when source is not HumanRuling or target_event is absent from causal_parents
+      And HumanRuling fails closed when source is not HumanRuling, target_event is absent from causal_parents, or a non-agreeing HumanVerdict carries non-empty RuleTransitions
 
   Rule: ReproWitness captures typed DST, mutant, historical backtest, and artifact evidence
 
@@ -75,7 +75,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
 
     @BABL-08
     Scenario: Tampered JSON payloads with unsupported FormatVersion or invariant violations fail closed
-      Given JSON payloads with omitted format_version, format_version 0, format_version 2, duplicate affected_crates, identical PreferenceTension rules, unparented HumanRuling targets, or unknown fields
+      Given JSON payloads with omitted format_version, format_version 0, format_version 2, duplicate affected_crates, identical PreferenceTension rules, unparented HumanRuling targets, duplicate or unauthorized RuleTransitions, or unknown fields
       When the JSON codec decodes each tampered payload into SignalEvent
       Then every tampered payload fails closed without constructing a SignalEvent
 
@@ -149,7 +149,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Given a SignalLog with Observed, Proposed, and Contested claims and active preference rules
       When human rulings apply Accepted, Modified, Superseded, Rejected, Contested, and Deferred verdicts with rationale, optional TradeOffCaseStudy, supersession links, and mutation exit checks
       Then missing target events, illegal ClaimStatus transitions, and unsatisfied retirement gates fail closed without mutating the SignalLog
-      And accepted superseding rulings transition superseded or retired preferences to absorbing terminal PreferenceStatus values that no longer boost future alignment scores
+      And accepted superseding rulings record explicit RuleTransitions separately from rationale text so superseded or retired preferences transition to absorbing terminal PreferenceStatus values across replay even under maximum-length or marker-quoting rationales and no longer boost future alignment scores
 
   Rule: The babl-f CLI report command summarizes clusters, preference states, and orthogonal challenges
 

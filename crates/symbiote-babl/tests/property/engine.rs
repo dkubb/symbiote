@@ -8,10 +8,11 @@ use symbiote_babl::{
     AffectedCrates, CausalParents, ClaimStatus, CrateName, FailureClass, FormatVersion, GitOid,
     HumanVerdict, LinkedTags, MutantSpec, MutationExitCheck, ObservationPayload,
     OrthogonalChallengeKind, PreferenceRule, PreferenceStatus, PreferenceTension, PreventionLayer,
-    ProposalPayload, RationaleText, ReproWitness, RequirementTag, RuleId, RulingError,
-    RulingRequest, SignalBody, SignalEvent, SignalEventParams, SignalLane, SignalLog, SignalSource,
-    SignalSummary, TradeOffCaseStudy, WorkStratum, analyze_signal_log, apply_human_ruling,
-    classify_observation_failure_class, effective_claim_status, plan_promotions,
+    ProposalPayload, RationaleText, ReproWitness, RequirementTag, RuleId, RuleTransition,
+    RuleTransitionKind, RuleTransitions, RulingError, RulingRequest, SignalBody, SignalEvent,
+    SignalEventParams, SignalLane, SignalLog, SignalSource, SignalSummary, TradeOffCaseStudy,
+    WorkStratum, analyze_signal_log, apply_human_ruling, classify_observation_failure_class,
+    effective_claim_status, plan_promotions, resolve_preference_states,
 };
 #[cfg(feature = "serde")]
 use symbiote_babl::{PromotionPlan, PromotionReport};
@@ -664,10 +665,13 @@ mod apply_human_ruling {
             mutants_tested in 0u32..3,
             mutants_killed in 0u32..3,
             include_trade_off in any::<bool>(),
+            quote_marker in any::<bool>(),
+            with_supersedes in any::<bool>(),
         ) {
             let mut log = SignalLog::with_defaults();
             let p1 = RuleId::try_new(String::from("p:1")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let p2 = RuleId::try_new(String::from("p:2")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let p3 = RuleId::try_new(String::from("p:3")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let prop_id = EventId::try_new(1, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let obs_id = EventId::try_new(1, 2).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
 
@@ -713,7 +717,7 @@ mod apply_human_ruling {
             .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             prop_assert!(log.admit(obs_id, obs_ev).is_ok());
 
-            let mut prefs = vec![
+            let initial_prefs = vec![
                 PreferenceRule {
                     rule_id: p1.clone(),
                     title: SignalSummary::try_new(String::from("p1")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
@@ -736,7 +740,19 @@ mod apply_human_ruling {
                     linked_tags: LinkedTags::empty(),
                     supersedes_rule: None,
                 },
+                PreferenceRule {
+                    rule_id: p3.clone(),
+                    title: SignalSummary::try_new(String::from("p3")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    stratum: WorkStratum::L2,
+                    layer: PreventionLayer::Guidance,
+                    status: PreferenceStatus::Active,
+                    topic: p3.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    supersedes_rule: None,
+                },
             ];
+            let mut prefs = initial_prefs.clone();
 
             // Unknown target fails closed.
             let missing_id = EventId::try_new(99, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -797,6 +813,14 @@ mod apply_human_ruling {
                 mutants_killed,
                 witness: None,
             };
+            let rationale_raw = if quote_marker {
+                String::from("Quotes [retires=p:3] [supersedes=p:2] without changing rules")
+            } else {
+                "r".repeat(4096)
+            };
+            let rationale_val = RationaleText::try_new(rationale_raw.clone())
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let supersedes_rule = with_supersedes.then(|| p2.clone());
             let res = apply_human_ruling(
                 &mut log,
                 &mut prefs,
@@ -805,9 +829,9 @@ mod apply_human_ruling {
                     target_event: prop_id,
                     verdict,
                     commit_oid: oid()?,
-                    rationale: RationaleText::try_new("r".repeat(4096)).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    rationale: rationale_val,
                     trade_off: trade_off.clone(),
-                    supersedes_rule: Some(p2.clone()),
+                    supersedes_rule,
                     retirement_gate: Some(gate.clone()),
                 },
             );
@@ -827,21 +851,45 @@ mod apply_human_ruling {
                     prop_assert_eq!(outcome.prior_status, ClaimStatus::Proposed);
                     prop_assert_eq!(outcome.resulting_status, verdict.resulting_claim_status());
                     prop_assert_eq!(log.effective_status(prop_id), Some(outcome.resulting_status));
-                    if matches!(
+                    let agrees = matches!(
                         verdict,
                         HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
-                    ) {
+                    );
+                    let expected_transitions = if agrees && with_supersedes {
+                        RuleTransitions::try_new(vec![RuleTransition {
+                            rule_id: p2.clone(),
+                            target: RuleTransitionKind::Retired,
+                        }])
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?
+                    } else {
+                        RuleTransitions::empty()
+                    };
+                    let payload_matches = matches!(
+                        outcome.event.body(),
+                        SignalBody::HumanRuling(payload)
+                            if payload.verdict == verdict
+                                && payload.rationale.as_str() == rationale_raw
+                                && payload.rule_transitions.as_ref() == Some(&expected_transitions)
+                    );
+                    prop_assert!(payload_matches);
+                    if agrees {
                         let expected_p2 = if include_trade_off {
                             PreferenceStatus::Superseded
-                        } else {
+                        } else if with_supersedes {
                             PreferenceStatus::Retired
+                        } else {
+                            PreferenceStatus::Contested
                         };
                         prop_assert_eq!(prefs[1].status, expected_p2);
-                        prop_assert!(outcome.event.body().human_verdict() == Some(verdict));
                     } else if include_trade_off {
                         prop_assert_eq!(prefs[0].status, PreferenceStatus::Active);
                         prop_assert_eq!(prefs[1].status, PreferenceStatus::Superseded);
                     }
+                    // Quoted markers in rationale must never change `p:3`, and live states must
+                    // match full log replay via `resolve_preference_states`.
+                    prop_assert_eq!(prefs[2].status, PreferenceStatus::Active);
+                    let replayed = resolve_preference_states(&initial_prefs, &log);
+                    prop_assert_eq!(&replayed, &prefs);
                 }
             }
 

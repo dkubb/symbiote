@@ -362,6 +362,7 @@ proptest! {
                         verdict: HumanVerdict::Accepted,
                         rationale: rat,
                         trade_off: None,
+                        rule_transitions: None,
                     }),
                 })
             {
