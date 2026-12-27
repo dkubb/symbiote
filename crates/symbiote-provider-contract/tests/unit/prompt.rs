@@ -1,6 +1,6 @@
 use core::str::FromStr;
 
-use super::{MAX_PROMPT_BYTES, PromptText};
+use symbiote_provider_contract::{MAX_PROMPT_BYTES, PromptText};
 
 mod prompt_text {
     use super::*;

@@ -796,11 +796,3 @@ fn extract_json_payload(raw_text: &str) -> Result<&str, ParseError> {
     }
     Ok(trimmed)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/envelope.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/envelope.rs"]
-mod proptests;

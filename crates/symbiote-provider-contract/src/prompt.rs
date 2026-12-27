@@ -9,11 +9,3 @@ verin::verus! {
 #[verin::domain(bytes(1..=131_072))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PromptText(String);
-
-#[cfg(test)]
-#[path = "../tests/unit/prompt.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/prompt.rs"]
-mod proptests;
