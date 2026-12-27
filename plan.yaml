@@ -2191,20 +2191,28 @@ tasks:
   title: 'Remove #[path] test mounts from src/ using external black-box unit and property
     [[test]] binaries'
   description: 'Maturity: publishable. Step 2 of Dan''s two-step bridge to fully black-box
-    unit and property tests (blocked on upstream rust-test-isolator extending TargetKind::Library
-    contract discovery to external [[test]] unit and property binaries, matching Schema
-    V12 for binary-entrypoint): (1) Verify pinned rti discovers and isolates <mod>::tests::*
-    and <mod>::proptests::* in external [[test]] binaries (tests/unit.rs and tests/property.rs);
+    unit and property tests. PAUSED — do not start until upstream rust-test-isolator
+    gives the all-clear on the a5edfbc2 BuildTarget::ExternalTest --cap-lints=allow
+    dependency bug. Empirical probe status: (a) external [[test]] --coverage (upstream
+    390111a0) already works on symbiote-babl (tests/unit/main.rs + tests/property/main.rs,
+    unit=true, property=true, combined=true); (b) --mutate remains blocked on upstream
+    a5edfbc2 because `cargo rustc ... --test unit -- --cap-lints allow` does not cap
+    -D unused-variables on the mutated library dependency, causing infrastructure-failure.
+    Scope once unblocked: (1) Verify pinned rti passes both --coverage and --mutate
+    against external [[test]] binaries (tests/unit/main.rs and tests/property/main.rs);
     (2) Burn down remaining allowlisted white-box imports in tests/unit/ and tests/property/
     so internal pub(crate) helpers are covered and mutation-killed through each crate''s
     public API; (3) Remove all #[cfg(test)] #[path = "..."] mod tests/proptests mounts
     from src/ across the entire workspace (all-or-nothing per gates.md §4) and mount
     tests/unit and tests/property as standalone external [[test]] binaries so rm -rf
-    src/ leaves 100% of unit, property, and integration tests intact; (4) Retire the
-    temporary xtask public-import check from T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS because
-    the Rust compiler now enforces black-box isolation natively, and update skills/symbiote-sdlc/references/gates.md
-    in a separate SDLC commit. Pass cargo xtask ci, cargo xtask verus, cargo xtask
-    coverage, cargo xtask verify, and cargo xtask rti-all.'
+    src/ leaves 100% of unit, property, and integration tests intact — updating
+    CoverageSuite::nextest_filter_expr to match `binary(=property)`, adding `//!`
+    crate docs in tests/{unit,property}/main.rs, and introducing a thin xtask/src/lib.rs
+    split if migrating xtask; (4) Retire the temporary xtask public-import check from
+    T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS because the Rust compiler now enforces black-box
+    isolation natively, and update skills/symbiote-sdlc/references/gates.md in a separate
+    SDLC commit. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo
+    xtask verify, and cargo xtask rti-all.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
