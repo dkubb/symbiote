@@ -11,7 +11,7 @@ commit, PR handoff, or periodic drift audit.
 | **Inner edit loop** (rapid iteration on one type or function) | Narrowest targeted check: `cargo xtask check`, targeted `cargo nextest run` (or `cargo test --doc` for doctests), or single-function RTI (`--function <REL_FILE_PATH> <MOD_PATH::FN_NAME>`). | `cargo xtask ci`, full `coverage`, `rti-all`, `dst-cov`. |
 | **`provisional` / `[WIP]` / convergence `fixup!` checkpoint** (exploratory or intermediate review-loop commit on an unshared task branch) | Fast dev loop only: `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, targeted `cargo xtask test`, `cargo xtask docs` (if Markdown changed). | `coverage`, `rti --mutate`, `rti-all`, `dst-cov`. |
 | **`publishable` commit / hardening closure** (every retained atomic commit and every `publishable` `T-SWEEP-*`, `T-ARCH-*`, or `T-RATCHET-*` task closure) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint` (including exhaustive enum matching in `symbiote-sim`), `cargo xtask verify` (port parity, composition-root isolation, `@DST` tag linkage, and `check_blackbox_unit_prop_imports` public-API test import enforcement), `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped isolated RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed public functions (each function reaches 100.00% 4-axis coverage and 0 survivors under its own unit suite alone and its own property suite alone). | Full-workspace `rti-all`, `dst-cov`, `dst-mutants` (unless explicitly requested). |
-| **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci` (including bounded `symbiote-sim` tracks under `.config/nextest.toml` seed windows), `cargo xtask coverage` (enforcing strict 100.00% 4-axis coverage across both the workspace and standalone `xtask`), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` or `fixup!` commits, valid `Task:` trailers, reconciled `plan.yaml`, and back-to-back dual-adversarial `CLEAN` convergence with unshared-branch `PRE_TREE == POST_TREE` normalization (converged pre-rewrite `HEAD` vs. post-rewrite `HEAD`) on high-criticality surfaces (`recursive-ratchet.md` §5). Push verified branches to `dkubb/${verb}/${slug}` and watch hosted Linux CI without blocking downstream fan-out; fast-forward `main` once CI is green. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
+| **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci` (including bounded `symbiote-sim` tracks under `.config/nextest.toml` seed windows), `cargo xtask coverage` (enforcing strict 100.00% 4-axis coverage across both the workspace and standalone `xtask`), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` or `fixup!` commits, valid `Task:` trailers, reconciled `plan.yaml`, and pre-finalization two-tier adversarial cross-model review (`recursive-ratchet.md` §5: standard tier **Sol**/`codex` or **Opus**/`claude` + fresh **Neon** on everyday substantive `publishable` PRs; frontier tier **Astra**/`codex` or **Fable**/`claude` + fresh **Carbon** with identical-tree dual-adversarial `VERDICT: CLEAN` convergence and unshared-branch `PRE_TREE == POST_TREE` normalization on high-criticality surfaces; exempting tracker-only task-registration PRs, cut-and-dry bug-hunter reproducer + task PRs, mechanical typo fixes, and `provisional` spikes). Push verified branches to `dkubb/${verb}/${slug}` and watch hosted Linux CI without blocking downstream fan-out; fast-forward `main` once CI is green. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
 | **Periodic / explicit deep audit** (drift check, DST plateau check, release hardening, or requested audit; continuous DST hunts start or restart only on an explicit instruction from Dan per [`dst-hunt-loop.md`](dst-hunt-loop.md)) | `cargo xtask rti-all`, `cargo xtask dst` (isolated `target/dst-sweep` deep multi-seed sweep runner with `--profile`, `--start-seed`, `--seeds`, `--trials`, `--seed-tracks-only`, `--filter`), `cargo xtask dst-canary` (opt-in planted-defect hunter canary across kernel, file store, and app tracks), `cargo xtask dst-cov` (isolated target dir running `sim_scenarios` via `cargo llvm-cov nextest` to measure DST coverage plateaus), `cargo xtask dst-mutants` (diff-scoped `cargo mutants` against `sim_scenarios` in isolated `target/dst-mutants`), `cargo xtask primitive-audit`. | Never run on every edit or wire into ordinary `cargo xtask ci` or `pre-push`. |
 
 Rules:
@@ -133,12 +133,14 @@ unshared task branches may use any of three strategies:
        canonical `atomic-changes` commits with zero `[WIP]` subjects remaining.
     1. Verify the rewrite before publishing: confirm the final `HEAD` tree is
        byte-for-byte identical to the pre-rewrite `HEAD`, run diff-scoped RTI
-       (`cargo xtask rti`) on every rewritten commit, and pass full `HEAD` gates
-       prior to push. If a deeper gate fails on `HEAD`, reproduce the bug, fold
-       the fix into the commit that introduced it, continue the rebase, and
-       re-run full `HEAD` gates. Cross-check and reconcile `plan.yaml`
-       (`git_head_revision`, `git_prerequisites`, task IDs, and `evidence`)
-       against the new atomic commits.
+       (`cargo xtask rti --jobs 4 --verbose HEAD`) at each rewritten commit in
+       a clean checkout (for example via `git rebase -x`, ensuring
+       `working_tree` matches that commit's Git tree), and pass full `HEAD`
+       gates prior to push. If a deeper gate fails on `HEAD`, reproduce the
+       bug, fold the fix into the commit that introduced it, continue the
+       rebase, and re-run full `HEAD` gates. Cross-check and reconcile
+       `plan.yaml` (`git_head_revision`, `git_prerequisites`, task IDs, and
+       `evidence`) against the new atomic commits.
 1. **Strategy C — `trailblazer` Pipelined Lanes** (compose the `trailblazer`
    skill for full lane mechanics):
     1. **Trailblazer lane (fast foreground)**: outlines feature shapes,
@@ -146,9 +148,11 @@ unshared task branches may use any of three strategies:
        boundary tests at inner-loop speed. Never blocked by slow coverage,
        mutation, or drift sweeps (while still respecting safety, repo rules,
        and lane worktree isolation).
-    1. **Trailing review and verification lane**: runs 1–2 background read-only
-       reviewers (e.g., `codex` CLI Astra 6.3 xhigh on fast) and mid-tier gates
-       behind the trailblazer, returning findings and OID-targeted fixes.
+    1. **Trailing review and verification lane**: runs optional background
+       read-only reviewers and mid-tier gates behind the trailblazer, returning
+       findings and OID-targeted fixes; pre-finalization two-tier adversarial
+       cross-model review (`recursive-ratchet.md` §5) still gates final
+       normalization and merge.
     1. **Fixup and backfill lane**: fills slow-gate gaps in its own worktree
        (100.00% 4-axis coverage, `mod proptests`, diff-scoped RTI mutation
        survivors, `@TAG` parity, and cross-cutting corrections) as OID-targeted
@@ -165,10 +169,12 @@ unshared task branches may use any of three strategies:
 ## 3. Environment Configuration (OSS-Safe) `[L3]`
 
 Compose portable `sdlc` (`references/verification-and-testing.md` §§ 3, 5, 8)
-for the general `rust-test-isolator` (`rti`) isolated coverage and mutation
-workflow, exit `0`/`1`/`2` semantics, and black-box standalone test-suite
-target. This file binds only Symbiote's exact commands, environment variables,
-and transitional layout rules.
+and the public [rust-test-isolator](https://github.com/dkubb/rust-test-isolator)
+guide ([`SKILL.md`](https://github.com/dkubb/rust-test-isolator/blob/main/SKILL.md))
+for the general `rti` isolated coverage and mutation workflow, exit
+`0`/`1`/`2` semantics, and black-box standalone test-suite target. This file
+binds only Symbiote's exact commands, environment variables, and transitional
+layout rules.
 
 Resolve local binaries via `PATH` or environment variables. Never hardcode
 machine-specific paths in repository files or scripts:
@@ -213,7 +219,13 @@ property suite alone:
       `mod tests { mod type_snake { mod bar { ... } } }` (same under
       `mod proptests`).
     - Trait method `<Type as Trait>::baz` maps to
-      `mod tests { mod type_snake { mod trait_snake { mod baz { ... } } } }`.
+      `mod tests { mod type_snake { mod trait_snake { mod baz { ... } } } }`,
+      omitting the repeated segment when trait and method share a name (for
+      example, `foo::default`, `foo::from::u8`); non-nominal owners use
+      `array`, `slice`, `unit`, and `tuple_N`.
+- **Shared test helpers (`mod test_support`):** Place shared fixtures and test
+  helpers inside `mod test_support` — never as free `#[cfg(test)] fn` items at
+  module scope (which `rti` rejects as unowned executables).
 - **Visibility rule:** Private helpers and `pub(crate)` helpers must reach
   100.00% coverage and 0 mutation survivors through their crate's public API
   callers (no directly named test module for private helpers, and RTI rejects
@@ -221,21 +233,22 @@ property suite alone:
   allowlisted white-box modules only, a crate-internal helper can be defined as
   `pub fn` inside a private submodule (`mod helpers;`) and re-exported with
   `pub(crate) use helpers::...;` in `lib.rs`.
-- **Out-of-line test layout policy (all-or-nothing, RTI-gated):** keep
-  extracted crate tests under `./tests/unit/`, `./tests/integration/`, and
-  `./tests/property/` (never ad-hoc `*_test.rs` siblings), and migrate from
-  transitional `#[path]` mounts to standalone external `[[test]]` binaries
-  **across the entire workspace (never halfway)** only once upstream `rti`
-  supports both `--coverage` and `--mutate` on external `[[test]]` targets.
+- **Out-of-line test layout policy (phased wave migration, RTI-verified):**
+  keep extracted crate tests under `./tests/unit/`, `./tests/integration/`, and
+  `./tests/property/` (never ad-hoc `*_test.rs` siblings), and migrate crates
+  off transitional `#[path]` mounts onto standalone external `[[test]]`
+  binaries (`tests/unit/main.rs` + `tests/property/main.rs`) in waves under
+  `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` (unblocked after `rti 0.1.0`
+  `2a631a86` fixed `CARGO_ENCODED_RUSTFLAGS=--cap-lints allow` in `harness.rs`
+  and passed live `--coverage --mutate` on `symbiote-babl` external `[[test]]`
+  binaries).
 - **Transitional `#[path]` bridge (`cargo xtask verify`
-  `check_blackbox_unit_prop_imports`, `active`):** while `#[path]` test
-  mounting remains in place — with `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS`
-  (`planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)`) paused pending the
-  upstream `rust-test-isolator` `a5edfbc2` `BuildTarget::ExternalTest`
-  `--cap-lints=allow` dependency fix for external `[[test]]` targets — all new
-  unit and property tests under `crates/*/tests/{unit,property}/` and
-  `apps/*/tests/{unit,property}/` must import strictly through the owning
-  crate's public API (`use <crate_name>::...;`, enabled inside `--lib` via
+  `check_blackbox_unit_prop_imports`, `active`):** while
+  `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` migration waves are in progress, all
+  unit and property tests remaining under `#[path]` mounts in
+  `crates/*/tests/{unit,property}/` and `apps/*/tests/{unit,property}/` must
+  import strictly through the owning crate's public API
+  (`use <crate_name>::...;`, enabled inside `--lib` via
   `#[cfg(test)] extern crate self as <crate_name>;`) with zero escaping
   `super::`, `crate::`, or crate-private root imports. Existing legacy
   white-box test files are tracked in the finite shrinking allowlist
@@ -246,18 +259,20 @@ property suite alone:
 
 ## 5. RTI Commands `[L1]`
 
-Follow portable `sdlc` (`references/verification-and-testing.md` §§ 5, 8) for
-general RTI discipline (zero-mutant accounting, inspecting survivor source
+Follow portable `sdlc` (`references/verification-and-testing.md` §§ 5, 8) and
+public [rust-test-isolator `SKILL.md`](https://github.com/dkubb/rust-test-isolator/blob/main/SKILL.md)
+for general RTI discipline (zero-mutant accounting, inspecting survivor source
 diffs, separating pre-existing coverage backfills into prior commits, and
-lifecycle tiering). Use these Symbiote commands:
+lifecycle tiering). Pass `--jobs 4` as the practical concurrency default across
+RTI commands:
 
 Working-diff pre-commit gate (every function changed in the working tree
 relative to `HEAD`):
 
 ```bash
-cargo xtask rti
+cargo xtask rti --jobs 4
 # or directly:
-"$RTI_BIN" --coverage --mutate
+"$RTI_BIN" --jobs 4 --coverage --mutate
 ```
 
 Commit-scoped or range checks (single committed revision with skipped-file
@@ -266,51 +281,87 @@ working-tree range — use these rather than bare `cargo xtask rti` once changes
 are already committed):
 
 ```bash
-cargo xtask rti --verbose HEAD
+cargo xtask rti --jobs 4 --verbose HEAD
 # or directly:
-"$RTI_BIN" --coverage --mutate --verbose HEAD
-"$RTI_BIN" --coverage --mutate --json <A>..<B>
-"$RTI_BIN" --coverage --mutate --json <A>..
+"$RTI_BIN" --jobs 4 --coverage --mutate --verbose HEAD
+"$RTI_BIN" --jobs 4 --coverage --mutate --json <A>..<B>
+"$RTI_BIN" --jobs 4 --coverage --mutate --json <A>..
 ```
+
+Note that commit or range selectors choose **which functions** to check from
+the requested revision(s) while executing against the **current working
+checkout**; to certify an intermediate commit, check out that exact commit in a
+clean checkout (matching `working_tree` to the commit's Git tree) before
+running `rti`.
 
 Target one added or changed function sequentially during iteration:
 
 ```bash
-cargo xtask rti --function <REL_FILE_PATH> <MOD_PATH::FN_NAME>
+cargo xtask rti --jobs 4 --function <REL_FILE_PATH> <MOD_PATH::FN_NAME>
 # or directly:
-"$RTI_BIN" --coverage --mutate \
+"$RTI_BIN" --jobs 4 --coverage --mutate \
   --function <REL_FILE_PATH> <MOD_PATH::FN_NAME>
 ```
 
-Pass the **module-qualified** name (for example `net::PetriNet::try_new`, not a
-bare function name). `rti` normalizes whitespace inside generic type arguments
-when matching `--function` targets (for example `Foo<A, B>` and `Foo<A,B>`).
+Pass the workspace-root-relative `<REL_FILE_PATH>` (for example
+`crates/symbiote-petri/src/net.rs`) and **module-qualified** name (for example
+`net::PetriNet::try_new`, not a bare function name). `rti` normalizes
+whitespace inside generic type arguments when matching `--function` targets
+(for example `Foo<A, B>` and `Foo<A,B>`).
 
 Periodic or pre-push full-workspace drift audits:
 
 ```bash
-cargo xtask rti-all
+cargo xtask rti-all --jobs 4
 # Coverage-only workspace audit (parallel + fail-fast):
 "$RTI_BIN" --coverage --all-functions --jobs 4 --fail-fast
 ```
 
-Capture parent-commit compiler evidence only when an exit-`2` event log
-explicitly requests it (run inside a clean parent checkout, such as a temporary
-detached worktree at the parent commit, then re-run in the active checkout):
+Parent-commit compiler evidence (`--capture-parent` / `RTI_PARENT_EVIDENCE`):
+only needed when an exit-`2` event log explicitly requests parent compiler
+evidence (for example, when adding a new struct or enum to a macro-using file).
+On supported single-library packages, capture `parent_receipt` in the clean
+parent state of the **same checkout and shell environment**, restore the
+changed source, then retry inline while preserving the exact original RTI
+invocation and selector (do not leave `RTI_PARENT_EVIDENCE` exported across
+unrelated runs):
 
 ```bash
-"$RTI_BIN" --capture-parent
+# In the clean parent state of a supported single-library checkout
+# (keeping the same shell environment):
+parent_receipt=$("$RTI_BIN" --capture-parent)
+
+# Restore the changed source, then retry with the exact original invocation:
+RTI_PARENT_EVIDENCE="$parent_receipt" "$RTI_BIN" --jobs 4 --coverage --mutate <ORIGINAL_ARGS>
 ```
+
+Note that `rti 0.1.0` (`2a631a86`) `--capture-parent` requires a single
+library-only package in the same physical checkout and compiler environment,
+and does not yet support multi-package workspaces (such as Symbiote's
+workspace) or cross-worktree receipts; if an exit-`2` event log hits that
+workspace limit in Symbiote, report it to the `rti` maintainer per the
+friction-reporting rule below rather than working around it.
 
 Operational semantics:
 
-- **Exit codes (`0` / `1` / `2`):** exit `0` = passed (including explicit
-  zero-mutant records); exit `1` = uncovered function or surviving mutant
-  (inspect survivor `file:line:column` and `original => replacement` diff in
-  § 7); exit `2` = invalid, incomplete, or interrupted run (**never treat
-  exit `2` as pass** — inspect `target/rti/run-<ID>/events.jsonl`, resolve the
-  harness or environment failure or run `"$RTI_BIN" --capture-parent` if
-  requested, and re-run).
+- **Exit codes (`0` / `1` / `2`) and pipefail preservation:** When invoking
+  `"$RTI_BIN"` directly, always preserve the real exit code (`set -o pipefail`;
+  never pipe `"$RTI_BIN"` through `head`, `tail`, or `tee` without
+  `set -o pipefail`): exit `0` = passed (including explicit zero-mutant
+  records); exit `1` = uncovered function or surviving mutant (inspect survivor
+  `file:line:column` and `original => replacement` diff in § 7); exit `2` =
+  invalid, incomplete, or interrupted run (**never treat exit `2` as pass** —
+  inspect `target/rti/run-<ID>/events.jsonl`, resolve the harness or
+  environment failure, and re-run). When running via `cargo xtask rti` /
+  `rti-all`, note that the wrapper reports the child's exact status
+  (`exited with ...`) on stderr while collapsing all non-zero child exits (`1`
+  or `2`) into wrapper exit `1` — inspect the wrapper diagnostic and
+  `events.jsonl` (or invoke `"$RTI_BIN"` directly when scripting on exact
+  numeric exit `1` vs. `2`).
+- **Report RTI friction or bugs (never silently work around):** If `rti` itself
+  hits unexpected friction or a runner bug, never work around it silently —
+  record the exact command, exit code, commit/tree hash, error output, and
+  `events.jsonl` path for the maintainer.
 - **Deterministic property seed during coverage:** `rti` pins
   `PROPTEST_RNG_SEED=0` by default during `--coverage` so each function's
   isolated `property=true` coverage check is reproducible; workspace-wide

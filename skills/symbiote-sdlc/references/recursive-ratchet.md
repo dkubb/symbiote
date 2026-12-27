@@ -142,66 +142,97 @@ dependents in `plan.yaml`) in one synthetic `PlanJoin` (at most 64 inputs,
     1. Commit the archive move in its own dedicated atomic `Move` commit
        (separate from code or SDLC doc edits).
 
-## 5. Trailing background code reviews and dual-adversarial convergence `[L4]`
+## 5. Pre-finalization two-tier adversarial cross-model review `[L4]`
 
 Compose portable `sdlc` (`references/recursive-improvement.md` §8) for the
-general review and convergence rules. Symbiote binds those rules as follows:
+general adversarial review, convergence, and normalization rules. Symbiote
+enforces Dan's ratified **two-tier pre-finalization adversarial cross-model
+review** before finalizing or merging any non-trivial `publishable` PR:
 
-- **Ordinary surfaces (single trailing background review via `codex` CLI)**:
-  agents are permitted to invoke `codex` via the `codex` CLI (or
-  `codex-coordination`) as a subagent, including running 1–2 read-only
-  instances in the background using **Astra 6.3 xhigh on fast** for trailing
-  code reviews on ordinary CLI, glue, and doc changes while the foreground
-  session advances to the next task.
-- **High-criticality `publishable` surfaces (dual-adversarial convergence)**:
-  apply `sdlc` §8 back-to-back dual-adversarial `CLEAN` convergence to
-  `symbiote-petri`, `symbiote-event-log`, `symbiote-context`,
-  `symbiote-kernel`, `symbiote-plan` (parser and compiler),
-  `symbiote-provider-contract`, and process, session-recovery, gate-loop, or
-  security-boundary modules in `symbiote-adapter-cli` and `apps/symbiote`
-  (ordinary CLI flag parsing, help text, and output formatting stay on single
-  trailing review):
-    1. **Adversary A (generative/empirical)**: fresh external model (such as
-       `claude` or `codex` Astra 6.3 xhigh on fast) running scratch
-       differential probes, fuzz harnesses, or asymptotic scaling benchmarks.
-    1. **Adversary B (analytical/grammar and sibling auditor)**: fresh
-       independent `research` subagent auditing spec/grammar conformance,
-       invariants, and sibling files.
+- **Everyday substantive `publishable` PRs (standard tier)**: run a
+  pre-finalization parallel read-only review on `<base>..<head>` pairing an
+  everyday-tier external reviewer from a different model family than the PR
+  author (**Sol** via `codex` CLI or **Opus** via `claude` CLI) alongside a
+  fresh **Neon** internal subagent, applying `code-review`, `git-review`,
+  `atomic-changes`, `daas`, `sdlc`, `spec/PREFERENCES.md`, and
+  `spec/GLOSSARY.md`. Fix every confirmed finding (recording explicit rationale
+  for any rejected finding) and re-verify the fix with the reporting reviewer
+  before normalizing history or merging via `cargo xtask merge-pr`. Optional
+  trailing background reviews remain useful during fast foreground
+  `trailblazer` iteration, but never replace the pre-finalization pass.
+- **High-criticality `publishable` surfaces (frontier tier — identical-tree
+  dual-adversarial `CLEAN` convergence)**: escalate both reviewers to frontier
+  tier for **any parser, proc-macro, TCB/kernel seam, concurrency or state
+  machine, persistence or wire format, or security/trust boundary
+  workspace-wide** — specifically binding `symbiote-petri`,
+  `symbiote-event-log`, `symbiote-context`, `symbiote-kernel`, `symbiote-plan`
+  (parser and compiler), `symbiote-provider-contract`, persistence,
+  wire-format, and durability modules in `symbiote-runtime` (such as
+  `file_store`), and process, session-recovery, gate-loop, or
+  security-boundary modules in `symbiote-adapter-cli` and `apps/symbiote`.
+  Non-high-criticality surfaces outside those triggers (such as ordinary CLI
+  flag parsing, help text, output formatting, docs and skills, ordinary test
+  helpers, and non-parser `xtask` checks) stay on the standard everyday tier:
+    1. **Adversary A (generative/empirical oracle)**: fresh frontier external
+       reviewer from a different model family than the PR author (**Astra** via
+       `codex` CLI or **Fable** via `claude` CLI) running scratch differential
+       probes, fuzz harnesses, or asymptotic scaling benchmarks in an isolated
+       temporary directory (never modifying the reviewed checkout), reporting
+       only verified concrete reproducers alongside rubric findings.
+    1. **Adversary B (analytical/grammar, sibling, and rubric auditor)**: fresh
+       **Carbon** internal subagent auditing line-by-line against specs and
+       grammars, state-space invariants, termination monotonicity, sibling
+       files, and the full rubric pack (`code-review`, `git-review`,
+       `atomic-changes`, `daas`, `sdlc`, `spec/PREFERENCES.md`,
+       `spec/GLOSSARY.md`).
     1. **Stopping rule, circuit breaker, and normalization**: enforce `sdlc`
-       §8 back-to-back `VERDICT: CLEAN` on the exact same unchanged tree, the
-       `>= 2` same-class recurrence redesign trigger (`T-ARCH-*` /
-       `T-RATCHET-*`), the 6-round hard operator pause, and unshared-branch
-       `PRE_TREE == POST_TREE` `fixup!` normalization (converged pre-rewrite
-       `HEAD` vs. post-rewrite `HEAD`) prior to `cargo xtask merge-pr`.
-- **Read-only, revision-pinned isolation**: give each trailing reviewer an
-  exact commit range (`<base>..<head>`) and keep it strictly read-only. Never
-  let a background reviewer edit files or run `rti --mutate` inside an active
-  worker checkout.
-- **Review focus**: center the review on the diff against `daas`,
-  `data-modelling`, Gherkin/Verus contracts, `spec/GLOSSARY.md`, and
-  `spec/PREFERENCES.md`, widening to surrounding invariants when a seam could
-  be affected. For every bug fix, explicitly audit the representation-and-twins
-  gate: *"Could a tighter type, closed set, typestate, or Verus invariant make
-  this bug unrepresentable instead of a point runtime check, and were all twin
-  stores, readers, or callers updated together?"* For `xtask` changes, also
-  audit the parsing hierarchy in `spec/PREFERENCES.md` (structured parser over
-  regex, `regex-lite` via `LazyLock<Regex>` over hand-rolled scanning loops,
-  and `regex-review` rules for explicit ASCII classes, anchoring, and bounds).
+       §8 identical-tree `VERDICT: CLEAN` from both adversaries (run
+       consecutively or in parallel on the exact same unchanged tree; any code
+       edit resets both verdicts), the `>= 2` same-class recurrence redesign
+       trigger (`T-ARCH-*` / `T-RATCHET-*`), and the 6-round hard operator
+       pause. Intermediate convergence rounds may accumulate `fixup!` commits;
+       after both adversaries return `VERDICT: CLEAN`, normalize unshared
+       `fixup!` commits into atomic commits, assert `PRE_TREE == POST_TREE`
+       (converged pre-rewrite `HEAD` vs. post-rewrite `HEAD`), verify
+       `git-review` / `atomic-changes` hygiene on the final commit sequence,
+       and reconcile `plan.yaml` OIDs prior to `cargo xtask merge-pr`.
+- **Explicit trivial exemptions**: tracker-only task-registration PRs,
+  cut-and-dry bug-hunter reproducer + task PRs (where a deterministic failing
+  reproducer already proves the claim), purely mechanical typo fixes, and
+  `provisional` spikes rely on mechanical gates rather than pre-finalization
+  adversarial review.
+- **Read-only, revision-pinned isolation**: give every reviewer an exact commit
+  range (`<base>..<head>`) and keep it strictly read-only on the reviewed
+  checkout and branch. Any scratch reproducer or probe runs in an isolated
+  temporary directory; never let a reviewer edit files or run `rti --mutate`
+  inside an active worker checkout.
+- **Review focus**: center the review on the diff against `code-review`,
+  `git-review`, `atomic-changes`, `daas`, `sdlc`, `data-modelling`,
+  Gherkin/Verus contracts, `spec/GLOSSARY.md`, and `spec/PREFERENCES.md`,
+  widening to surrounding invariants when a seam could be affected. For every bug
+  fix, explicitly audit the representation-and-twins gate: *"Could a tighter
+  type, closed set, typestate, or Verus invariant make this bug unrepresentable
+  instead of a point runtime check, and were all twin stores, readers, or
+  callers updated together?"* For `xtask` changes, also audit the parsing
+  hierarchy in `spec/PREFERENCES.md` (structured parser over regex,
+  `regex-lite` via `LazyLock<Regex>` over hand-rolled scanning loops, and
+  `regex-review` rules for explicit ASCII classes, anchoring, and bounds).
   For any refactoring that establishes a reusable convention, check that the
   distinction is captured in `spec/PREFERENCES.md` (with provenance) or a
   mechanical gate so subsequent commits do not regress.
 - **Advisory output, immediate plan capture, and pre-publication barrier**:
   reviewers return prioritized, evidence-backed findings, counterexamples, and
   questions rather than silently changing code or taking control of `plan.yaml`.
-  As soon as any bug, weakness, or gap is found and verified (by a reviewer,
-  worker, gate, or audit), immediately add it as a tracked task in `plan.yaml`
-  with exact reproduction evidence and prerequisites so volatile chat context
-  never has to remember it. Triage every finding before pushing or closing the
-  milestone:
-    1. **Unshared branch defect**: record in `plan.yaml` if not fixed
-       immediately, reproduce, fold the fix into the commit that introduced it
-       during rebase/atomic normalization, and re-run diff-scoped RTI and
-       `HEAD` gates.
+  As soon as any out-of-scope bug, weakness, or gap is found and verified (by a
+  reviewer, worker, gate, or audit), immediately add it as a tracked task in
+  `plan.yaml` with exact reproduction evidence and prerequisites so volatile
+  chat context never has to remember it. Triage every finding before pushing,
+  normalizing, or merging:
+    1. **Unshared branch defect**: reproduce and fix confirmed findings on the
+       unshared branch (folding fixes into the owning commit during atomic
+       normalization), re-run diff-scoped RTI and `HEAD` gates, and re-verify
+       with the reporting reviewer (or full identical-tree `CLEAN` convergence
+       on frontier-tier surfaces).
     1. **Defect already on `main`**: keep the tracked `Fix` task in `plan.yaml`
        and repair it in its own atomic commit.
     1. **Recurring pattern or taste distinction**: record it in `plan.yaml` as
