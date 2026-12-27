@@ -1,22 +1,27 @@
 //! `sym status`, `run-plan --resume` and `sym reconcile` over a damaged state directory.
 //!
 //! A session crashes at a random progress line, or ends. Then one file of its state directory is
-//! damaged: it is deleted, emptied or cut, one bit flips, or lines are added, lost, doubled or
-//! swapped. The three commands must agree, and none may make it worse:
+//! damaged: it is deleted, emptied or cut, one bit flips, lines are added, lost, doubled or
+//! swapped, or a format version comes from the future. The three commands must agree, and none
+//! may make it worse:
 //! - `sym status` changes nothing;
 //! - if `sym status` fails or says corrupt, a resume is refused. If a resume is refused,
 //!   `sym status` does not call the session healthy, except for `plan_bindings.json`, because
 //!   only a resume can compare it with the plan;
-//! - if `sym status` fails, `sym reconcile` is refused too;
+//! - if `sym status` fails or says corrupt, `sym reconcile` is refused too;
+//! - some damage must be refused whatever the commands say of it, see [`must_refuse`];
 //! - a refused command changes no byte, and a refused resume starts no worker;
 //! - each change of an artifact is noticed, because its name is its digest;
-//! - a session that completes has the context of its plan;
-//! - without damage, no command is refused.
+//! - a session that is not refused goes on to the context of its plan, after a reconcile if it
+//!   asks for one. All tasks of the plan succeed;
+//! - without damage, a resume is not refused.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use serde_json::Value;
 use symbiote::{AppError, StatusDisposition};
 use symbiote_sim::SimRng;
 
@@ -29,6 +34,11 @@ use super::{
 /// The kinds of files in a state directory. All others are artifacts.
 const NAMED: [&str; 4] =
     ["contexts.jsonl", "event_log.jsonl", "plan_bindings.json", "provenance.jsonl"];
+
+/// Each path of a state directory, with its bytes if it is a file.
+type Image = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+const VERSION: &str = r#""format_version":"#;
 
 const ARTIFACT: &str = "artifact";
 
@@ -51,9 +61,11 @@ enum Damage {
     LineDoubled,
     LineLost,
     LinesSwapped,
+    /// The format version of one line, or of the whole file, is one that does not exist yet.
+    FutureVersion,
 }
 
-const DAMAGES: [Damage; 9] = [
+const DAMAGES: [Damage; 10] = [
     Damage::Nothing,
     Damage::Deleted,
     Damage::Emptied,
@@ -63,6 +75,7 @@ const DAMAGES: [Damage; 9] = [
     Damage::LineDoubled,
     Damage::LineLost,
     Damage::LinesSwapped,
+    Damage::FutureVersion,
 ];
 
 impl Damage {
@@ -97,6 +110,16 @@ impl Damage {
             Self::LinesSwapped => {
                 if line + 1 < lines.len() {
                     lines.swap(line, line + 1);
+                }
+            }
+            Self::FutureVersion => {
+                let text = String::from_utf8_lossy(lines.get(line).copied().unwrap_or_default());
+                let mut parts = text.splitn(2, VERSION);
+                if let (Some(head), Some(tail)) = (parts.next(), parts.next()) {
+                    let rest = tail.trim_start_matches(|c: char| c == ' ' || c.is_ascii_digit());
+                    let future = format!("{head}{VERSION}99{rest}");
+                    lines[line] = future.as_bytes();
+                    return Some(lines.concat());
                 }
             }
         }
@@ -137,6 +160,81 @@ fn damage_one_file(rng: &mut SimRng, state_dir: &Path) -> Result<(&'static str, 
         None => fs::remove_file(path).map_err(|e| format!("damage: {e}"))?,
     }
     Ok((kind, damage))
+}
+
+/// Damage that no command may accept, whatever the file held.
+///
+/// Without its provenance log a session only says less. A log that was cut, or that lost lines at
+/// its end, is what a crash can leave.
+fn must_refuse(kind: &str, damage: Damage) -> bool {
+    match damage {
+        Damage::Garbage | Damage::FutureVersion => true,
+        Damage::Deleted | Damage::Emptied | Damage::LineDoubled => kind != "provenance.jsonl",
+        Damage::Nothing
+        | Damage::Cut
+        | Damage::BitFlipped
+        | Damage::LineLost
+        | Damage::LinesSwapped => false,
+    }
+}
+
+/// The text around the first changed byte, before and after the damage.
+///
+/// The files hold the path of the plan, and digests of it. The path differs in each process, so
+/// that the seed alone does not tell what was damaged.
+fn first_change(whole: &Image, damaged: &Image) -> String {
+    let empty = Vec::new();
+    for (path, old) in whole {
+        let old = old.as_ref().unwrap_or(&empty);
+        let new = damaged.get(path).and_then(Option::as_ref).unwrap_or(&empty);
+        if old != new {
+            let same = old.iter().zip(new).take_while(|(old, new)| old == new).count();
+            let around = |bytes: &[u8]| {
+                let part = bytes.iter().skip(same.saturating_sub(30)).take(60).copied();
+                String::from_utf8_lossy(&part.collect::<Vec<u8>>()).into_owned()
+            };
+            return format!("at byte {same}: {:?} to {:?}", around(old), around(new));
+        }
+    }
+    "nowhere".to_owned()
+}
+
+/// The parsed lines of the file `name`, or `None` if one of them cannot be read.
+fn json_lines(image: &Image, name: &str) -> Option<Vec<Value>> {
+    let (_, bytes) = image.iter().find(|(path, _)| path.ends_with(name))?;
+    let lines = bytes.as_deref().unwrap_or_default().split_inclusive(|byte| *byte == b'\n');
+    lines.map(|line| serde_json::from_slice(line).ok()).collect()
+}
+
+/// Whether the damage only changed text that a context stores.
+fn is_text_change(whole: &Image, damaged: &Image) -> bool {
+    let without_text = |image| {
+        let mut lines = json_lines(image, "contexts.jsonl")?;
+        for line in &mut lines {
+            for item in line["context"].as_array_mut().into_iter().flatten() {
+                if item.is_string() {
+                    *item = Value::Null;
+                }
+            }
+        }
+        Some(lines)
+    };
+    let old = without_text(whole);
+    old.is_some() && old == without_text(damaged)
+}
+
+/// Whether the event log does not name an artifact any more that it named before.
+fn forgets_artifact(whole: &Image, damaged: &Image) -> bool {
+    let log = |image: &Image| {
+        let file = image.iter().find(|(path, _)| path.ends_with("event_log.jsonl"));
+        let bytes = file.and_then(|(_, bytes)| bytes.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let (old, new) = (log(whole), log(damaged));
+    let names = whole.keys().filter(|path| kind_of(path) == Some(ARTIFACT));
+    names
+        .filter_map(|path| path.file_name()?.to_str())
+        .any(|name| old.contains(name) && !new.contains(name))
 }
 
 fn copy_of(from: &Path, to: &Path) -> Result<(), String> {
@@ -209,12 +307,17 @@ fn run_app_state_damage_seed(seed: u64) -> Result<Verdict, String> {
     }
     if session.status()?.0 == StatusDisposition::InDoubt && rng.chance_percent(50) {
         // A reconcile writes the provenance log.
-        let _done = reconcile(&session, &session.state_dir)?;
+        if !reconcile(&session, &session.state_dir)? {
+            return Err(format!("seed {seed}: sym reconcile was refused without damage"));
+        }
     }
+    let healthy = session.status()?.0;
+    let whole = image_of(&session.state_dir)?;
     let (kind, damage) = damage_one_file(&mut rng, &session.state_dir)?;
-    let story = format!("seed {seed}: {crash_after} lines, {kind} {damage:?}");
-
     let before = image_of(&session.state_dir)?;
+    let changed = first_change(&whole, &before);
+    let story = format!("seed {seed}: {crash_after} lines, {kind} {damage:?} {changed}");
+
     let status = session.status().map(|(disposition, _)| disposition);
     let story = format!("{story}, status {status:?}");
     if image_of(&session.state_dir)? != before {
@@ -225,24 +328,33 @@ fn run_app_state_damage_seed(seed: u64) -> Result<Verdict, String> {
     copy_of(&session.state_dir, &copy)?;
     let copied = image_of(&copy)?;
     let reconciled = reconcile(&session, &copy)?;
-    if status.is_err() && (reconciled || image_of(&copy)? != copied) {
-        return Err(format!("{story}: sym reconcile went on, or changed something"));
+    let bad = matches!(status, Err(_) | Ok(StatusDisposition::Corrupt));
+    if !reconciled && image_of(&copy)? != copied {
+        return Err(format!("{story}: a refused sym reconcile changed something"));
+    }
+    // Known flaw: `T-BUG-RECONCILE-ACCEPTS-DAMAGED-ARTIFACTS`. With the fix, this is always false.
+    let artifact_is_lost = status == Ok(StatusDisposition::Corrupt)
+        && (kind == ARTIFACT || damage == Damage::BitFlipped && forgets_artifact(&whole, &before));
+    if reconciled && (bad || must_refuse(kind, damage)) && !artifact_is_lost {
+        return Err(format!("{story}: sym reconcile went on"));
     }
 
     let starts = session.starts();
-    let resumed = resume(&mut session, &settings)?;
-    let story = format!("{story}, resume {resumed:?}");
+    let mut resumed = resume(&mut session, &settings)?;
+    let mut story = format!("{story}, resume {resumed:?}");
     let refused = resumed == Resume::Refused;
     let idle = session.starts() == starts && image_of(&session.state_dir)? == before;
     if refused && !idle {
         return Err(format!("{story}: a refused resume did something"));
     }
-    let bad = matches!(status, Err(_) | Ok(StatusDisposition::Corrupt));
     let not_started = status == Ok(StatusDisposition::NotStarted);
-    // Known flaw: `T-BUG-LOGS-ACCEPT-CHANGED-TEXT`. With the fix, this is always false.
-    let unnoticed =
-        damage == Damage::BitFlipped && ["contexts.jsonl", "event_log.jsonl"].contains(&kind);
-    let only_resume_can_tell = kind == "plan_bindings.json" || unnoticed;
+    // Known flaw: `T-BUG-LOGS-ACCEPT-CHANGED-TEXT`. With the fix, both are always false.
+    let new_text =
+        kind == "contexts.jsonl" && damage == Damage::BitFlipped && is_text_change(&whole, &before);
+    let new_event = kind == "event_log.jsonl"
+        && damage == Damage::BitFlipped
+        && json_lines(&before, kind).is_some();
+    let only_resume_can_tell = kind == "plan_bindings.json" || new_text || new_event;
     if bad && !refused || refused && !(bad || not_started || only_resume_can_tell) {
         return Err(format!("{story}: sym status and the resume do not agree"));
     }
@@ -252,8 +364,28 @@ fn run_app_state_damage_seed(seed: u64) -> Result<Verdict, String> {
     if damage == Damage::Nothing && refused {
         return Err(format!("{story}: refused without damage"));
     }
-    if resumed == (Resume::Completed { right: false }) && !unnoticed {
-        return Err(format!("{story}: completed with a wrong context"));
+    if must_refuse(kind, damage) && !(refused && (bad || not_started)) {
+        return Err(format!("{story}: the damage was accepted"));
+    }
+    let keeps_meaning = kind == "provenance.jsonl" || damage == Damage::LinesSwapped;
+    if (damage == Damage::Nothing || keeps_meaning && !bad) && status != Ok(healthy) {
+        return Err(format!("{story}: the status was {healthy:?} before the damage"));
+    }
+    if status == Ok(StatusDisposition::Completed) && resumed == Resume::Stopped {
+        return Err(format!("{story}: a completed session stopped"));
+    }
+    if resumed == Resume::Stopped {
+        // It asks for a reconcile. After it, the session goes on to its end.
+        if !reconcile(&session, &session.state_dir)? {
+            return Err(format!("{story}: sym reconcile did not help"));
+        }
+        resumed = resume(&mut session, &settings)?;
+        let _ =
+            std::fmt::Write::write_fmt(&mut story, format_args!(", after a reconcile {resumed:?}"));
+    }
+    let right = resumed == (Resume::Completed { right: true });
+    if !(refused || right || new_text && resumed == (Resume::Completed { right: false })) {
+        return Err(format!("{story}: did not end with the context of its plan"));
     }
     Ok(Verdict { kind, damage, refused })
 }
@@ -270,7 +402,7 @@ pub(super) fn check_seed(seed: u64) -> Result<(), String> {
 fn damage_to_each_kind_of_state_file_is_refused() {
     let mut refused: Vec<&str> = Vec::new();
     let mut healthy = 0;
-    for seed in (0..40).chain([434]) {
+    for seed in (0..40).chain([204]) {
         let result = run_app_state_damage_seed(seed);
         assert!(result.is_ok(), "{result:?}");
         if let Ok(verdict) = result {

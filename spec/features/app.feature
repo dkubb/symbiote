@@ -462,12 +462,12 @@ Feature: Symbiote composition root and CLI/session policy binary
 
     @APP-46
     Scenario: Damage to one file of a state directory is refused by each command that needs the file, and no command makes it worse
-      Given a run-plan Session that stopped at any point, with one file of its state directory deleted, emptied, cut, changed by one bit, or with lines added, lost, doubled or swapped
+      Given a run-plan Session that stopped at any point, of a plan whose PlanTasks all succeed, with one file of its state directory deleted, emptied, cut, changed by one bit, with lines added, lost, doubled or swapped, or with a format version from the future
       When sym status, run-plan --resume and sym reconcile read the state directory
-      Then sym status changes nothing, and a resume is refused if sym status fails or reports disposition "corrupt"
+      Then sym status changes nothing, and run-plan --resume and sym reconcile are refused if sym status fails or reports disposition "corrupt"
       And a refused command changes no byte in the state directory and starts no worker
       And each change of an artifact is noticed because its name is its digest
-      And a Session that completes after the damage has the exact Context of its plan
+      And a Session that is not refused goes on to the exact Context of its plan, after sym reconcile if it asks for one
 
   Rule: A session outlives any number of process crashes and power losses on one disk
 
