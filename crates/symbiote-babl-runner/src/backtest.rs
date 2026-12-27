@@ -632,7 +632,7 @@ fn resolve_backtest_scratch_dir(
     runner: &mut dyn ProcessRunner,
     temp_id: &dyn TempIdPort,
 ) -> Result<PathBuf, RunnerError> {
-    let path = if let Some(dir) = &opts.scratch_dir {
+    let raw = if let Some(dir) = &opts.scratch_dir {
         PathBuf::from(dir.as_str())
     } else {
         let temp_dir = temp_id.temp_dir();
@@ -645,6 +645,8 @@ fn resolve_backtest_scratch_dir(
         };
         PathBuf::from(derived.as_str())
     };
+    let resolved = crate::watch::resolve_absolute_scratch_dir(&raw)?;
+    let path = PathBuf::from(resolved.as_str());
     create_dir_checked(&path, "create backtest scratch directory")?;
     Ok(path)
 }

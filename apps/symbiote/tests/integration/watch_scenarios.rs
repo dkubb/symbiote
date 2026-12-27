@@ -265,6 +265,77 @@ fn watch_02_real_git_detached_worktree_isolates_target_dir_and_cleans_up() {
     assert_eq!(checked, Some(()));
 }
 
+// @WATCH-02
+#[test]
+fn watch_02_real_git_relative_scratch_dir_with_external_repo_unifies_paths_and_cleans_up() {
+    let checked = (|| -> Option<()> {
+        let root = temp_test_dir("watch02-rel");
+        let repo_dir = root.join("repo");
+        let rel_scratch = format!("target/watch02-rel-scratch-{}", std::process::id());
+        let abs_scratch = std::path::absolute(Path::new(&rel_scratch)).ok()?;
+        drop(fs::remove_dir_all(&abs_scratch));
+        let tip_oid = init_local_git_repo(&repo_dir)?;
+
+        let stale_wt = abs_scratch.join(format!("{WATCH_WORKTREE_PREFIX}stale-rel"));
+        let stale_target = abs_scratch.join(format!("{WATCH_TARGET_PREFIX}stale-rel"));
+        fs::create_dir_all(&stale_wt).ok()?;
+        fs::create_dir_all(&stale_target).ok()?;
+
+        let opts = WatchOptions {
+            git_ref: GitRefName::try_new("main".to_owned()).ok()?,
+            repo_path: WatchRepoPath::try_new(repo_dir.to_string_lossy().into_owned()).ok()?,
+            scratch_dir: Some(WatchScratchDir::try_new(rel_scratch).ok()?),
+            signal_log_path: None,
+            poll_ms: PollIntervalMs::const_new::<50>(),
+            pass_budget_secs: WatchPassBudgetSecs::const_new::<60>(),
+            dst_seeds: SeedCount::const_new::<5>(),
+            max_passes: WatchMaxPasses::const_new::<1>(),
+            cycle_limit: WatchCycleLimit::Once,
+            exploration_mode: WatchExplorationMode::SinglePass,
+            cov_probe_every: None,
+            mutants_probe_every: None,
+            max_window_budget_ms: None,
+            format: OutputFormat::Json,
+        };
+
+        let clock = Arc::new(ManualClock::new());
+        let drain = ManualDrainWait::new(Arc::clone(&clock));
+        let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::new(102)?);
+        let interrupt = AtomicBool::new(false);
+        let mut runner = RealGitStubCargoRunner::new(Arc::clone(&clock));
+
+        let report =
+            execute_watch_with_ports(&opts, &mut runner, &clock, &temp_id, &drain, &interrupt)
+                .ok()?;
+
+        assert_eq!(report.stop_reason, WatchStopReason::CompletedOnce);
+        assert_eq!(report.cleaned_worktrees, 2);
+        assert_eq!(report.last_completed_commit.as_ref(), Some(&tip_oid));
+        assert_eq!(Path::new(report.scratch_dir.as_str()), abs_scratch.as_path());
+        assert_eq!(runner.cargo_specs.len(), 1);
+
+        let (spec, env_policy) = &runner.cargo_specs[0];
+        let wd = spec.working_dir.as_ref()?.as_str();
+        assert!(Path::new(wd).is_absolute());
+        assert!(Path::new(wd).starts_with(&abs_scratch));
+        assert!(!Path::new(wd).exists());
+        let SharedBuildCacheMode::SharedTargetDir(ref target) = *env_policy.build_cache() else {
+            return None;
+        };
+        assert!(Path::new(target.as_str()).is_absolute());
+        assert!(Path::new(target.as_str()).starts_with(&abs_scratch));
+        assert!(!Path::new(target.as_str()).exists());
+        assert!(!stale_wt.exists());
+        assert!(!stale_target.exists());
+        assert!(!repo_dir.join("target").exists());
+
+        drop(fs::remove_dir_all(&root));
+        drop(fs::remove_dir_all(&abs_scratch));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
 // @WATCH-03
 #[test]
 fn watch_03_budgeted_passes_emit_format_version_1_observed_signals_admitted_by_signal_log() {

@@ -56,10 +56,10 @@ use symbiote_babl_runner::watch::{
     parse_surviving_mutant_witness_with_fallback, parse_watch_scratch_dir, parse_watch_working_dir,
     persist_pass_output_artifact, persist_pass_output_artifact_with_io, plan_build_cache_action,
     plan_cycle_passes, reader_matches_bounded_bytes, rehydrate_commit_states,
-    repair_and_load_signal_log, resolve_common_git_dir, resolve_default_signal_log_path,
-    resolve_signal_log_path, run_git_command_with_program, seed_window_for_pass_signal,
-    watch_artifacts_dir, write_artifact_bytes, write_artifact_bytes_file, write_signal_line,
-    write_signal_line_file,
+    repair_and_load_signal_log, resolve_absolute_scratch_dir, resolve_absolute_scratch_dir_with,
+    resolve_common_git_dir, resolve_default_signal_log_path, resolve_signal_log_path,
+    run_git_command_with_program, seed_window_for_pass_signal, watch_artifacts_dir,
+    write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
 };
 
 const OID_A: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -3968,14 +3968,13 @@ mod execute_watch_with_ports {
     }
 
     /// `sym watch --repo <elsewhere> --scratch-dir <relative>`.
-    ///
-    /// Known flaw: `T-BUG-WATCH-RELATIVE-SCRATCH-DIR`. Remove `should_panic` with the fix.
     #[test]
-    #[should_panic(expected = "the command starts in a directory that is not there")]
     fn relative_scratch_directory_is_the_same_one_for_git_and_for_the_commands() {
         let dir = fresh_temp_dir("relative-scratch");
         // Below `target`, because the watch makes it relative to the crate that is tested.
         let scratch = format!("target/watch-relative-{}", std::process::id());
+        let expected_abs =
+            std::path::absolute(Path::new(&scratch)).expect("absolutize relative scratch");
         let log = dir.join("signals.jsonl").to_string_lossy().into_owned();
         let clock = Arc::new(ManualClock::new());
         let mut options = make_watch_options(
@@ -3996,14 +3995,153 @@ mod execute_watch_with_ports {
         let ended = execute_watch_with_ports(&options, &mut runner, &clock, &ids, &wait, &go_on);
         drop(fs::remove_dir_all(&dir));
         drop(fs::remove_dir_all(&scratch));
-        // The watch may also refuse a relative path.
-        if ended.is_ok() {
-            assert_eq!(
-                runner.is_there,
-                [true],
-                "the command starts in a directory that is not there"
-            );
+        let report = ended.expect("relative scratch dir must resolve cleanly");
+        assert_eq!(Path::new(report.scratch_dir.as_str()), expected_abs.as_path());
+        assert_eq!(runner.is_there, [true], "the command starts in a directory that is not there");
+    }
+
+    struct InspectingPlacedRunner {
+        inner: TidyRunner,
+        repo: PathBuf,
+        added_worktrees: Vec<String>,
+        removed_worktrees: Vec<String>,
+        cargo_working_dirs: Vec<(String, bool)>,
+        cargo_target_dirs: Vec<(String, bool)>,
+    }
+
+    impl ProcessRunner for InspectingPlacedRunner {
+        fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            let args: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+            match args.as_slice() {
+                ["-C", _, "worktree", "add", "--detach", path, _] => {
+                    self.added_worktrees.push((*path).to_owned());
+                    let made = fs::create_dir_all(self.repo.join(path));
+                    assert!(made.is_ok(), "{made:?}");
+                    return Ok(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        String::new(),
+                        String::new(),
+                    ));
+                }
+                ["-C", _, "worktree", "remove", "--force", path] => {
+                    self.removed_worktrees.push((*path).to_owned());
+                    return Ok(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        String::new(),
+                        String::new(),
+                    ));
+                }
+                _ => {}
+            }
+            self.inner.run(spec)
         }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &CommandSpec,
+            env: &ChildEnvPolicy,
+            timeout: Option<CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+            cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            if let Some(dir) = spec.working_dir.as_ref() {
+                let s = dir.as_str().to_owned();
+                let exists = Path::new(&s).is_dir();
+                self.cargo_working_dirs.push((s, exists));
+            }
+            if let SharedBuildCacheMode::SharedTargetDir(target) = env.build_cache() {
+                let s = target.as_str().to_owned();
+                let exists = Path::new(&s).is_dir();
+                self.cargo_target_dirs.push((s, exists));
+            }
+            self.inner.run_with_env_policy(spec, env, timeout, budget_ms, cancelled)
+        }
+    }
+
+    #[test]
+    fn relative_scratch_dir_with_external_repo_unifies_git_target_working_dir_and_cleanup() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("relative-scratch-full");
+            let rel_scratch = format!("target/watch-relative-full-{}", std::process::id());
+            let abs_scratch = std::path::absolute(Path::new(&rel_scratch)).ok()?;
+            drop(fs::remove_dir_all(&abs_scratch));
+
+            let stale_wt = abs_scratch.join(format!("{WATCH_WORKTREE_PREFIX}stale-0"));
+            let stale_target = abs_scratch.join(format!("{WATCH_TARGET_PREFIX}stale-0"));
+            fs::create_dir_all(&stale_wt).ok()?;
+            fs::create_dir_all(&stale_target).ok()?;
+
+            let log = dir.join("signals.jsonl").to_string_lossy().into_owned();
+            let clock = Arc::new(ManualClock::new());
+            let mut options = make_watch_options(
+                WatchScratchDir::try_new(rel_scratch.clone()).ok(),
+                SignalLogPath::try_new(log).ok(),
+            )?;
+            options.repo_path = WatchRepoPath::try_new(dir.to_string_lossy().into_owned()).ok()?;
+            options.max_passes = WatchMaxPasses::const_new::<1>();
+
+            let mut steps = ScriptedWatchRunner::new(Arc::clone(&clock));
+            steps.push_ok(&format!("{OID_A}\n"));
+            let mut runner = InspectingPlacedRunner {
+                inner: TidyRunner(steps),
+                repo: dir.clone(),
+                added_worktrees: Vec::new(),
+                removed_worktrees: Vec::new(),
+                cargo_working_dirs: Vec::new(),
+                cargo_target_dirs: Vec::new(),
+            };
+            let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+            let wait = ManualDrainWait::new(Arc::clone(&clock));
+            let go_on = AtomicBool::new(false);
+            let ended =
+                execute_watch_with_ports(&options, &mut runner, &clock, &ids, &wait, &go_on);
+
+            let report = ended.ok()?;
+            assert_eq!(Path::new(report.scratch_dir.as_str()), abs_scratch.as_path());
+            assert_eq!(report.cleaned_worktrees, 2);
+            assert!(!stale_wt.exists());
+            assert!(!stale_target.exists());
+
+            assert_eq!(runner.added_worktrees.len(), 1);
+            let pinned_wt = &runner.added_worktrees[0];
+            assert!(Path::new(pinned_wt).is_absolute());
+            assert!(Path::new(pinned_wt).starts_with(&abs_scratch));
+            assert!(!Path::new(pinned_wt).exists());
+
+            assert_eq!(runner.cargo_working_dirs, vec![(pinned_wt.clone(), true)]);
+            assert_eq!(runner.cargo_target_dirs.len(), 1);
+            let (target_dir, target_existed) = &runner.cargo_target_dirs[0];
+            assert!(*target_existed);
+            assert!(Path::new(target_dir).is_absolute());
+            assert!(Path::new(target_dir).starts_with(&abs_scratch));
+            assert!(!Path::new(target_dir).exists());
+
+            assert_eq!(
+                runner.removed_worktrees,
+                vec![stale_wt.to_string_lossy().into_owned(), pinned_wt.clone()]
+            );
+
+            // Relative scratch dir whose absolutized path exceeds 4096 bytes fails closed.
+            let mut oversized_opts = options;
+            oversized_opts.scratch_dir = WatchScratchDir::try_new("a".repeat(4096)).ok();
+            let mut err_runner = ScriptedWatchRunner::new(Arc::clone(&clock));
+            assert!(matches!(
+                execute_watch_with_ports(
+                    &oversized_opts,
+                    &mut err_runner,
+                    &clock,
+                    &ids,
+                    &wait,
+                    &go_on
+                ),
+                Err(RunnerError::InvalidConfig { field: "scratch_dir", .. })
+            ));
+
+            drop(fs::remove_dir_all(&dir));
+            drop(fs::remove_dir_all(&abs_scratch));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 
     /// `sym babl-f decide` and `sym babl-f propose` write into the log of `sym watch`.
@@ -4910,5 +5048,90 @@ mod map_watch_scratch_lock_error {
             RunnerError::Io { operation: "lock watch scratch directory", ref detail }
                 if detail.contains("unsupported fs")
         ));
+    }
+}
+
+mod resolve_absolute_scratch_dir_with {
+    use super::*;
+
+    #[test]
+    fn resolves_absolute_paths_and_rejects_io_relative_non_utf8_and_overlimit_paths() {
+        let resolved = resolve_absolute_scratch_dir_with(Path::new("rel/scratch"), |raw| {
+            Ok(PathBuf::from("/abs/root").join(raw))
+        });
+        assert_eq!(resolved.as_ref().map(WatchScratchDir::as_str), Ok("/abs/root/rel/scratch"));
+
+        let io_err = resolve_absolute_scratch_dir_with(Path::new("rel/scratch"), |_| {
+            Err(io::Error::other("cwd unavailable"))
+        });
+        assert!(matches!(
+            io_err,
+            Err(RunnerError::Io { operation: "absolutize scratch directory", ref detail })
+                if detail.contains("cwd unavailable")
+        ));
+
+        let rel_err = resolve_absolute_scratch_dir_with(Path::new("still/relative"), |raw| {
+            Ok(raw.to_path_buf())
+        });
+        assert!(matches!(
+            rel_err,
+            Err(RunnerError::InvalidConfig { field: "scratch_dir", ref detail })
+                if detail.contains("must be absolute")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let utf8_err = resolve_absolute_scratch_dir_with(Path::new("rel/scratch"), |_| {
+                Ok(PathBuf::from(OsString::from_vec(vec![b'/', 0xff, b'x'])))
+            });
+            assert!(matches!(
+                utf8_err,
+                Err(RunnerError::InvalidConfig { field: "scratch_dir", ref detail })
+                    if detail.contains("UTF-8")
+            ));
+        }
+
+        let over_err = resolve_absolute_scratch_dir_with(Path::new("rel/scratch"), |_| {
+            Ok(PathBuf::from(format!("/{}", "a".repeat(4096))))
+        });
+        assert!(matches!(over_err, Err(RunnerError::InvalidConfig { field: "scratch_dir", .. })));
+    }
+}
+
+mod resolve_absolute_scratch_dir {
+    use super::*;
+
+    #[test]
+    fn absolutizes_relative_and_absolute_paths_and_fails_closed_on_invalid_paths() {
+        let checked = (|| -> Option<()> {
+            let rel = Path::new("target/unit-resolve-abs-scratch");
+            let expected_rel = std::path::absolute(rel).ok()?;
+            let resolved_rel = resolve_absolute_scratch_dir(rel).ok()?;
+            assert!(Path::new(resolved_rel.as_str()).is_absolute());
+            assert_eq!(Path::new(resolved_rel.as_str()), expected_rel.as_path());
+
+            let abs = Path::new("/tmp/unit-resolve-abs-scratch");
+            let resolved_abs = resolve_absolute_scratch_dir(abs).ok()?;
+            assert_eq!(resolved_abs.as_str(), "/tmp/unit-resolve-abs-scratch");
+
+            assert!(matches!(
+                resolve_absolute_scratch_dir(Path::new("")),
+                Err(RunnerError::Io { operation: "absolutize scratch directory", .. })
+            ));
+            let oversized = "a".repeat(4096);
+            assert!(matches!(
+                resolve_absolute_scratch_dir(Path::new(&oversized)),
+                Err(RunnerError::InvalidConfig { field: "scratch_dir", .. })
+            ));
+            assert!(matches!(
+                resolve_absolute_scratch_dir(Path::new("bad\ndir")),
+                Err(RunnerError::InvalidConfig { field: "scratch_dir", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }
