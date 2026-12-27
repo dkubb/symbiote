@@ -139,7 +139,7 @@ fn failing_output(rng: &mut SimRng) -> ProcessOutput {
     ProcessOutput::new(exit, String::new(), "stopped")
 }
 
-fn harvested_witness() -> Result<ConfirmedTermination, SimError> {
+pub(crate) fn harvested_witness() -> Result<ConfirmedTermination, SimError> {
     let mut spawner = ThreadedProcessSpawner::new(FakeProcessRunner::with_responses([Ok(
         ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new()),
     )]));

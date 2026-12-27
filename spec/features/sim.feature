@@ -395,3 +395,14 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then a list with one hostile argument is refused by both, and no error shows its value
       And a harmless list of at most 64 arguments comes last in the command, complete and in order
       And the rest of the command and the recorded model are those of the configuration
+
+  Rule: A worker keeps a Job until the stop of its run is confirmed
+
+    @SIM-40 @DST
+    Scenario: Queued Jobs of the one-at-a-time workers end once, in time, and only after a confirmed stop
+      Given a queue of Jobs for the CLI worker and the same queue for the Open Responses worker, with deadlines and cancels
+      When runs answer, fail, use up their time, or fail while their process or exchange may still live
+      Then a Job that is cancelled, or past its deadline at its turn, is never started
+      And each other run gets the time left to its deadline, or the configured timeout if that is shorter
+      And a Job without a confirmed stop stays owned and unreported while the Jobs behind it run
+      And it ends once after the stop is confirmed, with the reason of its failed run

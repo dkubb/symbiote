@@ -58,6 +58,9 @@ mod tier0_reference_models;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/transport_contract.rs"]
 mod transport_contract;
+#[cfg(feature = "adapters")]
+#[path = "sim_scenarios/unconfirmed_stop.rs"]
+mod unconfirmed_stop;
 
 use symbiote_atlas::{InMemoryPatternCatalog, sequence};
 use symbiote_context::{Context, ContextStore};

@@ -95,6 +95,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "tier0_event_log",
     "tier0_petri",
     "tier0_scheduler",
+    "unconfirmed_stop",
 ];
 
 /// Default starting seed for `cargo xtask dst`.

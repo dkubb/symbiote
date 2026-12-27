@@ -23,6 +23,7 @@ use crate::log_creation::run_log_creation_chaos;
 use crate::noisy_reports::run_noisy_report_chaos;
 use crate::preference_rulings::run_preference_ruling_chaos;
 use crate::producer_descriptor::run_producer_descriptor_chaos;
+use crate::unconfirmed_stop::run_unconfirmed_stop_chaos;
 
 use symbiote_adapter_cli::ContainmentTier;
 use symbiote_plan::MaxTaskTries;
@@ -154,6 +155,7 @@ seed_tracks! {
             check(run_setsid_containment_chaos(seed, tier, FaultProfile::chaos()))
         })
     };
+    unconfirmed_stop => |seed, _| check(run_unconfirmed_stop_chaos(seed));
     clock_deadline => |seed, _| check(run_clock_deadline_and_stop_contract_track(seed));
     port_lifecycle => |seed, _| check(run_port_lifecycle_and_orphan_drain_track(seed));
     ordered_reports => |seed, _| check(run_ordered_reports_and_cancel_token_track(seed));
