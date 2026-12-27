@@ -20,6 +20,10 @@ use symbiote_babl::{
     HumanVerdict, LinkedTags, PreventionLayer, ProposalPayload, RationaleText, RuleId, SignalBody,
     SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
+use symbiote_babl_runner::babl_f::{
+    BablFDecideOptions, BablFProposeOptions, BablFRecordMode, execute_babl_f_decide,
+    execute_babl_f_propose,
+};
 use symbiote_babl_runner::backtest::{
     BACKTEST_RULE_STAGE_PREFIX, BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS,
     DraftBranchName, derive_burndown_task_id, derive_default_rule_id_with_prefix,
@@ -27,7 +31,7 @@ use symbiote_babl_runner::backtest::{
 };
 use symbiote_babl_runner::error::RunnerError;
 use symbiote_babl_runner::review::SignalLogPath;
-use symbiote_babl_runner::types::OutputFormat;
+use symbiote_babl_runner::types::{OutputFormat, PlanPath};
 use symbiote_babl_runner::watch::{WatchRepoPath, WatchScratchDir};
 use symbiote_event_log::EventId;
 use symbiote_runtime::{ManualClock, ManualTempIdPort, encode_babl_signal_record};
@@ -983,4 +987,64 @@ fn draft_ast_grep_rule_with_fix_runs_scan_update_all() {
         );
     }
     drop(fs::remove_dir_all(&dir));
+}
+
+/// Backtest a pattern, propose what follows from the log, and accept every proposal. Then queue the
+/// burn-down of the same pattern, with nothing but commands of `sym babl-f`.
+fn burn_down_after_accepting_all(dir: &Path) -> Result<Result<(), RunnerError>, String> {
+    let ids = ManualTempIdPort::new(dir.to_path_buf(), NonZeroU32::MIN);
+    let clock = ManualClock::new();
+    let mut tools = Workshop::new(dir.to_path_buf());
+    let mut opts = base_opts(dir)?;
+    opts.candidate = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+    opts.detector_kind = CandidateDetectorKind::AstGrepRule;
+    drop(
+        execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids)
+            .map_err(|e| e.to_string())?,
+    );
+    let propose = BablFProposeOptions {
+        repo_path: opts.repo_path.clone(),
+        signal_log: opts.signal_log.clone(),
+        preferences: None,
+        commit_oid: None,
+        record_mode: BablFRecordMode::AppendToLog,
+        format: OutputFormat::Json,
+    };
+    let proposed = execute_babl_f_propose(&propose, &mut tools).map_err(|e| e.to_string())?;
+    if proposed.recorded_event_ids.is_empty() {
+        return Err("nothing was proposed".to_owned());
+    }
+    for target_event in proposed.recorded_event_ids {
+        let decide = BablFDecideOptions {
+            repo_path: opts.repo_path.clone(),
+            signal_log: opts.signal_log.clone(),
+            target_event,
+            verdict: HumanVerdict::Accepted,
+            rationale: RationaleText::try_new("ban it".to_owned()).map_err(|e| e.to_string())?,
+            preferences: None,
+            commit_oid: None,
+            supersedes_rule: None,
+            trade_off: None,
+            retirement_gate: None,
+            format: OutputFormat::Json,
+        };
+        drop(execute_babl_f_decide(&decide, &mut tools).map_err(|e| e.to_string())?);
+    }
+    opts.burndown_mode = BurndownMode::QueuePlanTask;
+    opts.plan_file = Some(PlanPath::try_new("plan.yaml".to_owned()).map_err(|e| e.to_string())?);
+    Ok(execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids).map(drop))
+}
+
+/// Known flaw: `T-BUG-BACKTEST-RULE-CANNOT-BE-ACCEPTED`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a person accepted all, and the burn-down is still refused")]
+fn accepted_backtest_can_be_burned_down() {
+    let dir = fresh_dir("accept-all");
+    let burned = burn_down_after_accepting_all(&dir);
+    drop(fs::remove_dir_all(&dir));
+    let burned = burned.expect("each command before the burn-down works");
+    assert!(
+        burned.is_ok(),
+        "a person accepted all, and the burn-down is still refused: {burned:?}"
+    );
 }
