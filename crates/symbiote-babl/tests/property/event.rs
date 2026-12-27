@@ -752,6 +752,36 @@ mod rule_transitions {
             }
         }
     }
+
+    mod target_for_rule {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn finds_exact_target_for_present_and_absent_rules(
+                entries in prop::collection::btree_map(
+                    0u8..12,
+                    prop::sample::select(RuleTransitionKind::members()),
+                    0..=6,
+                ),
+                query_idx in 0u8..14,
+            ) {
+                let mut elems = Vec::with_capacity(entries.len());
+                for (&idx, &target) in &entries {
+                    elems.push(RuleTransition {
+                        rule_id: RuleId::try_new(format!("r:{idx}"))
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        target,
+                    });
+                }
+                let list = RuleTransitions::try_new(elems)
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                let query = RuleId::try_new(format!("r:{query_idx}"))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                prop_assert_eq!(list.target_for_rule(&query), entries.get(&query_idx).copied());
+            }
+        }
+    }
 }
 
 mod signal_event {
@@ -767,6 +797,8 @@ mod signal_event {
                 stratum in prop::sample::select(WorkStratum::members()),
                 other_stratum in prop::sample::select(WorkStratum::members()),
                 with_transition in any::<bool>(),
+                with_trade_off in any::<bool>(),
+                target_winner in any::<bool>(),
                 retire in any::<bool>(),
             ) {
                 let oid = GitOid::try_new("0123456789abcdef".repeat(4))
@@ -865,7 +897,7 @@ mod signal_event {
 
                 // PreferenceTension stratum match vs mismatch.
                 let tension_body = SignalBody::PreferenceTension(
-                    PreferenceTension::try_new(r1.clone(), r2, stratum, rationale.clone())
+                    PreferenceTension::try_new(r1.clone(), r2.clone(), stratum, rationale.clone())
                         .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                 );
                 let tension_res = SignalEvent::try_new(SignalEventParams {
@@ -891,16 +923,34 @@ mod signal_event {
                     );
                 }
 
-                // HumanRuling: non-human source, missing parent, and rule_transitions verdict check.
-                let transitions = if with_transition {
-                    let target = if retire {
-                        RuleTransitionKind::Retired
-                    } else {
-                        RuleTransitionKind::Superseded
-                    };
+                // HumanRuling: non-human source, missing parent, verdict check, and winner contradiction.
+                let trade_off = if with_trade_off {
                     Some(
-                        RuleTransitions::try_new(vec![RuleTransition { rule_id: r1, target }])
-                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        TradeOffCaseStudy::try_new(
+                            r2.clone(),
+                            r1.clone(),
+                            stratum,
+                            rationale.clone(),
+                            rationale.clone(),
+                        )
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    )
+                } else {
+                    None
+                };
+                let target_kind = if retire {
+                    RuleTransitionKind::Retired
+                } else {
+                    RuleTransitionKind::Superseded
+                };
+                let transitioned_rule = if target_winner { r2.clone() } else { r1 };
+                let transitions = if with_transition {
+                    Some(
+                        RuleTransitions::try_new(vec![RuleTransition {
+                            rule_id: transitioned_rule,
+                            target: target_kind,
+                        }])
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                     )
                 } else {
                     Some(RuleTransitions::empty())
@@ -909,7 +959,7 @@ mod signal_event {
                     target_event: parent,
                     verdict,
                     rationale: rationale.clone(),
-                    trade_off: None,
+                    trade_off,
                     rule_transitions: transitions,
                 });
                 prop_assert_eq!(
@@ -966,6 +1016,14 @@ mod signal_event {
                 );
                 if with_transition && !agrees {
                     prop_assert_eq!(res, Err(SignalEventError::UnauthorizedRuleTransitions { verdict }));
+                } else if with_transition && with_trade_off && target_winner {
+                    prop_assert_eq!(
+                        res,
+                        Err(SignalEventError::ContradictoryRuleTransition {
+                            rule_id: r2,
+                            target: target_kind,
+                        })
+                    );
                 } else {
                     prop_assert!(res.is_ok());
                 }

@@ -927,6 +927,92 @@ mod apply_human_ruling {
         assert_post_superseded_blocked(&mut log, &mut prefs, prop_id)
     }
 
+    #[test]
+    fn refuses_contradictory_rulings_targeting_trade_off_winner_for_active_and_contested_rules()
+    -> Result<(), String> {
+        let (mut log, mut prefs) = seed_engine_fixture()?;
+        let e6 = ev_id(1, 6)?;
+        let alpha = rule_id("pref:alpha")?;
+        let beta = rule_id("pref:beta")?;
+        let study = TradeOffCaseStudy::try_new(
+            alpha.clone(),
+            beta,
+            WorkStratum::L4,
+            rationale("alpha wins")?,
+            rationale("context")?,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let satisfied_gate = MutationExitCheck {
+            replacement_layer: PreventionLayer::TypeShape,
+            retired_layer: PreventionLayer::Guidance,
+            mutants_tested: 2,
+            mutants_killed: 2,
+            witness: None,
+        };
+
+        for winner_status in [PreferenceStatus::Contested, PreferenceStatus::Active] {
+            prefs[1].status = winner_status;
+            prefs[2].status = PreferenceStatus::Contested;
+            let log_before = log.clone();
+            let prefs_before = prefs.clone();
+
+            for verdict in
+                [HumanVerdict::Accepted, HumanVerdict::Modified, HumanVerdict::Superseded]
+            {
+                for (gate, expected_target) in [
+                    (None, RuleTransitionKind::Superseded),
+                    (Some(satisfied_gate.clone()), RuleTransitionKind::Retired),
+                ] {
+                    assert_eq!(
+                        apply_human_ruling(
+                            &mut log,
+                            &mut prefs,
+                            RulingRequest {
+                                event_id: ev_id(9, 20)?,
+                                target_event: e6,
+                                verdict,
+                                commit_oid: oid()?,
+                                rationale: rationale("contradictory winner transition")?,
+                                trade_off: Some(study.clone()),
+                                supersedes_rule: Some(alpha.clone()),
+                                retirement_gate: gate,
+                            },
+                        ),
+                        Err(RulingError::ContradictoryRuleTransition {
+                            rule_id: alpha.clone(),
+                            target: expected_target,
+                        })
+                    );
+                    assert_eq!(log.accepted(), log_before.accepted());
+                    assert_eq!(prefs, prefs_before);
+                }
+            }
+        }
+
+        // Non-agreeing verdicts ignore `supersedes_rule` and emit empty `rule_transitions`.
+        let rejected = apply_human_ruling(
+            &mut log,
+            &mut prefs,
+            RulingRequest {
+                event_id: ev_id(9, 21)?,
+                target_event: e6,
+                verdict: HumanVerdict::Rejected,
+                commit_oid: oid()?,
+                rationale: rationale("rejected with ignored supersedes_rule")?,
+                trade_off: Some(study),
+                supersedes_rule: Some(alpha),
+                retirement_gate: None,
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(
+            rejected.event.body(),
+            SignalBody::HumanRuling(payload)
+                if payload.rule_transitions == Some(RuleTransitions::empty())
+        ));
+        Ok(())
+    }
+
     fn assert_post_superseded_blocked(
         log: &mut SignalLog,
         prefs: &mut [PreferenceRule],
@@ -1046,15 +1132,73 @@ mod preference_changes {
         );
     }
 
-    /// Known flaw: `T-BUG-BABL-WINNER-SUPERSEDED-ON-REPLAY`. Remove `should_panic` with the fix.
     #[test]
-    #[should_panic(expected = "a rule that wins and is superseded has one state")]
     fn a_ruling_that_supersedes_its_winner_is_refused_or_replays_the_same() {
         let states = rule_on_tension(1, HumanVerdict::Accepted, Some(WEAK));
-        assert!(states.is_ok(), "the tension must be logged: {states:?}");
-        // The fix may also refuse such a ruling.
-        let is_same = states.is_ok_and(|states| states.is_none_or(|[now, later]| now == later));
-        assert!(is_same, "a rule that wins and is superseded has one state");
+        assert_eq!(states, Ok(None), "a ruling that supersedes its winner must be refused");
+    }
+
+    #[test]
+    fn a_ruling_that_supersedes_or_retires_an_active_winner_is_refused_without_mutation()
+    -> Result<(), String> {
+        let mut log = SignalLog::with_defaults();
+        observe(&mut log, 1, None)?;
+        let mut live = rules()?;
+        apply_human_ruling(
+            &mut log,
+            &mut live,
+            RulingRequest {
+                event_id: ev_id(9, 1)?,
+                target_event: ev_id(1, 1)?,
+                verdict: HumanVerdict::Deferred,
+                commit_oid: oid()?,
+                rationale: rationale("propose")?,
+                trade_off: None,
+                supersedes_rule: None,
+                retirement_gate: None,
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let study = TradeOffCaseStudy::try_new(
+            rule_id(STRONG)?,
+            rule_id(WEAK)?,
+            WorkStratum::L2,
+            rationale("strong prevails")?,
+            rationale("ctx")?,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let before_log = log.clone();
+        let before_live = live.clone();
+        assert_eq!(
+            apply_human_ruling(
+                &mut log,
+                &mut live,
+                RulingRequest {
+                    event_id: ev_id(9, 2)?,
+                    target_event: ev_id(1, 1)?,
+                    verdict: HumanVerdict::Accepted,
+                    commit_oid: oid()?,
+                    rationale: rationale("retire active winner")?,
+                    trade_off: Some(study),
+                    supersedes_rule: Some(rule_id(STRONG)?),
+                    retirement_gate: Some(MutationExitCheck {
+                        replacement_layer: PreventionLayer::TypeShape,
+                        retired_layer: PreventionLayer::Guidance,
+                        mutants_tested: 1,
+                        mutants_killed: 1,
+                        witness: None,
+                    }),
+                },
+            ),
+            Err(RulingError::ContradictoryRuleTransition {
+                rule_id: rule_id(STRONG)?,
+                target: RuleTransitionKind::Retired,
+            })
+        );
+        assert_eq!(log.accepted(), before_log.accepted());
+        assert_eq!(live, before_live);
+        assert_eq!(resolve_preference_states(&rules()?, &log), live);
+        Ok(())
     }
 
     /// Known flaw: `T-BUG-BABL-TRADE-OFF-OF-REFUSED-CLAIM`. Remove `should_panic` with the fix.
