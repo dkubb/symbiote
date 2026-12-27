@@ -437,6 +437,27 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
     );
 }
 
+#[test]
+fn enforces_symbiote_plan_verus_obligation_floor_at_325() {
+    assert_eq!(
+        super::check_verus_obligation_floor(
+            "symbiote-plan",
+            "verus,serde",
+            "verification results:: 325 verified, 0 errors\n",
+        ),
+        Ok((325, 325))
+    );
+    assert!(
+        super::check_verus_obligation_floor(
+            "symbiote-plan",
+            "verus,serde",
+            "verification results:: 324 verified, 0 errors\n",
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("324 < floor 325"))
+    );
+}
+
 fn repo_root_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
