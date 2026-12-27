@@ -3244,4 +3244,21 @@ mod execute_watch_with_ports {
         let read = parse_and_replay_signal_log(&after);
         assert!(read.is_ok(), "the next signal spoiled the log: {read:?}");
     }
+
+    /// The log has the first of two failures of one sweep. The sweep must run again, because the
+    /// second failure is nowhere.
+    ///
+    /// Known flaw: `T-BUG-WATCH-KILL-LOSES-FAILURES`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "the sweep counts as done")]
+    fn sweep_with_a_failure_that_is_not_in_the_log_runs_again() {
+        let (ended, after) = run_over("lost-failure", "", &[(0, 3), (0, 8)]).expect("a run");
+        assert_eq!(ended.map(|report| report.signals_emitted), Ok(3));
+        let lines: Vec<&str> = after.lines().take(2).collect();
+        let (records, _) =
+            parse_and_replay_signal_log(&format!("{}\n", lines.join("\n"))).expect("two signals");
+        let states = rehydrate_commit_states(&records);
+        let next: Vec<u64> = states.values().map(|state| state.next_seed).collect();
+        assert_eq!(next, [0], "the sweep counts as done");
+    }
 }
