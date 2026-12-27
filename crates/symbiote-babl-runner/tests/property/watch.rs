@@ -2449,3 +2449,76 @@ mod collect_pass_artifacts_with_tag {
         }
     }
 }
+
+mod execute_watch_with_ports {
+    use core::fmt::Write as _;
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        /// Each failure of a finished sweep gets one signal, and the next sweep starts after the
+        /// window.
+        #[test]
+        fn finished_sweep_leaves_a_signal_for_each_failure(
+            failed in prop::collection::btree_set(0_u64..25, 1..=8),
+            case in any::<u32>(),
+        ) {
+            let dir = prop_temp_dir("each-failure", case);
+            let log = dir.join("signals.jsonl");
+            let text = |path: PathBuf| path.to_string_lossy().into_owned();
+            let options = build_opts(
+                WatchScratchDir::try_new(text(dir.join("scratch"))).ok(),
+                SignalLogPath::try_new(text(log.clone())).ok(),
+                WatchMaxPasses::const_new::<2>(),
+                WatchCycleLimit::Once,
+            );
+            prop_assert!(options.is_some());
+            let clock = Arc::new(ManualClock::new());
+            let mut runner = PropWatchRunner::new(Arc::clone(&clock));
+            runner.push_ok(&format!("{OID_1}\n"));
+            runner.push_wt_add();
+            runner.push_ok("");
+            runner.push_ok(&format!("{OID_1}\n"));
+            let mut output = String::new();
+            for seed in &failed {
+                let _ = writeln!(
+                    output,
+                    "DST-FAILURE track=t seed={seed} trials=1 repeats=true replay=\"r\" error=E"
+                );
+            }
+            output.push_str(
+                "dst: all 9 seed-window tracks finished start_seed=0 seeds=25 trials=1 (failed: t)",
+            );
+            runner.push_fail(1, &output);
+            let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+            let wait = ManualDrainWait::new(Arc::clone(&clock));
+            let go_on = AtomicBool::new(false);
+            if let Some(options) = options {
+                let ended =
+                    execute_watch_with_ports(&options, &mut runner, &clock, &ids, &wait, &go_on);
+                let read = load_signal_log(&log);
+                drop(fs::remove_dir_all(&dir));
+                prop_assert!(ended.is_ok() && read.is_ok());
+                let (records, _) = read.unwrap_or_default();
+                let mut seeds = BTreeSet::new();
+                for record in &records {
+                    if let SignalBody::Observation(ObservationPayload {
+                        witness: Some(ReproWitness::DstSeed { seed, .. }),
+                        ..
+                    }) = record.event.body()
+                    {
+                        prop_assert!(seeds.insert(*seed));
+                    }
+                }
+                prop_assert_eq!(records.len(), failed.len() + 1);
+                prop_assert_eq!(seeds, failed);
+                let states = rehydrate_commit_states(&records);
+                let next: Vec<u64> = states.values().map(|state| state.next_seed).collect();
+                prop_assert_eq!(next, vec![25]);
+            }
+        }
+    }
+}
