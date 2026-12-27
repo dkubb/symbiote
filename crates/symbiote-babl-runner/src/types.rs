@@ -356,11 +356,3 @@ pub fn lock_exclusive_file(
         .map_err(|err| RunnerError::Io { operation, detail: err.to_string() })
         .map(|()| ExclusiveFileGuard(file))
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/types.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/types.rs"]
-mod proptests;

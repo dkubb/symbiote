@@ -1248,11 +1248,3 @@ pub fn execute_babl_f_backtest_with_programs(
     drop(fs::remove_dir_all(&target_path));
     eval_res
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/backtest.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/backtest.rs"]
-mod proptests;

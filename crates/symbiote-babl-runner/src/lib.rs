@@ -9,9 +9,6 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate self as symbiote_babl_runner;
-
 pub mod babl_f;
 pub mod backtest;
 pub mod error;

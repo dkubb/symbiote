@@ -1088,11 +1088,3 @@ pub type BablFAlignmentList = Vec<PreferenceAlignmentFinding>;
 pub type BablFChallengeList = Vec<OrthogonalChallenge>;
 /// Re-exported `FormatVersion` for V1 compatibility checks.
 pub const BABLF_SIGNAL_FORMAT_VERSION: FormatVersion = FormatVersion::V1;
-
-#[cfg(test)]
-#[path = "../tests/unit/babl_f.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/babl_f.rs"]
-mod proptests;
