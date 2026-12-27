@@ -30,36 +30,38 @@ use symbiote_babl_runner::types::{OutputFormat, PollIntervalMs, SeedCount};
 use symbiote_babl_runner::watch::{
     CommitBuildCache, CommitExplorationState, CommonGitDir, DEFAULT_GIT_DISCOVERY_TIMEOUT_SECS,
     DEFAULT_WATCH_DST_SEEDS, DEFAULT_WATCH_PASS_BUDGET_SECS, DEFAULT_WATCH_POLL_MS,
-    DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading, DstCovReadingError, DstFailureScope,
-    GitRefName, LockedWatchScratchDir, MAX_CONSECUTIVE_HARNESS_FAILURES, MAX_PARSED_DST_FAILURES,
-    MAX_SEED_CURSOR, MAX_SIGNAL_SUMMARY_BYTES, MAX_WATCH_CYCLES, MAX_WATCH_PASS_OUTPUT_BYTES,
-    MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE, MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef,
-    SafeGitRefError, SeedWindow, SeedWindowError, SignalLogPath, SignalLogRecord,
-    WATCH_ARTIFACTS_DIR_NAME, WATCH_DST_FAILURE_TAG, WATCH_PRODUCER_ID,
-    WATCH_SCRATCH_LOCK_FILE_NAME, WATCH_SCRATCH_ROOT_DIR_NAME, WATCH_SIGNAL_LOG_DIR_NAME,
-    WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX, WATCH_WORKTREE_PREFIX, WatchBuildCacheAction,
-    WatchCycleLimit, WatchDstSweepScope, WatchExplorationMode, WatchLogFormatVersion,
-    WatchMaxCycles, WatchMaxPasses, WatchOptions, WatchPassBudgetSecs, WatchPassKind,
-    WatchPassOutcome, WatchProbeCadence, WatchRepoPath, WatchScratchDir, WatchSignalLogDecodeError,
-    WatchStopReason, WatchWindowBudgetMs, allows_harness_retry, append_signal_line_with_io,
-    bounded_output_split_budgets, build_causal_parents, build_linked_tags,
-    build_watch_command_spec, classify_nonzero_pass_outcome, collect_pass_artifacts_with_tag,
-    emit_signal_record_from_parts, encode_observation_record_json, encode_repro_witness_json,
-    execute_watch_dyn_with_cargo, execute_watch_with_ports,
-    extract_mutant_crate_name_with_fallback, format_bounded_pass_output, format_pass_summary,
-    has_dst_finished_window_receipt, load_signal_log, map_watch_scratch_lock_error,
-    next_harness_failure_streak, next_watch_event_id, parse_and_replay_signal_log,
-    parse_common_git_dir, parse_dst_cov_reading, parse_dst_failure_line, parse_dst_failure_records,
-    parse_dst_failure_witnesses, parse_dst_failure_witnesses_with_tag,
+    DEFAULT_WATCH_REF, DEFAULT_WATCH_REPO, DstCovReading, DstCovReadingError, DstFailureOverflow,
+    DstFailureScope, GitRefName, LockedWatchScratchDir, MAX_CONSECUTIVE_HARNESS_FAILURES,
+    MAX_PARSED_DST_FAILURES, MAX_SEED_CURSOR, MAX_SIGNAL_SUMMARY_BYTES, MAX_WATCH_CYCLES,
+    MAX_WATCH_PASS_OUTPUT_BYTES, MAX_WATCH_PASSES, MAX_WATCH_PROBE_CADENCE,
+    MAX_WATCH_WINDOW_BUDGET_MS, SafeGitRef, SafeGitRefError, SeedWindow, SeedWindowError,
+    SignalLogPath, SignalLogRecord, WATCH_ARTIFACTS_DIR_NAME, WATCH_DST_FAILURE_TAG,
+    WATCH_PRODUCER_ID, WATCH_SCRATCH_LOCK_FILE_NAME, WATCH_SCRATCH_ROOT_DIR_NAME,
+    WATCH_SIGNAL_LOG_DIR_NAME, WATCH_SIGNAL_LOG_FILE_NAME, WATCH_TARGET_PREFIX,
+    WATCH_WORKTREE_PREFIX, WatchBuildCacheAction, WatchCycleLimit, WatchDstSweepScope,
+    WatchExplorationMode, WatchLogFormatVersion, WatchMaxCycles, WatchMaxPasses, WatchOptions,
+    WatchPassBudgetSecs, WatchPassKind, WatchPassOutcome, WatchProbeCadence, WatchRepoPath,
+    WatchScratchDir, WatchSignalLogDecodeError, WatchStopReason, WatchWindowBudgetMs,
+    allows_harness_retry, append_signal_line_with_io, bounded_output_split_budgets,
+    build_causal_parents, build_linked_tags, build_watch_command_spec,
+    classify_nonzero_pass_outcome, collect_pass_artifacts_with_tag, emit_signal_record_from_parts,
+    encode_observation_record_json, encode_repro_witness_json, execute_watch_dyn_with_cargo,
+    execute_watch_with_ports, extract_mutant_crate_name_with_fallback, format_bounded_pass_output,
+    format_pass_summary, has_dst_finished_window_receipt, load_signal_log,
+    map_watch_scratch_lock_error, next_harness_failure_streak, next_watch_event_id,
+    parse_and_replay_signal_log, parse_common_git_dir, parse_dst_cov_reading,
+    parse_dst_failure_line, parse_dst_failure_records, parse_dst_failure_witnesses,
+    parse_dst_failure_witnesses_with_tag, parse_dst_failures,
     parse_dst_finished_window_receipt_line, parse_signal_event_params, parse_signal_log_path,
     parse_signal_summary, parse_surviving_mutant_witness,
     parse_surviving_mutant_witness_with_fallback, parse_watch_scratch_dir, parse_watch_working_dir,
     persist_pass_output_artifact, persist_pass_output_artifact_with_io, plan_build_cache_action,
-    plan_cycle_passes, reader_matches_bounded_bytes, rehydrate_commit_states,
-    repair_and_load_signal_log, resolve_absolute_scratch_dir, resolve_absolute_scratch_dir_with,
-    resolve_common_git_dir, resolve_default_signal_log_path, resolve_signal_log_path,
-    run_git_command_with_program, seed_window_for_pass_signal, watch_artifacts_dir,
-    write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
+    plan_cycle_passes, plan_round_robin_selection, reader_matches_bounded_bytes,
+    rehydrate_commit_states, repair_and_load_signal_log, resolve_absolute_scratch_dir,
+    resolve_absolute_scratch_dir_with, resolve_common_git_dir, resolve_default_signal_log_path,
+    resolve_signal_log_path, run_git_command_with_program, seed_window_for_pass_signal,
+    watch_artifacts_dir, write_artifact_bytes, write_artifact_bytes_file, write_signal_line,
+    write_signal_line_file,
 };
 
 const OID_1: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -2673,6 +2675,8 @@ mod persist_pass_output_artifact {
 }
 
 mod collect_pass_artifacts_with_tag {
+    use core::fmt::Write as _;
+
     use super::*;
 
     proptest! {
@@ -2883,6 +2887,63 @@ mod collect_pass_artifacts_with_tag {
                     Some(ReproWitness::ArtifactEvidence { .. })
                 );
                 prop_assert!(is_miss_art);
+
+                // DstSweep overflow emits MAX_PARSED_DST_FAILURES DstSeed signals + 1 overflow notice
+                // while preserving persisted_window on OracleFailed and omitting it on HarnessFailed.
+                let mut overflow_out = String::new();
+                for track in 0..9u8 {
+                    for idx in 0..8u64 {
+                        let _ = writeln!(
+                            overflow_out,
+                            "DST-FAILURE track=t{track} seed={} trials=1 repeats=true replay=\"r\" error=E",
+                            seed + idx
+                        );
+                    }
+                }
+                let overflow_oracle = collect_pass_artifacts_with_tag(
+                    WatchPassKind::DstSweep,
+                    WatchPassOutcome::OracleFailed,
+                    Some(w),
+                    &overflow_out,
+                    "",
+                    None,
+                    Some(&digest),
+                    WATCH_DST_FAILURE_TAG,
+                    &empty_state,
+                );
+                prop_assert_eq!(overflow_oracle.persisted_window, Some(w));
+                prop_assert_eq!(overflow_oracle.signals.len(), MAX_PARSED_DST_FAILURES + 1);
+                let notice = &overflow_oracle.signals[MAX_PARSED_DST_FAILURES];
+                let notice_is_art = matches!(
+                    notice.witness,
+                    Some(ReproWitness::ArtifactEvidence { .. })
+                );
+                prop_assert!(notice_is_art);
+                prop_assert!(
+                    notice
+                        .detail
+                        .as_deref()
+                        .is_some_and(|d| d.contains("72 printed DST failures (64 recorded, 8 omitted)")
+                            && d.contains("omitted_tracks(8)=t1,t2,t3,t4,t5,t6,t7,t8"))
+                );
+
+                let overflow_harness = collect_pass_artifacts_with_tag(
+                    WatchPassKind::DstSweep,
+                    WatchPassOutcome::HarnessFailed,
+                    Some(w),
+                    &overflow_out,
+                    "",
+                    None,
+                    None,
+                    WATCH_DST_FAILURE_TAG,
+                    &empty_state,
+                );
+                prop_assert_eq!(overflow_harness.persisted_window, None);
+                prop_assert_eq!(overflow_harness.signals.len(), MAX_PARSED_DST_FAILURES + 1);
+                prop_assert_eq!(
+                    overflow_harness.signals[MAX_PARSED_DST_FAILURES].witness.clone(),
+                    None
+                );
             }
         }
     }
@@ -3101,6 +3162,72 @@ mod execute_watch_with_ports {
             }
             drop(fs::remove_dir_all(&dir));
         }
+
+        /// When printed failures exceed MAX_PARSED_DST_FAILURES, watch records round-robin
+        /// witnesses across failing tracks, appends an explicit overflow notice, and advances
+        /// the seed window.
+        #[test]
+        fn overflowing_sweep_emits_round_robin_witnesses_and_overflow_notice(
+            extra_tracks in 1u8..=4u8,
+            case in any::<u32>(),
+        ) {
+            let track_count = 8u8 + extra_tracks;
+            let total_failures = usize::from(track_count) * 8;
+            let dir = prop_temp_dir("overflow-failures", case);
+            let log = dir.join("signals.jsonl");
+            let text = |path: PathBuf| path.to_string_lossy().into_owned();
+            let options = build_opts(
+                WatchScratchDir::try_new(text(dir.join("scratch"))).ok(),
+                SignalLogPath::try_new(text(log.clone())).ok(),
+                WatchMaxPasses::const_new::<2>(),
+                WatchCycleLimit::Once,
+            );
+            prop_assert!(options.is_some());
+            let clock = Arc::new(ManualClock::new());
+            let mut runner = PropWatchRunner::new(Arc::clone(&clock));
+            runner.push_ok(&format!("{OID_1}\n"));
+            runner.push_wt_add();
+            runner.push_ok("");
+            runner.push_ok(&format!("{OID_1}\n"));
+            let mut output = String::new();
+            for track in 0..track_count {
+                for seed in 0..8u64 {
+                    let _ = writeln!(
+                        output,
+                        "DST-FAILURE track=t{track} seed={seed} trials=1 repeats=true replay=\"r\" error=E"
+                    );
+                }
+            }
+            output.push_str(
+                "dst: all 12 seed-window tracks finished start_seed=0 seeds=25 trials=1 (failed: many)",
+            );
+            runner.push_fail(1, &output);
+            let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+            let wait = ManualDrainWait::new(Arc::clone(&clock));
+            let go_on = AtomicBool::new(false);
+            if let Some(options) = options {
+                let ended =
+                    execute_watch_with_ports(&options, &mut runner, &clock, &ids, &wait, &go_on);
+                let read = load_signal_log(&log);
+                drop(fs::remove_dir_all(&dir));
+                prop_assert!(ended.is_ok() && read.is_ok());
+                let (records, _) = read.unwrap_or_default();
+                prop_assert_eq!(records.len(), 1 + MAX_PARSED_DST_FAILURES + 1);
+                let states = rehydrate_commit_states(&records);
+                let next: Vec<u64> = states.values().map(|state| state.next_seed).collect();
+                prop_assert_eq!(next, vec![25]);
+
+                let expected_header = format!(
+                    "{total_failures} printed DST failures ({MAX_PARSED_DST_FAILURES} recorded, {} omitted)",
+                    total_failures - MAX_PARSED_DST_FAILURES
+                );
+                let overflow_summary = match records.last().map(|r| r.event.body()) {
+                    Some(SignalBody::Observation(obs)) => obs.summary.as_str(),
+                    _ => "",
+                };
+                prop_assert!(overflow_summary.contains(&expected_header));
+            }
+        }
     }
 }
 
@@ -3213,6 +3340,219 @@ mod resolve_absolute_scratch_dir {
                 Err(RunnerError::InvalidConfig { field: "scratch_dir", .. })
             );
             prop_assert!(is_ctrl);
+        }
+    }
+}
+
+mod plan_round_robin_selection {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn preserves_counts_fairness_and_saturation_invariants(
+            counts in prop::collection::vec(0usize..12, 0..=20),
+            limit in 0usize..=80,
+            sat_limit in 0usize..=8,
+        ) {
+            let sel = plan_round_robin_selection(&counts, limit);
+            let expected_total: usize = counts.iter().copied().sum();
+            let expected_taken = expected_total.min(limit);
+            prop_assert_eq!(sel.total_printed, expected_total);
+            prop_assert_eq!(sel.picks.len(), expected_taken);
+            prop_assert_eq!(sel.omitted_count, expected_total - expected_taken);
+            prop_assert_eq!(sel.taken_per_track.len(), counts.len());
+            prop_assert_eq!(sel.taken_per_track.iter().copied().sum::<usize>(), expected_taken);
+
+            // Every pick is valid and matches taken_per_track counts.
+            let mut seen = vec![0usize; counts.len()];
+            for &(t, fi) in &sel.picks {
+                prop_assert!(t < counts.len());
+                prop_assert_eq!(fi, seen[t]);
+                seen[t] += 1;
+            }
+            prop_assert_eq!(seen, sel.taken_per_track.clone());
+
+            // Round-robin fairness: no track gets >1 more than an earlier unexhausted track,
+            // and no later track gets more than an earlier unexhausted track.
+            for a in 0..counts.len() {
+                prop_assert!(sel.taken_per_track[a] <= counts[a]);
+                if sel.taken_per_track[a] < counts[a] {
+                    for b in 0..counts.len() {
+                        let slack = usize::from(b < a);
+                        prop_assert!(sel.taken_per_track[b] <= sel.taken_per_track[a] + slack);
+                    }
+                }
+            }
+
+            // Saturation branch coverage & invariant when counts overflow usize::MAX.
+            let sat = plan_round_robin_selection(&[usize::MAX, 2], sat_limit);
+            prop_assert_eq!(sat.total_printed, usize::MAX);
+            prop_assert_eq!(sat.picks.len(), sat_limit);
+            prop_assert_eq!(sat.omitted_count, usize::MAX - sat_limit);
+        }
+    }
+}
+
+mod dst_failure_overflow {
+    use super::*;
+
+    mod format_summary_detail {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn formats_overflow_counts_tracks_and_optional_digest(
+                recorded in 1usize..=64,
+                omitted in 1usize..=50,
+                track_count in 1usize..=6,
+            ) {
+                let omitted_tracks: Vec<String> =
+                    (0..track_count).map(|idx| format!("track_{idx}")).collect();
+                let overflow = DstFailureOverflow {
+                    total_printed: recorded + omitted,
+                    recorded,
+                    omitted,
+                    omitted_tracks: omitted_tracks.clone(),
+                };
+                let plain = overflow.format_summary_detail(None);
+                let expected = format!(
+                    "{} printed DST failures ({recorded} recorded, {omitted} omitted); omitted_tracks({track_count})={}",
+                    recorded + omitted,
+                    omitted_tracks.join(",")
+                );
+                prop_assert_eq!(plain, expected.clone());
+
+                if let Ok(digest) = ArtifactDigest::sha256_from_bytes(expected.as_bytes()) {
+                    let with_art = overflow.format_summary_detail(Some(&digest));
+                    prop_assert_eq!(with_art, format!("{expected} artifact={}", digest.as_str()));
+                }
+            }
+        }
+    }
+}
+
+mod parse_dst_failures {
+    use core::fmt::Write as _;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn counts_all_printed_failures_and_orders_zero_witness_tracks_first(
+            counts in prop::collection::vec(1usize..=10, 0..=12),
+            wide_extra in 1usize..=6,
+        ) {
+            let mut stdout = String::new();
+            let mut dup_stderr = String::new();
+            let mut expected_total = 0usize;
+            for (t, &c) in counts.iter().enumerate() {
+                for s in 0..c {
+                    let line = format!(
+                        "DST-FAILURE track=t{t} seed={s} trials=1 repeats=true replay=\"r\" error=E"
+                    );
+                    let _ = writeln!(stdout, "{line}");
+                    if t == 0 && s == 0 {
+                        let _ = writeln!(dup_stderr, "{line}");
+                    }
+                }
+                expected_total += c;
+            }
+            stdout.push_str("non-failure noise line\n");
+
+            let parsed = parse_dst_failures(&stdout, &dup_stderr);
+            prop_assert_eq!(parsed.total_printed, expected_total);
+            prop_assert_eq!(parsed.selected.len(), expected_total.min(MAX_PARSED_DST_FAILURES));
+
+            // Every failing track gets >= 1 witness since counts.len() <= 12 <= 64.
+            for t in 0..counts.len() {
+                let name = format!("t{t}");
+                prop_assert!(parsed.selected.iter().any(|w| w.track == name));
+            }
+
+            if expected_total <= MAX_PARSED_DST_FAILURES {
+                prop_assert_eq!(parsed.overflow, None);
+            } else {
+                let overflow = parsed.overflow.as_ref();
+                prop_assert!(overflow.is_some());
+                if let Some(ov) = overflow {
+                    prop_assert_eq!(ov.total_printed, expected_total);
+                    prop_assert_eq!(ov.recorded, MAX_PARSED_DST_FAILURES);
+                    prop_assert_eq!(ov.omitted, expected_total - MAX_PARSED_DST_FAILURES);
+                    prop_assert!(!ov.omitted_tracks.is_empty());
+                    // Every omitted track truly had fewer selected than printed, and vice versa.
+                    for (t, &c) in counts.iter().enumerate() {
+                        let name = format!("t{t}");
+                        let sel_count = parsed.selected.iter().filter(|w| w.track == name).count();
+                        prop_assert_eq!(ov.omitted_tracks.contains(&name), sel_count < c);
+                    }
+                }
+            }
+
+            // More than 64 distinct tracks: zero-witness tracks precede partially-omitted tracks.
+            let total_tracks = MAX_PARSED_DST_FAILURES + wide_extra;
+            let mut wide_out = String::new();
+            for t in 0..total_tracks {
+                let _ = writeln!(
+                    wide_out,
+                    "DST-FAILURE track=w{t} seed=0 trials=1 repeats=true replay=\"r\" error=E"
+                );
+                if t == 0 {
+                    let _ = writeln!(
+                        wide_out,
+                        "DST-FAILURE track=w{t} seed=1 trials=1 repeats=true replay=\"r\" error=E"
+                    );
+                }
+            }
+            let wide = parse_dst_failures(&wide_out, "");
+            prop_assert_eq!(wide.total_printed, total_tracks + 1);
+            prop_assert_eq!(wide.selected.len(), MAX_PARSED_DST_FAILURES);
+            if let Some(ov) = wide.overflow {
+                let mut expected: Vec<String> =
+                    (MAX_PARSED_DST_FAILURES..total_tracks).map(|t| format!("w{t}")).collect();
+                expected.push("w0".to_owned());
+                prop_assert_eq!(ov.omitted_tracks, expected);
+            } else {
+                prop_assert!(false, "expected overflow for >64 tracks");
+            }
+        }
+    }
+}
+
+mod parse_dst_failure_records {
+    use core::fmt::Write as _;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn returns_round_robin_capped_witnesses(
+            tracks in 1usize..=10,
+            per_track in 1usize..=10,
+        ) {
+            let mut out = String::new();
+            for t in 0..tracks {
+                for s in 0..per_track {
+                    let _ = writeln!(
+                        out,
+                        "DST-FAILURE track=t{t} seed={s} trials=1 repeats=true replay=\"r\" error=E"
+                    );
+                }
+            }
+            let records = parse_dst_failure_records(&out, "");
+            let expected_len = (tracks * per_track).min(MAX_PARSED_DST_FAILURES);
+            prop_assert_eq!(records.len(), expected_len);
+            for (t, rec) in records.iter().enumerate().take(tracks) {
+                prop_assert_eq!(rec.track.as_str(), format!("t{t}"));
+                prop_assert_eq!(rec.seed(), 0);
+            }
         }
     }
 }

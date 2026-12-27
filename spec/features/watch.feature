@@ -124,3 +124,13 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       Then the two distinct repositories resolve distinct per-repository default scratch directories under the system temporary directory so neither removes the active worktree of the other
       And the linked worktree resolves the same default scratch directory as its parent repository
       And a concurrent watcher targeting a locked scratch directory fails closed before removing any stale or active worktrees or build caches, while a later watcher after the active watcher exits or drops its lock acquires the lock and cleans stale leftovers
+
+  Rule: Sweeps exceeding the per-sweep failure witness ceiling select witnesses round-robin across failing tracks, emit one overflow notice naming omitted tracks, and still advance the seed cursor
+
+    @WATCH-14
+    Scenario: Failed DST sweeps exceeding the witness ceiling select witnesses round-robin across tracks and emit an explicit overflow notice while advancing the seed cursor
+      Given a watched local repository where a finished bounded DST sweep prints more distinct failure diagnostics across multiple failing tracks than the per-sweep witness limit
+      When sym watch executes the sweep and persists the failure observations
+      Then the signal log records up to the witness limit of DstSeed ReproWitness observations selected round-robin across failing tracks so every failing track receives at least one witness while capacity permits
+      And the signal log appends one additional Observed overflow notice naming the total printed failures, recorded and omitted counts, and every track with an omitted printed failure while prioritizing zero-witness tracks first
+      And the commit seed cursor advances cleanly and replaying the signal log admits every emitted SignalEvent into SignalLog with intact causal parent links
