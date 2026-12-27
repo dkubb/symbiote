@@ -227,10 +227,11 @@ mod cgroup_leaf_state {
 
         #[test]
         fn returns_true_only_for_attached_and_kill_sent() {
-            assert_eq!(CgroupLeafState::COUNT, 4);
+            assert_eq!(CgroupLeafState::COUNT, 5);
             assert!(!CgroupLeafState::Prepared.is_active_containment());
             assert!(CgroupLeafState::Attached.is_active_containment());
             assert!(CgroupLeafState::KillSent.is_active_containment());
+            assert!(!CgroupLeafState::AttachFailed.is_active_containment());
             assert!(!CgroupLeafState::CleanedUp.is_active_containment());
         }
     }
@@ -243,7 +244,46 @@ mod cgroup_leaf_state {
             assert!(!CgroupLeafState::Prepared.is_cleaned_up());
             assert!(!CgroupLeafState::Attached.is_cleaned_up());
             assert!(!CgroupLeafState::KillSent.is_cleaned_up());
+            assert!(!CgroupLeafState::AttachFailed.is_cleaned_up());
             assert!(CgroupLeafState::CleanedUp.is_cleaned_up());
+        }
+    }
+
+    mod can_attach {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_prepared() {
+            assert!(CgroupLeafState::Prepared.can_attach());
+            assert!(!CgroupLeafState::Attached.can_attach());
+            assert!(!CgroupLeafState::KillSent.can_attach());
+            assert!(!CgroupLeafState::AttachFailed.can_attach());
+            assert!(!CgroupLeafState::CleanedUp.can_attach());
+        }
+    }
+
+    mod after_attach_failure {
+        use super::*;
+
+        #[test]
+        fn reaches_cleaned_up_only_when_directory_removal_is_confirmed() {
+            assert_eq!(CgroupLeafState::after_attach_failure(true), CgroupLeafState::CleanedUp);
+            assert_eq!(CgroupLeafState::after_attach_failure(false), CgroupLeafState::AttachFailed);
+            assert!(!CgroupLeafState::after_attach_failure(false).can_attach());
+            assert!(!CgroupLeafState::after_attach_failure(false).is_cleaned_up());
+            assert!(!CgroupLeafState::after_attach_failure(false).is_active_containment());
+        }
+    }
+
+    mod after_cleanup_attempt {
+        use super::*;
+
+        #[test]
+        fn transitions_to_cleaned_up_on_confirmed_removal_and_keeps_state_on_failure() {
+            for &state in CgroupLeafState::members() {
+                assert_eq!(state.after_cleanup_attempt(true), CgroupLeafState::CleanedUp);
+                assert_eq!(state.after_cleanup_attempt(false), state);
+            }
         }
     }
 }
@@ -506,19 +546,40 @@ mod cgroup_v2_leaf {
 
             let fs_no_kill = MockCgroupV2Fs::new_ready();
             let _ = fs_no_kill.with_state(|s| s.leaf.kill = false);
-            assert!(matches!(
+            assert_eq!(
                 CgroupV2Leaf::prepare(&root, &name, fs_no_kill.clone()),
-                Err(CgroupV2Error::KillControlUnsupported { .. })
-            ));
+                Err(CgroupV2Error::KillControlUnsupported {
+                    detail: "leaf cgroup missing cgroup.procs or cgroup.kill".to_owned(),
+                })
+            );
             assert_eq!(fs_no_kill.with_state(|s| s.remove_calls), Some(1));
 
             let fs_no_procs = MockCgroupV2Fs::new_ready();
-            let _ = fs_no_procs.with_state(|s| s.leaf.procs = false);
-            assert!(matches!(
+            let _ = fs_no_procs.with_state(|s| {
+                s.leaf.procs = false;
+                s.remove_outcomes.push_back(Err(io::ErrorKind::NotFound));
+            });
+            assert_eq!(
                 CgroupV2Leaf::prepare(&root, &name, fs_no_procs.clone()),
-                Err(CgroupV2Error::KillControlUnsupported { .. })
-            ));
+                Err(CgroupV2Error::KillControlUnsupported {
+                    detail: "leaf cgroup missing cgroup.procs or cgroup.kill".to_owned(),
+                })
+            );
             assert_eq!(fs_no_procs.with_state(|s| s.remove_calls), Some(1));
+
+            let fs_leftover = MockCgroupV2Fs::new_ready();
+            let _ = fs_leftover.with_state(|s| {
+                s.leaf.kill = false;
+                s.remove_outcomes.push_back(Err(io::ErrorKind::ResourceBusy));
+            });
+            let leftover_err = CgroupV2Leaf::prepare(&root, &name, fs_leftover.clone());
+            assert!(matches!(
+                leftover_err,
+                Err(CgroupV2Error::KillControlUnsupported { ref detail })
+                    if detail.contains("leftover leaf `/sys/fs/cgroup/symbiote/leaf-1`")
+                        && detail.contains("injected remove failure")
+            ));
+            assert_eq!(fs_leftover.with_state(|s| s.remove_calls), Some(1));
         }
     }
 
@@ -552,16 +613,32 @@ mod cgroup_v2_leaf {
             let Ok(mut failed_leaf) = CgroupV2Leaf::prepare(&root, &name, fs_err.clone()) else {
                 return;
             };
-            assert!(matches!(failed_leaf.attach_pid(pid), Err(CgroupV2Error::AttachFailed { .. })));
+            assert_eq!(
+                failed_leaf.attach_pid(pid),
+                Err(CgroupV2Error::AttachFailed { detail: "eperm".to_owned() })
+            );
             assert_eq!(failed_leaf.state(), CgroupLeafState::CleanedUp);
             assert_eq!(failed_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
             assert_eq!(fs_err.with_state(|s| s.remove_calls), Some(1));
+
+            let fs_not_found = MockCgroupV2Fs::new_ready();
+            let _ = fs_not_found.with_state(|s| {
+                s.attach_err = Some("eperm".to_owned());
+                s.remove_outcomes.push_back(Err(io::ErrorKind::NotFound));
+            });
+            let Ok(mut gone_leaf) = CgroupV2Leaf::prepare(&root, &name, fs_not_found.clone())
+            else {
+                return;
+            };
+            assert_eq!(
+                gone_leaf.attach_pid(pid),
+                Err(CgroupV2Error::AttachFailed { detail: "eperm".to_owned() })
+            );
+            assert_eq!(gone_leaf.state(), CgroupLeafState::CleanedUp);
+            assert_eq!(fs_not_found.with_state(|s| s.remove_calls), Some(1));
         }
 
-        /// Known flaw: `T-BUG-CGROUP-FAILED-ATTACH-FORGETS-LEAF`. Remove `should_panic` with the
-        /// fix.
         #[test]
-        #[should_panic(expected = "the leaf is still there")]
         fn a_leaf_that_could_not_be_removed_after_a_failed_attach_is_removed_later() {
             let Some((root, name)) = sample_root_and_leaf() else {
                 return;
@@ -574,11 +651,47 @@ mod cgroup_v2_leaf {
             let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &name, fs.clone()) else {
                 return;
             };
-            assert!(leaf.attach_pid(NonZeroU32::MIN).is_err());
+            let attach_err = leaf.attach_pid(NonZeroU32::MIN);
+            assert!(matches!(
+                attach_err,
+                Err(CgroupV2Error::AttachFailed { ref detail })
+                    if detail.contains("eperm") && detail.contains("injected remove failure")
+            ));
+            assert_eq!(leaf.state(), CgroupLeafState::AttachFailed);
+            assert_eq!(leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert!(matches!(
+                leaf.attach_pid(NonZeroU32::MIN),
+                Err(CgroupV2Error::AttachFailed { ref detail })
+                    if detail.contains("attach_failed")
+            ));
+            assert!(matches!(
+                leaf.enter_by_launcher(),
+                Err(CgroupV2Error::AttachFailed { ref detail })
+                    if detail.contains("attach_failed")
+            ));
+            assert_eq!(leaf.state(), CgroupLeafState::AttachFailed);
             assert_eq!(leaf.cleanup_leaf(), Ok(()));
+            assert_eq!(leaf.state(), CgroupLeafState::CleanedUp);
             drop(leaf);
             let left = fs.with_state(|s| s.dirs.len());
             assert_eq!(left, Some(0), "the leaf is still there");
+
+            // Dropping a leaf in AttachFailed also removes the directory without writing cgroup.kill.
+            let fs_drop = MockCgroupV2Fs::new_ready();
+            let _ = fs_drop.with_state(|s| {
+                s.attach_err = Some("eperm".to_owned());
+                s.remove_outcomes.push_back(Err(io::ErrorKind::ResourceBusy));
+            });
+            let Ok(mut dropped_leaf) = CgroupV2Leaf::prepare(&root, &name, fs_drop.clone()) else {
+                return;
+            };
+            assert!(dropped_leaf.attach_pid(NonZeroU32::MIN).is_err());
+            assert_eq!(dropped_leaf.state(), CgroupLeafState::AttachFailed);
+            assert_eq!(fs_drop.with_state(|s| s.dirs.len()), Some(1));
+            drop(dropped_leaf);
+            assert_eq!(fs_drop.with_state(|s| s.kill_writes), Some(0));
+            assert_eq!(fs_drop.with_state(|s| s.remove_calls), Some(2));
+            assert_eq!(fs_drop.with_state(|s| s.dirs.len()), Some(0));
         }
     }
 
@@ -615,13 +728,37 @@ mod cgroup_v2_leaf {
             let Ok(mut failed_leaf) = CgroupV2Leaf::prepare(&root, &name, fs_err.clone()) else {
                 return;
             };
-            assert!(matches!(
+            assert_eq!(
                 failed_leaf.attach_pre_exec_pid(pid),
-                Err(CgroupV2Error::AttachFailed { .. })
-            ));
+                Err(CgroupV2Error::AttachFailed { detail: "eperm".to_owned() })
+            );
             assert_eq!(failed_leaf.state(), CgroupLeafState::CleanedUp);
             assert_eq!(failed_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
             assert_eq!(fs_err.with_state(|s| s.remove_calls), Some(1));
+
+            let fs_busy = MockCgroupV2Fs::new_ready();
+            let _ = fs_busy.with_state(|s| {
+                s.attach_err = Some("eperm".to_owned());
+                s.remove_outcomes.push_back(Err(io::ErrorKind::ResourceBusy));
+            });
+            let Ok(mut retry_leaf) = CgroupV2Leaf::prepare(&root, &name, fs_busy.clone()) else {
+                return;
+            };
+            assert!(matches!(
+                retry_leaf.attach_pre_exec_pid(pid),
+                Err(CgroupV2Error::AttachFailed { ref detail })
+                    if detail.contains("eperm") && detail.contains("injected remove failure")
+            ));
+            assert_eq!(retry_leaf.state(), CgroupLeafState::AttachFailed);
+            assert_eq!(retry_leaf.containment_tier(), ContainmentTier::ProcessGroupOnly);
+            assert!(matches!(
+                retry_leaf.attach_pre_exec_pid(pid),
+                Err(CgroupV2Error::AttachFailed { ref detail })
+                    if detail.contains("attach_failed")
+            ));
+            assert_eq!(retry_leaf.cleanup_leaf(), Ok(()));
+            assert_eq!(retry_leaf.state(), CgroupLeafState::CleanedUp);
+            assert_eq!(fs_busy.with_state(|s| s.dirs.len()), Some(0));
         }
     }
 
@@ -871,6 +1008,11 @@ mod cgroup_v2_leaf {
             );
             assert_eq!(
                 CgroupAttachmentTiming::PreExecAtomic
+                    .containment_tier_for_state(CgroupLeafState::AttachFailed),
+                ContainmentTier::ProcessGroupOnly
+            );
+            assert_eq!(
+                CgroupAttachmentTiming::PreExecAtomic
                     .containment_tier_for_state(CgroupLeafState::CleanedUp),
                 ContainmentTier::ProcessGroupOnly
             );
@@ -992,6 +1134,11 @@ mod cgroup_attachment_timing {
                 CgroupAttachmentTiming::PreExecAtomic
                     .containment_tier_for_state(CgroupLeafState::KillSent),
                 ContainmentTier::FullContainment
+            );
+            assert_eq!(
+                CgroupAttachmentTiming::PreExecAtomic
+                    .containment_tier_for_state(CgroupLeafState::AttachFailed),
+                ContainmentTier::ProcessGroupOnly
             );
             assert_eq!(
                 CgroupAttachmentTiming::PreExecAtomic

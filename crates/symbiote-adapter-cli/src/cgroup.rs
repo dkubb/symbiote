@@ -98,7 +98,13 @@ pub enum CgroupLeafState {
     /// Atomic `1` write sent to `<leaf>/cgroup.kill`.
     #[verin(wire = "kill_sent")]
     KillSent,
-    /// Leaf cgroup directory removed after teardown or failed attachment.
+    /// Attaching a child PID to `<leaf>/cgroup.procs` failed and removing the
+    /// leaf directory was not yet confirmed; re-attachment is refused while
+    /// cleanup and `Drop` still retry removal.
+    #[verin(wire = "attach_failed")]
+    AttachFailed,
+    /// Leaf cgroup directory confirmed removed after teardown or failed
+    /// attachment.
     #[verin(wire = "cleaned_up")]
     CleanedUp,
 }
@@ -189,6 +195,32 @@ verin::verus! {
             self == CgroupLeafState::CleanedUp
         }
 
+        /// Spec predicate for [`Self::can_attach`].
+        pub open spec fn spec_can_attach(self) -> bool {
+            self == CgroupLeafState::Prepared
+        }
+
+        /// Spec transition after a failed PID attachment and subsequent
+        /// directory removal attempt (`dir_gone == true` iff removal confirmed
+        /// the directory is gone).
+        pub open spec fn spec_after_attach_failure(dir_gone: bool) -> CgroupLeafState {
+            if dir_gone {
+                CgroupLeafState::CleanedUp
+            } else {
+                CgroupLeafState::AttachFailed
+            }
+        }
+
+        /// Spec transition after a cleanup removal attempt (`dir_gone == true`
+        /// iff removal confirmed the directory is gone).
+        pub open spec fn spec_after_cleanup_attempt(self, dir_gone: bool) -> CgroupLeafState {
+            if dir_gone {
+                CgroupLeafState::CleanedUp
+            } else {
+                self
+            }
+        }
+
         /// Verus-verified implementation of [`Self::is_active_containment`].
         #[inline]
         const fn is_active_containment_verified(self) -> (out: bool)
@@ -206,13 +238,99 @@ verin::verus! {
         {
             matches!(self, Self::CleanedUp)
         }
+
+        /// Verus-verified implementation of [`Self::can_attach`].
+        #[inline]
+        const fn verified_can_attach(self) -> (out: bool)
+            ensures
+                out == self.spec_can_attach(),
+        {
+            matches!(self, Self::Prepared)
+        }
+
+        /// Verus-verified implementation of [`Self::after_attach_failure`].
+        #[inline]
+        const fn verified_after_attach_failure(dir_gone: bool) -> (out: Self)
+            ensures
+                out == Self::spec_after_attach_failure(dir_gone),
+                out.spec_is_cleaned_up() <==> dir_gone,
+                !out.spec_can_attach(),
+                !out.spec_is_active_containment(),
+        {
+            if dir_gone {
+                Self::CleanedUp
+            } else {
+                Self::AttachFailed
+            }
+        }
+
+        /// Verus-verified implementation of [`Self::after_cleanup_attempt`].
+        #[inline]
+        const fn verified_after_cleanup_attempt(self, dir_gone: bool) -> (out: Self)
+            ensures
+                out == self.spec_after_cleanup_attempt(dir_gone),
+                dir_gone ==> out.spec_is_cleaned_up(),
+                !dir_gone ==> out == self,
+                (!self.spec_is_cleaned_up() && !dir_gone) ==> !out.spec_is_cleaned_up(),
+        {
+            if dir_gone {
+                Self::CleanedUp
+            } else {
+                self
+            }
+        }
     }
 
-    /// Formal proof that active containment and cleaned-up states are disjoint
-    /// on [`CgroupLeafState`].
+    /// Formal proof that attach-ready, active-containment, and cleaned-up
+    /// states are pairwise disjoint on [`CgroupLeafState`].
     pub proof fn lemma_cgroup_leaf_state_disjoint(state: CgroupLeafState)
         ensures
             !(state.spec_is_active_containment() && state.spec_is_cleaned_up()),
+            !(state.spec_can_attach() && state.spec_is_active_containment()),
+            !(state.spec_can_attach() && state.spec_is_cleaned_up()),
+    {
+    }
+
+    /// Formal proof that [`CgroupLeafState::CleanedUp`] is reachable from a
+    /// non-cleaned-up state only after confirmed directory removal (`dir_gone`),
+    /// never on a failed removal (`!dir_gone`).
+    pub proof fn lemma_cleaned_up_requires_confirmed_removal(
+        state: CgroupLeafState,
+        dir_gone: bool,
+    )
+        ensures
+            CgroupLeafState::spec_after_attach_failure(dir_gone).spec_is_cleaned_up()
+                <==> dir_gone,
+            !dir_gone ==> CgroupLeafState::spec_after_attach_failure(dir_gone)
+                == CgroupLeafState::AttachFailed,
+            (!state.spec_is_cleaned_up()
+                && state.spec_after_cleanup_attempt(dir_gone).spec_is_cleaned_up())
+                ==> dir_gone,
+            !dir_gone ==> state.spec_after_cleanup_attempt(dir_gone) == state,
+    {
+    }
+
+    /// Formal proof that [`CgroupLeafState::AttachFailed`] refuses
+    /// re-attachment, never claims active containment or full containment, and
+    /// still reaches [`CgroupLeafState::CleanedUp`] once directory removal is
+    /// confirmed.
+    pub proof fn lemma_attach_failed_refuses_reattach_and_allows_cleanup(
+        timing: CgroupAttachmentTiming,
+        dir_gone: bool,
+    )
+        ensures
+            !CgroupLeafState::AttachFailed.spec_can_attach(),
+            !CgroupLeafState::AttachFailed.spec_is_active_containment(),
+            !CgroupLeafState::AttachFailed.spec_is_cleaned_up(),
+            timing.spec_containment_tier(CgroupLeafState::AttachFailed)
+                == ContainmentTier::ProcessGroupOnly,
+            CgroupLeafState::AttachFailed
+                .spec_after_cleanup_attempt(dir_gone)
+                .spec_is_cleaned_up()
+                <==> dir_gone,
+            !dir_gone ==> CgroupLeafState::AttachFailed
+                .spec_after_cleanup_attempt(dir_gone)
+                == CgroupLeafState::AttachFailed,
     {
     }
 
@@ -470,11 +588,37 @@ impl CgroupLeafState {
         self.is_active_containment_verified()
     }
 
-    /// Return `true` when the leaf directory has been removed.
+    /// Return `true` when the leaf directory has been confirmed removed.
     #[inline]
     #[must_use]
     pub const fn is_cleaned_up(self) -> bool {
         self.is_cleaned_up_verified()
+    }
+
+    /// Return `true` if and only if this leaf is ready for a child PID to
+    /// attach ([`Self::Prepared`]).
+    #[inline]
+    #[must_use]
+    pub const fn can_attach(self) -> bool {
+        self.verified_can_attach()
+    }
+
+    /// Compute the next [`CgroupLeafState`] after a failed attach attempt and
+    /// directory removal check (`dir_gone == true` iff removal succeeded or
+    /// confirmed the directory was already absent).
+    #[inline]
+    #[must_use]
+    pub const fn after_attach_failure(dir_gone: bool) -> Self {
+        Self::verified_after_attach_failure(dir_gone)
+    }
+
+    /// Compute the next [`CgroupLeafState`] after a cleanup removal attempt
+    /// (`dir_gone == true` iff removal succeeded or confirmed the directory was
+    /// already absent).
+    #[inline]
+    #[must_use]
+    pub const fn after_cleanup_attempt(self, dir_gone: bool) -> Self {
+        self.verified_after_cleanup_attempt(dir_gone)
     }
 }
 
@@ -873,6 +1017,14 @@ fn parse_cgroup_procs_state(contents: &str) -> Result<CgroupProcsState, CgroupV2
     if saw_pid { Ok(CgroupProcsState::Populated) } else { Ok(CgroupProcsState::Empty) }
 }
 
+fn remove_leaf_dir_checked<F: CgroupV2Fs>(fs: &F, leaf_dir: &Path) -> Result<(), CgroupV2Error> {
+    match fs.remove_leaf_dir(leaf_dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CgroupV2Error::CleanupFailed { detail: err.to_string() }),
+    }
+}
+
 /// Managed delegated Linux cgroup v2 leaf directory guarding one child process
 /// subtree across `setsid()`.
 ///
@@ -933,8 +1085,11 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
     /// Create a fresh leaf cgroup directory under `root` and verify that both
     /// `cgroup.procs` and `cgroup.kill` exist before returning.
     ///
-    /// If either control file is missing, removes the leaf directory and fails
-    /// closed with [`CgroupV2Error::KillControlUnsupported`].
+    /// If either control file is missing, attempts to remove the leaf directory
+    /// and fails closed with [`CgroupV2Error::KillControlUnsupported`]. When
+    /// removing the newly created leaf directory also fails with an error other
+    /// than `NotFound`, the error detail reports the leftover leaf path and
+    /// removal failure instead of discarding it.
     ///
     /// # Errors
     ///
@@ -952,10 +1107,14 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
         let has_procs = fs.control_file_exists(&leaf_dir, CgroupControlFile::Procs);
         let has_kill = fs.control_file_exists(&leaf_dir, CgroupControlFile::Kill);
         if !has_procs || !has_kill {
-            drop(fs.remove_leaf_dir(&leaf_dir));
-            return Err(CgroupV2Error::KillControlUnsupported {
-                detail: "leaf cgroup missing cgroup.procs or cgroup.kill".to_owned(),
-            });
+            let detail = match remove_leaf_dir_checked(&fs, &leaf_dir) {
+                Ok(()) => "leaf cgroup missing cgroup.procs or cgroup.kill".to_owned(),
+                Err(cleanup_err) => format!(
+                    "leaf cgroup missing cgroup.procs or cgroup.kill; leftover leaf `{}`: {cleanup_err}",
+                    leaf_dir.display()
+                ),
+            };
+            return Err(CgroupV2Error::KillControlUnsupported { detail });
         }
         Ok(Self {
             fs,
@@ -970,7 +1129,7 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
         pid: NonZeroU32,
         timing: CgroupAttachmentTiming,
     ) -> Result<(), CgroupV2Error> {
-        if self.state != CgroupLeafState::Prepared {
+        if !self.state.can_attach() {
             return Err(CgroupV2Error::AttachFailed {
                 detail: format!("cannot attach PID in state `{}`", self.state.as_str()),
             });
@@ -979,9 +1138,13 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
         if let Err(err) =
             self.fs.write_control_file(&self.leaf_dir, CgroupControlFile::Procs, payload.as_bytes())
         {
-            drop(self.fs.remove_leaf_dir(&self.leaf_dir));
-            self.state = CgroupLeafState::CleanedUp;
-            return Err(CgroupV2Error::AttachFailed { detail: err.to_string() });
+            let cleanup_result = remove_leaf_dir_checked(&self.fs, &self.leaf_dir);
+            self.state = CgroupLeafState::after_attach_failure(cleanup_result.is_ok());
+            let detail = match cleanup_result {
+                Ok(()) => err.to_string(),
+                Err(cleanup_err) => format!("{err}; {cleanup_err}"),
+            };
+            return Err(CgroupV2Error::AttachFailed { detail });
         }
         self.attachment_timing = timing;
         self.state = CgroupLeafState::Attached;
@@ -996,8 +1159,11 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
     /// [`Self::containment_tier`] honestly remains
     /// [`ContainmentTier::ProcessGroupOnly`] even while attached.
     ///
-    /// On write failure, removes the leaf directory and transitions to
-    /// [`CgroupLeafState::CleanedUp`] so no orphaned directory remains.
+    /// On write failure, attempts to remove the leaf directory: transitions to
+    /// [`CgroupLeafState::CleanedUp`] only when removal confirms the directory
+    /// is gone, and otherwise transitions to [`CgroupLeafState::AttachFailed`]
+    /// so re-attachment is refused while subsequent [`Self::cleanup_leaf`] and
+    /// `Drop` calls retry removal.
     ///
     /// # Errors
     ///
@@ -1015,8 +1181,11 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
     /// instructions ran before cgroup membership took effect. While active,
     /// [`Self::containment_tier`] reports [`ContainmentTier::FullContainment`].
     ///
-    /// On write failure, removes the leaf directory and transitions to
-    /// [`CgroupLeafState::CleanedUp`] so no orphaned directory remains.
+    /// On write failure, attempts to remove the leaf directory: transitions to
+    /// [`CgroupLeafState::CleanedUp`] only when removal confirms the directory
+    /// is gone, and otherwise transitions to [`CgroupLeafState::AttachFailed`]
+    /// so re-attachment is refused while subsequent [`Self::cleanup_leaf`] and
+    /// `Drop` calls retry removal.
     ///
     /// # Errors
     ///
@@ -1042,7 +1211,7 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
     /// [`CgroupLeafState::Prepared`].
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn enter_by_launcher(&mut self) -> Result<(), CgroupV2Error> {
-        if self.state != CgroupLeafState::Prepared {
+        if !self.state.can_attach() {
             return Err(CgroupV2Error::AttachFailed {
                 detail: format!("cannot launch into leaf in state `{}`", self.state.as_str()),
             });
@@ -1108,17 +1277,9 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
         if self.state.is_cleaned_up() {
             return Ok(());
         }
-        match self.fs.remove_leaf_dir(&self.leaf_dir) {
-            Ok(()) => {
-                self.state = CgroupLeafState::CleanedUp;
-                Ok(())
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                self.state = CgroupLeafState::CleanedUp;
-                Ok(())
-            }
-            Err(err) => Err(CgroupV2Error::CleanupFailed { detail: err.to_string() }),
-        }
+        let result = remove_leaf_dir_checked(&self.fs, &self.leaf_dir);
+        self.state = self.state.after_cleanup_attempt(result.is_ok());
+        result
     }
 
     /// Return the current [`CgroupLeafState`].
@@ -1171,14 +1332,12 @@ impl<F: CgroupV2Fs> Drop for CgroupV2Leaf<F> {
     fn drop(&mut self) {
         match self.state {
             CgroupLeafState::CleanedUp => {}
-            CgroupLeafState::Prepared => {
-                drop(self.fs.remove_leaf_dir(&self.leaf_dir));
-                self.state = CgroupLeafState::CleanedUp;
+            CgroupLeafState::Prepared | CgroupLeafState::AttachFailed => {
+                drop(self.cleanup_leaf());
             }
             CgroupLeafState::Attached | CgroupLeafState::KillSent => {
                 drop(self.fs.write_control_file(&self.leaf_dir, CgroupControlFile::Kill, b"1\n"));
-                drop(self.fs.remove_leaf_dir(&self.leaf_dir));
-                self.state = CgroupLeafState::CleanedUp;
+                drop(self.cleanup_leaf());
             }
         }
     }
