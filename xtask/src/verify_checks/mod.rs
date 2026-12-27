@@ -205,7 +205,7 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
     VerifyCheckDescriptor {
         name: "check_blackbox_unit_prop_imports",
         stratum: WorkStratum::L1ConcreteExecutionAndTriage,
-        rule: "Require public-API-only `use <crate_name>::...;` imports in `tests/unit/` and `tests/property/`, forbidding new `super::`, `crate::`, and crate-private root imports outside the shrinking legacy allowlist.",
+        rule: "Require public-API-only `use <crate_name>::...;` imports in `tests/unit/`, `tests/property/`, and `tests/common/`, forbidding new `super::`, `crate::`, and crate-private root imports outside the shrinking legacy allowlist.",
         distinction: "Bridges #[path]-mounted unit and property tests toward external black-box [[test]] binaries so new tests cannot depend on private internals.",
         origin_task: "T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/blackbox_imports.rs::check_blackbox_unit_prop_imports) (active)",

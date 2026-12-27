@@ -246,6 +246,11 @@ proptest! {
             .is_err()
         );
 
+        let common_rel = format!("{pkg_dir}/tests/common/helper.rs");
+        dir.write(&common_rel, "use crate::priv_mod;\n")?;
+        prop_assert!(check_blackbox_unit_prop_imports_with(&dir.path, &allow).is_err());
+        dir.remove(&common_rel)?;
+
         let bad_rel = format!("{pkg_dir}/tests/unit/bad.rs");
         dir.write(&bad_rel, "fn broken(\n")?;
         prop_assert!(check_blackbox_unit_prop_imports_with(&dir.path, &allow).is_err());

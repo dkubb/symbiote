@@ -1,6 +1,7 @@
 //! Native `syn` AST ratchet enforcing public-API-only (`use <crate_name>::...;`)
-//! imports inside `crates/*/tests/{unit,property}/` and `apps/*/tests/{unit,property}/`,
-//! paired with an explicit shrinking allowlist for existing legacy white-box test files.
+//! imports inside `crates/*/tests/{unit,property,common}/` and
+//! `apps/*/tests/{unit,property,common}/`, paired with an explicit shrinking
+//! allowlist for existing legacy white-box test files.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -323,7 +324,7 @@ struct ImportCheckCtx<'a> {
 }
 
 /// Enforce public-API-only imports across every `.rs` file under
-/// `crates/*/tests/{unit,property}/` and `apps/*/tests/{unit,property}/`,
+/// `crates/*/tests/{unit,property,common}/` and `apps/*/tests/{unit,property,common}/`,
 /// permitting only legacy files recorded in [`BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST`]
 /// and failing closed whenever an allowlisted file is clean or missing so the
 /// allowlist strictly shrinks over time.
@@ -348,7 +349,7 @@ pub(super) fn check_blackbox_unit_prop_imports_with(
             let private_lib_items = collect_private_lib_root_items(&pkg_dir)?;
             let ctx =
                 ImportCheckCtx { crate_ident: &crate_ident, private_lib_items: &private_lib_items };
-            for subdir in ["unit", "property"] {
+            for subdir in ["unit", "property", "common"] {
                 let test_dir = pkg_dir.join("tests").join(subdir);
                 if !test_dir.is_dir() {
                     continue;
@@ -400,14 +401,14 @@ pub(super) fn check_blackbox_unit_prop_imports_with(
             && !stale.iter().any(|msg| msg.contains(&format!("`{entry}`")))
         {
             stale.push(format!(
-                "stale `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST` entry `{entry}` does not match any existing `tests/{{unit,property}}/` file and must be removed"
+                "stale `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST` entry `{entry}` does not match any existing `tests/{{unit,property,common}}/` file and must be removed"
             ));
         }
     }
 
     if !violations.is_empty() {
         return Err(format!(
-            "white-box imports found in `tests/{{unit,property}}/` (use public `<crate_name>::...;` imports):\n  {}",
+            "white-box imports found in `tests/{{unit,property,common}}/` (use public `<crate_name>::...;` imports):\n  {}",
             violations.join("\n  ")
         ));
     }
