@@ -1,17 +1,59 @@
 //! Managed child process lifecycle state machine, timeout, and reaping logic.
 
+use core::num::NonZeroU8;
 use core::time::Duration;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::thread;
 
 use symbiote_runtime::{ClockPort, MonotonicInstant};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::nat;
 
 use super::containment::{ConfirmedTermination, ProcessError, ProcessOutput, StdinDeliveryState};
 use super::ports::{ManagedChildPort, ProcessStopStatus};
 use super::process_group::{GroupKillOutcome, GroupProbeStatus, LeaderPollStatus};
 use super::streams::{StdinPoll, StreamPollStatus, StreamSlots};
 use super::types::{CliTimeoutSecs, ProcessExit};
+
+/// Maximum number of additional post-exit process-group stop confirmation
+/// polls allowed after the first reap window still observes live members
+/// (`16`, matching `MAX_SYNC_CLEANUP_RETRIES` for 17 total attempts).
+pub const MAX_POST_EXIT_GROUP_REAP_RETRIES: u8 = 16;
+
+/// Strictly positive remaining post-exit process-group stop confirmation
+/// retry count (`1..=16`).
+///
+/// Backed by [`NonZeroU8`] so `0` is unrepresentable in confirming states and
+/// `Option<PostExitGroupReapRetries>` carries zero size overhead.
+#[verin::domain(1..=16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PostExitGroupReapRetries(NonZeroU8);
+
+const _: () = assert!(
+    core::mem::size_of::<Option<PostExitGroupReapRetries>>()
+        == core::mem::size_of::<PostExitGroupReapRetries>()
+);
+
+impl PostExitGroupReapRetries {
+    /// Initial bounded retry budget (`16`).
+    pub const MAX: Self = Self::const_new::<MAX_POST_EXIT_GROUP_REAP_RETRIES>();
+
+    /// Return the remaining post-exit group-stop confirmation retries (`1..=16`).
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.verified_as_u8()
+    }
+
+    /// Consume one retry attempt, returning `None` when the last retry (`1`)
+    /// is exhausted.
+    #[inline]
+    #[must_use]
+    pub fn decrement(self) -> Option<Self> {
+        self.verified_decrement()
+    }
+}
 
 pub(super) fn execute_group_kill<C: ManagedChildPort>(child: &mut C) -> io::Result<()> {
     match child.kill_process_group()? {
@@ -49,6 +91,164 @@ pub(super) enum ChildReapState {
 }
 
 verin::verus! {
+    /// Post-exit process-group stop confirmation state held by an active child
+    /// whose leader exited on its own.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum PostExitGroupReapState {
+        /// No post-exit group-stop confirmation retry has been needed yet.
+        Idle,
+        /// A post-exit group kill succeeded, but live group members remained
+        /// after a bounded reap window; `remaining` (`1..=16`) follow-up polls
+        /// remain before failing with unconfirmed termination.
+        Confirming {
+            /// Remaining follow-up confirmation attempts (`1..=16`).
+            remaining: PostExitGroupReapRetries,
+        },
+        /// All bounded post-exit group-stop confirmation attempts were
+        /// exhausted with live members still present.
+        Exhausted,
+    }
+
+    /// Outcome of recording one bounded reap window where live process-group
+    /// members remained after a natural leader exit.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum PostExitGroupReapStep {
+        /// Keep the child active, preserve captured output, and return
+        /// `Ok(None)` so the next poll continues confirming group termination.
+        ContinueWaiting(PostExitGroupReapState),
+        /// Bounded retry budget is exhausted; fail closed with an explicit
+        /// unconfirmed-termination error without releasing output.
+        Exhausted(PostExitGroupReapState),
+    }
+
+    impl PostExitGroupReapRetries {
+        /// Verus-verified implementation of [`Self::as_u8`].
+        #[inline]
+        pub(crate) const fn verified_as_u8(self) -> (out: u8)
+            ensures
+                out == self@,
+                1 <= out && out <= 16,
+        {
+            self.as_inner().get()
+        }
+
+        /// Verus-verified implementation of [`Self::decrement`].
+        #[inline]
+        pub(crate) fn verified_decrement(self) -> (out: Option<Self>)
+            ensures
+                self@ == 1 <==> out is None,
+                out matches Some(next) ==> next@ == self@ - 1 && 1 <= next@ && next@ < 16,
+        {
+            let prev = self.verified_as_u8() - 1;
+            let nz = NonZeroU8::new(prev)?;
+            Self::try_new(nz).ok()
+        }
+    }
+
+    impl PostExitGroupReapState {
+        /// Spec measure of remaining confirmation retries (`17` before the
+        /// first retry starts, `remaining@` while confirming, `0` once exhausted).
+        pub open spec fn spec_remaining_measure(self) -> nat {
+            match self {
+                PostExitGroupReapState::Idle => 17,
+                PostExitGroupReapState::Confirming { remaining } => remaining@ as nat,
+                PostExitGroupReapState::Exhausted => 0,
+            }
+        }
+
+        /// Spec predicate for [`Self::is_confirming`].
+        pub open spec fn spec_is_confirming(self) -> bool {
+            self matches PostExitGroupReapState::Confirming { .. }
+        }
+
+        /// Spec predicate for [`Self::is_exhausted`].
+        pub open spec fn spec_is_exhausted(self) -> bool {
+            self == PostExitGroupReapState::Exhausted
+        }
+
+        /// Verus-verified implementation of [`Self::is_confirming`].
+        #[inline]
+        pub(crate) const fn verified_is_confirming(self) -> (out: bool)
+            ensures
+                out == self.spec_is_confirming(),
+        {
+            matches!(self, Self::Confirming { .. })
+        }
+
+        /// Verus-verified implementation of [`Self::is_exhausted`].
+        #[inline]
+        pub(crate) const fn verified_is_exhausted(self) -> (out: bool)
+            ensures
+                out == self.spec_is_exhausted(),
+        {
+            matches!(self, Self::Exhausted)
+        }
+
+        /// Verus-verified implementation of [`Self::on_group_members_remaining`].
+        ///
+        /// Strictly decreases `spec_remaining_measure` on every non-exhausted
+        /// step, guaranteeing bounded termination after at most `17` attempts
+        /// (`Idle -> Confirming(16) -> ... -> Confirming(1) -> Exhausted`).
+        pub(crate) fn verified_on_group_members_remaining(self) -> (out: PostExitGroupReapStep)
+            ensures
+                match self {
+                    PostExitGroupReapState::Idle => {
+                        out matches PostExitGroupReapStep::ContinueWaiting(next)
+                            && next.spec_is_confirming()
+                            && next.spec_remaining_measure() == 16
+                            && next.spec_remaining_measure() < self.spec_remaining_measure()
+                    }
+                    PostExitGroupReapState::Confirming { remaining } => {
+                        if remaining@ == 1 {
+                            out == PostExitGroupReapStep::Exhausted(PostExitGroupReapState::Exhausted)
+                                && PostExitGroupReapState::Exhausted.spec_remaining_measure()
+                                    < self.spec_remaining_measure()
+                        } else {
+                            out matches PostExitGroupReapStep::ContinueWaiting(next)
+                                && next.spec_is_confirming()
+                                && next.spec_remaining_measure() == remaining@ - 1
+                                && next.spec_remaining_measure() < self.spec_remaining_measure()
+                        }
+                    }
+                    PostExitGroupReapState::Exhausted => {
+                        out == PostExitGroupReapStep::Exhausted(PostExitGroupReapState::Exhausted)
+                    }
+                },
+        {
+            match self {
+                Self::Idle => PostExitGroupReapStep::ContinueWaiting(Self::Confirming {
+                    remaining: PostExitGroupReapRetries::const_new::<16>(),
+                }),
+                Self::Confirming { remaining } => match remaining.verified_decrement() {
+                    Some(next) => {
+                        PostExitGroupReapStep::ContinueWaiting(Self::Confirming { remaining: next })
+                    }
+                    None => PostExitGroupReapStep::Exhausted(Self::Exhausted),
+                },
+                Self::Exhausted => PostExitGroupReapStep::Exhausted(Self::Exhausted),
+            }
+        }
+    }
+
+    /// Formal proof that [`PostExitGroupReapState`] is cleanly partitioned
+    /// between idle, confirming, and exhausted, and that `Exhausted` is
+    /// absorbing with measure `0`.
+    pub proof fn lemma_post_exit_group_reap_state_partition(tracked state: &PostExitGroupReapState)
+        ensures
+            !(state.spec_is_confirming() && state.spec_is_exhausted()),
+            state.spec_is_exhausted() <==> state.spec_remaining_measure() == 0,
+            state.spec_is_confirming()
+                <==> (1 <= state.spec_remaining_measure() && state.spec_remaining_measure() <= 16),
+            *state == PostExitGroupReapState::Idle <==> state.spec_remaining_measure() == 17,
+    {
+        match state {
+            PostExitGroupReapState::Confirming { remaining } => {
+                vstd::prelude::use_type_invariant(remaining);
+            }
+            PostExitGroupReapState::Idle | PostExitGroupReapState::Exhausted => {}
+        }
+    }
+
     /// Return until when the rest of the output of a leader that has exited is waited for.
     ///
     /// A poll and a kill both ask this, so neither can wait longer than the other. It counts from
@@ -65,6 +265,70 @@ verin::verus! {
     {
         let grace_ends_at = exited_at.saturating_add_millis(grace_ms);
         if grace_ends_at.has_reached(deadline) { deadline } else { grace_ends_at }
+    }
+}
+
+impl PostExitGroupReapState {
+    /// Return `true` while post-exit process-group stop confirmation is
+    /// actively waiting for slow-exiting descendants within the bounded retry limit.
+    #[inline]
+    #[must_use]
+    pub const fn is_confirming(self) -> bool {
+        self.verified_is_confirming()
+    }
+
+    /// Return `true` once all bounded post-exit process-group stop confirmation
+    /// attempts have been exhausted.
+    #[inline]
+    #[must_use]
+    pub const fn is_exhausted(self) -> bool {
+        self.verified_is_exhausted()
+    }
+
+    /// Advance the post-exit confirmation state after one bounded reap window
+    /// still observed live process-group members.
+    #[inline]
+    #[must_use]
+    pub fn on_group_members_remaining(self) -> PostExitGroupReapStep {
+        self.verified_on_group_members_remaining()
+    }
+}
+
+/// Typed outcome of one bounded process-group kill-and-reap window.
+///
+/// Separates slow-exiting process-group descendants ([`Self::GroupMembersRemaining`])
+/// and slow leader exit ([`Self::LeaderNotReaped`]) from refused kills, probe errors,
+/// and containment finalization errors ([`Self::Failed`]) so callers never rely on
+/// string matching over [`ProcessError::IoFailed`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TerminateOutcome {
+    /// Process group stopped, direct leader reaped, and containment finalized.
+    Confirmed(ProcessExit, ConfirmedTermination),
+    /// Termination signal succeeded and probes returned no error, but live
+    /// process-group members remained after one bounded reap window.
+    GroupMembersRemaining,
+    /// Termination signal succeeded and the process group had no live members,
+    /// but the direct child could not be reaped within one bounded reap window.
+    LeaderNotReaped,
+    /// Signaling, probing, reaping, or containment finalization failed with an error.
+    Failed(ProcessError),
+}
+
+const LIVE_GROUP_MEMBERS_REMAINED_MSG: &str =
+    "live process group members remained after termination signal";
+const LEADER_NOT_REAPED_MSG: &str =
+    "child process did not exit within bounded reap window after termination signal";
+
+impl TerminateOutcome {
+    fn into_result(self) -> Result<(ProcessExit, ConfirmedTermination), ProcessError> {
+        match self {
+            Self::Confirmed(exit, witness) => Ok((exit, witness)),
+            Self::GroupMembersRemaining => {
+                Err(ProcessError::IoFailed(LIVE_GROUP_MEMBERS_REMAINED_MSG.to_owned()))
+            }
+            Self::LeaderNotReaped => Err(ProcessError::IoFailed(LEADER_NOT_REAPED_MSG.to_owned())),
+            Self::Failed(err) => Err(err),
+        }
     }
 }
 
@@ -99,6 +363,8 @@ pub(super) struct ActiveChild<C> {
     /// without a kill that got through. After that its group id can belong to another group, so
     /// no kill can be sent any more. A kill that failed otherwise may get through later.
     pub(super) kill_refused: bool,
+    /// Bounded post-exit process-group stop confirmation state after a natural leader exit.
+    pub(super) post_exit_group_reap: PostExitGroupReapState,
 }
 
 impl<C> ActiveChild<C> {
@@ -109,6 +375,7 @@ impl<C> ActiveChild<C> {
             leader_end: LeaderEnd::Unknown,
             exited_at: None,
             kill_refused: false,
+            post_exit_group_reap: PostExitGroupReapState::Idle,
         }
     }
 }
@@ -184,15 +451,12 @@ impl<C: ManagedChildPort> ActiveChild<C> {
     }
 
     /// Kill what is left of the process group and reap the leader.
-    fn terminate<Clk: ClockPort>(
-        &mut self,
-        clock: &Clk,
-    ) -> Result<(ProcessExit, ConfirmedTermination), ProcessError> {
+    fn terminate<Clk: ClockPort>(&mut self, clock: &Clk) -> TerminateOutcome {
         if let ChildReapState::FullyReaped(exit) = self.reap_state {
             let witness = mint_reaped_group_witness(&self.child);
             return match self.child.finalize_containment() {
-                Ok(()) => Ok((exit, witness)),
-                Err(err) => Err(ProcessError::IoFailed(err.to_string())),
+                Ok(()) => TerminateOutcome::Confirmed(exit, witness),
+                Err(err) => TerminateOutcome::Failed(ProcessError::IoFailed(err.to_string())),
             };
         }
         if self.leader_end == LeaderEnd::Unknown {
@@ -327,6 +591,14 @@ impl<C, Clk> ManagedProcess<C, Clk> {
     pub(super) fn observed_output_bytes(&self) -> u64 {
         self.streams.observed_output_bytes()
     }
+
+    pub(super) const fn is_awaiting_post_exit_confirmation(&self) -> bool {
+        match &self.lifecycle {
+            ManagedLifecycle::Active(active) => matches!(active.leader_end, LeaderEnd::ByItself),
+            ManagedLifecycle::Draining { .. } => true,
+            ManagedLifecycle::Confirmed { .. } | ManagedLifecycle::OrphanAdopted => false,
+        }
+    }
 }
 
 /// The readers are told as soon as the exit is known, before a probe of the group, because a probe
@@ -412,7 +684,7 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
     /// Kill the child, and drop its output.
     pub(super) fn abort(&mut self) -> Result<(), ProcessError> {
         if let ManagedLifecycle::Active(active) = &mut self.lifecycle {
-            let (_, witness) = active.terminate(&self.clock).inspect_err(|_| {
+            let (_, witness) = active.terminate(&self.clock).into_result().inspect_err(|_| {
                 let _reaped = active.note_reaped_exit(&self.clock);
             })?;
             self.lifecycle = ManagedLifecycle::Confirmed { witness, result: None };
@@ -497,10 +769,46 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
     }
 
     fn abort_on_stream_error(&mut self, err: ProcessError) -> ProcessError {
-        if let Err(abort_err) = self.abort() {
-            return ProcessError::IoFailed(format!("{err}; cleanup failed: {abort_err}"));
-        }
+        // Attempt immediate cleanup while preserving the original stream error;
+        // if cleanup needs follow-up attempts, `self.is_active()` stays `true`
+        // so callers finish confirming termination without falsely claiming
+        // cleanup failed when a later attempt succeeds.
+        drop(self.abort());
         err
+    }
+
+    fn confirm_post_exit_termination(
+        active: &mut ActiveChild<C>,
+        streams: &mut StreamSlots,
+        clock: &Clk,
+    ) -> Result<Option<(ProcessExit, ConfirmedTermination)>, ProcessError> {
+        match active.terminate(clock) {
+            TerminateOutcome::Confirmed(exit, witness) => Ok(Some((exit, witness))),
+            TerminateOutcome::GroupMembersRemaining => {
+                match active.post_exit_group_reap.on_group_members_remaining() {
+                    PostExitGroupReapStep::ContinueWaiting(next) => {
+                        active.post_exit_group_reap = next;
+                        Ok(None)
+                    }
+                    PostExitGroupReapStep::Exhausted(next) => {
+                        active.post_exit_group_reap = next;
+                        // Discard captured output and mark the leader end as no longer
+                        // eligible for answer release so a later stop confirmation cannot
+                        // resurrect output after failing closed.
+                        active.leader_end = LeaderEnd::Signalled;
+                        streams.clear();
+                        Err(ProcessError::UnconfirmedTermination(
+                            "live process group members remained after bounded post-exit termination attempts"
+                                .to_owned(),
+                        ))
+                    }
+                }
+            }
+            TerminateOutcome::LeaderNotReaped => {
+                Err(ProcessError::IoFailed(LEADER_NOT_REAPED_MSG.to_owned()))
+            }
+            TerminateOutcome::Failed(err) => Err(err),
+        }
     }
 
     pub(super) fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
@@ -574,7 +882,11 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
 
         // Terminate any lingering descendants while the zombie leader still pins its PGID,
         // then reap the leader so neither descendants nor blocked reader threads survive.
-        let (exit, witness) = active.terminate(&self.clock)?;
+        let Some((exit, witness)) =
+            Self::confirm_post_exit_termination(active, &mut self.streams, &self.clock)?
+        else {
+            return Ok(None);
+        };
         self.lifecycle = ManagedLifecycle::Confirmed { witness, result: None };
         if self.clock.now().has_reached(self.deadline) {
             self.streams.clear();
@@ -611,7 +923,7 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
             if active.exited_at.is_some() {
                 self.streams.tell_leader_exit();
             }
-            let (_, witness) = active.terminate(&self.clock).inspect_err(|_| {
+            let (_, witness) = active.terminate(&self.clock).into_result().inspect_err(|_| {
                 if active.note_reaped_exit(&self.clock) {
                     self.streams.tell_leader_exit();
                 }
@@ -698,35 +1010,94 @@ fn kill_group<C: ManagedChildPort>(
     killed.map_err(|err| ProcessError::IoFailed(err.to_string()))
 }
 
+fn finalize_confirmed_exit<C: ManagedChildPort>(
+    child: &mut C,
+    exit: ProcessExit,
+    witness: ConfirmedTermination,
+) -> TerminateOutcome {
+    match child.finalize_containment() {
+        Ok(()) => TerminateOutcome::Confirmed(exit, witness),
+        Err(err) => TerminateOutcome::Failed(ProcessError::IoFailed(err.to_string())),
+    }
+}
+
+fn reap_confirmed_leader<C: ManagedChildPort, Clk: ClockPort>(
+    child: &mut C,
+    reap_state: &mut ChildReapState,
+    clock: &Clk,
+) -> TerminateOutcome {
+    for attempt in 0..BOUNDED_REAP_ATTEMPTS {
+        match child.try_wait_exit() {
+            Ok(Some(exit)) => {
+                *reap_state = ChildReapState::FullyReaped(exit);
+                let witness = mint_reaped_group_witness(child);
+                return finalize_confirmed_exit(child, exit, witness);
+            }
+            Ok(None) => pause_reap_attempt(attempt, clock),
+            Err(err) => return TerminateOutcome::Failed(ProcessError::IoFailed(err.to_string())),
+        }
+    }
+    TerminateOutcome::LeaderNotReaped
+}
+
+fn probe_awaiting_group_absent<C: ManagedChildPort, Clk: ClockPort>(
+    child: &mut C,
+    exit: ProcessExit,
+    attempt: usize,
+    clock: &Clk,
+) -> Option<TerminateOutcome> {
+    match child.probe_reaped_group_absent() {
+        Ok(true) => {
+            let witness = mint_reaped_group_absent_witness(child);
+            Some(finalize_confirmed_exit(child, exit, witness))
+        }
+        Ok(false) => {
+            pause_reap_attempt(attempt, clock);
+            None
+        }
+        Err(err) => Some(TerminateOutcome::Failed(ProcessError::IoFailed(err.to_string()))),
+    }
+}
+
+enum ReapLoopPhase {
+    GroupKillSentUnreaped,
+    LeaderReapedAfterGroupKill(ProcessExit),
+    LeaderReapedAwaitingGroup(ProcessExit),
+}
+
 fn reap_after_group_kill<C: ManagedChildPort, Clk: ClockPort>(
     child: &mut C,
     reap_state: &mut ChildReapState,
     clock: &Clk,
     kill_refused: &mut bool,
-) -> Result<(ProcessExit, ConfirmedTermination), ProcessError> {
-    match *reap_state {
+) -> TerminateOutcome {
+    let mut phase = match *reap_state {
         ChildReapState::Unreaped | ChildReapState::GroupKillSentUnreaped => {
-            kill_group(child, kill_refused)?;
+            if let Err(err) = kill_group(child, kill_refused) {
+                return TerminateOutcome::Failed(err);
+            }
             *reap_state = ChildReapState::GroupKillSentUnreaped;
+            ReapLoopPhase::GroupKillSentUnreaped
         }
         ChildReapState::LeaderReapedUnkilled(exit)
         | ChildReapState::LeaderReapedAfterGroupKill(exit) => {
-            kill_group(child, kill_refused)?;
+            if let Err(err) = kill_group(child, kill_refused) {
+                return TerminateOutcome::Failed(err);
+            }
             *reap_state = ChildReapState::LeaderReapedAfterGroupKill(exit);
+            ReapLoopPhase::LeaderReapedAfterGroupKill(exit)
         }
-        ChildReapState::LeaderReapedAwaitingGroup(_) | ChildReapState::FullyReaped(_) => {}
-    }
-    let mut group_confirmed = false;
+        ChildReapState::LeaderReapedAwaitingGroup(exit) | ChildReapState::FullyReaped(exit) => {
+            ReapLoopPhase::LeaderReapedAwaitingGroup(exit)
+        }
+    };
     for attempt in 0..BOUNDED_REAP_ATTEMPTS {
-        match *reap_state {
-            ChildReapState::LeaderReapedAfterGroupKill(exit) => match child.probe_group_stopped() {
+        let awaiting_exit = match phase {
+            ReapLoopPhase::LeaderReapedAfterGroupKill(exit) => match child.probe_group_stopped() {
                 Ok(GroupProbeStatus::NoLiveMembers) => {
                     *reap_state = ChildReapState::FullyReaped(exit);
                     let witness = mint_reaped_group_witness(child);
-                    child
-                        .finalize_containment()
-                        .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-                    return Ok((exit, witness));
+                    return finalize_confirmed_exit(child, exit, witness);
                 }
                 Ok(GroupProbeStatus::LiveMembersRemain) => {
                     pause_reap_attempt(attempt, clock);
@@ -734,74 +1105,46 @@ fn reap_after_group_kill<C: ManagedChildPort, Clk: ClockPort>(
                 }
                 Ok(GroupProbeStatus::RestrictedVisibility) => {
                     *reap_state = ChildReapState::LeaderReapedAwaitingGroup(exit);
+                    phase = ReapLoopPhase::LeaderReapedAwaitingGroup(exit);
+                    exit
                 }
-                Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
+                Err(err) => {
+                    return TerminateOutcome::Failed(ProcessError::IoFailed(err.to_string()));
+                }
             },
-            ChildReapState::GroupKillSentUnreaped if !group_confirmed => {
-                match child.probe_group_stopped() {
-                    Ok(GroupProbeStatus::NoLiveMembers) => {
-                        group_confirmed = true;
-                    }
-                    Ok(GroupProbeStatus::LiveMembersRemain) => {
-                        pause_reap_attempt(attempt, clock);
-                        continue;
-                    }
-                    Ok(GroupProbeStatus::RestrictedVisibility) => match child.try_wait_exit() {
-                        Ok(Some(exit)) => {
-                            *reap_state = ChildReapState::LeaderReapedAwaitingGroup(exit);
-                        }
-                        Ok(None) => {
-                            pause_reap_attempt(attempt, clock);
-                            continue;
-                        }
-                        Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
-                    },
-                    Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
+            ReapLoopPhase::GroupKillSentUnreaped => match child.probe_group_stopped() {
+                Ok(GroupProbeStatus::NoLiveMembers) => {
+                    return reap_confirmed_leader(child, reap_state, clock);
                 }
-            }
-            ChildReapState::Unreaped
-            | ChildReapState::GroupKillSentUnreaped
-            | ChildReapState::LeaderReapedUnkilled(_)
-            | ChildReapState::LeaderReapedAwaitingGroup(_)
-            | ChildReapState::FullyReaped(_) => {}
-        }
-        if let ChildReapState::LeaderReapedAwaitingGroup(exit) = *reap_state {
-            match child.probe_reaped_group_absent() {
-                Ok(true) => {
-                    let witness = mint_reaped_group_absent_witness(child);
-                    child
-                        .finalize_containment()
-                        .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-                    return Ok((exit, witness));
-                }
-                Ok(false) => {
+                Ok(GroupProbeStatus::LiveMembersRemain) => {
                     pause_reap_attempt(attempt, clock);
                     continue;
                 }
-                Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
-            }
-        }
-        match child.try_wait_exit() {
-            Ok(Some(exit)) => {
-                *reap_state = ChildReapState::FullyReaped(exit);
-                let witness = mint_reaped_group_witness(child);
-                child
-                    .finalize_containment()
-                    .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-                return Ok((exit, witness));
-            }
-            Ok(None) => pause_reap_attempt(attempt, clock),
-            Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
+                Ok(GroupProbeStatus::RestrictedVisibility) => match child.try_wait_exit() {
+                    Ok(Some(exit)) => {
+                        *reap_state = ChildReapState::LeaderReapedAwaitingGroup(exit);
+                        phase = ReapLoopPhase::LeaderReapedAwaitingGroup(exit);
+                        exit
+                    }
+                    Ok(None) => {
+                        pause_reap_attempt(attempt, clock);
+                        continue;
+                    }
+                    Err(err) => {
+                        return TerminateOutcome::Failed(ProcessError::IoFailed(err.to_string()));
+                    }
+                },
+                Err(err) => {
+                    return TerminateOutcome::Failed(ProcessError::IoFailed(err.to_string()));
+                }
+            },
+            ReapLoopPhase::LeaderReapedAwaitingGroup(exit) => exit,
+        };
+        if let Some(outcome) = probe_awaiting_group_absent(child, awaiting_exit, attempt, clock) {
+            return outcome;
         }
     }
-    if !group_confirmed {
-        return Err(ProcessError::IoFailed(
-            "live process group members remained after termination signal".to_owned(),
-        ));
-    }
-    Err(ProcessError::IoFailed(
-        "child process did not exit within bounded reap window after termination signal".to_owned(),
-    ))
+    TerminateOutcome::GroupMembersRemaining
 }
 
 pub(super) const MAX_SYNC_CLEANUP_RETRIES: usize = 16;
@@ -851,7 +1194,7 @@ fn drive_managed_step<C: ManagedChildPort, Clk: ClockPort>(
             Ok(None)
         }
         Err(err) => {
-            if !managed.is_active() {
+            if !managed.is_active() || matches!(err, ProcessError::UnconfirmedTermination(_)) {
                 return Err(err);
             }
             let hit_deadline = managed.clock.now().has_reached(managed.deadline);
@@ -908,6 +1251,14 @@ pub(super) fn kill_and_reap<C: ManagedChildPort, Clk: ClockPort>(
     clock: &Clk,
 ) -> Result<(), ProcessError> {
     let mut state = ChildReapState::Unreaped;
-    reap_after_group_kill(child, &mut state, clock, &mut false)?;
+    reap_after_group_kill(child, &mut state, clock, &mut false).into_result()?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/runner_lifecycle.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/runner_lifecycle.rs"]
+mod proptests;

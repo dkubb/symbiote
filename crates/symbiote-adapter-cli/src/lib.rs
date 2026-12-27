@@ -40,8 +40,15 @@
 //!   outcome (`Alive`, `WaitableZombie`, `Gone`, or `Malformed`) separating
 //!   reaped processes (`Threads: 0`) from live processes, waitable zombies,
 //!   and corrupt `/proc` files.
+//! - [`PostExitGroupReapRetries`], [`PostExitGroupReapState`], and
+//!   [`PostExitGroupReapStep`]: Bounded `NonZeroU8` retry budget (`1..=16`) and
+//!   closed post-exit process-group stop confirmation state machine used when a
+//!   leader exits on its own while killed descendants remain slow to exit.
 
 #![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate self as symbiote_adapter_cli;
 
 mod answer_rule;
 mod cgroup;
@@ -100,12 +107,14 @@ pub use crate::runner::{
     ExitCode, FailedProcessExit, FakeProcessRunner, GroupKillOutcome, GroupProbeStatus,
     LeaderPollStatus, LivenessPolicy, LivenessState, LivenessTimeoutSecs, MAX_CLI_TIMEOUT_SECS,
     MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_LIVENESS_TIMEOUT_SECS, MAX_POSIX_PID,
-    MAX_PROCESS_OUTPUT_BYTES, ManagedChildPort, NonZeroExitCode, OsManagedChild, OsProcessControl,
-    PosixPid, PosixPidError, ProcStatPgid, ProcStatusZombieProbe, ProcessControlPort, ProcessError,
-    ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus,
-    ProgramName, ProgramNameError, SessionEscapeStatus, SharedProcessRunner, SpawnedProcess,
-    StdProcessRunner, StdSpawnedProcess, StdinDeliveryState, TerminationProofBasis,
-    ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir, ZeroExitCodeError,
+    MAX_POST_EXIT_GROUP_REAP_RETRIES, MAX_PROCESS_OUTPUT_BYTES, ManagedChildPort, NonZeroExitCode,
+    OsManagedChild, OsProcessControl, PosixPid, PosixPidError, PostExitGroupReapRetries,
+    PostExitGroupReapState, PostExitGroupReapStep, ProcStatPgid, ProcStatusZombieProbe,
+    ProcessControlPort, ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
+    ProcessSpawner, ProcessStopStatus, ProgramName, ProgramNameError, SessionEscapeStatus,
+    SharedProcessRunner, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, StdinDeliveryState,
+    TerminationProofBasis, ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir,
+    ZeroExitCodeError,
 };
 pub use crate::unwinding::without_unwinding;
 pub use crate::worker::{

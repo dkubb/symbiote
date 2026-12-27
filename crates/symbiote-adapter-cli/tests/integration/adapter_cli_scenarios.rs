@@ -4141,3 +4141,229 @@ fn each_queued_dispatch_keeps_its_own_guidance() {
         .map(|spec| texts.map(|text| spec.args.iter().any(|arg| arg.contains(text))));
     assert_eq!(sent.collect::<Vec<_>>(), [[true, false], [false, true]]);
 }
+
+struct Acli26SlowDescendantChild {
+    looks_until_gone: usize,
+    kill_error: Option<std::io::ErrorKind>,
+}
+
+impl symbiote_adapter_cli::ManagedChildPort for Acli26SlowDescendantChild {
+    fn poll_leader_state(&mut self) -> std::io::Result<symbiote_adapter_cli::LeaderPollStatus> {
+        Ok(symbiote_adapter_cli::LeaderPollStatus::ExitedUnreaped)
+    }
+
+    fn try_wait_exit(&mut self) -> std::io::Result<Option<symbiote_adapter_cli::ProcessExit>> {
+        Ok(Some(symbiote_adapter_cli::ProcessExit::SUCCESS))
+    }
+
+    fn kill_process_group(&mut self) -> std::io::Result<symbiote_adapter_cli::GroupKillOutcome> {
+        if let Some(kind) = self.kill_error {
+            return Err(std::io::Error::new(kind, "refused group kill"));
+        }
+        Ok(symbiote_adapter_cli::GroupKillOutcome::Signaled)
+    }
+
+    fn kill_direct_child(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn probe_group_stopped(&mut self) -> std::io::Result<symbiote_adapter_cli::GroupProbeStatus> {
+        if self.looks_until_gone == 0 {
+            return Ok(symbiote_adapter_cli::GroupProbeStatus::NoLiveMembers);
+        }
+        self.looks_until_gone -= 1;
+        Ok(symbiote_adapter_cli::GroupProbeStatus::LiveMembersRemain)
+    }
+
+    fn adopt_orphan_on_drop(&self) -> bool {
+        false
+    }
+}
+
+struct Acli26SlowDescendantControl {
+    children: std::collections::VecDeque<(
+        usize,
+        Option<std::io::ErrorKind>,
+        symbiote_adapter_cli::ChildOutputStream,
+    )>,
+}
+
+impl symbiote_adapter_cli::ProcessControlPort for Acli26SlowDescendantControl {
+    type Child = Acli26SlowDescendantChild;
+
+    fn spawn_child(
+        &mut self,
+        _spec: &symbiote_adapter_cli::CommandSpec,
+        _env_policy: &symbiote_adapter_cli::ChildEnvPolicy,
+    ) -> std::io::Result<Self::Child> {
+        let (looks_until_gone, kill_error) = self
+            .children
+            .front()
+            .map(|(looks, err, _)| (*looks, *err))
+            .ok_or_else(|| std::io::Error::other("no scripted child"))?;
+        Ok(Acli26SlowDescendantChild { looks_until_gone, kill_error })
+    }
+
+    fn start_stdin(
+        &mut self,
+        _child: &mut Self::Child,
+        _stdin: &symbiote_adapter_cli::CommandStdin,
+    ) -> std::io::Result<Option<symbiote_adapter_cli::ChildStdinStream>> {
+        Ok(None)
+    }
+
+    fn start_stdout(
+        &mut self,
+        _child: &mut Self::Child,
+    ) -> std::io::Result<Option<symbiote_adapter_cli::ChildOutputStream>> {
+        Ok(self.children.pop_front().map(|(_, _, stdout)| stdout))
+    }
+
+    fn start_stderr(
+        &mut self,
+        _child: &mut Self::Child,
+    ) -> std::io::Result<Option<symbiote_adapter_cli::ChildOutputStream>> {
+        Ok(None)
+    }
+}
+
+fn acli_26_assert_runner_and_refused_kill(ok_json: &str) {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::Arc;
+
+    use symbiote_adapter_cli::{
+        ChildOutputStream, CommandArgs, CommandSpec, CommandStdin, ProcessError,
+        ProcessRunner as _, ProgramName, StdProcessRunner,
+    };
+    use symbiote_runtime::ManualClock;
+
+    let spec = CommandSpec {
+        program: ProgramName::AGY,
+        args: CommandArgs::empty(),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    };
+    let sync_control = Acli26SlowDescendantControl {
+        children: VecDeque::from([(
+            110,
+            None,
+            ChildOutputStream::ready(ok_json.as_bytes().to_vec()),
+        )]),
+    };
+    let mut sync_runner =
+        StdProcessRunner::with_clock_and_control(Arc::new(ManualClock::new()), sync_control);
+    assert_eq!(sync_runner.run(&spec).as_ref().map(|o| o.stdout.as_str()), Ok(ok_json));
+
+    let refused_control = Acli26SlowDescendantControl {
+        children: VecDeque::from([(
+            0,
+            Some(io::ErrorKind::PermissionDenied),
+            ChildOutputStream::ready(ok_json.as_bytes().to_vec()),
+        )]),
+    };
+    let mut refused_runner =
+        StdProcessRunner::with_clock_and_control(Arc::new(ManualClock::new()), refused_control);
+    let refused_spawn = refused_runner.spawn(&spec);
+    assert!(refused_spawn.is_ok());
+    if let Ok(mut refused_handle) = refused_spawn {
+        assert!(matches!(refused_handle.try_wait(), Err(ProcessError::IoFailed(_))));
+    }
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-26`).
+#[test]
+fn acli_26_slow_descendant_preserves_answer_without_liveness_timeout() {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use symbiote_adapter_cli::{
+        ChildOutputStream, CliFailureClass, CliFailureDiagnostic, CliProviderConfig,
+        CliTimeoutSecs, ConcurrentCliWorkerPort, LivenessTimeoutSecs,
+        MAX_POST_EXIT_GROUP_REAP_RETRIES, StdProcessRunner,
+    };
+    use symbiote_runtime::{ManualClock, WorkerPort as _, WorkerReport};
+
+    let ok_json = r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"paid-answer\"],\"expansion\":null}"}"#;
+    acli_26_assert_runner_and_refused_kill(ok_json);
+
+    let clock = Arc::new(ManualClock::new());
+    let worker_control = Acli26SlowDescendantControl {
+        children: VecDeque::from([
+            (110, None, ChildOutputStream::ready(ok_json.as_bytes().to_vec())),
+            (160, None, ChildOutputStream::ready(ok_json.as_bytes().to_vec())),
+            (950, None, ChildOutputStream::ready(ok_json.as_bytes().to_vec())),
+            (
+                60,
+                None,
+                ChildOutputStream::ready_error("process output stream exceeded 4194304 byte limit"),
+            ),
+        ]),
+    };
+    let spawner = StdProcessRunner::with_clock_and_control(Arc::clone(&clock), worker_control);
+    let config = CliProviderConfig::agy()
+        .with_timeout_secs(CliTimeoutSecs::const_new::<30>())
+        .with_liveness_timeout_secs(Some(LivenessTimeoutSecs::const_new::<2>()));
+    let mut worker =
+        ConcurrentCliWorkerPort::with_clock(config, spawner, Arc::clone(&clock), Vec::new());
+
+    let j1 = JobId::const_new::<1>();
+    assert_eq!(worker.dispatch(acli_24_dispatch_job(j1)), Ok(()));
+    assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: j1 }));
+    assert_eq!(worker.poll_report(), None);
+    let _ = clock.advance_millis(3_000);
+    assert_eq!(worker.poll_report(), None);
+    let _ = clock.advance_millis(3_000);
+    assert!(matches!(
+        worker.poll_report(),
+        Some(WorkerReport::Succeeded { job, context_delta, .. })
+            if job == j1 && context_delta.as_slice() == ["paid-answer"]
+    ));
+
+    let j2 = JobId::const_new::<2>();
+    assert_eq!(worker.dispatch(acli_24_dispatch_job(j2)), Ok(()));
+    assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: j2 }));
+    assert_eq!(worker.poll_report(), None);
+    let _ = clock.advance_millis(30_000);
+    assert_eq!(worker.poll_report(), None);
+    assert_eq!(
+        worker.held_failure_diagnostic(j2).map(|d| d.class()),
+        Some(CliFailureClass::TimedOut)
+    );
+    let j2_report = (0..150).find_map(|_| worker.poll_report());
+    assert_eq!(j2_report, Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut }));
+    assert_eq!(
+        worker.failure_diagnostic(j2).map(CliFailureDiagnostic::class),
+        Some(CliFailureClass::TimedOut)
+    );
+
+    let j3 = JobId::const_new::<3>();
+    assert_eq!(worker.dispatch(acli_24_dispatch_job(j3)), Ok(()));
+    assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: j3 }));
+    for _ in 0..usize::from(MAX_POST_EXIT_GROUP_REAP_RETRIES) {
+        assert_eq!(worker.poll_report(), None);
+        assert_eq!(worker.held_failure_diagnostic(j3), None);
+    }
+    assert_eq!(worker.poll_report(), None);
+    assert_eq!(
+        worker.held_failure_diagnostic(j3).map(|d| d.class()),
+        Some(CliFailureClass::PollFailed)
+    );
+    let j3_report = (0..150).find_map(|_| worker.poll_report());
+    assert_eq!(
+        j3_report,
+        Some(WorkerReport::Failed { job: j3, reason: FailureKind::CapabilityError })
+    );
+
+    let j4 = JobId::const_new::<4>();
+    assert_eq!(worker.dispatch(acli_24_dispatch_job(j4)), Ok(()));
+    assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: j4 }));
+    assert_eq!(
+        worker.poll_report(),
+        Some(WorkerReport::Failed { job: j4, reason: FailureKind::CapabilityError })
+    );
+    assert_eq!(
+        worker.failure_diagnostic(j4).map(CliFailureDiagnostic::class),
+        Some(CliFailureClass::PollFailed)
+    );
+}

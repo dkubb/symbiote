@@ -598,3 +598,11 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
 
     fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/worker_concurrent_port.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/worker_concurrent_port.rs"]
+mod proptests;

@@ -235,3 +235,14 @@ Feature: Local CLI provider adapter for agy and codex
       When the other process is reaped after its stat file opens so its process group reads as -1, or a group member is reaped after its status file opens so its thread count reads as 0
       Then the process-group stop scan passes over the reaped process and confirms that no live members remain
       And genuinely malformed stat or status files still fail the process-group scan closed with an error
+
+  Rule: Finished process answers survive slow-exiting descendants without counting as inactivity
+
+    @ACLI-26
+    Scenario: Standard process runner and concurrent CLI worker keep a finished answer while confirming a slow descendant stops
+      Given a standard process runner and a concurrent CLI worker configured with a wall-clock timeout and a shorter liveness timeout
+      When a child leader exits normally with its whole answer read while a killed descendant remains live across multiple termination confirmation polls within the bounded retry limit and wall-clock deadline
+      Then polling continues confirming process-group termination without releasing output early and without counting the post-exit wait as worker inactivity
+      And once process-group termination is confirmed, both synchronous executions and concurrent worker polls return the finished answer intact
+      And if live process-group members remain past the bounded retry limit, execution fails closed with unconfirmed termination without releasing output
+      And if the wall-clock deadline expires while confirming process-group termination, execution still fails as timed out

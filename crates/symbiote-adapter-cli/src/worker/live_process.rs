@@ -149,8 +149,12 @@ pub(super) fn update_activity_and_check_liveness(
     poll_now: MonotonicInstant,
     last_activity_at: &mut MonotonicInstant,
     liveness_timeout: Option<LivenessTimeoutSecs>,
+    awaiting_post_exit_confirmation: bool,
 ) -> Option<StopReason> {
     record_observed_bytes(observed, last_observed_bytes, poll_now, last_activity_at);
+    if awaiting_post_exit_confirmation {
+        return None;
+    }
     let timeout = liveness_timeout?;
     let idle_ms = poll_now.saturating_duration_since(*last_activity_at);
     (idle_ms >= timeout.as_millis()).then_some(StopReason::LivenessTimedOut { timeout })
@@ -395,12 +399,14 @@ impl<H: SpawnedProcess> LiveProcess<H> {
             }
             Ok(None) => {
                 let observed = self.handle.observed_output_bytes();
+                let awaiting_post_exit = self.handle.is_awaiting_post_exit_confirmation();
                 if let Some(reason) = update_activity_and_check_liveness(
                     observed,
                     &mut self.last_observed_bytes,
                     poll_now,
                     &mut self.last_activity_at,
                     self.liveness_timeout,
+                    awaiting_post_exit,
                 ) {
                     if self.handle.kill().is_ok() {
                         return Some((reason.into_confirmed_completion(job_id), poll_now));
