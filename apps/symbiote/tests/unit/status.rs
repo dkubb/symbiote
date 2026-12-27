@@ -2207,7 +2207,11 @@ mod require_intact_job_artifacts {
             let dir = TempStatusDir::new("no-session-dir").ok()?;
             let state = ExecutionState::new();
             let missing = dir.path.join("missing");
-            let result = super::super::require_intact_job_artifacts(&missing, state.view());
+            let result = super::super::require_intact_job_artifacts(
+                crate::plan_runner::SessionMutationAction::Resume,
+                &missing,
+                state.view(),
+            );
             assert!(matches!(result, Err(AppError::Runtime(_))), "{result:?}");
             assert!(!missing.exists());
             Some(())
@@ -2217,8 +2221,15 @@ mod require_intact_job_artifacts {
 
     #[test]
     fn formats_unavailable_artifact_detail_with_and_without_diagnostic() {
+        use crate::plan_runner::SessionMutationAction;
+
         let job_id = JobId::const_new::<7>();
-        let without = super::super::format_unavailable_artifact_detail(job_id, "producer", None);
+        let without = super::super::format_unavailable_artifact_detail(
+            SessionMutationAction::Resume,
+            job_id,
+            "producer",
+            None,
+        );
         assert_eq!(
             without,
             "cannot resume with an unavailable producer artifact for job 7: no diagnostic"
@@ -2226,13 +2237,14 @@ mod require_intact_job_artifacts {
 
         let diag = bound_diagnostic("digest mismatch");
         let with = super::super::format_unavailable_artifact_detail(
+            SessionMutationAction::Reconcile,
             job_id,
             "worktree commit",
             diag.as_ref(),
         );
         assert_eq!(
             with,
-            "cannot resume with an unavailable worktree commit artifact for job 7: digest mismatch"
+            "cannot reconcile with an unavailable worktree commit artifact for job 7: digest mismatch"
         );
     }
 }

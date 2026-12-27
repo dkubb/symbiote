@@ -849,6 +849,7 @@ pub(crate) fn load_provenance_index_readonly_with_health(
 /// Returns [`AppError`] when `provenance.jsonl` is a non-regular file (such as a
 /// POSIX FIFO or directory), unreadable, oversized, malformed JSON on a complete
 /// line, or violates bounded provenance invariants.
+#[cfg(test)]
 pub(crate) fn load_provenance_index_readonly(
     state_dir: &Path,
 ) -> Result<ProvenanceIndex, AppError> {

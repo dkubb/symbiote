@@ -65,7 +65,8 @@ pub(crate) use self::bindings::{
 #[cfg(test)]
 pub(crate) use self::resume::replay_with_context_fallback;
 pub(crate) use self::resume::{
-    EmptyStateAction, require_non_empty_event_snapshot, restore_rejected_ids,
+    SessionMutationAction, require_non_empty_event_snapshot, restore_rejected_ids,
+    verify_locked_session_integrity,
 };
 
 #[cfg(test)]
@@ -326,7 +327,7 @@ fn validate_resume_state_readonly(
     SessionPersistence::open_readonly(dir).map_err(store_err_to_app).and_then(|persistence| {
         validate_session_state_readonly(state_dir, persistence).and_then(|validated| {
             require_non_empty_event_snapshot(
-                EmptyStateAction::Resume,
+                SessionMutationAction::Resume,
                 state_dir,
                 validated.snapshot(),
             )?;
@@ -338,8 +339,7 @@ fn validate_resume_state_readonly(
                 expected_bindings,
                 requested_capacity,
             )?);
-            validated.require_verified_contexts()?;
-            crate::status::require_intact_job_artifacts(dir, validated.state().view())?;
+            validated.require_intact_session(SessionMutationAction::Resume)?;
             Ok(validated)
         })
     })

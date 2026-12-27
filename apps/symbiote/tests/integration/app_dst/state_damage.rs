@@ -223,20 +223,6 @@ fn is_text_change(whole: &Image, damaged: &Image) -> bool {
     old.is_some() && old == without_text(damaged)
 }
 
-/// Whether the event log does not name an artifact any more that it named before.
-fn forgets_artifact(whole: &Image, damaged: &Image) -> bool {
-    let log = |image: &Image| {
-        let file = image.iter().find(|(path, _)| path.ends_with("event_log.jsonl"));
-        let bytes = file.and_then(|(_, bytes)| bytes.clone()).unwrap_or_default();
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    let (old, new) = (log(whole), log(damaged));
-    let names = whole.keys().filter(|path| kind_of(path) == Some(ARTIFACT));
-    names
-        .filter_map(|path| path.file_name()?.to_str())
-        .any(|name| old.contains(name) && !new.contains(name))
-}
-
 fn copy_of(from: &Path, to: &Path) -> Result<(), String> {
     fs::create_dir(to).map_err(|e| format!("copy state: {e}"))?;
     // A directory comes before what is in it, because the image is sorted by path.
@@ -332,10 +318,7 @@ fn run_app_state_damage_seed(seed: u64) -> Result<Verdict, String> {
     if !reconciled && image_of(&copy)? != copied {
         return Err(format!("{story}: a refused sym reconcile changed something"));
     }
-    // Known flaw: `T-BUG-RECONCILE-ACCEPTS-DAMAGED-ARTIFACTS`. With the fix, this is always false.
-    let artifact_is_lost = status == Ok(StatusDisposition::Corrupt)
-        && (kind == ARTIFACT || damage == Damage::BitFlipped && forgets_artifact(&whole, &before));
-    if reconciled && (bad || must_refuse(kind, damage)) && !artifact_is_lost {
+    if reconciled && (bad || must_refuse(kind, damage)) {
         return Err(format!("{story}: sym reconcile went on"));
     }
 
@@ -456,12 +439,10 @@ fn resume_after_changed_answer() -> Result<(StatusDisposition, Resume), String> 
     Err("no session stopped after the first answer".to_owned())
 }
 
-/// Known flaw: `T-BUG-RECONCILE-ACCEPTS-DAMAGED-ARTIFACTS`. Remove `should_panic` with the fix, and
-/// the exception for artifacts in [`run_app_state_damage_seed`].
+/// `sym reconcile` refuses a session with a damaged job artifact without changing any byte.
 ///
 /// Bound to `spec/features/app.feature` (`@APP-46`).
 #[test]
-#[should_panic(expected = "sym reconcile accepted a corrupt session")]
 fn a_reconcile_refuses_a_session_with_a_damaged_artifact() {
     let result = reconcile_after_damaged_artifact();
     assert!(result.is_ok(), "{result:?}");
