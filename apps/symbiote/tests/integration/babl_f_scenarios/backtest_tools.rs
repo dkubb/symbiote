@@ -1,0 +1,356 @@
+//! `sym babl-f backtest` with tools that end as the real ones do.
+//!
+//! The unit tests answer each command from a list, whatever its arguments are. Here the arguments
+//! count: a wrong option, a missing file or a directory that is not there gives an error.
+
+use core::num::NonZeroU32;
+use core::sync::atomic::AtomicBool;
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use symbiote_adapter_cli::{
+    ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
+    ProcessFailure, ProcessOutput, ProcessRunner,
+};
+use symbiote_babl::{
+    AffectedCrates, BurndownMode, CandidateDetectorKind, CandidateSpec, CausalParents, ClaimStatus,
+    FormatVersion, GitOid, HumanRulingPayload, HumanVerdict, LinkedTags, PreventionLayer,
+    ProposalPayload, RationaleText, RuleId, SignalBody, SignalEvent, SignalEventParams, SignalLog,
+    SignalSource, SignalSummary, WorkStratum,
+};
+use symbiote_babl_runner::backtest::{
+    BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS, execute_babl_f_backtest_with_ports,
+};
+use symbiote_babl_runner::review::SignalLogPath;
+use symbiote_babl_runner::types::OutputFormat;
+use symbiote_babl_runner::watch::{WatchRepoPath, WatchScratchDir};
+use symbiote_event_log::EventId;
+use symbiote_runtime::{ManualClock, ManualTempIdPort, encode_babl_signal_record};
+
+const FIX_OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PARENT_OID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_dir(label: &str) -> PathBuf {
+    let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("sym-bt-tools-{label}-{}-{seq}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    drop(fs::create_dir_all(&dir));
+    dir
+}
+
+fn write_ratified_log(path: &Path, rule_name: &str) -> Result<(), String> {
+    let oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+    let rule_id = RuleId::try_new(rule_name.to_owned()).map_err(|e| e.to_string())?;
+    let prop_id = EventId::try_new(13, 1).map_err(|e| format!("{e:?}"))?;
+    let ruling_id = EventId::try_new(14, 1).map_err(|e| format!("{e:?}"))?;
+
+    let prop_payload = ProposalPayload::try_new(
+        rule_id,
+        PreventionLayer::DeterministicTool,
+        None,
+        SignalSummary::try_new("ban unwrap".to_owned()).map_err(|e| e.to_string())?,
+        RationaleText::try_new("prevent panics".to_owned()).map_err(|e| e.to_string())?,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let prop_ev = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::StaticVerify,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Proposed,
+        commit_oid: oid.clone(),
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Proposal(prop_payload),
+    })
+    .map_err(|e| e.to_string())?;
+    let ruling_ev = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::HumanRuling,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Accepted,
+        commit_oid: oid,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::try_new(vec![prop_id]).map_err(|e| e.to_string())?,
+        body: SignalBody::HumanRuling(HumanRulingPayload {
+            target_event: prop_id,
+            verdict: HumanVerdict::Accepted,
+            rationale: RationaleText::try_new("ratified".to_owned()).map_err(|e| e.to_string())?,
+            trade_off: None,
+            rule_transitions: None,
+        }),
+    })
+    .map_err(|e| e.to_string())?;
+
+    let mut log = SignalLog::with_defaults();
+    let acc_p = log.admit(prop_id, prop_ev).map_err(|e| format!("{e:?}"))?;
+    let acc_r = log.admit(ruling_id, ruling_ev).map_err(|e| format!("{e:?}"))?;
+    let content =
+        format!("{}\n{}\n", encode_babl_signal_record(&acc_p), encode_babl_signal_record(&acc_r));
+    fs::write(path, content).map_err(|e| e.to_string())
+}
+
+fn base_opts(dir: &Path) -> Result<BablFBacktestOptions, String> {
+    Ok(BablFBacktestOptions {
+        fix_commit: GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?,
+        candidate: CandidateSpec::try_new("clippy::unwrap_used".to_owned())
+            .map_err(|e| e.to_string())?,
+        detector_kind: CandidateDetectorKind::ClippyConfig,
+        rule_id: None,
+        repo_path: WatchRepoPath::try_new(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?,
+        scratch_dir: Some(
+            WatchScratchDir::try_new(dir.join("scratch").to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        ),
+        signal_log: Some(
+            SignalLogPath::try_new(dir.join("signals.jsonl").to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        ),
+        timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+        stratum: WorkStratum::L2,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        burndown_mode: BurndownMode::Disabled,
+        plan_file: None,
+        draft_branch: None,
+        autofix_tool: None,
+        format: OutputFormat::Json,
+    })
+}
+
+const RULE: &str = "\
+id: unwrap
+language: rust
+severity: error
+rule:
+  pattern: $X.unwrap()
+";
+
+/// A repository, and tools that end as the real ones do.
+///
+/// `git` keeps the branches and worktrees. `ast-grep` is version 0.45.3: `run` has no `--error` and
+/// ends with 0 when it finds something, and `scan` ends with 1 for an error and with 6 if it can't
+/// read its rule. `dag-chart` knows `--file <plan> add … <id>`. The parent has one call of `unwrap`,
+/// and the fix has none. A command that is not known here gives an error.
+struct Workshop {
+    repo: PathBuf,
+    /// The path, the commit and the branch of each worktree.
+    worktrees: Vec<(PathBuf, String, Option<String>)>,
+    branches: Vec<String>,
+    tasks: Vec<String>,
+    /// Whether an autofix changed something.
+    has_changes: bool,
+    /// How the detector or the autofix ends in place of its real end, for the next runs.
+    ends: VecDeque<ProcessExit>,
+}
+
+impl Workshop {
+    const fn new(repo: PathBuf) -> Self {
+        Self {
+            repo,
+            worktrees: Vec::new(),
+            branches: Vec::new(),
+            tasks: Vec::new(),
+            has_changes: false,
+            ends: VecDeque::new(),
+        }
+    }
+
+    fn end(code: u8, text: &str) -> ProcessOutput {
+        let (out, err) = if code == 0 { (text, "") } else { ("", text) };
+        ProcessOutput::new(ProcessExit::Exited(ExitCode::new(code)), out, err)
+    }
+
+    fn git(&mut self, words: &[&str]) -> ProcessOutput {
+        match *words {
+            ["rev-parse", ..] => Self::end(0, PARENT_OID),
+            ["worktree", "add", "--detach", path, commit] => self.add(path, commit, None),
+            ["worktree", "add", "-b", branch, path, commit] => {
+                let made = self.branch(branch);
+                if made.exit.is_success() { self.add(path, commit, Some(branch)) } else { made }
+            }
+            ["worktree", "remove", "--force", path] => {
+                let path = self.repo.join(path);
+                self.worktrees.retain(|(known, ..)| *known != path);
+                drop(fs::remove_dir_all(path));
+                Self::end(0, "")
+            }
+            ["worktree", "prune"] | ["add", ..] => Self::end(0, ""),
+            ["status", ..] => Self::end(0, if self.has_changes { " M src/lib.rs\n" } else { "" }),
+            ["commit", ..] => {
+                let had_changes = core::mem::take(&mut self.has_changes);
+                Self::end(u8::from(!had_changes), "")
+            }
+            ["branch", "-D" | "-d", branch] => {
+                let is_used = |known: &(_, _, Option<String>)| known.2.as_deref() == Some(branch);
+                if self.worktrees.iter().any(is_used) {
+                    return Self::end(1, "error: cannot delete a branch of a worktree");
+                }
+                self.delete(branch)
+            }
+            ["update-ref", "-d", name, ..] => {
+                self.delete(name.strip_prefix("refs/heads/").unwrap_or(name))
+            }
+            ["branch", branch, _] => self.branch(branch),
+            _ => Self::end(129, "error: this command is not known here"),
+        }
+    }
+
+    fn branch(&mut self, name: &str) -> ProcessOutput {
+        if self.branches.iter().any(|known| known == name) {
+            return Self::end(255, "fatal: a branch with that name already exists");
+        }
+        self.branches.push(name.to_owned());
+        Self::end(0, "")
+    }
+
+    fn delete(&mut self, branch: &str) -> ProcessOutput {
+        self.branches.retain(|known| known != branch);
+        Self::end(0, "")
+    }
+
+    /// As `git -C <repo>` does, take a relative path from the repository.
+    fn add(&mut self, path: &str, commit: &str, branch: Option<&str>) -> ProcessOutput {
+        let path = self.repo.join(path);
+        drop(fs::create_dir_all(&path));
+        self.worktrees.push((path, commit.to_owned(), branch.map(str::to_owned)));
+        Self::end(0, "")
+    }
+
+    fn ast_grep(words: &[&str], dir: &Path, commit: &str) -> ProcessOutput {
+        let after = |name: &str| {
+            let at = words.iter().position(|word| *word == name)?;
+            words.get(at + 1).copied()
+        };
+        let is_scan = match words.first() {
+            Some(&"scan") => true,
+            Some(&"run") if !words.contains(&"--error") => false,
+            _ => return Self::end(2, "error: unexpected argument"),
+        };
+        let looked_for = if !is_scan {
+            after("--pattern").map(str::to_owned)
+        } else if let Some(rule) = after("--rule") {
+            let Ok(rule) = fs::read_to_string(dir.join(rule)) else {
+                return Self::end(6, "Error: Cannot read rule");
+            };
+            Some(rule)
+        } else {
+            after("--inline-rules").map(str::to_owned)
+        };
+        let Some(looked_for) = looked_for else {
+            return Self::end(2, "error: a pattern or a rule is missing");
+        };
+        let finds = looked_for.contains("$X.unwrap()") && commit == PARENT_OID;
+        Self::end(u8::from(finds == is_scan), "Error: 1 error(s) found in code.")
+    }
+
+    fn dag_chart(&mut self, words: &[&str]) -> ProcessOutput {
+        let ["--file", _, "add", rest @ ..] = words else {
+            return Self::end(2, "error: unrecognized subcommand");
+        };
+        let mut rest = rest.iter();
+        let mut ids = Vec::new();
+        while let Some(word) = rest.next() {
+            match *word {
+                "--title" | "--description" => {
+                    let _ = rest.next();
+                }
+                word if word.starts_with('-') => {
+                    return Self::end(2, "error: unexpected argument");
+                }
+                id => ids.push(id.to_owned()),
+            }
+        }
+        let is_one = ids.len() == 1;
+        self.tasks.append(&mut ids);
+        Self::end(if is_one { 0 } else { 2 }, "")
+    }
+}
+
+impl ProcessRunner for Workshop {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let words: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        Ok(match (spec.program.as_str(), words.as_slice()) {
+            ("git", ["-C", _, rest @ ..]) => self.git(rest),
+            ("dag-chart", words) => self.dag_chart(words),
+            _ => Self::end(127, "error: this program is not known here"),
+        })
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        _: &ChildEnvPolicy,
+        _: Option<CliTimeoutSecs>,
+        _: Option<u64>,
+        _: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        let dir = spec.working_dir.as_ref().map(|dir| PathBuf::from(dir.as_str()));
+        let dir = dir.unwrap_or_default();
+        // It starts only in a worktree that git made.
+        let place = |path: &Path| fs::canonicalize(path).ok();
+        let found = self.worktrees.iter().find(|(path, ..)| place(path) == place(&dir));
+        let Some((_, commit, _)) = found.filter(|_| dir.is_dir()) else {
+            return Err(ProcessFailure::Terminal(ProcessError::NoScriptedResponse));
+        };
+        let words: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        let is_autofix = words.iter().any(|word| ["--fix", "--update-all"].contains(word));
+        if let Some(exit) = self.ends.pop_front() {
+            return Ok(Some(ProcessOutput::new(exit, "", "error: made to fail")));
+        }
+        let told = match spec.program.as_str() {
+            "ast-grep" if !is_autofix => Self::ast_grep(&words, &dir, commit),
+            _ => Self::end(0, ""),
+        };
+        self.has_changes |= is_autofix;
+        Ok(Some(told))
+    }
+}
+
+/// Backtest `candidate` with `ast-grep`, with a log in which the rule `rule:unwrap` is accepted.
+fn workshop_opts(dir: &Path, candidate: &str) -> Result<BablFBacktestOptions, String> {
+    write_ratified_log(&dir.join("signals.jsonl"), "rule:unwrap")?;
+    let mut opts = base_opts(dir)?;
+    opts.rule_id = Some(RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?);
+    opts.candidate = CandidateSpec::try_new(candidate.to_owned()).map_err(|e| e.to_string())?;
+    opts.detector_kind = CandidateDetectorKind::AstGrepRule;
+    Ok(opts)
+}
+
+/// Known flaw: `T-BUG-BACKTEST-BROKEN-DETECTOR-IS-CATCH`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a detector did not run, and the backtest has a result")]
+fn detector_that_does_not_run_gives_no_result() {
+    let dir = fresh_dir("no-run");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    fs::write(dir.join("rule.yml"), RULE).expect("a rule");
+    let opts = workshop_opts(&dir, "rule.yml").expect("options");
+    let log = fs::read(dir.join("signals.jsonl")).expect("a log");
+    let (fine, finding) = (ProcessExit::SUCCESS, ProcessExit::Exited(ExitCode::new(1)));
+    let mut refused = Vec::new();
+    // The machine kills the detector, or it has an error of its own: on the parent, or on the fix.
+    for broken in [ProcessExit::Signaled, ProcessExit::Exited(ExitCode::new(6))] {
+        for ends in [[broken, fine], [finding, broken]] {
+            let mut tools = Workshop::new(dir.clone());
+            tools.ends.extend(ends);
+            let clock = ManualClock::new();
+            let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids);
+            let is_run = tools.ends.len() < ends.len();
+            refused.push(is_run && told.is_err());
+        }
+    }
+    let is_same = fs::read(dir.join("signals.jsonl")).is_ok_and(|now| now == log);
+    drop(fs::remove_dir_all(&dir));
+    assert!(
+        refused == [true; 4] && is_same,
+        "a detector did not run, and the backtest has a result: {refused:?}"
+    );
+}

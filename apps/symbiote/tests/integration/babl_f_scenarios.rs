@@ -34,6 +34,9 @@ use symbiote_runtime::{
     ManualClock, ManualDrainWait, ManualTempIdPort, SystemClock, encode_babl_signal_record,
 };
 
+#[path = "babl_f_scenarios/backtest_tools.rs"]
+mod backtest_tools;
+
 static SCENARIO_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn fresh_scenario_dir(label: &str) -> PathBuf {
