@@ -1631,6 +1631,56 @@ mod inspect_session_status {
     }
 
     #[test]
+    fn verify_leaf_artifact_accepts_labeled_sha256_and_fnv1a128_digests() {
+        use symbiote_kernel::{ArtifactDigest, DigestAlgorithm};
+        use symbiote_runtime::{ArtifactLookup, ArtifactStatus};
+
+        struct FixedStore(ArtifactDigest, Vec<u8>);
+        impl symbiote_runtime::ArtifactStore for FixedStore {
+            fn put(
+                &mut self,
+                _bytes: &[u8],
+            ) -> Result<ArtifactDigest, symbiote_runtime::ArtifactStoreError> {
+                Ok(self.0.clone())
+            }
+            fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {
+                if digest == &self.0 {
+                    ArtifactLookup::Available(self.1.clone())
+                } else {
+                    ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
+                }
+            }
+        }
+
+        let checked = (|| -> Option<()> {
+            let mut store = symbiote_runtime::InMemoryArtifactStore::new();
+            let payload = b"labeled-leaf-instruction-bytes";
+            for alg in [DigestAlgorithm::Sha256, DigestAlgorithm::Fnv1a128] {
+                let digest = store.put_with_algorithm(alg, payload).ok()?;
+                assert!(digest.is_labeled());
+                assert_eq!(super::super::verify_leaf_artifact(&store, &digest), None);
+
+                let bad_digest = ArtifactDigest::from_bytes_with_algorithm(alg, b"other").ok()?;
+                let mut mismatch = symbiote_runtime::InMemoryArtifactStore::new();
+                drop(mismatch.put_with_algorithm(alg, payload).ok()?);
+                assert_eq!(
+                    super::super::verify_leaf_artifact(&mismatch, &bad_digest),
+                    Some(ArtifactStatus::DurablyMissing)
+                );
+            }
+            let sha =
+                ArtifactDigest::from_bytes_with_algorithm(DigestAlgorithm::Sha256, payload).ok()?;
+            let tampered = FixedStore(sha.clone(), b"tampered-bytes".to_vec());
+            assert_eq!(
+                super::super::verify_leaf_artifact(&tampered, &sha),
+                Some(ArtifactStatus::Invalid)
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn fails_closed_when_artifacts_dir_is_regular_file_or_unreadable() {
         let checked = (|| -> Option<()> {
             let tmp = TempStatusDir::new("artifacts-dir-health").ok()?;

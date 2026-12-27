@@ -462,7 +462,7 @@ fn decode_worktree_commit_span_bytes(
     digest: &ArtifactDigest,
     bytes: &[u8],
 ) -> Result<WorktreeCommitSpan, String> {
-    if ArtifactDigest::from_bytes(bytes).ok().as_ref() != Some(digest) {
+    if !digest.verify_bytes(bytes) {
         return Err(format!("worktree commit artifact {digest} digest mismatch"));
     }
     if bytes.len() > MAX_PROVENANCE_ARTIFACT_BYTES {
@@ -546,7 +546,7 @@ fn decode_reconcile_rationale_bytes(
     digest: &ArtifactDigest,
     bytes: &[u8],
 ) -> Result<ReconcileEvidence, String> {
-    if ArtifactDigest::from_bytes(bytes).ok().as_ref() != Some(digest) {
+    if !digest.verify_bytes(bytes) {
         return Err(format!("reconciliation rationale artifact {digest} digest mismatch"));
     }
     if bytes.len() > MAX_PROVENANCE_ARTIFACT_BYTES {

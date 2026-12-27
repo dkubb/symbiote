@@ -748,7 +748,7 @@ fn verify_leaf_artifact<A: ArtifactStore>(
 ) -> Option<ArtifactStatus> {
     match artifacts.get(digest) {
         ArtifactLookup::Available(bytes) => {
-            if ArtifactDigest::from_bytes(&bytes).ok().as_ref() == Some(digest) {
+            if digest.verify_bytes(&bytes) {
                 None
             } else {
                 Some(ArtifactStatus::Invalid)

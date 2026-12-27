@@ -893,6 +893,28 @@ mod complete_status_surface {
                         prop_assert!(is_res);
                     }
                 }
+                // Labeled sha256: and fnv1a128: leaf digests verify cleanly when intact and fail when tampered.
+                for alg in [
+                    symbiote_kernel::DigestAlgorithm::Sha256,
+                    symbiote_kernel::DigestAlgorithm::Fnv1a128,
+                ] {
+                    if let Ok(labeled_d) = ArtifactDigest::from_bytes_with_algorithm(alg, b"labeled-leaf") {
+                        let mut s_labeled = StatusPropStore::new();
+                        drop(s_labeled.entries.insert(
+                            labeled_d.clone(),
+                            ArtifactLookup::Available(b"labeled-leaf".to_vec()),
+                        ));
+                        prop_assert_eq!(super::super::verify_leaf_artifact(&s_labeled, &labeled_d), None);
+                        drop(s_labeled.entries.insert(
+                            labeled_d.clone(),
+                            ArtifactLookup::Available(b"tampered-labeled-leaf".to_vec()),
+                        ));
+                        prop_assert_eq!(
+                            super::super::verify_leaf_artifact(&s_labeled, &labeled_d),
+                            Some(ArtifactStatus::Invalid)
+                        );
+                    }
+                }
 
                 let mut s_prop = StatusPropStore::new();
                 let res_unavail = resolve_job_producer(Some(&s_prop), Some(&d));
