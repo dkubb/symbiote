@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use crate::artifact_damage::run_artifact_damage_chaos;
+use crate::cgroup_leaf::run_cgroup_leaf_chaos;
 use crate::extra_args::run_extra_args_chaos;
 use crate::log_creation::run_log_creation_chaos;
 use crate::noisy_reports::run_noisy_report_chaos;
@@ -132,6 +133,7 @@ seed_tracks! {
     producer_descriptor => |seed, _| check(run_producer_descriptor_chaos(seed));
     atlas_routing_contract => |seed, _| check(crate::atlas_contracts::check_routing_seed(seed));
     atlas_worlds => |seed, _| check(crate::atlas_contracts::check_world_seed(seed));
+    cgroup_leaf => |seed, _| check(run_cgroup_leaf_chaos(seed));
     cli_stop_contract => |seed, _| check(crate::cli_stop_contract::check_seed(seed));
     durable_worlds => |seed, _| check(crate::durable_world::check_seed(seed));
     extra_args => |seed, _| check(run_extra_args_chaos(seed));

@@ -10,6 +10,9 @@ mod artifact_damage;
 #[path = "sim_scenarios/atlas_contracts.rs"]
 mod atlas_contracts;
 #[cfg(feature = "adapters")]
+#[path = "sim_scenarios/cgroup_leaf.rs"]
+mod cgroup_leaf;
+#[cfg(feature = "adapters")]
 #[path = "sim_scenarios/cli_stop_contract.rs"]
 mod cli_stop_contract;
 #[cfg(feature = "file-store")]

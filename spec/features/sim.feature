@@ -406,3 +406,15 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And each other run gets the time left to its deadline, or the configured timeout if that is shorter
       And a Job without a confirmed stop stays owned and unreported while the Jobs behind it run
       And it ends once after the stop is confirmed, with the reason of its failed run
+
+  Rule: The stop of a run in a leaf cgroup is confirmed only when the leaf is empty and removed
+
+    @SIM-41 @DST
+    Scenario: Leaf cgroups with slow deaths and filesystem faults never give an early or a wrong claim
+      Given leaf cgroups whose killed members take time to die, on a filesystem with a limited number of faults
+      When a leaf is attached, killed, probed, cleaned, removed from outside and dropped in any order, or holds the child of a process runner
+      Then a probe says what the leaf holds, or fails
+      And a leaf counts as cleaned up only if its directory is gone, and a refused cleanup changes nothing
+      And an output or a confirmed stop comes only after the last member died and the leaf was removed
+      And full containment is claimed only for a child that started inside its leaf
+      And the stop of each run is confirmed in the end
