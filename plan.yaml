@@ -2673,5 +2673,36 @@ tasks:
     Update the step of @APP-43 that says that run-plan --resume refuses only if you
     change it, and keep @APP-47. Pass cargo xtask ci, cargo xtask verus, cargo xtask
     coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  git_branch: dkubb/fix/unstarted-session-dead-end
+  git_base_revision: 846c6d8684b62fa28cf27556b037740e37b58f2e
+  git_head_revision: aa013c41c253edad4bb33f85e33673df31854865
+  evidence: 'Modeled fresh-start state-directory classification with Verus-verified
+    closed types in apps/symbiote/src/plan_runner/fresh_state.rs (EventLogFreshState,
+    ContextLogFreshState, PlanBindingsFreshState, ArtifactsDirFreshState, SymbioteTempFileKind,
+    FreshStateDirObservation, FreshStartDecision, is_unstarted_without_event_log_verified,
+    classify_fresh_start_verified, plus proof lemmas for the @APP-43 missing-event-log
+    damage boundary, non-empty artifacts/unrecognized entry refusal, torn-first-line
+    admissibility parity with an empty event log, and preconditions for replacing
+    validated plan_bindings.json), raising symbiote Verus obligation floor 582 ->
+    610 (all 16 verified packages PASS, 0 errors, 0 escapes, 0 auto-triggers). Re-decided
+    fresh startup under the exclusive writer locks in validate_fresh_state_under_guard,
+    reusing zero-event event_log.jsonl (truncating torn first line under lock), contexts.jsonl,
+    and empty real artifacts directories, atomically replacing only inode-verified
+    leftover plan_bindings.json via PlanBindingsPublishMode::ReplaceVerified, and
+    removing only identity-verified symbiote temp files (log temp files before log
+    materialization, bindings temp files before bindings publication) while refusing
+    non-empty artifacts, symlinks, corrupt leftovers, and @APP-43 damage without
+    mutating disk. Removed #[should_panic] from long_history::a_session_that_never_started_can_be_started
+    and removed the World::recover state-directory deletion workaround (app_long_history
+    1000/1000 seeds PASS). Updated @APP-43 in spec/features/app.feature and docs/verification.md.
+    Verified fmt-check, lint, test (workspace + doctests + 567 xtask tests), 100.00%
+    independent 4-axis --fixed and --property coverage across workspace (63722/63722
+    regions, 8406/8406 functions, 66195/66195 lines, 6824/6824 branches) and xtask
+    (21158/21158 regions, 1731/1731 functions, 19348/19348 lines, 4860/4860 branches),
+    isolated rti --function PASS (4/4 new public functions in plan_runner/fresh_state.rs:
+    unit=true, property=true, combined=true, 0 survivors), verify, docs, doc-build,
+    deny, commit-msg, dag-chart validate, and independent read-only sibling sweep
+    across apps/symbiote/src/ and crates/symbiote-runtime/src/file_store/ (3 direct
+    same-scope siblings fixed; 5 adjacent out-of-scope candidates reported for triage).'
