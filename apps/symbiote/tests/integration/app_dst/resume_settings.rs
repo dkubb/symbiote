@@ -179,6 +179,17 @@ impl Session {
         resume: bool,
         crash_after: usize,
     ) -> Result<Option<Result<PlanExecutionOutput, AppError>>, String> {
+        self.run_with(settings, resume, crash_after, &mut |_| {})
+    }
+
+    /// Like [`Self::run`], and show each progress line to `see`.
+    pub(super) fn run_with(
+        &mut self,
+        settings: &Settings,
+        resume: bool,
+        crash_after: usize,
+        see: &mut dyn FnMut(&str),
+    ) -> Result<Option<Result<PlanExecutionOutput, AppError>>, String> {
         let plan = self.plan_path.to_str().ok_or("non-utf8 plan")?;
         let state = self.state_dir.to_str().ok_or("non-utf8 state")?;
         let mut args = vec!["run-plan", plan, "--state-dir", state];
@@ -205,6 +216,7 @@ impl Session {
                 &ports.interrupt,
                 |line| {
                     trace.push(line.to_owned());
+                    see(line);
                     if trace.len() >= last {
                         simulate_crash();
                     }

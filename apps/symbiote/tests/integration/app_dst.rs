@@ -44,6 +44,9 @@ use symbiote_sim::{
     simulate_crash,
 };
 
+#[cfg(unix)]
+#[path = "app_dst/long_history.rs"]
+mod long_history;
 #[path = "app_dst/resume_settings.rs"]
 mod resume_settings;
 #[path = "app_dst/state_damage.rs"]
@@ -2075,6 +2078,16 @@ mod seed_window {
     #[test]
     fn app_state_damage() {
         let result = run_track("app_state_damage", |seed, _| state_damage::check_seed(seed));
+        assert_eq!(result.map_err(report), Ok(()));
+    }
+
+    /// Seed-window track of one session through many process crashes and power losses.
+    ///
+    /// Bound to `spec/features/app.feature` (`@APP-44`, `@APP-47`).
+    #[cfg(unix)]
+    #[test]
+    fn app_long_history() {
+        let result = run_track("app_long_history", |seed, _| super::long_history::check_seed(seed));
         assert_eq!(result.map_err(report), Ok(()));
     }
 

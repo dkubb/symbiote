@@ -55,6 +55,7 @@ pub(crate) const SEED_WINDOW_TRACKS_FILTER: &str = "test(/^seed_window::[^:]+$/)
 /// A run must have a receipt from each, so a track that is added or removed on one side only fails the run.
 pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "app_crash_and_resume",
+    "app_long_history",
     "app_power_loss",
     "app_resume_settings",
     "app_state_damage",

@@ -468,3 +468,15 @@ Feature: Symbiote composition root and CLI/session policy binary
       And a refused command changes no byte in the state directory and starts no worker
       And each change of an artifact is noticed because its name is its digest
       And a Session that completes after the damage has the exact Context of its plan
+
+  Rule: A session outlives any number of process crashes and power losses on one disk
+
+    @APP-47
+    Scenario: A Session that loses its process or its power again and again keeps what it printed and ends with the result of its plan
+      Given a run-plan Session that goes through up to eight runs that end in a process crash or a power loss, with power losses also during sym reconcile, and each run goes on with the disk that is left
+      When sym status, sym reconcile and run-plan --resume work on that disk after each fault
+      Then each event that was printed before any of the faults is in the event log
+      And sym status reports completed only if each PlanTask succeeded, and idle only if a PlanTask failed
+      And no PlanTask that ended according to the event log starts again
+      And a Session that sym status reports as not_started can be started
+      And once the faults stop, the Session ends within three runs with the Context of its plan, or halts because a PlanTask of the plan failed
