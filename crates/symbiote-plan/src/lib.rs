@@ -27,9 +27,9 @@ pub use crate::domain::{
     FIRST_GATE_PASS_CAPABILITY_ID, FIRST_TASK_CAPABILITY_ID, GATE_FAIL_GUARD, GATE_PASS_GUARD,
     LAST_GATE_CAPABILITY_ID, LAST_GATE_PASS_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
     MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, MAX_TASK_TRIES, MaxTaskTries,
-    PlanFilter, PlanStepKind, PlanTask, PlanYaml, TaskAssignee, TaskAttempt, TaskAttemptError,
-    TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskTryNumber, TaskWorktreePath,
-    WORK_DONE_GUARD,
+    PlanFilter, PlanStepKind, PlanTask, PlanYaml, SafeUnicodeLineError, TaskAssignee, TaskAttempt,
+    TaskAttemptError, TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskTryNumber,
+    TaskWorktreePath, WORK_DONE_GUARD,
 };
 pub use crate::graph::{TaskGraph, TaskGraphError};
 #[cfg(any(test, feature = "proptest"))]
@@ -43,5 +43,6 @@ pub use crate::proofs::{
     PLAN_LAST_GATE_CAP, PLAN_LAST_GATE_PASS_CAP, PLAN_LAST_TASK_CAP, PLAN_MAX_TASK_TRIES,
     PLAN_TRANSITION_LIFECYCLE_TICKS, PLAN_WORK_DONE_GUARD_RAW, WorkOutcomeDecision,
     classify_dependency_ports, classify_gate_transition_outcome, classify_work_transition_outcome,
-    gate_capability_raw, gate_pass_capability_raw, is_topologically_ordered, task_capability_raw,
+    gate_capability_raw, gate_pass_capability_raw, is_safe_unicode_line,
+    is_safe_unicode_line_bytes, is_topologically_ordered, task_capability_raw,
 };

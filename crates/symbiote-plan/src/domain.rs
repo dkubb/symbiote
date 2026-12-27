@@ -1,8 +1,13 @@
 //! Bounded `verin` domain types, closed sets, and `PlanTask` records for `symbiote-plan`.
 
+use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::{self, Display};
 use core::num::NonZeroU8;
+use core::str::FromStr;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 use symbiote_kernel::CapabilityId;
 use symbiote_petri::GuardTag;
@@ -132,30 +137,525 @@ pub struct PlanYaml(String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskId(String);
 
-/// Normalized, bounded single-line title for a `PlanTask` (`1..=256` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=256), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TaskTitle(String);
+verin::verus! {
+    /// Error returned when a bounded single-line plan text value violates byte
+    /// length or safe single-line Unicode invariants.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum SafeUnicodeLineError {
+        /// Trimmed UTF-8 byte length fell outside `1..=max`.
+        ByteLen {
+            /// Actual trimmed UTF-8 byte length.
+            actual: usize,
+            /// Maximum permitted UTF-8 byte length.
+            max: usize,
+        },
+        /// Trimmed text contained a Unicode control character, line or paragraph
+        /// separator, or `Bidi_Control` formatting character.
+        UnsafeCharacter,
+    }
+
+    /// Private Verus-verified carrier enforcing `1 <= self@.len() <= MAX_BYTES`
+    /// and `crate::proofs::spec_bytes_safe_unicode_line`.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct SafeUnicodeLineText<const MAX_BYTES: usize> {
+        raw: String,
+    }
+
+    impl<const MAX_BYTES: usize> Clone for SafeUnicodeLineText<MAX_BYTES> {
+        #[inline]
+        fn clone(&self) -> (out: Self)
+            ensures
+                out@ == self@,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            Self { raw: self.raw.as_str().to_owned() }
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl<const MAX_BYTES: usize> vstd::prelude::View for SafeUnicodeLineText<MAX_BYTES> {
+        type V = vstd::prelude::Seq<u8>;
+
+        closed spec fn view(&self) -> vstd::prelude::Seq<u8> {
+            vstd::utf8::encode_utf8(self.raw@)
+        }
+    }
+
+    impl<const MAX_BYTES: usize> SafeUnicodeLineText<MAX_BYTES> {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            1 <= vstd::utf8::encode_utf8(self.raw@).len()
+                && vstd::utf8::encode_utf8(self.raw@).len() <= MAX_BYTES
+                && crate::proofs::spec_bytes_safe_unicode_line(vstd::utf8::encode_utf8(self.raw@))
+        }
+
+        pub(crate) closed spec fn spec_chars(&self) -> vstd::prelude::Seq<char> {
+            self.raw@
+        }
+
+        fn try_from_trimmed(raw: String) -> (out: Result<Self, SafeUnicodeLineError>)
+            ensures
+                match out {
+                    Ok(valid) => {
+                        1 <= vstd::utf8::encode_utf8(raw@).len()
+                            && vstd::utf8::encode_utf8(raw@).len() <= MAX_BYTES
+                            && crate::proofs::spec_chars_safe_unicode_line(raw@)
+                            && valid@ == vstd::utf8::encode_utf8(raw@)
+                            && valid.spec_chars() == raw@
+                    }
+                    Err(SafeUnicodeLineError::ByteLen { actual, max }) => {
+                        actual == vstd::utf8::encode_utf8(raw@).len()
+                            && max == MAX_BYTES
+                            && (actual == 0 || actual > MAX_BYTES)
+                    }
+                    Err(SafeUnicodeLineError::UnsafeCharacter) => {
+                        1 <= vstd::utf8::encode_utf8(raw@).len()
+                            && vstd::utf8::encode_utf8(raw@).len() <= MAX_BYTES
+                            && !crate::proofs::spec_chars_safe_unicode_line(raw@)
+                    }
+                },
+        {
+            #[expect(
+                clippy::redundant_as_str,
+                reason = "Verus vstd specifies str::as_bytes rather than String::as_bytes"
+            )]
+            let bytes = raw.as_str().as_bytes();
+            let len = bytes.len();
+            if len == 0 || len > MAX_BYTES {
+                return Err(SafeUnicodeLineError::ByteLen { actual: len, max: MAX_BYTES });
+            }
+            proof {
+                vstd::utf8::encode_utf8_valid_utf8(raw@);
+                vstd::utf8::encode_utf8_decode_utf8(raw@);
+            }
+            if !crate::proofs::is_safe_unicode_line_bytes(bytes) {
+                return Err(SafeUnicodeLineError::UnsafeCharacter);
+            }
+            Ok(Self { raw })
+        }
+
+        #[inline]
+        fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                out@ == self.spec_chars(),
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= MAX_BYTES,
+                crate::proofs::spec_chars_safe_unicode_line(out@),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+                vstd::utf8::encode_utf8_valid_utf8(self.raw@);
+                vstd::utf8::encode_utf8_decode_utf8(self.raw@);
+            }
+            self.raw.as_str()
+        }
+    }
+
+    /// Normalized, bounded single-line title for a `PlanTask` (`1..=256` safe single-line UTF-8 bytes).
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct TaskTitle(SafeUnicodeLineText<256>);
+
+    /// Normalized, bounded Git branch name attached to a `PlanTask` (`1..=256` safe single-line UTF-8 bytes).
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct TaskBranch(SafeUnicodeLineText<256>);
+
+    /// Normalized, bounded Git worktree path attached to a `PlanTask` (`1..=1024` safe single-line UTF-8 bytes).
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct TaskWorktreePath(SafeUnicodeLineText<1024>);
+
+    /// Normalized, bounded assignee label attached to a `PlanTask` (`1..=256` safe single-line UTF-8 bytes).
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct TaskAssignee(SafeUnicodeLineText<256>);
+}
+
+impl Display for SafeUnicodeLineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::ByteLen { actual, max } => {
+                write!(f, "value byte length {actual} is outside 1..={max}")
+            }
+            Self::UnsafeCharacter => f.write_str(
+                "value must be a single line without Unicode control characters (U+0000..=U+001F, U+007F..=U+009F), line separators (U+0085, U+2028, U+2029), or bidirectional controls (U+061C, U+200E, U+200F, U+202A..=U+202E, U+2066..=U+2069)",
+            ),
+        }
+    }
+}
+
+impl core::error::Error for SafeUnicodeLineError {}
+
+verin::verus! {
+    #[cfg(verus_keep_ghost)]
+    impl vstd::prelude::View for TaskTitle {
+        type V = vstd::prelude::Seq<u8>;
+
+        closed spec fn view(&self) -> vstd::prelude::Seq<u8> {
+            self.0@
+        }
+    }
+
+    impl TaskTitle {
+        /// Ghost character sequence underlying this validated [`TaskTitle`].
+        pub closed spec fn spec_chars(&self) -> vstd::prelude::Seq<char> {
+            self.0.spec_chars()
+        }
+
+        /// Borrow the validated single-line UTF-8 string slice.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                out@ == self.spec_chars(),
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 256,
+                crate::proofs::spec_chars_safe_unicode_line(out@),
+        {
+            self.0.as_str()
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl vstd::prelude::View for TaskBranch {
+        type V = vstd::prelude::Seq<u8>;
+
+        closed spec fn view(&self) -> vstd::prelude::Seq<u8> {
+            self.0@
+        }
+    }
+
+    impl TaskBranch {
+        /// Ghost character sequence underlying this validated [`TaskBranch`].
+        pub closed spec fn spec_chars(&self) -> vstd::prelude::Seq<char> {
+            self.0.spec_chars()
+        }
+
+        /// Borrow the validated single-line UTF-8 string slice.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                out@ == self.spec_chars(),
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 256,
+                crate::proofs::spec_chars_safe_unicode_line(out@),
+        {
+            self.0.as_str()
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl vstd::prelude::View for TaskWorktreePath {
+        type V = vstd::prelude::Seq<u8>;
+
+        closed spec fn view(&self) -> vstd::prelude::Seq<u8> {
+            self.0@
+        }
+    }
+
+    impl TaskWorktreePath {
+        /// Ghost character sequence underlying this validated [`TaskWorktreePath`].
+        pub closed spec fn spec_chars(&self) -> vstd::prelude::Seq<char> {
+            self.0.spec_chars()
+        }
+
+        /// Borrow the validated single-line UTF-8 string slice.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                out@ == self.spec_chars(),
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 1024,
+                crate::proofs::spec_chars_safe_unicode_line(out@),
+        {
+            self.0.as_str()
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl vstd::prelude::View for TaskAssignee {
+        type V = vstd::prelude::Seq<u8>;
+
+        closed spec fn view(&self) -> vstd::prelude::Seq<u8> {
+            self.0@
+        }
+    }
+
+    impl TaskAssignee {
+        /// Ghost character sequence underlying this validated [`TaskAssignee`].
+        pub closed spec fn spec_chars(&self) -> vstd::prelude::Seq<char> {
+            self.0.spec_chars()
+        }
+
+        /// Borrow the validated single-line UTF-8 string slice.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                out@ == self.spec_chars(),
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 256,
+                crate::proofs::spec_chars_safe_unicode_line(out@),
+        {
+            self.0.as_str()
+        }
+    }
+}
+
+impl TaskTitle {
+    /// Trim leading and trailing ASCII whitespace and validate byte bounds
+    /// (`1..=256`) and safe single-line Unicode invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SafeUnicodeLineError`] when the trimmed value is empty,
+    /// exceeds 256 UTF-8 bytes, or contains a disallowed control, line
+    /// separator, or bidirectional formatting character.
+    #[inline]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "matches verin::domain try_new(String) constructor API"
+    )]
+    pub fn try_new(raw: String) -> Result<Self, SafeUnicodeLineError> {
+        SafeUnicodeLineText::<256>::try_from_trimmed(raw.trim_ascii().to_owned()).map(Self)
+    }
+}
+
+impl AsRef<str> for TaskTitle {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Display for TaskTitle {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TaskTitle {
+    type Err = SafeUnicodeLineError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s.to_owned())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for TaskTitle {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for TaskTitle {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = verin::serde_caps::deserialize_capped_string(
+            deserializer,
+            verin::serde_caps::StrCap::Bytes(256).with_normalization_slack(),
+        )?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl TaskBranch {
+    /// Trim leading and trailing ASCII whitespace and validate byte bounds
+    /// (`1..=256`) and safe single-line Unicode invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SafeUnicodeLineError`] when the trimmed value is empty,
+    /// exceeds 256 UTF-8 bytes, or contains a disallowed control, line
+    /// separator, or bidirectional formatting character.
+    #[inline]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "matches verin::domain try_new(String) constructor API"
+    )]
+    pub fn try_new(raw: String) -> Result<Self, SafeUnicodeLineError> {
+        SafeUnicodeLineText::<256>::try_from_trimmed(raw.trim_ascii().to_owned()).map(Self)
+    }
+}
+
+impl AsRef<str> for TaskBranch {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Display for TaskBranch {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TaskBranch {
+    type Err = SafeUnicodeLineError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s.to_owned())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for TaskBranch {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for TaskBranch {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = verin::serde_caps::deserialize_capped_string(
+            deserializer,
+            verin::serde_caps::StrCap::Bytes(256).with_normalization_slack(),
+        )?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl TaskWorktreePath {
+    /// Trim leading and trailing ASCII whitespace and validate byte bounds
+    /// (`1..=1024`) and safe single-line Unicode invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SafeUnicodeLineError`] when the trimmed value is empty,
+    /// exceeds 1024 UTF-8 bytes, or contains a disallowed control, line
+    /// separator, or bidirectional formatting character.
+    #[inline]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "matches verin::domain try_new(String) constructor API"
+    )]
+    pub fn try_new(raw: String) -> Result<Self, SafeUnicodeLineError> {
+        SafeUnicodeLineText::<1024>::try_from_trimmed(raw.trim_ascii().to_owned()).map(Self)
+    }
+}
+
+impl AsRef<str> for TaskWorktreePath {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Display for TaskWorktreePath {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TaskWorktreePath {
+    type Err = SafeUnicodeLineError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s.to_owned())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for TaskWorktreePath {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for TaskWorktreePath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = verin::serde_caps::deserialize_capped_string(
+            deserializer,
+            verin::serde_caps::StrCap::Bytes(1024).with_normalization_slack(),
+        )?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl TaskAssignee {
+    /// Trim leading and trailing ASCII whitespace and validate byte bounds
+    /// (`1..=256`) and safe single-line Unicode invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SafeUnicodeLineError`] when the trimmed value is empty,
+    /// exceeds 256 UTF-8 bytes, or contains a disallowed control, line
+    /// separator, or bidirectional formatting character.
+    #[inline]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "matches verin::domain try_new(String) constructor API"
+    )]
+    pub fn try_new(raw: String) -> Result<Self, SafeUnicodeLineError> {
+        SafeUnicodeLineText::<256>::try_from_trimmed(raw.trim_ascii().to_owned()).map(Self)
+    }
+}
+
+impl AsRef<str> for TaskAssignee {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Display for TaskAssignee {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TaskAssignee {
+    type Err = SafeUnicodeLineError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s.to_owned())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for TaskAssignee {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for TaskAssignee {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = verin::serde_caps::deserialize_capped_string(
+            deserializer,
+            verin::serde_caps::StrCap::Bytes(256).with_normalization_slack(),
+        )?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 /// Normalized, bounded description text for a `PlanTask` (`1..=16_384` UTF-8 bytes).
 #[verin::domain(normalize(trim_ascii), bytes(1..=16_384))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskDescription(String);
-
-/// Normalized, bounded Git branch name attached to a `PlanTask` (`1..=256` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=256), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TaskBranch(String);
-
-/// Normalized, bounded Git worktree path attached to a `PlanTask` (`1..=1024` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=1024), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TaskWorktreePath(String);
-
-/// Normalized, bounded assignee label attached to a `PlanTask` (`1..=256` printable bytes).
-#[verin::domain(normalize(trim_ascii), bytes(1..=256), printable_line)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TaskAssignee(String);
 
 /// Closed lifecycle classification of a `PlanTask` in a `dag-chart` plan.
 #[verin::closed_set]

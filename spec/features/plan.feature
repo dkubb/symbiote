@@ -4,11 +4,11 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
 
     @PLAN-01
     Scenario: Plan domain wrappers and closed sets enforce bounds and wire values
-      Given bounded PlanYaml (1..=1_048_576 untrimmed UTF-8 bytes), TaskId (1..=128 trimmed ASCII letters, digits, "-", "_", ".", "/"), TaskTitle, TaskBranch, and TaskAssignee (1..=256 trimmed printable single-line bytes), TaskWorktreePath (1..=1024 trimmed printable single-line bytes), TaskDescription (1..=16_384 trimmed UTF-8 bytes permitting escaped control characters), MaxTaskTries (1..=8, default 3), and TaskAttempt (map-only JSON)
+      Given bounded PlanYaml (1..=1_048_576 untrimmed UTF-8 bytes), TaskId (1..=128 trimmed ASCII letters, digits, "-", "_", ".", "/"), TaskTitle, TaskBranch, and TaskAssignee (1..=256 trimmed single-line UTF-8 bytes accepting Unicode letters of every language while rejecting Unicode control characters U+0000..=U+001F and U+007F..=U+009F including U+0085, line and paragraph separators U+2028 and U+2029, and bidirectional controls U+061C, U+200E, U+200F, U+202A..=U+202E, and U+2066..=U+2069), TaskWorktreePath (1..=1024 trimmed single-line UTF-8 bytes enforcing the same single-line Unicode exclusions), TaskDescription (1..=16_384 trimmed UTF-8 bytes permitting escaped control characters), MaxTaskTries (1..=8, default 3), and TaskAttempt (map-only JSON)
       And closed sets TaskStatus (pending, active, completed, error), PlanFilter (all, runnable, pending_only), and PlanStepKind (plan_fork, task, gate, gate_pass, plan_join)
       When domain construction, JSON decoding, and closed-set parsing run
       Then valid inputs normalize and succeed within byte and alphabet bounds
-      And empty, oversized, disallowed, or positional-array TaskAttempt inputs fail closed
+      And empty, oversized, control-character, line-separator, bidirectional-control, disallowed, or positional-array TaskAttempt inputs fail closed
       And every closed-set variant round-trips across wire strings and indices
 
   Rule: TaskGraph enforces strict acyclic task invariants and subgraph filtering

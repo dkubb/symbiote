@@ -1209,20 +1209,80 @@ fn task_fields_that_dag_chart_writes_are_accepted() {
     assert!(refused.is_empty(), "a field that dag-chart writes stops the plan: {refused:?}");
 }
 
-/// Known flaw: `T-BUG-PLAN-REFUSES-NON-ASCII-TITLE`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/plan.feature` (`@PLAN-01`, `T-BUG-PLAN-REFUSES-NON-ASCII-TITLE`).
 #[test]
-#[should_panic(expected = "a letter that is not ASCII stops the plan")]
-fn text_fields_accept_letters_of_every_language() {
+fn text_fields_accept_letters_of_every_language() -> TestResult {
     let task = "tasks:\n- id: T-A\n  title: Do it\n  status: pending\n  description: Größe\n";
     assert!(TaskGraph::from_str(task).is_ok());
     let plans = [
-        task.replace("Do it", "Größe prüfen"),
+        task.replace("Do it", "Größe prüfen — 日本語 / العربية / עברית / Кириллица"),
         format!("{task}  git_branch: dkubb/add/größe\n"),
-        format!("{task}  git_worktree_path: /srv/größe/repo\n"),
+        format!("{task}  git_worktree_path: /srv/größe/日本語/repo\n"),
+        format!("{task}  assignee: José-María / 山田太郎\n"),
     ];
     let refused: Vec<String> = plans
         .iter()
         .filter_map(|plan| TaskGraph::from_str(plan).err().map(|err| err.to_string()))
         .collect();
     assert!(refused.is_empty(), "a letter that is not ASCII stops the plan: {refused:?}");
+
+    // Direct domain construction accepts Unicode letters of every language.
+    assert_eq!(
+        TaskTitle::try_new("  Größe prüfen — 日本語  ".to_owned())?.as_str(),
+        "Größe prüfen — 日本語"
+    );
+    assert_eq!(TaskBranch::try_new("  dkubb/add/größe  ".to_owned())?.as_str(), "dkubb/add/größe");
+    assert_eq!(
+        TaskWorktreePath::try_new("  /srv/josé/worktree-日本語  ".to_owned())?.as_str(),
+        "/srv/josé/worktree-日本語"
+    );
+    assert_eq!(TaskAssignee::try_new("  山田太郎  ".to_owned())?.as_str(), "山田太郎");
+
+    // Unsafe single-line characters fail closed across all four single-line domains
+    // and escaped double-quoted YAML values.
+    let unsafe_chars = [
+        '\0', '\t', '\n', '\r', '\x1b', '\x7f', '\u{0080}', '\u{0085}', '\u{009b}', '\u{009f}',
+        '\u{061c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{202b}',
+        '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ];
+    for ch in unsafe_chars {
+        let sample = format!("a{ch}b");
+        assert!(
+            TaskTitle::try_new(sample.clone()).is_err(),
+            "title must reject U+{:04X}",
+            ch as u32
+        );
+        assert!(
+            TaskBranch::try_new(sample.clone()).is_err(),
+            "branch must reject U+{:04X}",
+            ch as u32
+        );
+        assert!(
+            TaskWorktreePath::try_new(sample.clone()).is_err(),
+            "worktree path must reject U+{:04X}",
+            ch as u32
+        );
+        assert!(TaskAssignee::try_new(sample).is_err(), "assignee must reject U+{:04X}", ch as u32);
+
+        let escaped = format!("a\\u{:04x}b", ch as u32);
+        for yaml in [
+            format!("tasks:\n- id: T-A\n  title: \"{escaped}\"\n  status: pending\n"),
+            format!(
+                "tasks:\n- id: T-A\n  title: Ok\n  status: pending\n  git_branch: \"{escaped}\"\n"
+            ),
+            format!(
+                "tasks:\n- id: T-A\n  title: Ok\n  status: pending\n  git_worktree_path: \"{escaped}\"\n"
+            ),
+            format!(
+                "tasks:\n- id: T-A\n  title: Ok\n  status: pending\n  assignee: \"{escaped}\"\n"
+            ),
+        ] {
+            assert!(
+                TaskGraph::from_str(&yaml).is_err(),
+                "YAML parser must reject U+{:04X} in single-line field",
+                ch as u32
+            );
+        }
+    }
+    Ok(())
 }

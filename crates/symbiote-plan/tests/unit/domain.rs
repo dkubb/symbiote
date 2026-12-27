@@ -10,9 +10,9 @@ use super::{
     FIRST_GATE_PASS_CAPABILITY_ID, FIRST_TASK_CAPABILITY_ID, GATE_FAIL_GUARD, GATE_PASS_GUARD,
     LAST_GATE_CAPABILITY_ID, LAST_GATE_PASS_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
     MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, MAX_TASK_TRIES, MaxTaskTries,
-    PlanFilter, PlanStepKind, PlanTask, PlanYaml, TaskAssignee, TaskAttempt, TaskAttemptError,
-    TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskTryNumber, TaskWorktreePath,
-    WORK_DONE_GUARD,
+    PlanFilter, PlanStepKind, PlanTask, PlanYaml, SafeUnicodeLineError, TaskAssignee, TaskAttempt,
+    TaskAttemptError, TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskTryNumber,
+    TaskWorktreePath, WORK_DONE_GUARD,
 };
 
 mod constants {
@@ -467,20 +467,215 @@ mod plan_task {
     }
 }
 
-#[cfg(feature = "serde")]
-mod task_title {
-    mod deserialize {
-        #[expect(
-            clippy::module_inception,
-            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
-        )]
-        mod deserialize {
-            use super::super::super::TaskTitle;
+mod safe_unicode_line_error {
+    use super::*;
+
+    mod display {
+        use super::*;
+
+        mod fmt {
+            use super::*;
 
             #[test]
-            fn rejects_non_string_wire_values() {
-                assert!(serde_json::from_str::<TaskTitle>("123").is_err());
+            fn formats_byte_len_and_unsafe_character_variants() {
+                let len_msg = SafeUnicodeLineError::ByteLen { actual: 0, max: 256 }.to_string();
+                assert_eq!(len_msg, "value byte length 0 is outside 1..=256");
+
+                let char_msg = SafeUnicodeLineError::UnsafeCharacter.to_string();
+                assert!(char_msg.contains("U+0085"));
+                assert!(char_msg.contains("U+2028"));
+                assert!(char_msg.contains("U+2029"));
+                assert!(char_msg.contains("U+202A..=U+202E"));
+                assert!(char_msg.contains("U+2066..=U+2069"));
             }
+        }
+    }
+}
+
+mod safe_unicode_line_text {
+    use super::*;
+
+    mod clone {
+        use super::*;
+
+        #[test]
+        fn clones_validated_unicode_line_identically() {
+            let title = TaskTitle::try_new("Größe prüfen — 日本語".to_owned());
+            let cloned = title.clone();
+            assert_eq!(cloned, title);
+            assert_eq!(cloned.as_ref().map(TaskTitle::as_str), Ok("Größe prüfen — 日本語"));
+        }
+    }
+}
+
+mod test_support {
+    use super::*;
+
+    pub(super) fn assert_try_new_contract<T>(
+        try_new: fn(String) -> Result<T, SafeUnicodeLineError>,
+        as_str: fn(&T) -> &str,
+        max: usize,
+        sample: &str,
+    ) where
+        T: Clone + PartialEq + core::fmt::Debug + AsRef<str> + core::fmt::Display,
+    {
+        let raw = alloc::format!("  {sample}  ");
+        let ok = try_new(raw);
+        assert_eq!(ok.as_ref().map(as_str), Ok(sample));
+        assert_eq!(ok.clone(), ok);
+        assert_eq!(ok.as_ref().map(AsRef::as_ref), Ok(sample));
+        assert_eq!(ok.as_ref().map(ToString::to_string).as_deref(), Ok(sample));
+
+        let max_exact = "a".repeat(max);
+        assert_eq!(try_new(max_exact.clone()).as_ref().map(as_str), Ok(max_exact.as_str()));
+        assert_eq!(try_new(String::new()), Err(SafeUnicodeLineError::ByteLen { actual: 0, max }));
+        assert_eq!(
+            try_new("   \t\n ".to_owned()),
+            Err(SafeUnicodeLineError::ByteLen { actual: 0, max })
+        );
+        assert_eq!(
+            try_new("a".repeat(max + 1)),
+            Err(SafeUnicodeLineError::ByteLen { actual: max + 1, max })
+        );
+        for bad in [
+            "a\nb",
+            "a\tb",
+            "a\x7fb",
+            "a\u{0085}b",
+            "a\u{061c}b",
+            "a\u{200e}b",
+            "a\u{200f}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{202e}b",
+            "a\u{2066}b",
+            "a\u{2069}b",
+        ] {
+            assert_eq!(try_new(bad.to_owned()), Err(SafeUnicodeLineError::UnsafeCharacter));
+        }
+    }
+
+    pub(super) fn assert_from_str_contract<T>(as_str: fn(&T) -> &str, max: usize, sample: &str)
+    where
+        T: FromStr<Err = SafeUnicodeLineError> + PartialEq + core::fmt::Debug,
+    {
+        assert_eq!(
+            T::from_str(alloc::format!(" {sample} ").as_str()).as_ref().map(as_str),
+            Ok(sample)
+        );
+        assert_eq!(T::from_str(""), Err(SafeUnicodeLineError::ByteLen { actual: 0, max }));
+        assert_eq!(T::from_str("a\u{202e}b"), Err(SafeUnicodeLineError::UnsafeCharacter));
+    }
+
+    #[cfg(feature = "serde")]
+    pub(super) fn assert_deserialize_contract<T>(as_str: fn(&T) -> &str, max: usize, sample: &str)
+    where
+        T: for<'de> serde::Deserialize<'de>,
+    {
+        let padded = alloc::format!("  {sample}  ");
+        let json = serde_json::to_string(&padded).ok();
+        let decoded = json.as_deref().and_then(|j| serde_json::from_str::<T>(j).ok());
+        assert_eq!(decoded.as_ref().map(as_str), Some(sample));
+
+        let padded_max = alloc::format!(" {} ", "a".repeat(max));
+        let padded_json = serde_json::to_string(&padded_max).ok();
+        let decoded_max = padded_json.as_deref().and_then(|j| serde_json::from_str::<T>(j).ok());
+        assert_eq!(decoded_max.as_ref().map(|v| as_str(v).len()), Some(max));
+
+        let bomb = alloc::format!("{}a", " ".repeat(max + 65));
+        let bomb_json = serde_json::to_string(&bomb).ok();
+        assert!(bomb_json.as_deref().is_some_and(|j| serde_json::from_str::<T>(j).is_err()));
+
+        assert!(serde_json::from_str::<T>("123").is_err());
+        assert!(serde_json::from_str::<T>("\"\"").is_err());
+        assert!(serde_json::from_str::<T>("\"a\\u202eb\"").is_err());
+    }
+}
+
+#[cfg(feature = "serde")]
+use test_support::assert_deserialize_contract;
+use test_support::{assert_from_str_contract, assert_try_new_contract};
+
+mod task_title {
+    use super::*;
+
+    const SAMPLE: &str = "Größe prüfen — 日本語";
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn trims_enforces_bounds_and_unicode_single_line_rules() {
+            assert_try_new_contract(TaskTitle::try_new, TaskTitle::as_str, 256, SAMPLE);
+        }
+    }
+
+    mod as_str {
+        use super::*;
+
+        #[test]
+        fn returns_normalized_unicode_slice() {
+            let val = TaskTitle::try_new(alloc::format!(" {SAMPLE} "));
+            assert_eq!(val.as_ref().map(TaskTitle::as_str), Ok(SAMPLE));
+        }
+    }
+
+    mod as_ref {
+        use super::*;
+
+        mod str {
+            use super::*;
+
+            #[test]
+            fn borrows_as_str_slice() {
+                let val = TaskTitle::try_new(SAMPLE.to_owned());
+                assert_eq!(val.as_ref().map(AsRef::as_ref), Ok(SAMPLE));
+            }
+        }
+    }
+
+    mod display {
+        use super::*;
+
+        mod fmt {
+            use super::*;
+
+            #[test]
+            fn formats_validated_value_verbatim() {
+                let val = TaskTitle::try_new(SAMPLE.to_owned());
+                assert_eq!(val.as_ref().map(ToString::to_string).as_deref(), Ok(SAMPLE));
+            }
+        }
+    }
+
+    mod from_str {
+        use super::*;
+
+        #[test]
+        fn delegates_to_try_new() {
+            assert_from_str_contract(TaskTitle::as_str, 256, SAMPLE);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod serialize {
+        use super::*;
+
+        #[test]
+        fn serializes_as_plain_json_string() {
+            let val = TaskTitle::try_new(SAMPLE.to_owned());
+            let expected = serde_json::to_string(SAMPLE).ok();
+            assert_eq!(val.ok().and_then(|v| serde_json::to_string(&v).ok()), expected);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        use super::*;
+
+        #[test]
+        fn accepts_valid_unicode_with_slack_and_rejects_invalid_or_over_cap() {
+            assert_deserialize_contract(TaskTitle::as_str, 256, SAMPLE);
         }
     }
 }
@@ -503,56 +698,259 @@ mod task_description {
     }
 }
 
-#[cfg(feature = "serde")]
 mod task_branch {
-    mod deserialize {
-        #[expect(
-            clippy::module_inception,
-            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
-        )]
-        mod deserialize {
-            use super::super::super::TaskBranch;
+    use super::*;
+
+    const SAMPLE: &str = "dkubb/add/größe";
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn trims_enforces_bounds_and_unicode_single_line_rules() {
+            assert_try_new_contract(TaskBranch::try_new, TaskBranch::as_str, 256, SAMPLE);
+        }
+    }
+
+    mod as_str {
+        use super::*;
+
+        #[test]
+        fn returns_normalized_unicode_slice() {
+            let val = TaskBranch::try_new(alloc::format!(" {SAMPLE} "));
+            assert_eq!(val.as_ref().map(TaskBranch::as_str), Ok(SAMPLE));
+        }
+    }
+
+    mod as_ref {
+        use super::*;
+
+        mod str {
+            use super::*;
 
             #[test]
-            fn rejects_non_string_wire_values() {
-                assert!(serde_json::from_str::<TaskBranch>("123").is_err());
+            fn borrows_as_str_slice() {
+                let val = TaskBranch::try_new(SAMPLE.to_owned());
+                assert_eq!(val.as_ref().map(AsRef::as_ref), Ok(SAMPLE));
             }
+        }
+    }
+
+    mod display {
+        use super::*;
+
+        mod fmt {
+            use super::*;
+
+            #[test]
+            fn formats_validated_value_verbatim() {
+                let val = TaskBranch::try_new(SAMPLE.to_owned());
+                assert_eq!(val.as_ref().map(ToString::to_string).as_deref(), Ok(SAMPLE));
+            }
+        }
+    }
+
+    mod from_str {
+        use super::*;
+
+        #[test]
+        fn delegates_to_try_new() {
+            assert_from_str_contract(TaskBranch::as_str, 256, SAMPLE);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod serialize {
+        use super::*;
+
+        #[test]
+        fn serializes_as_plain_json_string() {
+            let val = TaskBranch::try_new(SAMPLE.to_owned());
+            let expected = serde_json::to_string(SAMPLE).ok();
+            assert_eq!(val.ok().and_then(|v| serde_json::to_string(&v).ok()), expected);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        use super::*;
+
+        #[test]
+        fn accepts_valid_unicode_with_slack_and_rejects_invalid_or_over_cap() {
+            assert_deserialize_contract(TaskBranch::as_str, 256, SAMPLE);
         }
     }
 }
 
-#[cfg(feature = "serde")]
 mod task_worktree_path {
-    mod deserialize {
-        #[expect(
-            clippy::module_inception,
-            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
-        )]
-        mod deserialize {
-            use super::super::super::TaskWorktreePath;
+    use super::*;
+
+    const SAMPLE: &str = "/srv/größe/日本語/repo";
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn trims_enforces_bounds_and_unicode_single_line_rules() {
+            assert_try_new_contract(
+                TaskWorktreePath::try_new,
+                TaskWorktreePath::as_str,
+                1024,
+                SAMPLE,
+            );
+        }
+    }
+
+    mod as_str {
+        use super::*;
+
+        #[test]
+        fn returns_normalized_unicode_slice() {
+            let val = TaskWorktreePath::try_new(alloc::format!(" {SAMPLE} "));
+            assert_eq!(val.as_ref().map(TaskWorktreePath::as_str), Ok(SAMPLE));
+        }
+    }
+
+    mod as_ref {
+        use super::*;
+
+        mod str {
+            use super::*;
 
             #[test]
-            fn rejects_non_string_wire_values() {
-                assert!(serde_json::from_str::<TaskWorktreePath>("123").is_err());
+            fn borrows_as_str_slice() {
+                let val = TaskWorktreePath::try_new(SAMPLE.to_owned());
+                assert_eq!(val.as_ref().map(AsRef::as_ref), Ok(SAMPLE));
             }
+        }
+    }
+
+    mod display {
+        use super::*;
+
+        mod fmt {
+            use super::*;
+
+            #[test]
+            fn formats_validated_value_verbatim() {
+                let val = TaskWorktreePath::try_new(SAMPLE.to_owned());
+                assert_eq!(val.as_ref().map(ToString::to_string).as_deref(), Ok(SAMPLE));
+            }
+        }
+    }
+
+    mod from_str {
+        use super::*;
+
+        #[test]
+        fn delegates_to_try_new() {
+            assert_from_str_contract(TaskWorktreePath::as_str, 1024, SAMPLE);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod serialize {
+        use super::*;
+
+        #[test]
+        fn serializes_as_plain_json_string() {
+            let val = TaskWorktreePath::try_new(SAMPLE.to_owned());
+            let expected = serde_json::to_string(SAMPLE).ok();
+            assert_eq!(val.ok().and_then(|v| serde_json::to_string(&v).ok()), expected);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        use super::*;
+
+        #[test]
+        fn accepts_valid_unicode_with_slack_and_rejects_invalid_or_over_cap() {
+            assert_deserialize_contract(TaskWorktreePath::as_str, 1024, SAMPLE);
         }
     }
 }
 
-#[cfg(feature = "serde")]
 mod task_assignee {
-    mod deserialize {
-        #[expect(
-            clippy::module_inception,
-            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
-        )]
-        mod deserialize {
-            use super::super::super::TaskAssignee;
+    use super::*;
+
+    const SAMPLE: &str = "José-María / 山田太郎";
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn trims_enforces_bounds_and_unicode_single_line_rules() {
+            assert_try_new_contract(TaskAssignee::try_new, TaskAssignee::as_str, 256, SAMPLE);
+        }
+    }
+
+    mod as_str {
+        use super::*;
+
+        #[test]
+        fn returns_normalized_unicode_slice() {
+            let val = TaskAssignee::try_new(alloc::format!(" {SAMPLE} "));
+            assert_eq!(val.as_ref().map(TaskAssignee::as_str), Ok(SAMPLE));
+        }
+    }
+
+    mod as_ref {
+        use super::*;
+
+        mod str {
+            use super::*;
 
             #[test]
-            fn rejects_non_string_wire_values() {
-                assert!(serde_json::from_str::<TaskAssignee>("123").is_err());
+            fn borrows_as_str_slice() {
+                let val = TaskAssignee::try_new(SAMPLE.to_owned());
+                assert_eq!(val.as_ref().map(AsRef::as_ref), Ok(SAMPLE));
             }
+        }
+    }
+
+    mod display {
+        use super::*;
+
+        mod fmt {
+            use super::*;
+
+            #[test]
+            fn formats_validated_value_verbatim() {
+                let val = TaskAssignee::try_new(SAMPLE.to_owned());
+                assert_eq!(val.as_ref().map(ToString::to_string).as_deref(), Ok(SAMPLE));
+            }
+        }
+    }
+
+    mod from_str {
+        use super::*;
+
+        #[test]
+        fn delegates_to_try_new() {
+            assert_from_str_contract(TaskAssignee::as_str, 256, SAMPLE);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod serialize {
+        use super::*;
+
+        #[test]
+        fn serializes_as_plain_json_string() {
+            let val = TaskAssignee::try_new(SAMPLE.to_owned());
+            let expected = serde_json::to_string(SAMPLE).ok();
+            assert_eq!(val.ok().and_then(|v| serde_json::to_string(&v).ok()), expected);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        use super::*;
+
+        #[test]
+        fn accepts_valid_unicode_with_slack_and_rejects_invalid_or_over_cap() {
+            assert_deserialize_contract(TaskAssignee::as_str, 256, SAMPLE);
         }
     }
 }
