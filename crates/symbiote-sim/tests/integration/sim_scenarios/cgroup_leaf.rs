@@ -10,7 +10,7 @@
 //! - a leaf counts as cleaned up only if its directory is gone, whoever removed it, and a refused
 //!   cleanup changes nothing; a leaf that is just dropped leaves no member unkilled and, if they
 //!   die at once, no directory;
-//! - an output or a confirmed stop comes only after the last member died and the leaf was removed;
+//! - an output, a kill that succeeds or a confirmed stop comes only after the last member died and the leaf was removed;
 //! - full containment is claimed for a child that started inside its leaf, and for no other;
 //! - the stop of each run is confirmed after a bounded time, and a run without faults that ends by
 //!   itself gives its output.
@@ -169,8 +169,11 @@ impl CgroupV2Fs for Cgroups {
     fn create_leaf_dir(&self, leaf_dir: &Path) -> io::Result<()> {
         let mut kernel = self.now();
         kernel.fault()?;
-        let old = kernel.leaves.insert(leaf_dir.to_path_buf(), Members::new());
-        if old.is_some() { Err(io::ErrorKind::AlreadyExists.into()) } else { Ok(()) }
+        if kernel.leaves.contains_key(leaf_dir) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let _old = kernel.leaves.insert(leaf_dir.to_path_buf(), Members::new());
+        Ok(())
     }
 
     fn remove_leaf_dir(&self, leaf_dir: &Path) -> io::Result<()> {
@@ -263,6 +266,8 @@ fn leaf_step(
             if done.is_ok() {
                 let full = leaf.containment_tier() == ContainmentTier::FullContainment;
                 check(full == inside, "cgroup_leaf_tier")?;
+                let joined = fs.now().leaves.get(&dir).is_some_and(|all| all.contains_key(&LEADER));
+                check(joined, "cgroup_leaf_attached_nobody")?;
             } else if state == CgroupLeafState::Prepared && fs.now().faults <= faults + 1 {
                 // Only the attach failed, so nothing kept the leaf from being removed.
                 check(fs.members(&dir).is_none(), "cgroup_leaf_failed_attach_left_it")?;
@@ -298,8 +303,10 @@ fn leaf_step(
                 report.removed_outside += usize::from(before.is_none());
             }
             Err(_) => {
-                check(before.is_some() || fs.now().faults > 0, "cgroup_leaf_gone_refused")?;
+                let populated = before.is_some_and(|count| count > 0);
+                check(populated || fs.now().faults > faults, "cgroup_leaf_cleanup_refused")?;
                 check(leaf.state() == state, "cgroup_leaf_refusal_state")?;
+                check(fs.members(&dir) == before, "cgroup_leaf_refusal_changed_it")?;
                 report.refused_cleanups += usize::from(before.is_some_and(|count| count > 0));
             }
         },
@@ -340,6 +347,7 @@ fn drive_leaf(
             }
             let state = leaf.state();
             let before = fs.now().faults;
+            let inside = fs.members(&dir).unwrap_or(0);
             drop(leaf);
             let clean = fs.now().faults == before;
             if clean && state.is_active_containment() {
@@ -347,7 +355,7 @@ fn drive_leaf(
                 let left = kernel.leaves.get(&dir);
                 let doomed = left.is_none_or(|all| all.values().all(Option::is_some));
                 check(doomed, "cgroup_leaf_drop_left_a_process")?;
-                report.dropped += 1;
+                report.dropped += usize::from(inside > 0);
             }
             // A cleanup is not tried again after a failed attach, so a fault there may leave it.
             if clean && dying_ms == 0 && !state.is_cleaned_up() {
@@ -519,7 +527,10 @@ fn stop(
                 report.late_stops += usize::from(poll > 0);
                 return Ok(());
             }
-            ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => {}
+            ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => {
+                // A kill that succeeds says that nothing of the run is left.
+                check(!killed, "cgroup_leaf_killed_too_early")?;
+            }
         }
         let _now = clock.advance(Duration::from_millis(50));
         killed = killed || handle.kill().is_ok();
@@ -575,12 +586,15 @@ fn drive_run(
             Ok(output) => {
                 let output = output.ok_or_else(|| fail("cgroup_leaf_no_output"))?;
                 check_over(&fs, inside, output.containment_tier())?;
-                let ended = script.ends_after_ms.is_some() && output.stdout == "answer";
+                let by_itself = fs.now().ended.get(&LEADER) == Some(&ProcessExit::SUCCESS);
+                let ended =
+                    by_itself && output.exit == ProcessExit::SUCCESS && output.stdout == "answer";
                 check(ended, "cgroup_leaf_output")?;
                 report.outputs += 1;
             }
             Err(failure) => {
-                let expected = script.ends_after_ms.is_none() || dying_ms > 0 || faults > 0;
+                let slow_others = dying_ms > 0 && script.others > 0;
+                let expected = script.ends_after_ms.is_none() || slow_others || fs.now().faults > 0;
                 check(expected, "cgroup_leaf_run_failed")?;
                 match failure {
                     ProcessFailure::Terminal(_) => {
