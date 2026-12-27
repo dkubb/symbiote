@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v8"
+  version: "2026-12-v9"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -93,8 +93,11 @@ Compose these existing skills for their owned methods:
 - `sdlc` — portable architectures, verification ladder, consolidated
   `rust-test-isolator` (`rti`) coverage/mutation workflow, bug-to-class
   fan-out, probe-first flag-and-fix promotion, cluster escalation,
-  current-state documentation, and dual-adversarial convergence rules (this SOP
-  supplies only Symbiote-local bindings).
+  current-state documentation, and pre-finalization two-tier adversarial
+  cross-model review rules (this SOP supplies only Symbiote-local bindings).
+- `code-review` — BCP 14 diff-review protocol and per-language review rules,
+  paired with `daas`, `sdlc`, `atomic-changes`, and `git-review` during
+  pre-finalization cross-model review.
 - `data-modelling` — domain allowlists, state-space reduction, type-driven
   invariants, execution coverage, and mutation evidence.
 - `state-space-minimization` and `state-space-minimization-formal` — shrinking
@@ -113,8 +116,11 @@ Compose these existing skills for their owned methods:
 - `surface-hardening` — turning bugs and process escapes into durable guards.
 - `read-back` — verifying that a spec, task contract, or SOP revision actually
   communicates its intent to a fresh lower-power agent.
-- `codex-coordination` — delegating bounded tasks or read-only trailing code
-  reviews to `codex` CLI subagents in the background.
+- `codex-coordination` and `claude-coordination` — delegating read-only
+  pre-finalization cross-model reviews (standard-tier **Sol**/`codex` or
+  **Opus**/`claude`; frontier-tier **Astra**/`codex` or **Fable**/`claude`),
+  optional trailing background reviews, and bounded tasks via the `codex` and
+  `claude` CLIs.
 - `regex-review` — validating `xtask` regular expression patterns for explicit
   ASCII character classes, anchoring, and bounded quantifiers.
 - `trailblazer` — running Symbiote development as pipelined parallel worktree
@@ -138,8 +144,8 @@ Load these local references when needed:
 - [`references/recursive-ratchet.md`](references/recursive-ratchet.md) —
   product-vs-policy separation, parent Q&A folding, provenance hygiene,
   plan-funneled multi-angle coordination, concurrent `plan.yaml` locking,
-  recorded preferences, Clippy/`xtask verify`/`ast-grep` ratcheting, and the
-  SDLC loop.
+  pre-finalization two-tier adversarial cross-model review, recorded
+  preferences, Clippy/`xtask verify`/`ast-grep` ratcheting, and the SDLC loop.
 - [`references/babl-f-pack-schema.md`](references/babl-f-pack-schema.md) —
   portable `babl-f` SDLC Pack manifest schema, L4–L1 Work Strata definitions,
   and the seeded reference pack mapping for `skills/symbiote-sdlc/`.
@@ -156,7 +162,10 @@ when explicitly referenced by a cross-boundary task contract) and compact hard
 constraints (`#![forbid(unsafe_code)]`, zero Python, zero Verus escapes,
 product-vs-SDLC commit separation, `Task:` trailers, current-state-only docs on
 `main`, sequential `rti --mutate` per checkout, never treat `rti` exit `2` as
-pass) instead of reading all references wholesale:
+pass, and pre-finalization two-tier adversarial cross-model review on
+non-trivial `publishable` PRs per
+[`references/recursive-ratchet.md`](references/recursive-ratchet.md) §5)
+instead of reading all references wholesale:
 
 | Work Stratum | Load These Rubrics |
 | --- | --- |
@@ -344,8 +353,10 @@ and apply the triad according to task maturity and boundary criticality:
 - Load [`references/gates.md`](references/gates.md) and run the exact gate tier
   for your current trigger: stay fast during inner-loop edits and `[WIP]`
   checkpoints, enforce diff-scoped RTI on every `publishable` commit, and run
-  full `HEAD` gates (including enforcing 100.00% 4-axis coverage) prior to push
-  or integration.
+  full `HEAD` gates (including enforcing 100.00% 4-axis coverage) plus
+  pre-finalization two-tier adversarial cross-model review
+  ([`references/recursive-ratchet.md`](references/recursive-ratchet.md) §5) on
+  non-trivial `publishable` PRs prior to push or integration.
 - Choose the commit strategy in [`references/gates.md`](references/gates.md)
   that fits the task: Direct Atomic commits as RTI passes, `[WIP]` checkpoints
   rewritten into atomic commits before publishing, or `trailblazer` pipelined
@@ -365,13 +376,22 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - If the subagent asked the planner any clarifying question, fold the missing
   invariant or decision into durable repo docs before closing the task.
 - Planner verifies gates first, then reviews intent alignment and cross-branch
-  interface overlap (explicit converge-or-diverge decision). Launch 1–2
-  read-only trailing code reviews in the background via `codex` CLI for
-  ordinary surfaces as foreground work advances, and run dual-adversarial
-  convergence (`sdlc` §8, bound in `recursive-ratchet.md` §5) on
-  high-criticality `publishable` crates and seams. Triage all findings before
-  push or milestone closeout, and spawn `T-ARCH-*` / `T-RATCHET-*` escalation
-  tasks immediately when any bug class hits the `>= 2` cluster circuit breaker.
+  interface overlap (explicit converge-or-diverge decision). Before finalizing
+  or merging any non-trivial `publishable` PR, run the ratified **two-tier
+  pre-finalization adversarial cross-model review** (`sdlc` §8, bound in
+  [`references/recursive-ratchet.md`](references/recursive-ratchet.md) §5):
+  standard tier (**Sol** via `codex` CLI or **Opus** via `claude` CLI + fresh
+  **Neon** internal subagent) on everyday substantive PRs, escalating to
+  frontier tier (**Astra** via `codex` or **Fable** via `claude` + fresh
+  **Carbon** internal subagent with identical-tree dual-adversarial
+  `VERDICT: CLEAN` convergence) on high-criticality surfaces (exempting
+  tracker-only task-registration PRs, cut-and-dry bug-hunter reproducer + task
+  PRs, purely mechanical typo fixes, and `provisional` spikes). Optional
+  trailing background reviews remain useful during fast foreground iteration
+  but never replace the pre-finalization pass. Fix confirmed findings and
+  re-verify with the reporting reviewer before normalizing or merging, and
+  spawn `T-ARCH-*` / `T-RATCHET-*` escalation tasks immediately when any bug
+  class hits the `>= 2` cluster circuit breaker.
 - Schedule an explicit **SDLC Ratchet** task in `plan.yaml` after every
   milestone or vertical-slice wave so recorded friction and preferences
   actually graduate into `spec/GLOSSARY.md`, `spec/PREFERENCES.md`,
@@ -436,11 +456,19 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
   `cargo xtask rti` (100.00% 4-axis coverage per suite and 0 survivors) at
   `publishable` sweep or cluster-escalation closure.
 - Recurring bug clusters (`>= 2` siblings, review-round recurrences, or lint
-  exclusions) triggered `T-ARCH-*` / `T-RATCHET-*` escalation, and
-  high-criticality `publishable` surfaces passed back-to-back dual-adversarial
-  `CLEAN` convergence with unshared-branch `PRE_TREE == POST_TREE`
-  normalization (converged pre-rewrite `HEAD` vs. post-rewrite `HEAD`) before
-  `cargo xtask merge-pr`.
+  exclusions) triggered `T-ARCH-*` / `T-RATCHET-*` escalation, and every
+  non-trivial `publishable` PR passed pre-finalization two-tier adversarial
+  cross-model review
+  ([`references/recursive-ratchet.md`](references/recursive-ratchet.md) §5) —
+  standard tier (**Sol**/`codex` or **Opus**/`claude` + fresh **Neon** internal
+  subagent) on everyday substantive PRs, escalating to frontier tier
+  (**Astra**/`codex` or **Fable**/`claude` + fresh **Carbon** internal
+  subagent) with identical-tree dual-adversarial `VERDICT: CLEAN` convergence
+  and unshared-branch `PRE_TREE == POST_TREE` normalization (converged
+  pre-rewrite `HEAD` vs. post-rewrite `HEAD`) on high-criticality surfaces
+  (exempting tracker-only task-registration PRs, cut-and-dry bug-hunter
+  reproducer + task PRs, purely mechanical typo fixes, and `provisional`
+  spikes) — before `cargo xtask merge-pr`.
 - Every refactoring that introduced a reusable tooling, library, or structural
   distinction captured it in `spec/PREFERENCES.md` (with provenance) or a
   mechanical gate so fresh subagents do not regress to the replaced pattern.
