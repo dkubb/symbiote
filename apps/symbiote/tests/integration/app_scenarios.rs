@@ -6,6 +6,8 @@
     reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
 )]
 
+#[path = "app_scenarios/run_signals.rs"]
+mod run_signals;
 #[path = "../support/worker_wait.rs"]
 mod worker_wait;
 
