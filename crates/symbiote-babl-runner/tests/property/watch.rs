@@ -54,9 +54,10 @@ use symbiote_babl_runner::watch::{
     parse_surviving_mutant_witness, parse_surviving_mutant_witness_with_fallback,
     parse_watch_scratch_dir, parse_watch_working_dir, persist_pass_output_artifact,
     persist_pass_output_artifact_with_io, plan_build_cache_action, plan_cycle_passes,
-    rehydrate_commit_states, resolve_common_git_dir, resolve_default_signal_log_path,
-    resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
-    write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
+    reader_matches_bounded_bytes, rehydrate_commit_states, resolve_common_git_dir,
+    resolve_default_signal_log_path, resolve_signal_log_path, run_git_command_with_program,
+    watch_artifacts_dir, write_artifact_bytes, write_artifact_bytes_file, write_signal_line,
+    write_signal_line_file,
 };
 
 const OID_1: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -2015,6 +2016,63 @@ mod emit_signal_record_from_parts {
     }
 }
 
+mod reader_matches_bounded_bytes {
+    use super::*;
+
+    struct PropCountingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl io::Read for PropCountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let rem = &self.data[self.pos..];
+            let n = rem.len().min(buf.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    struct PropErrReader;
+
+    impl io::Read for PropErrReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("prop read fail"))
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn enforces_exact_match_and_bounded_read_cap(
+            payload in "[a-z0-9]{1,24}",
+            extra in "[a-z0-9]{1,24}",
+        ) {
+            let bytes = payload.as_bytes();
+            let max_bytes = bytes.len();
+
+            let mut exact = PropCountingReader { data: bytes, pos: 0 };
+            prop_assert!(reader_matches_bounded_bytes(&mut exact, bytes, max_bytes));
+            prop_assert_eq!(exact.pos, bytes.len());
+
+            let mut shorter = PropCountingReader { data: &bytes[..bytes.len() - 1], pos: 0 };
+            prop_assert!(!reader_matches_bounded_bytes(&mut shorter, bytes, max_bytes));
+
+            let mut overlong = Vec::with_capacity(bytes.len() + extra.len());
+            overlong.extend_from_slice(bytes);
+            overlong.extend_from_slice(extra.as_bytes());
+            let mut over_reader = PropCountingReader { data: &overlong, pos: 0 };
+            prop_assert!(!reader_matches_bounded_bytes(&mut over_reader, bytes, max_bytes));
+            prop_assert_eq!(over_reader.pos, max_bytes + 1);
+
+            let mut err_reader = PropErrReader;
+            prop_assert!(!reader_matches_bounded_bytes(&mut err_reader, bytes, max_bytes));
+        }
+    }
+}
+
 mod persist_pass_output_artifact_with_io {
     use super::*;
 
@@ -2086,15 +2144,19 @@ mod persist_pass_output_artifact_with_io {
                 );
                 prop_assert!(d.is_ok());
                 if let Ok(digest) = d {
+                    // Verified matching existing file skips temp write and sync.
                     prop_assert_eq!(
                         persist_pass_output_artifact_with_io(
                             &log_file,
                             &t1,
                             payload.as_bytes(),
-                            MAX_WATCH_PASS_OUTPUT_BYTES,
+                            payload.len(),
                             ArtifactDigest::sha256_from_bytes,
-                            write_artifact_bytes_file,
-                            |_| Ok(()),
+                            |_, _| Err(RunnerError::Io {
+                                operation: "w",
+                                detail: "must skip".to_owned(),
+                            }),
+                            |_| Err(io::Error::other("must skip")),
                         )
                         .ok(),
                         Some(digest.clone())
@@ -2103,6 +2165,74 @@ mod persist_pass_output_artifact_with_io {
                         FileArtifactStore::open_readonly(watch_artifacts_dir(&log_file)).get(&digest),
                         ArtifactLookup::Available(payload.as_bytes().to_vec())
                     );
+
+                    // Shorter and overlong (> max_bytes) damaged files are atomically replaced.
+                    let final_path = watch_artifacts_dir(&log_file).join(digest.storage_file_name());
+                    let shorter = &payload.as_bytes()[..payload.len().saturating_sub(1)];
+                    let mut overlong = payload.as_bytes().to_vec();
+                    overlong.push(b'!');
+                    for damaged in [shorter, overlong.as_slice()] {
+                        drop(fs::write(&final_path, damaged));
+                        prop_assert_eq!(
+                            persist_pass_output_artifact_with_io(
+                                &log_file,
+                                &t1,
+                                payload.as_bytes(),
+                                payload.len(),
+                                ArtifactDigest::sha256_from_bytes,
+                                write_artifact_bytes_file,
+                                |_| Ok(()),
+                            )
+                            .ok(),
+                            Some(digest.clone())
+                        );
+                        prop_assert_eq!(fs::read(&final_path).ok(), Some(payload.as_bytes().to_vec()));
+                    }
+
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+                        let outside = dir.join("prop-outside");
+                        drop(fs::write(&outside, payload.as_bytes()));
+                        drop(fs::remove_file(&final_path));
+                        drop(symlink(&outside, &final_path));
+                        prop_assert_eq!(
+                            persist_pass_output_artifact_with_io(
+                                &log_file,
+                                &t1,
+                                payload.as_bytes(),
+                                payload.len(),
+                                ArtifactDigest::sha256_from_bytes,
+                                write_artifact_bytes_file,
+                                |_| Ok(()),
+                            )
+                            .ok(),
+                            Some(digest.clone())
+                        );
+                        prop_assert!(
+                            fs::symlink_metadata(&final_path)
+                                .is_ok_and(|meta| meta.file_type().is_file())
+                        );
+                        prop_assert_eq!(fs::read(&final_path).ok(), Some(payload.as_bytes().to_vec()));
+
+                        drop(fs::write(&final_path, shorter));
+                        drop(fs::set_permissions(&final_path, fs::Permissions::from_mode(0o000)));
+                        prop_assert_eq!(
+                            persist_pass_output_artifact_with_io(
+                                &log_file,
+                                &t1,
+                                payload.as_bytes(),
+                                payload.len(),
+                                ArtifactDigest::sha256_from_bytes,
+                                write_artifact_bytes_file,
+                                |_| Ok(()),
+                            )
+                            .ok(),
+                            Some(digest.clone())
+                        );
+                        prop_assert_eq!(fs::read(&final_path).ok(), Some(payload.as_bytes().to_vec()));
+                    }
                 }
 
                 let col_bytes = format!("col-{payload}");
@@ -2223,6 +2353,29 @@ mod persist_pass_output_artifact {
                 prop_assert!(res.is_ok());
                 prop_assert_eq!(syncs.get(), 1);
                 if let Ok(digest) = res {
+                    let syncs_ref2 = Rc::clone(&syncs);
+                    let same = symbiote_runtime::sync_probe::with_sync(
+                        Rc::new(move |_| {
+                            syncs_ref2.set(syncs_ref2.get() + 1);
+                            Ok(())
+                        }),
+                        || persist_pass_output_artifact(&log_file, &temp_id, payload.as_bytes()),
+                    );
+                    prop_assert_eq!(same.ok(), Some(digest.clone()));
+                    prop_assert_eq!(syncs.get(), 1);
+
+                    let final_path = watch_artifacts_dir(&log_file).join(digest.storage_file_name());
+                    drop(fs::write(&final_path, &payload.as_bytes()[..payload.len() - 1]));
+                    let syncs_ref3 = Rc::clone(&syncs);
+                    let repaired = symbiote_runtime::sync_probe::with_sync(
+                        Rc::new(move |_| {
+                            syncs_ref3.set(syncs_ref3.get() + 1);
+                            Ok(())
+                        }),
+                        || persist_pass_output_artifact(&log_file, &temp_id, payload.as_bytes()),
+                    );
+                    prop_assert_eq!(repaired.ok(), Some(digest.clone()));
+                    prop_assert_eq!(syncs.get(), 2);
                     prop_assert_eq!(
                         FileArtifactStore::open_readonly(watch_artifacts_dir(&log_file)).get(&digest),
                         ArtifactLookup::Available(payload.into_bytes())

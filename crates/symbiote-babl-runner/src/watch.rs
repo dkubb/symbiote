@@ -2235,7 +2235,43 @@ pub fn write_artifact_bytes_file(file: &mut File, bytes: &[u8]) -> Result<(), Ru
     write_artifact_bytes(file, bytes)
 }
 
+/// Read at most `max_bytes + 1` bytes from `reader` and return `true` iff the
+/// read bytes match `expected` exactly.
+#[must_use]
+pub fn reader_matches_bounded_bytes(
+    reader: &mut dyn io::Read,
+    expected: &[u8],
+    max_bytes: usize,
+) -> bool {
+    use std::io::Read as _;
+
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+    let mut existing = Vec::new();
+    match reader.take(cap).read_to_end(&mut existing) {
+        Ok(_) => existing == expected,
+        Err(_) => false,
+    }
+}
+
+fn existing_regular_artifact_matches(path: &Path, expected: &[u8], max_bytes: usize) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    reader_matches_bounded_bytes(&mut file, expected, max_bytes)
+}
+
 /// Persist bounded pass output bytes into `<signal_log_dir>/artifacts/` with injectable I/O hooks.
+///
+/// Reuses an existing regular file at the content-addressed destination only
+/// after verifying its exact bytes within a `max_bytes + 1` read bound; any
+/// missing, damaged, overlong, unreadable, or non-regular entry is atomically
+/// replaced via temporary file write, sync, and rename.
 ///
 /// # Errors
 ///
@@ -2263,7 +2299,7 @@ pub fn persist_pass_output_artifact_with_io(
     create_dir_checked(&artifacts_dir, "create watch artifacts directory")?;
     let file_name = digest.storage_file_name();
     let final_path = artifacts_dir.join(&file_name);
-    if final_path.is_file() {
+    if existing_regular_artifact_matches(&final_path, bytes, max_bytes) {
         return Ok(digest);
     }
     let tmp_name = format!(".{file_name}-{}-{}.tmp", temp_id.owner_id().get(), temp_id.next_seq());

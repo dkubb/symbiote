@@ -91,6 +91,7 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       When sym watch executes the sweep, emits the failure signals, and cleans up the detached scratch worktree
       Then the signal log appends one FormatVersion 2 watch record carrying a FormatVersion 1 Observed SignalEvent with a DstSeed ReproWitness linked to the DST seed-window requirement tag for each reported failure with track, trial, repeatability or window size, replay command, and SHA-256 ArtifactDigest details and advances the commit seed cursor
       And the bounded pass output containing the failing lines remains persisted in the content-addressed artifacts directory next to the signal log after scratch worktree cleanup
+      And persisting pass output verifies any pre-existing regular file at the target digest path within bounded byte limits and atomically replaces damaged, overlong, unreadable, or non-regular entries with the verified output bytes
       And replaying the signal log, the checked-in V2 golden fixture, and the legacy V1 golden fixture admits every SignalEvent cleanly into SignalLog with intact witnesses and causal parent links
 
   Rule: Harness failures preserve the uncovered seed window and bound consecutive retries per commit

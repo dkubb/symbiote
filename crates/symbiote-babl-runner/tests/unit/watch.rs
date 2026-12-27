@@ -54,9 +54,10 @@ use symbiote_babl_runner::watch::{
     parse_surviving_mutant_witness, parse_surviving_mutant_witness_with_fallback,
     parse_watch_scratch_dir, parse_watch_working_dir, persist_pass_output_artifact,
     persist_pass_output_artifact_with_io, plan_build_cache_action, plan_cycle_passes,
-    rehydrate_commit_states, resolve_common_git_dir, resolve_default_signal_log_path,
-    resolve_signal_log_path, run_git_command_with_program, watch_artifacts_dir,
-    write_artifact_bytes, write_artifact_bytes_file, write_signal_line, write_signal_line_file,
+    reader_matches_bounded_bytes, rehydrate_commit_states, resolve_common_git_dir,
+    resolve_default_signal_log_path, resolve_signal_log_path, run_git_command_with_program,
+    watch_artifacts_dir, write_artifact_bytes, write_artifact_bytes_file, write_signal_line,
+    write_signal_line_file,
 };
 
 const OID_A: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -2700,6 +2701,61 @@ mod emit_signal_record_from_parts {
     }
 }
 
+mod reader_matches_bounded_bytes {
+    use super::*;
+
+    struct CountingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl io::Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let rem = &self.data[self.pos..];
+            let n = rem.len().min(buf.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    struct ErrReader;
+
+    impl io::Read for ErrReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "read fail"))
+        }
+    }
+
+    #[test]
+    fn verifies_exact_bytes_within_max_bytes_plus_one_and_rejects_errors() {
+        let mut exact = CountingReader { data: b"hello", pos: 0 };
+        assert!(reader_matches_bounded_bytes(&mut exact, b"hello", 5));
+        assert_eq!(exact.pos, 5);
+
+        let mut shorter = CountingReader { data: b"hel", pos: 0 };
+        assert!(!reader_matches_bounded_bytes(&mut shorter, b"hello", 5));
+
+        let mut damaged = CountingReader { data: b"hxllo", pos: 0 };
+        assert!(!reader_matches_bounded_bytes(&mut damaged, b"hello", 5));
+
+        // Exact max_bytes + 1 overlong payload must be rejected (detects trailing garbage).
+        let mut overlong_one = CountingReader { data: b"hello!", pos: 0 };
+        assert!(!reader_matches_bounded_bytes(&mut overlong_one, b"hello", 5));
+        assert_eq!(overlong_one.pos, 6);
+
+        // Arbitrarily large trailing payload must stop reading at max_bytes + 1.
+        let huge = vec![b'x'; 64];
+        let mut overlong_many = CountingReader { data: &huge, pos: 0 };
+        assert!(!reader_matches_bounded_bytes(&mut overlong_many, &huge[..5], 5));
+        assert_eq!(overlong_many.pos, 6);
+
+        // Read errors fail closed as non-matching.
+        let mut err_reader = ErrReader;
+        assert!(!reader_matches_bounded_bytes(&mut err_reader, b"hello", 5));
+    }
+}
+
 mod persist_pass_output_artifact_with_io {
     use super::*;
 
@@ -2750,7 +2806,7 @@ mod persist_pass_output_artifact_with_io {
                 .is_err()
             );
 
-            // Commit at exact max_bytes boundary + deduplication hit.
+            // Commit at exact max_bytes boundary + verified deduplication hit (skips write & sync).
             let d = persist_pass_output_artifact_with_io(
                 &log_file,
                 &temp_id,
@@ -2766,10 +2822,10 @@ mod persist_pass_output_artifact_with_io {
                     &log_file,
                     &temp_id,
                     b"hello",
-                    MAX_WATCH_PASS_OUTPUT_BYTES,
+                    5,
                     ArtifactDigest::sha256_from_bytes,
-                    write_artifact_bytes_file,
-                    |_| Ok(()),
+                    |_, _| Err(RunnerError::Io { operation: "w", detail: "must skip".to_owned() }),
+                    |_| Err(io::Error::other("must skip")),
                 )
                 .ok(),
                 Some(d.clone())
@@ -2778,6 +2834,89 @@ mod persist_pass_output_artifact_with_io {
                 FileArtifactStore::open_readonly(watch_artifacts_dir(&log_file)).get(&d),
                 ArtifactLookup::Available(b"hello".to_vec())
             );
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn replaces_damaged_overlong_symlink_and_unreadable_artifacts() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-persist-artifact-io-repair");
+            let log_file = dir.join("signals.jsonl");
+            let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(206)?);
+            let d = persist_pass_output_artifact_with_io(
+                &log_file,
+                &temp_id,
+                b"hello",
+                5,
+                ArtifactDigest::sha256_from_bytes,
+                write_artifact_bytes_file,
+                |_| Ok(()),
+            )
+            .ok()?;
+
+            // Damaged (shorter), same-length corrupted, and overlong (> max_bytes) files are atomically replaced.
+            let final_path = watch_artifacts_dir(&log_file).join(d.storage_file_name());
+            for damaged in [&b"hel"[..], &b"hxllo"[..], &b"hello!"[..], &b"hello-extra-bytes"[..]] {
+                fs::write(&final_path, damaged).ok()?;
+                let repaired = persist_pass_output_artifact_with_io(
+                    &log_file,
+                    &temp_id,
+                    b"hello",
+                    5,
+                    ArtifactDigest::sha256_from_bytes,
+                    write_artifact_bytes_file,
+                    |_| Ok(()),
+                )
+                .ok()?;
+                assert_eq!(repaired, d);
+                assert_eq!(fs::read(&final_path).ok().as_deref(), Some(&b"hello"[..]));
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+                // Symlink pointing to matching bytes must NOT be trusted; atomic rename replaces it with a regular file.
+                let outside = dir.join("outside-match");
+                fs::write(&outside, b"hello").ok()?;
+                fs::remove_file(&final_path).ok()?;
+                symlink(&outside, &final_path).ok()?;
+                assert!(fs::symlink_metadata(&final_path).ok()?.file_type().is_symlink());
+                let from_link = persist_pass_output_artifact_with_io(
+                    &log_file,
+                    &temp_id,
+                    b"hello",
+                    5,
+                    ArtifactDigest::sha256_from_bytes,
+                    write_artifact_bytes_file,
+                    |_| Ok(()),
+                )
+                .ok()?;
+                assert_eq!(from_link, d);
+                assert!(fs::symlink_metadata(&final_path).ok()?.file_type().is_file());
+                assert_eq!(fs::read(&final_path).ok().as_deref(), Some(&b"hello"[..]));
+                assert_eq!(fs::read(&outside).ok().as_deref(), Some(&b"hello"[..]));
+
+                // Unreadable regular file (0o000) fails open and is atomically replaced with verified bytes.
+                fs::write(&final_path, b"bad").ok()?;
+                fs::set_permissions(&final_path, fs::Permissions::from_mode(0o000)).ok()?;
+                let from_unreadable = persist_pass_output_artifact_with_io(
+                    &log_file,
+                    &temp_id,
+                    b"hello",
+                    5,
+                    ArtifactDigest::sha256_from_bytes,
+                    write_artifact_bytes_file,
+                    |_| Ok(()),
+                )
+                .ok()?;
+                assert_eq!(from_unreadable, d);
+                assert_eq!(fs::read(&final_path).ok().as_deref(), Some(&b"hello"[..]));
+            }
 
             drop(fs::remove_dir_all(&dir));
             Some(())
@@ -2901,6 +3040,36 @@ mod persist_pass_output_artifact {
             )
             .ok()?;
             assert_eq!(syncs.get(), 1);
+            // Verified matching existing artifact skips rewrite and sync.
+            let syncs_ref2 = Rc::clone(&syncs);
+            let same = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(move |_| {
+                    syncs_ref2.set(syncs_ref2.get() + 1);
+                    Ok(())
+                }),
+                || persist_pass_output_artifact(&log_file, &temp_id, b"pass-bytes"),
+            )
+            .ok()?;
+            assert_eq!(same, digest);
+            assert_eq!(syncs.get(), 1);
+            assert_eq!(
+                FileArtifactStore::open_readonly(watch_artifacts_dir(&log_file)).get(&digest),
+                ArtifactLookup::Available(b"pass-bytes".to_vec())
+            );
+            // Overlong (> MAX_WATCH_PASS_OUTPUT_BYTES) damaged file is atomically replaced.
+            let artifact_path = watch_artifacts_dir(&log_file).join(digest.storage_file_name());
+            fs::write(&artifact_path, vec![b'z'; MAX_WATCH_PASS_OUTPUT_BYTES + 16]).ok()?;
+            let syncs_ref3 = Rc::clone(&syncs);
+            let repaired = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(move |_| {
+                    syncs_ref3.set(syncs_ref3.get() + 1);
+                    Ok(())
+                }),
+                || persist_pass_output_artifact(&log_file, &temp_id, b"pass-bytes"),
+            )
+            .ok()?;
+            assert_eq!(repaired, digest);
+            assert_eq!(syncs.get(), 2);
             assert_eq!(
                 FileArtifactStore::open_readonly(watch_artifacts_dir(&log_file)).get(&digest),
                 ArtifactLookup::Available(b"pass-bytes".to_vec())
@@ -2914,10 +3083,7 @@ mod persist_pass_output_artifact {
     }
 
     /// A signal must not name an artifact that does not have the output.
-    ///
-    /// Known flaw: `T-BUG-WATCH-TRUSTS-DAMAGED-ARTIFACT`. Remove `should_panic` with the fix.
     #[test]
-    #[should_panic(expected = "a new signal names a damaged artifact")]
     fn damaged_artifact_is_not_taken_for_the_output() {
         let dir = fresh_temp_dir("damaged-artifact");
         let log = dir.join("signals.jsonl");
@@ -2928,9 +3094,8 @@ mod persist_pass_output_artifact {
         let again = persist_pass_output_artifact(&log, &ids, b"pass-bytes");
         let bytes = fs::read(&path);
         drop(fs::remove_dir_all(&dir));
-        // The watch may repair the file or refuse to go on.
-        let is_whole = bytes.is_ok_and(|bytes| bytes == b"pass-bytes");
-        assert!(again.is_err() || is_whole, "a new signal names a damaged artifact");
+        assert_eq!(again.ok(), Some(first));
+        assert_eq!(bytes.ok().as_deref(), Some(&b"pass-bytes"[..]));
     }
 }
 
