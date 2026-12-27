@@ -19,22 +19,22 @@ use symbiote_runtime::InMemorySignalLogStore;
 
 use symbiote_babl_runner::error::RunnerError;
 use symbiote_babl_runner::review::{
-    DEFAULT_PREFERENCES_REL_PATH, DetectorTier, ExitSemantics, FindingDisposition,
-    GitRangeInspection, GitRefSpec, GitRefSpecShapeError, MAX_PACK_MANIFEST_BYTES,
-    MAX_PREFERENCES_BYTES, PACK_MANIFEST_FILE_NAME, PackId, PackManifestPath, PackSchemaVersion,
-    PackValidationError, PackVersion, PackVersionShape, PackVersionShapeError, PreferencesPath,
-    ReviewIsolation, ReviewMode, ReviewOptions, RevisionRange, RevisionRangeError, RubricFileRef,
-    SafeGitRefSpec, SignalLogPath, append_signals_jsonl, bounded_signal_summary,
-    build_local_rule_id, derive_affected_crates, execute_review_internal,
-    execute_review_with_runner, execute_review_with_runner_and_default_preferences,
-    extract_detector_command_stances, extract_linked_tags, extract_policy_stances,
-    is_added_panic_shortcut_line, is_added_unpinned_manifest_line, is_added_unsafe_code_line,
-    is_added_verus_escape_line, load_active_stratum_rubrics, parse_diff_added_lines,
-    parse_diff_name_status, parse_pack_manifest, parse_preferences_markdown,
-    parse_preferences_markdown_with, read_bounded_utf8_file, read_bounded_utf8_reader,
-    record_review_signals_to_store, resolve_pack_paths, run_readonly_git_with_program,
-    slugify_rule_component, try_build_observation_event, try_build_tension_event,
-    write_signals_with_io,
+    DEFAULT_PREFERENCES_REL_PATH, DetectorTier, DiffFileChange, DiffFileStatus, ExitSemantics,
+    FindingDisposition, GitRangeInspection, GitRefSpec, GitRefSpecShapeError,
+    MAX_PACK_MANIFEST_BYTES, MAX_PREFERENCES_BYTES, PACK_MANIFEST_FILE_NAME, PackId,
+    PackManifestPath, PackSchemaVersion, PackValidationError, PackVersion, PackVersionShape,
+    PackVersionShapeError, PreferencesPath, ReviewIsolation, ReviewMode, ReviewOptions,
+    RevisionRange, RevisionRangeError, RubricFileRef, SafeGitRefSpec, SignalLogPath,
+    append_signals_jsonl, bounded_signal_summary, build_local_rule_id, derive_affected_crates,
+    execute_review_internal, execute_review_with_runner,
+    execute_review_with_runner_and_default_preferences, extract_detector_command_stances,
+    extract_linked_tags, extract_policy_stances, is_added_panic_shortcut_line,
+    is_added_unpinned_manifest_line, is_added_unsafe_code_line, is_added_verus_escape_line,
+    load_active_stratum_rubrics, parse_diff_added_lines, parse_diff_name_status,
+    parse_pack_manifest, parse_preferences_markdown, parse_preferences_markdown_with,
+    read_bounded_utf8_file, read_bounded_utf8_reader, record_review_signals_to_store,
+    resolve_pack_paths, run_readonly_git_with_program, slugify_rule_component,
+    try_build_observation_event, try_build_tension_event, write_signals_with_io,
 };
 use symbiote_babl_runner::types::OutputFormat;
 
@@ -282,6 +282,14 @@ mod domain_and_closed_sets {
         assert_eq!(FindingDisposition::Inferred.to_claim_status(), ClaimStatus::Inferred);
         assert_eq!(FindingDisposition::Contested.to_claim_status(), ClaimStatus::Contested);
         assert!(FindingDisposition::parse("accepted").is_err());
+
+        for &status in DiffFileStatus::members() {
+            assert_eq!(DiffFileStatus::parse(status.as_str()), Ok(status));
+            assert_eq!(DiffFileStatus::from_str(status.as_str()), Ok(status));
+            assert_eq!(status.to_string(), status.as_str());
+            assert_eq!(status.is_deleted(), !status.triggers_no_python_constraint());
+        }
+        assert!(DiffFileStatus::parse("Z").is_err());
     }
 }
 
@@ -709,7 +717,11 @@ mod helper_edges {
         assert_eq!(extract_detector_command_stances("   && a && ruff check").len(), 1);
         assert_eq!(extract_detector_command_stances("ruff check && ruff check").len(), 1);
 
-        assert_eq!(parse_diff_name_status("R100\0a\0b\0"), Ok(vec!["b".to_owned()]));
+        assert_eq!(
+            parse_diff_name_status("R100\0a\0b\0"),
+            DiffFileChange::try_new(DiffFileStatus::Renamed, Some("a".to_owned()), "b".to_owned())
+                .map(|c| vec![c])
+        );
         assert_eq!(
             parse_diff_added_lines(
                 "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+line1\n"
@@ -717,16 +729,30 @@ mod helper_edges {
             Ok(vec![("a.rs".to_owned(), "line1".to_owned())])
         );
 
-        let too_many_crates: Vec<String> =
-            (0..65).map(|i| format!("crates/crate-{i}/src/lib.rs")).collect();
+        let too_many_crates: Vec<DiffFileChange> = (0..65)
+            .filter_map(|i| {
+                DiffFileChange::try_new(
+                    DiffFileStatus::Modified,
+                    None,
+                    format!("crates/crate-{i}/src/lib.rs"),
+                )
+                .ok()
+            })
+            .collect();
+        assert_eq!(too_many_crates.len(), 65);
         assert!(derive_affected_crates(&too_many_crates).is_err());
-        assert!(
-            derive_affected_crates(&[
+        let ignored_changes: Vec<DiffFileChange> = [
+            DiffFileChange::try_new(
+                DiffFileStatus::Modified,
+                None,
                 "crates/BAD_UPPER/src/lib.rs".to_owned(),
-                "README.md".to_owned()
-            ])
-            .is_ok()
-        );
+            ),
+            DiffFileChange::try_new(DiffFileStatus::Modified, None, "README.md".to_owned()),
+        ]
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect();
+        assert!(derive_affected_crates(&ignored_changes).is_ok());
 
         let too_many_tags: Vec<(String, String)> =
             (0..65).map(|i| ("a.rs".to_owned(), format!("@TAG-{i}"))).collect();
@@ -1133,6 +1159,16 @@ Intro bullet before heading ignored:
                     WorkStratum::L4,
                     "M\0spec/PREFERENCES.md\0",
                     "diff --git a/spec/PREFERENCES.md b/spec/PREFERENCES.md\n",
+                ),
+                (
+                    WorkStratum::L4,
+                    "D\0tool.py\0",
+                    "diff --git a/tool.py b/tool.py\n--- a/tool.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 1\n",
+                ),
+                (
+                    WorkStratum::L4,
+                    "R100\0crates/alpha/src/old.py\0skills/moved.txt\0",
+                    "diff --git a/crates/alpha/src/old.py b/skills/moved.txt\nrename from crates/alpha/src/old.py\nrename to skills/moved.txt\n",
                 ),
             ] {
                 let mut r = scripted_git_runner(oid, names, patch);
@@ -2019,9 +2055,353 @@ mod hunk_remaining {
     }
 }
 
+mod diff_file_status {
+    use core::str::FromStr;
+    use symbiote_babl_runner::review::DiffFileStatus;
+
+    #[test]
+    fn round_trips_wire_values_and_rejects_unknown_letters() {
+        for &status in DiffFileStatus::members() {
+            assert_eq!(DiffFileStatus::parse(status.as_str()), Ok(status));
+            assert_eq!(DiffFileStatus::from_str(status.as_str()), Ok(status));
+            assert_eq!(status.to_string(), status.as_str());
+        }
+        assert!(DiffFileStatus::parse("Z").is_err());
+        assert!(DiffFileStatus::parse("").is_err());
+    }
+
+    mod has_source_path {
+        use symbiote_babl_runner::review::DiffFileStatus;
+
+        #[test]
+        fn returns_true_only_for_renamed_and_copied() {
+            for &status in DiffFileStatus::members() {
+                let expected = matches!(status, DiffFileStatus::Renamed | DiffFileStatus::Copied);
+                assert_eq!(status.has_source_path(), expected);
+            }
+        }
+    }
+
+    mod source_path_is_affected {
+        use symbiote_babl_runner::review::DiffFileStatus;
+
+        #[test]
+        fn returns_true_only_for_renamed() {
+            for &status in DiffFileStatus::members() {
+                let expected = matches!(status, DiffFileStatus::Renamed);
+                assert_eq!(status.source_path_is_affected(), expected);
+                if expected {
+                    assert!(status.has_source_path());
+                }
+            }
+        }
+    }
+
+    mod is_deleted {
+        use symbiote_babl_runner::review::DiffFileStatus;
+
+        #[test]
+        fn returns_true_only_for_deleted() {
+            for &status in DiffFileStatus::members() {
+                assert_eq!(status.is_deleted(), matches!(status, DiffFileStatus::Deleted));
+            }
+        }
+    }
+
+    mod triggers_no_python_constraint {
+        use symbiote_babl_runner::review::DiffFileStatus;
+
+        #[test]
+        fn excludes_only_deleted() {
+            for &status in DiffFileStatus::members() {
+                assert_eq!(
+                    status.triggers_no_python_constraint(),
+                    !matches!(status, DiffFileStatus::Deleted)
+                );
+            }
+        }
+    }
+}
+
+mod diff_file_change {
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::{DiffFileChange, DiffFileStatus};
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn enforces_non_empty_paths_and_status_old_path_parity() {
+            for &status in DiffFileStatus::members() {
+                if status.has_source_path() {
+                    let ok = DiffFileChange::try_new(
+                        status,
+                        Some("old.rs".to_owned()),
+                        "new.rs".to_owned(),
+                    );
+                    assert!(ok.is_ok());
+                    if let Ok(change) = ok {
+                        assert_eq!(change.status(), status);
+                        assert_eq!(change.path(), "new.rs");
+                        assert_eq!(change.old_path(), Some("old.rs"));
+                    }
+                    assert!(matches!(
+                        DiffFileChange::try_new(status, None, "new.rs".to_owned()),
+                        Err(RunnerError::InvalidConfig { field: "rev", .. })
+                    ));
+                    assert!(matches!(
+                        DiffFileChange::try_new(status, Some(String::new()), "new.rs".to_owned()),
+                        Err(RunnerError::InvalidConfig { field: "rev", .. })
+                    ));
+                } else {
+                    let ok = DiffFileChange::try_new(status, None, "file.rs".to_owned());
+                    assert!(ok.is_ok());
+                    if let Ok(change) = ok {
+                        assert_eq!(change.status(), status);
+                        assert_eq!(change.path(), "file.rs");
+                        assert_eq!(change.old_path(), None);
+                    }
+                    assert!(matches!(
+                        DiffFileChange::try_new(
+                            status,
+                            Some("unexpected.rs".to_owned()),
+                            "file.rs".to_owned(),
+                        ),
+                        Err(RunnerError::InvalidConfig { field: "rev", .. })
+                    ));
+                }
+                assert!(matches!(
+                    DiffFileChange::try_new(
+                        status,
+                        status.has_source_path().then(|| "old.rs".to_owned()),
+                        String::new(),
+                    ),
+                    Err(RunnerError::InvalidConfig { field: "rev", .. })
+                ));
+            }
+        }
+    }
+
+    mod status {
+        use super::*;
+
+        #[test]
+        fn returns_stored_status() {
+            let change = DiffFileChange::try_new(DiffFileStatus::Deleted, None, "a.py".to_owned());
+            assert_eq!(change.map(|c| c.status()), Ok(DiffFileStatus::Deleted));
+        }
+    }
+
+    mod path {
+        use super::*;
+
+        #[test]
+        fn borrows_destination_path() {
+            let change = DiffFileChange::try_new(
+                DiffFileStatus::Renamed,
+                Some("old.rs".to_owned()),
+                "new.rs".to_owned(),
+            );
+            assert_eq!(change.as_ref().map(DiffFileChange::path), Ok("new.rs"));
+        }
+    }
+
+    mod old_path {
+        use super::*;
+
+        #[test]
+        fn borrows_source_path_when_present() {
+            let single = DiffFileChange::try_new(DiffFileStatus::Added, None, "a.rs".to_owned());
+            assert_eq!(single.as_ref().map(DiffFileChange::old_path), Ok(None));
+            let copied = DiffFileChange::try_new(
+                DiffFileStatus::Copied,
+                Some("src.rs".to_owned()),
+                "dst.rs".to_owned(),
+            );
+            assert_eq!(copied.as_ref().map(DiffFileChange::old_path), Ok(Some("src.rs")));
+        }
+    }
+
+    mod affected_old_path {
+        use super::*;
+
+        #[test]
+        fn returns_old_path_only_for_renamed() {
+            let renamed = DiffFileChange::try_new(
+                DiffFileStatus::Renamed,
+                Some("old.rs".to_owned()),
+                "new.rs".to_owned(),
+            );
+            assert_eq!(renamed.as_ref().map(DiffFileChange::affected_old_path), Ok(Some("old.rs")));
+
+            let copied = DiffFileChange::try_new(
+                DiffFileStatus::Copied,
+                Some("src.rs".to_owned()),
+                "dst.rs".to_owned(),
+            );
+            assert_eq!(copied.as_ref().map(DiffFileChange::affected_old_path), Ok(None));
+
+            let deleted =
+                DiffFileChange::try_new(DiffFileStatus::Deleted, None, "del.rs".to_owned());
+            assert_eq!(deleted.as_ref().map(DiffFileChange::affected_old_path), Ok(None));
+        }
+    }
+
+    mod any_affected_path {
+        use super::*;
+
+        #[test]
+        fn checks_destination_for_all_statuses_and_source_only_for_renamed() {
+            let renamed = DiffFileChange::try_new(
+                DiffFileStatus::Renamed,
+                Some("crates/one/src/lib.rs".to_owned()),
+                "docs/notes.md".to_owned(),
+            );
+            assert!(renamed.is_ok());
+            if let Ok(c) = renamed {
+                assert!(c.any_affected_path(|p| p.starts_with("docs/")));
+                assert!(c.any_affected_path(|p| p.starts_with("crates/")));
+                assert!(!c.any_affected_path(|p| p.starts_with("skills/")));
+            }
+
+            let copied = DiffFileChange::try_new(
+                DiffFileStatus::Copied,
+                Some("crates/one/src/lib.rs".to_owned()),
+                "docs/notes.md".to_owned(),
+            );
+            assert!(copied.is_ok());
+            if let Ok(c) = copied {
+                assert!(c.any_affected_path(|p| p.starts_with("docs/")));
+                assert!(!c.any_affected_path(|p| p.starts_with("crates/")));
+            }
+
+            let deleted = DiffFileChange::try_new(
+                DiffFileStatus::Deleted,
+                None,
+                "crates/one/src/lib.rs".to_owned(),
+            );
+            assert!(deleted.is_ok());
+            if let Ok(c) = deleted {
+                assert!(c.any_affected_path(|p| p.starts_with("crates/")));
+                assert!(!c.any_affected_path(|p| p.starts_with("skills/")));
+            }
+        }
+    }
+}
+
+mod is_disallowed_python_file_change {
+    use symbiote_babl_runner::review::{
+        DiffFileChange, DiffFileStatus, is_disallowed_python_file_change,
+    };
+
+    #[test]
+    fn excludes_deleted_python_and_flags_present_python_destinations() {
+        for &status in DiffFileStatus::members() {
+            let old = status.has_source_path().then(|| "old.txt".to_owned());
+            let py_dst = DiffFileChange::try_new(status, old.clone(), "tool.py".to_owned());
+            assert!(py_dst.is_ok());
+            if let Ok(c) = py_dst {
+                assert_eq!(is_disallowed_python_file_change(&c), status != DiffFileStatus::Deleted);
+            }
+
+            let upper_py = DiffFileChange::try_new(status, old.clone(), "TOOL.PY".to_owned());
+            assert!(upper_py.is_ok());
+            if let Ok(c) = upper_py {
+                assert_eq!(is_disallowed_python_file_change(&c), status != DiffFileStatus::Deleted);
+            }
+
+            let non_py = DiffFileChange::try_new(status, old, "tool.rs".to_owned());
+            assert!(non_py.is_ok());
+            if let Ok(c) = non_py {
+                assert!(!is_disallowed_python_file_change(&c));
+            }
+        }
+
+        // Renaming `.py` -> `.txt` leaves no `.py` file behind; `.py` -> `.py` still triggers.
+        let py_to_txt = DiffFileChange::try_new(
+            DiffFileStatus::Renamed,
+            Some("tool.py".to_owned()),
+            "tool.txt".to_owned(),
+        );
+        assert_eq!(py_to_txt.as_ref().map(is_disallowed_python_file_change), Ok(false));
+
+        let py_to_py = DiffFileChange::try_new(
+            DiffFileStatus::Renamed,
+            Some("old.py".to_owned()),
+            "new.py".to_owned(),
+        );
+        assert_eq!(py_to_py.as_ref().map(is_disallowed_python_file_change), Ok(true));
+    }
+}
+
+mod derive_affected_crates {
+    use symbiote_babl_runner::review::{DiffFileChange, DiffFileStatus, derive_affected_crates};
+
+    #[test]
+    fn includes_deleted_files_and_both_paths_of_renames_but_not_copy_sources() {
+        let changes: Vec<DiffFileChange> = [
+            DiffFileChange::try_new(
+                DiffFileStatus::Deleted,
+                None,
+                "crates/alpha/src/lib.rs".to_owned(),
+            ),
+            DiffFileChange::try_new(
+                DiffFileStatus::Renamed,
+                Some("crates/beta/src/old.rs".to_owned()),
+                "crates/gamma/src/new.rs".to_owned(),
+            ),
+            DiffFileChange::try_new(
+                DiffFileStatus::Renamed,
+                Some("apps/symbiote/src/old.rs".to_owned()),
+                "docs/notes.md".to_owned(),
+            ),
+            DiffFileChange::try_new(
+                DiffFileStatus::Copied,
+                Some("crates/untouched/src/lib.rs".to_owned()),
+                "xtask/src/copied.rs".to_owned(),
+            ),
+            DiffFileChange::try_new(
+                DiffFileStatus::Modified,
+                None,
+                "crates/BAD_UPPER/src/lib.rs".to_owned(),
+            ),
+            DiffFileChange::try_new(
+                DiffFileStatus::Renamed,
+                Some("docs/old.md".to_owned()),
+                "docs/new.md".to_owned(),
+            ),
+            DiffFileChange::try_new(DiffFileStatus::Added, None, "README.md".to_owned()),
+        ]
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect();
+        assert_eq!(changes.len(), 7);
+
+        let derived = derive_affected_crates(&changes);
+        assert!(derived.is_ok());
+        if let Ok(crates) = derived {
+            let names: Vec<&str> =
+                crates.as_slice().iter().map(symbiote_babl::CrateName::as_str).collect();
+            assert_eq!(names, vec!["alpha", "beta", "gamma", "symbiote", "xtask"]);
+        }
+
+        let too_many: Vec<DiffFileChange> = (0..65)
+            .filter_map(|i| {
+                DiffFileChange::try_new(
+                    DiffFileStatus::Modified,
+                    None,
+                    format!("crates/crate-{i}/src/lib.rs"),
+                )
+                .ok()
+            })
+            .collect();
+        assert!(derive_affected_crates(&too_many).is_err());
+    }
+}
+
 mod parse_diff_name_status {
     use symbiote_babl_runner::error::RunnerError;
-    use symbiote_babl_runner::review::parse_diff_name_status;
+    use symbiote_babl_runner::review::{DiffFileChange, DiffFileStatus, parse_diff_name_status};
 
     #[test]
     fn parses_nul_delimited_statuses_and_rejects_malformed_records() {
@@ -2037,27 +2417,44 @@ mod parse_diff_name_status {
             "R100\0src_ren.rs\0dst_ren.rs\0",
             "C095\0src_cp.rs\0dst_cp.rs\0",
             "M\0docs/a b.md\0",
+            "M100\0docs/a b.md\0",
         );
-        assert_eq!(
-            parse_diff_name_status(input),
-            Ok(vec![
-                "broken.rs".to_owned(),
-                "conflict.rs".to_owned(),
+        let expected: Vec<DiffFileChange> = [
+            DiffFileChange::try_new(DiffFileStatus::Broken, None, "broken.rs".to_owned()),
+            DiffFileChange::try_new(DiffFileStatus::Unmerged, None, "conflict.rs".to_owned()),
+            DiffFileChange::try_new(
+                DiffFileStatus::Added,
+                None,
                 "crates/one/src/\u{e9}.rs".to_owned(),
-                "docs/a b.md".to_owned(),
+            ),
+            DiffFileChange::try_new(DiffFileStatus::Modified, None, "docs/a b.md".to_owned()),
+            DiffFileChange::try_new(
+                DiffFileStatus::Copied,
+                Some("src_cp.rs".to_owned()),
                 "dst_cp.rs".to_owned(),
+            ),
+            DiffFileChange::try_new(
+                DiffFileStatus::Renamed,
+                Some("src_ren.rs".to_owned()),
                 "dst_ren.rs".to_owned(),
-                "link.rs".to_owned(),
-                "old.rs".to_owned(),
-                "unknown.rs".to_owned(),
-            ])
-        );
+            ),
+            DiffFileChange::try_new(DiffFileStatus::TypeChanged, None, "link.rs".to_owned()),
+            DiffFileChange::try_new(DiffFileStatus::Deleted, None, "old.rs".to_owned()),
+            DiffFileChange::try_new(DiffFileStatus::Unknown, None, "unknown.rs".to_owned()),
+        ]
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect();
+        assert_eq!(expected.len(), 9);
+        assert_eq!(parse_diff_name_status(input), Ok(expected));
 
         for bad in [
             "M\ta.rs\n",
             "M\0a.rs",
             "Z\0a.rs\0",
+            "\u{e9}\0a.rs\0",
             "MM\0a.rs\0",
+            "A100\0a.rs\0",
             "R\0a.rs\0b.rs\0",
             "Rbad\0a.rs\0b.rs\0",
             "\0a.rs\0",
@@ -2254,20 +2651,38 @@ mod check_patch_accounts_for_changed_files {
     use std::collections::BTreeSet;
 
     use symbiote_babl_runner::error::RunnerError;
-    use symbiote_babl_runner::review::{ParsedDiffPatch, check_patch_accounts_for_changed_files};
+    use symbiote_babl_runner::review::{
+        DiffFileChange, DiffFileStatus, ParsedDiffPatch, check_patch_accounts_for_changed_files,
+    };
 
     #[test]
     fn accepts_complete_patch_and_rejects_missing_changed_file() {
         let seen_files: BTreeSet<String> =
             ["a.rs".to_owned(), "b.rs".to_owned()].into_iter().collect();
         let patch = ParsedDiffPatch { seen_files, added_lines: Vec::new() };
-        assert_eq!(
-            check_patch_accounts_for_changed_files(&["a.rs".to_owned(), "b.rs".to_owned()], &patch),
-            Ok(())
-        );
+        let present: Vec<DiffFileChange> = [
+            DiffFileChange::try_new(DiffFileStatus::Modified, None, "a.rs".to_owned()),
+            DiffFileChange::try_new(
+                DiffFileStatus::Renamed,
+                Some("old.rs".to_owned()),
+                "b.rs".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect();
+        assert_eq!(present.len(), 2);
+        assert_eq!(check_patch_accounts_for_changed_files(&present, &patch), Ok(()));
         assert_eq!(check_patch_accounts_for_changed_files(&[], &patch), Ok(()));
+        let with_missing: Vec<DiffFileChange> = [
+            DiffFileChange::try_new(DiffFileStatus::Modified, None, "a.rs".to_owned()),
+            DiffFileChange::try_new(DiffFileStatus::Deleted, None, "missing.rs".to_owned()),
+        ]
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect();
         assert!(matches!(
-            check_patch_accounts_for_changed_files(&["a.rs".to_owned(), "missing.rs".to_owned()], &patch),
+            check_patch_accounts_for_changed_files(&with_missing, &patch),
             Err(RunnerError::InvalidConfig { field: "rev", ref detail })
                 if detail.contains("missing.rs")
         ));

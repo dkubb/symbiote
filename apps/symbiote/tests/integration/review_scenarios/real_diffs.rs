@@ -284,9 +284,8 @@ fn change_with_many_tags_is_reviewed() {
     assert!(is_found, "a change with many tags has no review: {:?}", told.err());
 }
 
-/// Known flaw: `T-BUG-REVIEW-BLAMES-DELETED-PYTHON`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/review.feature` (`@REVIEW-08`).
 #[test]
-#[should_panic(expected = "the change takes the last script away")]
 fn deleted_python_file_is_no_finding() {
     let mut repo = Repo::new("python").expect("a repository");
     let pack = FOREIGN_PACK_YAML.replace("  - id: no-unsafe\n", "  - id: no-python\n");
@@ -299,4 +298,69 @@ fn deleted_python_file_is_no_finding() {
     fs::remove_file(repo.dir.join("repo/tool.py")).expect("a script");
     let deleted = repo.review().expect("a review");
     assert!(!finds(&deleted, "no-python"), "the change takes the last script away");
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-08`).
+#[test]
+fn deleted_and_renamed_files_keep_separation_and_crate_attribution_while_scoping_no_python() {
+    // 1. Renaming `.py` -> `.txt` leaves no `.py` file behind (no finding);
+    //    renaming `.txt` -> `.py` or `.py` -> `.py` still triggers `no-python`.
+    let mut repo = Repo::new("python-rename").expect("a repository");
+    let pack = FOREIGN_PACK_YAML.replace("  - id: no-unsafe\n", "  - id: no-python\n");
+    fs::write(repo.dir.join(symbiote::PACK_MANIFEST_FILE_NAME), pack).expect("a pack");
+    repo.write("tool.py", "x = 1\n").expect("seed python");
+    repo.commit().expect("seed commit");
+    repo.git(&["tag", "-f", "base"]).expect("move base");
+
+    repo.git(&["mv", "tool.py", "tool.txt"]).expect("rename py to txt");
+    let renamed_away = repo.review().expect("review py->txt");
+    assert!(!finds(&renamed_away, "no-python"));
+
+    repo.git(&["tag", "-f", "base"]).expect("move base");
+    repo.git(&["mv", "tool.txt", "script.py"]).expect("rename txt to py");
+    let renamed_into = repo.review().expect("review txt->py");
+    assert!(finds(&renamed_into, "no-python"));
+
+    repo.git(&["tag", "-f", "base"]).expect("move base");
+    repo.git(&["mv", "script.py", "renamed.py"]).expect("rename py to py");
+    let renamed_py_to_py = repo.review().expect("review py->py");
+    assert!(finds(&renamed_py_to_py, "no-python"));
+
+    // 2. Deleting a product source file alongside an SDLC edit still triggers
+    //    `no-self-grading` and attributes the deleted file's crate.
+    let mut mixed_repo = Repo::new("delete-mixed").expect("a repository");
+    fs::remove_file(mixed_repo.dir.join("repo/crates/one/src/lib.rs")).expect("delete product");
+    mixed_repo.write("skills/note.md", "# note\n").expect("add sdlc");
+    let mixed = mixed_repo.review().expect("review delete product + sdlc");
+    assert!(finds(&mixed, "no-self-grading"));
+    let mixed_crates: Vec<&str> =
+        mixed.affected_crates.as_slice().iter().map(symbiote_babl::CrateName::as_str).collect();
+    assert_eq!(mixed_crates, vec!["one"]);
+
+    // 3. Renaming a source file across crates attributes BOTH old and new crates,
+    //    and renaming a product file into `skills/` triggers `no-self-grading`.
+    let mut move_repo = Repo::new("rename-crates").expect("a repository");
+    fs::create_dir_all(move_repo.dir.join("repo/crates/two/src")).expect("crate two dir");
+    move_repo
+        .git(&["mv", "crates/one/src/lib.rs", "crates/two/src/lib.rs"])
+        .expect("rename across crates");
+    let moved = move_repo.review().expect("review cross-crate rename");
+    let moved_crates: Vec<&str> =
+        moved.affected_crates.as_slice().iter().map(symbiote_babl::CrateName::as_str).collect();
+    assert_eq!(moved_crates, vec!["one", "two"]);
+
+    move_repo.git(&["tag", "-f", "base"]).expect("move base");
+    fs::create_dir_all(move_repo.dir.join("repo/skills")).expect("skills dir");
+    move_repo
+        .git(&["mv", "crates/two/src/lib.rs", "skills/moved.rs"])
+        .expect("rename product into sdlc");
+    let cross_boundary = move_repo.review().expect("review product->sdlc rename");
+    assert!(finds(&cross_boundary, "no-self-grading"));
+    let cross_crates: Vec<&str> = cross_boundary
+        .affected_crates
+        .as_slice()
+        .iter()
+        .map(symbiote_babl::CrateName::as_str)
+        .collect();
+    assert_eq!(cross_crates, vec!["two"]);
 }

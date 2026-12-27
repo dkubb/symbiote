@@ -332,6 +332,39 @@ pub enum FindingDisposition {
     Contested,
 }
 
+/// Closed Git `diff --name-status` file-change status classification.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiffFileStatus {
+    /// File was added (`A`).
+    #[verin(wire = "A")]
+    Added,
+    /// File content or mode was modified (`M`).
+    #[verin(wire = "M")]
+    Modified,
+    /// File was deleted (`D`).
+    #[verin(wire = "D")]
+    Deleted,
+    /// File was renamed from a source path to a destination path (`R<score>`).
+    #[verin(wire = "R")]
+    Renamed,
+    /// File was copied from a source path to a destination path (`C<score>`).
+    #[verin(wire = "C")]
+    Copied,
+    /// File type changed, such as regular file to symlink (`T`).
+    #[verin(wire = "T")]
+    TypeChanged,
+    /// File is unmerged (`U`).
+    #[verin(wire = "U")]
+    Unmerged,
+    /// Git reported an unknown change status (`X`).
+    #[verin(wire = "X")]
+    Unknown,
+    /// Pairing between source and destination broke (`B`).
+    #[verin(wire = "B")]
+    Broken,
+}
+
 verin::verus! {
     impl PackSchemaVersion {
         /// Return the underlying positive manifest schema discriminator (`1`).
@@ -385,6 +418,92 @@ verin::verus! {
         ensures
             SignalSource::CrossReview.spec_is_automated(),
             !disposition.spec_claim_status().spec_requires_human_ruling(),
+    {
+    }
+
+    impl DiffFileStatus {
+        /// Spec predicate: `true` iff `git diff --name-status -z` emits a source
+        /// path before the destination path (`Renamed` or `Copied`).
+        pub open spec fn spec_has_source_path(self) -> bool {
+            matches!(self, Self::Renamed | Self::Copied)
+        }
+
+        /// Spec predicate: `true` iff this change also alters or removes the
+        /// source path (`Renamed`), so both source and destination paths count
+        /// as affected.
+        pub open spec fn spec_source_path_is_affected(self) -> bool {
+            matches!(self, Self::Renamed)
+        }
+
+        /// Spec predicate: `true` iff this change removes the file (`Deleted`).
+        pub open spec fn spec_is_deleted(self) -> bool {
+            matches!(self, Self::Deleted)
+        }
+
+        /// Spec predicate: `true` iff a `.py` destination path under this status
+        /// triggers the `no-python` hard constraint (every status except `Deleted`).
+        pub open spec fn spec_triggers_no_python_constraint(self) -> bool {
+            !self.spec_is_deleted()
+        }
+
+        /// Return `true` iff `git diff --name-status -z` emits a source path
+        /// before the destination path (`Renamed` or `Copied`).
+        #[inline]
+        #[must_use]
+        pub const fn has_source_path(self) -> (out: bool)
+            ensures
+                out == self.spec_has_source_path(),
+                out <==> (self == Self::Renamed || self == Self::Copied),
+        {
+            matches!(self, Self::Renamed | Self::Copied)
+        }
+
+        /// Return `true` iff this change also alters or removes its source path
+        /// (`Renamed`).
+        #[inline]
+        #[must_use]
+        pub const fn source_path_is_affected(self) -> (out: bool)
+            ensures
+                out == self.spec_source_path_is_affected(),
+                out <==> (self == Self::Renamed),
+                out ==> self.spec_has_source_path(),
+        {
+            matches!(self, Self::Renamed)
+        }
+
+        /// Return `true` iff this change deletes the file (`Deleted`).
+        #[inline]
+        #[must_use]
+        pub const fn is_deleted(self) -> (out: bool)
+            ensures
+                out == self.spec_is_deleted(),
+                out <==> (self == Self::Deleted),
+        {
+            matches!(self, Self::Deleted)
+        }
+
+        /// Return `true` iff a `.py` destination path under this status triggers
+        /// the `no-python` hard constraint (every status except [`Self::Deleted`]).
+        #[inline]
+        #[must_use]
+        pub const fn triggers_no_python_constraint(self) -> (out: bool)
+            ensures
+                out == self.spec_triggers_no_python_constraint(),
+                out <==> (self != Self::Deleted),
+        {
+            !self.is_deleted()
+        }
+    }
+
+    /// Formal proof that [`DiffFileStatus::Deleted`] is the sole status excluded
+    /// from the `no-python` constraint, never carries a source path, and cleanly
+    /// partitions the closed status set against `spec_triggers_no_python_constraint`.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_diff_file_status_no_python_partition(status: DiffFileStatus)
+        ensures
+            status.spec_is_deleted() <==> !status.spec_triggers_no_python_constraint(),
+            status.spec_source_path_is_affected() ==> status.spec_has_source_path(),
+            status.spec_is_deleted() ==> !status.spec_has_source_path(),
     {
     }
 
@@ -1028,9 +1147,10 @@ pub struct ReviewSummary {
     pub hard_constraint_count: usize,
     /// Count of active-stratum detectors selected from the pack.
     pub active_detector_count: usize,
-    /// Changed repository-relative file paths observed in `BASE..HEAD`.
+    /// Changed repository-relative destination file paths observed in `BASE..HEAD`.
     pub changed_files: Vec<String>,
-    /// Affected workspace crate names derived from `changed_files`.
+    /// Affected workspace crate names derived from changed files (including both
+    /// source and destination paths of renamed files).
     pub affected_crates: AffectedCrates,
     /// Optional append-only JSONL signal log written during this review.
     pub output_log: Option<SignalLogPath>,
@@ -1911,13 +2031,102 @@ pub fn build_local_rule_id(slug: &str) -> Result<RuleId, RunnerError> {
         .map_err(|err| RunnerError::InvalidConfig { field: "preferences", detail: err.to_string() })
 }
 
+/// One validated file change parsed from `git diff --name-status -z`.
+///
+/// Preserves the closed [`DiffFileStatus`] alongside the destination path and
+/// (for [`DiffFileStatus::Renamed`] and [`DiffFileStatus::Copied`]) the source
+/// path, enforcing that single-path statuses never carry `old_path` and
+/// two-path statuses always carry a non-empty `old_path`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DiffFileChange {
+    path: String,
+    status: DiffFileStatus,
+    old_path: Option<String>,
+}
+
+impl DiffFileChange {
+    /// Construct a validated [`DiffFileChange`] enforcing status-path parity
+    /// and non-empty paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunnerError::InvalidConfig`] when `path` is empty, a two-path
+    /// status (`Renamed` or `Copied`) omits or empties `old_path`, or a
+    /// single-path status supplies `old_path`.
+    pub fn try_new(
+        status: DiffFileStatus,
+        old_path: Option<String>,
+        path: String,
+    ) -> Result<Self, RunnerError> {
+        if path.is_empty() {
+            return Err(diff_parse_err(format!(
+                "missing path for `{status}` in git diff --name-status -z"
+            )));
+        }
+        let validated_old = match (status.has_source_path(), old_path) {
+            (true, Some(src)) if !src.is_empty() => Some(src),
+            (true, _) => {
+                return Err(diff_parse_err(format!(
+                    "missing source path for `{status}` in git diff --name-status -z"
+                )));
+            }
+            (false, None) => None,
+            (false, Some(_)) => {
+                return Err(diff_parse_err(format!(
+                    "unexpected source path for single-path status `{status}`"
+                )));
+            }
+        };
+        Ok(Self { path, status, old_path: validated_old })
+    }
+
+    /// Return the closed [`DiffFileStatus`] of this file change.
+    #[inline]
+    #[must_use]
+    pub const fn status(&self) -> DiffFileStatus {
+        self.status
+    }
+
+    /// Borrow the destination repository-relative path (or deleted path for [`DiffFileStatus::Deleted`]).
+    #[inline]
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Borrow the source repository-relative path for [`DiffFileStatus::Renamed`]
+    /// and [`DiffFileStatus::Copied`], or `None` for single-path statuses.
+    #[inline]
+    #[must_use]
+    pub fn old_path(&self) -> Option<&str> {
+        self.old_path.as_deref()
+    }
+
+    /// Borrow the source path when this change also alters or removes it
+    /// ([`DiffFileStatus::Renamed`]), or `None` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn affected_old_path(&self) -> Option<&str> {
+        if self.status.source_path_is_affected() { self.old_path.as_deref() } else { None }
+    }
+
+    /// Return `true` iff any path affected by this change satisfies `predicate`.
+    ///
+    /// Evaluates the destination path for every status (including `Deleted`),
+    /// and also evaluates the source path for [`DiffFileStatus::Renamed`].
+    #[must_use]
+    pub fn any_affected_path(&self, mut predicate: impl FnMut(&str) -> bool) -> bool {
+        predicate(&self.path) || self.affected_old_path().is_some_and(predicate)
+    }
+}
+
 /// Read-only inspection snapshot of a pinned `BASE..HEAD` Git revision range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRangeInspection {
     /// Resolved commit OID of `HEAD` in the revision range.
     pub head_commit_oid: GitOid,
-    /// Sorted repository-relative paths changed across the range.
-    pub changed_files: Vec<String>,
+    /// Sorted file changes with preserved Git diff status across the range.
+    pub changed_files: Vec<DiffFileChange>,
     /// Added `(file, line)` pairs extracted from unified diff hunks.
     pub added_lines: Vec<(String, String)>,
     /// Derived bounded affected workspace crates.
@@ -1964,25 +2173,37 @@ fn run_readonly_git(
     run_readonly_git_with_program(runner, "git", args)
 }
 
-/// Derive bounded affected workspace crates from changed repository paths.
+fn crate_name_for_path(path: &str) -> Option<CrateName> {
+    let candidate = if let Some(rest) = path.strip_prefix("crates/") {
+        rest.split('/').next()
+    } else if path.starts_with("apps/symbiote/") {
+        Some("symbiote")
+    } else if path.starts_with("xtask/") {
+        Some("xtask")
+    } else {
+        None
+    };
+    candidate.and_then(|raw_name| CrateName::try_new(raw_name.to_owned()).ok())
+}
+
+/// Derive bounded affected workspace crates from changed repository entries.
+///
+/// Includes the destination path for every status (including deleted source
+/// files) and also includes the source path for [`DiffFileStatus::Renamed`].
 ///
 /// # Errors
 ///
 /// Returns [`RunnerError::InvalidConfig`] if affected crates exceed bounds.
-pub fn derive_affected_crates(changed_files: &[String]) -> Result<AffectedCrates, RunnerError> {
+pub fn derive_affected_crates(
+    changed_files: &[DiffFileChange],
+) -> Result<AffectedCrates, RunnerError> {
     let mut names = BTreeSet::new();
-    for path in changed_files {
-        let candidate = if let Some(rest) = path.strip_prefix("crates/") {
-            rest.split('/').next()
-        } else if path.starts_with("apps/symbiote/") {
-            Some("symbiote")
-        } else if path.starts_with("xtask/") {
-            Some("xtask")
-        } else {
-            None
-        };
-        if let Some(raw_name) = candidate
-            && let Ok(crate_name) = CrateName::try_new(raw_name.to_owned())
+    for change in changed_files {
+        if let Some(crate_name) = crate_name_for_path(change.path()) {
+            let _ = names.insert(crate_name);
+        }
+        if let Some(old_path) = change.affected_old_path()
+            && let Some(crate_name) = crate_name_for_path(old_path)
         {
             let _ = names.insert(crate_name);
         }
@@ -2219,50 +2440,57 @@ fn parse_hunk_header_body(after_open: &str, line: &str) -> Result<HunkRemaining,
     Ok(HunkRemaining { old_remaining, new_remaining })
 }
 
-fn classify_diff_status_two_path(status: &str) -> Option<bool> {
-    let (&first, rest) = status.as_bytes().split_first()?;
-    match first {
-        b'R' | b'C' => (!rest.is_empty() && rest.iter().all(u8::is_ascii_digit)).then_some(true),
-        b'A' | b'M' | b'D' | b'T' | b'U' | b'X' | b'B' => rest.is_empty().then_some(false),
-        _ => None,
+fn parse_diff_status_token(raw: &str) -> Option<DiffFileStatus> {
+    let (head, rest) = raw.split_at_checked(1)?;
+    let status = DiffFileStatus::parse(head).ok()?;
+    if status.has_source_path() {
+        (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then_some(status)
+    } else if status == DiffFileStatus::Modified {
+        rest.bytes().all(|b| b.is_ascii_digit()).then_some(status)
+    } else {
+        rest.is_empty().then_some(status)
     }
 }
 
-/// Parse sorted unique changed destination paths from `git diff --name-status -z` stdout.
+/// Parse sorted unique status-preserving file changes from `git diff --name-status -z` stdout.
 ///
 /// # Errors
 ///
 /// Returns [`RunnerError::InvalidConfig`] if `stdout` is non-empty without a
 /// trailing NUL terminator, contains an unrecognized Git status token, or omits
 /// a required path field.
-pub fn parse_diff_name_status(stdout: &str) -> Result<Vec<String>, RunnerError> {
+pub fn parse_diff_name_status(stdout: &str) -> Result<Vec<DiffFileChange>, RunnerError> {
     if stdout.is_empty() {
         return Ok(Vec::new());
     }
     let Some(body) = stdout.strip_suffix('\0') else {
         return Err(diff_parse_err("git diff --name-status -z output must be NUL-terminated"));
     };
-    let mut paths = BTreeSet::new();
+    let mut changes = BTreeSet::new();
     let mut tokens = body.split('\0');
-    while let Some(status) = tokens.next() {
-        let Some(is_two_path) = classify_diff_status_two_path(status) else {
+    while let Some(raw_status) = tokens.next() {
+        let Some(status) = parse_diff_status_token(raw_status) else {
             return Err(diff_parse_err(format!(
-                "unexpected status `{status}` in git diff --name-status -z output"
+                "unexpected status `{raw_status}` in git diff --name-status -z output"
             )));
         };
-        if is_two_path {
-            let _old_path = tokens.next().filter(|p| !p.is_empty()).ok_or_else(|| {
+        let old_path = if status.has_source_path() {
+            let src = tokens.next().ok_or_else(|| {
                 diff_parse_err(format!(
-                    "missing source path for `{status}` in git diff --name-status -z"
+                    "missing source path for `{raw_status}` in git diff --name-status -z"
                 ))
             })?;
-        }
-        let path = tokens.next().filter(|p| !p.is_empty()).ok_or_else(|| {
-            diff_parse_err(format!("missing path for `{status}` in git diff --name-status -z"))
+            Some(src.to_owned())
+        } else {
+            None
+        };
+        let path = tokens.next().ok_or_else(|| {
+            diff_parse_err(format!("missing path for `{raw_status}` in git diff --name-status -z"))
         })?;
-        let _ = paths.insert(path.to_owned());
+        let change = DiffFileChange::try_new(status, old_path, path.to_owned())?;
+        let _ = changes.insert(change);
     }
-    Ok(paths.into_iter().collect())
+    Ok(changes.into_iter().collect())
 }
 
 /// Parse unified `git diff` stdout strictly using `@@` hunk line counts and
@@ -2374,10 +2602,11 @@ pub fn parse_diff_added_lines(stdout: &str) -> Result<Vec<(String, String)>, Run
 /// Returns [`RunnerError::InvalidConfig`] if any file in `changed_files` is
 /// absent from `parsed_patch.seen_files`.
 pub fn check_patch_accounts_for_changed_files(
-    changed_files: &[String],
+    changed_files: &[DiffFileChange],
     parsed_patch: &ParsedDiffPatch,
 ) -> Result<(), RunnerError> {
-    for path in changed_files {
+    for change in changed_files {
+        let path = change.path();
         if !parsed_patch.seen_files.contains(path) {
             return Err(diff_parse_err(format!(
                 "git diff patch did not account for changed file `{path}` reported by `--name-status -z`"
@@ -2780,19 +3009,29 @@ pub fn is_added_unpinned_manifest_line(file: &str, line: &str) -> bool {
     trimmed.contains("-latest") || trimmed.contains(":latest") || trimmed.contains("\"*\"")
 }
 
+/// Return `true` iff `change` leaves a Python (`.py`) file present at its
+/// destination path.
+///
+/// Excludes [`DiffFileStatus::Deleted`] so removing an existing `.py` file
+/// never triggers the `no-python` hard constraint, while adding, modifying,
+/// copying, or renaming into a `.py` destination path still triggers it.
+#[must_use]
+pub fn is_disallowed_python_file_change(change: &DiffFileChange) -> bool {
+    change.status().triggers_no_python_constraint() && has_extension_ci(change.path(), "py")
+}
+
 fn evaluate_hard_constraint_findings(
     ctx: &ObservationBuildContext<'_>,
     signals: &mut Vec<SignalEvent>,
 ) -> Result<(), RunnerError> {
-    let touches_product = ctx
-        .inspection
-        .changed_files
-        .iter()
-        .any(|p| p.starts_with("crates/") || p.starts_with("apps/"));
-    let touches_sdlc =
-        ctx.inspection.changed_files.iter().any(|p| {
+    let touches_product = ctx.inspection.changed_files.iter().any(|change| {
+        change.any_affected_path(|p| p.starts_with("crates/") || p.starts_with("apps/"))
+    });
+    let touches_sdlc = ctx.inspection.changed_files.iter().any(|change| {
+        change.any_affected_path(|p| {
             p.starts_with("skills/") || p == "spec/PREFERENCES.md" || p.starts_with("xtask/")
-        });
+        })
+    });
 
     for constraint in &ctx.manifest.hard_constraints {
         let id_lower = constraint.id.as_str().to_ascii_lowercase();
@@ -2809,8 +3048,12 @@ fn evaluate_hard_constraint_findings(
                 )?);
             }
         } else if id_lower.contains("python") {
-            if let Some(file) =
-                ctx.inspection.changed_files.iter().find(|p| has_extension_ci(p, "py"))
+            if let Some(file) = ctx
+                .inspection
+                .changed_files
+                .iter()
+                .find(|change| is_disallowed_python_file_change(change))
+                .map(DiffFileChange::path)
             {
                 signals.push(build_observation_signal(
                     ctx,
@@ -2849,12 +3092,14 @@ fn evaluate_l2_findings(
             &format!("added proof escape in `{file}`"),
         )?);
     }
-    let touches_src = ctx
+    let touches_src = ctx.inspection.changed_files.iter().any(|change| {
+        change.any_affected_path(|p| p.contains("/src/") && has_extension_ci(p, "rs"))
+    });
+    let touches_spec = ctx
         .inspection
         .changed_files
         .iter()
-        .any(|p| p.contains("/src/") && has_extension_ci(p, "rs"));
-    let touches_spec = ctx.inspection.changed_files.iter().any(|p| p.starts_with("spec/features/"));
+        .any(|change| change.any_affected_path(|p| p.starts_with("spec/features/")));
     if touches_src && !touches_spec {
         signals.push(build_observation_signal(
             ctx,
@@ -2883,8 +3128,16 @@ fn evaluate_l3_findings(
             &format!("added unpinned floating tag or wildcard in `{file}`"),
         )?);
     }
-    let touches_cargo = ctx.inspection.changed_files.iter().any(|p| p.ends_with("Cargo.toml"));
-    let touches_arch = ctx.inspection.changed_files.iter().any(|p| p == "docs/architecture.md");
+    let touches_cargo = ctx
+        .inspection
+        .changed_files
+        .iter()
+        .any(|change| change.any_affected_path(|p| p.ends_with("Cargo.toml")));
+    let touches_arch = ctx
+        .inspection
+        .changed_files
+        .iter()
+        .any(|change| change.any_affected_path(|p| p == "docs/architecture.md"));
     if touches_cargo && !touches_arch {
         signals.push(build_observation_signal(
             ctx,
@@ -2925,11 +3178,9 @@ fn evaluate_active_stratum_findings(
         WorkStratum::L2 => evaluate_l2_findings(ctx, primary_rule, signals),
         WorkStratum::L3 => evaluate_l3_findings(ctx, primary_rule, signals),
         WorkStratum::L4 => {
-            let touches_governance = ctx
-                .inspection
-                .changed_files
-                .iter()
-                .any(|p| p.starts_with("skills/") || p == "spec/PREFERENCES.md");
+            let touches_governance = ctx.inspection.changed_files.iter().any(|change| {
+                change.any_affected_path(|p| p.starts_with("skills/") || p == "spec/PREFERENCES.md")
+            });
             if touches_governance {
                 signals.push(build_observation_signal(
                     ctx,
@@ -3261,6 +3512,13 @@ pub fn execute_review_internal(
     let active_detector_count =
         manifest.detectors.iter().filter(|d| d.stratum == options.stratum).count();
     let loaded_rubrics = active_ctx.loaded_rubrics.into_iter().map(|r| r.reference).collect();
+    let changed_files: Vec<String> = inspection
+        .changed_files
+        .iter()
+        .map(|change| change.path().to_owned())
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect();
 
     Ok(ReviewSummary {
         pack_id: manifest.pack_id,
@@ -3275,7 +3533,7 @@ pub fn execute_review_internal(
         skipped_strata: active_ctx.skipped_strata,
         hard_constraint_count: manifest.hard_constraints.len(),
         active_detector_count,
-        changed_files: inspection.changed_files,
+        changed_files,
         affected_crates: inspection.affected_crates,
         output_log: options.output_log.clone(),
         signals,

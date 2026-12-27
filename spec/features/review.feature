@@ -61,3 +61,13 @@ Feature: Read-Only Foreign Cross-Review Runner
       When review evaluates added Rust lines outside line comments at whole-word identifier boundaries
       Then review emits Observed SignalEvents for every added unsafe form, panic shortcut, and proof escape directive
       And review ignores line comments, identifier substrings such as lint attributes, and ordinary method or function names
+
+  Rule: Deleted files are excluded from the Python file constraint while remaining visible to separation and crate attribution
+
+    @REVIEW-08
+    Scenario: Deleting or renaming away a Python file avoids a Python finding while deleted and renamed paths still count for separation and affected crates
+      Given a pinned revision range that deletes a Python file, renames a Python file to a non-Python path, deletes a product source file alongside an SDLC edit, or renames a source file across crates
+      When review inspects the pinned revision range with file change statuses preserved
+      Then review emits no Python file finding for a deleted Python file or for a Python file renamed to a non-Python path
+      And review emits an Observed Python file finding when a file is added, modified, or renamed to a Python path
+      And deleted files and both paths of a renamed file remain visible to product-versus-SDLC separation and affected crate attribution
