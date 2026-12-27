@@ -2679,3 +2679,24 @@ tasks:
     coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
   status: pending
   assignee: https://github.com/dkubb
+- id: T-BUG-RECONCILE-ACCEPTS-DAMAGED-ARTIFACTS
+  title: Refuse sym reconcile on a session with a damaged artifact
+  description: 'Maturity: publishable. sym reconcile accepts a session with a damaged
+    or missing job artifact, for which sym status reports corrupt and run-plan --resume
+    refuses. It writes retry evidence, a rationale artifact and replacement jobs to
+    a session that no resume accepts, although the documentation of reconcile_session_jobs
+    says that a corrupt state directory is an error. Nothing is lost, and the damage
+    is still reported afterwards. Repro: state_damage::a_reconcile_refuses_a_session_with_a_damaged_artifact
+    in apps/symbiote/tests/integration/app_dst/state_damage.rs; remove its should_panic
+    with the fix, and the exception named after this task in run_app_state_damage_seed.
+    A changed digit of an artifact name in event_log.jsonl leads to the same state.
+    Suggested fix: call crate::status::require_intact_job_artifacts(dir, view) in
+    validate_reconcile_readonly (apps/symbiote/src/reconcile.rs), after require_verified_contexts,
+    as the resume does. Tried: the repro and 1500 seeds of the app_state_damage track
+    pass with the exception (artifact_is_lost) removed as a whole. Also check it again
+    under the writer lock, as the resume does in plan_runner/resume.rs; the trial
+    did not. Decide if an operator needs a way to reconcile such a session, and document
+    it if so. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped
+    cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
