@@ -209,7 +209,10 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Given a causal signal log with proposed and human-ratified rules alongside a local Git repository
       When the operator invokes babl-f backtest with burn-down targeting an unratified rule, a protected base branch, tracked plan queueing, and a safe draft branch
       Then unratified rules and protected base branches fail closed without modifying the repository, plan file, or signal log
-      And ratified QueuePlanTask runs the plan tracker and ratified DraftBranch runs the configured AutofixToolKind in an isolated draft worktree without mutating main
+      And ratified QueuePlanTask resolves an omitted plan file relative to the target repository while honoring an explicit plan file path as supplied
+      And ratified QueuePlanTask invokes the plan tracker with the canonical file, add, title, description, and task identifier arguments and reuses an existing task idempotently only when its stored rule and candidate match while failing closed on conflicts
+      And ratified DraftBranch runs the configured AutofixToolKind in an isolated draft worktree without mutating main
+      And failed burn-down execution fails closed without appending a duplicate observation to the signal log
       And versioned JSON output carries format_version 1 matching the checked-in V1 burn-down golden fixture
 
   Rule: SignalLogStore recovers cleanly from uncommitted torn trailing writes on reopen

@@ -809,59 +809,313 @@ pub fn parse_porcelain_changed_files(stdout: &str) -> Vec<String> {
         .collect()
 }
 
+verin::verus! {
+    /// Closed three-state outcome of queueing a `dag-chart` burn-down task.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum QueuePlanTaskDisposition {
+        /// `dag-chart add` queued a new burn-down task.
+        QueuedNew,
+        /// `dag-chart add` reported an existing task whose verified rule and candidate match.
+        ReusedExisting,
+        /// `dag-chart add` reported a conflicting existing task or failed for another reason.
+        Failed,
+    }
+
+    #[inline]
+    const fn queue_disposition_is_success_verified(
+        disposition: QueuePlanTaskDisposition,
+    ) -> (out: bool)
+        ensures
+            out <==> (
+                disposition == QueuePlanTaskDisposition::QueuedNew
+                    || disposition == QueuePlanTaskDisposition::ReusedExisting
+            ),
+    {
+        matches!(
+            disposition,
+            QueuePlanTaskDisposition::QueuedNew | QueuePlanTaskDisposition::ReusedExisting
+        )
+    }
+
+    #[inline]
+    const fn classify_queue_plan_task_outcome_verified(
+        add_succeeded: bool,
+        duplicate_reported: bool,
+        existing_matches_rule_and_candidate: bool,
+    ) -> (out: QueuePlanTaskDisposition)
+        ensures
+            add_succeeded ==> out == QueuePlanTaskDisposition::QueuedNew,
+            (!add_succeeded && duplicate_reported && existing_matches_rule_and_candidate)
+                ==> out == QueuePlanTaskDisposition::ReusedExisting,
+            (!add_succeeded && (!duplicate_reported || !existing_matches_rule_and_candidate))
+                ==> out == QueuePlanTaskDisposition::Failed,
+            (out == QueuePlanTaskDisposition::QueuedNew
+                || out == QueuePlanTaskDisposition::ReusedExisting)
+                <==> (
+                    add_succeeded
+                        || (duplicate_reported && existing_matches_rule_and_candidate)
+                ),
+    {
+        if add_succeeded {
+            QueuePlanTaskDisposition::QueuedNew
+        } else if duplicate_reported && existing_matches_rule_and_candidate {
+            QueuePlanTaskDisposition::ReusedExisting
+        } else {
+            QueuePlanTaskDisposition::Failed
+        }
+    }
+}
+
+impl QueuePlanTaskDisposition {
+    /// Return `true` iff this queue disposition permits committing the
+    /// backtest observation to the causal signal log.
+    #[inline]
+    #[must_use]
+    pub const fn is_success(self) -> bool {
+        queue_disposition_is_success_verified(self)
+    }
+}
+
+/// Classify the fail-closed disposition of queueing a `dag-chart` burn-down task.
+///
+/// Succeeds only when `dag-chart add` exits cleanly ([`QueuePlanTaskDisposition::QueuedNew`])
+/// or when a duplicate-task error is corroborated by an existing task matching the same
+/// rule and candidate ([`QueuePlanTaskDisposition::ReusedExisting`]).
+#[inline]
+#[must_use]
+pub const fn classify_queue_plan_task_outcome(
+    add_succeeded: bool,
+    duplicate_reported: bool,
+    existing_matches_rule_and_candidate: bool,
+) -> QueuePlanTaskDisposition {
+    classify_queue_plan_task_outcome_verified(
+        add_succeeded,
+        duplicate_reported,
+        existing_matches_rule_and_candidate,
+    )
+}
+
+/// Resolve the `dag-chart` plan path for [`BurndownMode::QueuePlanTask`].
+///
+/// Uses an explicit `--plan-file` as supplied, and otherwise resolves
+/// [`DEFAULT_BACKTEST_PLAN_FILE`] relative to `repo_path` so `--repo <path>`
+/// targets `<repo>/plan.yaml` rather than the caller's working directory.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when the resolved default path
+/// violates [`PlanPath`] bounds.
+pub fn resolve_backtest_plan_file(
+    repo_path: &WatchRepoPath,
+    plan_file: Option<&PlanPath>,
+) -> Result<PlanPath, RunnerError> {
+    if let Some(explicit) = plan_file {
+        return Ok(explicit.clone());
+    }
+    let joined = Path::new(repo_path.as_str()).join(DEFAULT_BACKTEST_PLAN_FILE);
+    PlanPath::try_new(joined.to_string_lossy().into_owned())
+        .map_err(|err| backtest_err("plan_file", err.to_string()))
+}
+
+/// Format the canonical `dag-chart` task title for a burn-down task of `rule_id`.
+#[must_use]
+pub fn format_burndown_task_title(rule_id: &RuleId) -> String {
+    format!("Burn down ratified rule {}", rule_id.as_str())
+}
+
+/// Format the canonical `dag-chart` task description for a burn-down task.
+#[must_use]
+pub fn format_burndown_task_description(
+    detector_kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+    fix_commit: &GitOid,
+) -> String {
+    format!(
+        "Apply ratified {} candidate `{}` from fix commit {}",
+        detector_kind.as_str(),
+        candidate.as_str(),
+        fix_commit.as_str(),
+    )
+}
+
+/// Build the bounded [`CommandSpec`] for adding a pending burn-down task via
+/// `dag-chart --file <plan> add --title <title> --description <description> <id>`.
+#[must_use]
+pub fn dag_chart_add_command_spec(
+    programs: &BacktestPrograms,
+    plan_file: &PlanPath,
+    task_id: &str,
+    title: &str,
+    description: &str,
+) -> CommandSpec {
+    CommandSpec {
+        program: programs.dag_chart.clone(),
+        args: CommandArgs::from_array([
+            "--file".to_owned(),
+            plan_file.as_str().to_owned(),
+            "add".to_owned(),
+            "--title".to_owned(),
+            title.to_owned(),
+            "--description".to_owned(),
+            description.to_owned(),
+            task_id.to_owned(),
+        ]),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    }
+}
+
+/// Build the bounded [`CommandSpec`] for inspecting an existing plan task via
+/// `dag-chart --file <plan> show <id>`.
+#[must_use]
+pub fn dag_chart_show_command_spec(
+    programs: &BacktestPrograms,
+    plan_file: &PlanPath,
+    task_id: &str,
+) -> CommandSpec {
+    CommandSpec {
+        program: programs.dag_chart.clone(),
+        args: CommandArgs::from_array([
+            "--file".to_owned(),
+            plan_file.as_str().to_owned(),
+            "show".to_owned(),
+            task_id.to_owned(),
+        ]),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    }
+}
+
+/// Return `true` iff `stderr` from `dag-chart add` reports that `task_id` already exists.
+#[must_use]
+pub fn is_dag_chart_duplicate_task_stderr(stderr: &str, task_id: &str) -> bool {
+    let expected = format!("task already exists: {task_id}");
+    stderr.lines().any(|line| {
+        let trimmed = line.trim_ascii();
+        trimmed == expected || trimmed.strip_prefix("Error: ") == Some(expected.as_str())
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct ExistingDagChartTaskDto {
+    id: String,
+    title: Option<String>,
+    description: Option<String>,
+}
+
+/// Verify whether a `dag-chart show` JSON record matches the requested burn-down
+/// `task_id`, `rule_id`, `detector_kind`, and `candidate` (independent of which
+/// historical `fix_commit` originally queued the burn-down task).
+#[must_use]
+pub fn existing_burndown_task_matches_json(
+    show_stdout: &str,
+    expected_task_id: &str,
+    expected_rule_id: &RuleId,
+    expected_detector_kind: CandidateDetectorKind,
+    expected_candidate: &CandidateSpec,
+) -> bool {
+    let Ok(existing) = serde_json::from_str::<ExistingDagChartTaskDto>(show_stdout) else {
+        return false;
+    };
+    let expected_title = format_burndown_task_title(expected_rule_id);
+    if existing.id != expected_task_id || existing.title.as_deref() != Some(expected_title.as_str())
+    {
+        return false;
+    }
+    let Some(description) = existing.description.as_deref() else {
+        return false;
+    };
+    let Some((head, fix_oid_raw)) = description.rsplit_once(" from fix commit ") else {
+        return false;
+    };
+    let expected_head = format!(
+        "Apply ratified {} candidate `{}`",
+        expected_detector_kind.as_str(),
+        expected_candidate.as_str(),
+    );
+    head == expected_head
+        && GitOid::try_new(fix_oid_raw).is_ok_and(|oid| oid.as_str() == fix_oid_raw)
+}
+
 fn execute_queue_plan_task_burndown(
     runner: &mut dyn ProcessRunner,
     programs: &BacktestPrograms,
     opts: &BablFBacktestOptions,
+    plan_file: &PlanPath,
     rule_id: &RuleId,
 ) -> Result<BurndownReport, RunnerError> {
-    let plan_file = opts
-        .plan_file
-        .as_ref()
-        .map_or_else(|| DEFAULT_BACKTEST_PLAN_FILE.to_owned(), |p| p.as_str().to_owned());
     let task_id = derive_burndown_task_id(rule_id);
-    let title = format!("Burn down ratified rule {}", rule_id.as_str());
-    let description = format!(
-        "Apply ratified {} candidate `{}` from fix commit {}",
-        opts.detector_kind.as_str(),
-        opts.candidate.as_str(),
-        opts.fix_commit.as_str(),
-    );
-    let spec = CommandSpec {
-        program: programs.dag_chart.clone(),
-        args: CommandArgs::from_array([
-            "task".to_owned(),
-            "add".to_owned(),
-            "--file".to_owned(),
-            plan_file.clone(),
-            "--id".to_owned(),
-            task_id.clone(),
-            "--title".to_owned(),
-            title,
-            "--description".to_owned(),
-            description,
-        ]),
-        stdin: CommandStdin::empty(),
-        working_dir: None,
-    };
-    let output = runner.run_with_timeout(&spec, opts.timeout_secs).map_err(|err| {
+    let title = format_burndown_task_title(rule_id);
+    let description =
+        format_burndown_task_description(opts.detector_kind, &opts.candidate, &opts.fix_commit);
+    let add_spec = dag_chart_add_command_spec(programs, plan_file, &task_id, &title, &description);
+    let add_output = runner.run_with_timeout(&add_spec, opts.timeout_secs).map_err(|err| {
         RunnerError::Io { operation: "run dag-chart burn-down task queue", detail: err.to_string() }
     })?;
-    if !output.exit.is_success() {
+
+    let add_succeeded = add_output.exit.is_success();
+    let duplicate_reported =
+        !add_succeeded && is_dag_chart_duplicate_task_stderr(&add_output.stderr, &task_id);
+    let mut failure_detail = String::new();
+    let existing_matches = if duplicate_reported {
+        let show_spec = dag_chart_show_command_spec(programs, plan_file, &task_id);
+        match runner.run_with_timeout(&show_spec, opts.timeout_secs) {
+            Ok(show_output) if show_output.exit.is_success() => {
+                let matches = existing_burndown_task_matches_json(
+                    &show_output.stdout,
+                    &task_id,
+                    rule_id,
+                    opts.detector_kind,
+                    &opts.candidate,
+                );
+                if !matches {
+                    failure_detail = format!(
+                        "existing plan task `{task_id}` does not match rule `{}` and {} candidate `{}`",
+                        rule_id.as_str(),
+                        opts.detector_kind.as_str(),
+                        opts.candidate.as_str(),
+                    );
+                }
+                matches
+            }
+            Ok(show_output) => {
+                failure_detail = format!(
+                    "dag-chart show failed with {}: {}",
+                    show_output.exit,
+                    show_output.stderr.trim_ascii()
+                );
+                false
+            }
+            Err(err) => {
+                failure_detail = format!("failed to inspect existing plan task `{task_id}`: {err}");
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    let disposition =
+        classify_queue_plan_task_outcome(add_succeeded, duplicate_reported, existing_matches);
+    if !disposition.is_success() {
+        if failure_detail.is_empty() {
+            failure_detail = format!(
+                "dag-chart exited with {}: {}",
+                add_output.exit,
+                add_output.stderr.trim_ascii()
+            );
+        }
         return Err(RunnerError::Io {
             operation: "run dag-chart burn-down task queue",
-            detail: format!(
-                "dag-chart exited with {}: {}",
-                output.exit,
-                output.stderr.trim_ascii()
-            ),
+            detail: failure_detail,
         });
     }
+
     Ok(BurndownReport {
         mode: BurndownMode::QueuePlanTask,
         gate_status: BurndownGateStatus::Permitted,
         autofix_tool: None,
-        plan_file: Some(plan_file),
+        plan_file: Some(plan_file.as_str().to_owned()),
         queued_task_id: Some(task_id),
         draft_branch: None,
         changed_files: Vec::new(),
@@ -976,7 +1230,7 @@ pub fn execute_draft_branch_burndown(
 
 enum VerifiedBurndownPlan<'a> {
     Disabled,
-    QueuePlanTask,
+    QueuePlanTask(PlanPath),
     DraftBranch(&'a str),
 }
 
@@ -1127,14 +1381,15 @@ pub fn execute_babl_f_backtest_with_ports(
 fn resolve_burndown_plan<'a>(
     log: &SignalLog,
     rule_id: &RuleId,
-    burndown_mode: BurndownMode,
-    draft_branch: Option<&'a str>,
+    opts: &'a BablFBacktestOptions,
 ) -> Result<VerifiedBurndownPlan<'a>, RunnerError> {
-    let gate_status = evaluate_burndown_gate(log, rule_id, burndown_mode, draft_branch);
-    match (burndown_mode, gate_status, draft_branch) {
+    let draft_branch = opts.draft_branch.as_ref().map(DraftBranchName::as_str);
+    let gate_status = evaluate_burndown_gate(log, rule_id, opts.burndown_mode, draft_branch);
+    match (opts.burndown_mode, gate_status, draft_branch) {
         (BurndownMode::Disabled, _, _) => Ok(VerifiedBurndownPlan::Disabled),
         (BurndownMode::QueuePlanTask, BurndownGateStatus::Permitted, _) => {
-            Ok(VerifiedBurndownPlan::QueuePlanTask)
+            let plan_file = resolve_backtest_plan_file(&opts.repo_path, opts.plan_file.as_ref())?;
+            Ok(VerifiedBurndownPlan::QueuePlanTask(plan_file))
         }
         (BurndownMode::DraftBranch, BurndownGateStatus::Permitted, Some(branch)) => {
             Ok(VerifiedBurndownPlan::DraftBranch(branch))
@@ -1181,9 +1436,7 @@ pub fn execute_babl_f_backtest_with_programs(
         )?,
     };
 
-    let draft_branch_str = opts.draft_branch.as_ref().map(DraftBranchName::as_str);
-    let burndown_plan =
-        resolve_burndown_plan(&log, &rule_id, opts.burndown_mode, draft_branch_str)?;
+    let burndown_plan = resolve_burndown_plan(&log, &rule_id, opts)?;
 
     let parent_commit =
         resolve_parent_commit_oid(runner, &opts.repo_path, &opts.fix_commit, opts.timeout_secs)?;
@@ -1207,7 +1460,6 @@ pub fn execute_babl_f_backtest_with_programs(
         )?;
         let (event_id, encoded) =
             admit_and_encode_backtest_event(&mut log, &mut heads, eval.event.clone())?;
-        append_line_durably(Path::new(signal_log.as_str()), &encoded)?;
 
         let burndown = match burndown_plan {
             VerifiedBurndownPlan::Disabled => BurndownReport {
@@ -1219,8 +1471,8 @@ pub fn execute_babl_f_backtest_with_programs(
                 draft_branch: None,
                 changed_files: Vec::new(),
             },
-            VerifiedBurndownPlan::QueuePlanTask => {
-                execute_queue_plan_task_burndown(runner, &programs, opts, &rule_id)?
+            VerifiedBurndownPlan::QueuePlanTask(plan_file) => {
+                execute_queue_plan_task_burndown(runner, &programs, opts, &plan_file, &rule_id)?
             }
             VerifiedBurndownPlan::DraftBranch(branch) => execute_draft_branch_burndown(
                 runner,
@@ -1235,6 +1487,8 @@ pub fn execute_babl_f_backtest_with_programs(
                 &mut cleaned_worktrees,
             )?,
         };
+
+        append_line_durably(Path::new(signal_log.as_str()), &encoded)?;
 
         Ok(BablFBacktestOutput {
             signal_log,
