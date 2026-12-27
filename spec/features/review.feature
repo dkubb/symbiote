@@ -43,3 +43,12 @@ Feature: Read-Only Foreign Cross-Review Runner
       When review formats JSON output and writes the append-only JSONL signal log
       Then both the review JSON output and every JSONL line carry explicit format_version 1
       And every output matches the checked-in golden fixtures and decodes cleanly into SignalEvent values
+
+  Rule: Pinned diff inspection resists Git diff configuration overrides, quoted paths, header-like added lines, and incomplete patches
+
+    @REVIEW-06
+    Scenario: Review observes every added line under diff config overrides, quoted non-ASCII paths, and header-like added lines while rejecting incomplete patches
+      Given a pinned revision range with diff configuration overrides, a Git-quoted non-ASCII path, or an added line that starts with a diff file header prefix
+      When review inspects the pinned revision range using canonical diff options and hunk line counts
+      Then review attributes every added line to its actual file and emits Observed SignalEvents with printable ASCII summary text
+      And review fails closed when the unified diff patch omits a changed file from the revision file list

@@ -239,8 +239,21 @@ fn review_03_readonly_pinned_revision_emits_observed_and_inferred_signals_with_p
     if let Ok(parsed_cmd) = cmd {
         let runner = git_runner(
             oid,
-            "M\tcrates/symbiote-babl/src/lib.rs\nM\tskills/symbiote-sdlc/SKILL.md\n",
-            "+++ b/crates/symbiote-babl/src/lib.rs\n+// @REVIEW-03\n+unsafe { }\n",
+            "M\0crates/symbiote-babl/src/lib.rs\0M\0skills/symbiote-sdlc/SKILL.md\0",
+            concat!(
+                "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n",
+                "--- a/crates/symbiote-babl/src/lib.rs\n",
+                "+++ b/crates/symbiote-babl/src/lib.rs\n",
+                "@@ -0,0 +1,2 @@\n",
+                "+// @REVIEW-03\n",
+                "+unsafe { }\n",
+                "diff --git a/skills/symbiote-sdlc/SKILL.md b/skills/symbiote-sdlc/SKILL.md\n",
+                "--- a/skills/symbiote-sdlc/SKILL.md\n",
+                "+++ b/skills/symbiote-sdlc/SKILL.md\n",
+                "@@ -1 +1 @@\n",
+                "-old\n",
+                "+updated\n",
+            ),
         );
         let out = execute_command_with(&parsed_cmd, runner, |_| None);
         assert!(out.is_ok(), "{out:?}");
@@ -357,8 +370,21 @@ fn review_05_json_output_and_jsonl_log_carry_format_version_1_and_match_golden_f
     let checked = (|| -> Option<()> {
         let mut runner = git_runner(
             "0123456789abcdef0123456789abcdef01234567",
-            "M\tcrates/symbiote-babl/src/lib.rs\nM\tskills/symbiote-sdlc/SKILL.md\n",
-            "+++ b/crates/symbiote-babl/src/lib.rs\n+// @REVIEW-05\n+unsafe { }\n",
+            "M\0crates/symbiote-babl/src/lib.rs\0M\0skills/symbiote-sdlc/SKILL.md\0",
+            concat!(
+                "diff --git a/crates/symbiote-babl/src/lib.rs b/crates/symbiote-babl/src/lib.rs\n",
+                "--- a/crates/symbiote-babl/src/lib.rs\n",
+                "+++ b/crates/symbiote-babl/src/lib.rs\n",
+                "@@ -0,0 +1,2 @@\n",
+                "+// @REVIEW-05\n",
+                "+unsafe { }\n",
+                "diff --git a/skills/symbiote-sdlc/SKILL.md b/skills/symbiote-sdlc/SKILL.md\n",
+                "--- a/skills/symbiote-sdlc/SKILL.md\n",
+                "+++ b/skills/symbiote-sdlc/SKILL.md\n",
+                "@@ -1 +1 @@\n",
+                "-old\n",
+                "+updated\n",
+            ),
         );
         let opts = ReviewOptions {
             pack: PackManifestPath::try_new(manifest_path.to_string_lossy().into_owned()).ok()?,
@@ -403,6 +429,51 @@ fn review_05_json_output_and_jsonl_log_carry_format_version_1_and_match_golden_f
         }
     }
 
+    drop(fs::remove_dir_all(&dir));
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-06`).
+#[test]
+fn review_06_incomplete_patch_fails_closed_and_canonical_git_diff_flags_are_passed() {
+    let dir = fresh_scenario_dir("r06");
+    let manifest_path = write_foreign_pack(&dir);
+    let oid = "0123456789abcdef0123456789abcdef01234567";
+
+    let checked = (|| -> Option<()> {
+        let mut runner = git_runner(oid, "M\0crates/one/src/lib.rs\0", "");
+        let opts = ReviewOptions {
+            pack: PackManifestPath::try_new(manifest_path.to_string_lossy().into_owned()).ok()?,
+            rev: RevisionRange::parse("main..HEAD").ok()?,
+            stratum: WorkStratum::L1,
+            output_log: None,
+            preferences: None,
+            format: OutputFormat::Json,
+        };
+        let res = execute_review_with_runner_and_default_preferences(&opts, &mut runner, None);
+        assert!(res.is_err(), "patch omitting a changed file must fail closed");
+        let cmds = runner.recorded();
+        assert_eq!(cmds.len(), 3);
+        let name_args = cmds[1].args.as_slice();
+        assert!(name_args.iter().any(|a| a == "--name-status"));
+        assert!(name_args.iter().any(|a| a == "-z"));
+        assert!(name_args.iter().any(|a| a == "--no-ext-diff"));
+        assert!(name_args.iter().any(|a| a == "--no-textconv"));
+        assert!(name_args.iter().any(|a| a == "--no-relative"));
+        assert_eq!(name_args.last().map(String::as_str), Some("--"));
+        let patch_args = cmds[2].args.as_slice();
+        assert!(patch_args.iter().any(|a| a == "--unified=0"));
+        assert!(patch_args.iter().any(|a| a == "--no-color"));
+        assert!(patch_args.iter().any(|a| a == "--no-ext-diff"));
+        assert!(patch_args.iter().any(|a| a == "--no-textconv"));
+        assert!(patch_args.iter().any(|a| a == "--no-relative"));
+        assert!(patch_args.iter().any(|a| a == "--inter-hunk-context=0"));
+        assert!(patch_args.iter().any(|a| a == "--submodule=short"));
+        assert!(patch_args.iter().any(|a| a == "--src-prefix=a/"));
+        assert!(patch_args.iter().any(|a| a == "--dst-prefix=b/"));
+        assert_eq!(patch_args.last().map(String::as_str), Some("--"));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
     drop(fs::remove_dir_all(&dir));
 }
 

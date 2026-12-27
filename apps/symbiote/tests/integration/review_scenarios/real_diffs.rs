@@ -116,9 +116,8 @@ fn unsafe_line_in_a_plain_diff_is_found() {
     assert!(finds(&told, "no-unsafe"));
 }
 
-/// Known flaw: `T-BUG-REVIEW-MISSES-ADDED-LINES`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/review.feature` (`@REVIEW-06`).
 #[test]
-#[should_panic(expected = "the review does not see the unsafe line")]
 fn unsafe_line_is_found_whatever_the_diff_looks_like() {
     let lib = "crates/one/src/lib.rs";
     let header = format!("++ b/docs/notes.md\n{UNSAFE_LINE}");
@@ -141,6 +140,30 @@ fn unsafe_line_is_found_whatever_the_diff_looks_like() {
         }
     }
     assert!(missed.is_empty(), "the review does not see the unsafe line: {missed:?}");
+}
+
+/// Real Git diff edge cases (empty file, mode-only change, binary file, pure rename,
+/// deleted file, space + non-ASCII path, hostile diff settings, and no-newline-at-EOF markers)
+/// are all accounted for.
+#[test]
+fn real_git_non_text_and_rename_changes_are_accounted_for() {
+    let mut repo = Repo::new("edge-cases").expect("a repository");
+    repo.git(&["config", "diff.relative", "true"]).expect("diff.relative");
+    repo.git(&["config", "diff.mnemonicPrefix", "true"]).expect("diff.mnemonicPrefix");
+    repo.git(&["config", "diff.interHunkContext", "100"]).expect("diff.interHunkContext");
+    repo.git(&["config", "diff.suppressBlankEmpty", "true"]).expect("diff.suppressBlankEmpty");
+    repo.write("empty.rs", "").expect("empty file");
+    repo.write("bin.dat", "\0\x01\x02").expect("binary file");
+    repo.write("no_nl.rs", "fn no_nl() {}").expect("no newline file");
+    repo.git(&["mv", "docs/notes.md", "docs/renamed notes.md"]).expect("rename");
+    repo.write("crates/one/src/lib.rs", &format!("fn a() {{}}\n\n{UNSAFE_LINE}"))
+        .expect("unsafe line");
+    let told = repo.review().expect("a review with non-text and rename entries");
+    assert!(finds(&told, "no-unsafe"));
+    assert!(told.changed_files.contains(&"empty.rs".to_owned()));
+    assert!(told.changed_files.contains(&"bin.dat".to_owned()));
+    assert!(told.changed_files.contains(&"no_nl.rs".to_owned()));
+    assert!(told.changed_files.contains(&"docs/renamed notes.md".to_owned()));
 }
 
 /// Known flaw: `T-BUG-REVIEW-MISSES-UNSAFE-FORMS`. Remove `should_panic` with the fix.

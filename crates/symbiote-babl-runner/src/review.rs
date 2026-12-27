@@ -27,6 +27,8 @@ use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
 use symbiote_runtime::SignalLogStore;
 use symbiote_runtime::sync_probe::sync_data;
 use thiserror::Error;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::int;
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::babl_f::BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID;
@@ -383,6 +385,169 @@ verin::verus! {
         ensures
             SignalSource::CrossReview.spec_is_automated(),
             !disposition.spec_claim_status().spec_requires_human_ruling(),
+    {
+    }
+
+    /// Remaining old-file and new-file lines expected in an active unified-diff hunk.
+    ///
+    /// While `old_remaining > 0 || new_remaining > 0`, the parser stays strictly
+    /// in hunk-body mode (`is_active() == true`) and never interprets any line
+    /// (such as `+++ b/...` or `diff --git ...`) as a diff header.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct HunkRemaining {
+        /// Remaining old-file (`-` or ` `) lines in the current hunk.
+        pub old_remaining: usize,
+        /// Remaining new-file (`+` or ` `) lines in the current hunk.
+        pub new_remaining: usize,
+    }
+
+    /// Closed classification of a single line inside an active unified-diff hunk.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HunkBodyLineKind {
+        /// Added line (`+...`): consumes one new-file line.
+        Added,
+        /// Removed line (`-...`): consumes one old-file line.
+        Removed,
+        /// Context line (` ...`): consumes one old-file line and one new-file line.
+        Context,
+        /// No-newline marker (`\ ...`): consumes zero lines.
+        NoNewline,
+    }
+
+    /// Closed result of advancing a [`HunkRemaining`] state by one hunk-body line.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HunkStepOutcome {
+        /// Line satisfied the remaining counts; carries the updated counts and
+        /// whether the line is an added line (`record_added == true`).
+        Consumed {
+            /// Updated remaining counts after consuming this line.
+            next: HunkRemaining,
+            /// `true` iff this line is a `+` added line to record.
+            record_added: bool,
+        },
+        /// Line exceeded the hunk's remaining old or new count (malformed diff).
+        CountUnderflow,
+    }
+
+    impl HunkRemaining {
+        /// Spec predicate: `true` iff at least one old or new hunk line remains.
+        pub open spec fn spec_is_active(self) -> bool {
+            self.old_remaining > 0 || self.new_remaining > 0
+        }
+
+        /// Spec sum of remaining old and new lines (progress measure for `+`/`-`/` `).
+        pub open spec fn spec_total_remaining(self) -> int {
+            self.old_remaining as int + self.new_remaining as int
+        }
+
+        /// Return `true` iff the parser must remain in hunk-body mode instead of reading headers.
+        #[inline]
+        #[must_use]
+        pub const fn is_active(self) -> (out: bool)
+            ensures
+                out == self.spec_is_active(),
+                out <==> (self.old_remaining > 0 || self.new_remaining > 0),
+        {
+            self.old_remaining > 0 || self.new_remaining > 0
+        }
+
+        /// Advance this active hunk state by one classified hunk-body line.
+        #[must_use]
+        pub const fn step(self, kind: HunkBodyLineKind) -> (out: HunkStepOutcome)
+            ensures
+                match (kind, out) {
+                    (HunkBodyLineKind::Added, HunkStepOutcome::Consumed { next, record_added }) =>
+                        self.new_remaining > 0
+                            && next.old_remaining == self.old_remaining
+                            && next.new_remaining == self.new_remaining - 1
+                            && next.spec_total_remaining() == self.spec_total_remaining() - 1
+                            && record_added,
+                    (HunkBodyLineKind::Added, HunkStepOutcome::CountUnderflow) =>
+                        self.new_remaining == 0,
+                    (HunkBodyLineKind::Removed, HunkStepOutcome::Consumed { next, record_added }) =>
+                        self.old_remaining > 0
+                            && next.old_remaining == self.old_remaining - 1
+                            && next.new_remaining == self.new_remaining
+                            && next.spec_total_remaining() == self.spec_total_remaining() - 1
+                            && !record_added,
+                    (HunkBodyLineKind::Removed, HunkStepOutcome::CountUnderflow) =>
+                        self.old_remaining == 0,
+                    (HunkBodyLineKind::Context, HunkStepOutcome::Consumed { next, record_added }) =>
+                        self.old_remaining > 0
+                            && self.new_remaining > 0
+                            && next.old_remaining == self.old_remaining - 1
+                            && next.new_remaining == self.new_remaining - 1
+                            && next.spec_total_remaining() == self.spec_total_remaining() - 2
+                            && !record_added,
+                    (HunkBodyLineKind::Context, HunkStepOutcome::CountUnderflow) =>
+                        self.old_remaining == 0 || self.new_remaining == 0,
+                    (HunkBodyLineKind::NoNewline, HunkStepOutcome::Consumed { next, record_added }) =>
+                        next == self && !record_added,
+                    (HunkBodyLineKind::NoNewline, HunkStepOutcome::CountUnderflow) => false,
+                },
+        {
+            match kind {
+                HunkBodyLineKind::Added => {
+                    if self.new_remaining == 0 {
+                        HunkStepOutcome::CountUnderflow
+                    } else {
+                        HunkStepOutcome::Consumed {
+                            next: Self {
+                                old_remaining: self.old_remaining,
+                                new_remaining: self.new_remaining - 1,
+                            },
+                            record_added: true,
+                        }
+                    }
+                }
+                HunkBodyLineKind::Removed => {
+                    if self.old_remaining == 0 {
+                        HunkStepOutcome::CountUnderflow
+                    } else {
+                        HunkStepOutcome::Consumed {
+                            next: Self {
+                                old_remaining: self.old_remaining - 1,
+                                new_remaining: self.new_remaining,
+                            },
+                            record_added: false,
+                        }
+                    }
+                }
+                HunkBodyLineKind::Context => {
+                    if self.old_remaining == 0 || self.new_remaining == 0 {
+                        HunkStepOutcome::CountUnderflow
+                    } else {
+                        HunkStepOutcome::Consumed {
+                            next: Self {
+                                old_remaining: self.old_remaining - 1,
+                                new_remaining: self.new_remaining - 1,
+                            },
+                            record_added: false,
+                        }
+                    }
+                }
+                HunkBodyLineKind::NoNewline => {
+                    HunkStepOutcome::Consumed { next: self, record_added: false }
+                }
+            }
+        }
+    }
+
+    /// Formal proof that any `+` line (including one starting with `++ b/` or
+    /// `+++ b/`) encountered while `new_remaining > 0` stays inside hunk-body
+    /// mode and never leaves an unfinished hunk prematurely.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_added_line_in_active_hunk_never_hijacks_header(
+        state: HunkRemaining,
+    )
+        requires
+            state.new_remaining > 0,
+        ensures
+            state.spec_is_active(),
+            state.new_remaining > 1 ==> (HunkRemaining {
+                old_remaining: state.old_remaining,
+                new_remaining: (state.new_remaining - 1) as usize,
+            }).spec_is_active(),
     {
     }
 }
@@ -1610,40 +1775,380 @@ pub fn extract_linked_tags(added_lines: &[(String, String)]) -> Result<LinkedTag
     LinkedTags::try_new(list).map_err(review_err)
 }
 
-/// Parse sorted unique file paths from `git diff --name-status` stdout.
-#[must_use]
-pub fn parse_diff_name_status(stdout: &str) -> Vec<String> {
-    let mut paths = BTreeSet::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.split('\t');
-        let _status = parts.next();
-        if let Some(path) = parts.next_back() {
-            let _ = paths.insert(path.to_owned());
-        }
-    }
-    paths.into_iter().collect()
+/// Parsed file coverage and added lines extracted from a unified `git diff` patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDiffPatch {
+    /// Sorted unique repository-relative destination paths accounted for in patch headers.
+    pub seen_files: BTreeSet<String>,
+    /// Added `(file, line)` pairs extracted strictly from `@@` hunk bodies.
+    pub added_lines: Vec<(String, String)>,
 }
 
-/// Parse added `(file, line)` pairs from `git diff --unified=0` stdout.
-#[must_use]
-pub fn parse_diff_added_lines(stdout: &str) -> Vec<(String, String)> {
-    let mut current_file = String::new();
-    let mut added = Vec::new();
-    for line in stdout.lines() {
-        if let Some(path) = line.strip_prefix("+++ b/") {
-            path.clone_into(&mut current_file);
-        } else if let Some(added_line) = line.strip_prefix('+')
-            && !line.starts_with("+++")
-            && !current_file.is_empty()
-        {
-            added.push((current_file.clone(), added_line.to_owned()));
+fn diff_parse_err(detail: impl Into<String>) -> RunnerError {
+    RunnerError::InvalidConfig { field: "rev", detail: detail.into() }
+}
+
+fn unquote_git_path(raw: &str) -> Result<String, RunnerError> {
+    let Some(without_open) = raw.strip_prefix('"') else {
+        return Ok(raw.to_owned());
+    };
+    let Some(inner) = without_open.strip_suffix('"') else {
+        return Err(diff_parse_err(format!("unterminated git-quoted path `{raw}`")));
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let byte = bytes[idx];
+        if byte == b'"' {
+            return Err(diff_parse_err(format!("unescaped quote inside git-quoted path `{raw}`")));
+        }
+        if byte != b'\\' {
+            out.push(byte);
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+        let Some(&esc) = bytes.get(idx) else {
+            return Err(diff_parse_err(format!("trailing escape in git-quoted path `{raw}`")));
+        };
+        match esc {
+            b'\\' => {
+                out.push(b'\\');
+                idx += 1;
+            }
+            b'"' => {
+                out.push(b'"');
+                idx += 1;
+            }
+            b'a' => {
+                out.push(0x07);
+                idx += 1;
+            }
+            b'b' => {
+                out.push(0x08);
+                idx += 1;
+            }
+            b'f' => {
+                out.push(0x0C);
+                idx += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                idx += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                idx += 1;
+            }
+            b't' => {
+                out.push(b'\t');
+                idx += 1;
+            }
+            b'v' => {
+                out.push(0x0B);
+                idx += 1;
+            }
+            b'0'..=b'3' => {
+                let d1 =
+                    bytes.get(idx + 1).copied().filter(|b| matches!(b, b'0'..=b'7')).ok_or_else(
+                        || {
+                            diff_parse_err(format!(
+                                "incomplete octal escape in git-quoted path `{raw}`"
+                            ))
+                        },
+                    )?;
+                let d2 =
+                    bytes.get(idx + 2).copied().filter(|b| matches!(b, b'0'..=b'7')).ok_or_else(
+                        || {
+                            diff_parse_err(format!(
+                                "incomplete octal escape in git-quoted path `{raw}`"
+                            ))
+                        },
+                    )?;
+                let decoded = ((esc - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(decoded);
+                idx += 3;
+            }
+            _ => {
+                return Err(diff_parse_err(format!(
+                    "unsupported escape sequence in git-quoted path `{raw}`"
+                )));
+            }
         }
     }
-    added
+    String::from_utf8(out)
+        .map_err(|err| diff_parse_err(format!("git-quoted path `{raw}` is not valid UTF-8: {err}")))
+}
+
+fn parse_prefixed_git_path(raw: &str, prefix: &str) -> Result<String, RunnerError> {
+    let decoded = unquote_git_path(raw)?;
+    let Some(rel) = decoded.strip_prefix(prefix) else {
+        return Err(diff_parse_err(format!(
+            "expected git diff path with `{prefix}` prefix, got `{raw}`"
+        )));
+    };
+    if rel.is_empty() {
+        return Err(diff_parse_err(format!("empty git diff path after `{prefix}` in `{raw}`")));
+    }
+    Ok(rel.to_owned())
+}
+
+fn find_closing_git_quote(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut idx = 1usize;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'\\' => idx += 2,
+            b'"' => return Some(idx),
+            _ => idx += 1,
+        }
+    }
+    None
+}
+
+fn parse_diff_git_b_path(rest: &str) -> Result<String, RunnerError> {
+    if rest.starts_with('"') {
+        let end_a = find_closing_git_quote(rest).ok_or_else(|| {
+            diff_parse_err(format!("unterminated quoted source path in `diff --git {rest}`"))
+        })?;
+        let raw_a = &rest[..=end_a];
+        let after_a = rest[end_a + 1..].strip_prefix(' ').ok_or_else(|| {
+            diff_parse_err(format!("missing space separator in `diff --git {rest}`"))
+        })?;
+        drop(parse_prefixed_git_path(raw_a, "a/")?);
+        return parse_prefixed_git_path(after_a, "b/");
+    }
+    if let Some(quote_idx) = rest.find('"') {
+        let raw_a = rest[..quote_idx].strip_suffix(' ').ok_or_else(|| {
+            diff_parse_err(format!("malformed destination quote in `diff --git {rest}`"))
+        })?;
+        drop(parse_prefixed_git_path(raw_a, "a/")?);
+        return parse_prefixed_git_path(&rest[quote_idx..], "b/");
+    }
+    if rest.len() >= 7 && (rest.len() - 1).is_multiple_of(2) {
+        let mid = (rest.len() - 1) / 2;
+        if rest.as_bytes()[mid] == b' '
+            && let (Some(a_rel), Some(b_rel)) =
+                (rest[..mid].strip_prefix("a/"), rest[mid + 1..].strip_prefix("b/"))
+            && a_rel == b_rel
+        {
+            return Ok(b_rel.to_owned());
+        }
+    }
+    let after_a = rest
+        .strip_prefix("a/")
+        .ok_or_else(|| diff_parse_err(format!("missing `a/` prefix in `diff --git {rest}`")))?;
+    let (a_rel, b_rel) = after_a
+        .split_once(" b/")
+        .ok_or_else(|| diff_parse_err(format!("missing ` b/` separator in `diff --git {rest}`")))?;
+    if a_rel.is_empty() || b_rel.is_empty() {
+        return Err(diff_parse_err(format!("empty path in `diff --git {rest}`")));
+    }
+    Ok(b_rel.to_owned())
+}
+
+fn parse_ascii_usize(raw: &str, label: &str) -> Result<usize, RunnerError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(diff_parse_err(format!("invalid {label} `{raw}` in unified diff hunk header")));
+    }
+    raw.parse::<usize>()
+        .map_err(|err| diff_parse_err(format!("overflow in {label} `{raw}`: {err}")))
+}
+
+fn parse_hunk_span(spec: &str, prefix: char) -> Result<usize, RunnerError> {
+    let Some(rest) = spec.strip_prefix(prefix) else {
+        return Err(diff_parse_err(format!(
+            "expected `{prefix}` span in unified diff hunk header, got `{spec}`"
+        )));
+    };
+    if let Some((start, count)) = rest.split_once(',') {
+        let _ = parse_ascii_usize(start, "hunk start")?;
+        parse_ascii_usize(count, "hunk count")
+    } else {
+        let _ = parse_ascii_usize(rest, "hunk start")?;
+        Ok(1)
+    }
+}
+
+fn parse_hunk_header_body(after_open: &str, line: &str) -> Result<HunkRemaining, RunnerError> {
+    let Some((range_spec, _context)) = after_open.split_once(" @@") else {
+        return Err(diff_parse_err(format!("unclosed unified diff hunk header `{line}`")));
+    };
+    let Some((old_spec, new_spec)) = range_spec.split_once(' ') else {
+        return Err(diff_parse_err(format!("incomplete unified diff hunk range `{line}`")));
+    };
+    let old_remaining = parse_hunk_span(old_spec, '-')?;
+    let new_remaining = parse_hunk_span(new_spec, '+')?;
+    Ok(HunkRemaining { old_remaining, new_remaining })
+}
+
+fn classify_diff_status_two_path(status: &str) -> Option<bool> {
+    let (&first, rest) = status.as_bytes().split_first()?;
+    match first {
+        b'R' | b'C' => (!rest.is_empty() && rest.iter().all(u8::is_ascii_digit)).then_some(true),
+        b'A' | b'M' | b'D' | b'T' | b'U' | b'X' | b'B' => rest.is_empty().then_some(false),
+        _ => None,
+    }
+}
+
+/// Parse sorted unique changed destination paths from `git diff --name-status -z` stdout.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if `stdout` is non-empty without a
+/// trailing NUL terminator, contains an unrecognized Git status token, or omits
+/// a required path field.
+pub fn parse_diff_name_status(stdout: &str) -> Result<Vec<String>, RunnerError> {
+    if stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(body) = stdout.strip_suffix('\0') else {
+        return Err(diff_parse_err("git diff --name-status -z output must be NUL-terminated"));
+    };
+    let mut paths = BTreeSet::new();
+    let mut tokens = body.split('\0');
+    while let Some(status) = tokens.next() {
+        let Some(is_two_path) = classify_diff_status_two_path(status) else {
+            return Err(diff_parse_err(format!(
+                "unexpected status `{status}` in git diff --name-status -z output"
+            )));
+        };
+        if is_two_path {
+            let _old_path = tokens.next().filter(|p| !p.is_empty()).ok_or_else(|| {
+                diff_parse_err(format!(
+                    "missing source path for `{status}` in git diff --name-status -z"
+                ))
+            })?;
+        }
+        let path = tokens.next().filter(|p| !p.is_empty()).ok_or_else(|| {
+            diff_parse_err(format!("missing path for `{status}` in git diff --name-status -z"))
+        })?;
+        let _ = paths.insert(path.to_owned());
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// Parse unified `git diff` stdout strictly using `@@` hunk line counts and
+/// Git C-quoted path decoding.
+///
+/// Tracks every destination path accounted for in `diff --git`, `rename to`,
+/// `copy to`, and `+++ b/` headers, and consumes exact hunk-body line counts via
+/// Verus-verified [`HunkRemaining::step`] so added lines starting with `++ b/`,
+/// `+++ b/`, or `diff --git` never hijack file attribution.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] on malformed headers, invalid
+/// Git-quoted paths, malformed or truncated `@@` hunks, or hunk line-count
+/// underflow.
+pub fn parse_diff_patch(stdout: &str) -> Result<ParsedDiffPatch, RunnerError> {
+    let mut seen_files = BTreeSet::new();
+    let mut added_lines = Vec::new();
+    let mut current_target_file = String::new();
+    let mut current_hunk = HunkRemaining { old_remaining: 0, new_remaining: 0 };
+
+    for line in stdout.lines() {
+        if current_hunk.is_active() {
+            let kind = if line.starts_with('+') {
+                HunkBodyLineKind::Added
+            } else if line.starts_with('-') {
+                HunkBodyLineKind::Removed
+            } else if line.starts_with(' ') {
+                HunkBodyLineKind::Context
+            } else if line.starts_with('\\') {
+                HunkBodyLineKind::NoNewline
+            } else {
+                return Err(diff_parse_err(format!(
+                    "unexpected line inside active unified diff hunk: `{line}`"
+                )));
+            };
+            match current_hunk.step(kind) {
+                HunkStepOutcome::Consumed { next, record_added } => {
+                    current_hunk = next;
+                    if record_added {
+                        added_lines.push((current_target_file.clone(), line[1..].to_owned()));
+                    }
+                }
+                HunkStepOutcome::CountUnderflow => {
+                    return Err(diff_parse_err(format!(
+                        "unified diff hunk body exceeded declared line counts at `{line}`"
+                    )));
+                }
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let b_path = parse_diff_git_b_path(rest)?;
+            let _ = seen_files.insert(b_path);
+            current_target_file.clear();
+        } else if let Some(raw_to) =
+            line.strip_prefix("rename to ").or_else(|| line.strip_prefix("copy to "))
+        {
+            let path = unquote_git_path(raw_to)?;
+            if path.is_empty() {
+                return Err(diff_parse_err("empty destination path in rename/copy header"));
+            }
+            let _ = seen_files.insert(path);
+        } else if let Some(raw_plus) = line.strip_prefix("+++ ") {
+            let token = raw_plus.split_once('\t').map_or(raw_plus, |(head, _)| head);
+            if token == "/dev/null" {
+                current_target_file.clear();
+            } else {
+                let path = parse_prefixed_git_path(token, "b/")?;
+                let _ = seen_files.insert(path.clone());
+                current_target_file = path;
+            }
+        } else if let Some(after_open) = line.strip_prefix("@@ ") {
+            let hunk = parse_hunk_header_body(after_open, line)?;
+            if hunk.new_remaining > 0 && current_target_file.is_empty() {
+                return Err(diff_parse_err(
+                    "unified diff hunk adds lines without an active `+++ b/` target file",
+                ));
+            }
+            current_hunk = hunk;
+        }
+    }
+
+    if current_hunk.is_active() {
+        return Err(diff_parse_err(
+            "truncated unified diff hunk ended before declared line counts completed",
+        ));
+    }
+
+    Ok(ParsedDiffPatch { seen_files, added_lines })
+}
+
+/// Parse added `(file, line)` pairs from canonical `git diff --unified=0` stdout.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when `stdout` violates unified diff
+/// header, Git quoting, or `@@` hunk-count invariants.
+pub fn parse_diff_added_lines(stdout: &str) -> Result<Vec<(String, String)>, RunnerError> {
+    parse_diff_patch(stdout).map(|parsed| parsed.added_lines)
+}
+
+/// Verify fail-closed that every changed file from `git diff --name-status -z`
+/// was accounted for in the parsed unified diff patch.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if any file in `changed_files` is
+/// absent from `parsed_patch.seen_files`.
+pub fn check_patch_accounts_for_changed_files(
+    changed_files: &[String],
+    parsed_patch: &ParsedDiffPatch,
+) -> Result<(), RunnerError> {
+    for path in changed_files {
+        if !parsed_patch.seen_files.contains(path) {
+            return Err(diff_parse_err(format!(
+                "git diff patch did not account for changed file `{path}` reported by `--name-status -z`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn inspect_git_range(
@@ -1666,7 +2171,16 @@ fn inspect_git_range(
     let range_arg = rev_range.to_string();
     let names_out = run_readonly_git(
         runner,
-        CommandArgs::from_array(["diff".to_owned(), "--name-status".to_owned(), range_arg.clone()]),
+        CommandArgs::from_array([
+            "diff".to_owned(),
+            "--name-status".to_owned(),
+            "-z".to_owned(),
+            "--no-ext-diff".to_owned(),
+            "--no-textconv".to_owned(),
+            "--no-relative".to_owned(),
+            range_arg.clone(),
+            "--".to_owned(),
+        ]),
     )?;
     let patch_out = run_readonly_git(
         runner,
@@ -1674,12 +2188,22 @@ fn inspect_git_range(
             "diff".to_owned(),
             "--unified=0".to_owned(),
             "--no-color".to_owned(),
+            "--no-ext-diff".to_owned(),
+            "--no-textconv".to_owned(),
+            "--no-relative".to_owned(),
+            "--inter-hunk-context=0".to_owned(),
+            "--submodule=short".to_owned(),
+            "--src-prefix=a/".to_owned(),
+            "--dst-prefix=b/".to_owned(),
             range_arg,
+            "--".to_owned(),
         ]),
     )?;
 
-    let changed_files = parse_diff_name_status(&names_out);
-    let added_lines = parse_diff_added_lines(&patch_out);
+    let changed_files = parse_diff_name_status(&names_out)?;
+    let parsed_patch = parse_diff_patch(&patch_out)?;
+    check_patch_accounts_for_changed_files(&changed_files, &parsed_patch)?;
+    let added_lines = parsed_patch.added_lines;
     let affected_crates = derive_affected_crates(&changed_files)?;
     let linked_tags = extract_linked_tags(&added_lines)?;
 
@@ -1692,20 +2216,30 @@ fn inspect_git_range(
     })
 }
 
-/// Sanitize and bound raw text into a valid [`SignalSummary`].
+/// Sanitize and bound raw text into a valid printable-ASCII [`SignalSummary`].
+///
+/// Control characters become spaces and non-ASCII Unicode scalar values are
+/// escaped with `\u{...}` so non-ASCII file paths remain representable inside
+/// [`SignalSummary`].
 ///
 /// # Errors
 ///
 /// Returns [`RunnerError::InvalidConfig`] when the sanitized string is empty.
 pub fn bounded_signal_summary(raw: &str) -> Result<SignalSummary, RunnerError> {
-    let cleaned: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            cleaned.push(' ');
+        } else if ch.is_ascii() {
+            cleaned.push(ch);
+        } else {
+            for esc in ch.escape_unicode() {
+                cleaned.push(esc);
+            }
+        }
+    }
     let trimmed = cleaned.trim();
-    let bounded = if trimmed.len() > 512 {
-        let cut = trimmed.floor_char_boundary(512);
-        &trimmed[..cut]
-    } else {
-        trimmed
-    };
+    let bounded = &trimmed[..trimmed.len().min(512)];
     SignalSummary::try_new(bounded.to_owned()).map_err(review_err)
 }
 
