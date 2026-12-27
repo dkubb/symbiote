@@ -382,18 +382,21 @@ pub use crate::format::{
 #[cfg(feature = "sim")]
 pub use crate::format::{format_demo_report, format_dst_reports};
 pub use crate::plan_runner::{
-    BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, GateCliConfig,
-    GateCommandLine, GateCommandSpec, GateSpecFormatVersion, GateSpecPath, GateSpecSource,
-    InDoubtJobList, InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_GATE_COMMANDS,
-    MAX_GATE_EXCERPT_BYTES, MAX_GATE_FEEDBACK_BYTES, MAX_GATE_SPEC_BYTES, MAX_TOTAL_BLOCKED_POLLS,
-    PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence,
-    WorkerTelemetryEvent, bounded_excerpt_limit, build_plan_router, execute_plan_with_ports,
+    ArtifactsDirFreshState, BlockedPollCount, BoundedListError, CompiledStepList,
+    CompiledStepSummary, ContextLogFreshState, EventLogFreshState, FreshStartDecision,
+    FreshStateDirObservation, GateCliConfig, GateCommandLine, GateCommandSpec,
+    GateSpecFormatVersion, GateSpecPath, GateSpecSource, InDoubtJobList, InDoubtJobSummary,
+    MAX_COMPILED_STEPS, MAX_GATE_COMMANDS, MAX_GATE_EXCERPT_BYTES, MAX_GATE_FEEDBACK_BYTES,
+    MAX_GATE_SPEC_BYTES, MAX_TOTAL_BLOCKED_POLLS, PlanBindingsFreshState, PlanDryRunSummary,
+    PlanExecutionOutput, PlanRunSummary, SymbioteTempFileKind, SyntheticStepPresence,
+    WorkerTelemetryEvent, bounded_excerpt_limit, build_plan_router, classify_fresh_start,
+    classify_symbiote_temp_file_name, execute_plan_with_ports,
     execute_plan_with_spawner_clock_and_temp_id,
     execute_plan_with_spawner_clock_temp_id_and_interrupt, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, format_interrupted_ndjson,
     format_process_containment_ndjson, format_steering_applied_ndjson,
-    format_worker_telemetry_ndjson, load_and_compile_plan, load_and_compile_plan_with_mode,
-    validate_concurrent_write_workdirs,
+    format_worker_telemetry_ndjson, is_unstarted_without_event_log, is_valid_bindings_temp_prefix,
+    load_and_compile_plan, load_and_compile_plan_with_mode, validate_concurrent_write_workdirs,
 };
 pub use crate::provenance::{
     GitCommitOid, MAX_PROVENANCE_ARTIFACT_BYTES, MAX_PROVENANCE_LOG_BYTES,

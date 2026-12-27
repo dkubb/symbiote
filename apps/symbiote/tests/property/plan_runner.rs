@@ -5596,6 +5596,150 @@ tasks:
                                 );
                                 prop_assert!(ne_res.is_err());
                             }
+                            // Unstarted leftover startup, torn first line, bindings replacement,
+                            // temp cleanup, and non-empty artifacts / invalid leftover refusals.
+                            let left_dir = tmp.0.join("prop_leftovers");
+                            prop_assert!(fs::create_dir_all(left_dir.join("artifacts")).is_ok());
+                            let wrote_torn = fs::write(left_dir.join("event_log.jsonl"), b"{\"kind\":\"torn").is_ok();
+                            prop_assert!(wrote_torn);
+                            prop_assert!(fs::write(left_dir.join("contexts.jsonl"), b"").is_ok());
+                            prop_assert!(fs::write(left_dir.join("plan_bindings.json"), enc.as_bytes()).is_ok());
+                            let wrote_btmp = fs::write(left_dir.join(".plan_bindings.json.tmp.2.1"), b"{\"format_version\":2").is_ok();
+                            prop_assert!(wrote_btmp);
+                            prop_assert!(fs::write(left_dir.join(".event_log.jsonl.tmp.2.0"), b"").is_ok());
+                            prop_assert!(fs::write(left_dir.join(".contexts.jsonl.tmp.2.0"), b"").is_ok());
+                            if let Ok(sd_l) = StateDirPath::try_new(left_dir.to_string_lossy().into_owned()) {
+                                let open_left = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                                    &sd_l,
+                                    &enc,
+                                    &init_c,
+                                    |_| Ok(()),
+                                    |_| Ok(()),
+                                );
+                                prop_assert!(open_left.is_ok());
+                                drop(open_left);
+                                prop_assert!(!left_dir.join(".plan_bindings.json.tmp.2.1").exists());
+                                prop_assert!(!left_dir.join(".event_log.jsonl.tmp.2.0").exists());
+                            }
+                            // Empty event_log.jsonl + valid bindings replaced in before_commit -> fails closed.
+                            let rr_dir = tmp.0.join("prop_replace_race");
+                            prop_assert!(fs::create_dir_all(&rr_dir).is_ok());
+                            prop_assert!(fs::write(rr_dir.join("event_log.jsonl"), b"").is_ok());
+                            prop_assert!(fs::write(rr_dir.join("plan_bindings.json"), enc.as_bytes()).is_ok());
+                            if let Ok(sd_rr) = StateDirPath::try_new(rr_dir.to_string_lossy().into_owned()) {
+                                let rr = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                                    &sd_rr,
+                                    &enc,
+                                    &init_c,
+                                    |_| Ok(()),
+                                    |cdir| {
+                                        let p = cdir.join("plan_bindings.json");
+                                        let staged = cdir.join(".plan_bindings.race-swap");
+                                        fs::write(&staged, b"{}")
+                                            .and_then(|()| fs::rename(&staged, &p))
+                                            .map_err(|e| AppError::Io { operation: "swap", detail: e.to_string() })
+                                    },
+                                );
+                                prop_assert!(rr.is_err());
+                            }
+                            // Temp cleanup branches: swapped temp, pre-removed temp, sync error after removal.
+                            let tr_dir = tmp.0.join("prop_temp_swap");
+                            prop_assert!(fs::create_dir_all(&tr_dir).is_ok());
+                            prop_assert!(fs::write(tr_dir.join("event_log.jsonl"), b"").is_ok());
+                            prop_assert!(fs::write(tr_dir.join(".plan_bindings.json.tmp.5.5"), b"").is_ok());
+                            if let Ok(sd_tr) = StateDirPath::try_new(tr_dir.to_string_lossy().into_owned()) {
+                                let swapped = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                                    &sd_tr,
+                                    &enc,
+                                    &init_c,
+                                    |_| Ok(()),
+                                    |cdir| {
+                                        let p = cdir.join(".plan_bindings.json.tmp.5.5");
+                                        let staged = cdir.join(".temp.race-swap");
+                                        fs::write(&staged, b"swapped")
+                                            .and_then(|()| fs::rename(&staged, &p))
+                                            .map_err(|e| AppError::Io { operation: "swap", detail: e.to_string() })
+                                    },
+                                );
+                                prop_assert!(swapped.is_err());
+                            }
+                            let tv_dir = tmp.0.join("prop_temp_vanish");
+                            prop_assert!(fs::create_dir_all(&tv_dir).is_ok());
+                            prop_assert!(fs::write(tv_dir.join("event_log.jsonl"), b"").is_ok());
+                            prop_assert!(fs::write(tv_dir.join(".plan_bindings.json.tmp.6.6"), b"").is_ok());
+                            if let Ok(sd_tv) = StateDirPath::try_new(tv_dir.to_string_lossy().into_owned()) {
+                                let vanished = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                                    &sd_tv,
+                                    &enc,
+                                    &init_c,
+                                    |_| Ok(()),
+                                    |cdir| {
+                                        fs::remove_file(cdir.join(".plan_bindings.json.tmp.6.6"))
+                                            .map_err(|e| AppError::Io { operation: "rm", detail: e.to_string() })
+                                    },
+                                );
+                                prop_assert!(vanished.is_ok());
+                                drop(vanished);
+                            }
+                            let ts_dir = tmp.0.join("prop_temp_sync_err");
+                            prop_assert!(fs::create_dir_all(&ts_dir).is_ok());
+                            prop_assert!(fs::write(ts_dir.join("event_log.jsonl"), b"").is_ok());
+                            prop_assert!(fs::write(ts_dir.join(".plan_bindings.json.tmp.7.7"), b"").is_ok());
+                            if let Ok(sd_ts) = StateDirPath::try_new(ts_dir.to_string_lossy().into_owned()) {
+                                let sync_err = super::super::open_fresh_persistent_logs_and_bindings_with_sync_hook(
+                                    &sd_ts,
+                                    &enc,
+                                    &init_c,
+                                    || {},
+                                    |_| Ok(()),
+                                    |_| Ok(()),
+                                    |_, _| Err(AppError::Io { operation: "sync", detail: "boom".to_owned() }),
+                                );
+                                prop_assert!(sync_err.is_err());
+                            }
+                            // Refusal branches: non-empty artifacts, corrupt bindings, corrupt contexts,
+                            // bad log temp, bad bindings temp, oversized bindings temp.
+                            let bad_dir = tmp.0.join("prop_bad_leftovers");
+                            prop_assert!(fs::create_dir_all(bad_dir.join("artifacts")).is_ok());
+                            prop_assert!(fs::write(bad_dir.join("event_log.jsonl"), b"").is_ok());
+                            prop_assert!(fs::write(bad_dir.join("artifacts/keep.txt"), b"x").is_ok());
+                            if let Ok(sd_bad) = StateDirPath::try_new(bad_dir.to_string_lossy().into_owned()) {
+                                prop_assert!(super::super::validate_fresh_state_readonly(&sd_bad).is_err());
+                                drop(fs::remove_file(bad_dir.join("artifacts/keep.txt")));
+                                prop_assert!(fs::write(bad_dir.join("plan_bindings.json"), b"bad").is_ok());
+                                prop_assert!(super::super::validate_fresh_state_readonly(&sd_bad).is_err());
+                                drop(fs::remove_file(bad_dir.join("plan_bindings.json")));
+                                prop_assert!(fs::write(bad_dir.join(".event_log.jsonl.tmp.3.1"), b"x").is_ok());
+                                prop_assert!(super::super::validate_fresh_state_readonly(&sd_bad).is_err());
+                                drop(fs::remove_file(bad_dir.join(".event_log.jsonl.tmp.3.1")));
+                                prop_assert!(fs::write(bad_dir.join(".plan_bindings.json.tmp.3.1"), b"nope").is_ok());
+                                prop_assert!(super::super::validate_fresh_state_readonly(&sd_bad).is_err());
+                                if let Ok(f) = fs::OpenOptions::new()
+                                    .write(true)
+                                    .truncate(true)
+                                    .open(bad_dir.join(".plan_bindings.json.tmp.3.1"))
+                                {
+                                    drop(f.set_len(
+                                        (super::super::MAX_PLAN_BINDINGS_BYTES + 1) as u64,
+                                    ));
+                                }
+                                prop_assert!(super::super::validate_fresh_state_readonly(&sd_bad).is_err());
+                                drop(fs::remove_file(bad_dir.join(".plan_bindings.json.tmp.3.1")));
+                                prop_assert!(fs::write(bad_dir.join("contexts.jsonl"), b"bad\n").is_ok());
+                                prop_assert!(super::super::validate_fresh_state_readonly(&sd_bad).is_err());
+                            }
+                            // Empty event_log.jsonl + valid non-empty contexts.jsonl -> startable via readonly check.
+                            let ctx_ok_dir = tmp.0.join("prop_ctx_ok");
+                            prop_assert!(fs::create_dir_all(&ctx_ok_dir).is_ok());
+                            prop_assert!(fs::write(ctx_ok_dir.join("event_log.jsonl"), b"").is_ok());
+                            let wrote_ctx_ok = fs::write(
+                                ctx_ok_dir.join("contexts.jsonl"),
+                                b"{\"format_version\":2,\"kind\":\"entry\",\"id\":1,\"context\":[\"init\"]}\n",
+                            ).is_ok();
+                            prop_assert!(wrote_ctx_ok);
+                            if let Ok(sd_co) = StateDirPath::try_new(ctx_ok_dir.to_string_lossy().into_owned()) {
+                                prop_assert!(super::super::validate_fresh_state_readonly(&sd_co).is_ok());
+                            }
                         }
                     }
                 }

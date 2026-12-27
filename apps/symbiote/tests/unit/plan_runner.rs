@@ -3221,7 +3221,8 @@ tasks:
             ));
             assert_eq!(snapshot_dir_contents(&stray_dir)?, before_stray);
 
-            // 3. Existing directory with empty event_log.jsonl + watermark contexts.jsonl fails closed.
+            // 3. Existing directory with empty event_log.jsonl + exhausted watermark contexts.jsonl
+            //    fails closed under the guard via ContextError::LimitExceeded without mutating disk.
             let watermark_dir = tmp.path.join("watermark-only");
             fs::create_dir(&watermark_dir).ok()?;
             fs::write(watermark_dir.join("event_log.jsonl"), b"").ok()?;
@@ -3234,7 +3235,7 @@ tasks:
             let wm_opts = RunPlanOptions {
                 state_dir: Some(StateDirPath::try_new(watermark_dir.to_str()?.to_owned()).ok()?),
                 resume: ResumeMode::Fresh,
-                ..base_options(plan_path)
+                ..base_options(plan_path.clone())
             };
             assert!(matches!(
                 execute_plan_with_spawner(
@@ -3243,10 +3244,357 @@ tasks:
                     |_| {},
                     |_| {},
                 ),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Context(
+                    symbiote_context::ContextError::LimitExceeded
+                )))
+            ));
+            assert_eq!(snapshot_dir_contents(&watermark_dir)?, before_wm);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fresh_run_starts_over_unstarted_leftovers_and_cleans_proven_temps() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("fresh-unstarted-leftovers").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let opts = base_options(plan_path.clone());
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+            let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+
+            let torn_dir = tmp.path.join("unstarted-torn-leftovers");
+            fs::create_dir(&torn_dir).ok()?;
+            fs::write(torn_dir.join("event_log.jsonl"), b"{\"kind\":\"accepted\",\"torn").ok()?;
+            fs::write(
+                torn_dir.join("contexts.jsonl"),
+                b"{\"format_version\":2,\"kind\":\"entry\",\"id\":1,\"context\":[\"prior\"]}\n",
+            )
+            .ok()?;
+            fs::write(torn_dir.join("plan_bindings.json"), encoded.as_bytes()).ok()?;
+            fs::create_dir(torn_dir.join("artifacts")).ok()?;
+            fs::write(torn_dir.join(".plan_bindings.json.tmp.1.1"), b"{\"format_version\":2")
+                .ok()?;
+            fs::write(torn_dir.join(".event_log.jsonl.tmp.1.0"), b"").ok()?;
+            fs::write(torn_dir.join(".contexts.jsonl.tmp.1.0"), b"").ok()?;
+            let torn_state = StateDirPath::try_new(torn_dir.to_str()?.to_owned()).ok()?;
+            let mut torn_runner = FakeProcessRunner::new();
+            torn_runner.push_stdout(agy_ok("started-after-torn"));
+            let torn_opts = RunPlanOptions {
+                state_dir: Some(torn_state),
+                resume: ResumeMode::Fresh,
+                ..base_options(plan_path.clone())
+            };
+            let torn_out = execute_plan_with_spawner(
+                &torn_opts,
+                ThreadedProcessSpawner::new(torn_runner),
+                std::thread::sleep,
+                |_| {},
+            )
+            .ok()?;
+            assert!(matches!(torn_out, PlanExecutionOutput::Executed(_)));
+            assert!(!torn_dir.join(".plan_bindings.json.tmp.1.1").exists());
+            assert!(!torn_dir.join(".event_log.jsonl.tmp.1.0").exists());
+            assert!(!torn_dir.join(".contexts.jsonl.tmp.1.0").exists());
+
+            let log_tmp_dir = tmp.path.join("unstarted-log-temp-collision");
+            fs::create_dir(&log_tmp_dir).ok()?;
+            fs::write(log_tmp_dir.join(".event_log.jsonl.tmp.1.0"), b"").ok()?;
+            fs::write(log_tmp_dir.join(".event_log.jsonl.tmp.1.1"), b"").ok()?;
+            let log_tmp_state = StateDirPath::try_new(log_tmp_dir.to_str()?.to_owned()).ok()?;
+            let manual_temp =
+                symbiote_runtime::ManualTempIdPort::new(&tmp.path, std::num::NonZeroU32::MIN);
+            let mut log_tmp_runner = FakeProcessRunner::new();
+            log_tmp_runner.push_stdout(agy_ok("log-temp-ok"));
+            let log_tmp_opts = RunPlanOptions {
+                state_dir: Some(log_tmp_state),
+                resume: ResumeMode::Fresh,
+                ..base_options(plan_path)
+            };
+            let log_tmp_out = execute_plan_with_spawner_clock_and_temp_id(
+                &log_tmp_opts,
+                ThreadedProcessSpawner::new(log_tmp_runner),
+                symbiote_runtime::ManualClock::new(),
+                manual_temp,
+                |_| {},
+                |_| {},
+            )
+            .ok()?;
+            assert!(matches!(log_tmp_out, PlanExecutionOutput::Executed(_)));
+            assert!(!log_tmp_dir.join(".event_log.jsonl.tmp.1.0").exists());
+            assert!(!log_tmp_dir.join(".event_log.jsonl.tmp.1.1").exists());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fresh_run_refuses_invalid_leftovers_and_symlinks_without_mutating() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("fresh-invalid-leftovers").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let opts = base_options(plan_path.clone());
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+            let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+
+            let user_artifacts_dir = tmp.path.join("user-artifacts-nonempty");
+            fs::create_dir_all(user_artifacts_dir.join("artifacts")).ok()?;
+            fs::write(user_artifacts_dir.join("event_log.jsonl"), b"").ok()?;
+            fs::write(user_artifacts_dir.join("artifacts/user.txt"), b"keep").ok()?;
+            let before_ua = snapshot_dir_contents(&user_artifacts_dir)?;
+            let ua_state = StateDirPath::try_new(user_artifacts_dir.to_str()?.to_owned()).ok()?;
+            assert!(matches!(
+                super::super::validate_fresh_state_readonly(&ua_state),
                 Err(AppError::InvalidConfig { field: "state_dir", ref detail })
                     if detail.contains("not empty")
             ));
-            assert_eq!(snapshot_dir_contents(&watermark_dir)?, before_wm);
+            assert_eq!(snapshot_dir_contents(&user_artifacts_dir)?, before_ua);
+
+            let corrupt_ctx_dir = tmp.path.join("corrupt-ctx-beside-empty-ev");
+            fs::create_dir(&corrupt_ctx_dir).ok()?;
+            fs::write(corrupt_ctx_dir.join("event_log.jsonl"), b"").ok()?;
+            fs::write(corrupt_ctx_dir.join("contexts.jsonl"), b"not-json\n").ok()?;
+            let corrupt_ctx_state =
+                StateDirPath::try_new(corrupt_ctx_dir.to_str()?.to_owned()).ok()?;
+            assert!(matches!(
+                super::super::validate_fresh_state_readonly(&corrupt_ctx_state),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
+            ));
+
+            let bad_temps_dir = tmp.path.join("bad-temps");
+            fs::create_dir(&bad_temps_dir).ok()?;
+            fs::write(bad_temps_dir.join("event_log.jsonl"), b"").ok()?;
+            fs::write(bad_temps_dir.join(".event_log.jsonl.tmp.1.1"), b"nonempty").ok()?;
+            let bad_temps_state = StateDirPath::try_new(bad_temps_dir.to_str()?.to_owned()).ok()?;
+            assert!(super::super::validate_fresh_state_readonly(&bad_temps_state).is_err());
+            fs::remove_file(bad_temps_dir.join(".event_log.jsonl.tmp.1.1")).ok()?;
+            fs::write(bad_temps_dir.join(".plan_bindings.json.tmp.1.1"), b"not-json").ok()?;
+            assert!(super::super::validate_fresh_state_readonly(&bad_temps_state).is_err());
+            let oversized_path = bad_temps_dir.join(".plan_bindings.json.tmp.1.1");
+            let oversized =
+                fs::OpenOptions::new().write(true).truncate(true).open(&oversized_path).ok()?;
+            oversized
+                .set_len(u64::try_from(super::super::MAX_PLAN_BINDINGS_BYTES + 1).ok()?)
+                .ok()?;
+            drop(oversized);
+            assert!(super::super::validate_fresh_state_readonly(&bad_temps_state).is_err());
+            fs::remove_file(&oversized_path).ok()?;
+            fs::write(bad_temps_dir.join("plan_bindings.json"), b"corrupt").ok()?;
+            assert!(super::super::validate_fresh_state_readonly(&bad_temps_state).is_err());
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let sym_dir = tmp.path.join("symlink-bindings");
+                fs::create_dir(&sym_dir).ok()?;
+                let outside_bindings = tmp.path.join("outside-bindings.json");
+                fs::write(&outside_bindings, encoded.as_bytes()).ok()?;
+                fs::write(sym_dir.join("event_log.jsonl"), b"").ok()?;
+                symlink(&outside_bindings, sym_dir.join("plan_bindings.json")).ok()?;
+                let sym_state = StateDirPath::try_new(sym_dir.to_str()?.to_owned()).ok()?;
+                assert!(super::super::validate_fresh_state_readonly(&sym_state).is_err());
+
+                let sym_ctx_dir = tmp.path.join("symlink-ctx-no-ev");
+                fs::create_dir(&sym_ctx_dir).ok()?;
+                let outside_empty = tmp.path.join("outside-empty.jsonl");
+                fs::write(&outside_empty, b"").ok()?;
+                symlink(&outside_empty, sym_ctx_dir.join("contexts.jsonl")).ok()?;
+                let sym_ctx_state = StateDirPath::try_new(sym_ctx_dir.to_str()?.to_owned()).ok()?;
+                assert!(super::super::validate_fresh_state_readonly(&sym_ctx_state).is_err());
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fresh_run_bindings_replacement_and_temp_cleanup_respect_inode_races() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("fresh-replace-and-temp-races").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let opts = base_options(plan_path.clone());
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+            let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+            let init_ctx = super::super::initial_plan_context(&opts).ok()?;
+
+            let replace_race_dir = tmp.path.join("replace-bindings-race");
+            fs::create_dir(&replace_race_dir).ok()?;
+            fs::write(replace_race_dir.join("event_log.jsonl"), b"").ok()?;
+            fs::write(replace_race_dir.join("plan_bindings.json"), encoded.as_bytes()).ok()?;
+            let replace_race_state =
+                StateDirPath::try_new(replace_race_dir.to_str()?.to_owned()).ok()?;
+            let race_res = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                &replace_race_state,
+                &encoded,
+                &init_ctx,
+                |_| Ok(()),
+                |canonical_dir| {
+                    let target = canonical_dir.join("plan_bindings.json");
+                    let staged = canonical_dir.join(".plan_bindings.race-swap");
+                    fs::write(&staged, br#"{"raced":true}"#)
+                        .and_then(|()| fs::rename(&staged, &target))
+                        .map_err(|err| AppError::Io {
+                            operation: "replace target bindings",
+                            detail: err.to_string(),
+                        })
+                },
+            );
+            assert!(matches!(
+                race_res,
+                Err(AppError::Io { operation: "atomically publish plan bindings file", .. })
+            ));
+            assert_eq!(
+                fs::read(replace_race_dir.join("plan_bindings.json")).ok().as_deref(),
+                Some(&br#"{"raced":true}"#[..])
+            );
+
+            let tmp_race_dir = tmp.path.join("temp-cleanup-race");
+            fs::create_dir(&tmp_race_dir).ok()?;
+            fs::write(tmp_race_dir.join("event_log.jsonl"), b"").ok()?;
+            fs::write(tmp_race_dir.join(".plan_bindings.json.tmp.9.9"), b"{\"format_version\":2")
+                .ok()?;
+            let tmp_race_state = StateDirPath::try_new(tmp_race_dir.to_str()?.to_owned()).ok()?;
+            let tmp_mismatch = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                &tmp_race_state,
+                &encoded,
+                &init_ctx,
+                |_| Ok(()),
+                |canonical_dir| {
+                    let target = canonical_dir.join(".plan_bindings.json.tmp.9.9");
+                    let staged = canonical_dir.join(".temp.race-swap");
+                    fs::write(&staged, b"user-replacement")
+                        .and_then(|()| fs::rename(&staged, &target))
+                        .map_err(|err| AppError::Io {
+                            operation: "swap temp file",
+                            detail: err.to_string(),
+                        })
+                },
+            );
+            assert!(matches!(
+                tmp_mismatch,
+                Err(AppError::Io { operation: "remove leftover temporary file", .. })
+            ));
+            assert_eq!(
+                fs::read(tmp_race_dir.join(".plan_bindings.json.tmp.9.9")).ok().as_deref(),
+                Some(&b"user-replacement"[..])
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fresh_run_temp_cleanup_handles_vanished_temp_and_sync_error() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("fresh-temp-sync-err").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let opts = base_options(plan_path.clone());
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+            let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+            let init_ctx = super::super::initial_plan_context(&opts).ok()?;
+
+            let tmp_vanish_dir = tmp.path.join("temp-cleanup-vanish");
+            fs::create_dir(&tmp_vanish_dir).ok()?;
+            fs::write(tmp_vanish_dir.join("event_log.jsonl"), b"").ok()?;
+            fs::write(tmp_vanish_dir.join(".plan_bindings.json.tmp.8.8"), b"").ok()?;
+            let tmp_vanish_state =
+                StateDirPath::try_new(tmp_vanish_dir.to_str()?.to_owned()).ok()?;
+            let vanished = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                &tmp_vanish_state,
+                &encoded,
+                &init_ctx,
+                |_| Ok(()),
+                |canonical_dir| {
+                    fs::remove_file(canonical_dir.join(".plan_bindings.json.tmp.8.8")).map_err(
+                        |err| AppError::Io {
+                            operation: "pre-unlink temp",
+                            detail: err.to_string(),
+                        },
+                    )
+                },
+            );
+            assert!(vanished.is_ok());
+            drop(vanished);
+
+            let tmp_sync_dir = tmp.path.join("temp-cleanup-sync-err");
+            fs::create_dir(&tmp_sync_dir).ok()?;
+            fs::write(tmp_sync_dir.join("event_log.jsonl"), b"").ok()?;
+            fs::write(tmp_sync_dir.join(".plan_bindings.json.tmp.7.7"), b"").ok()?;
+            let tmp_sync_state = StateDirPath::try_new(tmp_sync_dir.to_str()?.to_owned()).ok()?;
+            let sync_fail = super::super::open_fresh_persistent_logs_and_bindings_with_sync_hook(
+                &tmp_sync_state,
+                &encoded,
+                &init_ctx,
+                || {},
+                |_| Ok(()),
+                |_| Ok(()),
+                |_, _| Err(AppError::Io { operation: "sync", detail: "boom".to_owned() }),
+            );
+            assert!(matches!(sync_fail, Err(AppError::Io { operation: "sync", .. })));
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -6584,7 +6932,7 @@ tasks:
             fs::write(&reg_file, b"hello").ok()?;
             let file_state = tmp.state_dir("not-a-dir")?;
             assert!(matches!(
-                super::super::validate_fresh_dir_empty(&file_state, &reg_file),
+                super::super::validate_fresh_dir_readonly(&file_state, &reg_file),
                 Err(AppError::InvalidConfig { field: "state_dir", .. })
             ));
 
@@ -6595,7 +6943,8 @@ tasks:
                 fs::create_dir(&locked_dir).ok()?;
                 let locked_state = tmp.state_dir("unreadable-dir")?;
                 fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).ok()?;
-                let read_err = super::super::validate_fresh_dir_empty(&locked_state, &locked_dir);
+                let read_err =
+                    super::super::validate_fresh_dir_readonly(&locked_state, &locked_dir);
                 fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).ok()?;
                 assert!(matches!(
                     read_err,

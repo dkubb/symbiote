@@ -3,6 +3,7 @@
 
 mod bindings;
 mod execution;
+mod fresh_state;
 mod gate_worker;
 mod gates;
 mod ndjson;
@@ -11,10 +12,12 @@ mod resume;
 mod routing;
 mod types;
 
+use core::cell::Cell;
 use core::sync::atomic::AtomicBool;
 use core::time::Duration;
 use std::fs;
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use symbiote_adapter_cli::{
     CliExecutionMode, ConcurrentCliWorkerPort, ProcessSpawner, UnroutedJobPolicy,
@@ -38,6 +41,12 @@ use crate::status::{
     ContextLogTailHealth, EventLogTailHealth, OpenReadOnlyRegularError, open_readonly_regular_file,
 };
 
+pub use self::fresh_state::{
+    ArtifactsDirFreshState, ContextLogFreshState, EventLogFreshState, FreshStartDecision,
+    FreshStateDirObservation, PlanBindingsFreshState, SymbioteTempFileKind, classify_fresh_start,
+    classify_symbiote_temp_file_name, is_unstarted_without_event_log,
+    is_valid_bindings_temp_prefix,
+};
 pub use self::gates::{
     GateCliConfig, GateCommandLine, GateCommandSpec, GateSpecFormatVersion, GateSpecPath,
     GateSpecSource, MAX_GATE_COMMANDS, MAX_GATE_EXCERPT_BYTES, MAX_GATE_FEEDBACK_BYTES,
@@ -70,22 +79,24 @@ pub(crate) use self::resume::{
 
 #[cfg(test)]
 use self::bindings::build_persisted_plan_bindings;
+use self::bindings::{
+    MAX_PLAN_BINDINGS_BYTES, PLAN_BINDINGS_FILE_NAME, PersistedPlanBindings,
+    PlanBindingsPublishMode, PublishedPlanBindings, SerializedPlanBindings,
+    build_persisted_plan_bindings_with_gates, decode_plan_bindings_bytes,
+    read_bounded_plan_bindings, remove_owned_plan_file_for_check, remove_plan_path,
+    save_plan_bindings_bytes_with_mode_anchor_temp_id_and_dir_sync,
+};
 #[cfg(test)]
 use self::bindings::{
-    MAX_PLAN_BINDINGS_BYTES, PersistedRunConfig, PlanBindingsSaveOps, SessionRunConfig,
-    decode_plan_bindings_bytes, remove_plan_file_ignoring_not_found_with, save_plan_bindings,
+    PersistedRunConfig, PlanBindingsSaveOps, SessionRunConfig,
+    remove_plan_file_ignoring_not_found_with, save_plan_bindings,
     save_plan_bindings_bytes_with_ops, save_plan_bindings_with_dir_sync, write_and_sync_plan_file,
-};
-use self::bindings::{
-    PersistedPlanBindings, PublishedPlanBindings, SerializedPlanBindings,
-    build_persisted_plan_bindings_with_gates, remove_plan_path,
-    save_plan_bindings_bytes_with_anchor_temp_id_and_dir_sync,
 };
 #[cfg(all(test, unix))]
 use self::bindings::{
-    remove_owned_plan_file_for_check, remove_temp_plan_after_link_with_checks,
-    rollback_owned_plan_file_with_sync, save_plan_bindings_bytes_with_anchor_and_ops,
-    verify_published_plan_target_with_recovery, verify_temp_plan_file_with_recovery,
+    remove_temp_plan_after_link_with_checks, rollback_owned_plan_file_with_sync,
+    save_plan_bindings_bytes_with_anchor_and_ops, verify_published_plan_target_with_recovery,
+    verify_temp_plan_file_with_recovery,
 };
 #[cfg(test)]
 use self::execution::{
@@ -103,10 +114,10 @@ use self::ndjson::{
     format_completed_ndjson, format_halted_ndjson, format_in_doubt_halted_ndjson,
     format_report_dropped_ndjson, format_report_refused_ndjson,
 };
-use self::platform::PlanDirAnchor;
+use self::platform::{PlanDirAnchor, PlanFileIdentity};
 #[cfg(all(test, unix))]
 use self::platform::{
-    PlanFileIdentity, PlanPathIdentityCheck, cleanup_uninspected_temp_plan_file_for_meta,
+    PlanPathIdentityCheck, cleanup_uninspected_temp_plan_file_for_meta,
     create_temp_plan_bindings_file, create_temp_plan_bindings_file_with,
     ensure_plan_dir_identity_matches, plan_path_identity_check,
 };
@@ -140,46 +151,285 @@ fn open_session_persistence_and_anchor<'a>(
     open_session_persistence_and_anchor_with_dyn(state_dir, temp_id, &mut PlanDirAnchor::open)
 }
 
-fn validate_fresh_dir_empty(state_dir: &StateDirPath, dir: &Path) -> Result<(), AppError> {
+struct LeftoverTempFile {
+    path: PathBuf,
+    identity: PlanFileIdentity,
+}
+
+struct GuardedFreshStartPlan {
+    publish_mode: PlanBindingsPublishMode,
+    leftover_log_temp_files: Vec<LeftoverTempFile>,
+    leftover_bindings_temp_files: Vec<LeftoverTempFile>,
+}
+
+impl Default for GuardedFreshStartPlan {
+    fn default() -> Self {
+        Self {
+            publish_mode: PlanBindingsPublishMode::CreateExclusive,
+            leftover_log_temp_files: Vec::new(),
+            leftover_bindings_temp_files: Vec::new(),
+        }
+    }
+}
+
+struct ScannedFreshStateDir {
+    observation: FreshStateDirObservation,
+    existing_bindings: Option<PlanFileIdentity>,
+    leftover_log_temp_files: Vec<LeftoverTempFile>,
+    leftover_bindings_temp_files: Vec<LeftoverTempFile>,
+}
+
+fn inspect_existing_plan_bindings(path: &Path) -> Option<PlanFileIdentity> {
+    fs::symlink_metadata(path).ok().filter(fs::Metadata::is_file).and_then(|_| {
+        open_readonly_regular_file(path).ok().and_then(|mut file| {
+            file.metadata().ok().map(|meta| PlanFileIdentity::from_metadata(&meta)).and_then(
+                |identity| {
+                    read_bounded_plan_bindings(&mut file, path)
+                        .and_then(|bytes| decode_plan_bindings_bytes(&bytes, path))
+                        .ok()
+                        .map(|_| identity)
+                },
+            )
+        })
+    })
+}
+
+fn inspect_artifacts_dir(path: &Path) -> ArtifactsDirFreshState {
+    let is_empty_real_dir = fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_dir)
+        .and_then(|_| fs::read_dir(path).ok())
+        .and_then(|mut entries| entries.next().transpose().ok())
+        .is_some_and(|first| first.is_none());
+    if is_empty_real_dir {
+        ArtifactsDirFreshState::EmptyDir
+    } else {
+        ArtifactsDirFreshState::NonEmptyOrInvalid
+    }
+}
+
+fn inspect_symbiote_temp_file(kind: SymbioteTempFileKind, path: &Path) -> Option<PlanFileIdentity> {
+    fs::symlink_metadata(path).ok().filter(fs::Metadata::is_file).and_then(|lmeta| match kind {
+        SymbioteTempFileKind::EventLog | SymbioteTempFileKind::ContextLog => {
+            (lmeta.len() == 0).then(|| PlanFileIdentity::from_metadata(&lmeta))
+        }
+        SymbioteTempFileKind::PlanBindings => {
+            let max_bytes = u64::try_from(MAX_PLAN_BINDINGS_BYTES).unwrap_or(u64::MAX);
+            open_readonly_regular_file(path).ok().and_then(|mut file| {
+                file.metadata().ok().filter(|fmeta| fmeta.len() <= max_bytes).and_then(|fmeta| {
+                    let mut prefix = Vec::new();
+                    std::io::Read::by_ref(&mut file)
+                        .take(32)
+                        .read_to_end(&mut prefix)
+                        .ok()
+                        .filter(|_| is_valid_bindings_temp_prefix(&prefix))
+                        .map(|_| PlanFileIdentity::from_metadata(&fmeta))
+                })
+            })
+        }
+    })
+}
+
+fn scan_fresh_state_dir(
+    dir: &Path,
+    event_log_override: Option<EventLogFreshState>,
+) -> Result<ScannedFreshStateDir, AppError> {
+    let entries = fs::read_dir(dir)
+        .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
+        .map_err(|err| AppError::Io {
+            operation: "read state directory",
+            detail: format!("`{}`: {err}", dir.display()),
+        })?;
+    let mut observation = FreshStateDirObservation {
+        event_log: event_log_override.unwrap_or(EventLogFreshState::Absent),
+        context_log: ContextLogFreshState::Absent,
+        plan_bindings: PlanBindingsFreshState::Absent,
+        artifacts_dir: ArtifactsDirFreshState::Absent,
+        has_log_temp_files: false,
+        has_bindings_temp_files: false,
+        has_other_entries: false,
+    };
+    let mut existing_bindings = None;
+    let mut leftover_log_temp_files = Vec::new();
+    let mut leftover_bindings_temp_files = Vec::new();
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name();
+        match name.to_string_lossy().as_ref() {
+            symbiote_runtime::EVENT_LOG_FILE_NAME => {
+                if event_log_override.is_none() {
+                    let is_empty = fs::symlink_metadata(&path).is_ok_and(|meta| meta.len() == 0);
+                    observation.event_log = if is_empty {
+                        EventLogFreshState::Empty
+                    } else {
+                        EventLogFreshState::TornFirstLine
+                    };
+                }
+            }
+            symbiote_runtime::CONTEXT_LOG_FILE_NAME => {
+                let is_empty =
+                    fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == 0);
+                observation.context_log = if is_empty {
+                    ContextLogFreshState::Empty
+                } else {
+                    ContextLogFreshState::NonEmpty
+                };
+            }
+            PLAN_BINDINGS_FILE_NAME => {
+                if let Some(identity) = inspect_existing_plan_bindings(&path) {
+                    observation.plan_bindings = PlanBindingsFreshState::Valid;
+                    existing_bindings = Some(identity);
+                } else {
+                    observation.plan_bindings = PlanBindingsFreshState::Invalid;
+                }
+            }
+            symbiote_runtime::ARTIFACTS_DIR_NAME => {
+                observation.artifacts_dir = inspect_artifacts_dir(&path);
+            }
+            other => {
+                if let Some(kind) = classify_symbiote_temp_file_name(other)
+                    && let Some(identity) = inspect_symbiote_temp_file(kind, &path)
+                {
+                    let leftover = LeftoverTempFile { path, identity };
+                    match kind {
+                        SymbioteTempFileKind::EventLog | SymbioteTempFileKind::ContextLog => {
+                            observation.has_log_temp_files = true;
+                            leftover_log_temp_files.push(leftover);
+                        }
+                        SymbioteTempFileKind::PlanBindings => {
+                            observation.has_bindings_temp_files = true;
+                            leftover_bindings_temp_files.push(leftover);
+                        }
+                    }
+                } else {
+                    observation.has_other_entries = true;
+                }
+            }
+        }
+    }
+    Ok(ScannedFreshStateDir {
+        observation,
+        existing_bindings,
+        leftover_log_temp_files,
+        leftover_bindings_temp_files,
+    })
+}
+
+fn decision_to_fresh_start_plan(
+    state_dir: &StateDirPath,
+    scanned: ScannedFreshStateDir,
+) -> Result<GuardedFreshStartPlan, AppError> {
+    match classify_fresh_start(scanned.observation) {
+        FreshStartDecision::StartFresh | FreshStartDecision::StartReplacingBindings => {
+            let publish_mode = scanned.existing_bindings.map_or(
+                PlanBindingsPublishMode::CreateExclusive,
+                PlanBindingsPublishMode::ReplaceVerified,
+            );
+            Ok(GuardedFreshStartPlan {
+                publish_mode,
+                leftover_log_temp_files: scanned.leftover_log_temp_files,
+                leftover_bindings_temp_files: scanned.leftover_bindings_temp_files,
+            })
+        }
+        FreshStartDecision::RefuseAlreadyStarted => Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "state directory `{}` already contains an event log; pass --resume to recover",
+                state_dir.as_str()
+            ),
+        }),
+        FreshStartDecision::RefuseMissingEventLogDamage => Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "state directory `{}` is not empty and is missing `event_log.jsonl` beside existing state; inspect or recover it before starting a new session",
+                state_dir.as_str()
+            ),
+        }),
+        FreshStartDecision::RefuseNonEmpty => Err(AppError::InvalidConfig {
+            field: "state_dir",
+            detail: format!(
+                "state directory `{}` is not empty; use a new or empty directory or pass --resume to recover",
+                state_dir.as_str()
+            ),
+        }),
+    }
+}
+
+fn cleanup_leftover_temp_files(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    leftover_temp_files: &[LeftoverTempFile],
+    remove_fn: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+    sync_dir_fn: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    if leftover_temp_files.is_empty() {
+        return Ok(());
+    }
+    dir_anchor.lock_exclusive(state_dir).and_then(|_dir_lock| {
+        let mut removed_any = false;
+        for temp in leftover_temp_files {
+            let removed = remove_owned_plan_file_for_check(
+                dir_anchor.check_path(state_dir),
+                temp.identity.check_path(&temp.path),
+                &temp.path,
+                remove_fn,
+            )
+            .map_err(|detail| AppError::Io {
+                operation: "remove leftover temporary file",
+                detail,
+            })?;
+            removed_any |= removed;
+        }
+        if removed_any {
+            sync_dir_fn(dir_anchor, state_dir)?;
+        }
+        Ok(())
+    })
+}
+
+fn validate_fresh_dir_readonly(state_dir: &StateDirPath, dir: &Path) -> Result<(), AppError> {
     if !dir.is_dir() {
         return Err(AppError::InvalidConfig {
             field: "state_dir",
             detail: format!("state directory `{}` is not a directory", state_dir.as_str()),
         });
     }
-    let first_entry = fs::read_dir(dir)
-        .and_then(|mut entries| entries.next().transpose())
-        .map_err(|err| AppError::Io {
-            operation: "read state directory",
-            detail: format!("`{}`: {err}", dir.display()),
-        })?;
-    if first_entry.is_none() {
-        return Ok(());
-    }
-    SessionPersistence::open_readonly(dir)
-        .map_err(store_err_to_app)
-        .and_then(|readonly| {
-            if readonly.event_log_path().exists() {
-                let snapshot =
-                    readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
+    scan_fresh_state_dir(dir, Some(EventLogFreshState::Absent)).and_then(|mut scanned| {
+        SessionPersistence::open_readonly(dir).map_err(store_err_to_app).and_then(|readonly| {
+            let event_log_state = if let Err(OpenReadOnlyRegularError::NotFound) =
+                open_readonly_regular_file(&readonly.event_log_path())
+            {
+                EventLogFreshState::Absent
+            } else {
+                let (snapshot, tail_health) = readonly
+                    .load_readonly_event_log_snapshot_with_health()
+                    .map_err(RuntimeError::Store)?;
                 if !snapshot.is_empty() {
-                    return Err(AppError::InvalidConfig {
-                        field: "state_dir",
-                        detail: format!(
-                            "state directory `{}` already contains an event log; pass --resume to recover",
-                            state_dir.as_str()
-                        ),
-                    });
+                    EventLogFreshState::HasPersistedEvents
+                } else if tail_health == symbiote_runtime::LogTailHealth::TornTrailingLine {
+                    EventLogFreshState::TornFirstLine
+                } else {
+                    EventLogFreshState::Empty
+                }
+            };
+            if matches!(
+                event_log_state,
+                EventLogFreshState::Empty | EventLogFreshState::TornFirstLine
+            ) {
+                match open_readonly_regular_file(&readonly.context_log_path()) {
+                    Err(OpenReadOnlyRegularError::NotFound) => {}
+                    _ => {
+                        drop(
+                            FileContextLog::<String>::load_readonly_with_health(dir)
+                                .map_err(RuntimeError::Store)?,
+                        );
+                    }
                 }
             }
-            Err(AppError::InvalidConfig {
-                field: "state_dir",
-                detail: format!(
-                    "state directory `{}` is not empty; use a new or empty directory or pass --resume to recover",
-                    state_dir.as_str()
-                ),
-            })
+            scanned.observation.event_log = event_log_state;
+            decision_to_fresh_start_plan(state_dir, scanned).map(|_| ())
         })
+    })
 }
 
 fn validate_fresh_state_readonly(state_dir: &StateDirPath) -> Result<(), AppError> {
@@ -188,7 +438,7 @@ fn validate_fresh_state_readonly(state_dir: &StateDirPath) -> Result<(), AppErro
     if !dir.exists() {
         return Ok(());
     }
-    validate_fresh_dir_empty(state_dir, dir)
+    validate_fresh_dir_readonly(state_dir, dir)
 }
 
 fn validate_fresh_state_under_guard(
@@ -197,19 +447,14 @@ fn validate_fresh_state_under_guard(
     snapshot: &symbiote_runtime::EventLogSnapshot,
     contexts: &ContextStore<String>,
     initial_context: &Context<String>,
-) -> Result<(), AppError> {
-    if !snapshot.is_empty() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "state directory `{}` already contains an event log; pass --resume to recover",
-                state_dir.as_str()
-            ),
-        });
-    }
-    validate_fresh_dir_empty(state_dir, canonical_dir)?;
-    validate_initial_context_for_store(contexts, initial_context)?;
-    Ok(())
+) -> Result<GuardedFreshStartPlan, AppError> {
+    let event_log_override =
+        (!snapshot.is_empty()).then_some(EventLogFreshState::HasPersistedEvents);
+    scan_fresh_state_dir(canonical_dir, event_log_override)
+        .and_then(|scanned| decision_to_fresh_start_plan(state_dir, scanned))
+        .and_then(|plan| {
+            validate_initial_context_for_store(contexts, initial_context).map(|()| plan)
+        })
 }
 
 fn load_readonly_context_log(
@@ -241,25 +486,8 @@ fn load_readonly_context_log(
 }
 
 fn is_unstarted_dir_without_event_log(persistence: &SessionPersistence) -> bool {
-    let Ok(entries) = fs::read_dir(persistence.dir()).and_then(|iter| {
-        iter.map(|entry| entry.map(|item| item.file_name())).collect::<std::io::Result<Vec<_>>>()
-    }) else {
-        return false;
-    };
-    let mut saw_context_log = false;
-    for name in entries {
-        if name == symbiote_runtime::CONTEXT_LOG_FILE_NAME {
-            saw_context_log = true;
-        } else {
-            return false;
-        }
-    }
-    if !saw_context_log {
-        return true;
-    }
-    open_readonly_regular_file(&persistence.context_log_path())
-        .and_then(|file| file.metadata().map_err(OpenReadOnlyRegularError::Io))
-        .is_ok_and(|meta| meta.len() == 0)
+    scan_fresh_state_dir(persistence.dir(), Some(EventLogFreshState::Absent))
+        .is_ok_and(|scanned| is_unstarted_without_event_log(scanned.observation))
 }
 
 fn load_readonly_event_log(
@@ -362,6 +590,7 @@ fn open_fresh_persistent_logs_and_bindings_dyn(
     validate_fresh_state_readonly(state_dir)?;
     before_open();
     open_session_persistence_and_anchor(state_dir, temp_id).and_then(|(persistence, dir_anchor)| {
+        let fresh_plan = Cell::new(GuardedFreshStartPlan::default());
         persistence
             .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, (
                 PublishedPlanBindings,
@@ -374,16 +603,40 @@ fn open_fresh_persistent_logs_and_bindings_dyn(
                         snapshot,
                         contexts,
                         initial_context,
-                    )?;
-                    after_guard(canonical_dir).map_err(LockedOpenError)
+                    )
+                    .map_err(LockedOpenError)
+                    .and_then(|plan| {
+                        after_guard(canonical_dir).map_err(LockedOpenError).and_then(|()| {
+                            cleanup_leftover_temp_files(
+                                &dir_anchor,
+                                canonical_dir,
+                                &plan.leftover_log_temp_files,
+                                &mut remove_plan_path,
+                                &mut PlanDirAnchor::sync_all,
+                            )
+                            .map_err(LockedOpenError)
+                            .map(|()| {
+                                fresh_plan.set(plan);
+                            })
+                        })
+                    })
                 },
                 |canonical_dir, verify_logs| {
                     before_commit(canonical_dir)?;
                     verify_logs().map_err(LockedOpenError::from)?;
-                    let published = save_plan_bindings_bytes_with_anchor_temp_id_and_dir_sync(
+                    let plan = fresh_plan.take();
+                    cleanup_leftover_temp_files(
+                        &dir_anchor,
+                        canonical_dir,
+                        &plan.leftover_bindings_temp_files,
+                        &mut remove_plan_path,
+                        &mut *sync_bindings_dir,
+                    )?;
+                    let published = save_plan_bindings_bytes_with_mode_anchor_temp_id_and_dir_sync(
                         canonical_dir,
                         &dir_anchor,
                         encoded_bindings,
+                        plan.publish_mode,
                         temp_id,
                         &mut *sync_bindings_dir,
                     )?;

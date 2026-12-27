@@ -953,6 +953,85 @@ pub(super) fn finish_plan_bindings_write_error(
     AppError::Io { operation: "write temporary plan bindings file", detail }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlanBindingsPublishMode {
+    /// Fail closed if `plan_bindings.json` already exists (`hard_link` + unlink temp).
+    CreateExclusive,
+    /// Atomically replace the verified leftover `plan_bindings.json` matching this identity.
+    ReplaceVerified(PlanFileIdentity),
+}
+
+fn replace_verified_plan_bindings_locked(
+    _dir_lock: &PlanDirLockGuard<'_>,
+    existing_identity: PlanFileIdentity,
+    tmp_path: &Path,
+    target_path: &Path,
+) -> io::Result<()> {
+    if matches!(existing_identity.check_path(target_path), Ok(PlanPathIdentityCheck::Matches)) {
+        fs::rename(tmp_path, target_path)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "existing plan_bindings.json changed or could not be verified before replacement",
+        ))
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates held dir lock, anchor, identities, paths, and cleanup callback"
+)]
+fn publish_temp_plan_bindings_locked(
+    dir_lock: &PlanDirLockGuard<'_>,
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    tmp_identity: PlanFileIdentity,
+    tmp_path: &Path,
+    target_path: &Path,
+    publish_mode: PlanBindingsPublishMode,
+    remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> (io::Result<()>, Result<bool, String>) {
+    match publish_mode {
+        PlanBindingsPublishMode::CreateExclusive => {
+            let link_res = fs::hard_link(tmp_path, target_path);
+            let unlink_res = remove_temp_plan_after_link_locked(
+                dir_lock,
+                dir_anchor,
+                state_dir,
+                tmp_identity,
+                dir_anchor.check_path(state_dir),
+                tmp_identity.check_path(tmp_path),
+                tmp_path,
+                remove,
+            );
+            (link_res, unlink_res)
+        }
+        PlanBindingsPublishMode::ReplaceVerified(existing_identity) => {
+            let rename_res = replace_verified_plan_bindings_locked(
+                dir_lock,
+                existing_identity,
+                tmp_path,
+                target_path,
+            );
+            let unlink_res = if rename_res.is_ok() {
+                Ok(true)
+            } else {
+                remove_temp_plan_after_link_locked(
+                    dir_lock,
+                    dir_anchor,
+                    state_dir,
+                    tmp_identity,
+                    dir_anchor.check_path(state_dir),
+                    tmp_identity.check_path(tmp_path),
+                    tmp_path,
+                    remove,
+                )
+            };
+            (rename_res, unlink_res)
+        }
+    }
+}
+
 pub(super) struct PublishedPlanBindings {
     #[cfg(unix)]
     file: File,
@@ -1092,6 +1171,7 @@ fn save_plan_bindings_bytes_with_anchor_and_ops_dyn(
     state_dir: &Path,
     dir_anchor: &PlanDirAnchor,
     encoded: &SerializedPlanBindings,
+    publish_mode: PlanBindingsPublishMode,
     temp_id: &dyn TempIdPort,
     before_publish: Box<dyn FnOnce(&Path) + '_>,
     write_and_sync: Box<dyn FnOnce(&mut File, &[u8]) -> io::Result<()> + '_>,
@@ -1145,15 +1225,14 @@ fn save_plan_bindings_bytes_with_anchor_and_ops_dyn(
         drop(tmp_file);
         return Err(err);
     }
-    let link_res = fs::hard_link(&tmp_path, &target_path);
-    let unlink_res = remove_temp_plan_after_link_locked(
+    let (link_res, unlink_res) = publish_temp_plan_bindings_locked(
         &dir_lock,
         dir_anchor,
         state_dir,
         tmp_identity,
-        dir_anchor.check_path(state_dir),
-        tmp_identity.check_path(&tmp_path),
         &tmp_path,
+        &target_path,
+        publish_mode,
         remove,
     );
     let res = finalize_plan_bindings_link_with_ops_locked(
@@ -1203,6 +1282,7 @@ where
         state_dir,
         dir_anchor,
         encoded,
+        PlanBindingsPublishMode::CreateExclusive,
         &temp_id,
         Box::new(before_publish),
         Box::new(ops.write_and_sync),
@@ -1227,10 +1307,11 @@ where
         .map(|_| ())
 }
 
-pub(super) fn save_plan_bindings_bytes_with_anchor_temp_id_and_dir_sync<F>(
+pub(super) fn save_plan_bindings_bytes_with_mode_anchor_temp_id_and_dir_sync<F>(
     state_dir: &Path,
     dir_anchor: &PlanDirAnchor,
     encoded: &SerializedPlanBindings,
+    publish_mode: PlanBindingsPublishMode,
     temp_id: &dyn TempIdPort,
     mut sync_dir_fn: F,
 ) -> Result<PublishedPlanBindings, AppError>
@@ -1242,11 +1323,33 @@ where
         state_dir,
         dir_anchor,
         encoded,
+        publish_mode,
         temp_id,
         Box::new(|_| {}),
         Box::new(write_and_sync_plan_file),
         &mut sync_dir_fn,
         &mut remove,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn save_plan_bindings_bytes_with_anchor_temp_id_and_dir_sync<F>(
+    state_dir: &Path,
+    dir_anchor: &PlanDirAnchor,
+    encoded: &SerializedPlanBindings,
+    temp_id: &dyn TempIdPort,
+    sync_dir_fn: F,
+) -> Result<PublishedPlanBindings, AppError>
+where
+    F: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+{
+    save_plan_bindings_bytes_with_mode_anchor_temp_id_and_dir_sync(
+        state_dir,
+        dir_anchor,
+        encoded,
+        PlanBindingsPublishMode::CreateExclusive,
+        temp_id,
+        sync_dir_fn,
     )
 }
 
