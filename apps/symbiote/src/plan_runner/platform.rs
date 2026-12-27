@@ -233,6 +233,12 @@ impl PlanFileIdentity {
         Self::from_file_with_dyn(file, path, &mut meta_fn)
     }
 
+    pub(super) fn from_metadata(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+
+        Self { dev: meta.dev(), ino: meta.ino() }
+    }
+
     pub(super) fn check_path(self, path: &Path) -> Result<PlanPathIdentityCheck, AppError> {
         plan_path_identity_check(
             (self.dev, self.ino),
@@ -249,6 +255,10 @@ pub(super) struct PlanFileIdentity;
 
 #[cfg(not(unix))]
 impl PlanFileIdentity {
+    pub(super) const fn from_metadata(_meta: &fs::Metadata) -> Self {
+        Self
+    }
+
     pub(super) const fn check_path(self, _path: &Path) -> Result<PlanPathIdentityCheck, AppError> {
         Ok(PlanPathIdentityCheck::Matches)
     }

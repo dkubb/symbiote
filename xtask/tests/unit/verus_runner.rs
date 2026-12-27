@@ -350,9 +350,9 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
         super::check_verus_obligation_floor(
             "symbiote",
             "verus",
-            "verification results:: 582 verified, 0 errors\nverification results:: 0 verified, 0 errors\nverification results:: 0 verified, 0 errors\n"
+            "verification results:: 610 verified, 0 errors\nverification results:: 0 verified, 0 errors\nverification results:: 0 verified, 0 errors\n"
         ),
-        Ok((582, 582))
+        Ok((610, 610))
     );
     assert_eq!(
         super::check_verus_obligation_floor(

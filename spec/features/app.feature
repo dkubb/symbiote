@@ -434,8 +434,9 @@ Feature: Symbiote composition root and CLI/session policy binary
       When the state directory is empty or holds only an empty contexts.jsonl file
       Then sym status reports disposition "not_started" with "event_log_tail_health" "missing", zero accepted events, and no raw file error
       And run-plan --resume and sym reconcile both refuse the unstarted directory as an empty state directory with zero persisted events
+      And run-plan without --resume starts a fresh Session cleanly in the unstarted state directory
       When event_log.jsonl is absent beside plan_bindings.json, an artifacts directory, provenance.jsonl, or a non-empty contexts.jsonl file
-      Then sym status, run-plan --resume, and sym reconcile all fail closed as storage damage without mutating the state directory
+      Then sym status, run-plan --resume, sym reconcile, and run-plan without --resume all fail closed without mutating the state directory
 
   Rule: Application crash-resume and power-loss simulation tracks run over the requested seed window
 

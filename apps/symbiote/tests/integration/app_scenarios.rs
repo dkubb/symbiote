@@ -7099,13 +7099,12 @@ fn status_explains_a_session_that_never_started() {
     ));
 }
 
-fn app_43_resume_and_reconcile(
+fn app_43_plan_options(
     plan_path: &PlanPath,
     state_dir: &StateDirPath,
-    evidence: &symbiote::ReconcileEvidence,
-) -> (Result<symbiote::PlanExecutionOutput, AppError>, Result<symbiote::ReconcileSummary, AppError>)
-{
-    let opts = RunPlanOptions {
+    resume: ResumeMode,
+) -> RunPlanOptions {
+    RunPlanOptions {
         plan_path: plan_path.clone(),
         provider: CliProviderChoice::Agy,
         worker_mode: CliExecutionMode::ReadOnly,
@@ -7115,16 +7114,25 @@ fn app_43_resume_and_reconcile(
         filter: PlanFilterMode::Runnable,
         catalog: CatalogMode::None,
         state_dir: Some(state_dir.clone()),
-        resume: ResumeMode::Resume,
+        resume,
         execution_mode: ExecutionMode::Execute,
         max_ticks: MaxTicks::const_new::<8>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
-        max_blocked_polls: MaxBlockedPolls::const_new::<10>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         gate_config: None,
         format: OutputFormat::Json,
-    };
+    }
+}
+
+fn app_43_resume_and_reconcile(
+    plan_path: &PlanPath,
+    state_dir: &StateDirPath,
+    evidence: &symbiote::ReconcileEvidence,
+) -> (Result<symbiote::PlanExecutionOutput, AppError>, Result<symbiote::ReconcileSummary, AppError>)
+{
+    let opts = app_43_plan_options(plan_path, state_dir, ResumeMode::Resume);
     let resume_res = execute_plan_with_spawner(
         &opts,
         ThreadedProcessSpawner::new(FakeProcessRunner::new()),
@@ -7150,6 +7158,42 @@ fn is_missing_event_log_store_damage<T>(res: &Result<T, AppError>) -> bool {
             }
         )))
     )
+}
+
+fn app_43_assert_fresh_starts_cleanly(plan_path: &PlanPath, state_dir: &StateDirPath, label: &str) {
+    let fresh_opts = app_43_plan_options(plan_path, state_dir, ResumeMode::Fresh);
+    let mut fresh_runner = FakeProcessRunner::new();
+    fresh_runner.push_stdout(
+        r#"{"outcome":1,"context_delta":["started-from-unstarted"],"expansion":null}"#,
+    );
+    let fresh_res = execute_plan_with_spawner(
+        &fresh_opts,
+        ThreadedProcessSpawner::new(fresh_runner),
+        |_| {},
+        |_| {},
+    );
+    assert!(
+        matches!(fresh_res, Ok(PlanExecutionOutput::Executed(_))),
+        "{label}: fresh run-plan should start cleanly: {fresh_res:?}"
+    );
+}
+
+fn app_43_assert_fresh_refuses_damage(plan_path: &PlanPath, state_dir: &StateDirPath, label: &str) {
+    let fresh_damage_opts = app_43_plan_options(plan_path, state_dir, ResumeMode::Fresh);
+    let fresh_damage_res = execute_plan_with_spawner(
+        &fresh_damage_opts,
+        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+        |_| {},
+        |_| {},
+    );
+    assert!(
+        matches!(
+            fresh_damage_res,
+            Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                if detail.contains("missing `event_log.jsonl`")
+        ),
+        "{label}: fresh run-plan should refuse missing event_log.jsonl damage: {fresh_damage_res:?}"
+    );
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-43`).
@@ -7207,9 +7251,13 @@ fn app_43_unstarted_state_dir_without_event_log_reports_not_started_and_fails_cl
                         && detail.contains("zero persisted events")
             ));
             assert!(!dir_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME).exists());
+
+            // Fresh run-plan (without --resume) starts cleanly in the unstarted state directory.
+            app_43_assert_fresh_starts_cleanly(&plan_path, &state_dir, label);
         }
 
-        // 2. Missing event_log.jsonl beside any persisted session state fails closed as damage.
+        // 2. Missing event_log.jsonl beside any persisted session state fails closed as damage
+        //    across sym status, run-plan --resume, sym reconcile, and fresh run-plan.
         let damage_cases: [(&str, DamageSetup); 4] = [
             ("missing-beside-bindings", |d| {
                 fs::write(
@@ -7243,6 +7291,7 @@ fn app_43_unstarted_state_dir_without_event_log_reports_not_started_and_fails_cl
             );
             assert!(is_missing_event_log_store_damage(&resume_res), "{label}: resume");
             assert!(is_missing_event_log_store_damage(&reconcile_res), "{label}: reconcile");
+            app_43_assert_fresh_refuses_damage(&plan_path, &state_dir, label);
             assert!(!dir_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME).exists());
         }
         Some(())

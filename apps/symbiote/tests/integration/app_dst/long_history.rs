@@ -220,10 +220,6 @@ impl World {
                 return Err(format!("status is wrong, the log has {:?}", self.ended));
             }
             if disposition == StatusDisposition::NotStarted {
-                // Known flaw: `T-BUG-UNSTARTED-SESSION-IS-A-DEAD-END`. Remove this with the fix.
-                fs::remove_dir_all(&self.session.state_dir)
-                    .map_err(|e| format!("remove state: {e}"))?;
-                self.mount()?;
                 return Ok(false);
             }
             if disposition != StatusDisposition::InDoubt {
@@ -450,12 +446,11 @@ fn a_session_outlives_many_crashes_and_power_losses() {
     assert!(all.halted && counts.iter().all(|count| *count >= 2), "a case is rare: {all:?}");
 }
 
-/// Known flaw: `T-BUG-UNSTARTED-SESSION-IS-A-DEAD-END`. Remove `should_panic` with the fix, and
-/// the removal of the state directory in [`World::recover`].
+/// A session whose early power loss left a directory reported as `not_started`
+/// can be started cleanly without removing the directory by hand.
 ///
 /// Bound to `spec/features/app.feature` (`@APP-47`).
 #[test]
-#[should_panic(expected = "no command can start it")]
 fn a_session_that_never_started_can_be_started() {
     let result = start_after_early_power_loss(false)
         .and_then(|new| start_after_early_power_loss(true).map(|resumed| vec![new, resumed]));
