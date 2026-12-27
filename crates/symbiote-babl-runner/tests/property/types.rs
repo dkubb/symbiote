@@ -9,7 +9,8 @@ use symbiote_babl_runner::{
     LockedTailRepairOps, OutputFormat, PlanPath, PollIntervalMs, RunnerError, SeedCount,
     append_locked_file, append_locked_file_with_io, committed_jsonl_prefix_len,
     committed_jsonl_prefix_utf8, load_and_repair_locked_jsonl, lock_exclusive_file,
-    read_and_repair_locked_jsonl, read_and_repair_locked_jsonl_with_io, write_locked_bytes,
+    lock_signal_log_file, map_signal_log_lock_error, read_and_repair_locked_jsonl,
+    read_and_repair_locked_jsonl_with_io, read_locked_jsonl_prefix, write_locked_bytes,
 };
 use symbiote_runtime::LogTailHealth;
 
@@ -857,6 +858,153 @@ mod load_and_repair_locked_jsonl {
                 prop_assert_eq!(repaired, Ok((clean_str.clone(), LogTailHealth::TornTrailingLine)));
                 prop_assert_eq!(syncs.get(), 1);
                 prop_assert_eq!(fs::read_to_string(&path).ok(), Some(clean_str));
+            }
+            drop(fs::remove_file(&path));
+        }
+    }
+}
+
+mod map_signal_log_lock_error {
+    use std::io;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn maps_would_block_and_io_variants_deterministically(
+            log_path in "/tmp/[a-z0-9_-]{1,16}\\.jsonl",
+            detail in "[a-z0-9 _-]{1,20}",
+        ) {
+            prop_assert_eq!(
+                map_signal_log_lock_error(&log_path, "prop lock", fs::TryLockError::WouldBlock),
+                RunnerError::SignalLogLocked { signal_log: log_path.clone() }
+            );
+            let mapped = map_signal_log_lock_error(
+                &log_path,
+                "prop lock",
+                fs::TryLockError::Error(io::Error::other(detail.clone())),
+            );
+            let is_io = matches!(
+                mapped,
+                RunnerError::Io { operation: "prop lock", detail: ref d } if d.contains(&detail)
+            );
+            prop_assert!(is_io);
+        }
+    }
+}
+
+mod lock_signal_log_file {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn returns_signal_log_locked_while_held_and_reacquires_after_drop(tag in 1u16..10_000) {
+            let n = TYPES_PROP_TMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "symbiote-babl-runner-siglock-prop-{}-{tag}-{n}.jsonl",
+                std::process::id()
+            ));
+            if let (Ok(f1), Ok(f2), Ok(f3)) = (
+                OpenOptions::new().create(true).read(true).append(true).open(&path),
+                OpenOptions::new().create(true).read(true).append(true).open(&path),
+                OpenOptions::new().create(true).read(true).append(true).open(&path),
+            ) {
+                let g1 = lock_signal_log_file(f1, &path, "prop lock");
+                prop_assert!(g1.is_ok());
+                if let Ok(guard) = g1 {
+                    let g2 = lock_signal_log_file(f2, &path, "prop lock");
+                    prop_assert_eq!(
+                        g2.err(),
+                        Some(RunnerError::SignalLogLocked {
+                            signal_log: path.display().to_string(),
+                        })
+                    );
+                    drop(guard);
+                }
+                prop_assert!(lock_signal_log_file(f3, &path, "prop lock").is_ok());
+            }
+            drop(fs::remove_file(&path));
+        }
+    }
+}
+
+mod read_locked_jsonl_prefix {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn decodes_committed_prefix_without_mutating_file_and_reports_torn_offset(
+            prefix in "[a-z0-9]{1,12}",
+            tail in "[a-z0-9]{1,12}",
+            tag in 1u16..10_000,
+        ) {
+            let n = TYPES_PROP_TMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "symbiote-babl-runner-read-prefix-prop-{}-{tag}-{n}.jsonl",
+                std::process::id()
+            ));
+            let clean_str = format!("{prefix}\n");
+            let torn_str = format!("{clean_str}{tail}");
+
+            if fs::write(&path, clean_str.as_bytes()).is_ok()
+                && let Ok(mut wo) = OpenOptions::new().write(true).open(&path)
+            {
+                let is_read_err = matches!(
+                    read_locked_jsonl_prefix(&mut wo, "log", "prop read", &mut |s| Ok(s.to_owned())),
+                    Err(RunnerError::Io { operation: "prop read", .. })
+                );
+                prop_assert!(is_read_err);
+            }
+
+            let mut bad_utf8 = b"\xff\xfe\n".to_vec();
+            bad_utf8.extend_from_slice(tail.as_bytes());
+            if fs::write(&path, &bad_utf8).is_ok()
+                && let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let is_utf8_err = matches!(
+                    read_locked_jsonl_prefix(&mut f, "log", "prop read", &mut |s| Ok(s.to_owned())),
+                    Err(RunnerError::InvalidConfig { field: "log", .. })
+                );
+                prop_assert!(is_utf8_err);
+                prop_assert_eq!(fs::read(&path).ok(), Some(bad_utf8));
+            }
+
+            if fs::write(&path, torn_str.as_bytes()).is_ok()
+                && let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let is_dec_err = matches!(
+                    read_locked_jsonl_prefix::<String>(&mut f, "log", "prop read", &mut |_| {
+                        Err(RunnerError::InvalidConfig { field: "log", detail: "bad".to_owned() })
+                    }),
+                    Err(RunnerError::InvalidConfig { field: "log", .. })
+                );
+                prop_assert!(is_dec_err);
+                prop_assert_eq!(fs::read_to_string(&path).ok(), Some(torn_str.clone()));
+            }
+
+            if fs::write(&path, clean_str.as_bytes()).is_ok()
+                && let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let res = read_locked_jsonl_prefix(&mut f, "log", "prop read", &mut |s| {
+                    Ok(s.to_owned())
+                });
+                prop_assert_eq!(res, Ok((clean_str.clone(), None)));
+            }
+
+            if fs::write(&path, torn_str.as_bytes()).is_ok()
+                && let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&path)
+            {
+                let res = read_locked_jsonl_prefix(&mut f, "log", "prop read", &mut |s| {
+                    Ok(s.to_owned())
+                });
+                prop_assert_eq!(res, Ok((clean_str.clone(), Some(clean_str.len() as u64))));
+                prop_assert_eq!(fs::read_to_string(&path).ok(), Some(torn_str));
             }
             drop(fs::remove_file(&path));
         }

@@ -1940,6 +1940,222 @@ mod execute_babl_f_backtest_with_programs {
         drop(fs::remove_dir_all(&dir));
         Ok(())
     }
+
+    struct MidRunWriterRunner {
+        inner: ScriptedRunner,
+        log_path: std::path::PathBuf,
+        written: bool,
+    }
+
+    impl ProcessRunner for MidRunWriterRunner {
+        fn run(
+            &mut self,
+            spec: &symbiote_adapter_cli::CommandSpec,
+        ) -> Result<ProcessOutput, ProcessError> {
+            self.inner.run(spec)
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &symbiote_adapter_cli::CommandSpec,
+            policy: &ChildEnvPolicy,
+            timeout: Option<CliTimeoutSecs>,
+            inactivity: Option<u64>,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            if !self.written {
+                self.written = true;
+                let mut seed_log = symbiote_babl::SignalLog::with_defaults();
+                let ev = symbiote_babl::build_backtest_signal_event(
+                    symbiote_babl::BacktestEventParams {
+                        fix_commit: GitOid::try_new(FIX_OID).expect("oid"),
+                        detector_kind: CandidateDetectorKind::ClippyConfig,
+                        rule_id: RuleId::try_new("backtest:other".to_owned()).expect("rule"),
+                        stratum: WorkStratum::L2,
+                        pre_fix_caught: true,
+                        post_fix_false_positives: 0,
+                        summary: symbiote_babl::SignalSummary::try_new(
+                            "concurrent backtest 15:1".to_owned(),
+                        )
+                        .expect("summary"),
+                        affected_crates: AffectedCrates::empty(),
+                        linked_tags: LinkedTags::empty(),
+                        causal_parents: CausalParents::empty(),
+                    },
+                );
+                let id = EventId::try_new(symbiote_babl_runner::BABLF_BACKTEST_PRODUCER_ID, 1)
+                    .expect("id");
+                let acc = seed_log.admit(id, ev).expect("admit");
+                let line = symbiote_runtime::encode_babl_signal_record(&acc);
+                symbiote_babl_runner::babl_f::append_line_durably(&self.log_path, &line)
+                    .expect("concurrent write");
+            }
+            self.inner.run_with_env_policy(spec, policy, timeout, inactivity, cancel)
+        }
+    }
+
+    struct MidRunRevokerRunner {
+        inner: ScriptedRunner,
+        log_path: std::path::PathBuf,
+        revoked: bool,
+    }
+
+    impl ProcessRunner for MidRunRevokerRunner {
+        fn run(
+            &mut self,
+            spec: &symbiote_adapter_cli::CommandSpec,
+        ) -> Result<ProcessOutput, ProcessError> {
+            self.inner.run(spec)
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &symbiote_adapter_cli::CommandSpec,
+            policy: &ChildEnvPolicy,
+            timeout: Option<CliTimeoutSecs>,
+            inactivity: Option<u64>,
+            cancel: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            if !self.revoked {
+                self.revoked = true;
+                fs::write(&self.log_path, "").expect("clear log");
+            }
+            self.inner.run_with_env_policy(spec, policy, timeout, inactivity, cancel)
+        }
+    }
+
+    fn clean_catch_steps() -> ScriptedRunner {
+        ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "h", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ])
+    }
+
+    #[test]
+    fn serializes_backtest_append_under_lock_and_rechecks_burndown() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-lock");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(36).ok_or("nz")?);
+
+        let locked_log = dir.join("locked.jsonl");
+        fs::write(&locked_log, "").map_err(|e| e.to_string())?;
+        let lf = fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&locked_log)
+            .map_err(|e| e.to_string())?;
+        let held = symbiote_babl_runner::lock_exclusive_file(lf, "hold bt lock")
+            .map_err(|e| e.to_string())?;
+        let mut locked_o = base_opts(&dir)?;
+        locked_o.signal_log = Some(
+            SignalLogPath::try_new(locked_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        let mut r_locked = clean_catch_steps();
+        assert!(matches!(
+            execute_babl_f_backtest_with_programs(
+                &locked_o,
+                &mut r_locked,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            ),
+            Err(symbiote_babl_runner::RunnerError::SignalLogLocked { .. })
+        ));
+        drop(held);
+
+        let race_log = dir.join("race-bt.jsonl");
+        let mut race_o = base_opts(&dir)?;
+        race_o.signal_log = Some(
+            SignalLogPath::try_new(race_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        let mut mid_runner = MidRunWriterRunner {
+            inner: clean_catch_steps(),
+            log_path: race_log.clone(),
+            written: false,
+        };
+        let race_out = execute_babl_f_backtest_with_programs(
+            &race_o,
+            &mut mid_runner,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            race_out.event_id,
+            EventId::try_new(symbiote_babl_runner::BABLF_BACKTEST_PRODUCER_ID, 2)
+                .map_err(|e| format!("{e:?}"))?
+        );
+        let decoded = symbiote_babl_runner::decode_babl_f_signal_log_str(
+            &fs::read_to_string(&race_log).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(decoded.0.len(), 2);
+
+        let rev_log = dir.join("rev.jsonl");
+        write_ratified_log(&rev_log, "rule:unwrap")?;
+        let mut rev_o = base_opts(&dir)?;
+        rev_o.signal_log = Some(
+            SignalLogPath::try_new(rev_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        rev_o.rule_id = Some(RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?);
+        rev_o.burndown_mode = BurndownMode::QueuePlanTask;
+        let mut rev_runner =
+            MidRunRevokerRunner { inner: clean_catch_steps(), log_path: rev_log, revoked: false };
+        assert!(matches!(
+            execute_babl_f_backtest_with_programs(
+                &rev_o,
+                &mut rev_runner,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            ),
+            Err(symbiote_babl_runner::RunnerError::InvalidConfig { field: "burndown", .. })
+        ));
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn propagates_append_sync_failure_under_locked_signal_log() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-sync");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(38).ok_or("nz")?);
+        let sync_log = dir.join("sync-fail.jsonl");
+        let mut sync_o = base_opts(&dir)?;
+        sync_o.signal_log = Some(
+            SignalLogPath::try_new(sync_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        let mut r_sync = clean_catch_steps();
+        let sync_res = symbiote_runtime::sync_probe::with_sync(
+            std::rc::Rc::new(|_| Err(std::io::Error::other("backtest sync fail"))),
+            || {
+                execute_babl_f_backtest_with_programs(
+                    &sync_o,
+                    &mut r_sync,
+                    &clock,
+                    &temp_id,
+                    BacktestRuntimeBins::DEFAULT,
+                )
+            },
+        );
+        assert!(sync_res.is_err());
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
 }
 
 mod ratified_candidate_check {

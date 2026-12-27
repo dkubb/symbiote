@@ -1556,7 +1556,7 @@ mod execute_babl_f_backtest_with_programs {
                     let _ = seed_ratified_file(&mis_file, other_r.as_str());
                     if let Ok(mis_sig) = SignalLogPath::try_new(mis_file.to_string_lossy().into_owned())
                     {
-                        let mut mo = base;
+                        let mut mo = base.clone();
                         mo.signal_log = Some(mis_sig);
                         mo.detector_kind = CandidateDetectorKind::AstGrepRule;
                         mo.candidate = cur_c;
@@ -1573,6 +1573,139 @@ mod execute_babl_f_backtest_with_programs {
                             .is_err()
                         );
                     }
+                }
+
+                // Contended lock after worktrees returns SignalLogLocked; mid-run revocation fails burndown.
+                let locked_p = dir.join("locked-prop.jsonl");
+                drop(fs::write(&locked_p, ""));
+                if let Ok(lf) = fs::OpenOptions::new().read(true).append(true).open(&locked_p)
+                    && let Ok(held) = symbiote_babl_runner::lock_exclusive_file(lf, "prop bt lock")
+                    && let Ok(ls) = SignalLogPath::try_new(locked_p.to_string_lossy().into_owned())
+                {
+                    let mut lo = base.clone();
+                    lo.signal_log = Some(ls);
+                    let mut r_l = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "h", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                    ]);
+                    let is_locked = matches!(
+                        execute_babl_f_backtest_with_programs(
+                            &lo,
+                            &mut r_l,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        ),
+                        Err(symbiote_babl_runner::RunnerError::SignalLogLocked { .. })
+                    );
+                    prop_assert!(is_locked);
+                    drop(held);
+                }
+
+                let rev_p = dir.join("rev-prop.jsonl");
+                let _ = seed_ratified_file(&rev_p, "rule:unwrap");
+                if let (Ok(rev_sig), Ok(rev_rule)) = (
+                    SignalLogPath::try_new(rev_p.to_string_lossy().into_owned()),
+                    RuleId::try_new("rule:unwrap".to_owned()),
+                ) {
+                    struct PropRevoker {
+                        inner: PropRunner,
+                        path: std::path::PathBuf,
+                        done: bool,
+                    }
+                    impl ProcessRunner for PropRevoker {
+                        fn run(
+                            &mut self,
+                            spec: &symbiote_adapter_cli::CommandSpec,
+                        ) -> Result<ProcessOutput, ProcessError> {
+                            self.inner.run(spec)
+                        }
+                        fn run_with_env_policy(
+                            &mut self,
+                            spec: &symbiote_adapter_cli::CommandSpec,
+                            policy: &ChildEnvPolicy,
+                            timeout: Option<CliTimeoutSecs>,
+                            inactivity: Option<u64>,
+                            cancel: Option<&AtomicBool>,
+                        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+                            if !self.done {
+                                self.done = true;
+                                drop(fs::write(&self.path, ""));
+                            }
+                            self.inner.run_with_env_policy(spec, policy, timeout, inactivity, cancel)
+                        }
+                    }
+                    let mut ro = base.clone();
+                    ro.signal_log = Some(rev_sig);
+                    ro.rule_id = Some(rev_rule);
+                    ro.burndown_mode = BurndownMode::QueuePlanTask;
+                    let mut rr = PropRevoker {
+                        inner: PropRunner::new(vec![
+                            PropRunner::ok(PARENT_OID),
+                            PropRunner::ok(""),
+                            PropRunner::env(1, "h", ""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::ok(""),
+                        ]),
+                        path: rev_p,
+                        done: false,
+                    };
+                    let is_rev_err = matches!(
+                        execute_babl_f_backtest_with_programs(
+                            &ro,
+                            &mut rr,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        ),
+                        Err(symbiote_babl_runner::RunnerError::InvalidConfig {
+                            field: "burndown",
+                            ..
+                        })
+                    );
+                    prop_assert!(is_rev_err);
+                }
+
+                let sync_p = dir.join("sync-prop.jsonl");
+                if let Ok(sync_sig) = SignalLogPath::try_new(sync_p.to_string_lossy().into_owned())
+                {
+                    let mut so = base;
+                    so.signal_log = Some(sync_sig);
+                    let mut rs = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(1, "h", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                    ]);
+                    let sync_res = symbiote_runtime::sync_probe::with_sync(
+                        std::rc::Rc::new(|_| Err(std::io::Error::other("prop bt sync fail"))),
+                        || {
+                            execute_babl_f_backtest_with_programs(
+                                &so,
+                                &mut rs,
+                                &clock,
+                                &temp_id,
+                                BacktestRuntimeBins::DEFAULT,
+                            )
+                        },
+                    );
+                    prop_assert!(sync_res.is_err());
                 }
             }
             drop(fs::remove_dir_all(&dir));

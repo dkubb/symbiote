@@ -157,6 +157,18 @@ mod app_error {
                                 if detail.contains(&scratch_dir) && detail.contains("already locked")
                         );
                         prop_assert!(locked_ok);
+
+                        let log_locked = AppError::from(
+                            RunnerError::SignalLogLocked {
+                                signal_log: scratch_dir.clone(),
+                            },
+                        );
+                        let log_locked_ok = matches!(
+                            log_locked,
+                            AppError::Io { operation: "lock signal log", ref detail }
+                                if detail.contains(&scratch_dir) && detail.contains("already locked")
+                        );
+                        prop_assert!(log_locked_ok);
                     }
                 }
             }

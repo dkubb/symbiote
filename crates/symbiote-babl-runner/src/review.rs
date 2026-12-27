@@ -33,7 +33,7 @@ use crate::babl_f::BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID;
 use crate::error::RunnerError;
 use crate::types::{
     LockedAppendOps, LockedAppendResult, LockedTailRepairOps, OutputFormat, append_locked_file,
-    lock_exclusive_file, read_and_repair_locked_jsonl,
+    lock_signal_log_file, read_and_repair_locked_jsonl,
 };
 
 fn open_readonly_regular_file(path: &Path) -> std::io::Result<fs::File> {
@@ -2208,7 +2208,10 @@ pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), 
                 detail: format!("{}: {err}", path.display()),
             }
         })?;
-    let mut lock = lock_exclusive_file(file, "lock signal log for append")?;
+    let mut lock = lock_signal_log_file(file, path, "lock signal log for append")?;
+    if signals.is_empty() {
+        return Ok(());
+    }
     drop(read_and_repair_locked_jsonl(
         lock.file_mut(),
         LockedTailRepairOps { read: "read signal log", truncate: "truncate torn signal log tail" },

@@ -8,7 +8,8 @@ use symbiote_babl_runner::{
     LockedTailRepairOps, OutputFormat, PlanPath, PollIntervalMs, RunnerError, SeedCount,
     append_locked_file, append_locked_file_with_io, committed_jsonl_prefix_len,
     committed_jsonl_prefix_utf8, load_and_repair_locked_jsonl, lock_exclusive_file,
-    read_and_repair_locked_jsonl, read_and_repair_locked_jsonl_with_io, write_locked_bytes,
+    lock_signal_log_file, map_signal_log_lock_error, read_and_repair_locked_jsonl,
+    read_and_repair_locked_jsonl_with_io, read_locked_jsonl_prefix, write_locked_bytes,
 };
 use symbiote_runtime::LogTailHealth;
 
@@ -756,6 +757,142 @@ mod load_and_repair_locked_jsonl {
             assert_eq!(repaired, Ok(("good\n".to_owned(), LogTailHealth::TornTrailingLine)));
             assert_eq!(syncs_ok.get(), 1);
             assert_eq!(fs::read(&path).ok()?, b"good\n");
+
+            Some(())
+        })();
+        drop(fs::remove_file(&path));
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod map_signal_log_lock_error {
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn maps_would_block_to_signal_log_locked_and_io_to_runner_io() {
+        let locked = map_signal_log_lock_error(
+            "/tmp/signals.jsonl",
+            "lock log",
+            fs::TryLockError::WouldBlock,
+        );
+        assert_eq!(
+            locked,
+            RunnerError::SignalLogLocked { signal_log: "/tmp/signals.jsonl".to_owned() }
+        );
+        assert!(locked.to_string().contains("/tmp/signals.jsonl"));
+        assert!(locked.to_string().contains("already locked"));
+
+        let io_err = map_signal_log_lock_error(
+            "/tmp/signals.jsonl",
+            "lock log",
+            fs::TryLockError::Error(io::Error::other("os lock failure")),
+        );
+        assert!(matches!(
+            io_err,
+            RunnerError::Io { operation: "lock log", ref detail }
+                if detail.contains("os lock failure")
+        ));
+    }
+}
+
+mod lock_signal_log_file {
+    use super::*;
+
+    #[test]
+    fn acquires_lock_returns_signal_log_locked_on_contention_and_releases_on_drop() {
+        let n = TYPES_UNIT_TMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("symbiote-babl-runner-siglock-unit-{}-{n}.jsonl", std::process::id()));
+        let checked = (|| -> Option<()> {
+            let f1 = OpenOptions::new().create(true).read(true).append(true).open(&path).ok()?;
+            let f2 = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            let f3 = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+
+            let guard = lock_signal_log_file(f1, &path, "lock test").ok()?;
+            assert!(guard.file().metadata().is_ok());
+
+            let contended = lock_signal_log_file(f2, &path, "lock test");
+            assert_eq!(
+                contended.err(),
+                Some(RunnerError::SignalLogLocked { signal_log: path.display().to_string() })
+            );
+            drop(guard);
+
+            let reacquired = lock_signal_log_file(f3, &path, "lock test").ok()?;
+            drop(reacquired);
+            Some(())
+        })();
+        drop(fs::remove_file(&path));
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod read_locked_jsonl_prefix {
+    use super::*;
+
+    #[test]
+    fn reads_clean_and_torn_prefixes_without_mutating_and_fails_closed_on_errors() {
+        let n = TYPES_UNIT_TMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "symbiote-babl-runner-read-prefix-unit-{}-{n}.jsonl",
+            std::process::id()
+        ));
+        let checked = (|| -> Option<()> {
+            fs::write(&path, b"good\n").ok()?;
+
+            let mut wo = OpenOptions::new().write(true).open(&path).ok()?;
+            assert!(matches!(
+                read_locked_jsonl_prefix(&mut wo, "log", "read log", &mut |s| Ok(s.to_owned())),
+                Err(RunnerError::Io { operation: "read log", .. })
+            ));
+            drop(wo);
+
+            let bad_utf8 = b"\xff\xfe\ntorn";
+            fs::write(&path, bad_utf8).ok()?;
+            let mut f_utf8 = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            assert!(matches!(
+                read_locked_jsonl_prefix(&mut f_utf8, "log", "read log", &mut |s| Ok(s.to_owned())),
+                Err(RunnerError::InvalidConfig { field: "log", .. })
+            ));
+            assert_eq!(fs::read(&path).ok()?, bad_utf8);
+            drop(f_utf8);
+
+            let torn_bad = b"bad\ntorn";
+            fs::write(&path, torn_bad).ok()?;
+            let mut f_dec = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            assert!(matches!(
+                read_locked_jsonl_prefix::<String>(&mut f_dec, "log", "read log", &mut |_| {
+                    Err(RunnerError::InvalidConfig { field: "log", detail: "bad".to_owned() })
+                }),
+                Err(RunnerError::InvalidConfig { field: "log", .. })
+            ));
+            assert_eq!(fs::read(&path).ok()?, torn_bad);
+            drop(f_dec);
+
+            fs::write(&path, b"good\n").ok()?;
+            let mut f_clean = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            assert_eq!(
+                read_locked_jsonl_prefix(
+                    &mut f_clean,
+                    "log",
+                    "read log",
+                    &mut |s| Ok(s.to_owned())
+                ),
+                Ok(("good\n".to_owned(), None))
+            );
+            drop(f_clean);
+
+            fs::write(&path, b"good\ntorn").ok()?;
+            let mut f_torn = OpenOptions::new().read(true).append(true).open(&path).ok()?;
+            assert_eq!(
+                read_locked_jsonl_prefix(&mut f_torn, "log", "read log", &mut |s| Ok(s.to_owned())),
+                Ok(("good\n".to_owned(), Some(5)))
+            );
+            // Must NOT truncate on read!
+            assert_eq!(fs::read(&path).ok()?, b"good\ntorn");
+            drop(f_torn);
 
             Some(())
         })();

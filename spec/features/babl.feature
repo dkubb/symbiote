@@ -258,3 +258,14 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       When both sym watch and sym babl-f replay the shared signal log and sym watch resumes evaluation
       Then both commands admit every valid SignalEvent into the causal SignalLog with full event capacity and matching causal depths while rejecting lines with mismatched depth, unsupported format versions, over-length payloads, unknown fields, or causal violations
       And sym watch restores per-commit verification and seed-window state only from watch records while keeping its next watch EventId sequence monotonic across all admitted watch producer events
+
+  Rule: Concurrent runner commands serialize signal log reads, numbering, and appends under one writer lock
+
+    @BABL-28
+    Scenario: Concurrent writers acquire the exclusive writer lock before reading and numbering while read-only commands stay non-blocking
+      Given an append-only causal signal log shared by concurrent babl-f decide, babl-f propose, babl-f backtest, watch, and cross-review commands
+      When a writing command opens the signal log to append while another active writer already holds the exclusive writer lock
+      Then the active writer reads the log, validates its transition, allocates the next monotonic producer sequence number, repairs any uncommitted torn trailing line, and appends and syncs under that single held exclusive lock
+      And the contending writer fails closed with a signal-log lock error without writing bytes or duplicating any producer event identifier
+      And a refused or no-op writing command drops the exclusive lock without mutating the signal log file
+      And read-only report and dry-run propose commands still read the committed signal log without acquiring a write lock or modifying the file

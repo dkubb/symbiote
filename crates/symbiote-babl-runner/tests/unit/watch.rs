@@ -2465,10 +2465,7 @@ mod append_signal_line_with_io {
                 write_signal_line_file,
                 |_| Ok(()),
             );
-            assert!(matches!(
-                lock_err,
-                Err(RunnerError::Io { operation: "lock watch signal log", .. })
-            ));
+            assert!(matches!(lock_err, Err(RunnerError::SignalLogLocked { .. })));
             drop(held);
             assert_eq!(fs::read(&nested).ok()?, baseline);
 
@@ -2700,7 +2697,7 @@ mod repair_and_load_signal_log {
             let held = symbiote_babl_runner::lock_exclusive_file(lf, "hold startup lock").ok()?;
             assert!(matches!(
                 repair_and_load_signal_log(&log_path),
-                Err(RunnerError::Io { operation: "lock watch signal log", .. })
+                Err(RunnerError::SignalLogLocked { .. })
             ));
             assert_eq!(fs::read(&log_path).ok()?, torn.as_bytes());
             drop(held);
@@ -2976,6 +2973,138 @@ mod emit_signal_record_from_parts {
             ));
             assert_eq!(seq, 1);
             assert_eq!(fs::read(&log_file).ok()?, bytes_after_e1);
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn serializes_stale_cursors_lock_contention_torn_tail_and_disk_overflow() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-emit-parts-locked");
+            let log_file = dir.join("signals.jsonl");
+            let oid = GitOid::try_new(OID_A).ok()?;
+            let ok_ps = (WatchPassKind::StaticVerify, ClaimStatus::Observed);
+
+            let mut seq = 0u64;
+            let e1 =
+                emit_basic(&log_file, &mut seq, &oid, ok_ps, "first ok", (vec![], vec![])).ok()?;
+            assert_eq!(e1, EventId::try_new(WATCH_PRODUCER_ID, 1).ok()?);
+
+            let mut stale_seq = 0u64;
+            let e2 = emit_basic(
+                &log_file,
+                &mut stale_seq,
+                &oid,
+                ok_ps,
+                "second watcher ok",
+                (vec![], vec![]),
+            )
+            .ok()?;
+            assert_eq!(e2, EventId::try_new(WATCH_PRODUCER_ID, 2).ok()?);
+            assert_eq!(stale_seq, 2);
+
+            let lf = fs::OpenOptions::new().read(true).append(true).open(&log_file).ok()?;
+            let held = symbiote_babl_runner::lock_exclusive_file(lf, "hold emit lock").ok()?;
+            let mut held_seq = 2u64;
+            assert!(matches!(
+                emit_basic(&log_file, &mut held_seq, &oid, ok_ps, "contended", (vec![], vec![])),
+                Err(RunnerError::SignalLogLocked { .. })
+            ));
+            assert_eq!(held_seq, 2);
+            drop(held);
+
+            let mut with_torn = fs::read(&log_file).ok()?;
+            with_torn.extend_from_slice(b"{\"torn\":true");
+            fs::write(&log_file, &with_torn).ok()?;
+            let mut torn_seq = 2u64;
+            let torn_fail = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(|_| Err(io::Error::other("watch tail sync fail"))),
+                || {
+                    emit_basic(
+                        &log_file,
+                        &mut torn_seq,
+                        &oid,
+                        ok_ps,
+                        "after torn fail",
+                        (vec![], vec![]),
+                    )
+                },
+            );
+            assert!(matches!(
+                torn_fail,
+                Err(RunnerError::Io { operation: "truncate torn watch signal log tail", .. })
+            ));
+            assert_eq!(torn_seq, 2);
+            fs::write(&log_file, &with_torn).ok()?;
+            let e3 = emit_basic(
+                &log_file,
+                &mut torn_seq,
+                &oid,
+                ok_ps,
+                "after torn ok",
+                (vec![], vec![]),
+            )
+            .ok()?;
+            assert_eq!(e3, EventId::try_new(WATCH_PRODUCER_ID, 3).ok()?);
+            assert_eq!(torn_seq, 3);
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fails_closed_on_blocked_parent_disk_overflow_and_corrupt_log() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-emit-parts-disk-err");
+            let oid = GitOid::try_new(OID_A).ok()?;
+            let ok_ps = (WatchPassKind::StaticVerify, ClaimStatus::Observed);
+
+            let blocker = dir.join("blk");
+            fs::write(&blocker, b"x").ok()?;
+            let mut blk_seq = 0u64;
+            assert!(matches!(
+                emit_basic(
+                    &blocker.join("watch.jsonl"),
+                    &mut blk_seq,
+                    &oid,
+                    ok_ps,
+                    "blocked parent",
+                    (vec![], vec![]),
+                ),
+                Err(RunnerError::Io { operation: "create signal log parent directory", .. })
+            ));
+
+            let ov_file = dir.join("ov.jsonl");
+            let mut max_minus_one = (i64::MAX as u64) - 1;
+            let max_id =
+                emit_basic(&ov_file, &mut max_minus_one, &oid, ok_ps, "max seq", (vec![], vec![]))
+                    .ok()?;
+            assert_eq!(*max_id.seq(), i64::MAX as u64);
+            let mut fresh_seq = 0u64;
+            assert!(matches!(
+                emit_basic(&ov_file, &mut fresh_seq, &oid, ok_ps, "overflow", (vec![], vec![])),
+                Err(RunnerError::InvalidConfig { field: "watch_event_id", .. })
+            ));
+            assert_eq!(fresh_seq, 0);
+
+            let corrupt_file = dir.join("corrupt.jsonl");
+            fs::write(&corrupt_file, "{bad}\n").ok()?;
+            let mut corrupt_seq = 0u64;
+            assert!(matches!(
+                emit_basic(
+                    &corrupt_file,
+                    &mut corrupt_seq,
+                    &oid,
+                    ok_ps,
+                    "corrupt",
+                    (vec![], vec![]),
+                ),
+                Err(RunnerError::InvalidConfig { field: "signal_log", .. })
+            ));
 
             drop(fs::remove_dir_all(&dir));
             Some(())

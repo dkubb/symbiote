@@ -471,8 +471,9 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
     @SIM-46 @DST
     Scenario: A mix of sym watch, sym review and sym babl-f keeps one signal log whole
       Given a repository in which sym watch, sym review and sym babl-f use the same signal log
-      When they run in any order, with rulings that may not be allowed, and kills that cut the last lines of a command at any byte
+      When they run in any order or at the same time, with rulings that may not be allowed, and kills that cut the last lines of a command at any byte
       Then each command uses that log, and sym watch and sym babl-f read what every other one wrote
       And a command adds exactly its own signals, with their content, and changes no earlier one, and a refused or reading command writes nothing
+      And commands that run at the same time never write the same event identifier twice, with any contended writer refused cleanly and read-only commands still succeeding
       And the claims and preference rules that a later command sees follow from the rulings
       And each undecided observation has one proposal, which is recorded once

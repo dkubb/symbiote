@@ -27,4 +27,10 @@ pub enum RunnerError {
         /// Path to the contended scratch directory.
         scratch_dir: String,
     },
+    /// Signal log file is already exclusively locked by another active writer.
+    #[error("signal log `{signal_log}` is already locked by another active writer")]
+    SignalLogLocked {
+        /// Path to the contended signal log file.
+        signal_log: String,
+    },
 }

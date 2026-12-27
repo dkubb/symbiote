@@ -1095,10 +1095,18 @@ mod append_signals_jsonl {
                     {
                         let is_lock_err = matches!(
                             symbiote_babl_runner::append_signals_jsonl(&log_path, std::slice::from_ref(&ev1)),
-                            Err(RunnerError::Io { operation: "lock signal log for append", .. })
+                            Err(RunnerError::SignalLogLocked { .. })
                         );
                         prop_assert!(is_lock_err);
                         drop(held);
+                    }
+
+                    // Empty batch leaves any uncommitted torn tail untouched without mutating disk.
+                    let mut noop_torn = fs::read(&log_path).unwrap_or_default();
+                    noop_torn.extend_from_slice(b"{\"noop_torn\":true");
+                    if fs::write(&log_path, &noop_torn).is_ok() {
+                        prop_assert!(symbiote_babl_runner::append_signals_jsonl(&log_path, &[]).is_ok());
+                        prop_assert_eq!(fs::read(&log_path).ok(), Some(noop_torn));
                     }
 
                     // Torn trailing line on disk: failing sync fails closed; clean sync truncates before append.

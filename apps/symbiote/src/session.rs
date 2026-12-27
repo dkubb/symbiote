@@ -604,6 +604,12 @@ impl From<symbiote_babl_runner::RunnerError> for AppError {
                     "scratch directory `{scratch_dir}` is already locked by another active sym watch process"
                 ),
             },
+            symbiote_babl_runner::RunnerError::SignalLogLocked { signal_log } => Self::Io {
+                operation: "lock signal log",
+                detail: format!(
+                    "signal log `{signal_log}` is already locked by another active writer"
+                ),
+            },
         }
     }
 }

@@ -1560,7 +1560,7 @@ mod append_line_durably {
             let held = symbiote_babl_runner::lock_exclusive_file(lf, "hold babl_f lock").ok()?;
             assert!(matches!(
                 symbiote_babl_runner::babl_f::append_line_durably(&nested, "{\"seq\":2}"),
-                Err(RunnerError::Io { operation: "lock babl-f signal log for append", .. })
+                Err(RunnerError::SignalLogLocked { .. })
             ));
             drop(held);
 
@@ -1617,42 +1617,592 @@ mod append_line_durably {
         })
     }
 
-    /// Someone rules while an earlier ruling still reads the preferences, after it read the log.
+    /// Someone rules while an earlier ruling still reads the preferences under the held writer lock.
     ///
-    /// Known flaw: `T-BUG-BABLF-SAME-NUMBER-TWICE`. Remove `should_panic` with the fix.
+    /// Bound to `spec/features/babl.feature` (`@BABL-28`).
     #[cfg(unix)]
     #[test]
-    #[should_panic(expected = "two rulings spoiled the log")]
     fn ruling_during_another_one_keeps_the_log_readable() {
         let dir = fresh_temp_dir("babl-two-rulings");
         let log = dir.join("signals.jsonl");
         fs::write(&log, LOG).expect("a log");
-        // The first ruling reads its preferences from a pipe, so that this test holds it there.
+        // The first ruling reads its preferences from a pipe, so that this test holds it there
+        // while it already holds the exclusive writer lock on the signal log.
         let (reader, mut writer) = std::io::pipe().expect("a pipe");
         let preferences = format!("/dev/fd/{}", reader.as_raw_fd());
         let first = ruling(&log, Some(preferences.as_ref()), 1).expect("options");
         let second = ruling(&log, None, 2).expect("options");
-        thread::scope(|scope| {
-            drop(scope.spawn(move || {
-                drop(execute_babl_f_decide(&first, &mut FakeProcessRunner::new()));
+        let (first_res, second_res) = thread::scope(|scope| {
+            let h1 = scope.spawn(move || {
+                let res = execute_babl_f_decide(&first, &mut FakeProcessRunner::new());
                 // Without a reader the write below ends, too.
                 drop(reader);
-            }));
+                res
+            });
             // This is more than a pipe holds, so that it ends only when the first ruling reads.
             drop(writer.write_all(&vec![b'\n'; 1 << 18]));
             let (done, is_done) = mpsc::channel::<()>();
-            drop(scope.spawn(move || {
-                drop(execute_babl_f_decide(&second, &mut FakeProcessRunner::new()));
+            let h2 = scope.spawn(move || {
+                let res = execute_babl_f_decide(&second, &mut FakeProcessRunner::new());
                 drop(done);
-            }));
-            // With the fix, the second ruling may wait for the first one.
+                res
+            });
             let _ = is_done.recv_timeout(Duration::from_secs(2));
             drop(writer);
+            (h1.join().expect("first ruling thread"), h2.join().expect("second ruling thread"))
         });
+        assert!(first_res.is_ok(), "first ruling should succeed: {first_res:?}");
+        assert!(
+            matches!(second_res, Err(RunnerError::SignalLogLocked { .. })),
+            "contending ruling should fail closed with SignalLogLocked: {second_res:?}"
+        );
         let text = fs::read_to_string(&log).expect("a log");
         drop(fs::remove_dir_all(&dir));
-        let read = decode_babl_f_signal_log_str(&text).map(|_| ());
+        let read = decode_babl_f_signal_log_str(&text);
         assert!(read.is_ok(), "two rulings spoiled the log: {read:?}");
+        if let Ok((decoded, _)) = read {
+            assert_eq!(decoded.len(), 3);
+        }
+    }
+}
+
+mod execute_babl_f_propose_with_fallback {
+    #[cfg(unix)]
+    use core::time::Duration;
+    #[cfg(unix)]
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd as _;
+    #[cfg(unix)]
+    use std::sync::mpsc;
+    #[cfg(unix)]
+    use std::thread;
+
+    use super::*;
+    use symbiote_babl_runner::RunnerError;
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    fn opts(
+        log: Option<SignalLogPath>,
+        preferences: Option<PreferencesPath>,
+        commit_oid: Option<GitOid>,
+        record_mode: BablFRecordMode,
+    ) -> Option<BablFProposeOptions> {
+        Some(BablFProposeOptions {
+            repo_path: WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?,
+            signal_log: log,
+            preferences,
+            commit_oid,
+            record_mode,
+            format: OutputFormat::Json,
+        })
+    }
+
+    #[test]
+    fn covers_dry_run_and_append_resolution_and_lock_contention() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-propose-fb-a");
+            let log_file = dir.join("signals.jsonl");
+            let pref_file = dir.join("PREFERENCES.md");
+            let empty_file = dir.join("empty.jsonl");
+            fs::write(&log_file, LOG).ok()?;
+            fs::write(&pref_file, "## L2\n- **Rule**\n  - `stratum`: L2\n").ok()?;
+            fs::write(&empty_file, "").ok()?;
+            let log_path = SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?;
+            let pref_path =
+                PreferencesPath::try_new(pref_file.to_string_lossy().into_owned()).ok()?;
+            let empty_path =
+                SignalLogPath::try_new(empty_file.to_string_lossy().into_owned()).ok()?;
+            let absent_log =
+                SignalLogPath::try_new(dir.join("absent.jsonl").to_string_lossy().into_owned())
+                    .ok()?;
+            let absent_pref =
+                PreferencesPath::try_new(dir.join("absent.md").to_string_lossy().into_owned())
+                    .ok()?;
+            let mut runner = FakeProcessRunner::new();
+            let fb = Some(FALLBACK_COMMIT_OID_HEX);
+            let dry = BablFRecordMode::DryRun;
+            let rec = BablFRecordMode::AppendToLog;
+
+            for (sig, pref, mode, fallback) in [
+                (None, None, dry, fb),
+                (Some(absent_log.clone()), None, dry, fb),
+                (Some(log_path.clone()), Some(absent_pref.clone()), dry, fb),
+                (Some(empty_path.clone()), None, dry, None),
+                (Some(absent_log), None, rec, fb),
+                (Some(log_path.clone()), Some(absent_pref), rec, fb),
+                (Some(empty_path), None, rec, None),
+            ] {
+                assert!(
+                    execute_babl_f_propose_with_fallback(
+                        &opts(sig, pref, None, mode)?,
+                        &mut runner,
+                        fallback,
+                    )
+                    .is_err()
+                );
+            }
+
+            let lf = fs::OpenOptions::new().read(true).append(true).open(&log_file).ok()?;
+            let held = symbiote_babl_runner::lock_exclusive_file(lf, "hold propose lock").ok()?;
+            let dry_while_locked = execute_babl_f_propose_with_fallback(
+                &opts(Some(log_path.clone()), Some(pref_path.clone()), None, dry)?,
+                &mut runner,
+                fb,
+            )
+            .ok()?;
+            assert_eq!(dry_while_locked.recorded_event_ids.len(), 0);
+            assert_ne!(dry_while_locked.plan.proposals.len(), 0);
+            let rep_while_locked = execute_babl_f_report(
+                &BablFReportOptions {
+                    repo_path: WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?,
+                    signal_log: Some(log_path.clone()),
+                    preferences: Some(pref_path),
+                    format: OutputFormat::Json,
+                },
+                &mut runner,
+            )
+            .ok()?;
+            assert_eq!(rep_while_locked.report.total_events, 2);
+            assert!(matches!(
+                execute_babl_f_propose_with_fallback(
+                    &opts(Some(log_path), None, None, rec)?,
+                    &mut runner,
+                    fb,
+                ),
+                Err(RunnerError::SignalLogLocked { .. })
+            ));
+            drop(held);
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_torn_tail_repair_noop_deferral_sync_and_overflow() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-propose-fb-b");
+            let log_file = dir.join("signals.jsonl");
+            let pref_file = dir.join("PREFERENCES.md");
+            fs::write(&log_file, LOG).ok()?;
+            fs::write(&pref_file, "## L2\n- **Rule**\n  - `stratum`: L2\n").ok()?;
+            let log_path = SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?;
+            let pref_path =
+                PreferencesPath::try_new(pref_file.to_string_lossy().into_owned()).ok()?;
+            let mut runner = FakeProcessRunner::new();
+
+            let mut with_torn = fs::read(&log_file).ok()?;
+            with_torn.extend_from_slice(b"{\"torn\":true");
+            fs::write(&log_file, &with_torn).ok()?;
+            let tail_sync_err = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(|_| Err(std::io::Error::other("propose tail sync fail"))),
+                || {
+                    execute_babl_f_propose_with_fallback(
+                        &opts(
+                            Some(log_path.clone()),
+                            Some(pref_path.clone()),
+                            sample_oid(),
+                            BablFRecordMode::AppendToLog,
+                        )
+                        .expect("opts"),
+                        &mut runner,
+                        Some(FALLBACK_COMMIT_OID_HEX),
+                    )
+                },
+            );
+            assert!(matches!(
+                tail_sync_err,
+                Err(RunnerError::Io { operation: "truncate torn babl-f signal log tail", .. })
+            ));
+
+            // Re-seed torn tail (previous call truncated before sync failed) and verify clean repair.
+            fs::write(&log_file, &with_torn).ok()?;
+            let recorded = execute_babl_f_propose_with_fallback(
+                &opts(
+                    Some(log_path.clone()),
+                    Some(pref_path.clone()),
+                    sample_oid(),
+                    BablFRecordMode::AppendToLog,
+                )?,
+                &mut runner,
+                Some(FALLBACK_COMMIT_OID_HEX),
+            )
+            .ok()?;
+            assert_eq!(recorded.record_mode, BablFRecordMode::AppendToLog);
+            assert_ne!(recorded.recorded_event_ids.len(), 0);
+
+            let mut noop_torn = fs::read(&log_file).ok()?;
+            noop_torn.extend_from_slice(b"{\"noop_torn\":true");
+            fs::write(&log_file, &noop_torn).ok()?;
+            let again = execute_babl_f_propose_with_fallback(
+                &opts(Some(log_path), Some(pref_path), sample_oid(), BablFRecordMode::AppendToLog)?,
+                &mut runner,
+                Some(FALLBACK_COMMIT_OID_HEX),
+            )
+            .ok()?;
+            assert_eq!(again.recorded_event_ids.len(), 0);
+            assert_eq!(fs::read(&log_file).ok()?, noop_torn);
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_append_sync_overflow_and_corrupt_log_errors() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-propose-fb-c");
+            let mut runner = FakeProcessRunner::new();
+            let sync_file = dir.join("sync.jsonl");
+            fs::write(&sync_file, LOG).ok()?;
+            let sync_path =
+                SignalLogPath::try_new(sync_file.to_string_lossy().into_owned()).ok()?;
+            let append_sync_err = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(|_| Err(std::io::Error::other("propose append sync fail"))),
+                || {
+                    execute_babl_f_propose_with_fallback(
+                        &opts(Some(sync_path), None, None, BablFRecordMode::AppendToLog)
+                            .expect("opts"),
+                        &mut runner,
+                        Some(FALLBACK_COMMIT_OID_HEX),
+                    )
+                },
+            );
+            assert!(append_sync_err.is_err());
+
+            let ov_file = dir.join("ov13.jsonl");
+            let max_13 = sample_jsonl_line(
+                EventId::try_new(BABLF_PROPOSAL_PRODUCER_ID, i64::MAX as u64).ok()?,
+                sample_observation(
+                    SignalSource::SoftLimit,
+                    WorkStratum::L2,
+                    "max 13",
+                    Some(PreventionLayer::Evaluation),
+                    None,
+                )?,
+            )?;
+            fs::write(&ov_file, format!("{max_13}\n")).ok()?;
+            let ov_path = SignalLogPath::try_new(ov_file.to_string_lossy().into_owned()).ok()?;
+            assert!(
+                execute_babl_f_propose_with_fallback(
+                    &opts(Some(ov_path), None, None, BablFRecordMode::AppendToLog)?,
+                    &mut runner,
+                    Some(FALLBACK_COMMIT_OID_HEX),
+                )
+                .is_err()
+            );
+
+            let corrupt_file = dir.join("corrupt.jsonl");
+            fs::write(&corrupt_file, "{bad}\n").ok()?;
+            let corrupt_path =
+                SignalLogPath::try_new(corrupt_file.to_string_lossy().into_owned()).ok()?;
+            assert!(
+                execute_babl_f_propose_with_fallback(
+                    &opts(Some(corrupt_path), None, None, BablFRecordMode::AppendToLog)?,
+                    &mut runner,
+                    Some(FALLBACK_COMMIT_OID_HEX),
+                )
+                .is_err()
+            );
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    /// Two concurrent recording `propose` commands never assign duplicate proposal `EventId`s,
+    /// while read-only `report` and `propose --dry-run` still succeed concurrently.
+    ///
+    /// Bound to `spec/features/babl.feature` (`@BABL-28`).
+    #[cfg(unix)]
+    #[test]
+    fn proposal_during_another_one_keeps_the_log_readable() {
+        let dir = fresh_temp_dir("babl-two-proposals");
+        let log = dir.join("signals.jsonl");
+        fs::write(&log, LOG).expect("a log");
+        let log_path = SignalLogPath::try_new(log.to_string_lossy().into_owned()).expect("log");
+        let (reader, mut writer) = std::io::pipe().expect("a pipe");
+        let pref_pipe =
+            PreferencesPath::try_new(format!("/dev/fd/{}", reader.as_raw_fd())).expect("pipe pref");
+        let first =
+            opts(Some(log_path.clone()), Some(pref_pipe), None, BablFRecordMode::AppendToLog)
+                .expect("first");
+        let second =
+            opts(Some(log_path.clone()), None, None, BablFRecordMode::AppendToLog).expect("second");
+        let dry = opts(Some(log_path.clone()), None, None, BablFRecordMode::DryRun).expect("dry");
+        let rep = BablFReportOptions {
+            repo_path: WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).expect("repo"),
+            signal_log: Some(log_path),
+            preferences: None,
+            format: OutputFormat::Json,
+        };
+        let (first_res, second_res, dry_res, rep_res) = thread::scope(|scope| {
+            let h1 = scope.spawn(move || {
+                let res = execute_babl_f_propose_with_fallback(
+                    &first,
+                    &mut FakeProcessRunner::new(),
+                    Some(FALLBACK_COMMIT_OID_HEX),
+                );
+                drop(reader);
+                res
+            });
+            drop(writer.write_all(&vec![b'\n'; 1 << 18]));
+            let (done, is_done) = mpsc::channel::<()>();
+            let h2 = scope.spawn(move || {
+                let s = execute_babl_f_propose_with_fallback(
+                    &second,
+                    &mut FakeProcessRunner::new(),
+                    Some(FALLBACK_COMMIT_OID_HEX),
+                );
+                let d = execute_babl_f_propose_with_fallback(
+                    &dry,
+                    &mut FakeProcessRunner::new(),
+                    Some(FALLBACK_COMMIT_OID_HEX),
+                );
+                let r = execute_babl_f_report(&rep, &mut FakeProcessRunner::new());
+                drop(done);
+                (s, d, r)
+            });
+            let _ = is_done.recv_timeout(Duration::from_secs(2));
+            drop(writer);
+            let (s, d, r) = h2.join().expect("second proposal thread");
+            (h1.join().expect("first proposal thread"), s, d, r)
+        });
+        assert!(first_res.is_ok(), "first propose should succeed: {first_res:?}");
+        assert!(
+            matches!(second_res, Err(RunnerError::SignalLogLocked { .. })),
+            "contending propose should fail closed with SignalLogLocked: {second_res:?}"
+        );
+        assert!(dry_res.is_ok(), "dry-run propose should succeed while locked: {dry_res:?}");
+        assert!(rep_res.is_ok(), "report should succeed while locked: {rep_res:?}");
+
+        let text = fs::read_to_string(&log).expect("a log");
+        drop(fs::remove_dir_all(&dir));
+        let decoded = decode_babl_f_signal_log_str(&text);
+        assert!(decoded.is_ok(), "two proposals spoiled the log: {decoded:?}");
+        if let Ok((sig_log, _)) = decoded {
+            assert!(sig_log.len() >= 3);
+        }
+    }
+}
+
+mod execute_babl_f_decide {
+    use super::*;
+    use symbiote_babl_runner::RunnerError;
+
+    const LOG: &str =
+        include_str!("../../../../apps/symbiote/tests/fixtures/watch_signal_log_v1.jsonl");
+
+    fn opts(
+        log: Option<SignalLogPath>,
+        target_event: EventId,
+        verdict: HumanVerdict,
+        preferences: Option<PreferencesPath>,
+    ) -> Option<BablFDecideOptions> {
+        Some(BablFDecideOptions {
+            repo_path: WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()).ok()?,
+            signal_log: log,
+            target_event,
+            verdict,
+            rationale: RationaleText::try_new("decide rationale".to_owned()).ok()?,
+            preferences,
+            commit_oid: None,
+            supersedes_rule: None,
+            trade_off: None,
+            retirement_gate: None,
+            format: OutputFormat::Json,
+        })
+    }
+
+    #[test]
+    fn covers_locked_contention_and_refused_torn_tail_deferral() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-decide-err");
+            let log_file = dir.join("signals.jsonl");
+            fs::write(&log_file, LOG).ok()?;
+            let log_path = SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?;
+            let absent_log =
+                SignalLogPath::try_new(dir.join("absent.jsonl").to_string_lossy().into_owned())
+                    .ok()?;
+            let absent_pref =
+                PreferencesPath::try_new(dir.join("absent.md").to_string_lossy().into_owned())
+                    .ok()?;
+            let target_1 = EventId::try_new(7, 1).ok()?;
+            let unknown_target = EventId::try_new(99, 99).ok()?;
+            let mut runner = FakeProcessRunner::new();
+
+            assert!(
+                execute_babl_f_decide(
+                    &opts(None, target_1, HumanVerdict::Deferred, None)?,
+                    &mut runner,
+                )
+                .is_err()
+            );
+            assert!(
+                execute_babl_f_decide(
+                    &opts(Some(absent_log), target_1, HumanVerdict::Deferred, None)?,
+                    &mut runner,
+                )
+                .is_err()
+            );
+
+            let corrupt_file = dir.join("corrupt.jsonl");
+            fs::write(&corrupt_file, "{bad}\n").ok()?;
+            let corrupt_path =
+                SignalLogPath::try_new(corrupt_file.to_string_lossy().into_owned()).ok()?;
+            assert!(
+                execute_babl_f_decide(
+                    &opts(Some(corrupt_path), target_1, HumanVerdict::Deferred, None)?,
+                    &mut runner,
+                )
+                .is_err()
+            );
+
+            let lf = fs::OpenOptions::new().read(true).append(true).open(&log_file).ok()?;
+            let held = symbiote_babl_runner::lock_exclusive_file(lf, "hold decide lock").ok()?;
+            assert!(matches!(
+                execute_babl_f_decide(
+                    &opts(Some(log_path.clone()), target_1, HumanVerdict::Deferred, None)?,
+                    &mut runner,
+                ),
+                Err(RunnerError::SignalLogLocked { .. })
+            ));
+            drop(held);
+
+            let mut torn_bytes = fs::read(&log_file).ok()?;
+            torn_bytes.extend_from_slice(b"{\"torn\":true");
+            fs::write(&log_file, &torn_bytes).ok()?;
+
+            let mut bad_trade =
+                opts(Some(log_path.clone()), target_1, HumanVerdict::Deferred, None)?;
+            bad_trade.trade_off = Some(BablFTradeOffInput {
+                winning_rule: RuleId::try_new("local:same".to_owned()).ok()?,
+                yielding_rule: RuleId::try_new("local:same".to_owned()).ok()?,
+                why: RationaleText::try_new("why".to_owned()).ok()?,
+                context: RationaleText::try_new("ctx".to_owned()).ok()?,
+            });
+            for bad in [
+                opts(Some(log_path.clone()), target_1, HumanVerdict::Deferred, Some(absent_pref))?,
+                opts(Some(log_path.clone()), unknown_target, HumanVerdict::Deferred, None)?,
+                bad_trade,
+                opts(Some(log_path), target_1, HumanVerdict::Accepted, None)?,
+            ] {
+                assert!(execute_babl_f_decide(&bad, &mut runner).is_err());
+                assert_eq!(fs::read(&log_file).ok()?, torn_bytes);
+            }
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_torn_tail_repair_sync_rollback_happy_path_and_overflow() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("rti-decide-ok");
+            let log_file = dir.join("signals.jsonl");
+            let pref_file = dir.join("PREFERENCES.md");
+            let mut with_torn = LOG.as_bytes().to_vec();
+            with_torn.extend_from_slice(b"{\"torn\":true");
+            fs::write(&log_file, &with_torn).ok()?;
+            fs::write(
+                &pref_file,
+                concat!(
+                    "## L2\n",
+                    "- **New**\n  - `id`: `local:new`\n  - `stratum`: L2\n  - `layer`: `boundary_proof`\n",
+                    "- **Old**\n  - `id`: `local:old`\n  - `stratum`: L2\n  - `layer`: `guidance`\n",
+                ),
+            )
+            .ok()?;
+            let log_path = SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?;
+            let pref_path =
+                PreferencesPath::try_new(pref_file.to_string_lossy().into_owned()).ok()?;
+            let target_1 = EventId::try_new(7, 1).ok()?;
+            let target_2 = EventId::try_new(7, 2).ok()?;
+            let mut runner = FakeProcessRunner::new();
+
+            let tail_err = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(|_| Err(std::io::Error::other("decide tail sync fail"))),
+                || {
+                    execute_babl_f_decide(
+                        &opts(Some(log_path.clone()), target_1, HumanVerdict::Rejected, None)
+                            .expect("opts"),
+                        &mut runner,
+                    )
+                },
+            );
+            assert!(matches!(
+                tail_err,
+                Err(RunnerError::Io { operation: "truncate torn babl-f signal log tail", .. })
+            ));
+
+            // Re-seed torn tail (previous call truncated before sync failed) and verify clean repair.
+            fs::write(&log_file, &with_torn).ok()?;
+            let mut ok_opts = opts(
+                Some(log_path.clone()),
+                target_1,
+                HumanVerdict::Rejected,
+                Some(pref_path.clone()),
+            )?;
+            ok_opts.commit_oid = sample_oid();
+            ok_opts.trade_off = Some(BablFTradeOffInput {
+                winning_rule: RuleId::try_new("local:new".to_owned()).ok()?,
+                yielding_rule: RuleId::try_new("local:old".to_owned()).ok()?,
+                why: RationaleText::try_new("proof beats prose".to_owned()).ok()?,
+                context: RationaleText::try_new("L2".to_owned()).ok()?,
+            });
+            let out1 = execute_babl_f_decide(&ok_opts, &mut runner).ok()?;
+            assert_eq!(out1.event_id, EventId::try_new(BABLF_HUMAN_RULING_PRODUCER_ID, 1).ok()?);
+            assert_eq!(out1.resulting_status, ClaimStatus::Rejected);
+
+            let sync_err = symbiote_runtime::sync_probe::with_sync(
+                std::rc::Rc::new(|_| Err(std::io::Error::other("decide sync fail"))),
+                || {
+                    execute_babl_f_decide(
+                        &opts(Some(log_path.clone()), target_2, HumanVerdict::Deferred, None)
+                            .expect("opts"),
+                        &mut runner,
+                    )
+                },
+            );
+            assert!(sync_err.is_err());
+
+            let out2 = execute_babl_f_decide(
+                &opts(Some(log_path), target_2, HumanVerdict::Deferred, Some(pref_path))?,
+                &mut runner,
+            )
+            .ok()?;
+            assert_eq!(out2.event_id, EventId::try_new(BABLF_HUMAN_RULING_PRODUCER_ID, 2).ok()?);
+            let decoded =
+                decode_babl_f_signal_log_str(&fs::read_to_string(&log_file).ok()?).ok()?;
+            assert_eq!(decoded.0.len(), 4);
+
+            let ov_file = dir.join("ov14.jsonl");
+            let max_id = EventId::try_new(BABLF_HUMAN_RULING_PRODUCER_ID, i64::MAX as u64).ok()?;
+            let max_14 = sample_jsonl_line(
+                max_id,
+                sample_observation(
+                    SignalSource::SoftLimit,
+                    WorkStratum::L2,
+                    "max 14",
+                    Some(PreventionLayer::Evaluation),
+                    None,
+                )?,
+            )?;
+            fs::write(&ov_file, format!("{max_14}\n")).ok()?;
+            let ov_path = SignalLogPath::try_new(ov_file.to_string_lossy().into_owned()).ok()?;
+            let overflow_opts = opts(Some(ov_path), max_id, HumanVerdict::Deferred, None)?;
+            assert!(execute_babl_f_decide(&overflow_opts, &mut runner).is_err());
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }
 
