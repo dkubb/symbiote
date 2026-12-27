@@ -488,6 +488,32 @@ mod bounded_static_str {
                 alloc::boxed::Box::leak("x".repeat(MAX_CONTEXT_TOTAL_BYTES + 1).into_boxed_str());
             assert_eq!(BoundedStaticStr::try_new(oversized), None);
         }
+
+        #[test]
+        fn enforces_exact_two_mib_byte_limit_for_ascii_and_multibyte_utf8() {
+            let exact_ascii: &'static str =
+                alloc::boxed::Box::leak("x".repeat(2_097_152).into_boxed_str());
+            assert_eq!(
+                BoundedStaticStr::try_new(exact_ascii).map(|s| s.as_str().len()),
+                Some(2_097_152)
+            );
+            let oversized_ascii: &'static str =
+                alloc::boxed::Box::leak("x".repeat(2_097_153).into_boxed_str());
+            assert_eq!(BoundedStaticStr::try_new(oversized_ascii), None);
+
+            // Multibyte UTF-8 enforces byte length (2 bytes per `é`), not char count.
+            let exact_utf8: &'static str =
+                alloc::boxed::Box::leak("é".repeat(1_048_576).into_boxed_str());
+            assert_eq!(exact_utf8.len(), 2_097_152);
+            assert_eq!(
+                BoundedStaticStr::try_new(exact_utf8).map(|s| s.as_str().len()),
+                Some(2_097_152)
+            );
+            let oversized_utf8: &'static str =
+                alloc::boxed::Box::leak("é".repeat(1_048_577).into_boxed_str());
+            assert_eq!(oversized_utf8.len(), 2_097_154);
+            assert_eq!(BoundedStaticStr::try_new(oversized_utf8), None);
+        }
     }
 }
 

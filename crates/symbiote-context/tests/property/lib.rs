@@ -44,6 +44,54 @@ impl ContextItemBytes for PropSyntheticBytes {
     }
 }
 
+mod bounded_static_str {
+    use std::sync::LazyLock;
+
+    use super::*;
+
+    const EXPECTED_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    static STATIC_ASCII_SAMPLE: LazyLock<String> =
+        LazyLock::new(|| "a".repeat(EXPECTED_MAX_BYTES + 64));
+    static STATIC_UTF8_SAMPLE: LazyLock<String> =
+        LazyLock::new(|| "é".repeat(EXPECTED_MAX_BYTES / 2 + 32));
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_iff_byte_len_within_two_mib_across_ascii_and_multibyte_utf8(
+                ascii_len in prop_oneof![
+                    4 => (EXPECTED_MAX_BYTES - 8)..=(EXPECTED_MAX_BYTES + 64),
+                    1 => 0usize..=EXPECTED_MAX_BYTES,
+                ],
+                utf8_chars in prop_oneof![
+                    4 => (EXPECTED_MAX_BYTES / 2 - 4)..=(EXPECTED_MAX_BYTES / 2 + 32),
+                    1 => 0usize..=(EXPECTED_MAX_BYTES / 2),
+                ],
+            ) {
+                let ascii_slice: &'static str = &STATIC_ASCII_SAMPLE[..ascii_len];
+                let ascii_res = BoundedStaticStr::try_new(ascii_slice);
+                if ascii_len <= EXPECTED_MAX_BYTES {
+                    prop_assert_eq!(ascii_res.map(BoundedStaticStr::as_str), Some(ascii_slice));
+                } else {
+                    prop_assert_eq!(ascii_res, None);
+                }
+
+                let utf8_bytes = utf8_chars * 2;
+                let utf8_slice: &'static str = &STATIC_UTF8_SAMPLE[..utf8_bytes];
+                let utf8_res = BoundedStaticStr::try_new(utf8_slice);
+                if utf8_bytes <= EXPECTED_MAX_BYTES {
+                    prop_assert_eq!(utf8_res.map(BoundedStaticStr::as_str), Some(utf8_slice));
+                } else {
+                    prop_assert_eq!(utf8_res, None);
+                }
+            }
+        }
+    }
+}
+
 mod check_slices_byte_limit {
     use super::*;
 
