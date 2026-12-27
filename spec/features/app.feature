@@ -457,3 +457,14 @@ Feature: Symbiote composition root and CLI/session policy binary
       And a file without a base directory is refused unless it has an absolute directory for each task
       When run-plan --resume repeats the settings of the file, leaves the capacity out, or names a provider that the file does not hold
       Then the Session goes on to the result of its plan, also after a refused resume
+
+  Rule: sym status, run-plan --resume and sym reconcile agree on a damaged state directory
+
+    @APP-46
+    Scenario: Damage to one file of a state directory is refused by each command that needs the file, and no command makes it worse
+      Given a run-plan Session that stopped at any point, with one file of its state directory deleted, emptied, cut, changed by one bit, or with lines added, lost, doubled or swapped
+      When sym status, run-plan --resume and sym reconcile read the state directory
+      Then sym status changes nothing, and a resume is refused if sym status fails or reports disposition "corrupt"
+      And a refused command changes no byte in the state directory and starts no worker
+      And each change of an artifact is noticed because its name is its digest
+      And a Session that completes after the damage has the exact Context of its plan

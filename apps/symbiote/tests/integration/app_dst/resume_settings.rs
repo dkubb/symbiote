@@ -37,7 +37,7 @@ use super::{
 };
 
 /// The values of settings, by the field name of a refusal.
-type Settings = BTreeMap<&'static str, Option<&'static str>>;
+pub(super) type Settings = BTreeMap<&'static str, Option<&'static str>>;
 
 const CHOICES: [(&str, &str, [Option<&str>; 2]); 7] = [
     ("capacity", "--capacity", [Some("2"), Some("3")]),
@@ -143,7 +143,7 @@ fn forget_directory(path: &Path, task: usize, relative: bool) -> Result<(), Stri
 }
 
 /// Each path below `root`, with its bytes if it is a file.
-fn image_of(root: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>, String> {
+pub(super) fn image_of(root: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>, String> {
     let mut image = BTreeMap::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -162,18 +162,18 @@ fn image_of(root: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>, String> {
 }
 
 /// One session, and all progress lines that it printed.
-struct Session {
-    plan_path: PathBuf,
-    state_dir: PathBuf,
-    model: PlanModel,
-    world: Arc<Mutex<AppWorldState>>,
-    ports: AppDstPorts,
-    trace: Vec<String>,
+pub(super) struct Session {
+    pub(super) plan_path: PathBuf,
+    pub(super) state_dir: PathBuf,
+    pub(super) model: PlanModel,
+    pub(super) world: Arc<Mutex<AppWorldState>>,
+    pub(super) ports: AppDstPorts,
+    pub(super) trace: Vec<String>,
 }
 
 impl Session {
     /// Run or resume with `settings`. It crashes after `crash_after` lines and gives `None` then.
-    fn run(
+    pub(super) fn run(
         &mut self,
         settings: &Settings,
         resume: bool,
@@ -214,11 +214,13 @@ impl Session {
         Ok(run.ok())
     }
 
-    fn starts(&self) -> u32 {
+    pub(super) fn starts(&self) -> u32 {
         self.world.lock().map_or(0, |guard| guard.dispatches.values().sum())
     }
 
-    fn status(&self) -> Result<(StatusDisposition, BTreeSet<symbiote_kernel::JobId>), String> {
+    pub(super) fn status(
+        &self,
+    ) -> Result<(StatusDisposition, BTreeSet<symbiote_kernel::JobId>), String> {
         let state = self.state_dir.to_str().ok_or("non-utf8 state")?;
         let args = ["run-plan", "-", "--state-dir", state];
         let dir = parse_run_plan_opts(&args)?.state_dir.ok_or("missing state dir")?;

@@ -46,6 +46,8 @@ use symbiote_sim::{
 
 #[path = "app_dst/resume_settings.rs"]
 mod resume_settings;
+#[path = "app_dst/state_damage.rs"]
+mod state_damage;
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -2008,7 +2010,9 @@ mod seed_window {
     use symbiote_runtime::SystemClock;
     use symbiote_sim::{DST_RECEIPT_DIR_ENV, run_seed_window_track_with_env};
 
-    use super::{resume_settings, run_app_crash_and_resume_seed, run_app_power_loss_seed};
+    use super::{
+        resume_settings, run_app_crash_and_resume_seed, run_app_power_loss_seed, state_damage,
+    };
 
     /// Print a failure on its own lines because `assert_eq!` escapes line breaks.
     fn report(failure: String) -> String {
@@ -2062,6 +2066,15 @@ mod seed_window {
     #[test]
     fn app_resume_settings() {
         let result = run_track("app_resume_settings", |seed, _| resume_settings::check_seed(seed));
+        assert_eq!(result.map_err(report), Ok(()));
+    }
+
+    /// Seed-window track of `sym status`, a resume and `sym reconcile` over one damaged file.
+    ///
+    /// Bound to `spec/features/app.feature` (`@APP-44`, `@APP-46`).
+    #[test]
+    fn app_state_damage() {
+        let result = run_track("app_state_damage", |seed, _| state_damage::check_seed(seed));
         assert_eq!(result.map_err(report), Ok(()));
     }
 
