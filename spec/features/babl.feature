@@ -201,6 +201,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       And omitting an explicit scratch directory isolates default backtest scratch directories per repository under the common Git directory digest
       And a relative scratch directory resolves once against the current working directory so Git worktree commands, isolated target directories, detector working directories, and cleanup all target the same absolute directory
       And every scratch worktree is removed deterministically even when detector execution fails
+      And an inline ast-grep pattern candidate runs through ast-grep scan as a JSON-encoded error-severity Rust inline rule so pattern metacharacters cannot alter rule structure and findings exit non-zero while clean runs exit zero
       And a detector run that terminates by signal, fails to compile, fails to read its rule, or executes zero matching tests or checks fails closed without producing a BacktestVerdict or writing to the signal log
       And a format_version 1 ToolCandidateBacktested observation with ReproWitness HistoricalBacktest, candidate digest, and MaintenanceFootprint is appended durably matching the checked-in V1 backtest golden fixture
 

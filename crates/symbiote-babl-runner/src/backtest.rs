@@ -59,6 +59,9 @@ pub const DEFAULT_BACKTEST_REPO: &str = ".";
 /// Default `dag-chart` plan path targeted by `BurndownMode::QueuePlanTask` (`"plan.yaml"`).
 pub const DEFAULT_BACKTEST_PLAN_FILE: &str = "plan.yaml";
 
+/// Rule identifier stamped on generated inline `ast-grep` pattern rules.
+pub const BACKTEST_INLINE_PATTERN_RULE_ID: &str = "symbiote-backtest-inline-pattern";
+
 verin::verus! {
     /// Default per-command timeout in seconds for `sym babl-f backtest` (`300`).
     pub const DEFAULT_BACKTEST_TIMEOUT_SECS: u16 = 300;
@@ -1359,6 +1362,27 @@ fn is_yaml_rule_path(spec: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
 }
 
+/// Build a single-rule JSON document (valid YAML 1.2) for `ast-grep scan --inline-rules`.
+///
+/// Encoding the rule as JSON ensures that no pattern string (quotes, backslashes,
+/// colons, `#`, `---`, or other YAML metacharacters) can inject extra YAML
+/// documents or alter `id`, `language`, or `severity`, and guarantees the
+/// argument starts with `{` rather than `-`.
+#[must_use]
+pub fn build_ast_grep_inline_pattern_rule(pattern: &CandidateSpec) -> String {
+    let rule = serde_json::Map::from_iter([(
+        "pattern".to_owned(),
+        Value::String(pattern.as_str().to_owned()),
+    )]);
+    let root = serde_json::Map::from_iter([
+        ("id".to_owned(), Value::String(BACKTEST_INLINE_PATTERN_RULE_ID.to_owned())),
+        ("language".to_owned(), Value::String("Rust".to_owned())),
+        ("severity".to_owned(), Value::String("error".to_owned())),
+        ("rule".to_owned(), Value::Object(rule)),
+    ]);
+    Value::Object(root).to_string()
+}
+
 /// Build the bounded [`CommandSpec`] for evaluating `kind` against `worktree_dir`.
 #[must_use]
 pub fn detector_command_spec(
@@ -1382,32 +1406,22 @@ pub fn detector_command_spec(
             ]),
         ),
         CandidateDetectorKind::AstGrepRule => {
-            if is_yaml_rule_path(spec) {
-                (
-                    programs.ast_grep.clone(),
-                    CommandArgs::from_array([
-                        "scan".to_owned(),
-                        "--rule".to_owned(),
-                        spec.to_owned(),
-                        "--error".to_owned(),
-                        "--json=stream".to_owned(),
-                        ".".to_owned(),
-                    ]),
-                )
+            let (rule_flag, rule_arg) = if is_yaml_rule_path(spec) {
+                ("--rule", spec.to_owned())
             } else {
-                (
-                    programs.ast_grep.clone(),
-                    CommandArgs::from_array([
-                        "run".to_owned(),
-                        "--pattern".to_owned(),
-                        spec.to_owned(),
-                        "--lang".to_owned(),
-                        "rust".to_owned(),
-                        "--error".to_owned(),
-                        ".".to_owned(),
-                    ]),
-                )
-            }
+                ("--inline-rules", build_ast_grep_inline_pattern_rule(candidate))
+            };
+            (
+                programs.ast_grep.clone(),
+                CommandArgs::from_array([
+                    "scan".to_owned(),
+                    rule_flag.to_owned(),
+                    rule_arg,
+                    "--error".to_owned(),
+                    "--json=stream".to_owned(),
+                    ".".to_owned(),
+                ]),
+            )
         }
         CandidateDetectorKind::XtaskVerifyCheck => {
             if spec == "verify" {

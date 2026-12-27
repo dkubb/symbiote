@@ -408,9 +408,9 @@ fn broken_cargo_detectors_give_no_result_and_preserve_signal_log() {
     assert_eq!(log_before, log_after, "failed detectors must not write to the signal log");
 }
 
-/// Known flaw: `T-BUG-BACKTEST-PATTERN-NEVER-RUNS`. Remove `should_panic` with the fix.
+/// `@BABL-21`: An inline `ast-grep` pattern candidate runs via `ast-grep scan --inline-rules`
+/// so a pattern present only in the parent commit yields `BacktestVerdict::CleanCatch`.
 #[test]
-#[should_panic(expected = "the pattern is in the parent only")]
 fn pattern_that_is_only_in_the_parent_is_a_clean_catch() {
     let dir = fresh_dir("pattern");
     let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
