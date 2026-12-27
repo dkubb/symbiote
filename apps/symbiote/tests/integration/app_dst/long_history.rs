@@ -34,9 +34,9 @@ use symbiote_sim::{DirOrder, PowerDisk, PowerNode, SimRng};
 
 use super::resume_settings::{Session, Settings};
 use super::{
-    AppDstPorts, AppWorldState, ExpectedTaskOutcome, ScratchDir, build_random_plan,
-    extract_final_context, initial_context_item, read_durable_job_hints, read_event_log_ids,
-    run_reconcile_command, starts_of,
+    AppDstPorts, AppWorldState, ExpectedTaskOutcome, LoggedEnd, ScratchDir, build_random_plan,
+    ends_in_log, extract_final_context, initial_context_item, read_event_log_ids,
+    run_reconcile_command, starts_of, task_names,
 };
 
 /// Runs of one session that a fault may end. After them it must come to its end.
@@ -106,15 +106,6 @@ impl Power {
     }
 }
 
-/// How a task ended according to the log.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct End {
-    event: String,
-    well: bool,
-    /// How often the task had been started by then.
-    starts: u32,
-}
-
 struct World {
     session: Session,
     settings: Settings,
@@ -125,7 +116,7 @@ struct World {
     power: Rc<RefCell<Power>>,
     /// Events that were printed, and that no later fault may take.
     printed: BTreeSet<String>,
-    ended: BTreeMap<String, End>,
+    ended: BTreeMap<String, LoggedEnd>,
     history: History,
     story: String,
 }
@@ -186,7 +177,7 @@ impl World {
         if let Some(gone) = self.printed.difference(&ids).next() {
             return Err(format!("event {gone} was printed, and is lost"));
         }
-        let mut ends = ends_in_log(&self.session)?;
+        let mut ends = ends_in_log(&self.session.state_dir)?;
         for (task, end) in &mut ends {
             let now = starts_of(&self.session.world, task);
             // A power loss can take an end that no one saw. Then the task may start again.
@@ -276,7 +267,7 @@ impl World {
         let mut broken = None;
         let (run, lost) = self.on_disk(power_fails, |session| {
             let providers = Arc::clone(&session.world);
-            let mut tasks = task_names(session)?;
+            let mut tasks = task_names(&session.state_dir)?;
             session.run_with(&settings, resume, crash_after, &mut |line| {
                 let Some((event, ended)) = note(line, &mut tasks) else {
                     return;
@@ -311,53 +302,6 @@ impl World {
             Some(Err(error)) => Some(Err(error)),
         })
     }
-}
-
-/// The plan task of each job in the log.
-fn task_names(session: &Session) -> Result<BTreeMap<u64, String>, String> {
-    let hints = read_durable_job_hints(&session.state_dir)?;
-    let mut tasks = BTreeMap::new();
-    for (job, _, task, is_plan_task) in hints.created {
-        if let Some(task) = task.filter(|_| is_plan_task) {
-            drop(tasks.insert(job, task));
-        }
-    }
-    for (old, new) in hints.retries {
-        if let Some(task) = tasks.get(&old).cloned() {
-            drop(tasks.insert(new, task));
-        }
-    }
-    Ok(tasks)
-}
-
-/// The plan tasks that ended according to the log.
-fn ends_in_log(session: &Session) -> Result<BTreeMap<String, End>, String> {
-    let path = session.state_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
-    let mut ends = BTreeMap::new();
-    if !path.exists() {
-        return Ok(ends);
-    }
-    let tasks = task_names(session)?;
-    let text = fs::read_to_string(&path).map_err(|e| format!("read event_log: {e}"))?;
-    let whole = text.rfind('\n').map_or("", |end| &text[..=end]);
-    for line in whole.lines() {
-        let record: Value =
-            serde_json::from_str(line).map_err(|e| format!("parse event_log: {e}"))?;
-        let event = &record["event"];
-        for (kind, well) in [("JobSucceeded", true), ("JobFailed", false)] {
-            let Some(job) = event["payload"][kind]["job"].as_u64() else {
-                continue;
-            };
-            if let Some(task) = tasks.get(&job) {
-                let id = format!("{}:{}", event["id"]["producer"], event["id"]["seq"]);
-                let end = End { event: id, well, starts: 0 };
-                if ends.insert(task.clone(), end).is_some() {
-                    return Err(format!("task `{task}` ended twice"));
-                }
-            }
-        }
-    }
-    Ok(ends)
 }
 
 /// The event of a progress line, and the task that ended with it.

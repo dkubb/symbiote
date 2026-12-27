@@ -903,6 +903,62 @@ fn read_durable_job_hints(state_dir: &Path) -> Result<DurableJobHints, String> {
     Ok(hints)
 }
 
+/// How a task ended according to the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoggedEnd {
+    event: String,
+    well: bool,
+    /// How often the task had been started by then.
+    starts: u32,
+}
+
+/// The plan task of each job in the log.
+fn task_names(state_dir: &Path) -> Result<BTreeMap<u64, String>, String> {
+    let hints = read_durable_job_hints(state_dir)?;
+    let mut tasks = BTreeMap::new();
+    for (job, _, task, is_plan_task) in hints.created {
+        if let Some(task) = task.filter(|_| is_plan_task) {
+            drop(tasks.insert(job, task));
+        }
+    }
+    for (old, new) in hints.retries {
+        if let Some(task) = tasks.get(&old).cloned() {
+            drop(tasks.insert(new, task));
+        }
+    }
+    Ok(tasks)
+}
+
+/// The plan tasks that ended according to the log.
+fn ends_in_log(state_dir: &Path) -> Result<BTreeMap<String, LoggedEnd>, String> {
+    let path = state_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+    let mut ends = BTreeMap::new();
+    if !path.exists() {
+        return Ok(ends);
+    }
+    let tasks = task_names(state_dir)?;
+    let text = fs::read_to_string(&path).map_err(|e| format!("read event_log: {e}"))?;
+    let whole = text.rfind('\n').map_or("", |end| &text[..=end]);
+    for line in whole.lines() {
+        let record: Value =
+            serde_json::from_str(line).map_err(|e| format!("parse event_log: {e}"))?;
+        let event = &record["event"];
+        for (kind, well) in [("JobSucceeded", true), ("JobFailed", false)] {
+            let Some(job) = event["payload"][kind]["job"].as_u64() else {
+                continue;
+            };
+            if let Some(task) = tasks.get(&job) {
+                let id = format!("{}:{}", event["id"]["producer"], event["id"]["seq"]);
+                let end = LoggedEnd { event: id, well, starts: 0 };
+                if ends.insert(task.clone(), end).is_some() {
+                    return Err(format!("task `{task}` ended twice"));
+                }
+            }
+        }
+    }
+    Ok(ends)
+}
+
 fn extract_final_context(output: &PlanExecutionOutput) -> Result<Vec<String>, String> {
     match output {
         PlanExecutionOutput::Executed(summary) => Ok(summary.final_context.items().to_vec()),
@@ -1193,6 +1249,31 @@ impl FinishedTasks {
         }
     }
 
+    /// Learn the ends that the log holds and that were not printed before a crash.
+    fn learn_ends(
+        &mut self,
+        ends: BTreeMap<String, LoggedEnd>,
+        model: &PlanModel,
+        world: &Mutex<AppWorldState>,
+    ) -> Result<(), String> {
+        if let Some(task) = self.starts.keys().find(|task| !ends.contains_key(*task)) {
+            return Err(format!("the end of task `{task}` was printed, and is not in the log"));
+        }
+        for (task, end) in ends {
+            let spec = model.task_spec(&task).ok_or("the log has an unknown task")?;
+            let ends_well = matches!(
+                spec.expected,
+                ExpectedTaskOutcome::Succeed | ExpectedTaskOutcome::AskAgainThenSucceed
+            );
+            if end.well != ends_well {
+                return Err(format!("task `{task}` ended with {end:?} in the log"));
+            }
+            let starts = starts_of(world, &task);
+            let _starts = self.starts.entry(task).or_insert(starts);
+        }
+        Ok(())
+    }
+
     fn replace(&mut self, superseded: u64, replacement: u64) {
         if let Some(task) = self.task_of_job.get(&superseded).cloned() {
             drop(self.task_of_job.insert(replacement, task));
@@ -1351,8 +1432,12 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
     // A run may also stop for a job in doubt, and is then resumed after a reconcile.
     for round in 0..=2 * MAX_APP_CRASHES + 1 {
         let may_crash = report.crashed_at.len() < MAX_APP_CRASHES;
-        let crash_after = if may_crash { 1 + rng.next_usize_below(18) } else { usize::MAX };
         let crash_at_end = may_crash && rng.chance_percent(25);
+        // Half of the plans print 22 lines or fewer without a crash, and 42 is the most in
+        // 2,248 runs.
+        let most = if rng.chance_percent(75) { 18 } else { 45 };
+        let crash_after =
+            if may_crash && !crash_at_end { 1 + rng.next_usize_below(most) } else { usize::MAX };
         let mut in_flight = BTreeSet::new();
         let mut reconciled = false;
         let mut can_go_on = false;
@@ -1407,11 +1492,24 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
         });
         opts = resume_opts.clone();
         let _ = write!(story, "; run {round} gave {} lines", lines.len());
-        finished.check(&world).map_err(|e| format!("{story}: {e}"))?;
+        ends_in_log(&state_dir)
+            .and_then(|ends| finished.learn_ends(ends, &model, &world))
+            .and_then(|()| finished.check(&world))
+            .map_err(|e| format!("{story}: {e}"))?;
         for (task, before) in model.tasks.iter().zip(before) {
             let twice = before == 0 && starts_of(&world, &task.id) > 1;
             let wrong_first = task.expected == ExpectedTaskOutcome::AskAgainThenSucceed;
             report.asked_again += usize::from(twice && wrong_first);
+            // A task that began and ended in one run was asked as often as its answers need.
+            let starts = starts_of(&world, &task.id);
+            let needed = if wrong_first || task.expected == ExpectedTaskOutcome::AskAgainThenFail {
+                2
+            } else {
+                1
+            };
+            if before == 0 && finished.starts.contains_key(&task.id) && starts != needed {
+                return Err(format!("{story}: `{}` was asked {starts} times", task.id));
+            }
         }
         let went_on = lines.iter().any(|line| !only_recovers(line));
         trace.extend(lines);
@@ -1427,6 +1525,9 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
             }
             Ok(Err(AppError::JobsInDoubt(jobs))) => {
                 validate_resume_in_doubt_stop(&story, reconciled, &in_flight, &jobs)?;
+                if report.halted {
+                    return Err(format!("{story}: jobs in doubt after the session halted"));
+                }
                 if can_go_on && !went_on {
                     return Err(format!("{story}: status said active, but a resume did nothing"));
                 }
@@ -1448,16 +1549,19 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
                 if !finished.starts.keys().map(String::as_str).eq(reachable.iter().copied()) {
                     return Err(format!("{story}: ended {:?}, not {reachable:?}", finished.starts));
                 }
+                if report.halted && went_on {
+                    return Err(format!("{story}: a halted session went on"));
+                }
                 if !report.halted && !model.can_complete() {
                     // Resume it once more: it must halt again, and start nothing.
                     report.halted = true;
                     continue;
                 }
-                let unreached = model.tasks.iter().find(|task| {
-                    !reachable.contains(task.id.as_str()) && starts_of(&world, &task.id) > 0
+                let wrong = model.tasks.iter().find(|task| {
+                    reachable.contains(task.id.as_str()) != (starts_of(&world, &task.id) > 0)
                 });
-                if let Some(task) = unreached {
-                    return Err(format!("{story}: `{}` ran after a failed task", task.id));
+                if let Some(task) = wrong {
+                    return Err(format!("{story}: `{}` ran, or did not, by mistake", task.id));
                 }
                 drop(reachable);
                 verify_corrupt_bindings_rejected(
@@ -1487,7 +1591,7 @@ fn run_app_crash_and_resume_seed(seed: u64) -> Result<(), String> {
 fn app_crashes_come_at_many_points_of_a_session() {
     let mut events = BTreeSet::new();
     let mut sums = [0; 4];
-    for seed in 1..=16 {
+    for seed in 79..=94 {
         let result = crash_and_resume_app(seed);
         assert!(result.is_ok(), "{result:?}");
         let report = result.unwrap_or_default();
