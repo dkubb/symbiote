@@ -443,3 +443,27 @@ stratum rubric plus compact hard constraints:
       DST and Verus), and `cargo xtask dst-mutants` (`active`).
     - `Revisit when:` DST oracles are synthesized automatically from formal
       specs rather than discovered empirically.
+- **Current-state documentation (`now`-only docs; Git holds history):**
+    Compose portable `sdlc` §7 (*Current-state documentation*). Every checked-in
+    prose or specification document on `main` (such as `README.md`, `AGENTS.md`,
+    `docs/architecture.md`, `docs/verification.md`, `spec/GLOSSARY.md`,
+    `spec/PREFERENCES.md`, `spec/features/*.feature`, `skills/*`) must describe
+    only current `main` (short planned-task provenance tags pointing to
+    `plan.yaml` stay valid, without duplicating future-phase roadmaps in prose).
+    Track planned work exclusively in `plan.yaml`. Never add ADR directories
+    (`docs/adr/*`) or dated historical snapshots on `main` — Git history and
+    `plan.yaml` decision records preserve evolution — and delete legacy resolved
+    audits or upstream-request logs (along with any `doc_refs`
+    historical-snapshot allowlist) once superseded by live code or mechanical
+    checks. Keep `docs/plan-archive.yaml` strictly as a machine-validated
+    `commit-msg`/`plan_provenance` task-ID manifest, not narrative prose.
+    Enforce `now`-only prose through PR review and allowlist deletion rather
+    than brittle regex linters on prose dates or verb tense.
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-CURRENT-STATE-DOCS`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/recursive-ratchet.md`) and `xtask verify`
+      (`check_doc_repo_path_references` for live repo-path links) (`active`).
+    - `Revisit when:` Symbiote ships versioned external releases requiring
+      `CHANGELOG.md` or Dan ratifies an isolated archive directory outside
+      active working context.
