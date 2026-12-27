@@ -2367,3 +2367,84 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-VERIFY-SYN-PRIMITIVE-OBSESSION-RATCHET
+- id: T-BUG-ARTIFACT-LIMIT-AFTER-FAILED-SYNC
+  title: Fix the artifact store going past its limits after a failed directory sync
+  description: 'Maturity: publishable. put_artifact_dyn (crates/symbiote-runtime/src/file_store/artifact.rs)
+    adds a new blob to stored_artifacts and stored_total_bytes only after publish_temp_artifact_with
+    returns Ok. That function renames the blob into place and then syncs the directory.
+    If the sync fails, the blob is on disk but not counted. The retry takes the path
+    for an existing blob, which syncs and returns Ok without counting. Each blob with
+    one failed sync so lets the store go one file and its bytes past max_artifacts
+    and max_total_bytes, until the store is opened again and scans the directory.
+    Expected-fail tests: a_failed_directory_sync_does_not_let_the_store_pass_its_file_limit
+    and a_failed_directory_sync_does_not_let_the_store_pass_its_byte_limit in crates/symbiote-runtime/tests/unit/file_store/artifact.rs.
+    Suggested fix: change both counters as soon as the rename succeeds, before the
+    result of the directory sync is looked at, and leave synced_digests as it is so
+    that the retry still syncs. Tried as a throwaway change: both tests then go red
+    as expected and the other 21 artifact store tests pass. Accept: remove should_panic
+    from both tests; after any mix of puts and failed syncs the counters equal those
+    of a newly opened store; fixed and property coverage stay at 100 percent each.'
+  status: completed
+  assignee: https://github.com/dkubb
+  git_branch: dkubb/fix/artifact-limit-after-failed-sync
+  git_base_revision: 131afe3b4c7521fa89c1e68498e5536e0fc5f385
+  git_head_revision: 5a196bdf2bac926b97e3a66da842e257ed733fe7
+  evidence: 'Replaced Result<(), ArtifactStoreError> in FileArtifactStore::publish_temp_artifact_with
+    with #[must_use] closed TempArtifactPublishOutcome (NotPublished|PublishedUnsynced|PublishedSynced)
+    and Verus-verified settle_artifact_publish_accounting (symbiote-runtime Verus
+    floor raised 240 -> 643, 0 errors/escapes/auto-triggers) so post-rename file/byte
+    counters always advance while leaving synced_digests untouched for retry sync.
+    Removed #[should_panic] from both expected-fail tests, added mixed-put/failed-sync
+    property parity against freshly reopened store, removed artifact_damage.rs reopen
+    workaround, and updated @RT-32 and docs/verification.md. Verified fmt-check, clippy
+    (3 modes + sim + xtask), nextest (1,537/1,537 runtime+sim, 19/19 verus_runner),
+    100.00% independent 4-axis fixed & seed-0 property coverage across all 36 symbiote-runtime
+    files, 0 missed mutants, docs, doc-build, verify, deny, commit-msg, and independent
+    backtested sibling sweep (0 siblings in file_store/; logged follow-up candidates
+    for babl_signal.rs and watch.rs).'
+- id: T-BUG-WATCH-SIGNAL-APPEND-FAILED-SYNC
+  title: Fix watch signal log append rollback after failed write or sync
+  description: 'Maturity: publishable. In crates/symbiote-babl-runner/src/watch.rs,
+    append_signal_line_with_io acquires an exclusive lock, calls write_fn, and calls
+    sync_fn without capturing pre-append file length or truncating back on write or
+    sync failure. When write_fn fails mid-write or sync_fn fails after writing the
+    JSONL line, emit_signal_record_from_parts returns Err without advancing *last_seq,
+    leaving an unsynced JSONL record with seq N on disk while *last_seq remains N
+    - 1 so the next emit reuses seq N and produces duplicate EventId sequences. Capture
+    pre-append length under the exclusive lock, roll back via truncation and sync
+    on any write or sync error, fail closed explicitly if rollback itself fails, model
+    the closed append-rollback state with Verus-verified invariants, audit and fix
+    same-class write+sync rollback siblings in crates/symbiote-babl-runner/src/ (babl_f.rs
+    append_line_durably and review.rs append_signals_jsonl), update specs/docs/Verus
+    obligation floor, and prove 100.00% 4-axis fixed and property coverage with 0
+    surviving mutants.'
+  status: completed
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-ARTIFACT-LIMIT-AFTER-FAILED-SYNC
+  - T-ARCH-WAVE-BC-SEAMS-AND-SIGNAL-STORE
+  git_branch: dkubb/fix/watch-signal-append-failed-sync
+  git_base_revision: a774c477b7386e1316638a35c54d8c357bf332ba
+  git_head_revision: dad152cbd6f67ac5af78e5e53814175f96608df7
+  evidence: 'Added verin closed set LockedAppendOutcome (Committed|RolledBack|RollbackFailed),
+    Verus-verified LockedAppendSettlement and settle_locked_append_cursor, #[must_use]
+    LockedAppendResult, and shared append_locked_file_with_io/append_locked_file helpers
+    in crates/symbiote-babl-runner/src/types.rs (symbiote-babl-runner Verus floor
+    raised 521 -> 541; all 16/16 Verus packages verified, 0 errors/escapes/auto-triggers).
+    Routed watch.rs (append_signal_line_with_io, emit_signal_record_from_parts), babl_f.rs
+    (append_line_durably), and review.rs (append_signals_jsonl) through locked pre-append
+    length capture with truncate+sync rollback and fail-closed rollback-error reporting.
+    Fixed same-crate watch.rs siblings: create_new open before temp-file cleanup with
+    sync_all in persist_pass_output_artifact_with_io/persist_pass_output_artifact,
+    and pure collect_pass_artifacts_with_tag with post-commit cursor/counter updates
+    in finalize_executed_pass. Updated @WATCH-03 in spec/features/watch.feature and
+    docs/verification.md in lockstep. Verified on macOS arm64: fmt-check, lint, test
+    (4,851/4,851 workspace + 132/132 babl-runner + 19/19 verus_runner), verus (16/16
+    packages, symbiote-babl-runner 541>=541), 100.00% strict 4-axis coverage --fixed
+    and --property across workspace (63397/63397 regions, 8343/8343 functions, 65801/65801
+    lines, 6788/6788 branches) and xtask (21053/21053 regions, 1723/1723 functions,
+    19253/19253 lines, 4834/4834 branches), isolated per-public-function cargo xtask
+    rti PASS (unit=true, property=true, combined=true, 0 surviving mutants across
+    all 13 added/changed public functions), verify, docs, doc-build, deny, commit-msg,
+    and independent read-only sibling sweep confirming 0 remaining unfixed same-class
+    siblings across crates/symbiote-babl-runner/src/.'

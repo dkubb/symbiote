@@ -25,12 +25,15 @@ use symbiote_babl::{
 use symbiote_event_log::EventId;
 use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
 use symbiote_runtime::SignalLogStore;
+use symbiote_runtime::sync_probe::sync_data;
 use thiserror::Error;
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::babl_f::BABLF_CROSS_REVIEW_IMPORT_PRODUCER_ID;
 use crate::error::RunnerError;
-use crate::types::{OutputFormat, lock_exclusive_file};
+use crate::types::{
+    LockedAppendOps, LockedAppendResult, OutputFormat, append_locked_file, lock_exclusive_file,
+};
 
 fn open_readonly_regular_file(path: &Path) -> std::io::Result<fs::File> {
     let meta = fs::metadata(path)?;
@@ -2186,8 +2189,8 @@ pub fn record_review_signals_to_store(
 /// Returns [`RunnerError::Io`] or [`RunnerError::InvalidConfig`] if `path` is a
 /// symlink or non-regular file, the exclusive lock is held, or writing/syncing fails.
 pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), RunnerError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    if fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.file_type().is_file())
     {
         return Err(RunnerError::InvalidConfig {
             field: "output_log",
@@ -2202,16 +2205,28 @@ pub fn append_signals_jsonl(path: &Path, signals: &[SignalEvent]) -> Result<(), 
             operation: "open signal log for append",
             detail: format!("{}: {err}", path.display()),
         })?;
-    let lock = lock_exclusive_file(file, "lock signal log for append")?;
-    let file_ref = lock.file();
+    let mut lock = lock_exclusive_file(file, "lock signal log for append")?;
     let label = path.display().to_string();
-    write_signals_with_io(
-        signals,
-        &label,
-        &mut |line| writeln!(&mut (&*file_ref), "{line}"),
-        &mut || (&*file_ref).flush(),
-        &mut || file_ref.sync_data(),
+    append_locked_file(
+        lock.file_mut(),
+        LockedAppendOps {
+            inspect: "inspect signal log length",
+            sync: "sync signal log",
+            rollback: "rollback signal log",
+        },
+        &mut |f| {
+            let file_ref = &*f;
+            write_signals_with_io(
+                signals,
+                &label,
+                &mut |line| writeln!(&mut (&*file_ref), "{line}"),
+                &mut || (&*file_ref).flush(),
+                &mut || Ok(()),
+            )
+        },
+        &mut sync_data,
     )
+    .and_then(LockedAppendResult::into_result)
 }
 
 fn load_local_preferences(

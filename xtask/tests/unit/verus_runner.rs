@@ -358,9 +358,9 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
         super::check_verus_obligation_floor(
             "symbiote-babl-runner",
             "verus",
-            "verification results:: 521 verified, 0 errors\n"
+            "verification results:: 541 verified, 0 errors\n"
         ),
-        Ok((521, 521))
+        Ok((541, 541))
     );
     // Feature-sensitive floor (`symbiote-atlas` with `routing` requires >= 223).
     assert_eq!(

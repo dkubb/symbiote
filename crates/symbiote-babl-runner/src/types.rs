@@ -3,6 +3,7 @@
 
 use core::num::{NonZeroU16, NonZeroU32};
 use std::fs::File;
+use std::io;
 
 use crate::error::RunnerError;
 
@@ -96,6 +97,223 @@ pub enum OutputFormat {
     /// Pretty-printed structured JSON output.
     #[verin(wire = "json")]
     Json,
+}
+
+/// Closed outcome of one locked append-and-sync attempt with truncation rollback on failure.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LockedAppendOutcome {
+    /// Payload was written and synced durably; caller may advance its sequence cursor.
+    #[verin(wire = "committed")]
+    Committed,
+    /// Write or sync failed and truncation back to the pre-append length synced cleanly;
+    /// caller keeps its pre-append sequence cursor with zero residual bytes on disk.
+    #[verin(wire = "rolled_back")]
+    RolledBack,
+    /// Write or sync failed and rollback truncation or sync also failed;
+    /// caller must fail closed because uncounted bytes may remain on disk.
+    #[verin(wire = "rollback_failed")]
+    RollbackFailed,
+}
+
+verin::verus! {
+    /// Verified post-append cursor and on-disk consistency settlement for a locked JSONL append.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct LockedAppendSettlement {
+        /// Closed append/rollback outcome classification.
+        pub outcome: LockedAppendOutcome,
+        /// Sequence cursor to retain after the operation (`candidate_seq` only when `Committed`).
+        pub next_seq: u64,
+        /// `true` iff the on-disk file length matches the caller's sequence cursor cleanly
+        /// (either `Committed` or `RolledBack`, never `RollbackFailed`).
+        pub file_matches_cursor: bool,
+    }
+
+    /// Derive the post-append sequence cursor and on-disk consistency guarantee
+    /// from `prior_seq`, `candidate_seq`, and the closed [`LockedAppendOutcome`].
+    #[must_use]
+    pub(crate) const fn settle_locked_append_cursor(
+        prior_seq: u64,
+        candidate_seq: u64,
+        outcome: LockedAppendOutcome,
+    ) -> (out: LockedAppendSettlement)
+        ensures
+            out.outcome == outcome,
+            outcome == LockedAppendOutcome::Committed ==> (
+                out.next_seq == candidate_seq && out.file_matches_cursor
+            ),
+            outcome == LockedAppendOutcome::RolledBack ==> (
+                out.next_seq == prior_seq && out.file_matches_cursor
+            ),
+            outcome == LockedAppendOutcome::RollbackFailed ==> (
+                out.next_seq == prior_seq && !out.file_matches_cursor
+            ),
+    {
+        match outcome {
+            LockedAppendOutcome::Committed => LockedAppendSettlement {
+                outcome,
+                next_seq: candidate_seq,
+                file_matches_cursor: true,
+            },
+            LockedAppendOutcome::RolledBack => LockedAppendSettlement {
+                outcome,
+                next_seq: prior_seq,
+                file_matches_cursor: true,
+            },
+            LockedAppendOutcome::RollbackFailed => LockedAppendSettlement {
+                outcome,
+                next_seq: prior_seq,
+                file_matches_cursor: false,
+            },
+        }
+    }
+}
+
+/// Operation labels reported in [`RunnerError::Io`] during a locked append with rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockedAppendOps {
+    /// Operation name when inspecting the pre-append file length.
+    pub inspect: &'static str,
+    /// Operation name when syncing the appended bytes.
+    pub sync: &'static str,
+    /// Operation name when rollback truncation or rollback sync fails.
+    pub rollback: &'static str,
+}
+
+/// Closed execution result of one locked append-and-sync attempt with rollback on failure.
+///
+/// Separates durable commit ([`Self::Committed`]), clean rollback to the
+/// pre-append byte length ([`Self::RolledBack`]), and failed rollback
+/// ([`Self::RollbackFailed`]) so callers settle sequence cursors through
+/// Verus-verified `settle_locked_append_cursor` and fail closed when rollback
+/// itself fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum LockedAppendResult {
+    /// Payload was written and synced durably.
+    Committed,
+    /// Write or sync failed and truncation back to pre-append length synced cleanly.
+    RolledBack(RunnerError),
+    /// Write or sync failed and rollback truncation or sync also failed.
+    RollbackFailed(RunnerError),
+}
+
+impl LockedAppendResult {
+    /// Return the closed [`LockedAppendOutcome`] for this result.
+    #[must_use]
+    pub const fn outcome(&self) -> LockedAppendOutcome {
+        match self {
+            Self::Committed => LockedAppendOutcome::Committed,
+            Self::RolledBack(_) => LockedAppendOutcome::RolledBack,
+            Self::RollbackFailed(_) => LockedAppendOutcome::RollbackFailed,
+        }
+    }
+
+    /// Settle `last_seq` against `candidate_seq` through Verus-verified
+    /// `settle_locked_append_cursor` and return the settlement on commit or
+    /// the failure error otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns the primary or rollback-failure [`RunnerError`] when the append
+    /// did not commit.
+    pub fn settle_cursor(
+        self,
+        last_seq: &mut u64,
+        candidate_seq: u64,
+    ) -> Result<LockedAppendSettlement, RunnerError> {
+        let settlement = settle_locked_append_cursor(*last_seq, candidate_seq, self.outcome());
+        *last_seq = settlement.next_seq;
+        match self {
+            Self::Committed => Ok(settlement),
+            Self::RolledBack(err) | Self::RollbackFailed(err) => Err(err),
+        }
+    }
+
+    /// Convert into `Ok(())` on commit or `Err(err)` on rollback or rollback failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns the primary or rollback-failure [`RunnerError`] when the append
+    /// did not commit.
+    pub fn into_result(self) -> Result<(), RunnerError> {
+        match self {
+            Self::Committed => Ok(()),
+            Self::RolledBack(err) | Self::RollbackFailed(err) => Err(err),
+        }
+    }
+}
+
+/// Write `bytes` to `writer`, mapping I/O failures into [`RunnerError::Io`].
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] on write failure.
+pub fn write_locked_bytes(
+    writer: &mut dyn io::Write,
+    bytes: &[u8],
+    operation: &'static str,
+) -> Result<(), RunnerError> {
+    writer.write_all(bytes).map_err(|err| RunnerError::Io { operation, detail: err.to_string() })
+}
+
+/// Capture the pre-append length of a locked file, run `write_fn` and `sync_fn`,
+/// and roll back via `truncate_fn` plus `sync_fn` on write or sync failure.
+///
+/// Returns [`LockedAppendResult::RollbackFailed`] with an explicit rollback
+/// failure [`RunnerError::Io`] when both the append and rollback fail so callers
+/// never treat a dirty file as cleanly rolled back.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if pre-append length inspection fails before any
+/// write is attempted.
+pub fn append_locked_file_with_io(
+    file: &mut File,
+    ops: LockedAppendOps,
+    len_fn: &mut dyn FnMut(&File) -> io::Result<u64>,
+    write_fn: &mut dyn FnMut(&mut File) -> Result<(), RunnerError>,
+    sync_fn: &mut dyn FnMut(&File) -> io::Result<()>,
+    truncate_fn: &mut dyn FnMut(&File, u64) -> io::Result<()>,
+) -> Result<LockedAppendResult, RunnerError> {
+    let pre_len = len_fn(file)
+        .map_err(|err| RunnerError::Io { operation: ops.inspect, detail: err.to_string() })?;
+    let failure = match write_fn(file) {
+        Ok(()) => match sync_fn(file) {
+            Ok(()) => return Ok(LockedAppendResult::Committed),
+            Err(err) => RunnerError::Io { operation: ops.sync, detail: err.to_string() },
+        },
+        Err(err) => err,
+    };
+    match truncate_fn(file, pre_len).and_then(|()| sync_fn(file)) {
+        Ok(()) => Ok(LockedAppendResult::RolledBack(failure)),
+        Err(rollback_err) => Ok(LockedAppendResult::RollbackFailed(RunnerError::Io {
+            operation: ops.rollback,
+            detail: format!("{failure}; rollback to {pre_len} bytes failed: {rollback_err}"),
+        })),
+    }
+}
+
+/// Execute one locked append-and-sync operation with OS metadata length capture
+/// and `File::set_len` rollback on write or sync failure.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if inspecting the pre-append file length fails.
+pub fn append_locked_file(
+    file: &mut File,
+    ops: LockedAppendOps,
+    write_fn: &mut dyn FnMut(&mut File) -> Result<(), RunnerError>,
+    sync_fn: &mut dyn FnMut(&File) -> io::Result<()>,
+) -> Result<LockedAppendResult, RunnerError> {
+    append_locked_file_with_io(
+        file,
+        ops,
+        &mut |f| f.metadata().map(|meta| meta.len()),
+        write_fn,
+        sync_fn,
+        &mut File::set_len,
+    )
 }
 
 /// RAII guard owning a locked [`File`] and releasing the exclusive OS lock on drop.

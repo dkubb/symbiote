@@ -33,11 +33,14 @@ use symbiote_babl::{
 };
 use symbiote_event_log::EventId;
 use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
-use symbiote_runtime::sync_probe::sync_data;
+use symbiote_runtime::sync_probe::{sync_all, sync_data};
 use symbiote_runtime::{ClockPort, DrainWaitKind, DrainWaitPort, TempIdPort};
 
 use crate::error::RunnerError;
-use crate::types::{OutputFormat, PollIntervalMs, SeedCount, lock_exclusive_file};
+use crate::types::{
+    LockedAppendOps, LockedAppendResult, OutputFormat, PollIntervalMs, SeedCount,
+    append_locked_file, lock_exclusive_file,
+};
 
 /// Prefix for scratch detached worktree directories created under `scratch_dir`.
 pub const WATCH_WORKTREE_PREFIX: &str = "symbiote-watch-wt-";
@@ -2265,20 +2268,21 @@ pub fn persist_pass_output_artifact_with_io(
     }
     let tmp_name = format!(".{file_name}-{}-{}.tmp", temp_id.owner_id().get(), temp_id.next_seq());
     let tmp_path = artifacts_dir.join(tmp_name);
+    let mut file =
+        OpenOptions::new().create_new(true).write(true).open(&tmp_path).map_err(|err| {
+            RunnerError::Io {
+                operation: "create watch artifact temp file",
+                detail: err.to_string(),
+            }
+        })?;
     let write_res = (|| -> Result<(), RunnerError> {
-        let mut file =
-            OpenOptions::new().create_new(true).write(true).open(&tmp_path).map_err(|err| {
-                RunnerError::Io {
-                    operation: "create watch artifact temp file",
-                    detail: err.to_string(),
-                }
-            })?;
         write_fn(&mut file, bytes)?;
         sync_fn(&file).map_err(|err| RunnerError::Io {
             operation: "sync watch artifact temp file",
             detail: err.to_string(),
         })
     })();
+    drop(file);
     if let Err(err) = write_res {
         drop(fs::remove_file(&tmp_path));
         return Err(err);
@@ -2293,7 +2297,7 @@ pub fn persist_pass_output_artifact_with_io(
     Ok(digest)
 }
 
-/// Persist bounded pass output bytes into `<signal_log_dir>/artifacts/` using SHA-256 and `sync_data`.
+/// Persist bounded pass output bytes into `<signal_log_dir>/artifacts/` using SHA-256 and `sync_all`.
 ///
 /// # Errors
 ///
@@ -2310,7 +2314,7 @@ pub fn persist_pass_output_artifact(
         MAX_WATCH_PASS_OUTPUT_BYTES,
         ArtifactDigest::sha256_from_bytes,
         write_artifact_bytes_file,
-        sync_data,
+        sync_all,
     )
 }
 
@@ -2420,18 +2424,12 @@ pub fn write_signal_line_file(file: &mut File, line: &str) -> Result<(), RunnerE
     write_signal_line(file, line)
 }
 
-/// Append one single-writer-locked JSONL line to `path` with injectable write and sync hooks.
-///
-/// # Errors
-///
-/// Returns [`RunnerError::Io`] if directory setup, file open, exclusive locking,
-/// writing, or syncing fails.
-pub fn append_signal_line_with_io(
+fn append_signal_line_result_with_io(
     path: &Path,
     line: &str,
     write_fn: fn(&mut File, &str) -> Result<(), RunnerError>,
     sync_fn: fn(&File) -> io::Result<()>,
-) -> Result<(), RunnerError> {
+) -> Result<LockedAppendResult, RunnerError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         create_dir_checked(parent, "create signal log parent directory")?;
     }
@@ -2439,11 +2437,36 @@ pub fn append_signal_line_with_io(
         RunnerError::Io { operation: "open watch signal log", detail: err.to_string() }
     })?;
     let mut lock = lock_exclusive_file(file, "lock watch signal log")?;
-    write_fn(lock.file_mut(), line)?;
-    sync_fn(lock.file()).map_err(|err| RunnerError::Io {
-        operation: "sync watch signal log",
-        detail: err.to_string(),
-    })
+    append_locked_file(
+        lock.file_mut(),
+        LockedAppendOps {
+            inspect: "inspect watch signal log length",
+            sync: "sync watch signal log",
+            rollback: "rollback watch signal log",
+        },
+        &mut |f| write_fn(f, line),
+        &mut |f| sync_fn(f),
+    )
+}
+
+/// Append one single-writer-locked JSONL line to `path` with injectable write and sync hooks.
+///
+/// Captures the pre-append byte length under the exclusive lock and rolls back via
+/// truncation plus sync if `write_fn` or `sync_fn` fails, failing closed explicitly
+/// when rollback itself fails.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] if directory setup, file open, exclusive locking,
+/// pre-append length inspection, writing, syncing, or rollback fails.
+pub fn append_signal_line_with_io(
+    path: &Path,
+    line: &str,
+    write_fn: fn(&mut File, &str) -> Result<(), RunnerError>,
+    sync_fn: fn(&File) -> io::Result<()>,
+) -> Result<(), RunnerError> {
+    append_signal_line_result_with_io(path, line, write_fn, sync_fn)
+        .and_then(LockedAppendResult::into_result)
 }
 
 /// Parse a validated [`WatchScratchDir`].
@@ -2933,8 +2956,13 @@ pub fn emit_signal_record_from_parts(
         seed_window,
         coverage_reading,
     );
-    append_signal_line_with_io(signal_log_path, &line, write_signal_line_file, sync_data)?;
-    *last_seq = *event_id.seq();
+    let outcome = append_signal_line_result_with_io(
+        signal_log_path,
+        &line,
+        write_signal_line_file,
+        sync_data,
+    )?;
+    let _settlement = outcome.settle_cursor(last_seq, *event_id.seq())?;
     Ok(event_id)
 }
 
@@ -3050,6 +3078,7 @@ fn format_failure_detail_with_artifact(
 }
 
 /// Purely assemble [`PassArtifacts`] from a completed watch pass with an explicit DST failure tag.
+#[must_use]
 #[expect(
     clippy::too_many_arguments,
     reason = "pure internal helper assembling pass signals, witnesses, and cursor updates without performing filesystem I/O"
@@ -3063,7 +3092,7 @@ pub fn collect_pass_artifacts_with_tag(
     mut detail: Option<String>,
     artifact_digest: Option<&ArtifactDigest>,
     dst_failure_tag: &str,
-    commit_state: &mut CommitExplorationState,
+    commit_state: &CommitExplorationState,
 ) -> PassArtifacts {
     let persisted_window = if pass == WatchPassKind::DstSweep && outcome.advances_seed_cursor() {
         active_window
@@ -3072,38 +3101,39 @@ pub fn collect_pass_artifacts_with_tag(
     };
     let mut persisted_cov_reading = None;
     let mut plateau_detected = false;
-    if pass == WatchPassKind::DstCovProbe
-        && let Some(reading) = parse_dst_cov_reading(stdout)
-    {
-        if let Some(prev) = commit_state.last_cov_reading
-            && reading.is_plateau_after(prev)
-        {
-            plateau_detected = true;
-            detail = Some(format!(
-                "uncovered plateau detected: {}/{} lines covered ({} uncovered, prior {}/{})",
-                reading.covered_lines(),
-                reading.total_lines(),
-                reading.uncovered_lines(),
-                prev.covered_lines(),
-                prev.total_lines(),
-            ));
-        } else {
-            detail = Some(format!(
-                "coverage reading {}/{} lines covered ({} uncovered)",
-                reading.covered_lines(),
-                reading.total_lines(),
-                reading.uncovered_lines(),
-            ));
+    match pass {
+        WatchPassKind::DstCovProbe => {
+            if let Some(reading) = parse_dst_cov_reading(stdout) {
+                match commit_state.last_cov_reading.filter(|&prev| reading.is_plateau_after(prev)) {
+                    Some(prev) => {
+                        plateau_detected = true;
+                        detail = Some(format!(
+                            "uncovered plateau detected: {}/{} lines covered ({} uncovered, prior {}/{})",
+                            reading.covered_lines(),
+                            reading.total_lines(),
+                            reading.uncovered_lines(),
+                            prev.covered_lines(),
+                            prev.total_lines(),
+                        ));
+                    }
+                    None => {
+                        detail = Some(format!(
+                            "coverage reading {}/{} lines covered ({} uncovered)",
+                            reading.covered_lines(),
+                            reading.total_lines(),
+                            reading.uncovered_lines(),
+                        ));
+                    }
+                }
+                persisted_cov_reading = Some(reading);
+            }
         }
-        commit_state.last_cov_reading = Some(reading);
-        persisted_cov_reading = Some(reading);
+        WatchPassKind::StaticVerify | WatchPassKind::DstSweep | WatchPassKind::DstMutantsProbe => {}
     }
 
     if pass == WatchPassKind::DstSweep && outcome.is_failure() {
         let failures = parse_dst_failure_records(stdout, stderr);
-        if !failures.is_empty()
-            && let Ok(tag) = RequirementTag::parse(dst_failure_tag)
-        {
+        if let (false, Ok(tag)) = (failures.is_empty(), RequirementTag::parse(dst_failure_tag)) {
             let signals = failures
                 .into_iter()
                 .map(|failure| PlannedPassSignal {
@@ -3250,11 +3280,6 @@ fn finalize_executed_pass(
             commit_state,
         );
         persisted_window = artifacts.persisted_window;
-        out.coverage_plateaus_detected =
-            out.coverage_plateaus_detected.saturating_add(u32::from(artifacts.plateau_detected));
-        out.surviving_mutants_detected = out
-            .surviving_mutants_detected
-            .saturating_add(u32::from(artifacts.surviving_mutant_detected));
         let mut last_emitted_id = None;
         for (sig_idx, sig) in artifacts.signals.into_iter().enumerate() {
             let window_for_sig = if sig_idx == 0 { persisted_window } else { None };
@@ -3276,14 +3301,22 @@ fn finalize_executed_pass(
             *prior_pass_event = Some(id);
             commit_state.last_event_id = Some(id);
             last_emitted_id = Some(id);
+            if let Some(window) = window_for_sig {
+                commit_state.next_seed = window.next_seed();
+                commit_state.completed_windows = commit_state.completed_windows.saturating_add(1);
+                out.seed_windows_executed = out.seed_windows_executed.saturating_add(1);
+            }
+            if let Some(reading) = cov_for_sig {
+                commit_state.last_cov_reading = Some(reading);
+            }
         }
+        out.coverage_plateaus_detected =
+            out.coverage_plateaus_detected.saturating_add(u32::from(artifacts.plateau_detected));
+        out.surviving_mutants_detected = out
+            .surviving_mutants_detected
+            .saturating_add(u32::from(artifacts.surviving_mutant_detected));
         if pass == WatchPassKind::StaticVerify {
             commit_state.static_verified = true;
-        }
-        if let Some(window) = persisted_window {
-            commit_state.next_seed = window.next_seed();
-            commit_state.completed_windows = commit_state.completed_windows.saturating_add(1);
-            out.seed_windows_executed = out.seed_windows_executed.saturating_add(1);
         }
         last_emitted_id
     } else {

@@ -968,41 +968,6 @@ tasks:
     0 missed across workspace and xtask) plus independent symbiote fixed and seed-0
     property 4-axis coverage (0R/0F/0L/0B across all 25 apps/symbiote/src files),
     and cargo xtask deny PASS.'
-- id: T-BUG-ARTIFACT-LIMIT-AFTER-FAILED-SYNC
-  title: Fix the artifact store going past its limits after a failed directory sync
-  description: 'Maturity: publishable. put_artifact_dyn (crates/symbiote-runtime/src/file_store/artifact.rs)
-    adds a new blob to stored_artifacts and stored_total_bytes only after publish_temp_artifact_with
-    returns Ok. That function renames the blob into place and then syncs the directory.
-    If the sync fails, the blob is on disk but not counted. The retry takes the path
-    for an existing blob, which syncs and returns Ok without counting. Each blob with
-    one failed sync so lets the store go one file and its bytes past max_artifacts
-    and max_total_bytes, until the store is opened again and scans the directory.
-    Expected-fail tests: a_failed_directory_sync_does_not_let_the_store_pass_its_file_limit
-    and a_failed_directory_sync_does_not_let_the_store_pass_its_byte_limit in crates/symbiote-runtime/tests/unit/file_store/artifact.rs.
-    Suggested fix: change both counters as soon as the rename succeeds, before the
-    result of the directory sync is looked at, and leave synced_digests as it is so
-    that the retry still syncs. Tried as a throwaway change: both tests then go red
-    as expected and the other 21 artifact store tests pass. Accept: remove should_panic
-    from both tests; after any mix of puts and failed syncs the counters equal those
-    of a newly opened store; fixed and property coverage stay at 100 percent each.'
-  status: completed
-  assignee: https://github.com/dkubb
-  git_branch: dkubb/fix/artifact-limit-after-failed-sync
-  git_base_revision: 131afe3b4c7521fa89c1e68498e5536e0fc5f385
-  git_head_revision: 5a196bdf2bac926b97e3a66da842e257ed733fe7
-  evidence: 'Replaced Result<(), ArtifactStoreError> in FileArtifactStore::publish_temp_artifact_with
-    with #[must_use] closed TempArtifactPublishOutcome (NotPublished|PublishedUnsynced|PublishedSynced)
-    and Verus-verified settle_artifact_publish_accounting (symbiote-runtime Verus
-    floor raised 240 -> 643, 0 errors/escapes/auto-triggers) so post-rename file/byte
-    counters always advance while leaving synced_digests untouched for retry sync.
-    Removed #[should_panic] from both expected-fail tests, added mixed-put/failed-sync
-    property parity against freshly reopened store, removed artifact_damage.rs reopen
-    workaround, and updated @RT-32 and docs/verification.md. Verified fmt-check, clippy
-    (3 modes + sim + xtask), nextest (1,537/1,537 runtime+sim, 19/19 verus_runner),
-    100.00% independent 4-axis fixed & seed-0 property coverage across all 36 symbiote-runtime
-    files, 0 missed mutants, docs, doc-build, verify, deny, commit-msg, and independent
-    backtested sibling sweep (0 siblings in file_store/; logged follow-up candidates
-    for babl_signal.rs and watch.rs).'
 - id: T-BUG-BUDGET-STATUS-AND-FLOOD
   title: Fix mid-flight budget stranding, capacity-blind status, missing context status,
     and flood Idle

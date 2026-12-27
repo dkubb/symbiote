@@ -1481,3 +1481,90 @@ mod execute_babl_f_propose_with_store {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod append_line_durably {
+    use core::cell::Cell;
+    use std::io;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use super::*;
+    use symbiote_babl_runner::RunnerError;
+
+    #[test]
+    fn appends_rolls_back_on_failed_sync_and_fails_closed_on_rollback_error() {
+        let checked = (|| -> Option<()> {
+            let dir = fresh_temp_dir("symbiote-unit-babl-f-append-durably");
+
+            assert!(matches!(
+                symbiote_babl_runner::babl_f::append_line_durably(Path::new(""), "{}"),
+                Err(RunnerError::Io { operation: "open babl-f signal log for append", .. })
+            ));
+            assert!(matches!(
+                symbiote_babl_runner::babl_f::append_line_durably(&dir, "{}"),
+                Err(RunnerError::Io { operation: "open babl-f signal log for append", .. })
+            ));
+
+            let blocker = dir.join("blocker");
+            fs::write(&blocker, b"x").ok()?;
+            assert!(matches!(
+                symbiote_babl_runner::babl_f::append_line_durably(
+                    &blocker.join("child.jsonl"),
+                    "{}"
+                ),
+                Err(RunnerError::Io { operation: "create babl-f signal log parent directory", .. })
+            ));
+
+            let nested = dir.join("sub").join("signals.jsonl");
+            symbiote_babl_runner::babl_f::append_line_durably(&nested, "{\"seq\":1}").ok()?;
+            let baseline = fs::read(&nested).ok()?;
+            assert_eq!(baseline, b"{\"seq\":1}\n");
+
+            let calls = Rc::new(Cell::new(0usize));
+            let calls_ref = Rc::clone(&calls);
+            let rolled_back = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(move |_| {
+                    let n = calls_ref.get();
+                    calls_ref.set(n + 1);
+                    if n == 0 { Err(io::Error::other("append sync fail")) } else { Ok(()) }
+                }),
+                || symbiote_babl_runner::babl_f::append_line_durably(&nested, "{\"seq\":2}"),
+            );
+            assert!(matches!(
+                rolled_back,
+                Err(RunnerError::Io { operation: "sync babl-f signal log", ref detail })
+                    if detail.contains("append sync fail")
+            ));
+            assert_eq!(calls.get(), 2);
+            assert_eq!(fs::read(&nested).ok()?, baseline);
+
+            let rollback_fail = symbiote_runtime::sync_probe::with_sync(
+                Rc::new(|_| Err(io::Error::other("persistent sync fail"))),
+                || symbiote_babl_runner::babl_f::append_line_durably(&nested, "{\"seq\":2}"),
+            );
+            assert!(matches!(
+                rollback_fail,
+                Err(RunnerError::Io { operation: "rollback babl-f signal log", ref detail })
+                    if detail.contains("persistent sync fail")
+                        && detail.contains("rollback to 10 bytes failed")
+            ));
+            assert_eq!(fs::read(&nested).ok()?, baseline);
+
+            let lf =
+                fs::OpenOptions::new().create(true).read(true).append(true).open(&nested).ok()?;
+            let held = symbiote_babl_runner::lock_exclusive_file(lf, "hold babl_f lock").ok()?;
+            assert!(matches!(
+                symbiote_babl_runner::babl_f::append_line_durably(&nested, "{\"seq\":2}"),
+                Err(RunnerError::Io { operation: "lock babl-f signal log for append", .. })
+            ));
+            drop(held);
+
+            symbiote_babl_runner::babl_f::append_line_durably(&nested, "{\"seq\":2}").ok()?;
+            assert_eq!(fs::read(&nested).ok()?, b"{\"seq\":1}\n{\"seq\":2}\n");
+
+            drop(fs::remove_dir_all(&dir));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

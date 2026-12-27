@@ -21,7 +21,7 @@ use symbiote_babl::{
     plan_promotions,
 };
 use symbiote_event_log::{EventCapacity, EventId};
-use symbiote_runtime::sync_probe::write_and_sync_file;
+use symbiote_runtime::sync_probe::sync_data;
 use symbiote_runtime::{
     ClockPort, FALLBACK_COMMIT_OID_HEX, MAX_BABL_SIGNAL_LINE_BYTES, SignalLogStore, TempIdPort,
     decode_babl_signal_record, encode_babl_signal_record,
@@ -32,7 +32,10 @@ use crate::backtest::{
 };
 use crate::error::RunnerError;
 use crate::review::{PreferencesPath, SignalLogPath};
-use crate::types::{OutputFormat, lock_exclusive_file};
+use crate::types::{
+    LockedAppendOps, LockedAppendResult, OutputFormat, append_locked_file, lock_exclusive_file,
+    write_locked_bytes,
+};
 #[cfg(verus_keep_ghost)]
 use crate::watch::WATCH_PRODUCER_ID;
 use crate::watch::{
@@ -648,12 +651,13 @@ fn load_optional_preferences(
     parse_babl_f_preferences_markdown(&raw)
 }
 
-/// Durably append one single-writer-locked JSONL line with `sync_data`.
+/// Durably append one single-writer-locked JSONL line with `sync_data` and
+/// automatic truncation rollback on write or sync failure.
 ///
 /// # Errors
 ///
 /// Returns [`RunnerError::Io`] if directory creation, file open, exclusive
-/// locking, or write/sync fails.
+/// locking, pre-append length inspection, write/sync, or rollback fails.
 pub fn append_line_durably(path: &Path, line: &str) -> Result<(), RunnerError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|err| RunnerError::Io {
@@ -668,9 +672,17 @@ pub fn append_line_durably(path: &Path, line: &str) -> Result<(), RunnerError> {
     let mut buf = String::with_capacity(line.len() + 1);
     buf.push_str(line);
     buf.push('\n');
-    write_and_sync_file(lock.file_mut(), buf.as_bytes()).map(|_| ()).map_err(|err| {
-        RunnerError::Io { operation: "append and sync babl-f signal log", detail: err.to_string() }
-    })
+    append_locked_file(
+        lock.file_mut(),
+        LockedAppendOps {
+            inspect: "inspect babl-f signal log length",
+            sync: "sync babl-f signal log",
+            rollback: "rollback babl-f signal log",
+        },
+        &mut |f| write_locked_bytes(f, buf.as_bytes(), "append babl-f signal log"),
+        &mut sync_data,
+    )
+    .and_then(LockedAppendResult::into_result)
 }
 
 /// Allocate the next monotonic [`EventId`] for `producer` from `heads`.
