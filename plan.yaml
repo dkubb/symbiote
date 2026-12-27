@@ -75,9 +75,27 @@ tasks:
   - T-ADD-DST-APP-CRASH-VARIETY
 - id: T-ADD-DST-HUNT-COMPARISON-GAPS
   title: Close the gaps that a review found in the comparison with the old hunt branch
-  description: 'Maturity: publishable. A review of T-ADD-DST-HUNT-BRANCH-TRACKS after its completion found that its evidence claims more than main covers. This task replaces those claims. Reference only: local branch dkubb/add/dst-hunt-claude at 49154cf93. Not covered, or only in part: (1) crates/symbiote-sim/src/power_loss/campaign.rs keeps one durable history over many faults and power losses and compares its end with a run without faults; the seed window, receipts and canary on main are no replacement; (2) tests/integration/app_power/chaos.rs combines failures of providers, expansions, repeated crashes, reconcile and power loss on one disk, while app_power_loss on main loses power once per run without other faults; (3) cancel_contract.rs holds the end of a cancelled job back, checks the exact overdue boundary and that the job stays owned, while ordered_reports sends the end at once; (4) ordered_reports/mixed.rs changes between numbered and plain reports inside one job, while noisy_reports chooses one mode per session; (5) real_process_chaos.rs draws real processes per seed, while main runs fixed helpers outside the seed window. For each one: add a track or widen the one on main in its own atomic commit with an independent oracle and planted defects, or record with a planted defect why it is not needed. Do it after T-ADD-DST-APP-CRASH-VARIETY, because (2) builds on its session driver. Report defects as separate repro and task commits. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
-  assignee: https://github.com/dkubb
+  description: 'Maturity: publishable. A review of T-ADD-DST-HUNT-BRANCH-TRACKS after
+    its completion found that its evidence claims more than main covers. This task
+    replaces those claims. Reference only: local branch dkubb/add/dst-hunt-claude
+    at 49154cf93. Not covered, or only in part: (1) crates/symbiote-sim/src/power_loss/campaign.rs
+    keeps one durable history over many faults and power losses and compares its end
+    with a run without faults; the seed window, receipts and canary on main are no
+    replacement; (2) tests/integration/app_power/chaos.rs combines failures of providers,
+    expansions, repeated crashes, reconcile and power loss on one disk, while app_power_loss
+    on main loses power once per run without other faults; (3) cancel_contract.rs
+    holds the end of a cancelled job back, checks the exact overdue boundary and that
+    the job stays owned, while ordered_reports sends the end at once; (4) ordered_reports/mixed.rs
+    changes between numbered and plain reports inside one job, while noisy_reports
+    chooses one mode per session; (5) real_process_chaos.rs draws real processes per
+    seed, while main runs fixed helpers outside the seed window. For each one: add
+    a track or widen the one on main in its own atomic commit with an independent
+    oracle and planted defects, or record with a planted defect why it is not needed.
+    Do it after T-ADD-DST-APP-CRASH-VARIETY, because (2) builds on its session driver.
+    Report defects as separate repro and task commits. Pass cargo xtask ci, cargo
+    xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: active
+  assignee: claude-code://primary/1
   depends_on:
   - T-ADD-DST-APP-CRASH-VARIETY
 - id: T-BUG-LOGS-ACCEPT-CHANGED-TEXT
