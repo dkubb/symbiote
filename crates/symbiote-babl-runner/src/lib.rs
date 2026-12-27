@@ -37,13 +37,14 @@ pub use crate::backtest::{
     BablFBacktestOptions, BablFBacktestOutput, BacktestEvaluation, BurndownReport,
     ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_REPO,
     DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchCommitAction, DraftBranchName,
-    DraftBranchRefAvailability, RatifiedCandidateCheck, candidate_short_digest_hex,
-    classify_detector_outcome, classify_detector_run, classify_draft_branch_ref_check,
-    decide_backtest_evaluation, decide_draft_branch_commit, derive_burndown_task_id,
+    DraftBranchRefAvailability, RatifiedCandidateCheck, ast_grep_rule_yaml_has_fix,
+    autofix_tool_fits_detector, candidate_short_digest_hex, classify_detector_outcome,
+    classify_detector_run, classify_draft_branch_ref_check, decide_backtest_evaluation,
+    decide_draft_branch_commit, default_autofix_tool_for, derive_burndown_task_id,
     derive_default_rule_id_with_content, derive_default_rule_id_with_prefix,
     execute_babl_f_backtest_with_ports, parse_autofix_tool_kind_arg, parse_burndown_mode_arg,
-    parse_candidate_detector_kind_arg, read_candidate_rule_file_bytes,
-    verify_ratified_rule_candidate,
+    parse_candidate_detector_kind_arg, read_candidate_rule_file_bytes, resolve_autofix_tool,
+    resolve_draft_autofix_tool, verify_ratified_rule_candidate,
 };
 pub use crate::error::RunnerError;
 pub use crate::review::{

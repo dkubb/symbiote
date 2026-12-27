@@ -9,7 +9,7 @@
 //! unconditionally, durably appends a `FormatVersion::V1`
 //! `ToolCandidateBacktested` signal to `--signal-log`, and optionally runs
 //! Verus-gated sandboxed burn-down (`QueuePlanTask` via `dag-chart` or
-//! `DraftBranch` via `cargo clippy --fix` / `ast-grep --rewrite`) strictly for
+//! `DraftBranch` via `cargo clippy --fix` / `ast-grep scan --update-all`) strictly for
 //! already-ratified rules without ever mutating `main`.
 
 use core::num::NonZeroU32;
@@ -475,6 +475,156 @@ verin::verus! {
             spec_decide_draft_branch_commit(false) == DraftBranchCommitAction::SkipNoChanges,
     {
     }
+
+    /// Spec default [`AutofixToolKind`] paired with a [`CandidateDetectorKind`].
+    ///
+    /// Only [`CandidateDetectorKind::ClippyConfig`] (`ClippyFix`) and
+    /// [`CandidateDetectorKind::AstGrepRule`] (`AstGrepRewrite`) have an
+    /// automated rewrite tool; [`CandidateDetectorKind::XtaskVerifyCheck`] and
+    /// [`CandidateDetectorKind::GeneratorImprovement`] have none.
+    pub open spec fn spec_default_autofix_tool_for(
+        kind: CandidateDetectorKind,
+    ) -> Option<AutofixToolKind> {
+        match kind {
+            CandidateDetectorKind::ClippyConfig => Some(AutofixToolKind::ClippyFix),
+            CandidateDetectorKind::AstGrepRule => Some(AutofixToolKind::AstGrepRewrite),
+            CandidateDetectorKind::XtaskVerifyCheck
+            | CandidateDetectorKind::GeneratorImprovement => None,
+        }
+    }
+
+    /// Spec compatibility predicate over `(CandidateDetectorKind, AutofixToolKind)` pairs.
+    ///
+    /// Permits strictly `(ClippyConfig, ClippyFix)` and `(AstGrepRule, AstGrepRewrite)`.
+    pub open spec fn spec_autofix_tool_fits_detector(
+        kind: CandidateDetectorKind,
+        tool: AutofixToolKind,
+    ) -> bool {
+        matches!(
+            (kind, tool),
+            (CandidateDetectorKind::ClippyConfig, AutofixToolKind::ClippyFix)
+                | (CandidateDetectorKind::AstGrepRule, AutofixToolKind::AstGrepRewrite)
+        )
+    }
+
+    /// Spec resolution of the [`AutofixToolKind`] for a draft burn-down given `kind`
+    /// and optional explicit `requested` tool override.
+    pub open spec fn spec_resolve_autofix_tool(
+        kind: CandidateDetectorKind,
+        requested: Option<AutofixToolKind>,
+    ) -> Option<AutofixToolKind> {
+        match requested {
+            None => spec_default_autofix_tool_for(kind),
+            Some(tool) => {
+                if spec_autofix_tool_fits_detector(kind, tool) {
+                    Some(tool)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Return the default [`AutofixToolKind`] paired with `kind`, or `None` when
+    /// `kind` has no fitting automated rewrite tool.
+    #[must_use]
+    pub const fn default_autofix_tool_for(
+        kind: CandidateDetectorKind,
+    ) -> (out: Option<AutofixToolKind>)
+        ensures
+            out == spec_default_autofix_tool_for(kind),
+            (kind == CandidateDetectorKind::ClippyConfig)
+                <==> (out == Some(AutofixToolKind::ClippyFix)),
+            (kind == CandidateDetectorKind::AstGrepRule)
+                <==> (out == Some(AutofixToolKind::AstGrepRewrite)),
+            (kind == CandidateDetectorKind::XtaskVerifyCheck
+                || kind == CandidateDetectorKind::GeneratorImprovement)
+                <==> (out is None),
+    {
+        match kind {
+            CandidateDetectorKind::ClippyConfig => Some(AutofixToolKind::ClippyFix),
+            CandidateDetectorKind::AstGrepRule => Some(AutofixToolKind::AstGrepRewrite),
+            CandidateDetectorKind::XtaskVerifyCheck
+            | CandidateDetectorKind::GeneratorImprovement => None,
+        }
+    }
+
+    /// Return `true` iff `tool` is a valid autofix mechanism for `kind`.
+    #[must_use]
+    pub const fn autofix_tool_fits_detector(
+        kind: CandidateDetectorKind,
+        tool: AutofixToolKind,
+    ) -> (out: bool)
+        ensures
+            out == spec_autofix_tool_fits_detector(kind, tool),
+            out <==> (spec_default_autofix_tool_for(kind) == Some(tool)),
+    {
+        matches!(
+            (kind, tool),
+            (CandidateDetectorKind::ClippyConfig, AutofixToolKind::ClippyFix)
+                | (CandidateDetectorKind::AstGrepRule, AutofixToolKind::AstGrepRewrite)
+        )
+    }
+
+    /// Resolve the fitting [`AutofixToolKind`] for `kind` and optional `requested` override,
+    /// returning `None` fail-closed when `kind` has no fitting autofix or `requested`
+    /// does not match `kind`.
+    #[must_use]
+    pub const fn resolve_autofix_tool(
+        kind: CandidateDetectorKind,
+        requested: Option<AutofixToolKind>,
+    ) -> (out: Option<AutofixToolKind>)
+        ensures
+            out == spec_resolve_autofix_tool(kind, requested),
+            out matches Some(tool) ==> spec_autofix_tool_fits_detector(kind, tool),
+            (kind == CandidateDetectorKind::XtaskVerifyCheck
+                || kind == CandidateDetectorKind::GeneratorImprovement)
+                ==> (out is None),
+            requested matches Some(tool) ==> (
+                if spec_autofix_tool_fits_detector(kind, tool) {
+                    out == Some(tool)
+                } else {
+                    out is None
+                }
+            ),
+            (requested is None) ==> (out == spec_default_autofix_tool_for(kind)),
+    {
+        match requested {
+            None => default_autofix_tool_for(kind),
+            Some(tool) => {
+                if autofix_tool_fits_detector(kind, tool) {
+                    Some(tool)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Formal proof that `XtaskVerifyCheck` and `GeneratorImprovement` detectors never
+    /// resolve to any [`AutofixToolKind`], even when an explicit `--autofix-tool` is supplied.
+    pub(crate) proof fn lemma_non_autofixable_detectors_never_resolve_autofix(
+        kind: CandidateDetectorKind,
+        requested: Option<AutofixToolKind>,
+    )
+        requires
+            kind == CandidateDetectorKind::XtaskVerifyCheck
+                || kind == CandidateDetectorKind::GeneratorImprovement,
+        ensures
+            spec_resolve_autofix_tool(kind, requested) is None,
+    {
+    }
+
+    /// Formal proof that any resolved [`AutofixToolKind`] fits its [`CandidateDetectorKind`].
+    pub(crate) proof fn lemma_resolved_autofix_tool_always_fits_detector(
+        kind: CandidateDetectorKind,
+        requested: Option<AutofixToolKind>,
+    )
+        ensures
+            spec_resolve_autofix_tool(kind, requested) matches Some(tool)
+                ==> spec_autofix_tool_fits_detector(kind, tool),
+    {
+    }
 }
 
 /// Closed four-state classification comparing a ratified [`RuleId`] in the signal
@@ -822,15 +972,91 @@ pub fn clamp_finding_count(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// Return the default [`AutofixToolKind`] paired with `kind`.
-#[must_use]
-pub fn default_autofix_tool_for(kind: CandidateDetectorKind) -> AutofixToolKind {
-    match kind {
-        CandidateDetectorKind::AstGrepRule => AutofixToolKind::AstGrepRewrite,
-        CandidateDetectorKind::ClippyConfig
-        | CandidateDetectorKind::XtaskVerifyCheck
-        | CandidateDetectorKind::GeneratorImprovement => AutofixToolKind::ClippyFix,
+fn yaml_value_is_ast_grep_fix(val: &yaml_rust2::Yaml) -> bool {
+    match val {
+        yaml_rust2::Yaml::String(_) => true,
+        yaml_rust2::Yaml::Hash(fix_map) => matches!(
+            fix_map.get(&yaml_rust2::Yaml::String("template".to_owned())),
+            Some(yaml_rust2::Yaml::String(_))
+        ),
+        _ => false,
     }
+}
+
+/// Return `true` iff `rule_file_bytes` is valid UTF-8 YAML containing at least
+/// one rule mapping document and every document defines an `ast-grep` `fix`
+/// rewrite (a template string or a mapping with a string `template`).
+#[must_use]
+pub fn ast_grep_rule_yaml_has_fix(rule_file_bytes: &[u8]) -> bool {
+    let Ok(text) = core::str::from_utf8(rule_file_bytes) else {
+        return false;
+    };
+    let Ok(docs) = yaml_rust2::YamlLoader::load_from_str(text) else {
+        return false;
+    };
+    !docs.is_empty()
+        && docs.iter().all(|doc| {
+            doc.as_hash().is_some_and(|map| {
+                map.get(&yaml_rust2::Yaml::String("fix".to_owned()))
+                    .is_some_and(yaml_value_is_ast_grep_fix)
+            })
+        })
+}
+
+/// Validate and resolve the fitting [`AutofixToolKind`] for `DraftBranch` burn-down,
+/// failing closed when `detector_kind` has no fitting autofix, `requested` does not fit
+/// `detector_kind`, or an `AstGrepRule` candidate is not a YAML rule file defining a
+/// `fix` rewrite.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when no fitting autofix exists for the candidate.
+pub fn resolve_draft_autofix_tool(
+    detector_kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+    requested: Option<AutofixToolKind>,
+    rule_file_bytes: Option<&[u8]>,
+) -> Result<AutofixToolKind, RunnerError> {
+    let tool = resolve_autofix_tool(detector_kind, requested).ok_or_else(|| match requested {
+        Some(req) => backtest_err(
+            "autofix_tool",
+            format!(
+                "sandboxed draft burn-down refused: autofix tool `{}` does not fit `{}` detector",
+                req.as_str(),
+                detector_kind.as_str(),
+            ),
+        ),
+        None => backtest_err(
+            "autofix_tool",
+            format!(
+                "sandboxed draft burn-down refused: `{}` detector has no fitting autofix tool",
+                detector_kind.as_str(),
+            ),
+        ),
+    })?;
+
+    if tool == AutofixToolKind::AstGrepRewrite {
+        if !is_yaml_rule_path(candidate.as_str()) {
+            return Err(backtest_err(
+                "autofix_tool",
+                format!(
+                    "sandboxed draft burn-down refused: inline ast-grep pattern `{}` has no rewrite; supply a YAML rule file with a `fix` rewrite",
+                    candidate.as_str(),
+                ),
+            ));
+        }
+        if rule_file_bytes.is_none_or(|bytes| !ast_grep_rule_yaml_has_fix(bytes)) {
+            return Err(backtest_err(
+                "autofix_tool",
+                format!(
+                    "sandboxed draft burn-down refused: ast-grep rule file `{}` does not define a `fix` rewrite",
+                    candidate.as_str(),
+                ),
+            ));
+        }
+    }
+
+    Ok(tool)
 }
 
 const CANDIDATE_DIGEST_DOMAIN: &[u8] = b"symbiote-backtest-candidate-v1\0";
@@ -1563,6 +1789,13 @@ pub fn detector_command_spec(
 }
 
 /// Build the bounded [`CommandSpec`] for running sandboxed autofix `tool` in `worktree_dir`.
+///
+/// For [`AutofixToolKind::ClippyFix`], suppresses all other lints (`-A warnings`) and
+/// enables only `candidate` (`--force-warn <lint>`) so unrelated default-on or workspace
+/// lints are never rewritten under the ratified rule's draft commit.
+///
+/// For [`AutofixToolKind::AstGrepRewrite`], runs `ast-grep scan --rule <spec> --update-all .`
+/// against a pre-validated YAML rule file defining a `fix` rewrite.
 #[must_use]
 pub fn autofix_command_spec(
     tool: AutofixToolKind,
@@ -1582,37 +1815,22 @@ pub fn autofix_command_spec(
                 "--workspace".to_owned(),
                 "--all-targets".to_owned(),
                 "--".to_owned(),
-                "-W".to_owned(),
+                "-A".to_owned(),
+                "warnings".to_owned(),
+                "--force-warn".to_owned(),
                 spec.to_owned(),
             ]),
         ),
-        AutofixToolKind::AstGrepRewrite => {
-            if is_yaml_rule_path(spec) {
-                (
-                    programs.ast_grep.clone(),
-                    CommandArgs::from_array([
-                        "scan".to_owned(),
-                        "--rule".to_owned(),
-                        spec.to_owned(),
-                        "--update-all".to_owned(),
-                        ".".to_owned(),
-                    ]),
-                )
-            } else {
-                (
-                    programs.ast_grep.clone(),
-                    CommandArgs::from_array([
-                        "run".to_owned(),
-                        "--pattern".to_owned(),
-                        spec.to_owned(),
-                        "--lang".to_owned(),
-                        "rust".to_owned(),
-                        "--update-all".to_owned(),
-                        ".".to_owned(),
-                    ]),
-                )
-            }
-        }
+        AutofixToolKind::AstGrepRewrite => (
+            programs.ast_grep.clone(),
+            CommandArgs::from_array([
+                "scan".to_owned(),
+                "--rule".to_owned(),
+                spec.to_owned(),
+                "--update-all".to_owned(),
+                ".".to_owned(),
+            ]),
+        ),
     };
     CommandSpec { program, args, stdin: CommandStdin::empty(), working_dir: Some(worktree_dir) }
 }
@@ -2156,6 +2374,38 @@ fn verify_draft_branch_available(
     }
 }
 
+fn commit_and_create_draft_branch(
+    runner: &mut dyn ProcessRunner,
+    draft_repo: &WatchRepoPath,
+    rule_id: &RuleId,
+    branch_name: &str,
+    timeout_secs: CliTimeoutSecs,
+) -> Result<String, RunnerError> {
+    drop(run_git_command_with_program(
+        runner,
+        "git",
+        draft_repo,
+        vec!["add".to_owned(), "-A".to_owned()],
+        timeout_secs,
+    )?);
+    let commit_msg = format!("Refactor apply ratified {} autofix burn-down", rule_id.as_str());
+    drop(run_git_command_with_program(
+        runner,
+        "git",
+        draft_repo,
+        vec!["commit".to_owned(), "-m".to_owned(), commit_msg],
+        timeout_secs,
+    )?);
+    drop(run_git_command_with_program(
+        runner,
+        "git",
+        draft_repo,
+        vec!["branch".to_owned(), branch_name.to_owned(), "HEAD".to_owned()],
+        timeout_secs,
+    )?);
+    Ok(branch_name.to_owned())
+}
+
 /// Execute sandboxed draft-branch autofix burn-down in an isolated detached worktree.
 ///
 /// Fails closed before starting autofix if `branch_name` is protected/invalid or already
@@ -2190,7 +2440,14 @@ pub fn execute_draft_branch_burndown(
             format!("draft branch `{branch_name}` is protected or invalid"),
         ));
     }
-    let tool = opts.autofix_tool.unwrap_or_else(|| default_autofix_tool_for(opts.detector_kind));
+    let rule_file_bytes =
+        read_candidate_rule_file_bytes(&opts.repo_path, opts.detector_kind, &opts.candidate)?;
+    let tool = resolve_draft_autofix_tool(
+        opts.detector_kind,
+        &opts.candidate,
+        opts.autofix_tool,
+        rule_file_bytes.as_deref(),
+    )?;
     let short_oid = &opts.fix_commit.as_str()[..12];
     let suffix = format!("draft-{short_oid}-{}-{}", temp_id.owner_id().get(), temp_id.next_seq());
     let wt_path = scratch_dir.join(format!("{BACKTEST_WORKTREE_PREFIX}{suffix}"));
@@ -2242,32 +2499,13 @@ pub fn execute_draft_branch_burndown(
         let changed_files = parse_porcelain_changed_files(&porcelain);
         let draft_branch = match decide_draft_branch_commit(!changed_files.is_empty()) {
             DraftBranchCommitAction::SkipNoChanges => None,
-            DraftBranchCommitAction::CommitAndCreateBranch => {
-                drop(run_git_command_with_program(
-                    runner,
-                    "git",
-                    &draft_repo,
-                    vec!["add".to_owned(), "-A".to_owned()],
-                    opts.timeout_secs,
-                )?);
-                let commit_msg =
-                    format!("Refactor apply ratified {} autofix burn-down", rule_id.as_str());
-                drop(run_git_command_with_program(
-                    runner,
-                    "git",
-                    &draft_repo,
-                    vec!["commit".to_owned(), "-m".to_owned(), commit_msg],
-                    opts.timeout_secs,
-                )?);
-                drop(run_git_command_with_program(
-                    runner,
-                    "git",
-                    &draft_repo,
-                    vec!["branch".to_owned(), branch_name.to_owned(), "HEAD".to_owned()],
-                    opts.timeout_secs,
-                )?);
-                Some(branch_name.to_owned())
-            }
+            DraftBranchCommitAction::CommitAndCreateBranch => Some(commit_and_create_draft_branch(
+                runner,
+                &draft_repo,
+                rule_id,
+                branch_name,
+                opts.timeout_secs,
+            )?),
         };
         Ok((draft_branch, changed_files))
     });
@@ -2523,7 +2761,7 @@ fn resolve_burndown_plan<'a>(
             Ok(VerifiedBurndownPlan::QueuePlanTask { plan_file, candidate_check })
         }
         (BurndownMode::DraftBranch, BurndownGateStatus::Permitted, Some(branch)) => {
-            check_ratified_candidate_for_burndown(
+            let candidate_check = check_ratified_candidate_for_burndown(
                 log,
                 rule_prefix,
                 rule_id,
@@ -2531,8 +2769,14 @@ fn resolve_burndown_plan<'a>(
                 opts.detector_kind,
                 &opts.candidate,
                 rule_file_bytes,
-            )
-            .map(|candidate_check| VerifiedBurndownPlan::DraftBranch { branch, candidate_check })
+            )?;
+            let _tool = resolve_draft_autofix_tool(
+                opts.detector_kind,
+                &opts.candidate,
+                opts.autofix_tool,
+                rule_file_bytes,
+            )?;
+            Ok(VerifiedBurndownPlan::DraftBranch { branch, candidate_check })
         }
         (_, BurndownGateStatus::UnratifiedRule, _)
             if rule_id == derived_rule_id

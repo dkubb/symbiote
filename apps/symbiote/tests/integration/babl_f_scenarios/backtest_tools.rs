@@ -15,10 +15,10 @@ use symbiote_adapter_cli::{
     ProcessFailure, ProcessOutput, ProcessRunner,
 };
 use symbiote_babl::{
-    AffectedCrates, BacktestVerdict, BurndownMode, CandidateDetectorKind, CandidateSpec,
-    CausalParents, ClaimStatus, FormatVersion, GitOid, HumanRulingPayload, HumanVerdict,
-    LinkedTags, PreventionLayer, ProposalPayload, RationaleText, RuleId, SignalBody, SignalEvent,
-    SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
+    AffectedCrates, AutofixToolKind, BacktestVerdict, BurndownMode, CandidateDetectorKind,
+    CandidateSpec, CausalParents, ClaimStatus, FormatVersion, GitOid, HumanRulingPayload,
+    HumanVerdict, LinkedTags, PreventionLayer, ProposalPayload, RationaleText, RuleId, SignalBody,
+    SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_babl_runner::backtest::{
     BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName, derive_burndown_task_id,
@@ -136,6 +136,15 @@ rule:
   pattern: $X.unwrap()
 ";
 
+const RULE_WITH_FIX: &str = "\
+id: unwrap
+language: rust
+severity: error
+rule:
+  pattern: $X.unwrap()
+fix: $X.unwrap_or_default()
+";
+
 /// A repository, and tools that end as the real ones do.
 ///
 /// `git` keeps the branches and worktrees. `ast-grep` is version 0.45.3: `run` has no `--error` and
@@ -152,6 +161,8 @@ struct Workshop {
     plan_tasks: Vec<(String, String, String, String)>,
     /// Whether an autofix changed something.
     has_changes: bool,
+    /// Recorded autofix command specifications executed inside worktrees.
+    autofix_specs: Vec<CommandSpec>,
     /// How the detector or the autofix ends in place of its real end, for the next runs.
     ends: VecDeque<ProcessExit>,
 }
@@ -165,6 +176,7 @@ impl Workshop {
             tasks: Vec::new(),
             plan_tasks: Vec::new(),
             has_changes: false,
+            autofix_specs: Vec::new(),
             ends: VecDeque::new(),
         }
     }
@@ -352,11 +364,22 @@ impl ProcessRunner for Workshop {
         };
         let words: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
         let is_autofix = words.iter().any(|word| ["--fix", "--update-all"].contains(word));
+        if is_autofix {
+            self.autofix_specs.push(spec.clone());
+        }
         if let Some(exit) = self.ends.pop_front() {
             return Ok(Some(ProcessOutput::new(exit, "", "error: made to fail")));
         }
         let told = match (spec.program.as_str(), words.as_slice()) {
             ("ast-grep", _) if !is_autofix => Self::ast_grep(&words, &dir, commit),
+            ("ast-grep", ["scan", "--rule", rule, "--update-all", "."]) => {
+                if fs::read_to_string(dir.join(rule)).is_ok() {
+                    Self::end(0, "Applied 1 changes\n")
+                } else {
+                    Self::end(6, "Error: Cannot read rule")
+                }
+            }
+            ("ast-grep", _) => Self::end(2, "error: unexpected autofix argument"),
             ("cargo", ["test", ..]) if !is_autofix => Self::end(
                 0,
                 "running 1 test\ntest some_test ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
@@ -663,9 +686,10 @@ fn different_patterns_have_different_rules() {
     assert_ne!(none, any, "an accepted rule permits another pattern");
 }
 
-/// Known flaw: `T-BUG-BACKTEST-DRAFT-FIXES-OTHER-THINGS`. Remove `should_panic` with the fix.
+/// `@BABL-22`: Detectors without a fitting autofix (`GeneratorImprovement` and
+/// `XtaskVerifyCheck`) are refused in `DraftBranch` mode before any worktree,
+/// branch, or signal-log mutation occurs.
 #[test]
-#[should_panic(expected = "a draft for a test changes code with clippy")]
 fn draft_without_an_autofix_of_its_own_is_refused() {
     for kind in
         [CandidateDetectorKind::GeneratorImprovement, CandidateDetectorKind::XtaskVerifyCheck]
@@ -676,10 +700,143 @@ fn draft_without_an_autofix_of_its_own_is_refused() {
         opts.detector_kind = kind;
         opts.burndown_mode = BurndownMode::DraftBranch;
         opts.draft_branch = DraftBranchName::try_new("draft/unwrap".to_owned()).ok();
+        let initial_log = fs::read(dir.join("signals.jsonl")).expect("initial log");
         let mut tools = Workshop::new(dir.clone());
         let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+        let final_log = fs::read(dir.join("signals.jsonl")).expect("final log");
         drop(fs::remove_dir_all(&dir));
         assert!(told.is_err(), "a draft for a test changes code with clippy: {told:?}");
         assert!(tools.branches.is_empty(), "a refused draft makes no branch");
+        assert!(tools.worktrees.is_empty(), "a refused draft makes no worktree");
+        assert!(tools.autofix_specs.is_empty(), "a refused draft runs no autofix");
+        assert_eq!(final_log, initial_log, "a refused draft must not append to the signal log");
     }
+}
+
+/// `@BABL-22`: Explicit `--autofix-tool` overrides that do not fit the detector
+/// kind fail closed before creating any worktree or branch.
+#[test]
+fn draft_with_mismatched_explicit_autofix_tool_is_refused() {
+    let cases = [
+        (CandidateDetectorKind::GeneratorImprovement, "some_test", AutofixToolKind::ClippyFix),
+        (CandidateDetectorKind::GeneratorImprovement, "some_test", AutofixToolKind::AstGrepRewrite),
+        (CandidateDetectorKind::XtaskVerifyCheck, "glossary", AutofixToolKind::ClippyFix),
+        (CandidateDetectorKind::XtaskVerifyCheck, "glossary", AutofixToolKind::AstGrepRewrite),
+        (
+            CandidateDetectorKind::ClippyConfig,
+            "clippy::unwrap_used",
+            AutofixToolKind::AstGrepRewrite,
+        ),
+        (CandidateDetectorKind::AstGrepRule, "rule.yml", AutofixToolKind::ClippyFix),
+    ];
+    for (kind, candidate, tool) in cases {
+        let dir = fresh_dir("mismatch-autofix");
+        let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+        fs::write(dir.join("rule.yml"), RULE_WITH_FIX).expect("rule with fix");
+        let mut opts = workshop_opts(&dir, candidate).expect("options");
+        opts.detector_kind = kind;
+        opts.burndown_mode = BurndownMode::DraftBranch;
+        opts.draft_branch = DraftBranchName::try_new("draft/mismatch".to_owned()).ok();
+        opts.autofix_tool = Some(tool);
+        let initial_log = fs::read(dir.join("signals.jsonl")).expect("initial log");
+        let mut tools = Workshop::new(dir.clone());
+        let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+        let final_log = fs::read(dir.join("signals.jsonl")).expect("final log");
+        drop(fs::remove_dir_all(&dir));
+        assert!(
+            matches!(told, Err(RunnerError::InvalidConfig { field: "autofix_tool", .. })),
+            "mismatched ({kind:?}, {tool:?}) must fail closed: {told:?}"
+        );
+        assert_eq!(tools.branches.len(), 0);
+        assert_eq!(tools.worktrees.len(), 0);
+        assert_eq!(tools.autofix_specs.len(), 0);
+        assert_eq!(final_log, initial_log);
+    }
+}
+
+/// `@BABL-22`: Inline `ast-grep` patterns and YAML rule files without a `fix`
+/// rewrite are refused in `DraftBranch` mode before creating any worktree or branch.
+#[test]
+fn draft_for_ast_grep_without_fix_rewrite_is_refused_before_worktree() {
+    for candidate in ["$X.unwrap()", "rule.yml"] {
+        let dir = fresh_dir("ag-no-fix");
+        let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+        fs::write(dir.join("rule.yml"), RULE).expect("rule without fix");
+        let mut opts = workshop_opts(&dir, candidate).expect("options");
+        opts.detector_kind = CandidateDetectorKind::AstGrepRule;
+        opts.burndown_mode = BurndownMode::DraftBranch;
+        opts.draft_branch = DraftBranchName::try_new("draft/no-fix".to_owned()).ok();
+        let initial_log = fs::read(dir.join("signals.jsonl")).expect("initial log");
+        let mut tools = Workshop::new(dir.clone());
+        let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+        let final_log = fs::read(dir.join("signals.jsonl")).expect("final log");
+        drop(fs::remove_dir_all(&dir));
+        assert!(
+            matches!(told, Err(RunnerError::InvalidConfig { field: "autofix_tool", .. })),
+            "ast-grep candidate `{candidate}` without fix must fail closed: {told:?}"
+        );
+        assert_eq!(tools.branches.len(), 0);
+        assert_eq!(tools.worktrees.len(), 0);
+        assert_eq!(tools.autofix_specs.len(), 0);
+        assert_eq!(final_log, initial_log);
+    }
+}
+
+/// `@BABL-22`: `ClippyConfig` draft burn-down turns off other warnings (`-A warnings`)
+/// and forces only the ratified lint (`--force-warn <lint>`).
+#[test]
+fn draft_clippy_fix_turns_off_other_warnings_and_forces_only_target_lint() {
+    let dir = fresh_dir("scoped-clippy-fix");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let mut opts = workshop_opts(&dir, "clippy::needless_return").expect("options");
+    opts.detector_kind = CandidateDetectorKind::ClippyConfig;
+    opts.burndown_mode = BurndownMode::DraftBranch;
+    opts.draft_branch = DraftBranchName::try_new("draft/needless-return".to_owned()).ok();
+    let mut tools = Workshop::new(dir.clone());
+    let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    drop(fs::remove_dir_all(&dir));
+    assert!(told.is_ok(), "scoped clippy draft must succeed: {told:?}");
+    assert_eq!(tools.autofix_specs.len(), 1);
+    let args: Vec<&str> =
+        tools.autofix_specs[0].args.as_slice().iter().map(String::as_str).collect();
+    assert_eq!(
+        args,
+        [
+            "clippy",
+            "--fix",
+            "--allow-dirty",
+            "--allow-staged",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-A",
+            "warnings",
+            "--force-warn",
+            "clippy::needless_return",
+        ]
+    );
+}
+
+/// `@BABL-22`: An `AstGrepRule` YAML rule file with a `fix` rewrite executes
+/// `ast-grep scan --rule <file> --update-all .` inside the isolated draft worktree.
+#[test]
+fn draft_ast_grep_rule_with_fix_runs_scan_update_all() {
+    let dir = fresh_dir("ag-with-fix");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let rule_path = dir.join("rule.yml");
+    fs::write(&rule_path, RULE_WITH_FIX).expect("rule with fix");
+    let abs_rule = rule_path.to_string_lossy().into_owned();
+    let mut opts = workshop_opts(&dir, &abs_rule).expect("options");
+    opts.detector_kind = CandidateDetectorKind::AstGrepRule;
+    opts.burndown_mode = BurndownMode::DraftBranch;
+    opts.draft_branch = DraftBranchName::try_new("draft/ag-fix".to_owned()).ok();
+    let mut tools = Workshop::new(dir.clone());
+    let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    drop(fs::remove_dir_all(&dir));
+    let report = told.expect("ast-grep YAML rule with fix must succeed");
+    assert_eq!(report.burndown.autofix_tool, Some(AutofixToolKind::AstGrepRewrite));
+    assert_eq!(tools.autofix_specs.len(), 1);
+    let args: Vec<&str> =
+        tools.autofix_specs[0].args.as_slice().iter().map(String::as_str).collect();
+    assert_eq!(args, ["scan", "--rule", abs_rule.as_str(), "--update-all", "."]);
 }

@@ -31,7 +31,8 @@ use symbiote_babl_runner::backtest::{
     BurndownReport, ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE,
     DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchCommitAction, DraftBranchName,
     DraftBranchRefAvailability, QueuePlanTaskDisposition, RatifiedCandidateCheck,
-    admit_and_encode_backtest_event, autofix_command_spec, build_ast_grep_inline_pattern_rule,
+    admit_and_encode_backtest_event, ast_grep_rule_yaml_has_fix, autofix_command_spec,
+    autofix_tool_fits_detector, build_ast_grep_inline_pattern_rule,
     build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
     clamp_finding_count, classify_detector_outcome, classify_detector_run,
     classify_draft_branch_ref_check, classify_queue_plan_task_outcome, dag_chart_add_command_spec,
@@ -45,8 +46,8 @@ use symbiote_babl_runner::backtest::{
     measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
     parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
     parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
-    prepare_isolated_target_dir, read_candidate_rule_file_bytes, resolve_backtest_plan_file,
-    verify_ratified_rule_candidate,
+    prepare_isolated_target_dir, read_candidate_rule_file_bytes, resolve_autofix_tool,
+    resolve_backtest_plan_file, resolve_draft_autofix_tool, verify_ratified_rule_candidate,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
@@ -376,20 +377,14 @@ fn programs_parsers_and_rule_derivation_cover_valid_and_error_paths() -> Result<
 
     assert_eq!(
         default_autofix_tool_for(CandidateDetectorKind::AstGrepRule),
-        AutofixToolKind::AstGrepRewrite
+        Some(AutofixToolKind::AstGrepRewrite)
     );
     assert_eq!(
         default_autofix_tool_for(CandidateDetectorKind::ClippyConfig),
-        AutofixToolKind::ClippyFix
+        Some(AutofixToolKind::ClippyFix)
     );
-    assert_eq!(
-        default_autofix_tool_for(CandidateDetectorKind::XtaskVerifyCheck),
-        AutofixToolKind::ClippyFix
-    );
-    assert_eq!(
-        default_autofix_tool_for(CandidateDetectorKind::GeneratorImprovement),
-        AutofixToolKind::ClippyFix
-    );
+    assert_eq!(default_autofix_tool_for(CandidateDetectorKind::XtaskVerifyCheck), None);
+    assert_eq!(default_autofix_tool_for(CandidateDetectorKind::GeneratorImprovement), None);
 
     let sym_only = CandidateSpec::try_new("---".to_owned()).map_err(|e| e.to_string())?;
     let derived_fallback = derive_default_rule_id_with_prefix(
@@ -608,30 +603,32 @@ fn autofix_command_spec_covers_all_tools_and_rule_formats() -> Result<(), String
         CandidateSpec::try_new("clippy::unwrap_used".to_owned()).map_err(|e| e.to_string())?;
     let short_rule = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
     let long_rule = CandidateSpec::try_new("rule.yaml".to_owned()).map_err(|e| e.to_string())?;
-    let pat = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+    let clippy_cmd =
+        autofix_command_spec(AutofixToolKind::ClippyFix, &inline_spec, wd.clone(), &programs);
+    assert_eq!(clippy_cmd.program.as_str(), "cargo");
     assert_eq!(
-        autofix_command_spec(AutofixToolKind::ClippyFix, &inline_spec, wd.clone(), &programs)
-            .program
-            .as_str(),
-        "cargo"
+        clippy_cmd.args.as_slice(),
+        [
+            "clippy",
+            "--fix",
+            "--allow-dirty",
+            "--allow-staged",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-A",
+            "warnings",
+            "--force-warn",
+            "clippy::unwrap_used",
+        ]
     );
-    assert_eq!(
-        autofix_command_spec(AutofixToolKind::AstGrepRewrite, &short_rule, wd.clone(), &programs)
-            .args
-            .as_slice()[0],
-        "scan"
-    );
-    assert_eq!(
-        autofix_command_spec(AutofixToolKind::AstGrepRewrite, &long_rule, wd.clone(), &programs)
-            .args
-            .as_slice()[0],
-        "scan"
-    );
-    assert_eq!(
-        autofix_command_spec(AutofixToolKind::AstGrepRewrite, &pat, wd, &programs).args.as_slice()
-            [0],
-        "run"
-    );
+    let short_cmd =
+        autofix_command_spec(AutofixToolKind::AstGrepRewrite, &short_rule, wd.clone(), &programs);
+    assert_eq!(short_cmd.program.as_str(), "ast-grep");
+    assert_eq!(short_cmd.args.as_slice(), ["scan", "--rule", "rule.yml", "--update-all", "."]);
+    let long_cmd = autofix_command_spec(AutofixToolKind::AstGrepRewrite, &long_rule, wd, &programs);
+    assert_eq!(long_cmd.program.as_str(), "ast-grep");
+    assert_eq!(long_cmd.args.as_slice(), ["scan", "--rule", "rule.yaml", "--update-all", "."]);
     drop(fs::remove_dir_all(&dir));
     Ok(())
 }
@@ -1552,6 +1549,39 @@ mod execute_babl_f_backtest_with_programs {
             )
             .is_err()
         );
+        assert_eq!(fs::read_to_string(&rat_log).map_err(|e| e.to_string())?, log_before);
+
+        // Incompatible detector/autofix and ast-grep without fix fail closed before invoking git.
+        let mut no_autofix_draft = d_opts.clone();
+        no_autofix_draft.detector_kind = CandidateDetectorKind::GeneratorImprovement;
+        let mut idle_draft = ScriptedRunner::new(Vec::new());
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &no_autofix_draft,
+                &mut idle_draft,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+        assert_eq!(idle_draft.recorded.len(), 0);
+        assert_eq!(fs::read_to_string(&rat_log).map_err(|e| e.to_string())?, log_before);
+
+        let mut mismatch_draft = d_opts;
+        mismatch_draft.autofix_tool = Some(AutofixToolKind::AstGrepRewrite);
+        let mut idle_mismatch = ScriptedRunner::new(Vec::new());
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &mismatch_draft,
+                &mut idle_mismatch,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT
+            )
+            .is_err()
+        );
+        assert_eq!(idle_mismatch.recorded.len(), 0);
         assert_eq!(fs::read_to_string(&rat_log).map_err(|e| e.to_string())?, log_before);
 
         drop(fs::remove_dir_all(&dir));
@@ -3273,6 +3303,101 @@ mod execute_draft_branch_burndown {
     }
 
     #[test]
+    fn covers_ast_grep_and_incompatible_autofix_preflight() -> Result<(), String> {
+        let dir = fresh_dir("rti-draft-burndown-ag");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(52).ok_or("nz")?);
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let opts = base_opts(&dir)?;
+        let rid = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let target_dir = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+
+        // AstGrepRule YAML with fix succeeds, while missing file, no-fix YAML, inline pattern,
+        // non-autofixable detectors, and mismatched overrides fail closed before creating worktrees.
+        fs::write(
+            dir.join("fix.yml"),
+            "id: unwrap\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\nfix: $X.unwrap_or_default()\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            dir.join("nofix.yml"),
+            "id: unwrap\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut ag_ok = opts.clone();
+        ag_ok.detector_kind = CandidateDetectorKind::AstGrepRule;
+        ag_ok.candidate =
+            CandidateSpec::try_new("fix.yml".to_owned()).map_err(|e| e.to_string())?;
+        let mut ag_runner = ScriptedRunner::new(vec![
+            ScriptedRunner::err_out(1, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "Applied 1 changes\n", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ]);
+        let mut ag_count = 0u32;
+        let ag_rep = execute_draft_branch_burndown(
+            &mut ag_runner,
+            &clock,
+            &temp_id,
+            &programs,
+            &ag_ok,
+            &rid,
+            &dir,
+            &target_dir,
+            "draft/ag",
+            &mut ag_count,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(ag_count, 1);
+        assert_eq!(ag_rep.autofix_tool, Some(AutofixToolKind::AstGrepRewrite));
+
+        let refused_cases = [
+            (CandidateDetectorKind::AstGrepRule, "missing.yml", None),
+            (CandidateDetectorKind::AstGrepRule, "nofix.yml", None),
+            (CandidateDetectorKind::AstGrepRule, "$X.unwrap()", None),
+            (CandidateDetectorKind::GeneratorImprovement, "some_test", None),
+            (CandidateDetectorKind::XtaskVerifyCheck, "glossary", Some(AutofixToolKind::ClippyFix)),
+            (
+                CandidateDetectorKind::ClippyConfig,
+                "clippy::unwrap_used",
+                Some(AutofixToolKind::AstGrepRewrite),
+            ),
+        ];
+        for (kind, spec, tool) in refused_cases {
+            let mut bad = opts.clone();
+            bad.detector_kind = kind;
+            bad.candidate = CandidateSpec::try_new(spec.to_owned()).map_err(|e| e.to_string())?;
+            bad.autofix_tool = tool;
+            let mut idle = ScriptedRunner::new(Vec::new());
+            let mut c = 0u32;
+            assert!(
+                execute_draft_branch_burndown(
+                    &mut idle,
+                    &clock,
+                    &temp_id,
+                    &programs,
+                    &bad,
+                    &rid,
+                    &dir,
+                    &target_dir,
+                    "draft/bad",
+                    &mut c,
+                )
+                .is_err()
+            );
+            assert_eq!(c, 0);
+            assert_eq!(idle.recorded.len(), 0);
+        }
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
     fn covers_draft_branch_error_paths_and_cleanup() -> Result<(), String> {
         let dir = fresh_dir("rti-draft-burndown-err");
         let clock = ManualClock::new();
@@ -4485,5 +4610,295 @@ mod decide_draft_branch_commit {
             decide_draft_branch_commit(true),
             DraftBranchCommitAction::CommitAndCreateBranch
         );
+    }
+}
+
+mod default_autofix_tool_for {
+    use super::*;
+
+    #[test]
+    fn maps_only_clippy_and_ast_grep_to_default_autofix_tools() {
+        assert_eq!(
+            default_autofix_tool_for(CandidateDetectorKind::ClippyConfig),
+            Some(AutofixToolKind::ClippyFix)
+        );
+        assert_eq!(
+            default_autofix_tool_for(CandidateDetectorKind::AstGrepRule),
+            Some(AutofixToolKind::AstGrepRewrite)
+        );
+        assert_eq!(default_autofix_tool_for(CandidateDetectorKind::XtaskVerifyCheck), None);
+        assert_eq!(default_autofix_tool_for(CandidateDetectorKind::GeneratorImprovement), None);
+    }
+}
+
+mod autofix_tool_fits_detector {
+    use super::*;
+
+    #[test]
+    fn permits_strictly_clippy_with_clippy_fix_and_ast_grep_with_ast_grep_rewrite() {
+        for &kind in CandidateDetectorKind::members() {
+            for &tool in AutofixToolKind::members() {
+                let expected = matches!(
+                    (kind, tool),
+                    (CandidateDetectorKind::ClippyConfig, AutofixToolKind::ClippyFix)
+                        | (CandidateDetectorKind::AstGrepRule, AutofixToolKind::AstGrepRewrite)
+                );
+                assert_eq!(autofix_tool_fits_detector(kind, tool), expected);
+            }
+        }
+    }
+}
+
+mod resolve_autofix_tool {
+    use super::*;
+
+    #[test]
+    fn resolves_default_and_explicit_pairs_fail_closed() {
+        assert_eq!(
+            resolve_autofix_tool(CandidateDetectorKind::ClippyConfig, None),
+            Some(AutofixToolKind::ClippyFix)
+        );
+        assert_eq!(
+            resolve_autofix_tool(
+                CandidateDetectorKind::ClippyConfig,
+                Some(AutofixToolKind::ClippyFix)
+            ),
+            Some(AutofixToolKind::ClippyFix)
+        );
+        assert_eq!(
+            resolve_autofix_tool(
+                CandidateDetectorKind::ClippyConfig,
+                Some(AutofixToolKind::AstGrepRewrite)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_autofix_tool(CandidateDetectorKind::AstGrepRule, None),
+            Some(AutofixToolKind::AstGrepRewrite)
+        );
+        assert_eq!(
+            resolve_autofix_tool(
+                CandidateDetectorKind::AstGrepRule,
+                Some(AutofixToolKind::AstGrepRewrite)
+            ),
+            Some(AutofixToolKind::AstGrepRewrite)
+        );
+        assert_eq!(
+            resolve_autofix_tool(
+                CandidateDetectorKind::AstGrepRule,
+                Some(AutofixToolKind::ClippyFix)
+            ),
+            None
+        );
+        for kind in
+            [CandidateDetectorKind::XtaskVerifyCheck, CandidateDetectorKind::GeneratorImprovement]
+        {
+            assert_eq!(resolve_autofix_tool(kind, None), None);
+            assert_eq!(resolve_autofix_tool(kind, Some(AutofixToolKind::ClippyFix)), None);
+            assert_eq!(resolve_autofix_tool(kind, Some(AutofixToolKind::AstGrepRewrite)), None);
+        }
+    }
+}
+
+mod ast_grep_rule_yaml_has_fix {
+    use super::*;
+
+    #[test]
+    fn accepts_string_and_template_object_fixes_and_rejects_missing_or_invalid() {
+        assert!(ast_grep_rule_yaml_has_fix(
+            b"id: unwrap\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\nfix: $X.unwrap_or_default()\n"
+        ));
+        assert!(ast_grep_rule_yaml_has_fix(
+            b"id: delete\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\nfix: \"\"\n"
+        ));
+        assert!(ast_grep_rule_yaml_has_fix(
+            b"id: nested\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\nfix:\n  template: $X.unwrap_or_default()\n"
+        ));
+        assert!(ast_grep_rule_yaml_has_fix(b"id: r1\nfix: a\n---\nid: r2\nfix:\n  template: b\n"));
+
+        for bad in [
+            &[0xffu8, 0xfeu8][..],
+            b":\n  - [\n",
+            b"",
+            b"   \n",
+            b"- item\n",
+            b"just a scalar\n",
+            b"id: no-fix\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\n",
+            b"id: null-fix\nfix: null\n",
+            b"id: num-fix\nfix: 42\n",
+            b"id: empty-hash\nfix: {}\n",
+            b"id: non-string-template\nfix:\n  template: 123\n",
+            b"id: r1\nfix: a\n---\nid: r2\nrule:\n  pattern: $X\n",
+        ] {
+            assert!(
+                !ast_grep_rule_yaml_has_fix(bad),
+                "must reject {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+}
+
+mod resolve_draft_autofix_tool {
+    use super::*;
+
+    #[test]
+    fn accepts_valid_clippy_and_ast_grep_fix_candidates() -> Result<(), String> {
+        let clippy_spec = CandidateSpec::try_new("clippy::needless_return".to_owned())
+            .map_err(|e| e.to_string())?;
+        let yaml_spec = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+        let fix_bytes = b"id: r\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\nfix: $X\n";
+
+        assert_eq!(
+            resolve_draft_autofix_tool(
+                CandidateDetectorKind::ClippyConfig,
+                &clippy_spec,
+                None,
+                None
+            ),
+            Ok(AutofixToolKind::ClippyFix)
+        );
+        assert_eq!(
+            resolve_draft_autofix_tool(
+                CandidateDetectorKind::ClippyConfig,
+                &clippy_spec,
+                Some(AutofixToolKind::ClippyFix),
+                None
+            ),
+            Ok(AutofixToolKind::ClippyFix)
+        );
+        assert_eq!(
+            resolve_draft_autofix_tool(
+                CandidateDetectorKind::AstGrepRule,
+                &yaml_spec,
+                None,
+                Some(fix_bytes)
+            ),
+            Ok(AutofixToolKind::AstGrepRewrite)
+        );
+        assert_eq!(
+            resolve_draft_autofix_tool(
+                CandidateDetectorKind::AstGrepRule,
+                &yaml_spec,
+                Some(AutofixToolKind::AstGrepRewrite),
+                Some(fix_bytes)
+            ),
+            Ok(AutofixToolKind::AstGrepRewrite)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_incompatible_inline_and_no_fix_candidates() -> Result<(), String> {
+        let clippy_spec = CandidateSpec::try_new("clippy::needless_return".to_owned())
+            .map_err(|e| e.to_string())?;
+        let yaml_spec = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+        let inline_spec =
+            CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        let no_fix_bytes = b"id: r\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\n";
+
+        let err_gen = resolve_draft_autofix_tool(
+            CandidateDetectorKind::GeneratorImprovement,
+            &clippy_spec,
+            None,
+            None,
+        );
+        assert!(matches!(
+            err_gen,
+            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                field: "autofix_tool",
+                ref detail,
+            }) if detail.contains("has no fitting autofix tool")
+        ));
+
+        let err_mismatch = resolve_draft_autofix_tool(
+            CandidateDetectorKind::ClippyConfig,
+            &clippy_spec,
+            Some(AutofixToolKind::AstGrepRewrite),
+            None,
+        );
+        assert!(matches!(
+            err_mismatch,
+            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                field: "autofix_tool",
+                ref detail,
+            }) if detail.contains("does not fit")
+        ));
+
+        let err_inline = resolve_draft_autofix_tool(
+            CandidateDetectorKind::AstGrepRule,
+            &inline_spec,
+            None,
+            None,
+        );
+        assert!(matches!(
+            err_inline,
+            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                field: "autofix_tool",
+                ref detail,
+            }) if detail.contains("inline ast-grep pattern")
+        ));
+
+        for bytes in [None, Some(&no_fix_bytes[..])] {
+            let err_no_fix = resolve_draft_autofix_tool(
+                CandidateDetectorKind::AstGrepRule,
+                &yaml_spec,
+                None,
+                bytes,
+            );
+            assert!(matches!(
+                err_no_fix,
+                Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                    field: "autofix_tool",
+                    ref detail,
+                }) if detail.contains("does not define a `fix` rewrite")
+            ));
+        }
+        Ok(())
+    }
+}
+
+mod autofix_command_spec {
+    use super::*;
+
+    #[test]
+    fn builds_scoped_clippy_fix_and_ast_grep_scan_update_all() -> Result<(), String> {
+        let dir = fresh_dir("rti-autofix-cmd");
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let wd = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+        let lint = CandidateSpec::try_new("clippy::needless_return".to_owned())
+            .map_err(|e| e.to_string())?;
+        let rule =
+            CandidateSpec::try_new("rules/unwrap.yml".to_owned()).map_err(|e| e.to_string())?;
+
+        let clippy = autofix_command_spec(AutofixToolKind::ClippyFix, &lint, wd.clone(), &programs);
+        assert_eq!(clippy.program.as_str(), "cargo");
+        assert_eq!(clippy.working_dir.as_ref(), Some(&wd));
+        assert_eq!(
+            clippy.args.as_slice(),
+            [
+                "clippy",
+                "--fix",
+                "--allow-dirty",
+                "--allow-staged",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-A",
+                "warnings",
+                "--force-warn",
+                "clippy::needless_return",
+            ]
+        );
+
+        let ag =
+            autofix_command_spec(AutofixToolKind::AstGrepRewrite, &rule, wd.clone(), &programs);
+        assert_eq!(ag.program.as_str(), "ast-grep");
+        assert_eq!(ag.working_dir.as_ref(), Some(&wd));
+        assert_eq!(ag.args.as_slice(), ["scan", "--rule", "rules/unwrap.yml", "--update-all", "."]);
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
     }
 }

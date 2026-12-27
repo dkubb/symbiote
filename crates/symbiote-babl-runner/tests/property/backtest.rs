@@ -32,7 +32,8 @@ use symbiote_babl_runner::backtest::{
     BurndownReport, ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE,
     DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchCommitAction, DraftBranchName,
     DraftBranchRefAvailability, QueuePlanTaskDisposition, RatifiedCandidateCheck,
-    admit_and_encode_backtest_event, autofix_command_spec, build_ast_grep_inline_pattern_rule,
+    admit_and_encode_backtest_event, ast_grep_rule_yaml_has_fix, autofix_command_spec,
+    autofix_tool_fits_detector, build_ast_grep_inline_pattern_rule,
     build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
     clamp_finding_count, classify_detector_outcome, classify_detector_run,
     classify_draft_branch_ref_check, classify_queue_plan_task_outcome, dag_chart_add_command_spec,
@@ -46,8 +47,8 @@ use symbiote_babl_runner::backtest::{
     measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
     parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
     parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
-    prepare_isolated_target_dir, read_candidate_rule_file_bytes, resolve_backtest_plan_file,
-    verify_ratified_rule_candidate,
+    prepare_isolated_target_dir, read_candidate_rule_file_bytes, resolve_autofix_tool,
+    resolve_backtest_plan_file, resolve_draft_autofix_tool, verify_ratified_rule_candidate,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
@@ -307,10 +308,11 @@ proptest! {
         prop_assert_eq!(clamp_finding_count(usize::MAX), u32::MAX);
 
         for &kind in CandidateDetectorKind::members() {
-            let expected = if kind == CandidateDetectorKind::AstGrepRule {
-                AutofixToolKind::AstGrepRewrite
-            } else {
-                AutofixToolKind::ClippyFix
+            let expected = match kind {
+                CandidateDetectorKind::ClippyConfig => Some(AutofixToolKind::ClippyFix),
+                CandidateDetectorKind::AstGrepRule => Some(AutofixToolKind::AstGrepRewrite),
+                CandidateDetectorKind::XtaskVerifyCheck
+                | CandidateDetectorKind::GeneratorImprovement => None,
             };
             prop_assert_eq!(default_autofix_tool_for(kind), expected);
         }
@@ -443,27 +445,42 @@ proptest! {
                     &programs,
                 );
                 prop_assert_eq!(a_clippy.program.as_str(), "cargo");
+                prop_assert_eq!(
+                    a_clippy.args.as_slice(),
+                    [
+                        "clippy",
+                        "--fix",
+                        "--allow-dirty",
+                        "--allow-staged",
+                        "--workspace",
+                        "--all-targets",
+                        "--",
+                        "-A",
+                        "warnings",
+                        "--force-warn",
+                        inline.as_str(),
+                    ]
+                );
                 let a_yml = autofix_command_spec(
                     AutofixToolKind::AstGrepRewrite,
                     &yml,
                     wd.clone(),
                     &programs,
                 );
-                prop_assert_eq!(a_yml.args.as_slice()[0].as_str(), "scan");
+                prop_assert_eq!(
+                    a_yml.args.as_slice(),
+                    ["scan", "--rule", yml.as_str(), "--update-all", "."]
+                );
                 let a_yaml = autofix_command_spec(
                     AutofixToolKind::AstGrepRewrite,
                     &yaml,
                     wd.clone(),
                     &programs,
                 );
-                prop_assert_eq!(a_yaml.args.as_slice()[0].as_str(), "scan");
-                let a_pat = autofix_command_spec(
-                    AutofixToolKind::AstGrepRewrite,
-                    &pat,
-                    wd.clone(),
-                    &programs,
+                prop_assert_eq!(
+                    a_yaml.args.as_slice(),
+                    ["scan", "--rule", yaml.as_str(), "--update-all", "."]
                 );
-                prop_assert_eq!(a_pat.args.as_slice()[0].as_str(), "run");
             }
 
             // 3. Admit error & overflow
@@ -1349,6 +1366,26 @@ mod execute_babl_f_backtest_with_programs {
                             .is_err()
                         );
                         prop_assert!(r_lr.recorded.is_empty());
+                    }
+
+                    // Draft burn-down without fitting autofix fails closed before git runs
+                    if let Ok(draft_branch) = DraftBranchName::try_new("draft/preflight".to_owned()) {
+                        let mut bad_draft = q_opts.clone();
+                        bad_draft.burndown_mode = BurndownMode::DraftBranch;
+                        bad_draft.draft_branch = Some(draft_branch);
+                        bad_draft.detector_kind = CandidateDetectorKind::XtaskVerifyCheck;
+                        let mut idle_draft = PropRunner::new(Vec::new());
+                        prop_assert!(
+                            execute_babl_f_backtest_with_programs(
+                                &bad_draft,
+                                &mut idle_draft,
+                                &clock,
+                                &temp_id,
+                                BacktestRuntimeBins::DEFAULT
+                            )
+                            .is_err()
+                        );
+                        prop_assert!(idle_draft.recorded.is_empty());
                     }
 
                     // Queue failure paths never append observations to the signal log
@@ -2705,6 +2742,81 @@ mod execute_draft_branch_burndown {
                     );
                     prop_assert_eq!(c, 1);
                 }
+
+                // Cover AstGrepRule YAML with fix, missing file, no-fix YAML, inline pattern, and
+                // incompatible detector/tool pairs directly on execute_draft_branch_burndown.
+                drop(fs::write(
+                    dir.join("fix.yml"),
+                    "id: r\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\nfix: $X.unwrap_or_default()\n",
+                ));
+                drop(fs::write(
+                    dir.join("nofix.yml"),
+                    "id: r\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\n",
+                ));
+                if let Ok(fix_cand) = CandidateSpec::try_new("fix.yml".to_owned()) {
+                    let mut ag_opts = opts.clone();
+                    ag_opts.detector_kind = CandidateDetectorKind::AstGrepRule;
+                    ag_opts.candidate = fix_cand;
+                    let mut ag_runner = PropRunner::new(vec![
+                        PropRunner::fail(1, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "Applied 1 changes\n", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                    ]);
+                    let mut ag_c = 0u32;
+                    let ag_res = execute_draft_branch_burndown(
+                        &mut ag_runner,
+                        &clock,
+                        &temp_id,
+                        &programs,
+                        &ag_opts,
+                        &rid,
+                        &dir,
+                        &target_dir,
+                        "draft/ag",
+                        &mut ag_c,
+                    );
+                    prop_assert!(ag_res.is_ok());
+                    prop_assert_eq!(ag_c, 1);
+                }
+                for (kind, spec, tool) in [
+                    (CandidateDetectorKind::AstGrepRule, "missing.yml", None),
+                    (CandidateDetectorKind::AstGrepRule, "nofix.yml", None),
+                    (CandidateDetectorKind::AstGrepRule, "$X.unwrap()", None),
+                    (CandidateDetectorKind::GeneratorImprovement, "some_test", None),
+                    (
+                        CandidateDetectorKind::ClippyConfig,
+                        "clippy::unwrap_used",
+                        Some(AutofixToolKind::AstGrepRewrite),
+                    ),
+                ] {
+                    if let Ok(cand) = CandidateSpec::try_new(spec.to_owned()) {
+                        let mut bad = opts.clone();
+                        bad.detector_kind = kind;
+                        bad.candidate = cand;
+                        bad.autofix_tool = tool;
+                        let mut idle = PropRunner::new(Vec::new());
+                        let mut c = 0u32;
+                        prop_assert!(
+                            execute_draft_branch_burndown(
+                                &mut idle,
+                                &clock,
+                                &temp_id,
+                                &programs,
+                                &bad,
+                                &rid,
+                                &dir,
+                                &target_dir,
+                                "draft/bad",
+                                &mut c,
+                            )
+                            .is_err()
+                        );
+                        prop_assert_eq!(c, 0);
+                    }
+                }
             }
             drop(fs::remove_dir_all(&dir));
         }
@@ -3520,6 +3632,224 @@ mod decide_draft_branch_commit {
                 DraftBranchCommitAction::SkipNoChanges
             };
             prop_assert_eq!(decide_draft_branch_commit(has_changes), expected);
+        }
+    }
+}
+
+mod default_autofix_tool_for {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn maps_closed_detector_kinds_to_fitting_default_or_none(kind_idx in 0usize..4) {
+            let kinds = CandidateDetectorKind::members();
+            for offset in 0..kinds.len() {
+                let kind = kinds[(kind_idx + offset) % kinds.len()];
+                let expected = match kind {
+                    CandidateDetectorKind::ClippyConfig => Some(AutofixToolKind::ClippyFix),
+                    CandidateDetectorKind::AstGrepRule => Some(AutofixToolKind::AstGrepRewrite),
+                    CandidateDetectorKind::XtaskVerifyCheck
+                    | CandidateDetectorKind::GeneratorImprovement => None,
+                };
+                prop_assert_eq!(default_autofix_tool_for(kind), expected);
+            }
+        }
+    }
+}
+
+mod autofix_tool_fits_detector {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn accepts_only_clippy_with_clippy_fix_and_ast_grep_with_ast_grep_rewrite(
+            kind_idx in 0usize..4,
+            tool_idx in 0usize..2,
+        ) {
+            let kinds = CandidateDetectorKind::members();
+            let tools = AutofixToolKind::members();
+            for k_off in 0..kinds.len() {
+                for t_off in 0..tools.len() {
+                    let kind = kinds[(kind_idx + k_off) % kinds.len()];
+                    let tool = tools[(tool_idx + t_off) % tools.len()];
+                    let expected = default_autofix_tool_for(kind) == Some(tool);
+                    prop_assert_eq!(autofix_tool_fits_detector(kind, tool), expected);
+                }
+            }
+        }
+    }
+}
+
+mod resolve_autofix_tool {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn resolves_default_and_explicit_tool_fail_closed(
+            kind_idx in 0usize..4,
+            tool_idx in 0usize..2,
+        ) {
+            let kinds = CandidateDetectorKind::members();
+            let tools = AutofixToolKind::members();
+            for k_off in 0..kinds.len() {
+                let kind = kinds[(kind_idx + k_off) % kinds.len()];
+                prop_assert_eq!(resolve_autofix_tool(kind, None), default_autofix_tool_for(kind));
+                for t_off in 0..tools.len() {
+                    let tool = tools[(tool_idx + t_off) % tools.len()];
+                    let resolved = resolve_autofix_tool(kind, Some(tool));
+                    if autofix_tool_fits_detector(kind, tool) {
+                        prop_assert_eq!(resolved, Some(tool));
+                    } else {
+                        prop_assert_eq!(resolved, None);
+                    }
+                    if let Some(chosen) = resolved {
+                        prop_assert!(autofix_tool_fits_detector(kind, chosen));
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod ast_grep_rule_yaml_has_fix {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn validates_string_and_template_fix_and_rejects_invalid_yaml_or_missing_fix(
+            tmpl in "[a-zA-Z0-9_$.()]{0,16}",
+        ) {
+            let str_yaml = format!("id: r\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\nfix: \"{tmpl}\"\n");
+            let obj_yaml = format!(
+                "id: r\nlanguage: rust\nrule:\n  pattern: $X.unwrap()\nfix:\n  template: \"{tmpl}\"\n"
+            );
+            prop_assert!(ast_grep_rule_yaml_has_fix(str_yaml.as_bytes()));
+            prop_assert!(ast_grep_rule_yaml_has_fix(obj_yaml.as_bytes()));
+
+            for bad in [
+                &[0xffu8, 0xfeu8][..],
+                b":\n  - [\n",
+                b"",
+                b"- list\n",
+                b"id: no-fix\nlanguage: rust\n",
+                b"id: null-fix\nfix: null\n",
+                b"id: empty-hash\nfix: {}\n",
+                b"id: bad-template\nfix:\n  template: 1\n",
+            ] {
+                prop_assert!(!ast_grep_rule_yaml_has_fix(bad));
+            }
+        }
+    }
+}
+
+mod resolve_draft_autofix_tool {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn enforces_compatibility_and_yaml_fix_presence(
+            kind_idx in 0usize..4,
+            name_seg in "[a-z0-9_-]{1,10}",
+        ) {
+            let kinds = CandidateDetectorKind::members();
+            let requests = [None, Some(AutofixToolKind::ClippyFix), Some(AutofixToolKind::AstGrepRewrite)];
+            let yaml_spec = format!("{name_seg}.yml");
+            let inline_spec = format!("${name_seg}.unwrap()");
+            let fix_bytes: &[u8] = b"id: r\nfix: $X\n";
+            let no_fix_bytes: &[u8] = b"id: r\nrule:\n  pattern: $X\n";
+
+            if let (Ok(yaml_cand), Ok(inline_cand)) = (
+                CandidateSpec::try_new(yaml_spec),
+                CandidateSpec::try_new(inline_spec),
+            ) {
+                for k_off in 0..kinds.len() {
+                    let kind = kinds[(kind_idx + k_off) % kinds.len()];
+                    for &requested in &requests {
+                        for (cand, is_yaml, bytes, has_fix) in [
+                            (&yaml_cand, true, Some(fix_bytes), true),
+                            (&yaml_cand, true, Some(no_fix_bytes), false),
+                            (&yaml_cand, true, None, false),
+                            (&inline_cand, false, None, false),
+                        ] {
+                            let res = resolve_draft_autofix_tool(kind, cand, requested, bytes);
+                            let expected = resolve_autofix_tool(kind, requested).filter(|tool| {
+                                *tool != AutofixToolKind::AstGrepRewrite || (is_yaml && has_fix)
+                            });
+                            match expected {
+                                Some(tool) => prop_assert_eq!(res, Ok(tool)),
+                                None => prop_assert!(res.is_err()),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod autofix_command_spec {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn constructs_scoped_clippy_fix_and_ast_grep_scan_update_all(
+            lint_seg in "[a-z0-9_]{1,12}",
+            rule_seg in "[a-z0-9_-]{1,12}",
+        ) {
+            let dir = fresh_prop_dir("rti-autofix-cmd");
+            if let (Ok(programs), Ok(wd), Ok(lint), Ok(rule)) = (
+                BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT),
+                parse_backtest_working_dir(dir.to_string_lossy().into_owned()),
+                CandidateSpec::try_new(format!("clippy::{lint_seg}")),
+                CandidateSpec::try_new(format!("{rule_seg}.yml")),
+            ) {
+                let clippy =
+                    autofix_command_spec(AutofixToolKind::ClippyFix, &lint, wd.clone(), &programs);
+                prop_assert_eq!(clippy.program.as_str(), "cargo");
+                prop_assert_eq!(clippy.working_dir.as_ref(), Some(&wd));
+                prop_assert_eq!(
+                    clippy.args.as_slice(),
+                    [
+                        "clippy",
+                        "--fix",
+                        "--allow-dirty",
+                        "--allow-staged",
+                        "--workspace",
+                        "--all-targets",
+                        "--",
+                        "-A",
+                        "warnings",
+                        "--force-warn",
+                        lint.as_str(),
+                    ]
+                );
+
+                let ag = autofix_command_spec(
+                    AutofixToolKind::AstGrepRewrite,
+                    &rule,
+                    wd.clone(),
+                    &programs,
+                );
+                prop_assert_eq!(ag.program.as_str(), "ast-grep");
+                prop_assert_eq!(ag.working_dir.as_ref(), Some(&wd));
+                prop_assert_eq!(
+                    ag.args.as_slice(),
+                    ["scan", "--rule", rule.as_str(), "--update-all", "."]
+                );
+            }
+            drop(fs::remove_dir_all(&dir));
         }
     }
 }
