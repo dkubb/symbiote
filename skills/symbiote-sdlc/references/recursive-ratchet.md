@@ -108,6 +108,37 @@ code workers, and trailing code reviewers):
   `Add T-... to plan.yaml`). Never piggyback an unrelated `plan.yaml` addition
   into a commit created for another purpose.
 
+### Archiving completed leaves into `docs/plan-archive.yaml`
+
+The plan compiler (`crates/symbiote-plan/src/net_size.rs`) connects all first
+tasks (roots with empty `depends_on`) through one synthetic `PlanFork` (at most
+64 outputs, `MAX_OUTPUT_PLACES`) and joins all end tasks (leaves with no
+dependents in `plan.yaml`) in one synthetic `PlanJoin` (at most 64 inputs,
+`MAX_INPUT_PORTS`). Exceeding either 64-port bound breaks
+`sym run-plan --filter all --dry-run` and live-plan tests across every branch.
+
+- **Soft warning and hard gate**: `cargo xtask verify`
+  (`xtask/src/verify_checks/plan_ports.rs::check_plan_yaml_port_budget`) counts
+  first tasks (roots) and end tasks (leaves) in `plan.yaml`, prints a warning
+  when either reaches the **48-task soft limit** naming the count and archive
+  remedy, and fails closed above the **64-port hard limit**.
+- **Archive procedure**:
+    1. Select `status: completed` tasks in `plan.yaml` that have no pending or
+       active transitive dependent remaining in `plan.yaml` (and are not
+       referenced by any remaining task's `depends_on` or `git_prerequisites`,
+       nor pinned by live-plan integration tests such as `T-RUN-PLAN-CLI`).
+    1. Move those task entries losslessly from `plan.yaml` into
+       `docs/plan-archive.yaml`, preserving every `evidence`, `evidence_waived`,
+       `decision`, `depends_on`, and `git_*` field intact. Leave at most 32
+       first tasks and at most 32 end tasks in `plan.yaml` so headroom stays
+       well below the 48-task warning threshold.
+    1. Verify global ID uniqueness, `HEAD`-ancestor OID provenance, and
+       `Task:` trailer resolution across the union of `plan.yaml` and
+       `docs/plan-archive.yaml` by running `dag-chart --file plan.yaml validate`,
+       `cargo xtask verify`, `cargo xtask commit-msg`, and `cargo xtask test`.
+    1. Commit the archive move in its own dedicated atomic `Move` commit
+       (separate from code or SDLC doc edits).
+
 ## 5. Trailing background code reviews and dual-adversarial convergence `[L4]`
 
 Compose portable `sdlc` (`references/recursive-improvement.md` §8) for the
@@ -315,11 +346,15 @@ deterministically?"**
        `docs/architecture.md` and `docs/verification.md` stay synchronized
        with `Cargo.toml` and `PUBLIC_TRAIT_MANIFEST` (verified mechanically or
        generated rather than hand-maintained as parallel copies).
-    1. Every `completed` task in `plan.yaml` has a `git_head_revision` OID that
-       is an ancestor of `HEAD` and a non-empty string `evidence:` (or explicit
-       `evidence_waived:` reason, accepted by both `symbiote-plan` and
-       `xtask`) with every contract clause either delivered or split to a named
-       follow-up task.
+    1. Every `completed` task in `plan.yaml` and `docs/plan-archive.yaml` has a
+       `git_head_revision` OID that is an ancestor of `HEAD` and a non-empty
+       string `evidence:` (or explicit `evidence_waived:` reason, accepted by
+       both `symbiote-plan` and `xtask`) with every contract clause either
+       delivered or split to a named follow-up task.
+    1. `plan.yaml` stays within the 64-port `PlanFork` / `PlanJoin` limit
+       (warning at 48 first tasks or end tasks via
+       `check_plan_yaml_port_budget`), with historical completed leaves
+       compacted into `docs/plan-archive.yaml`.
 - **Verifier honesty**: every `cargo xtask verify` status message and check
   name must state the exact scope it actually inspects. Never print
   `AST hygiene` for a substring scan or `TCB manifest` for a file-existence
