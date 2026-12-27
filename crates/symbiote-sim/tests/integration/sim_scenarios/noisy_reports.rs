@@ -62,6 +62,10 @@ struct Jobs {
     session: WorkerSessionContextSlot<String>,
     owned: BTreeSet<JobId>,
     dispatched: Vec<JobId>,
+    cancels: Vec<(JobId, CancelSignal)>,
+    now: Option<EpochMillis>,
+    /// The deadline of the job that is dispatched next.
+    next_deadline: Option<EpochMillis>,
 }
 
 impl WorkerPort<String> for Jobs {
@@ -71,7 +75,9 @@ impl WorkerPort<String> for Jobs {
         Ok(())
     }
 
-    fn send_cancel(&mut self, _job: JobId, _signal: CancelSignal) {}
+    fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
+        self.cancels.push((job, signal));
+    }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         None
@@ -104,7 +110,7 @@ impl WorkerPort<String> for Jobs {
     }
 
     fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
-        None
+        self.next_deadline
     }
 
     fn producer_provenance(&self, _job: &DispatchedJob<String>) -> ProducerProvenance {
@@ -112,7 +118,7 @@ impl WorkerPort<String> for Jobs {
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
-        None
+        self.now
     }
 
     fn session_binding(&self) -> Option<SessionBinding> {
@@ -176,6 +182,9 @@ impl Noisy {
             session: WorkerSessionContextSlot::new(),
             owned: BTreeSet::new(),
             dispatched: Vec::new(),
+            cancels: Vec::new(),
+            now: None,
+            next_deadline: None,
         };
         Self { numbered: OrderedWorkerPort::new(jobs), plain: VecDeque::new(), is_held: false }
     }
@@ -183,6 +192,19 @@ impl Noisy {
     /// Jobs that were dispatched, in order.
     pub(crate) fn dispatched(&self) -> &[JobId] {
         &self.numbered.inner().dispatched
+    }
+
+    /// Cancel signals that the worker got, in order.
+    pub(crate) fn cancels(&self) -> &[(JobId, CancelSignal)] {
+        &self.numbered.inner().cancels
+    }
+
+    pub(crate) const fn set_time(&mut self, now: Option<EpochMillis>) {
+        self.numbered.inner_mut().now = now;
+    }
+
+    pub(crate) const fn set_next_deadline(&mut self, deadline: Option<EpochMillis>) {
+        self.numbered.inner_mut().next_deadline = deadline;
     }
 
     /// Another worker that owns the same jobs and holds no reports yet.

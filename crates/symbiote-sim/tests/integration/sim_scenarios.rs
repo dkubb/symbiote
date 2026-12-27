@@ -9,6 +9,8 @@ mod artifact_damage;
 #[cfg(feature = "file-store")]
 #[path = "sim_scenarios/atlas_contracts.rs"]
 mod atlas_contracts;
+#[path = "sim_scenarios/cancel_wait.rs"]
+mod cancel_wait;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/cgroup_leaf.rs"]
 mod cgroup_leaf;

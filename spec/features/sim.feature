@@ -430,3 +430,14 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And the store holds exactly the cursor after the last number of each Job, and none for a Job without numbers
       And a second report with a used number is dropped with its number, and with whether the first one was recorded
       But it is dropped without a word if the first one was refused, and the coordinator died or settled other reports after that
+
+  Rule: A cancelled Job ends only when its worker says so, or at its own deadline
+
+    @SIM-43 @DST
+    Scenario: Cancelled Jobs whose workers end late or not at all are neither forgotten nor ended early
+      Given up to three running Jobs with one simulated clock, some with a deadline
+      When they are cancelled, acknowledge the right or a wrong request, and send their ends early, late, twice or not at all, and the Coordinator dies now and then
+      Then an acknowledgement counts only for a running Job and with the request of that Job, and the Job can't succeed after it
+      And an acknowledged Job fails as timed out exactly from its deadline on
+      And a tick without progress fails as overdue exactly from the end of the wait on, which starts again on recovery, and changes nothing
+      And each Job that did not end keeps its place in the admission count

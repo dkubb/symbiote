@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use crate::artifact_damage::run_artifact_damage_chaos;
+use crate::cancel_wait::run_cancel_wait_chaos;
 use crate::cgroup_leaf::run_cgroup_leaf_chaos;
 use crate::extra_args::run_extra_args_chaos;
 use crate::log_creation::run_log_creation_chaos;
@@ -129,6 +130,7 @@ seed_tracks! {
     inactivity => |seed, _| check(crate::inactivity::run_liveness_chaos(seed));
     artifact_damage => |seed, _| check(run_artifact_damage_chaos(seed));
     log_creation => |seed, _| check(run_log_creation_chaos(seed));
+    cancel_wait => |seed, _| check(run_cancel_wait_chaos(seed));
     mixed_reports => |seed, _| check(run_mixed_report_chaos(seed));
     noisy_reports => |seed, _| check(run_noisy_report_chaos(seed));
     preference_rulings => |seed, _| check(run_preference_ruling_chaos(seed));
