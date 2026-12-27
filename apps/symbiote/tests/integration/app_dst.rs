@@ -44,6 +44,9 @@ use symbiote_sim::{
     simulate_crash,
 };
 
+#[path = "app_dst/resume_settings.rs"]
+mod resume_settings;
+
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct ScratchDir(PathBuf);
@@ -731,7 +734,10 @@ impl ProcessSpawner for AppDstSpawner {
             guard.timings.push((task_name.clone(), now_ms, None, false));
             (attempt, idx)
         };
-        let (hanging, output) = self.build_output(&task_name, attempt);
+        let (hanging, mut output) = self.build_output(&task_name, attempt);
+        if spec.program.as_str().contains("codex") && !output.stdout.is_empty() {
+            output.stdout = as_codex_event(&output.stdout);
+        }
         if hanging && let Ok(mut guard) = self.world.lock() {
             guard.timings[timing_idx].3 = true;
         }
@@ -744,6 +750,14 @@ impl ProcessSpawner for AppDstSpawner {
             killed: false,
         })
     }
+}
+
+/// The answer in `agy_output` as the event that `codex exec --json` prints.
+fn as_codex_event(agy_output: &str) -> String {
+    let answer = serde_json::from_str::<Value>(agy_output)
+        .map_or_else(|_| agy_output.to_owned(), |body| body["structured_output"].to_string());
+    let item = json!({ "type": "agent_message", "text": answer });
+    json!({ "type": "item.completed", "item": item }).to_string()
 }
 
 fn parse_run_plan_opts(args: &[&str]) -> Result<RunPlanOptions, String> {
@@ -1893,7 +1907,7 @@ mod seed_window {
     use symbiote_runtime::SystemClock;
     use symbiote_sim::{DST_RECEIPT_DIR_ENV, run_seed_window_track_with_env};
 
-    use super::{run_app_crash_and_resume_seed, run_app_power_loss_seed};
+    use super::{resume_settings, run_app_crash_and_resume_seed, run_app_power_loss_seed};
 
     /// Print a failure on its own lines because `assert_eq!` escapes line breaks.
     fn report(failure: String) -> String {
@@ -1938,6 +1952,15 @@ mod seed_window {
     #[test]
     fn app_power_loss() {
         let result = run_track("app_power_loss", |seed, _| run_app_power_loss_seed(seed));
+        assert_eq!(result.map_err(report), Ok(()));
+    }
+
+    /// Seed-window track of `run-plan --resume` with other settings and older bindings files.
+    ///
+    /// Bound to `spec/features/app.feature` (`@APP-44`, `@APP-45`).
+    #[test]
+    fn app_resume_settings() {
+        let result = run_track("app_resume_settings", |seed, _| resume_settings::check_seed(seed));
         assert_eq!(result.map_err(report), Ok(()));
     }
 

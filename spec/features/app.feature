@@ -446,3 +446,14 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then each track executes every seed in the requested window and records a receipt with the window, elapsed duration, and whether it passed or failed when a receipt directory is configured
       And a seed-specific application defect fails the track only when the requested window includes that seed and reports the failing seed, track name, and replay command
       And without a requested window each track executes a bounded default window so ordinary test suites stay fast
+
+  Rule: run-plan --resume refuses each changed setting by name, over each supported version of plan_bindings.json
+
+    @APP-45
+    Scenario: A resume with a changed setting is refused by the name of the setting and changes nothing
+      Given a run-plan Session that stopped at any point, with a plan_bindings.json of the current version or cut down to what an older version wrote
+      When run-plan --resume changes the capacity, worker mode, catalog, provider, model or a forwarded variable that the file holds
+      Then the resume is refused by the name of that setting, prints no progress, starts no worker and changes no byte in the state directory
+      And a file without a base directory is refused unless it has an absolute directory for each task
+      When run-plan --resume repeats the settings of the file, leaves the capacity out, or names a provider that the file does not hold
+      Then the Session goes on to the result of its plan, also after a refused resume
