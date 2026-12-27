@@ -55,8 +55,9 @@ impl ProcessSpawner for SlowProvider {
     }
 }
 
-/// Run both tasks and return the texts of the signals in the log.
-fn signals_of_a_slow_run(label: &str) -> Result<Vec<String>, Box<dyn Error>> {
+/// Run both tasks and return the texts of the signals in the log. With `log_in_use`, another
+/// program has the log open while the first job runs.
+fn signals_of_a_slow_run(label: &str, mut log_in_use: bool) -> Result<Vec<String>, Box<dyn Error>> {
     let tmp = ScenarioTempDir::new(label)?;
     let (plan, state) = (tmp.0.join("plan.yaml"), tmp.0.join("state"));
     std::fs::write(&plan, PLAN)?;
@@ -67,6 +68,7 @@ fn signals_of_a_slow_run(label: &str) -> Result<Vec<String>, Box<dyn Error>> {
         return Err("not run-plan".into());
     };
 
+    let mut other = None;
     let clock = Arc::new(ManualClock::new());
     let hand = Arc::clone(&clock);
     let _summary = execute_plan_with_spawner_and_clock(
@@ -76,7 +78,15 @@ fn signals_of_a_slow_run(label: &str) -> Result<Vec<String>, Box<dyn Error>> {
         |_| {
             let _ = hand.advance(BETWEEN_LOOKS);
         },
-        |_| {},
+        |line| {
+            if log_in_use && line.contains("\"event\":\"job_submitted\"") {
+                other = Some(FileSignalLogStore::open(&log));
+                log_in_use = false;
+            }
+            if line.contains("\"event\":\"job_succeeded\"") {
+                other = None;
+            }
+        },
     )?;
 
     let log = FileSignalLogStore::load_readonly(&log)?;
@@ -93,10 +103,24 @@ fn signals_of_a_slow_run(label: &str) -> Result<Vec<String>, Box<dyn Error>> {
 #[test]
 #[should_panic(expected = "each slow job is one signal")]
 fn a_slow_job_is_one_signal() {
-    let signals = signals_of_a_slow_run("slow-job-signal");
+    let signals = signals_of_a_slow_run("slow-job-signal", false);
 
     assert!(signals.is_ok(), "the run did not work: {signals:?}");
     let signals = signals.unwrap_or_default();
     let about = |job: &str| signals.iter().filter(|text| text.contains(job)).count();
     assert_eq!((about("job 1:"), about("job 2:")), (1, 1), "each slow job is one signal");
+}
+
+/// Known flaw: `T-BUG-RUN-PLAN-LOSES-SIGNALS-AFTER-BUSY-LOG`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the log is free again, but has no signal about job 2")]
+fn a_log_that_was_in_use_gets_the_later_signals() {
+    let signals = signals_of_a_slow_run("busy-signal-log", true);
+
+    assert!(signals.is_ok(), "the run did not work: {signals:?}");
+    let signals = signals.unwrap_or_default();
+    assert!(
+        signals.iter().any(|text| text.contains("job 2:")),
+        "the log is free again, but has no signal about job 2: {signals:?}"
+    );
 }
