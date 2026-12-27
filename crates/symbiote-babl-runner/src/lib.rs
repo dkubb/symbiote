@@ -33,10 +33,11 @@ pub use crate::babl_f::{
 };
 pub use crate::backtest::{
     BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_TARGET_PREFIX, BACKTEST_WORKTREE_PREFIX,
-    BablFBacktestOptions, BablFBacktestOutput, BurndownReport, DEFAULT_BACKTEST_PLAN_FILE,
-    DEFAULT_BACKTEST_REPO, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
-    execute_babl_f_backtest_with_ports, parse_autofix_tool_kind_arg, parse_burndown_mode_arg,
-    parse_candidate_detector_kind_arg,
+    BablFBacktestOptions, BablFBacktestOutput, BacktestEvaluation, BurndownReport,
+    ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_REPO,
+    DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome, DraftBranchName, classify_detector_outcome,
+    classify_detector_run, decide_backtest_evaluation, execute_babl_f_backtest_with_ports,
+    parse_autofix_tool_kind_arg, parse_burndown_mode_arg, parse_candidate_detector_kind_arg,
 };
 pub use crate::error::RunnerError;
 pub use crate::review::{

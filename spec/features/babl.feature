@@ -199,6 +199,7 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Then detached scratch worktrees evaluate the pre-fix parent commit and fix commit using isolated target directories without modifying main or the active working tree
       And omitting an explicit scratch directory isolates default backtest scratch directories per repository under the common Git directory digest
       And every scratch worktree is removed deterministically even when detector execution fails
+      And a detector run that terminates by signal, fails to compile, fails to read its rule, or executes zero matching tests or checks fails closed without producing a BacktestVerdict or writing to the signal log
       And a format_version 1 ToolCandidateBacktested observation with ReproWitness HistoricalBacktest and MaintenanceFootprint is appended durably matching the checked-in V1 backtest golden fixture
 
   Rule: Opt-in sandboxed burn-down requires a ratified rule and never mutates main

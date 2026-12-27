@@ -732,15 +732,68 @@ impl ProcessRunner for RealGitInspectingRunner {
             .as_ref()
             .and_then(|wd| fs::read_to_string(Path::new(wd.as_str()).join("src/lib.rs")).ok())
             .unwrap_or_default();
-        if src.contains(".unwrap()") {
-            let code = ExitCode::new(1);
-            Ok(Some(ProcessOutput::new(
-                ProcessExit::Exited(code),
-                "",
-                "src/lib.rs:1: error: clippy::unwrap_used\n",
-            )))
-        } else {
-            Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "ok\n", "")))
+        let words: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        let has_bug = src.contains(".unwrap()");
+        match (spec.program.as_str(), words.as_slice()) {
+            ("cargo", ["clippy", ..]) => {
+                if has_bug {
+                    let msg = r#"{"reason":"compiler-message","message":{"level":"error","message":"used unwrap","code":{"code":"clippy::unwrap_used"},"rendered":"src/lib.rs:1: error: clippy::unwrap_used\n"}}"#;
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::Exited(ExitCode::new(101)),
+                        format!("{msg}\n"),
+                        "",
+                    )))
+                } else {
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        r#"{"reason":"build-finished","success":true}"#,
+                        "",
+                    )))
+                }
+            }
+            ("ast-grep", _) => {
+                if has_bug {
+                    let msg = r#"{"file":"src/lib.rs","range":{"start":{"line":0,"column":20}},"ruleId":"unwrap","text":"Some(1).unwrap()"}"#;
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::Exited(ExitCode::new(1)),
+                        format!("{msg}\n"),
+                        "Error: 1 error(s) found in code.\n",
+                    )))
+                } else {
+                    Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "", "")))
+                }
+            }
+            ("cargo", ["xtask", "verify", ..]) => {
+                if has_bug {
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::Exited(ExitCode::new(1)),
+                        "",
+                        "xtask `verify` failed: src/lib.rs uses unwrap\n",
+                    )))
+                } else {
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        "verify: passed no-Python, AST hygiene, and SDLC ratchets\n",
+                        "",
+                    )))
+                }
+            }
+            ("cargo", ["test", ..]) => {
+                if has_bug {
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::Exited(ExitCode::new(101)),
+                        "running 1 test\ntest babl_20 ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+                        "",
+                    )))
+                } else {
+                    Ok(Some(ProcessOutput::new(
+                        ProcessExit::SUCCESS,
+                        "running 1 test\ntest babl_20 ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+                        "",
+                    )))
+                }
+            }
+            _ => Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "ok\n", ""))),
         }
     }
 }

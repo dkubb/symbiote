@@ -25,18 +25,19 @@ use symbiote_runtime::{
 
 use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
 use symbiote_babl_runner::backtest::{
-    BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_TARGET_PREFIX, BablFBacktestOptions, BacktestPrograms,
-    BacktestRuntimeBins, BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS,
-    DraftBranchName, admit_and_encode_backtest_event, autofix_command_spec,
+    BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_TARGET_PREFIX, BablFBacktestOptions,
+    BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins, BurndownReport,
+    ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS,
+    DetectorRunOutcome, DraftBranchName, admit_and_encode_backtest_event, autofix_command_spec,
     build_backtest_event_from_summary, build_maintenance_footprint, clamp_finding_count,
-    count_detector_findings, default_autofix_tool_for, derive_burndown_task_id,
-    derive_default_rule_id_with_prefix, detector_command_spec,
-    evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
-    execute_babl_f_backtest_with_programs, execute_draft_branch_burndown, extract_catch_witness,
-    measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
-    parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
-    parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
-    prepare_isolated_target_dir,
+    classify_detector_outcome, classify_detector_run, decide_backtest_evaluation,
+    default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_prefix,
+    detector_command_spec, evaluate_commit_in_detached_worktree,
+    execute_babl_f_backtest_with_ports, execute_babl_f_backtest_with_programs,
+    execute_draft_branch_burndown, measure_candidate_spec_footprint, parse_autofix_tool_kind_arg,
+    parse_backtest_repo_path, parse_backtest_rule_id, parse_backtest_summary,
+    parse_backtest_working_dir, parse_burndown_mode_arg, parse_candidate_detector_kind_arg,
+    parse_porcelain_changed_files, prepare_isolated_target_dir,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
@@ -90,6 +91,21 @@ impl ScriptedRunner {
     fn env_out(code: u8, stdout: &str, stderr: &str) -> ScriptStep {
         let exit = ProcessExit::Exited(ExitCode::new(code));
         ScriptStep::Env(Ok(Some(ProcessOutput::new(exit, stdout, stderr))))
+    }
+
+    fn env_signaled(stderr: &str) -> ScriptStep {
+        ScriptStep::Env(Ok(Some(ProcessOutput::new(ProcessExit::Signaled, "", stderr))))
+    }
+
+    fn clippy_hit() -> ScriptStep {
+        Self::env_out(
+            101,
+            concat!(
+                r#"{"reason":"compiler-message","message":{"level":"error","message":"used unwrap","code":{"code":"clippy::unwrap_used"},"rendered":"src/lib.rs:1: error: clippy::unwrap_used\n"}}"#,
+                "\n"
+            ),
+            "",
+        )
     }
 }
 
@@ -478,19 +494,6 @@ fn footprint_findings_witness_and_porcelain_helpers_cover_all_branches() -> Resu
         .is_err()
     );
 
-    assert_eq!(count_detector_findings("line1\nline2", "", true), 0);
-    assert_eq!(count_detector_findings("line1\n\nline2\n", "", false), 2);
-    assert_eq!(count_detector_findings("  ", "err1\n", false), 1);
-    assert_eq!(count_detector_findings("", "", false), 1);
-
-    assert_eq!(extract_catch_witness("ok", "", true), None);
-    assert_eq!(extract_catch_witness("", "err\x07line\nsecond", false), Some("errline".to_owned()));
-    assert_eq!(extract_catch_witness("out line", "  ", false), Some("out line".to_owned()));
-    assert_eq!(
-        extract_catch_witness("", "", false),
-        Some("detector exited with non-zero status".to_owned())
-    );
-
     assert_eq!(
         parse_porcelain_changed_files(" M src/lib.rs\r\n?? a.rs\nab\nM   \n"),
         vec!["src/lib.rs".to_owned(), "a.rs".to_owned()]
@@ -677,7 +680,7 @@ fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<
         ScriptedRunner::ok_out(PARENT_OID),
         ScriptedRunner::ok_out(".git\n"), // common git dir for default scratch isolation
         ScriptedRunner::ok_out(""),       // pre worktree add
-        ScriptedRunner::env_out(1, "", "error: unwrap_used found"),
+        ScriptedRunner::clippy_hit(),
         ScriptedRunner::ok_out(""), // pre worktree remove
         ScriptedRunner::ok_out(""), // pre worktree prune
         ScriptedRunner::ok_out(""), // post worktree add
@@ -712,7 +715,7 @@ fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<
     let mut q_runner = ScriptedRunner::new(vec![
         ScriptedRunner::ok_out(PARENT_OID),
         ScriptedRunner::ok_out(""),
-        ScriptedRunner::env_out(1, "hit", ""),
+        ScriptedRunner::clippy_hit(),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
@@ -736,7 +739,7 @@ fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<
         let mut steps = vec![
             ScriptedRunner::ok_out(PARENT_OID),
             ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::clippy_hit(),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
@@ -866,7 +869,7 @@ fn execute_backtest_fails_closed_on_all_error_paths() -> Result<(), String> {
         vec![
             ScriptedRunner::ok_out(PARENT_OID),
             ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::clippy_hit(),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::err_out(128, "", "post wt add fail"),
@@ -954,7 +957,7 @@ fn execute_backtest_fails_closed_on_path_runtime_overflow_and_append_errors() ->
     let mut r_slow = ScriptedRunner::new(vec![
         ScriptedRunner::ok_out(PARENT_OID),
         ScriptedRunner::ok_out(""),
-        ScriptedRunner::env_out(1, "hit", ""),
+        ScriptedRunner::clippy_hit(),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
@@ -984,7 +987,7 @@ fn execute_backtest_fails_closed_on_admit_overflow_and_unwritable_log() -> Resul
     let mut r_ov = ScriptedRunner::new(vec![
         ScriptedRunner::ok_out(PARENT_OID),
         ScriptedRunner::ok_out(""),
-        ScriptedRunner::env_out(1, "hit", ""),
+        ScriptedRunner::clippy_hit(),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
@@ -1012,7 +1015,7 @@ fn execute_backtest_fails_closed_on_admit_overflow_and_unwritable_log() -> Resul
     let mut r_unw = ScriptedRunner::new(vec![
         ScriptedRunner::ok_out(PARENT_OID),
         ScriptedRunner::ok_out(""),
-        ScriptedRunner::env_out(1, "hit", ""),
+        ScriptedRunner::clippy_hit(),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
@@ -1054,7 +1057,7 @@ fn execute_backtest_burndown_error_paths_clean_up_and_fail_closed() -> Result<()
         let mut r = ScriptedRunner::new(vec![
             ScriptedRunner::ok_out(PARENT_OID),
             ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::clippy_hit(),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
@@ -1102,7 +1105,7 @@ fn execute_backtest_burndown_error_paths_clean_up_and_fail_closed() -> Result<()
         let mut steps = vec![
             ScriptedRunner::ok_out(PARENT_OID),
             ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::clippy_hit(),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
@@ -1135,7 +1138,7 @@ fn execute_backtest_resolves_default_signal_log_and_fails_closed() -> Result<(),
         ScriptedRunner::ok_out(&format!("{}\n", common_git.display())),
         ScriptedRunner::ok_out(PARENT_OID),
         ScriptedRunner::ok_out(""),
-        ScriptedRunner::env_out(1, "caught", ""),
+        ScriptedRunner::clippy_hit(),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
@@ -1154,7 +1157,7 @@ fn execute_backtest_resolves_default_signal_log_and_fails_closed() -> Result<(),
         ScriptedRunner::ok_out(&format!("{}\n", common_git.display())),
         ScriptedRunner::ok_out(PARENT_OID),
         ScriptedRunner::ok_out(""),
-        ScriptedRunner::env_out(1, "caught", ""),
+        ScriptedRunner::clippy_hit(),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
         ScriptedRunner::ok_out(""),
@@ -1262,7 +1265,7 @@ mod execute_babl_f_backtest_with_programs {
             }
             steps.extend([
                 ScriptedRunner::ok_out(""),
-                ScriptedRunner::env_out(1, "", "caught"),
+                ScriptedRunner::clippy_hit(),
                 ScriptedRunner::ok_out(""),
                 ScriptedRunner::ok_out(""),
                 ScriptedRunner::ok_out(""),
@@ -1316,7 +1319,7 @@ mod execute_babl_f_backtest_with_programs {
         let mut qr = ScriptedRunner::new(vec![
             ScriptedRunner::ok_out(PARENT_OID),
             ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::clippy_hit(),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
@@ -1342,7 +1345,7 @@ mod execute_babl_f_backtest_with_programs {
         let mut dr = ScriptedRunner::new(vec![
             ScriptedRunner::ok_out(PARENT_OID),
             ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::clippy_hit(),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
@@ -1392,7 +1395,7 @@ mod execute_babl_f_backtest_with_programs {
         let mut queue_fail_runner = ScriptedRunner::new(vec![
             ScriptedRunner::ok_out(PARENT_OID),
             ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::clippy_hit(),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
@@ -1415,7 +1418,7 @@ mod execute_babl_f_backtest_with_programs {
         let mut draft_fail_runner = ScriptedRunner::new(vec![
             ScriptedRunner::ok_out(PARENT_OID),
             ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::clippy_hit(),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
@@ -1604,7 +1607,7 @@ mod execute_babl_f_backtest_with_programs {
         let mut r_ov = ScriptedRunner::new(vec![
             ScriptedRunner::ok_out(PARENT_OID),
             ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(1, "h", ""),
+            ScriptedRunner::clippy_hit(),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
@@ -1623,15 +1626,24 @@ mod execute_babl_f_backtest_with_programs {
             .is_err()
         );
 
+        let locked_log = dir.join("locked-s.jsonl");
+        fs::write(&locked_log, "").map_err(|e| e.to_string())?;
+        let lock_f = fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&locked_log)
+            .map_err(|e| e.to_string())?;
+        let held_lock = symbiote_babl_runner::lock_exclusive_file(lock_f, "hold programs log")
+            .map_err(|e| e.to_string())?;
         let mut unw_o = base_opts(&dir)?;
         unw_o.signal_log = Some(
-            SignalLogPath::try_new(blocker.join("s.jsonl").to_string_lossy().into_owned())
+            SignalLogPath::try_new(locked_log.to_string_lossy().into_owned())
                 .map_err(|e| e.to_string())?,
         );
         let mut r_unw = ScriptedRunner::new(vec![
             ScriptedRunner::ok_out(PARENT_OID),
             ScriptedRunner::ok_out(""),
-            ScriptedRunner::env_out(1, "h", ""),
+            ScriptedRunner::clippy_hit(),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
@@ -1649,8 +1661,657 @@ mod execute_babl_f_backtest_with_programs {
             )
             .is_err()
         );
+        drop(held_lock);
 
         drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn fails_closed_when_pre_or_post_detector_did_not_run() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-did-not-run");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(38).ok_or("nz")?);
+        let opts = base_opts(&dir)?;
+
+        // Pre-fix signaled with error text -> Err, no signal written.
+        let mut r_pre_sig = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_signaled("killed by signal"),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ]);
+        let pre_err = execute_babl_f_backtest_with_programs(
+            &opts,
+            &mut r_pre_sig,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .expect_err("signaled pre-fix detector must fail closed");
+        assert!(pre_err.to_string().contains("pre-fix"));
+        assert!(pre_err.to_string().contains("killed by signal"));
+        assert!(!dir.join("signals.jsonl").exists());
+
+        // Pre-fix DidNotRun with empty stdout/stderr covers fallback error excerpt.
+        let mut r_pre_empty = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(101, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ]);
+        let empty_err = execute_babl_f_backtest_with_programs(
+            &opts,
+            &mut r_pre_empty,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .expect_err("empty compile failure must fail closed");
+        assert!(empty_err.to_string().contains("no detector output"));
+
+        // Post-fix compile error (exit 101 without matching clippy lint) -> Err, no signal written.
+        let mut r_post_err = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::clippy_hit(),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(101, "", "error: could not compile"),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ]);
+        let post_err = execute_babl_f_backtest_with_programs(
+            &opts,
+            &mut r_post_err,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .expect_err("post-fix compile failure must fail closed");
+        assert!(post_err.to_string().contains("post-fix"));
+        assert!(post_err.to_string().contains("error: could not compile"));
+        assert!(!dir.join("signals.jsonl").exists());
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+}
+
+mod classify_detector_outcome {
+    use super::*;
+
+    #[test]
+    fn enforces_signal_clean_findings_and_did_not_run_partition() {
+        let one = NonZeroU32::MIN;
+        let three = NonZeroU32::new(3).expect("non-zero");
+        let ex0 = ProcessExit::SUCCESS;
+        let ex1 = ProcessExit::Exited(ExitCode::new(1));
+        let ex6 = ProcessExit::Exited(ExitCode::new(6));
+
+        // Signal is always DidNotRun regardless of evidence flags.
+        for confirmed_clean in [false, true] {
+            for finding_exit_allowed in [false, true] {
+                for findings in [None, Some(one), Some(three)] {
+                    assert_eq!(
+                        classify_detector_outcome(
+                            ProcessExit::Signaled,
+                            confirmed_clean,
+                            finding_exit_allowed,
+                            findings,
+                        ),
+                        DetectorRunOutcome::DidNotRun
+                    );
+                }
+            }
+        }
+
+        // Exit 0 requires confirmed_clean.
+        assert_eq!(classify_detector_outcome(ex0, true, false, None), DetectorRunOutcome::Clean);
+        assert_eq!(
+            classify_detector_outcome(ex0, true, true, Some(one)),
+            DetectorRunOutcome::Clean
+        );
+        assert_eq!(
+            classify_detector_outcome(ex0, false, true, Some(one)),
+            DetectorRunOutcome::DidNotRun
+        );
+
+        // Non-zero exit requires both finding_exit_allowed and Some(count).
+        assert_eq!(
+            classify_detector_outcome(ex1, true, true, Some(three)),
+            DetectorRunOutcome::Findings(three)
+        );
+        assert_eq!(classify_detector_outcome(ex1, true, true, None), DetectorRunOutcome::DidNotRun);
+        assert_eq!(
+            classify_detector_outcome(ex6, true, false, Some(one)),
+            DetectorRunOutcome::DidNotRun
+        );
+    }
+}
+
+mod decide_backtest_evaluation {
+    use super::*;
+
+    #[test]
+    fn covers_all_nine_outcome_pairs_and_fails_closed_on_did_not_run() {
+        let one = NonZeroU32::MIN;
+        let two = NonZeroU32::new(2).expect("non-zero");
+
+        // Any DidNotRun on either side returns None.
+        for other in [
+            DetectorRunOutcome::Clean,
+            DetectorRunOutcome::Findings(one),
+            DetectorRunOutcome::DidNotRun,
+        ] {
+            assert_eq!(decide_backtest_evaluation(DetectorRunOutcome::DidNotRun, other), None);
+            assert_eq!(decide_backtest_evaluation(other, DetectorRunOutcome::DidNotRun), None);
+        }
+
+        assert_eq!(
+            decide_backtest_evaluation(DetectorRunOutcome::Clean, DetectorRunOutcome::Clean),
+            Some(BacktestEvaluation {
+                pre_fix_caught: false,
+                post_fix_false_positives: 0,
+                verdict: BacktestVerdict::MissedPreFix,
+            })
+        );
+        assert_eq!(
+            decide_backtest_evaluation(
+                DetectorRunOutcome::Clean,
+                DetectorRunOutcome::Findings(two)
+            ),
+            Some(BacktestEvaluation {
+                pre_fix_caught: false,
+                post_fix_false_positives: 2,
+                verdict: BacktestVerdict::MissedPreFix,
+            })
+        );
+        assert_eq!(
+            decide_backtest_evaluation(
+                DetectorRunOutcome::Findings(one),
+                DetectorRunOutcome::Clean
+            ),
+            Some(BacktestEvaluation {
+                pre_fix_caught: true,
+                post_fix_false_positives: 0,
+                verdict: BacktestVerdict::CleanCatch,
+            })
+        );
+        assert_eq!(
+            decide_backtest_evaluation(
+                DetectorRunOutcome::Findings(one),
+                DetectorRunOutcome::Findings(two)
+            ),
+            Some(BacktestEvaluation {
+                pre_fix_caught: true,
+                post_fix_false_positives: 2,
+                verdict: BacktestVerdict::PostFixFalsePositive,
+            })
+        );
+    }
+}
+
+mod detector_command_spec {
+    use super::*;
+
+    #[test]
+    fn emits_structured_flags_for_clippy_and_ast_grep_scan() -> Result<(), String> {
+        let dir = fresh_dir("rti-detector-cmd");
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let wd = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+
+        let lint =
+            CandidateSpec::try_new("clippy::unwrap_used".to_owned()).map_err(|e| e.to_string())?;
+        let clippy = detector_command_spec(
+            CandidateDetectorKind::ClippyConfig,
+            &lint,
+            wd.clone(),
+            &programs,
+        );
+        assert_eq!(clippy.program.as_str(), "cargo");
+        assert_eq!(
+            clippy.args.as_slice(),
+            [
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--message-format=json",
+                "--",
+                "-D",
+                "clippy::unwrap_used",
+            ]
+        );
+
+        let yml = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+        let scan_yml =
+            detector_command_spec(CandidateDetectorKind::AstGrepRule, &yml, wd.clone(), &programs);
+        assert_eq!(scan_yml.program.as_str(), "ast-grep");
+        assert_eq!(
+            scan_yml.args.as_slice(),
+            ["scan", "--rule", "rule.yml", "--error", "--json=stream", "."]
+        );
+
+        let long_rule =
+            CandidateSpec::try_new("rule.yaml".to_owned()).map_err(|e| e.to_string())?;
+        let scan_long = detector_command_spec(
+            CandidateDetectorKind::AstGrepRule,
+            &long_rule,
+            wd.clone(),
+            &programs,
+        );
+        assert_eq!(scan_long.args.as_slice()[0], "scan");
+
+        let pat = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        let run_pat =
+            detector_command_spec(CandidateDetectorKind::AstGrepRule, &pat, wd.clone(), &programs);
+        assert_eq!(
+            run_pat.args.as_slice(),
+            ["run", "--pattern", "$X.unwrap()", "--lang", "rust", "--error", "."]
+        );
+
+        let verify_all = CandidateSpec::try_new("verify".to_owned()).map_err(|e| e.to_string())?;
+        let v_all = detector_command_spec(
+            CandidateDetectorKind::XtaskVerifyCheck,
+            &verify_all,
+            wd.clone(),
+            &programs,
+        );
+        assert_eq!(v_all.args.as_slice(), ["xtask", "verify"]);
+
+        let chk = CandidateSpec::try_new("glossary".to_owned()).map_err(|e| e.to_string())?;
+        let v_chk = detector_command_spec(
+            CandidateDetectorKind::XtaskVerifyCheck,
+            &chk,
+            wd.clone(),
+            &programs,
+        );
+        assert_eq!(v_chk.args.as_slice(), ["xtask", "verify", "--check", "glossary"]);
+
+        let gen_spec =
+            detector_command_spec(CandidateDetectorKind::GeneratorImprovement, &chk, wd, &programs);
+        assert_eq!(gen_spec.program.as_str(), "cargo");
+        assert_eq!(gen_spec.args.as_slice(), ["test", "--workspace", "glossary"]);
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+}
+
+mod classify_detector_run {
+    use super::*;
+
+    #[test]
+    fn classifies_clippy_findings_compile_errors_groups_and_signals() -> Result<(), String> {
+        let lint =
+            CandidateSpec::try_new("clippy::unwrap-used".to_owned()).map_err(|e| e.to_string())?;
+        let group =
+            CandidateSpec::try_new("clippy::pedantic".to_owned()).map_err(|e| e.to_string())?;
+        let ex0 = ProcessExit::SUCCESS;
+        let ex1 = ProcessExit::Exited(ExitCode::new(1));
+        let ex101 = ProcessExit::Exited(ExitCode::new(101));
+
+        // Clean exit 0, signaled, and non-101 exit.
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::ClippyConfig,
+                &lint,
+                &ProcessOutput::new(ex0, "", ""),
+            ),
+            ClassifiedDetectorRun { outcome: DetectorRunOutcome::Clean, witness: None }
+        );
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::ClippyConfig,
+                &lint,
+                &ProcessOutput::new(ProcessExit::Signaled, "", "killed"),
+            )
+            .outcome,
+            DetectorRunOutcome::DidNotRun
+        );
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::ClippyConfig,
+                &lint,
+                &ProcessOutput::new(ex1, "", "bad flag"),
+            )
+            .outcome,
+            DetectorRunOutcome::DidNotRun
+        );
+
+        // Compile error (exit 101 with non-matching error code or null code) -> DidNotRun.
+        let compile_err_json = concat!(
+            "not json\n",
+            r#"{"reason":"build-finished","success":false}"#,
+            "\n",
+            r#"{"reason":"compiler-message"}"#,
+            "\n",
+            r#"{"reason":"compiler-message","message":{"level":"warning","message":"w","code":{"code":"clippy::unwrap_used"}}}"#,
+            "\n",
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"syntax error","code":null,"children":[{"level":"note","message":"unrelated note"},{"level":"note","message":"requested on the command line with `-D clippy::other`"}]}}"#,
+            "\n",
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"type mismatch","code":{"code":"E0308"},"children":[]}}"#,
+            "\n"
+        );
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::ClippyConfig,
+                &lint,
+                &ProcessOutput::new(ex101, compile_err_json, "error: could not compile"),
+            ),
+            ClassifiedDetectorRun { outcome: DetectorRunOutcome::DidNotRun, witness: None }
+        );
+
+        // Matching lint findings count only matching error messages, with rendered witness.
+        let two_hits = concat!(
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"used unwrap","code":{"code":"clippy::unwrap_used"},"rendered":"src/lib.rs:1: error: clippy::unwrap_used\n"}}"#,
+            "\n",
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"second unwrap","code":{"code":"CLIPPY::UNWRAP_USED"}}}"#,
+            "\n"
+        );
+        let res = classify_detector_run(
+            CandidateDetectorKind::ClippyConfig,
+            &lint,
+            &ProcessOutput::new(ex101, two_hits, ""),
+        );
+        assert_eq!(res.outcome, DetectorRunOutcome::Findings(NonZeroU32::new(2).expect("2")));
+        assert_eq!(res.witness.as_deref(), Some("src/lib.rs:1: error: clippy::unwrap_used"));
+
+        // Lint group matched via children note and summary fallback when rendered is absent.
+        let group_hit = concat!(
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"doc markdown issue","code":{"code":"clippy::doc_markdown"},"children":[{"level":"note","message":"requested on the command line with `-D clippy::pedantic`"}]}}"#,
+            "\n"
+        );
+        let g_res = classify_detector_run(
+            CandidateDetectorKind::ClippyConfig,
+            &group,
+            &ProcessOutput::new(ex101, group_hit, ""),
+        );
+        assert_eq!(g_res.outcome, DetectorRunOutcome::Findings(NonZeroU32::MIN));
+        assert_eq!(g_res.witness.as_deref(), Some("doc markdown issue"));
+
+        // Matching lint with blank rendered/message falls back to stderr/default witness.
+        let blank_hit = concat!(
+            r#"{"reason":"compiler-message","message":{"level":"error","message":"","rendered":"  ","code":{"code":"clippy::unwrap_used"}}}"#,
+            "\n"
+        );
+        let b_res = classify_detector_run(
+            CandidateDetectorKind::ClippyConfig,
+            &lint,
+            &ProcessOutput::new(ex101, blank_hit, ""),
+        );
+        assert_eq!(b_res.outcome, DetectorRunOutcome::Findings(NonZeroU32::MIN));
+        assert!(b_res.witness.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_ast_grep_json_stream_array_summary_and_errors() -> Result<(), String> {
+        let rule = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+        let ex0 = ProcessExit::SUCCESS;
+        let ex1 = ProcessExit::Exited(ExitCode::new(1));
+        let ex6 = ProcessExit::Exited(ExitCode::new(6));
+
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::AstGrepRule,
+                &rule,
+                &ProcessOutput::new(ex0, "", ""),
+            ),
+            ClassifiedDetectorRun { outcome: DetectorRunOutcome::Clean, witness: None }
+        );
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::AstGrepRule,
+                &rule,
+                &ProcessOutput::new(ex6, "", "Error: Cannot read rule"),
+            ),
+            ClassifiedDetectorRun { outcome: DetectorRunOutcome::DidNotRun, witness: None }
+        );
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::AstGrepRule,
+                &rule,
+                &ProcessOutput::new(ProcessExit::Signaled, "", ""),
+            ),
+            ClassifiedDetectorRun { outcome: DetectorRunOutcome::DidNotRun, witness: None }
+        );
+
+        // JSON array: empty -> DidNotRun; populated -> exact object count and witness variants.
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::AstGrepRule,
+                &rule,
+                &ProcessOutput::new(ex1, "[]", ""),
+            )
+            .outcome,
+            DetectorRunOutcome::DidNotRun
+        );
+        let arr = r#"[{"file":"src/a.rs","range":{"start":{"line":4}},"message":"ban unwrap"},{"file":"src/b.rs","ruleId":"unwrap"},42]"#;
+        let arr_res = classify_detector_run(
+            CandidateDetectorKind::AstGrepRule,
+            &rule,
+            &ProcessOutput::new(ex1, arr, ""),
+        );
+        assert_eq!(arr_res.outcome, DetectorRunOutcome::Findings(NonZeroU32::new(2).expect("2")));
+        assert_eq!(arr_res.witness.as_deref(), Some("src/a.rs:5: ban unwrap"));
+
+        // Witness formatting variants: (file, None, detail), (None, None, detail), (file, None, None), (None, None, None).
+        for (json_line, expected_witness) in [
+            (r#"{"file":"src/a.rs","ruleId":"r1"}"#, Some("src/a.rs: r1")),
+            (r#"{"text":"x.unwrap()"}"#, Some("x.unwrap()")),
+            (r#"{"file":"src/only.rs"}"#, Some("src/only.rs")),
+            ("{}", None),
+        ] {
+            let res = classify_detector_run(
+                CandidateDetectorKind::AstGrepRule,
+                &rule,
+                &ProcessOutput::new(ex1, format!("{json_line}\nnot-json\n123\n"), ""),
+            );
+            assert_eq!(res.outcome, DetectorRunOutcome::Findings(NonZeroU32::MIN));
+            if let Some(expected) = expected_witness {
+                assert_eq!(res.witness.as_deref(), Some(expected));
+            } else {
+                assert!(res.witness.is_some());
+            }
+        }
+
+        // Multiple NDJSON stream objects count accurately.
+        let stream = "{\"file\":\"a.rs\",\"text\":\"u1\"}\n{\"file\":\"b.rs\",\"text\":\"u2\"}\n";
+        let st_res = classify_detector_run(
+            CandidateDetectorKind::AstGrepRule,
+            &rule,
+            &ProcessOutput::new(ex1, stream, "Error: 2 error(s) found in code.\n"),
+        );
+        assert_eq!(st_res.outcome, DetectorRunOutcome::Findings(NonZeroU32::new(2).expect("2")));
+
+        // Plain-text error summary count on stderr and stdout, plus zero-summary and bare fallback.
+        let sum_err = classify_detector_run(
+            CandidateDetectorKind::AstGrepRule,
+            &rule,
+            &ProcessOutput::new(ex1, "", "Error: 3 error(s) found in code.\n"),
+        );
+        assert_eq!(sum_err.outcome, DetectorRunOutcome::Findings(NonZeroU32::new(3).expect("3")));
+        let sum_out = classify_detector_run(
+            CandidateDetectorKind::AstGrepRule,
+            &rule,
+            &ProcessOutput::new(ex1, "Error: 4 error(s) found in code.\n", ""),
+        );
+        assert_eq!(sum_out.outcome, DetectorRunOutcome::Findings(NonZeroU32::new(4).expect("4")));
+        let bare = classify_detector_run(
+            CandidateDetectorKind::AstGrepRule,
+            &rule,
+            &ProcessOutput::new(
+                ex1,
+                "[not-json\n",
+                "Error: unrelated\nError: abc error(s) found in code.\nError: 0 error(s) found in code.\nline2\nline3\n",
+            ),
+        );
+        assert_eq!(bare.outcome, DetectorRunOutcome::Findings(NonZeroU32::MIN));
+        let empty = classify_detector_run(
+            CandidateDetectorKind::AstGrepRule,
+            &rule,
+            &ProcessOutput::new(ex1, "", ""),
+        );
+        assert_eq!(empty.outcome, DetectorRunOutcome::Findings(NonZeroU32::MIN));
+        assert_eq!(empty.witness.as_deref(), Some("ast_grep_rule detector reported findings"));
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_xtask_verify_outcomes() -> Result<(), String> {
+        let verify_all = CandidateSpec::try_new("verify".to_owned()).map_err(|e| e.to_string())?;
+        let glossary = CandidateSpec::try_new("glossary".to_owned()).map_err(|e| e.to_string())?;
+        let ex0 = ProcessExit::SUCCESS;
+        let ex1 = ProcessExit::Exited(ExitCode::new(1));
+        let ex101 = ProcessExit::Exited(ExitCode::new(101));
+
+        // XtaskVerifyCheck: clean confirmation, named check confirmation, failures, and invocation errors.
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::XtaskVerifyCheck,
+                &verify_all,
+                &ProcessOutput::new(ex0, "verify: passed no-Python\n", ""),
+            )
+            .outcome,
+            DetectorRunOutcome::Clean
+        );
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::XtaskVerifyCheck,
+                &verify_all,
+                &ProcessOutput::new(ex0, "ok\n", ""),
+            )
+            .outcome,
+            DetectorRunOutcome::DidNotRun
+        );
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::XtaskVerifyCheck,
+                &glossary,
+                &ProcessOutput::new(ex0, "verify: passed glossary\n", ""),
+            )
+            .outcome,
+            DetectorRunOutcome::Clean
+        );
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::XtaskVerifyCheck,
+                &glossary,
+                &ProcessOutput::new(ex0, "verify: passed no-Python\n", ""),
+            )
+            .outcome,
+            DetectorRunOutcome::DidNotRun
+        );
+        let vf_all = classify_detector_run(
+            CandidateDetectorKind::XtaskVerifyCheck,
+            &verify_all,
+            &ProcessOutput::new(ex1, "", "xtask `verify` failed: violation\n"),
+        );
+        assert_eq!(vf_all.outcome, DetectorRunOutcome::Findings(NonZeroU32::MIN));
+        assert_eq!(vf_all.witness.as_deref(), Some("xtask `verify` failed: violation"));
+        let vf_named = classify_detector_run(
+            CandidateDetectorKind::XtaskVerifyCheck,
+            &glossary,
+            &ProcessOutput::new(ex1, "xtask `verify` failed: glossary synonym found\n", ""),
+        );
+        assert_eq!(vf_named.outcome, DetectorRunOutcome::Findings(NonZeroU32::MIN));
+        assert_eq!(
+            vf_named.witness.as_deref(),
+            Some("xtask `verify` failed: glossary synonym found")
+        );
+        // Unrelated check failure, invocation errors, compile failure (101), or signal -> DidNotRun.
+        for bad_out in [
+            ProcessOutput::new(ex1, "", "xtask `verify` failed: other_check failed\n"),
+            ProcessOutput::new(ex1, "", "xtask `verify` failed: unknown verify check glossary\n"),
+            ProcessOutput::new(ex1, "xtask `verify` failed: unexpected argument glossary\n", ""),
+            ProcessOutput::new(ex1, "", "some other error\n"),
+            ProcessOutput::new(ex101, "", "error: could not compile `xtask`\n"),
+            ProcessOutput::new(ProcessExit::Signaled, "", ""),
+        ] {
+            assert_eq!(
+                classify_detector_run(
+                    CandidateDetectorKind::XtaskVerifyCheck,
+                    &glossary,
+                    &bad_out,
+                )
+                .outcome,
+                DetectorRunOutcome::DidNotRun
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_generator_improvement_outcomes() -> Result<(), String> {
+        let test_spec = CandidateSpec::try_new("babl_20".to_owned()).map_err(|e| e.to_string())?;
+        let ex0 = ProcessExit::SUCCESS;
+        let ex1 = ProcessExit::Exited(ExitCode::new(1));
+        let ex101 = ProcessExit::Exited(ExitCode::new(101));
+
+        // GeneratorImprovement: passing >= 1 test, 0 tests, malformed summary, failing tests, compile error, signal.
+        assert_eq!(
+            classify_detector_run(
+                CandidateDetectorKind::GeneratorImprovement,
+                &test_spec,
+                &ProcessOutput::new(
+                    ex0,
+                    "running 0 tests\ntest result: ok. 0 passed; 0 failed;\nrunning 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored;\n",
+                    "",
+                ),
+            )
+            .outcome,
+            DetectorRunOutcome::Clean
+        );
+        for bad_gen in [
+            ProcessOutput::new(ex0, "running 0 tests\ntest result: ok. 0 passed; 0 failed;\n", ""),
+            ProcessOutput::new(
+                ex0,
+                "test result: malformed without dot\ntest result: ok. x passed; y failed;\n",
+                "",
+            ),
+            ProcessOutput::new(ex0, "test result: ok. 1 passed; 1 failed;\n", ""),
+            ProcessOutput::new(ex101, "", "error: could not compile\n"),
+            ProcessOutput::new(ex101, "test result: ok. 1 passed; 0 failed;\n", ""),
+            ProcessOutput::new(ex1, "test result: FAILED. 0 passed; 1 failed;\n", ""),
+            ProcessOutput::new(ProcessExit::Signaled, "", ""),
+        ] {
+            assert_eq!(
+                classify_detector_run(
+                    CandidateDetectorKind::GeneratorImprovement,
+                    &test_spec,
+                    &bad_gen,
+                )
+                .outcome,
+                DetectorRunOutcome::DidNotRun
+            );
+        }
+        let g_fail = classify_detector_run(
+            CandidateDetectorKind::GeneratorImprovement,
+            &test_spec,
+            &ProcessOutput::new(
+                ex101,
+                "running 2 tests\ntest babl_20::a ... FAILED\ntest babl_20::b ... FAILED\ntest result: FAILED. 0 passed; 2 failed; 0 ignored;\n",
+                "",
+            ),
+        );
+        assert_eq!(g_fail.outcome, DetectorRunOutcome::Findings(NonZeroU32::new(2).expect("2")));
+        assert_eq!(g_fail.witness.as_deref(), Some("test babl_20::a ... FAILED"));
+        let g_fail_summary_only = classify_detector_run(
+            CandidateDetectorKind::GeneratorImprovement,
+            &test_spec,
+            &ProcessOutput::new(ex101, "test result: FAILED. 0 passed; 1 failed;\n", ""),
+        );
+        assert_eq!(g_fail_summary_only.outcome, DetectorRunOutcome::Findings(NonZeroU32::MIN));
+        assert_eq!(
+            g_fail_summary_only.witness.as_deref(),
+            Some("test result: FAILED. 0 passed; 1 failed;")
+        );
         Ok(())
     }
 }
