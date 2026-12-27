@@ -398,18 +398,161 @@ verin::verus! {
         AvailableCapacity::remaining(capacity, admitted)
     }
 
+    /// Verified `(total, eligible)` `Created` job counts enforcing `eligible <= total`.
+    ///
+    /// Makes [`plan_disposition_action_with_eligible`] total by construction without
+    /// unverified caller preconditions.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct EligibleQueueCounts {
+        total: CreatedJobCount,
+        eligible: CreatedJobCount,
+    }
+
+    impl EligibleQueueCounts {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.eligible@ <= self.total@
+        }
+
+        /// Specification accessor for the total `Created` job count.
+        pub closed spec fn spec_total(self) -> CreatedJobCount {
+            self.total
+        }
+
+        /// Specification accessor for the eligible `Created` job count (`<= total`).
+        pub closed spec fn spec_eligible(self) -> CreatedJobCount {
+            self.eligible
+        }
+
+        /// Construct verified queue counts when `eligible <= total`.
+        #[must_use]
+        pub fn try_new(total: CreatedJobCount, eligible: CreatedJobCount) -> (out: Option<Self>)
+            ensures
+                (eligible@ <= total@) <==> out is Some,
+                out matches Some(counts) ==> (
+                    counts.spec_total() == total && counts.spec_eligible() == eligible
+                ),
+        {
+            if eligible.as_usize() <= total.as_usize() {
+                Some(Self { total, eligible })
+            } else {
+                None
+            }
+        }
+
+        /// Construct verified queue counts where every `Created` job is eligible (`eligible == total`).
+        #[must_use]
+        pub fn all_eligible(total: CreatedJobCount) -> (out: Self)
+            ensures
+                out.spec_total() == total,
+                out.spec_eligible() == total,
+        {
+            Self { total, eligible: total }
+        }
+
+        /// Return the total `Created` job count.
+        #[must_use]
+        pub fn total(self) -> (out: CreatedJobCount)
+            ensures
+                out == self.spec_total(),
+                self.spec_eligible()@ <= out@,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.total
+        }
+
+        /// Return the eligible `Created` job count (`<= total`).
+        #[must_use]
+        pub fn eligible(self) -> (out: CreatedJobCount)
+            ensures
+                out == self.spec_eligible(),
+                out@ <= self.spec_total()@,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.eligible
+        }
+    }
+
+    /// Verified non-empty selection payload returned inside [`PlannedDisposition::Selected`].
+    ///
+    /// Private fields prevent external callers from constructing an invalid zero or
+    /// oversized batch length; construct exclusively through
+    /// [`plan_disposition_action_with_eligible`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct SelectedDisposition {
+        batch_len: usize,
+        counts: BlockedCounts,
+    }
+
+    impl SelectedDisposition {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            1 <= self.batch_len
+                && self.batch_len <= 1024
+                && self.batch_len <= self.counts.spec_queued()@
+        }
+
+        /// Specification accessor for the verified non-empty batch size (`1..=1024`, `<= queued`).
+        pub closed spec fn spec_batch_len(self) -> usize {
+            self.batch_len
+        }
+
+        /// Specification accessor for the verified non-empty `(admitted, queued)` counts.
+        pub closed spec fn spec_counts(self) -> BlockedCounts {
+            self.counts
+        }
+
+        fn new(batch_len: usize, counts: BlockedCounts) -> (out: Self)
+            requires
+                1 <= batch_len,
+                batch_len <= 1024,
+                batch_len <= counts.spec_queued()@,
+            ensures
+                out.spec_batch_len() == batch_len,
+                out.spec_counts() == counts,
+        {
+            Self { batch_len, counts }
+        }
+
+        /// Return the verified non-empty batch size (`1..=1024`, `<= counts.queued()`).
+        #[must_use]
+        pub fn batch_len(self) -> (out: usize)
+            ensures
+                out == self.spec_batch_len(),
+                1 <= out && out <= 1024,
+                out <= self.spec_counts().spec_queued()@,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.batch_len
+        }
+
+        /// Return the verified non-empty `(admitted, queued)` counts for non-mutating diagnosis.
+        #[must_use]
+        pub fn counts(self) -> (out: BlockedCounts)
+            ensures
+                out == self.spec_counts(),
+                self.spec_batch_len() <= out.spec_queued()@,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.counts
+        }
+    }
+
     /// Verified payload-carrying disposition action returned by
     /// [`plan_disposition_action_with_eligible`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum PlannedDisposition {
         /// Select `1..=1024` ranked `Created` `Job`s bounded by remaining capacity and queue length,
         /// paired with the Verus-proven non-empty [`BlockedCounts`] for drain-only diagnosis.
-        Selected {
-            /// Verified non-empty batch size (`1..=1024`, `<= created`).
-            batch_len: usize,
-            /// Verified non-empty `(admitted, queued)` counts for non-mutating diagnosis.
-            counts: BlockedCounts,
-        },
+        Selected(SelectedDisposition),
         /// Block with Verus-proven non-empty [`BlockedCounts`] (`admitted > 0 || queued > 0`).
         Blocked(BlockedCounts),
         /// Report `Stuck` on unmatched guarded `Token`s with zero open jobs and zero ready work.
@@ -418,31 +561,28 @@ verin::verus! {
         Waiting,
     }
 
-    /// Plan the verified four-state [`PlannedDisposition`] when only `eligible_created`
-    /// of `total_created` `Created` `Job`s belong to `Active`, unpaused `Session`s.
+    /// Plan the verified four-state [`PlannedDisposition`] for verified [`EligibleQueueCounts`].
     ///
     /// Enforces per-`Session` pause and cancellation isolation:
-    /// - When `eligible_created > 0` and remaining capacity is positive, selects up to
-    ///   `min(eligible_created, remaining_capacity)` while preserving total queued counts
+    /// - When `queue.eligible() > 0` and remaining capacity is positive, selects up to
+    ///   `min(queue.eligible(), remaining_capacity)` while preserving total queued counts
     ///   for non-mutating diagnosis.
-    /// - When `eligible_created == 0` while `total_created > 0` (all queued jobs belong to
+    /// - When `queue.eligible() == 0` while `queue.total() > 0` (all queued jobs belong to
     ///   paused or cancelled `Session`s) or `admitted > 0`, returns `Blocked` with
-    ///   Verus-proven non-empty `(admitted, total_created)`.
+    ///   Verus-proven non-empty `(admitted, queue.total())`.
     /// - Otherwise dispatches `Stuck` or `Waiting` directly through [`classify_disposition`].
-    #[inline]
     #[must_use]
     pub fn plan_disposition_action_with_eligible(
         capacity: Capacity,
         admitted: AdmissionCount,
-        total_created: CreatedJobCount,
-        eligible_created: CreatedJobCount,
+        queue: EligibleQueueCounts,
         unmatched_tokens: UnmatchedTokenState,
         ready_work: ReadyWorkState,
     ) -> (out: PlannedDisposition)
-        requires
-            eligible_created@ <= total_created@,
         ensures
             ({
+                let total_created = queue.spec_total();
+                let eligible_created = queue.spec_eligible();
                 let eligible_queue = if eligible_created@ > 0 {
                     CreatedQueueState::NonEmpty
                 } else {
@@ -457,17 +597,18 @@ verin::verus! {
                     ready_work,
                 );
                 match out {
-                    PlannedDisposition::Selected { batch_len, counts } => (
+                    PlannedDisposition::Selected(selected) => (
                         base_kind == DispositionKind::Selected
-                        && batch_len == spec_selected_count(
+                        && selected.spec_batch_len() == spec_selected_count(
                             capacity@ as int,
                             admitted@ as int,
                             eligible_created@ as int,
                         )
-                        && 1 <= batch_len && batch_len <= 1024
-                        && batch_len <= eligible_created@
-                        && counts.spec_admitted() == admitted
-                        && counts.spec_queued() == total_created
+                        && 1 <= selected.spec_batch_len() && selected.spec_batch_len() <= 1024
+                        && selected.spec_batch_len() <= eligible_created@
+                        && selected.spec_batch_len() <= total_created@
+                        && selected.spec_counts().spec_admitted() == admitted
+                        && selected.spec_counts().spec_queued() == total_created
                         && BlockedCounts::spec_non_empty(admitted, total_created)
                     ),
                     PlannedDisposition::Blocked(counts) => (
@@ -494,12 +635,14 @@ verin::verus! {
                 }
             }),
     {
+        let total_created = queue.total();
+        let eligible_created = queue.eligible();
         let avail = available_capacity(capacity, admitted);
         if eligible_created.as_usize() > 0 && avail.as_usize() > 0 {
-            PlannedDisposition::Selected {
-                batch_len: selected_count(capacity, admitted, eligible_created),
-                counts: BlockedCounts::from_proven_non_empty(admitted, total_created),
-            }
+            PlannedDisposition::Selected(SelectedDisposition::new(
+                selected_count(capacity, admitted, eligible_created),
+                BlockedCounts::from_proven_non_empty(admitted, total_created),
+            ))
         } else if total_created.as_usize() > 0 || admitted.as_usize() > 0 {
             PlannedDisposition::Blocked(BlockedCounts::from_proven_non_empty(
                 admitted,

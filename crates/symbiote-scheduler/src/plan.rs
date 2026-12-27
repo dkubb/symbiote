@@ -12,7 +12,8 @@ use crate::domain::{
 };
 use crate::policy::{Ranker, SchedulerPolicy};
 use crate::proofs::{
-    PlannedDisposition, compare_job_order, plan_disposition_action_with_eligible, selected_count,
+    EligibleQueueCounts, PlannedDisposition, compare_job_order,
+    plan_disposition_action_with_eligible, selected_count,
 };
 
 /// Maximum number of `JobId`s permitted in one [`SelectedBatch`] (`1024`, matching `Capacity`).
@@ -361,11 +362,12 @@ fn compute_planned_disposition(
     };
     let unmatched_state =
         if unmatched.is_empty() { UnmatchedTokenState::None } else { UnmatchedTokenState::Present };
+    let queue_counts = EligibleQueueCounts::try_new(total_created_count, eligible_created_count)
+        .unwrap_or(EligibleQueueCounts::all_eligible(total_created_count));
     let planned = plan_disposition_action_with_eligible(
         capacity,
         admitted,
-        total_created_count,
-        eligible_created_count,
+        queue_counts,
         unmatched_state,
         ready_work,
     );
@@ -391,6 +393,8 @@ fn compute_session_planned_disposition(
         .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
     let eligible_created_count = CreatedJobCount::try_from_usize(eligible_created.len())
         .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
+    let queue_counts = EligibleQueueCounts::try_new(total_created_count, eligible_created_count)
+        .unwrap_or(EligibleQueueCounts::all_eligible(total_created_count));
     if eligible_created.is_empty() && total_created.is_empty() && session_admitted.as_usize() == 0 {
         let (ready_work, unmatched) = if view.session_has_ready_work(session) {
             (ReadyWorkState::Available, Vec::new())
@@ -410,8 +414,7 @@ fn compute_session_planned_disposition(
         let planned = plan_disposition_action_with_eligible(
             capacity,
             session_admitted,
-            total_created_count,
-            eligible_created_count,
+            queue_counts,
             unmatched_state,
             ready_work,
         );
@@ -420,8 +423,7 @@ fn compute_session_planned_disposition(
     let planned = plan_disposition_action_with_eligible(
         capacity,
         global_admitted,
-        total_created_count,
-        eligible_created_count,
+        queue_counts,
         UnmatchedTokenState::None,
         ReadyWorkState::None,
     );
@@ -435,9 +437,9 @@ fn plan_submissions_inner(
 ) -> SessionDisposition {
     let (planned, created, unmatched) = compute_planned_disposition(view, capacity);
     match planned {
-        PlannedDisposition::Selected { batch_len, .. } => {
+        PlannedDisposition::Selected(selected) => {
             let mut ranked = rank_jobs(&created);
-            ranked.truncate(batch_len);
+            ranked.truncate(selected.batch_len());
             SessionDisposition::Selected(SelectedBatch::from_proven_non_empty_unique(ranked))
         }
         PlannedDisposition::Blocked(counts) => SessionDisposition::Blocked(counts),
@@ -451,7 +453,7 @@ fn plan_submissions_inner(
 fn plan_diagnosis_inner(view: ExecutionView<'_>, capacity: Capacity) -> DiagnosisDisposition {
     let (planned, _created, unmatched) = compute_planned_disposition(view, capacity);
     match planned {
-        PlannedDisposition::Selected { counts, .. } => DiagnosisDisposition::Selected(counts),
+        PlannedDisposition::Selected(selected) => DiagnosisDisposition::Selected(selected.counts()),
         PlannedDisposition::Blocked(counts) => DiagnosisDisposition::Blocked(counts),
         PlannedDisposition::Stuck => DiagnosisDisposition::Stuck(
             UnmatchedTokenBatch::from_proven_non_empty_unique(unmatched),
@@ -501,9 +503,9 @@ pub fn plan_session_submissions<R: Ranker>(
     let (planned, created, unmatched) =
         compute_session_planned_disposition(*view, policy.capacity(), session);
     match planned {
-        PlannedDisposition::Selected { batch_len, .. } => {
+        PlannedDisposition::Selected(selected) => {
             let mut ranked = rank_created_jobs(&created, policy.ranker());
-            ranked.truncate(batch_len);
+            ranked.truncate(selected.batch_len());
             SessionDisposition::Selected(SelectedBatch::from_proven_non_empty_unique(ranked))
         }
         PlannedDisposition::Blocked(counts) => SessionDisposition::Blocked(counts),

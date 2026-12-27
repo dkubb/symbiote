@@ -274,8 +274,182 @@ mod compare_job_order {
     }
 }
 
+mod eligible_queue_counts {
+    use super::super::EligibleQueueCounts;
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn accepts_eligible_within_total_and_rejects_malformed_pairs() {
+            assert_eq!(
+                EligibleQueueCounts::try_new(
+                    CreatedJobCount::const_new::<0>(),
+                    CreatedJobCount::const_new::<1>(),
+                ),
+                None
+            );
+            assert_eq!(
+                EligibleQueueCounts::try_new(
+                    CreatedJobCount::const_new::<1>(),
+                    CreatedJobCount::const_new::<2>(),
+                ),
+                None
+            );
+            assert_eq!(
+                EligibleQueueCounts::try_new(
+                    CreatedJobCount::const_new::<1024>(),
+                    CreatedJobCount::const_new::<1025>(),
+                ),
+                None
+            );
+
+            for (total, eligible) in [
+                (CreatedJobCount::const_new::<0>(), CreatedJobCount::const_new::<0>()),
+                (CreatedJobCount::const_new::<2>(), CreatedJobCount::const_new::<1>()),
+                (CreatedJobCount::const_new::<1024>(), CreatedJobCount::const_new::<1024>()),
+                (
+                    CreatedJobCount::const_new::<2_147_483_647>(),
+                    CreatedJobCount::const_new::<1024>(),
+                ),
+                (
+                    CreatedJobCount::const_new::<2_147_483_647>(),
+                    CreatedJobCount::const_new::<2_147_483_647>(),
+                ),
+            ] {
+                let constructed = EligibleQueueCounts::try_new(total, eligible);
+                assert!(constructed.is_some());
+                if let Some(queue) = constructed {
+                    assert_eq!(queue.total(), total);
+                    assert_eq!(queue.eligible(), eligible);
+                }
+            }
+        }
+    }
+
+    mod all_eligible {
+        use super::*;
+
+        #[test]
+        fn matches_total_and_eligible_counts() {
+            for total in [
+                CreatedJobCount::const_new::<0>(),
+                CreatedJobCount::const_new::<5>(),
+                CreatedJobCount::const_new::<1024>(),
+            ] {
+                let queue = EligibleQueueCounts::all_eligible(total);
+                assert_eq!(queue.total(), total);
+                assert_eq!(queue.eligible(), total);
+                assert_eq!(EligibleQueueCounts::try_new(total, total), Some(queue));
+            }
+        }
+    }
+
+    mod total {
+        use super::*;
+
+        #[test]
+        fn returns_validated_total_created_count() {
+            let queue = EligibleQueueCounts::try_new(
+                CreatedJobCount::const_new::<1024>(),
+                CreatedJobCount::const_new::<3>(),
+            );
+            assert_eq!(
+                queue.map(EligibleQueueCounts::total),
+                Some(CreatedJobCount::const_new::<1024>())
+            );
+        }
+    }
+
+    mod eligible {
+        use super::*;
+
+        #[test]
+        fn returns_validated_eligible_created_count() {
+            let queue = EligibleQueueCounts::try_new(
+                CreatedJobCount::const_new::<1024>(),
+                CreatedJobCount::const_new::<3>(),
+            );
+            assert_eq!(
+                queue.map(EligibleQueueCounts::eligible),
+                Some(CreatedJobCount::const_new::<3>())
+            );
+        }
+    }
+}
+
+mod selected_disposition {
+    use super::super::{
+        EligibleQueueCounts, PlannedDisposition, SelectedDisposition,
+        plan_disposition_action_with_eligible,
+    };
+    use super::*;
+    use crate::BlockedCounts;
+
+    mod batch_len {
+        use super::*;
+
+        #[test]
+        fn returns_verified_batch_length_bounded_by_capacity_and_queued() {
+            let queue = EligibleQueueCounts::try_new(
+                CreatedJobCount::const_new::<5>(),
+                CreatedJobCount::const_new::<2>(),
+            );
+            assert!(queue.is_some());
+            if let Some(queue) = queue {
+                let planned = plan_disposition_action_with_eligible(
+                    Capacity::const_new::<4>(),
+                    AdmissionCount::const_new::<1>(),
+                    queue,
+                    UnmatchedTokenState::None,
+                    ReadyWorkState::None,
+                );
+                assert!(matches!(planned, PlannedDisposition::Selected(_)));
+                if let PlannedDisposition::Selected(selected) = planned {
+                    let _: SelectedDisposition = selected;
+                    assert_eq!(selected.batch_len(), 2);
+                    assert!(selected.batch_len() <= selected.counts().queued().as_usize());
+                }
+            }
+        }
+    }
+
+    mod counts {
+        use super::*;
+
+        #[test]
+        fn returns_total_queued_and_admitted_blocked_counts() {
+            let expected = BlockedCounts::try_new(
+                AdmissionCount::const_new::<1>(),
+                CreatedJobCount::const_new::<5>(),
+            );
+            let queue = EligibleQueueCounts::try_new(
+                CreatedJobCount::const_new::<5>(),
+                CreatedJobCount::const_new::<2>(),
+            );
+            assert!(expected.is_ok() && queue.is_some());
+            if let (Ok(expected), Some(queue)) = (expected, queue) {
+                let planned = plan_disposition_action_with_eligible(
+                    Capacity::const_new::<4>(),
+                    AdmissionCount::const_new::<1>(),
+                    queue,
+                    UnmatchedTokenState::None,
+                    ReadyWorkState::None,
+                );
+                assert!(matches!(planned, PlannedDisposition::Selected(_)));
+                if let PlannedDisposition::Selected(selected) = planned {
+                    assert_eq!(selected.counts(), expected);
+                }
+            }
+        }
+    }
+}
+
 mod plan_disposition_action_with_eligible {
-    use super::super::{PlannedDisposition, plan_disposition_action_with_eligible};
+    use super::super::{
+        EligibleQueueCounts, PlannedDisposition, plan_disposition_action_with_eligible,
+    };
     use super::*;
     use crate::BlockedCounts;
 
@@ -298,23 +472,22 @@ mod plan_disposition_action_with_eligible {
         if let (Ok(selected_counts), Ok(blocked_counts), Ok(admitted_only)) =
             (selected_counts, blocked_counts, admitted_only)
         {
-            assert_eq!(
+            assert!(matches!(
                 plan_disposition_action_with_eligible(
                     cap,
                     AdmissionCount::const_new::<1>(),
-                    CreatedJobCount::const_new::<5>(),
-                    CreatedJobCount::const_new::<5>(),
+                    EligibleQueueCounts::all_eligible(CreatedJobCount::const_new::<5>()),
                     UnmatchedTokenState::Present,
                     ReadyWorkState::None,
                 ),
-                PlannedDisposition::Selected { batch_len: 3, counts: selected_counts }
-            );
+                PlannedDisposition::Selected(selected)
+                    if selected.batch_len() == 3 && selected.counts() == selected_counts
+            ));
             assert_eq!(
                 plan_disposition_action_with_eligible(
                     cap,
                     AdmissionCount::const_new::<4>(),
-                    CreatedJobCount::const_new::<2>(),
-                    CreatedJobCount::const_new::<2>(),
+                    EligibleQueueCounts::all_eligible(CreatedJobCount::const_new::<2>()),
                     UnmatchedTokenState::Present,
                     ReadyWorkState::None,
                 ),
@@ -324,20 +497,19 @@ mod plan_disposition_action_with_eligible {
                 plan_disposition_action_with_eligible(
                     cap,
                     AdmissionCount::const_new::<1>(),
-                    CreatedJobCount::const_new::<0>(),
-                    CreatedJobCount::const_new::<0>(),
+                    EligibleQueueCounts::all_eligible(CreatedJobCount::const_new::<0>()),
                     UnmatchedTokenState::Present,
                     ReadyWorkState::None,
                 ),
                 PlannedDisposition::Blocked(admitted_only)
             );
         }
+        let empty_queue = EligibleQueueCounts::all_eligible(CreatedJobCount::const_new::<0>());
         assert_eq!(
             plan_disposition_action_with_eligible(
                 cap,
                 AdmissionCount::const_new::<0>(),
-                CreatedJobCount::const_new::<0>(),
-                CreatedJobCount::const_new::<0>(),
+                empty_queue,
                 UnmatchedTokenState::Present,
                 ReadyWorkState::None,
             ),
@@ -347,8 +519,7 @@ mod plan_disposition_action_with_eligible {
             plan_disposition_action_with_eligible(
                 cap,
                 AdmissionCount::const_new::<0>(),
-                CreatedJobCount::const_new::<0>(),
-                CreatedJobCount::const_new::<0>(),
+                empty_queue,
                 UnmatchedTokenState::Present,
                 ReadyWorkState::Available,
             ),
@@ -358,8 +529,7 @@ mod plan_disposition_action_with_eligible {
             plan_disposition_action_with_eligible(
                 cap,
                 AdmissionCount::const_new::<0>(),
-                CreatedJobCount::const_new::<0>(),
-                CreatedJobCount::const_new::<0>(),
+                empty_queue,
                 UnmatchedTokenState::None,
                 ReadyWorkState::None,
             ),
@@ -374,25 +544,33 @@ mod plan_disposition_action_with_eligible {
             AdmissionCount::const_new::<0>(),
             CreatedJobCount::const_new::<2>(),
         );
-        assert!(counts.is_ok());
-        if let Ok(counts) = counts {
-            assert_eq!(
+        let one_of_two = EligibleQueueCounts::try_new(
+            CreatedJobCount::const_new::<2>(),
+            CreatedJobCount::const_new::<1>(),
+        );
+        let zero_of_two = EligibleQueueCounts::try_new(
+            CreatedJobCount::const_new::<2>(),
+            CreatedJobCount::const_new::<0>(),
+        );
+        assert!(counts.is_ok() && one_of_two.is_some() && zero_of_two.is_some());
+        if let (Ok(counts), Some(one_of_two), Some(zero_of_two)) = (counts, one_of_two, zero_of_two)
+        {
+            assert!(matches!(
                 plan_disposition_action_with_eligible(
                     cap,
                     AdmissionCount::const_new::<0>(),
-                    CreatedJobCount::const_new::<2>(),
-                    CreatedJobCount::const_new::<1>(),
+                    one_of_two,
                     UnmatchedTokenState::None,
                     ReadyWorkState::None,
                 ),
-                PlannedDisposition::Selected { batch_len: 1, counts }
-            );
+                PlannedDisposition::Selected(selected)
+                    if selected.batch_len() == 1 && selected.counts() == counts
+            ));
             assert_eq!(
                 plan_disposition_action_with_eligible(
                     cap,
                     AdmissionCount::const_new::<0>(),
-                    CreatedJobCount::const_new::<2>(),
-                    CreatedJobCount::const_new::<0>(),
+                    zero_of_two,
                     UnmatchedTokenState::None,
                     ReadyWorkState::None,
                 ),
