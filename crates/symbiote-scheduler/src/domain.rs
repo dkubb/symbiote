@@ -337,6 +337,10 @@ verin::verus! {
 
         /// Executable predicate matching [`Self::spec_non_empty`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         fn check_non_empty(admitted: &AdmissionCount, queued: &CreatedJobCount) -> (out: bool)
             ensures
                 out == Self::spec_non_empty(*admitted, *queued),

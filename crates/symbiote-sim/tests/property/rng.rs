@@ -38,6 +38,15 @@ mod simulation_seed_triple {
             }
             // Zero-dimension triple yields no shrink candidates; Display formats all 3 streams;
             // workflow_rng/schedule_rng/fault_rng and advance match component seeds.
+            prop_assert_eq!(
+                SimulationSeedTriple::new(0, 0, 0).shrink_step(SeedDimension::Workflow),
+                None
+            );
+            let base = SimulationSeedTriple::new(10, 1, 7);
+            prop_assert!(!base.strictly_dominates_smaller(base));
+            prop_assert!(!SimulationSeedTriple::new(11, 0, 0).strictly_dominates_smaller(base));
+            prop_assert!(!SimulationSeedTriple::new(10, 2, 0).strictly_dominates_smaller(base));
+            prop_assert!(!SimulationSeedTriple::new(10, 1, 8).strictly_dominates_smaller(base));
             prop_assert!(SimulationSeedTriple::new(0, 0, 0).shrink_candidates().is_empty());
             prop_assert_eq!(
                 SimulationSeedTriple::new(1, 0, 0).shrink_candidates(),

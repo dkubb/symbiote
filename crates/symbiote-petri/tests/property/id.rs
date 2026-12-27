@@ -6,7 +6,7 @@ use super::{ExitOutputFanout, GuardTag, PlaceId, TransitionId};
 
 proptest! {
     #[test]
-    fn place_id_matches_range(raw in any::<u16>()) {
+    fn place_id_matches_range(raw in prop_oneof![Just(0u16), any::<u16>()]) {
         let expected = PlaceId::try_from_u16(raw);
         prop_assert_eq!(expected.is_some(), (1..=4096).contains(&raw));
         let raw_str = alloc::format!("{raw}");
@@ -16,7 +16,7 @@ proptest! {
     }
 
     #[test]
-    fn transition_id_matches_range(raw in any::<u16>()) {
+    fn transition_id_matches_range(raw in prop_oneof![Just(0u16), any::<u16>()]) {
         let expected = TransitionId::try_from_u16(raw);
         prop_assert_eq!(expected.is_some(), (1..=4096).contains(&raw));
         let raw_str = alloc::format!("{raw}");

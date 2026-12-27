@@ -1772,6 +1772,11 @@ verin::verus! {
         }
 
         /// Verified implementation of [`FormatVersion::decode_optional`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`UnsupportedFormatVersion`] when `raw` is `Some(found)` with
+        /// `found > 3`.
         #[inline]
         pub(crate) const fn verified_decode_optional(
             artifact: PersistedArtifactKind,

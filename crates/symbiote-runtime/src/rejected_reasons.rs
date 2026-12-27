@@ -265,6 +265,10 @@ verin::verus! {
         next_total_bytes: usize,
     }
 
+    #[expect(
+        clippy::elidable_lifetime_names,
+        reason = "Verus #[verifier::type_invariant] requires explicit named lifetime on impl"
+    )]
     impl<'a> ReasonSlot<'a> {
         #[verifier::type_invariant]
         closed spec fn inv(self) -> bool {

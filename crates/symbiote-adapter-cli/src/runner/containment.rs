@@ -455,6 +455,13 @@ verin::verus! {
         /// succeeded.
         #[inline]
         #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified containment witness constructor exercised by tests and Verus proofs"
+            )
+        )]
         pub(crate) const fn from_cgroup_v2_reaped() -> (out: Self)
             ensures
                 out.spec_basis() == TerminationProofBasis::CgroupV2Empty,
@@ -558,6 +565,13 @@ verin::verus! {
         /// [`ProcessOutput`] carrying `tier` from [`SpawnedProcess::try_wait`].
         #[inline]
         #[must_use]
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified containment witness constructor exercised by tests and Verus proofs"
+            )
+        )]
         pub(crate) const fn from_output_reaped(tier: ContainmentTier) -> (out: Self)
             ensures
                 out.spec_basis() == TerminationProofBasis::OutputReaped,

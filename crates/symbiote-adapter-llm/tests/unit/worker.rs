@@ -4812,5 +4812,24 @@ mod concurrent_gemini_worker_port {
             assert_eq!(g_conc.inner_mut().poll_sequenced_report(), None);
             assert_eq!(g_conc.inner().unacknowledged_report_seq(), None);
         }
+
+        assert_eq!(
+            crate::worker::map_transport_error(&TransportError::InsecureAuthorizationEndpoint),
+            FailureKind::ValidationRejected
+        );
+        assert_eq!(
+            crate::worker::map_transport_error(&TransportError::RequestBodyTooLarge {
+                actual: 2,
+                max: 1
+            }),
+            FailureKind::ValidationRejected
+        );
+        assert_eq!(
+            crate::worker::effective_http_timeout(
+                TimeoutSecs::const_new::<10>(),
+                Some(TimeoutSecs::const_new::<20>())
+            ),
+            TimeoutSecs::const_new::<10>()
+        );
     }
 }

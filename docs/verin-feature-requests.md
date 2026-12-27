@@ -4,7 +4,7 @@ This document tracks concrete ergonomic and verification requests raised while
 building the `symbiote` workspace against `verin`.
 
 Current workspace pin: `https://github.com/dkubb/verin.git` rev
-`6a709cfaeda9e2b112aa8e8ffa59f2bd6740c41d`. All seven original requests below
+`f90debfcad6025580227f7fcb4189b6a9d97ff0b`. All seven original requests below
 were raised against earlier `verin` revisions and are now addressed upstream as
 of rev `125026ed390ff25d6d20344377719a699ed61cb8`. They remain recorded here as
 historical context for adopting those capabilities across `symbiote`.

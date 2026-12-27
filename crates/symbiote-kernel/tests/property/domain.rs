@@ -787,6 +787,9 @@ mod domain_from_str_and_traits {
                 prop_assert_eq!(ArtifactDigest::try_from(disp.as_str()), Ok(da.clone()));
                 // Raw `:` inside a storage filename must be rejected fail-closed.
                 prop_assert!(ArtifactDigest::from_storage_file_name(da.as_str()).is_err());
+                prop_assert_eq!(da.as_inner().as_str(), da.as_str());
+                let owned_inner = da.clone().into_inner();
+                prop_assert_eq!(owned_inner.as_str(), da.as_str());
                 #[cfg(feature = "serde")]
                 {
                     if let Ok(wire) = serde_json::to_string(&da) {
@@ -796,13 +799,67 @@ mod domain_from_str_and_traits {
                     prop_assert!(serde_json::from_str::<ArtifactDigest>("123").is_err());
                 }
             }
+            // Cover labeled sha256/fnv1a128 invalid length/hex and byte < '0' rejection paths.
+            let bad_sha_len = format!("sha256:{}", "0".repeat(32));
+            let bad_sha_hex = format!("sha256:{}", "/".repeat(64));
+            let bad_fnv_len = format!("fnv1a128:{}", "0".repeat(64));
+            let bad_fnv_hex = format!("fnv1a128:{}", "/".repeat(32));
+            let bad_legacy_hex = "/".repeat(32);
+            prop_assert!(ArtifactDigest::try_new(bad_sha_len).is_err());
+            prop_assert!(ArtifactDigest::try_new(bad_sha_hex).is_err());
+            prop_assert!(ArtifactDigest::try_new(bad_fnv_len).is_err());
+            prop_assert!(ArtifactDigest::try_new(bad_fnv_hex).is_err());
+            prop_assert!(ArtifactDigest::try_new(bad_legacy_hex).is_err());
         }
 
         #[test]
-        fn retry_safety_evidence_display_and_pending_guidance_default_hold(
+        fn domain_boundary_helpers_lifecycles_and_pending_guidance_bounds_hold(
             witness_raw in 1u64..=10_000,
             use_policy in any::<bool>(),
         ) {
+            prop_assert_eq!(super::super::SessionId::try_from_u64(0), None);
+            prop_assert_eq!(super::super::RevisionId::try_from_u64(0), None);
+            prop_assert_eq!(
+                super::super::RevisionId::try_from_u64(9_223_372_036_854_775_807)
+                    .and_then(super::super::RevisionId::next),
+                None
+            );
+            prop_assert_eq!(super::super::JobId::try_from_u64(0), None);
+            prop_assert_eq!(super::super::ScopeInstanceId::try_from_u64(0), None);
+            prop_assert_eq!(super::super::CapabilityId::try_from_u16(0), None);
+            prop_assert_eq!(super::super::CapabilityId::saturating_from_u16(0).as_u16(), 1);
+            prop_assert_eq!(RetryWitnessId::try_from_u64(0), None);
+            prop_assert_eq!(RetryWitnessId::from_masked_u64(0).as_u64(), 1);
+
+            for &phase in JobPhase::members() {
+                prop_assert_eq!(phase.is_terminal(), !phase.is_open());
+            }
+            if let (Ok(in_doubt_ev), Ok(cancel_ev), Ok(ack_ev)) = (
+                EventId::try_new(1, 2),
+                EventId::try_new(1, 3),
+                EventId::try_new(1, 4),
+            ) {
+                for lc in [
+                    JobLifecycle::Created,
+                    JobLifecycle::Submitted { cancel_request: None },
+                    JobLifecycle::Running { cancel_request: None },
+                    JobLifecycle::InDoubt { in_doubt_event: in_doubt_ev, cancel_request: None },
+                    JobLifecycle::CancelObserved {
+                        cancel_event: cancel_ev,
+                        ack_event: ack_ev,
+                        bounding_deadline: None,
+                    },
+                    JobLifecycle::Succeeded { cancel_request: None },
+                    JobLifecycle::Failed { cancel_request: None },
+                    JobLifecycle::Cancelled { cancel_request: None },
+                    JobLifecycle::Retried,
+                ] {
+                    prop_assert_eq!(lc.is_admitted(), lc.phase().is_admitted());
+                    prop_assert_eq!(lc.is_open(), lc.phase().is_open());
+                    prop_assert_eq!(lc.is_terminal(), !lc.is_open());
+                }
+            }
+
             if let Some(wid) = RetryWitnessId::try_from_u64(witness_raw) {
                 let ev = if use_policy {
                     RetrySafetyEvidence::explicit_policy(wid)
@@ -812,9 +869,17 @@ mod domain_from_str_and_traits {
                 let expected = format!("{}:{}", ev.kind().as_str(), ev.witness_id());
                 prop_assert_eq!(format!("{ev}"), expected);
             }
-            let pending = PendingSteeringGuidance::default();
+            let mut pending = PendingSteeringGuidance::default();
             prop_assert!(pending.is_empty());
             prop_assert_eq!(pending.len(), 0);
+            prop_assert!(pending.can_push());
+            if let Ok(guidance) = super::super::SteeringGuidance::try_new("focus".to_owned()) {
+                for _ in 0..super::super::MAX_PENDING_STEERING_GUIDANCE {
+                    prop_assert!(pending.try_push(guidance.clone()));
+                }
+                prop_assert!(!pending.can_push());
+                prop_assert!(!pending.try_push(guidance));
+            }
         }
 
         #[cfg(feature = "serde")]

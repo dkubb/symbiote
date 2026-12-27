@@ -230,6 +230,10 @@ verin::verus! {
 
         /// Executable predicate matching [`Self::spec_consistent`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         const fn check_consistent(
             tasks: &usize,
             edges: &usize,
@@ -339,6 +343,10 @@ verin::verus! {
 
         /// Executable predicate matching [`Self::spec_has_task`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         const fn check_has_task(
             places: &usize,
             transitions: &usize,
@@ -370,14 +378,14 @@ verin::verus! {
             join: usize,
         ) -> bool {
             if fork == 0 && join == 0 {
-                transitions >= 1
-                    && places >= transitions + 1
+                places > transitions
                     && (places as int)
-                        <= 2 + (transitions as int) * ((transitions - 1) as int) / 2
+                        <= 2
+                            + (transitions as int)
+                                * (if transitions > 0 { (transitions - 1) as int } else { 0int })
+                                / 2
             } else {
-                fork <= 1
-                    && join <= 1
-                    && transitions >= 4
+                transitions >= 4
                     && places >= transitions + 2
                     && (places as int) <= if fork == 1 && join == 1 {
                         let tasks = (transitions - 2) as int;
@@ -395,6 +403,10 @@ verin::verus! {
 
         /// Executable predicate matching [`Self::spec_consistent_counts`].
         #[inline]
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::check passes model fields by shared reference"
+        )]
         const fn check_consistent_counts(
             places: &usize,
             transitions: &usize,
@@ -410,24 +422,29 @@ verin::verus! {
             let join = *join;
 
             if fork == 0 && join == 0 {
-                if transitions < 1 || places <= transitions {
+                if places <= transitions {
                     return false;
                 }
                 let t = transitions as u128;
+                let t_prev = t.saturating_sub(1);
                 proof {
-                    assert((t as int) * ((t - 1) as int) <= u128::MAX as int)
+                    assert((t as int) * (t_prev as int) <= u128::MAX as int)
                         by (nonlinear_arith)
                         requires
-                            1 <= t as int,
-                            t as int <= u64::MAX as int;
-                    assert(2 + (t as int) * ((t - 1) as int) / 2 <= u128::MAX as int)
+                            0 <= t as int,
+                            t as int <= u64::MAX as int,
+                            t_prev as int
+                                == (if transitions > 0 { (transitions - 1) as int } else { 0int });
+                    assert(2 + (t as int) * (t_prev as int) / 2 <= u128::MAX as int)
                         by (nonlinear_arith)
                         requires
-                            1 <= t as int,
-                            t as int <= u64::MAX as int;
+                            0 <= t as int,
+                            t as int <= u64::MAX as int,
+                            t_prev as int
+                                == (if transitions > 0 { (transitions - 1) as int } else { 0int });
                 }
-                (places as u128) <= 2u128 + t * (t - 1) / 2
-            } else if fork <= 1 && join <= 1 && transitions >= 4 && places >= 2 && places - 2 >= transitions {
+                (places as u128) <= 2u128 + t * t_prev / 2
+            } else if transitions >= 4 && (places as u128) >= (transitions as u128) + 2u128 {
                 let tasks = if fork == 1 && join == 1 {
                     (transitions - 2) as u128
                 } else {
@@ -504,6 +521,10 @@ verin::verus! {
     /// transition, or port bounds.
     #[inline]
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verus proof blocks and specification clauses expand the source line span"
+    )]
     pub fn compiled_net_budget(topology: PlanTopology) -> (out: Option<CompiledBudget>)
         ensures
             out.is_some() <==> (
@@ -1247,6 +1268,10 @@ verin::verus! {
     /// Returns `None` when `node_count > PETRI_MAX_TRANSITIONS` or any edge `(u, v)`
     /// violates strict topological order `u < v < node_count`.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verus loop invariants and proof blocks expand the source line span"
+    )]
     pub fn classify_dependency_ports(
         node_count: usize,
         edges: &[(usize, usize)],

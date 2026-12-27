@@ -2371,8 +2371,12 @@ verin::verus! {
             self.secret_vars.as_slice()
         }
 
+        #[expect(
+            clippy::too_many_lines,
+            reason = "Verus loop invariants and proof blocks expand the source line span"
+        )]
         fn from_bounded_parts_verified(
-            profiles: Vec<OperationalEnvProfile>,
+            profiles: &[OperationalEnvProfile],
             operational_vars: Vec<OperationalEnvVarName>,
             secret_vars: Vec<SecretEnvVarName>,
         ) -> (out: Self)
@@ -2655,7 +2659,7 @@ verin::verus! {
         }
 
         fn try_new_verified(
-            profiles: Vec<OperationalEnvProfile>,
+            profiles: &[OperationalEnvProfile],
             operational_vars: Vec<OperationalEnvVarName>,
             secret_vars: Vec<SecretEnvVarName>,
         ) -> (out: Result<Self, ChildEnvPolicyError>)
@@ -3314,12 +3318,16 @@ impl ChildEnvPolicy {
     ///
     /// Returns [`ChildEnvPolicyError`] when raw `profiles.len() > 3`,
     /// `operational_vars.len() > 32`, or `secret_vars.len() > 16`.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public constructor accepts owned Vec<OperationalEnvProfile> alongside operational_vars and secret_vars"
+    )]
     pub fn try_new(
         profiles: Vec<OperationalEnvProfile>,
         operational_vars: Vec<OperationalEnvVarName>,
         secret_vars: Vec<SecretEnvVarName>,
     ) -> Result<Self, ChildEnvPolicyError> {
-        Self::try_new_verified(profiles, operational_vars, secret_vars)
+        Self::try_new_verified(&profiles, operational_vars, secret_vars)
     }
 
     /// Add one validated [`OperationalEnvVarName`] to this policy in canonical
@@ -3533,7 +3541,7 @@ impl<'de> serde::Deserialize<'de> for ChildEnvPolicy {
     {
         let wire = ChildEnvPolicyWire::deserialize(deserializer)?;
         Ok(Self::from_bounded_parts_verified(
-            wire.profiles,
+            &wire.profiles,
             wire.operational_vars,
             wire.secret_vars,
         )

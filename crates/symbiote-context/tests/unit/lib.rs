@@ -850,7 +850,15 @@ mod context {
                         Context::join(&[&half_a, &half_b]),
                         Err(ContextError::ByteLimitExceeded)
                     );
+                    assert_eq!(Context::join(&[&half_a]).map(|c| c.len()), Ok(1));
                     assert_eq!(Context::join(&[&half_a, &half_a]).map(|c| c.len()), Ok(1));
+                    let small_a =
+                        Context::try_new(vec![ok_item, MeasuredItem { tag: 4, bytes: 4 }]);
+                    let small_b =
+                        Context::try_new(vec![ok_item, MeasuredItem { tag: 5, bytes: 4 }]);
+                    if let (Ok(small_a), Ok(small_b)) = (small_a, small_b) {
+                        assert_eq!(Context::join(&[&small_a, &small_b]).map(|c| c.len()), Ok(3));
+                    }
                 });
             assert_eq!(checked, Some(()));
         }

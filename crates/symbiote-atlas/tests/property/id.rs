@@ -60,7 +60,9 @@ mod pattern_version {
 
         proptest! {
             #[test]
-            fn matches_checked_increment_without_overflow(raw in 1u16..=u16::MAX) {
+            fn matches_checked_increment_without_overflow(
+                raw in prop_oneof![Just(u16::MAX), 1u16..=u16::MAX],
+            ) {
                 let version = PatternVersion::try_from_u16(raw);
                 let expected = raw.checked_add(1).and_then(PatternVersion::try_from_u16);
                 prop_assert_eq!(version.map(PatternVersion::next_version), Some(expected));

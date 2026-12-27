@@ -27,6 +27,15 @@ proptest! {
             prop_assert_eq!(axis.has_misses(), notcovered > 0);
             prop_assert_eq!(axis.passes_strict(), count > 0 && notcovered == 0);
         }
+        prop_assert!(AxisCounts::try_new(u64::MAX, u64::MAX, 1).is_err());
+        prop_assert!(!AxisCounts::zero().passes_strict());
+        let from_missed = AxisCounts::from_count_and_missed(count, notcovered);
+        prop_assert_eq!(from_missed.is_some(), notcovered <= count);
+        if let Some(axis) = from_missed {
+            prop_assert_eq!(axis.total_count(), count);
+            prop_assert_eq!(axis.missed_count(), notcovered);
+            prop_assert_eq!(axis.covered_count(), count - notcovered);
+        }
     }
 
     #[test]
@@ -69,6 +78,17 @@ proptest! {
         if let (Ok(r), Ok(f), Ok(l), Ok(b)) = (r, f, l, b) {
             let totals = CoverageTotals::new(r, f, l, b);
             prop_assert_eq!(totals.passes_strict(), totals.is_non_vacuous() && !totals.has_misses());
+            if let Ok(ok) = AxisCounts::try_new(1, 1, 0) {
+                for vac in [
+                    CoverageTotals::new(AxisCounts::zero(), ok, ok, ok),
+                    CoverageTotals::new(ok, AxisCounts::zero(), ok, ok),
+                    CoverageTotals::new(ok, ok, AxisCounts::zero(), ok),
+                    CoverageTotals::new(ok, ok, ok, AxisCounts::zero()),
+                ] {
+                    prop_assert!(!vac.is_non_vacuous());
+                    prop_assert!(!vac.passes_strict());
+                }
+            }
         }
     }
 
@@ -113,6 +133,35 @@ proptest! {
                 && (r_miss < r_lim || f_miss < f_lim || l_miss < l_lim || b_miss < b_lim);
             prop_assert_eq!(floor.can_ratchet(totals), expected_ratchet);
         }
+        // Deterministic boundary checks across every axis for passes_floor, can_ratchet, and CoverageSlackCap.
+        let fixed_floor = CoverageFloor::from_limits(10, 10, 10, 10);
+        let slack_cap = super::CoverageSlackCap::from_limits(0, 0, 0, 0);
+        if let (Ok(at_10), Ok(at_9), Ok(at_11)) = (
+            AxisCounts::try_new(20, 10, 10),
+            AxisCounts::try_new(20, 11, 9),
+            AxisCounts::try_new(20, 9, 11),
+        ) {
+            let exact = CoverageTotals::new(at_10, at_10, at_10, at_10);
+            prop_assert!(fixed_floor.passes_floor(exact));
+            prop_assert!(!fixed_floor.can_ratchet(exact));
+            prop_assert!(slack_cap.within_slack(fixed_floor, exact));
+            for below in [
+                CoverageTotals::new(at_9, at_10, at_10, at_10),
+                CoverageTotals::new(at_10, at_9, at_10, at_10),
+                CoverageTotals::new(at_10, at_10, at_9, at_10),
+                CoverageTotals::new(at_10, at_10, at_10, at_9),
+            ] {
+                prop_assert!(fixed_floor.can_ratchet(below));
+                prop_assert!(!slack_cap.within_slack(fixed_floor, below));
+            }
+            let vacuous = CoverageTotals::new(at_10, at_10, at_10, AxisCounts::zero());
+            prop_assert!(!fixed_floor.passes_floor(vacuous));
+            prop_assert!(!slack_cap.within_slack(fixed_floor, vacuous));
+            let over_b = CoverageTotals::new(at_10, at_10, at_10, at_11);
+            prop_assert!(!fixed_floor.passes_floor(over_b));
+            prop_assert!(!slack_cap.exceeds_slack(fixed_floor, CoverageAxis::Branches, at_11));
+            prop_assert!(!slack_cap.within_slack(fixed_floor, over_b));
+        }
     }
 
     #[test]
@@ -135,6 +184,7 @@ proptest! {
                 TierDependencyKind::Downward
             };
             prop_assert_eq!(kind, expected);
+            prop_assert_eq!(from.as_u8(), raw_from);
             prop_assert_eq!(from.is_strictly_downward(to), kind == TierDependencyKind::Downward);
         }
     }
@@ -152,6 +202,9 @@ proptest! {
                 oid.is_zero_padded_placeholder(),
                 full.len() == 40 && full.ends_with("0000000000000000")
             );
+        }
+        if let Ok(short) = GitOid::try_new("abcdef1".to_owned()) {
+            prop_assert!(!short.is_zero_padded_placeholder());
         }
     }
 
@@ -229,7 +282,12 @@ proptest! {
         prop_assert!(SourceLineNumber::from_str("abc").is_err());
         prop_assert!(SourceLineNumber::from_str("10000001").is_err());
         if let Some(ok_line) = NonZeroU32::new(1) {
-            prop_assert!(SourceLineNumber::try_new(ok_line).is_ok());
+            let parsed_line = SourceLineNumber::try_new(ok_line);
+            prop_assert!(parsed_line.is_ok());
+            if let Ok(line) = parsed_line {
+                prop_assert_eq!(line.as_u32(), 1);
+                prop_assert_eq!(line.as_usize(), 1);
+            }
             prop_assert_eq!(SourceLineNumber::from_str("1").map(SourceLineNumber::into_inner), Ok(ok_line));
         }
         if let Some(bad_col) = NonZeroU32::new(1_000_001) {
@@ -239,8 +297,34 @@ proptest! {
         prop_assert!(SourceColumnNumber::from_str("abc").is_err());
         prop_assert!(SourceColumnNumber::from_str("1000001").is_err());
         if let Some(ok_col) = NonZeroU32::new(1) {
-            prop_assert!(SourceColumnNumber::try_new(ok_col).is_ok());
+            let parsed_col = SourceColumnNumber::try_new(ok_col);
+            prop_assert!(parsed_col.is_ok());
+            if let Ok(col) = parsed_col {
+                prop_assert_eq!(col.as_u32(), 1);
+                prop_assert_eq!(col.as_usize(), 1);
+            }
             prop_assert_eq!(SourceColumnNumber::from_str("1").map(SourceColumnNumber::into_inner), Ok(ok_col));
+        }
+        prop_assert_eq!(MutantTimeoutSecs::from_u16(0), None);
+        for &profile in super::DstSweepProfile::members() {
+            prop_assert!(profile.default_seed_count().as_u32() >= super::MIN_DST_SEED_COUNT);
+        }
+        for raw in ["TBD", "`todo`", "none.", "N/A", " `tbd`. "] {
+            let field = super::NonEmptyProvenanceField::try_new(raw.to_owned());
+            prop_assert!(field.is_ok());
+            if let Ok(f) = field {
+                prop_assert!(f.is_placeholder());
+            }
+        }
+        for raw in [
+            "...", "```", "ab", "abcde", "tbx", "txd", "n/x", "nxa", "xyz",
+            "todx", "toxd", "txdo", "nonx", "noxe", "nxne", "wxyz", "012", "ZZZ",
+        ] {
+            let field = super::NonEmptyProvenanceField::try_new(raw.to_owned());
+            prop_assert!(field.is_ok());
+            if let Ok(f) = field {
+                prop_assert!(!f.is_placeholder());
+            }
         }
         if let Some(bad_to) = NonZeroU16::new(4) {
             prop_assert!(MutantTimeoutSecs::try_new(bad_to).is_err());

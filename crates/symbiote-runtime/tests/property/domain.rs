@@ -1219,6 +1219,10 @@ mod diagnose_tick_outcome {
                 prop_assert_ne!(from_blocked.kind(), TickKind::Idle);
                 prop_assert_eq!(from_blocked, DiagnosedTickOutcome::Blocked(counts));
             }
+            let stuck = diagnose_tick_outcome::<Vec<UnmatchedDataToken>>(
+                TickDiagnosisInput::Stuck(Vec::new()),
+            );
+            prop_assert_eq!(stuck.kind(), TickKind::Stuck);
             let waiting = diagnose_tick_outcome::<Vec<UnmatchedDataToken>>(
                 TickDiagnosisInput::Waiting { root_exited, scopes_drained },
             );
@@ -1227,7 +1231,97 @@ mod diagnose_tick_outcome {
             } else {
                 DiagnosedTickOutcome::Idle
             };
+            prop_assert_eq!(waiting.kind(), if root_exited && scopes_drained { TickKind::Completed } else { TickKind::Idle });
             prop_assert_eq!(waiting, expected);
+            for &kind in super::super::ReportRefusalKind::members() {
+                prop_assert_eq!(kind.is_domain(), kind == super::super::ReportRefusalKind::DomainRejected);
+                prop_assert_eq!(kind.is_causal(), !kind.is_domain());
+            }
+            if let Some(sid) = symbiote_kernel::SessionId::try_from_u64(1) {
+                let b_base = super::super::SessionBinding::new(
+                    sid,
+                    super::super::SessionOriginDigest::from_parts(10, 20),
+                );
+                let b_diff_high = super::super::SessionBinding::new(
+                    sid,
+                    super::super::SessionOriginDigest::from_parts(11, 20),
+                );
+                let b_diff_low = super::super::SessionBinding::new(
+                    sid,
+                    super::super::SessionOriginDigest::from_parts(10, 21),
+                );
+                let mut slot = super::super::WorkerSessionSlot::new();
+                prop_assert_eq!(slot.bind_or_verify(b_base), Ok(()));
+                prop_assert_eq!(slot.bind_or_verify(b_base), Ok(()));
+                prop_assert_eq!(slot.bind_or_verify(b_diff_high), Err(b_base));
+                prop_assert_eq!(slot.bind_or_verify(b_diff_low), Err(b_base));
+                prop_assert_eq!(
+                    slot.bind_or_verify_with_state(b_diff_high, WorkerRetentionState::Clean),
+                    Err(WorkerSessionError::AlreadyBound(b_base))
+                );
+                prop_assert_eq!(
+                    slot.bind_or_verify_with_state(b_diff_low, WorkerRetentionState::Clean),
+                    Err(WorkerSessionError::AlreadyBound(b_base))
+                );
+            }
+            // Cover held_report, job_watch, and report_cursors edge branches in property suite.
+            prop_assert_eq!(
+                crate::held_report::HeldReport::Doubt { in_doubt: true, by_worker: false }
+                    .fate(false),
+                crate::held_report::HeldReportFate::Queue
+            );
+            let due_new = crate::job_watch::WorkerSync::Due.worker_bound(true, true);
+            prop_assert_eq!(due_new.worker_borrowed(), crate::job_watch::WorkerSync::DueForNewWorker);
+            prop_assert_eq!(
+                crate::job_watch::WorkerSync::Due.worker_bound(true, false),
+                crate::job_watch::WorkerSync::Due
+            );
+            if let Some(job) = symbiote_kernel::JobId::try_from_u64(1) {
+                let mut watches = crate::job_watch::JobWatches::new();
+                watches.dispatched(job, true);
+                prop_assert_eq!(
+                    watches.next_lost(
+                        &|_| Some(symbiote_kernel::JobPhase::Running),
+                        &|_| false,
+                    ),
+                    None
+                );
+                watches.worker_changed(
+                    std::collections::BTreeSet::from([job]),
+                    true,
+                    &|_| Some(symbiote_kernel::JobPhase::Running),
+                    &|_| false,
+                );
+                prop_assert_eq!(
+                    watches.next_lost(
+                        &|_| Some(symbiote_kernel::JobPhase::Running),
+                        &|_| true,
+                    ),
+                    None
+                );
+                let mut empty_cursors = crate::report_cursors::ReportCursors::with_max_records(0);
+                prop_assert!(
+                    empty_cursors
+                        .reserve_record(
+                            job,
+                            super::super::JobReportCursor::Next(super::super::JobReportSeq::const_new::<1>()),
+                        )
+                        .is_err()
+                );
+                let mut cursors = crate::report_cursors::ReportCursors::with_max_records(4);
+                cursors.rebuild(job, u64::MAX);
+                if let Some(job2) = symbiote_kernel::JobId::try_from_u64(2) {
+                    for fail in [true, false] {
+                        if let Ok(slot) = cursors.reserve_record(
+                            job2,
+                            super::super::JobReportCursor::Next(super::super::JobReportSeq::const_new::<1>()),
+                        ) {
+                            let res = slot.commit_after(|| if fail { Err("io") } else { Ok(()) });
+                            prop_assert_eq!(res.is_err(), fail);
+                        }
+                    }
+                }
+            }
         }
     }
 }

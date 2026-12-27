@@ -250,37 +250,6 @@ verin::verus! {
             Self { items: Vec::new(), total_bytes: 0 }
         }
 
-        /// Verified internal constructor enforcing both [`MAX_CONTEXT_ITEMS`]
-        /// and [`MAX_CONTEXT_TOTAL_BYTES`] for pre-accumulated `total_bytes`.
-        #[inline]
-        pub(crate) fn from_verified_parts(
-            items: Vec<Item>,
-            total_bytes: usize,
-        ) -> (out: Result<Self, ContextError>)
-            ensures
-                out matches Ok(ctx) ==> (
-                    ctx@ == items@
-                    && items@.len() <= MAX_CONTEXT_ITEMS
-                    && ctx.spec_total_bytes() == total_bytes as nat
-                    && total_bytes <= MAX_CONTEXT_TOTAL_BYTES
-                ),
-                out matches Err(ContextError::LimitExceeded) ==> items@.len() > MAX_CONTEXT_ITEMS,
-                out matches Err(ContextError::ByteLimitExceeded) ==> (
-                    items@.len() <= MAX_CONTEXT_ITEMS && total_bytes > MAX_CONTEXT_TOTAL_BYTES
-                ),
-                out matches Err(err) ==> (
-                    err == ContextError::LimitExceeded || err == ContextError::ByteLimitExceeded
-                ),
-        {
-            if items.len() > MAX_CONTEXT_ITEMS {
-                return Err(ContextError::LimitExceeded);
-            }
-            if total_bytes > MAX_CONTEXT_TOTAL_BYTES {
-                return Err(ContextError::ByteLimitExceeded);
-            }
-            Ok(Self { items, total_bytes })
-        }
-
         /// Verified internal constructor for a single item whose byte size is
         /// already proven `<= MAX_CONTEXT_TOTAL_BYTES`.
         #[inline]
@@ -742,6 +711,13 @@ verin::verus! {
     /// Accumulates all item payload byte sizes against [`MAX_CONTEXT_TOTAL_BYTES`]
     /// without overflowing `usize`, accepting iff the exact sum does not exceed
     /// [`MAX_CONTEXT_TOTAL_BYTES`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Verus-verified helper pinned in xtask CORE_HELPER_ENSURES_MANIFEST and exercised by tests"
+        )
+    )]
     pub(crate) fn checked_total_payload_bytes(
         sizes: &[usize],
     ) -> (out: Result<usize, ContextError>)
@@ -895,6 +871,10 @@ verin::verus! {
     /// `out` equals the unique maximal longest common prefix length
     /// `spec_common_prefix_len`.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verus loop invariants and proof blocks expand the source line span"
+    )]
     pub fn common_prefix_len<Item: Eq>(inputs: &[&[Item]]) -> (out: usize)
         ensures
             inputs@.len() == 0 ==> out == 0,
@@ -1401,6 +1381,10 @@ verin::verus! {
         /// maximal common prefix extraction, exact declared port-order suffix
         /// concatenation, singleton identity, [`MAX_CONTEXT_ITEMS`], and
         /// [`MAX_CONTEXT_TOTAL_BYTES`] on borrowed slices before cloning.
+        #[expect(
+            clippy::too_many_lines,
+            reason = "Verus loop invariants and proof blocks expand the source line span"
+        )]
         pub(crate) fn join_with_size_fn<F: Fn(&Item) -> usize>(
             inputs_in_port_order: &[&Self],
             size_of: F,

@@ -2147,6 +2147,21 @@ mod full_transport_contracts {
                 parse_curl_stdout(&raw),
                 Err(TransportError::InvalidResponse(_))
             ));
+            prop_assert_eq!(
+                crate::transport::curl_codec::clamp_cli_timeout_to_http(Some(
+                    symbiote_adapter_cli::CliTimeoutSecs::const_new::<601>()
+                )),
+                Some(TimeoutSecs::const_new::<600>())
+            );
+            prop_assert_eq!(crate::transport::curl_codec::cli_timeout_from_u16(0), None);
+            prop_assert_eq!(
+                crate::transport::curl_codec::curl_process_limit(
+                    10_000,
+                    Some(symbiote_adapter_cli::CliTimeoutSecs::const_new::<5>())
+                ),
+                (symbiote_adapter_cli::CliTimeoutSecs::const_new::<5>(), 5_000)
+            );
+            prop_assert!(HttpHeaders::empty().as_slice().is_empty());
         }
     }
 }

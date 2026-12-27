@@ -170,8 +170,8 @@ mod plan_disposition_action {
         #[test]
         fn agrees_with_classify_disposition_and_selected_count(
             cap_raw in 1usize..=16,
-            admitted_raw in 0usize..=20,
-            created_raw in 0usize..=20,
+            admitted_raw in prop_oneof![Just(0usize), 0usize..=20],
+            created_raw in prop_oneof![Just(0usize), 0usize..=20],
             unmatched_idx in 0usize..2,
             ready_idx in 0usize..2,
         ) {

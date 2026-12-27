@@ -1,9 +1,30 @@
 use super::{
-    allocate_fresh_place_ids, allocate_fresh_transition_ids, allocate_fresh_u16_ids,
-    check_rewritten_output_count,
+    RawInputArc, allocate_fresh_place_ids, allocate_fresh_transition_ids, allocate_fresh_u16_ids,
+    check_rewritten_output_count, count_place_occurrences, find_conflict_arc_pair,
 };
 use crate::id::{PlaceId, TransitionId};
 use crate::net::MAX_OUTPUT_PLACES;
+
+#[test]
+fn find_conflict_arc_pair_and_count_place_occurrences_cover_divide_and_conquer_branches() {
+    assert_eq!(count_place_occurrences(&[], 1), 0);
+    let a0: RawInputArc = (0, 1, None);
+    let a1: RawInputArc = (1, 1, None);
+    let b: RawInputArc = (2, 2, None);
+    let c: RawInputArc = (3, 3, None);
+    let d: RawInputArc = (4, 4, None);
+    // Conflict in left half: (0, 1)
+    assert_eq!(find_conflict_arc_pair(&[a0, a1, b, c]), Some((0, 1)));
+    // Conflict in right half: (2, 3)
+    assert_eq!(find_conflict_arc_pair(&[b, c, a0, a1]), Some((2, 3)));
+    // Cross-half conflict in left subrange of first half (0, 2)
+    assert_eq!(find_conflict_arc_pair(&[a0, b, a1, c]), Some((0, 2)));
+    // Cross-half conflict in right subrange of second half (1, 3)
+    assert_eq!(find_conflict_arc_pair(&[b, a0, c, a1]), Some((1, 3)));
+    // Cross-half conflict with unequal slice lengths (a_len < b_len -> split b)
+    assert_eq!(find_conflict_arc_pair(&[a0, b, c, a1, d]), Some((0, 3)));
+    assert_eq!(find_conflict_arc_pair(&[a0, b, c, d, a1]), Some((0, 4)));
+}
 
 #[test]
 fn fresh_id_allocators_return_exact_cardinality_and_disjoint_ascending_ids() {
@@ -28,8 +49,9 @@ fn fresh_id_allocators_return_exact_cardinality_and_disjoint_ascending_ids() {
         ]
     );
 
-    // When capacity is exhausted in a small domain, allocator returns all remaining fresh IDs.
-    let saturated = allocate_fresh_u16_ids(&[1, 3], 5, 4);
+    // When capacity is exhausted in a small domain, allocator returns all remaining fresh IDs,
+    // ignoring any existing entries above `max_id`.
+    let saturated = allocate_fresh_u16_ids(&[1, 3, 99], 5, 4);
     assert_eq!(saturated, alloc::vec![2, 4]);
 
     // Huge requested counts clamp initial reservation to `max_id` instead of OOM panicking.

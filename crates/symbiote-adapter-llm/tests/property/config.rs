@@ -426,6 +426,7 @@ mod open_responses_config {
                     prop_assert!(serde_json::from_str::<GeminiConfig>(&gsecure).is_ok());
                 }
             }
+            prop_assert_eq!(super::timeout_secs_from_u16(0), None);
         }
     }
 }
