@@ -21,7 +21,8 @@ use symbiote_babl::{
     SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_babl_runner::backtest::{
-    BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS, execute_babl_f_backtest_with_ports,
+    BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
+    execute_babl_f_backtest_with_ports,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::OutputFormat;
@@ -400,4 +401,27 @@ fn burn_down_task_is_queued_with_a_command_that_dag_chart_has() {
     drop(fs::remove_dir_all(&dir));
     let is_queued = told.is_ok() && tools.tasks == ["T-BURNDOWN-RULE-UNWRAP"];
     assert!(is_queued, "dag-chart does not know the command: {told:?}");
+}
+
+/// Known flaw: `T-BUG-BACKTEST-FAILED-DRAFT-KEEPS-BRANCH`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the branch of the failed draft is in the way")]
+fn draft_can_be_tried_again_after_a_failed_autofix() {
+    let dir = fresh_dir("draft-again");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let mut opts = workshop_opts(&dir, "clippy::unwrap_used").expect("options");
+    opts.detector_kind = CandidateDetectorKind::ClippyConfig;
+    opts.burndown_mode = BurndownMode::DraftBranch;
+    opts.draft_branch = DraftBranchName::try_new("draft/unwrap".to_owned()).ok();
+    let mut tools = Workshop::new(dir.clone());
+    // Both detectors run, and then the autofix fails.
+    let failed = ProcessExit::Exited(ExitCode::new(101));
+    tools.ends.extend([ProcessExit::SUCCESS, ProcessExit::SUCCESS, failed]);
+    let clock = ManualClock::new();
+    let first = execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids);
+    let again = execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids);
+    drop(fs::remove_dir_all(&dir));
+    assert!(first.is_err(), "the autofix failed: {first:?}");
+    assert!(again.is_ok(), "the branch of the failed draft is in the way: {again:?}");
+    assert_eq!(tools.branches, ["draft/unwrap"]);
 }
