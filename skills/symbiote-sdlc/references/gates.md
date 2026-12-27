@@ -164,6 +164,12 @@ unshared task branches may use any of three strategies:
 
 ## 3. Environment Configuration (OSS-Safe) `[L3]`
 
+Compose portable `sdlc` (`references/verification-and-testing.md` §§ 3, 5, 8)
+for the general `rust-test-isolator` (`rti`) isolated coverage and mutation
+workflow, exit `0`/`1`/`2` semantics, and black-box standalone test-suite
+target. This file binds only Symbiote's exact commands, environment variables,
+and transitional layout rules.
+
 Resolve local binaries via `PATH` or environment variables. Never hardcode
 machine-specific paths in repository files or scripts:
 
@@ -174,16 +180,30 @@ export RTI_MUTANTS="${RTI_MUTANTS:-cargo-verus-mutants}"
 
 - `RTI_BIN` points to a `verin`-compatible `rti` binary.
 - `RTI_MUTANTS` points `rti --mutate` at `cargo-verus-mutants` (or another
-  configured mutation engine).
-- **Never run two `rti --mutate` commands concurrently in the same checkout.**
-  Mutation testing edits source files in place and restores them between
-  mutants. Run all `--mutate` checks sequentially inside a checkout.
+  configured mutation engine). Prefer `cargo xtask rti` / `cargo xtask rti-all`
+  (which forward extra flags directly to `"$RTI_BIN" --coverage --mutate` and
+  automatically set `PROPTEST_DISABLE_FAILURE_PERSISTENCE=1`, Symbiote's pinned
+  `RTI_COVERAGE_TOOLCHAIN`, and `RTI_MUTANTS`); when invoking `"$RTI_BIN"`
+  directly (for example coverage-only `--all-functions` or `--capture-parent`),
+  export `RTI_BIN`, `RTI_MUTANTS`, `RTI_COVERAGE_TOOLCHAIN`, and
+  `PROPTEST_DISABLE_FAILURE_PERSISTENCE=1` as needed.
+- **Never run two `rti --mutate` commands concurrently in the same checkout**,
+  and finish all file edits before invoking `rti` (wait for it to exit before
+  editing again) because in-place source mutation and workspace file watching
+  collide with concurrent edits.
 
 ## 4. Required Rust Test Structure (Zero Incidental Coverage) `[L1]`
 
-RTI grades every public production function **independently** against its own
-unit tests and its own property tests. Both suites must reach 100.00% coverage
-(regions, functions, lines, branches) and 0 mutation survivors on their own.
+Portable `sdlc` (`references/verification-and-testing.md` §§ 3, 5) owns the
+general zero-incidental-coverage rule and black-box standalone `[[test]]`
+suite target (`tests/unit` and `tests/property`). In Symbiote's current
+transitional layout, each `src/<mod>.rs` mounts out-of-line suites via
+`#[cfg(test)] #[path = "../tests/unit/..."] mod tests;` **before**
+`#[cfg(test)] #[path = "../tests/property/..."] mod proptests;` (so `--lib`
+compiles both suites under `<mod>::tests::*` and `<mod>::proptests::*`), and
+every public production function must reach 100.00% 4-axis coverage and 0
+mutation survivors independently under its own unit suite alone and its own
+property suite alone:
 
 - In every Rust source file, place `mod tests` **before** `mod proptests`.
 - Mirror the function's path under both modules:
@@ -194,27 +214,26 @@ unit tests and its own property tests. Both suites must reach 100.00% coverage
       `mod proptests`).
     - Trait method `<Type as Trait>::baz` maps to
       `mod tests { mod type_snake { mod trait_snake { mod baz { ... } } } }`.
-- **Visibility rule:** RTI treats `pub(crate) fn` inside `lib.rs` as private
-  and rejects directly named test modules for it. If a crate-internal helper
-  needs isolated RTI unit and property tests, define it as `pub fn` inside a
-  private submodule (`mod helpers;`) and re-export it with
+- **Visibility rule:** Private helpers and `pub(crate)` helpers must reach
+  100.00% coverage and 0 mutation survivors through their crate's public API
+  callers (no directly named test module for private helpers, and RTI rejects
+  directly named test modules for `pub(crate) fn` in `lib.rs`). In legacy
+  allowlisted white-box modules only, a crate-internal helper can be defined as
+  `pub fn` inside a private submodule (`mod helpers;`) and re-exported with
   `pub(crate) use helpers::...;` in `lib.rs`.
-- Private helpers must reach 100.00% coverage from at least one same-module
-  public client's isolated run (no directly named test module for private
-  helpers).
-- **Out-of-line test layout policy (all-or-nothing, RTI-gated):** keeping large
-  unit and property test suites inline inflates single-file working sets. When
-  extracting inline tests out of `src/`, organize crate tests cleanly under
-  `./tests/unit/`, `./tests/integration/`, and `./tests/property/` (rather than
-  ad-hoc `*_test.rs` siblings) — **only after verifying that `rti` discovers
-  method-scoped unit and property tests in that layout**, and migrate **across
-  the entire workspace (never halfway)** so every crate follows one convention.
-- **Public-API-only imports in `tests/unit/` and `tests/property/`
-  (`cargo xtask verify` `check_blackbox_unit_prop_imports`, `active`):** while
-  `#[path]` test mounting remains in place awaiting external `[[test]]`
-  library-contract discovery in `rti`
-  (`planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)`), all new unit and
-  property tests under `crates/*/tests/{unit,property}/` and
+- **Out-of-line test layout policy (all-or-nothing, RTI-gated):** keep
+  extracted crate tests under `./tests/unit/`, `./tests/integration/`, and
+  `./tests/property/` (never ad-hoc `*_test.rs` siblings), and migrate from
+  transitional `#[path]` mounts to standalone external `[[test]]` binaries
+  **across the entire workspace (never halfway)** only once upstream `rti`
+  supports both `--coverage` and `--mutate` on external `[[test]]` targets.
+- **Transitional `#[path]` bridge (`cargo xtask verify`
+  `check_blackbox_unit_prop_imports`, `active`):** while `#[path]` test
+  mounting remains in place — with `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS`
+  (`planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)`) paused pending the
+  upstream `rust-test-isolator` `a5edfbc2` `BuildTarget::ExternalTest`
+  `--cap-lints=allow` dependency fix for external `[[test]]` targets — all new
+  unit and property tests under `crates/*/tests/{unit,property}/` and
   `apps/*/tests/{unit,property}/` must import strictly through the owning
   crate's public API (`use <crate_name>::...;`, enabled inside `--lib` via
   `#[cfg(test)] extern crate self as <crate_name>;`) with zero escaping
@@ -227,7 +246,13 @@ unit tests and its own property tests. Both suites must reach 100.00% coverage
 
 ## 5. RTI Commands `[L1]`
 
-Diff-scoped pre-commit gate (every function changed relative to `HEAD`):
+Follow portable `sdlc` (`references/verification-and-testing.md` §§ 5, 8) for
+general RTI discipline (zero-mutant accounting, inspecting survivor source
+diffs, separating pre-existing coverage backfills into prior commits, and
+lifecycle tiering). Use these Symbiote commands:
+
+Working-diff pre-commit gate (every function changed in the working tree
+relative to `HEAD`):
 
 ```bash
 cargo xtask rti
@@ -235,27 +260,63 @@ cargo xtask rti
 "$RTI_BIN" --coverage --mutate
 ```
 
+Commit-scoped or range checks (single committed revision with skipped-file
+diagnostics, or machine-readable JSON over a closed `A..B` or open-ended `A..`
+working-tree range — use these rather than bare `cargo xtask rti` once changes
+are already committed):
+
+```bash
+cargo xtask rti --verbose HEAD
+# or directly:
+"$RTI_BIN" --coverage --mutate --verbose HEAD
+"$RTI_BIN" --coverage --mutate --json <A>..<B>
+"$RTI_BIN" --coverage --mutate --json <A>..
+```
+
 Target one added or changed function sequentially during iteration:
 
 ```bash
+cargo xtask rti --function <REL_FILE_PATH> <MOD_PATH::FN_NAME>
+# or directly:
 "$RTI_BIN" --coverage --mutate \
   --function <REL_FILE_PATH> <MOD_PATH::FN_NAME>
 ```
 
 Pass the **module-qualified** name (for example `net::PetriNet::try_new`, not a
-bare function name).
+bare function name). `rti` normalizes whitespace inside generic type arguments
+when matching `--function` targets (for example `Foo<A, B>` and `Foo<A,B>`).
 
-Periodic or pre-push full-workspace drift audit:
+Periodic or pre-push full-workspace drift audits:
 
 ```bash
 cargo xtask rti-all
+# Coverage-only workspace audit (parallel + fail-fast):
+"$RTI_BIN" --coverage --all-functions --jobs 4 --fail-fast
 ```
 
-Coverage-only audit across every function in the workspace:
+Capture parent-commit compiler evidence only when an exit-`2` event log
+explicitly requests it (run inside a clean parent checkout, such as a temporary
+detached worktree at the parent commit, then re-run in the active checkout):
 
 ```bash
-"$RTI_BIN" --coverage --all-functions
+"$RTI_BIN" --capture-parent
 ```
+
+Operational semantics:
+
+- **Exit codes (`0` / `1` / `2`):** exit `0` = passed (including explicit
+  zero-mutant records); exit `1` = uncovered function or surviving mutant
+  (inspect survivor `file:line:column` and `original => replacement` diff in
+  § 7); exit `2` = invalid, incomplete, or interrupted run (**never treat
+  exit `2` as pass** — inspect `target/rti/run-<ID>/events.jsonl`, resolve the
+  harness or environment failure or run `"$RTI_BIN" --capture-parent` if
+  requested, and re-run).
+- **Deterministic property seed during coverage:** `rti` pins
+  `PROPTEST_RNG_SEED=0` by default during `--coverage` so each function's
+  isolated `property=true` coverage check is reproducible; workspace-wide
+  deterministic coverage (`cargo xtask coverage --fixed`, which excludes
+  property tests) still proves that deterministic unit and integration tests
+  alone reach 100.00% 4-axis coverage.
 
 ## 6. Prevent-at-Strongest-Layer Feedback Loop `[L1]`
 
