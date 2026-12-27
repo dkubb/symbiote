@@ -58,8 +58,11 @@ Rules for provenance and mechanical commit validation:
   investigating older code whose rationale was not recorded, label any
   reconstructed explanation explicitly as `inferred` alongside the evidence used
   (commits, tests, code), never as original intent.
-- Prefer current-state specs for daily work. Use Git history and provenance
-  links for directed archaeology.
+- Follow portable `sdlc` §7 and `spec/PREFERENCES.md` for current-state
+  documentation: active specs and docs describe `now`, Git history holds
+  evolution (no checked-in ADR directories or historical snapshots on
+  `main`), and `docs/plan-archive.yaml` stays strictly a machine-validated
+  `commit-msg`/`plan_provenance` task-ID manifest.
 
 ## 4. Cross-branch visibility and plan-funneled coordination `[L4]`
 
@@ -320,6 +323,15 @@ deterministically?"**
        `evidence_waived:` reason, accepted by both `symbiote-plan` and
        `xtask`) with every contract clause either delivered or split to a named
        follow-up task.
+- **Current-state documentation (`sdlc` §7):** enforce `now`-only prose across
+  checked-in docs on `main` (such as `README.md`, `AGENTS.md`,
+  `docs/architecture.md`, `docs/verification.md`, `spec/GLOSSARY.md`,
+  `spec/PREFERENCES.md`, `spec/features/*.feature`, `skills/*`; short
+  `planned (<TASK-ID>)` rule tags stay valid) through PR review and deletion of
+  historical-snapshot allowlists rather than regex linters over prose dates or
+  tense. Track planned work only in `plan.yaml`, keep `main` free of new ADR
+  directories or dated snapshots (Git holds history), and keep
+  `docs/plan-archive.yaml` strictly as a machine-validated task-ID manifest.
 - **Verifier honesty**: every `cargo xtask verify` status message and check
   name must state the exact scope it actually inspects. Never print
   `AST hygiene` for a substring scan or `TCB manifest` for a file-existence

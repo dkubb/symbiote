@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v6"
+  version: "2026-12-v7"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -91,8 +91,9 @@ Compose these existing skills for their owned methods:
 - `daas` — governing engineering principles, trade-off discipline, and audit
   approval rules.
 - `sdlc` — portable architectures, verification ladder, bug-to-class fan-out,
-  probe-first flag-and-fix promotion, cluster escalation, and dual-adversarial
-  convergence rules (this SOP supplies only Symbiote-local bindings).
+  probe-first flag-and-fix promotion, cluster escalation, current-state
+  documentation, and dual-adversarial convergence rules (this SOP supplies only
+  Symbiote-local bindings).
 - `data-modelling` — domain allowlists, state-space reduction, type-driven
   invariants, execution coverage, and mutation evidence.
 - `state-space-minimization` and `state-space-minimization-formal` — shrinking
@@ -151,8 +152,8 @@ Load these local references when needed:
 Fresh workers load their active Work Stratum rubric (plus one adjacent stratum
 when explicitly referenced by a cross-boundary task contract) and compact hard
 constraints (`#![forbid(unsafe_code)]`, zero Python, zero Verus escapes,
-product-vs-SDLC commit separation, `Task:` trailers) instead of reading all
-references wholesale:
+product-vs-SDLC commit separation, `Task:` trailers, current-state-only docs on
+`main`) instead of reading all references wholesale:
 
 | Work Stratum | Load These Rubrics |
 | --- | --- |
@@ -313,6 +314,17 @@ and apply the triad according to task maturity and boundary criticality:
   skill, checklist, or `spec/PREFERENCES.md` with its `Revisit when:` condition
   and state whether it is enforced in pre-work context, post-work review, or
   both.
+- **Current-state documentation (`sdlc` §7):** checked-in prose and spec files
+  on `main` (such as `README.md`, `AGENTS.md`, `docs/architecture.md`,
+  `docs/verification.md`, `spec/GLOSSARY.md`, `spec/PREFERENCES.md`,
+  `spec/features/*.feature`, `skills/*`) describe **only current `main`**
+  (short `planned (<TASK-ID>)` rule provenance tags stay valid). Track planned
+  work exclusively in `plan.yaml`, never add ADR directories (`docs/adr/*`) or
+  dated snapshots on `main` (Git holds history), and delete legacy resolved
+  audits or upstream-request logs (plus any `doc_refs` historical-snapshot
+  allowlist) once superseded. `docs/plan-archive.yaml` is strictly a
+  machine-validated `commit-msg`/`plan_provenance` task-ID manifest, not
+  narrative prose.
 - **Capture verified issues immediately in `plan.yaml`**: as soon as any bug,
   weakness, coverage/RTI gap, or spec mismatch is found and verified (by a
   worker, gate, audit, or trailing reviewer), add it to `plan.yaml` with its
@@ -392,6 +404,11 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
 - Docs, preferences, and gates state active vs. `planned (<TASK-ID>)` status
   honestly, and every preference, `xtask verify` check, and allowlist entry
   records its motivating task, enforcement owner, and `Revisit when:` condition.
+- Active prose and spec docs on `main` describe only current state (`sdlc`
+  §7); planned work lives only in `plan.yaml`, no ADR directories or dated
+  historical snapshots (or allowlists shielding them) were added or left
+  behind after resolution, and `docs/plan-archive.yaml` remains a
+  machine-validated task-ID manifest only.
 - Every clause of a completed task's `plan.yaml` contract is delivered (with
   reachable `git_head_revision` OIDs and `evidence:`) or explicitly split into
   a named follow-up task.
