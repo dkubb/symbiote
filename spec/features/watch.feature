@@ -17,6 +17,7 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       When sym watch evaluates the tip once over injectable process, clock, temporary identifier, and drain-wait ports
       Then stale scratch worktrees are removed on startup before pinning a fresh detached worktree at the commit OID
       And every verification command executes inside the detached worktree with an isolated build target directory outside the active repository
+      And a relative scratch directory resolves once against the current working directory so Git worktree commands, isolated build target directories, command working directories, and cleanup all target the same absolute directory
       And the active repository working tree remains unmodified and the detached scratch worktree is removed on exit
 
   Rule: Budgeted verification passes append FormatVersion 2 watch records carrying FormatVersion 1 Observed SignalEvent payloads that replay into SignalLog

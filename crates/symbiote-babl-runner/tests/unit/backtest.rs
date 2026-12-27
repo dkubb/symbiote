@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ExitCode, ProcessError, ProcessExit,
-    ProcessFailure, ProcessOutput, ProcessRunner,
+    ProcessFailure, ProcessOutput, ProcessRunner, SharedBuildCacheMode,
 };
 use symbiote_babl::{
     AffectedCrates, AutofixToolKind, BacktestVerdict, BurndownGateStatus, BurndownMode,
@@ -1653,4 +1653,167 @@ mod execute_babl_f_backtest_with_programs {
         drop(fs::remove_dir_all(&dir));
         Ok(())
     }
+}
+
+struct PlacedBacktestRunner {
+    inner: ScriptedRunner,
+    repo: PathBuf,
+    added_worktrees: Vec<String>,
+    removed_worktrees: Vec<String>,
+    draft_git_repos: Vec<String>,
+    working_dirs: Vec<(String, bool)>,
+    target_dirs: Vec<(String, bool)>,
+}
+
+impl ProcessRunner for PlacedBacktestRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let args: Vec<&str> = spec.args.as_slice().iter().map(String::as_str).collect();
+        match args.as_slice() {
+            ["-C", _, "worktree", "add", "--detach", path, _]
+            | ["-C", _, "worktree", "add", "-b", _, path, _] => {
+                self.added_worktrees.push((*path).to_owned());
+                let made = fs::create_dir_all(self.repo.join(path));
+                assert!(made.is_ok(), "{made:?}");
+                return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
+            }
+            ["-C", _, "worktree", "remove", "--force", path] => {
+                self.removed_worktrees.push((*path).to_owned());
+                return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
+            }
+            ["-C", _, "worktree", "prune"] => {
+                return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
+            }
+            ["-C", draft_repo, "status", "--porcelain"] => {
+                self.draft_git_repos.push((*draft_repo).to_owned());
+            }
+            _ => {}
+        }
+        self.inner.run(spec)
+    }
+
+    fn run_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        _timeout: CliTimeoutSecs,
+    ) -> Result<ProcessOutput, ProcessError> {
+        self.run(spec)
+    }
+
+    fn run_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env: &ChildEnvPolicy,
+        timeout: Option<CliTimeoutSecs>,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        if let Some(dir) = spec.working_dir.as_ref() {
+            let s = dir.as_str().to_owned();
+            self.working_dirs.push((s.clone(), std::path::Path::new(&s).is_dir()));
+        }
+        if let SharedBuildCacheMode::SharedTargetDir(target) = env.build_cache() {
+            let s = target.as_str().to_owned();
+            self.target_dirs.push((s.clone(), std::path::Path::new(&s).is_dir()));
+        }
+        self.inner.run_with_env_policy(spec, env, timeout, budget_ms, cancelled)
+    }
+}
+
+#[test]
+fn execute_backtest_rejects_invalid_and_oversized_scratch_dirs() -> Result<(), String> {
+    let dir = fresh_dir("invalid-scratch");
+    let clock = ManualClock::new();
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(16).ok_or("nz")?);
+
+    let mut default_scratch = base_opts(&dir)?;
+    default_scratch.scratch_dir = None;
+    let bad_temp = ManualTempIdPort::new(PathBuf::from("bad\ndir"), NonZeroU32::MIN);
+    let mut r_bad_temp = ScriptedRunner::new(vec![ScriptedRunner::ok_out(PARENT_OID)]);
+    assert!(
+        execute_babl_f_backtest_with_ports(&default_scratch, &mut r_bad_temp, &clock, &bad_temp)
+            .is_err()
+    );
+
+    let mut oversized_rel = base_opts(&dir)?;
+    oversized_rel.scratch_dir =
+        Some(WatchScratchDir::try_new("a".repeat(4096)).map_err(|e| e.to_string())?);
+    let mut r_over = ScriptedRunner::new(vec![ScriptedRunner::ok_out(PARENT_OID)]);
+    assert!(
+        execute_babl_f_backtest_with_ports(&oversized_rel, &mut r_over, &clock, &temp_id).is_err()
+    );
+
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn relative_scratch_dir_with_external_repo_unifies_git_target_working_dir_and_cleanup()
+-> Result<(), String> {
+    let dir = fresh_dir("relative-scratch");
+    let rel_scratch = format!("target/backtest-relative-{}", std::process::id());
+    let abs_scratch =
+        std::path::absolute(std::path::Path::new(&rel_scratch)).map_err(|e| e.to_string())?;
+    drop(fs::remove_dir_all(&abs_scratch));
+
+    let log_path = dir.join("ratified.jsonl");
+    write_ratified_log(&log_path, "rule:unwrap")?;
+
+    let mut opts = base_opts(&dir)?;
+    opts.scratch_dir = Some(WatchScratchDir::try_new(rel_scratch).map_err(|e| e.to_string())?);
+    opts.signal_log = Some(
+        SignalLogPath::try_new(log_path.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?,
+    );
+    opts.rule_id = Some(RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?);
+    opts.burndown_mode = BurndownMode::DraftBranch;
+    opts.draft_branch = Some(
+        DraftBranchName::try_new("draft/relative-scratch".to_owned()).map_err(|e| e.to_string())?,
+    );
+
+    let clock = ManualClock::new();
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(17).ok_or("nz")?);
+    let mut runner = PlacedBacktestRunner {
+        inner: ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::env_out(1, "", "caught"),
+            ScriptedRunner::env_out(0, "ok", ""),
+            ScriptedRunner::env_out(0, "fixed", ""),
+            ScriptedRunner::ok_out(""),
+        ]),
+        repo: dir.clone(),
+        added_worktrees: Vec::new(),
+        removed_worktrees: Vec::new(),
+        draft_git_repos: Vec::new(),
+        working_dirs: Vec::new(),
+        target_dirs: Vec::new(),
+    };
+
+    let out = execute_babl_f_backtest_with_ports(&opts, &mut runner, &clock, &temp_id)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(out.verdict, BacktestVerdict::CleanCatch);
+    assert_eq!(out.cleaned_worktrees, 3);
+    assert_eq!(runner.added_worktrees.len(), 3);
+    assert_eq!(runner.removed_worktrees, runner.added_worktrees);
+    assert_eq!(runner.draft_git_repos, vec![runner.added_worktrees[2].clone()]);
+    assert_eq!(runner.working_dirs.len(), 3);
+    assert_eq!(runner.target_dirs.len(), 3);
+
+    for (idx, wt) in runner.added_worktrees.iter().enumerate() {
+        assert!(std::path::Path::new(wt).is_absolute());
+        assert!(std::path::Path::new(wt).starts_with(&abs_scratch));
+        assert!(!std::path::Path::new(wt).exists());
+        assert_eq!(runner.working_dirs[idx], (wt.clone(), true));
+    }
+    let expected_target = &runner.target_dirs[0].0;
+    assert!(std::path::Path::new(expected_target).is_absolute());
+    assert!(std::path::Path::new(expected_target).starts_with(&abs_scratch));
+    assert!(!std::path::Path::new(expected_target).exists());
+    for (target, existed) in &runner.target_dirs {
+        assert!(*existed);
+        assert_eq!(target, expected_target);
+    }
+
+    drop(fs::remove_dir_all(&dir));
+    drop(fs::remove_dir_all(&abs_scratch));
+    Ok(())
 }
