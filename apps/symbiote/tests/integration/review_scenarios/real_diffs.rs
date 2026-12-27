@@ -24,6 +24,8 @@ use super::{FOREIGN_PACK_YAML, fresh_scenario_dir, write_foreign_pack};
 struct Repo {
     dir: PathBuf,
     git: StdProcessRunner<SystemClock>,
+    /// What someone else commits to the library after the next command.
+    late: Option<&'static str>,
 }
 
 /// `sym review` starts `git` in the working directory, so take it to the repository.
@@ -32,7 +34,11 @@ impl ProcessRunner for Repo {
         let mut words = vec!["-C".to_owned(), self.dir.join("repo").to_string_lossy().into_owned()];
         words.extend(spec.args.as_slice().iter().cloned());
         let args = CommandArgs::try_new(words).map_err(|_err| ProcessError::NoScriptedResponse)?;
-        self.git.run(&CommandSpec { args, ..spec.clone() })
+        let told = self.git.run(&CommandSpec { args, ..spec.clone() });
+        if let Some(text) = self.late.take() {
+            self.write(LIB, text).and_then(|()| self.commit()).map_err(ProcessError::IoFailed)?;
+        }
+        told
     }
 }
 
@@ -41,7 +47,7 @@ impl Repo {
         let dir = fresh_scenario_dir(label);
         drop(write_foreign_pack(&dir));
         let git = StdProcessRunner::with_clock(SystemClock::new());
-        let mut repo = Self { dir, git };
+        let mut repo = Self { dir, git, late: None };
         repo.write("crates/one/src/lib.rs", "fn one() {}\n")?;
         repo.write("docs/notes.md", "Notes.\n")?;
         repo.git(&["init", "-q"])?;
@@ -57,6 +63,11 @@ impl Repo {
     }
 
     fn git(&mut self, words: &[&str]) -> Result<(), String> {
+        self.ask(words).map(drop)
+    }
+
+    /// Run `git`, and return what it told.
+    fn ask(&mut self, words: &[&str]) -> Result<String, String> {
         let spec = CommandSpec {
             program: ProgramName::try_new("git").map_err(|err| err.to_string())?,
             args: CommandArgs::try_new(words.iter().map(|word| (*word).to_owned()).collect())
@@ -65,7 +76,7 @@ impl Repo {
             working_dir: None,
         };
         let told = self.run(&spec).map_err(|err| err.to_string())?;
-        if told.exit.is_success() { Ok(()) } else { Err(told.stderr) }
+        if told.exit.is_success() { Ok(told.stdout) } else { Err(told.stderr) }
     }
 
     fn commit(&mut self) -> Result<(), String> {
@@ -80,18 +91,23 @@ impl Repo {
         self.review_at(WorkStratum::L1)
     }
 
-    /// Commit what was written, and review it at `stratum`.
-    fn review_at(&mut self, stratum: WorkStratum) -> Result<ReviewSummary, String> {
-        self.commit()?;
+    /// The options of a review of all since the first commit.
+    fn options(&self, stratum: WorkStratum) -> Result<ReviewOptions, String> {
         let pack = self.dir.to_string_lossy().into_owned();
-        let options = ReviewOptions {
+        Ok(ReviewOptions {
             pack: PackManifestPath::try_new(pack).map_err(|err| err.to_string())?,
             rev: RevisionRange::parse("base..HEAD").map_err(|err| err.to_string())?,
             stratum,
             output_log: None,
             preferences: None,
             format: OutputFormat::Json,
-        };
+        })
+    }
+
+    /// Commit what was written, and review it at `stratum`.
+    fn review_at(&mut self, stratum: WorkStratum) -> Result<ReviewSummary, String> {
+        self.commit()?;
+        let options = self.options(stratum)?;
         let told = execute_review_with_runner_and_default_preferences(&options, self, None);
         told.map_err(|err| err.to_string())
     }
@@ -111,6 +127,9 @@ fn finds(told: &ReviewSummary, rule: &str) -> bool {
     })
 }
 
+/// The library that the changes are in.
+const LIB: &str = "crates/one/src/lib.rs";
+
 const UNSAFE_LINE: &str = "fn two() { unsafe { x() } }\n";
 
 /// Without anything special, the review sees the line.
@@ -120,6 +139,23 @@ fn unsafe_line_in_a_plain_diff_is_found() {
     repo.write("crates/one/src/lib.rs", UNSAFE_LINE).expect("a change");
     let told = repo.review().expect("a review");
     assert!(finds(&told, "no-unsafe"));
+}
+
+/// Known flaw: `T-BUG-REVIEW-RANGE-NOT-PINNED`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the review names one commit and describes another")]
+fn review_describes_the_commit_that_it_names() {
+    let mut repo = Repo::new("pinned").expect("a repository");
+    repo.write("docs/notes.md", "More notes.\n").expect("a change");
+    repo.commit().expect("a commit");
+    repo.late = Some(UNSAFE_LINE);
+    let options = repo.options(WorkStratum::L1).expect("options");
+    let told = execute_review_with_runner_and_default_preferences(&options, &mut repo, None)
+        .expect("a review");
+    let named = told.head_commit_oid.as_str();
+    let files = repo.ask(&["diff", "--name-only", "base", named]).expect("the files of the commit");
+    let files: Vec<&str> = files.lines().collect();
+    assert_eq!(told.changed_files, files, "the review names one commit and describes another");
 }
 
 /// Bound to `spec/features/review.feature` (`@REVIEW-06`).
