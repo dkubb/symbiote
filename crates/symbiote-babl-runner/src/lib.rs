@@ -32,11 +32,14 @@ pub use crate::babl_f::{
     parse_babl_f_preferences_markdown, parse_event_id_arg, parse_human_verdict_arg,
 };
 pub use crate::backtest::{
-    BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_TARGET_PREFIX, BACKTEST_WORKTREE_PREFIX,
+    BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_SHORT_DIGEST_HEX_LEN,
+    BACKTEST_TARGET_PREFIX, BACKTEST_WORKTREE_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN,
     BablFBacktestOptions, BablFBacktestOutput, BurndownReport, DEFAULT_BACKTEST_PLAN_FILE,
-    DEFAULT_BACKTEST_REPO, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName,
-    execute_babl_f_backtest_with_ports, parse_autofix_tool_kind_arg, parse_burndown_mode_arg,
-    parse_candidate_detector_kind_arg,
+    DEFAULT_BACKTEST_REPO, DEFAULT_BACKTEST_TIMEOUT_SECS, DraftBranchName, RatifiedCandidateCheck,
+    candidate_short_digest_hex, derive_burndown_task_id, derive_default_rule_id_with_content,
+    derive_default_rule_id_with_prefix, execute_babl_f_backtest_with_ports,
+    parse_autofix_tool_kind_arg, parse_burndown_mode_arg, parse_candidate_detector_kind_arg,
+    read_candidate_rule_file_bytes, verify_ratified_rule_candidate,
 };
 pub use crate::error::RunnerError;
 pub use crate::review::{

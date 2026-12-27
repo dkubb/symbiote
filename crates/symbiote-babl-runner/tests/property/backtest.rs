@@ -26,18 +26,20 @@ use symbiote_runtime::{
 
 use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
 use symbiote_babl_runner::backtest::{
-    BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_TARGET_PREFIX, BablFBacktestOptions, BacktestPrograms,
+    BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_SHORT_DIGEST_HEX_LEN,
+    BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN, BablFBacktestOptions, BacktestPrograms,
     BacktestRuntimeBins, BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS,
-    DraftBranchName, admit_and_encode_backtest_event, autofix_command_spec,
-    build_backtest_event_from_summary, build_maintenance_footprint, clamp_finding_count,
-    count_detector_findings, default_autofix_tool_for, derive_burndown_task_id,
+    DraftBranchName, RatifiedCandidateCheck, admit_and_encode_backtest_event, autofix_command_spec,
+    build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
+    clamp_finding_count, count_detector_findings, default_autofix_tool_for,
+    derive_burndown_task_id, derive_default_rule_id_with_content,
     derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
     execute_babl_f_backtest_with_programs, execute_draft_branch_burndown, extract_catch_witness,
     measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
     parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
     parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
-    prepare_isolated_target_dir,
+    prepare_isolated_target_dir, read_candidate_rule_file_bytes, verify_ratified_rule_candidate,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
@@ -890,6 +892,7 @@ proptest! {
         let rep = BurndownReport {
             mode: BurndownMode::Disabled,
             gate_status: BurndownGateStatus::Disabled,
+            candidate_check: None,
             autofix_tool: None,
             plan_file: None,
             queued_task_id: None,
@@ -1286,10 +1289,17 @@ mod execute_babl_f_backtest_with_programs {
                         .is_err()
                     );
                 }
-                if let Ok(us) =
-                    SignalLogPath::try_new(blk.join("u.jsonl").to_string_lossy().into_owned())
+                let locked_sig = dir.join("locked-prog.jsonl");
+                drop(fs::write(&locked_sig, ""));
+                if let Ok(lock_f) = fs::OpenOptions::new().read(true).append(true).open(&locked_sig)
+                    && let Ok(held_lock) = symbiote_babl_runner::lock_exclusive_file(
+                        lock_f,
+                        "prop hold backtest programs log",
+                    )
+                    && let Ok(us) =
+                        SignalLogPath::try_new(locked_sig.to_string_lossy().into_owned())
                 {
-                    let mut uo = base;
+                    let mut uo = base.clone();
                     uo.signal_log = Some(us);
                     let mut r_u = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
@@ -1312,6 +1322,798 @@ mod execute_babl_f_backtest_with_programs {
                         )
                         .is_err()
                     );
+                    drop(held_lock);
+                }
+
+                // Missing YAML rule file, legacy unhashed rule ID, and explicit candidate mismatch
+                if let Ok(missing_yml) = CandidateSpec::try_new("missing.yml".to_owned()) {
+                    let mut mo = base.clone();
+                    mo.detector_kind = CandidateDetectorKind::AstGrepRule;
+                    mo.candidate = missing_yml;
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &mo,
+                            &mut r_idle,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                }
+                let leg_file = dir.join("leg.jsonl");
+                let _ = seed_ratified_file(&leg_file, "backtest:clippy_config:clippy-unwrap-used");
+                if let (Ok(leg_sig), Ok(leg_rid), Ok(unrat_rid), Ok(draft_br)) = (
+                    SignalLogPath::try_new(leg_file.to_string_lossy().into_owned()),
+                    RuleId::try_new("backtest:clippy_config:clippy-unwrap-used".to_owned()),
+                    RuleId::try_new("rule:other".to_owned()),
+                    DraftBranchName::try_new("draft/leg".to_owned()),
+                ) {
+                    let mut lo = base.clone();
+                    lo.signal_log = Some(leg_sig.clone());
+                    lo.burndown_mode = BurndownMode::QueuePlanTask;
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &lo,
+                            &mut r_idle,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                    lo.rule_id = Some(leg_rid);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &lo,
+                            &mut r_idle,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                    lo.burndown_mode = BurndownMode::DraftBranch;
+                    lo.draft_branch = Some(draft_br);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &lo,
+                            &mut r_idle,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                    let mut uo2 = base.clone();
+                    uo2.signal_log = Some(leg_sig.clone());
+                    uo2.rule_id = Some(unrat_rid);
+                    uo2.burndown_mode = BurndownMode::QueuePlanTask;
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &uo2,
+                            &mut r_idle,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                    if let Ok(other_cand) = CandidateSpec::try_new("clippy::expect_used".to_owned())
+                    {
+                        let mut uo3 = base.clone();
+                        uo3.signal_log = Some(leg_sig);
+                        uo3.candidate = other_cand;
+                        uo3.burndown_mode = BurndownMode::QueuePlanTask;
+                        prop_assert!(
+                            execute_babl_f_backtest_with_programs(
+                                &uo3,
+                                &mut r_idle,
+                                &clock,
+                                &temp_id,
+                                BacktestRuntimeBins::DEFAULT
+                            )
+                            .is_err()
+                        );
+                    }
+                }
+                if let Ok(other_c) = CandidateSpec::try_new("$X.unwrap($$$)".to_owned())
+                    && let Ok(other_r) = derive_default_rule_id_with_prefix(
+                        "backtest",
+                        CandidateDetectorKind::AstGrepRule,
+                        &other_c,
+                    )
+                    && let Ok(cur_c) = CandidateSpec::try_new("$X.unwrap()".to_owned())
+                {
+                    let mis_file = dir.join("mis.jsonl");
+                    let _ = seed_ratified_file(&mis_file, other_r.as_str());
+                    if let Ok(mis_sig) = SignalLogPath::try_new(mis_file.to_string_lossy().into_owned())
+                    {
+                        let mut mo = base;
+                        mo.signal_log = Some(mis_sig);
+                        mo.detector_kind = CandidateDetectorKind::AstGrepRule;
+                        mo.candidate = cur_c;
+                        mo.rule_id = Some(other_r);
+                        mo.burndown_mode = BurndownMode::QueuePlanTask;
+                        prop_assert!(
+                            execute_babl_f_backtest_with_programs(
+                                &mo,
+                                &mut r_idle,
+                                &clock,
+                                &temp_id,
+                                BacktestRuntimeBins::DEFAULT
+                            )
+                            .is_err()
+                        );
+                    }
+                }
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod ratified_candidate_check {
+    use super::*;
+
+    mod permits_burndown {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn matches_closed_set_partition(idx in 0usize..4usize) {
+                let members = RatifiedCandidateCheck::members();
+                let check = members[idx];
+                let expected = matches!(
+                    check,
+                    RatifiedCandidateCheck::Verified
+                        | RatifiedCandidateCheck::UnverifiedExplicitRuleId
+                );
+                prop_assert_eq!(check.permits_burndown(), expected);
+            }
+        }
+    }
+
+    mod is_candidate_verified {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn true_iff_verified(idx in 0usize..4usize) {
+                let members = RatifiedCandidateCheck::members();
+                let check = members[idx];
+                prop_assert_eq!(
+                    check.is_candidate_verified(),
+                    check == RatifiedCandidateCheck::Verified
+                );
+                if check.is_candidate_verified() {
+                    prop_assert!(check.permits_burndown());
+                }
+            }
+        }
+    }
+}
+
+mod candidate_short_digest_hex {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn injective_and_matches_independent_sha256(
+            kind_idx in 0usize..4usize,
+            body in "[a-zA-Z0-9_.$()]{1,32}",
+            file_bytes in proptest::option::of(proptest::collection::vec(any::<u8>(), 0..32)),
+        ) {
+            let kinds = CandidateDetectorKind::members();
+            let kind = kinds[kind_idx];
+            let other_kind = kinds[(kind_idx + 1) % kinds.len()];
+            if let (Ok(spec), Ok(spec2)) = (
+                CandidateSpec::try_new(body.clone()),
+                CandidateSpec::try_new(format!("{body}!")),
+            ) {
+                let digest = candidate_short_digest_hex(kind, &spec, file_bytes.as_deref());
+                prop_assert_eq!(digest.len(), BACKTEST_SHORT_DIGEST_HEX_LEN);
+                prop_assert!(digest.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')));
+                prop_assert_eq!(
+                    &digest,
+                    &candidate_short_digest_hex(kind, &spec, file_bytes.as_deref())
+                );
+                prop_assert_ne!(
+                    &digest,
+                    &candidate_short_digest_hex(kind, &spec2, file_bytes.as_deref())
+                );
+                prop_assert_ne!(
+                    &digest,
+                    &candidate_short_digest_hex(other_kind, &spec, file_bytes.as_deref())
+                );
+                let alt_bytes = match &file_bytes {
+                    None => Some(Vec::new()),
+                    Some(b) => {
+                        let mut v = b.clone();
+                        v.push(0x42);
+                        Some(v)
+                    }
+                };
+                prop_assert_ne!(
+                    &digest,
+                    &candidate_short_digest_hex(kind, &spec, alt_bytes.as_deref())
+                );
+
+                let mut preimage = Vec::new();
+                preimage.extend_from_slice(b"symbiote-backtest-candidate-v1\0");
+                preimage.extend_from_slice(&(kind.as_str().len() as u64).to_be_bytes());
+                preimage.extend_from_slice(kind.as_str().as_bytes());
+                preimage.extend_from_slice(&(spec.as_str().len() as u64).to_be_bytes());
+                preimage.extend_from_slice(spec.as_str().as_bytes());
+                match &file_bytes {
+                    None => preimage.push(0),
+                    Some(b) => {
+                        preimage.push(1);
+                        preimage.extend_from_slice(&(b.len() as u64).to_be_bytes());
+                        preimage.extend_from_slice(b);
+                    }
+                }
+                prop_assert_eq!(digest, &symbiote_kernel::sha256_hex(&preimage)[..16]);
+            }
+        }
+    }
+}
+
+mod read_candidate_rule_file_bytes {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn reads_present_files_returns_none_inline_and_fails_missing_yaml(
+            content in proptest::collection::vec(any::<u8>(), 0..32),
+            use_yaml_ext in any::<bool>(),
+        ) {
+            let dir = fresh_prop_dir("read-rf");
+            let ext = if use_yaml_ext { "yaml" } else { "yml" };
+            let rel_name = format!("rule.{ext}");
+            let full_path = dir.join(&rel_name);
+            let plain_path = dir.join("custom.rule");
+            drop(fs::write(&full_path, &content));
+            drop(fs::write(&plain_path, &content));
+            if let (Ok(repo), Ok(rel_spec), Ok(abs_spec), Ok(plain_spec), Ok(inline_spec), Ok(missing_spec)) = (
+                WatchRepoPath::try_new(dir.to_string_lossy().into_owned()),
+                CandidateSpec::try_new(rel_name),
+                CandidateSpec::try_new(full_path.to_string_lossy().into_owned()),
+                CandidateSpec::try_new("custom.rule".to_owned()),
+                CandidateSpec::try_new("$X.unwrap()".to_owned()),
+                CandidateSpec::try_new(format!("absent.{ext}")),
+            ) {
+                prop_assert_eq!(
+                    read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &rel_spec).ok(),
+                    Some(Some(content.clone()))
+                );
+                prop_assert_eq!(
+                    read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &abs_spec).ok(),
+                    Some(Some(content.clone()))
+                );
+                prop_assert_eq!(
+                    read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::ClippyConfig, &plain_spec).ok(),
+                    Some(Some(content))
+                );
+                prop_assert_eq!(
+                    read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &inline_spec).ok(),
+                    Some(None)
+                );
+                prop_assert_eq!(
+                    read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::ClippyConfig, &missing_spec).ok(),
+                    Some(None)
+                );
+                prop_assert!(
+                    read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &missing_spec).is_err()
+                );
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod derive_default_rule_id_with_content {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn bounded_and_collision_free_across_patterns_long_specs_and_file_bytes(
+            kind_idx in 0usize..4usize,
+            base in "[a-zA-Z0-9]{1,80}",
+            bytes_a in proptest::collection::vec(any::<u8>(), 0..16),
+        ) {
+            let kinds = CandidateDetectorKind::members();
+            let kind = kinds[kind_idx];
+            let mut bytes_b = bytes_a.clone();
+            bytes_b.push(0x7f);
+            if let (Ok(s1), Ok(s2), Ok(long1), Ok(long2)) = (
+                CandidateSpec::try_new(format!("{base}()")),
+                CandidateSpec::try_new(format!("{base}($$$)")),
+                CandidateSpec::try_new(format!("{}1", "a".repeat(BACKTEST_RULE_ID_SLUG_MAX_LEN + 10))),
+                CandidateSpec::try_new(format!("{}2", "a".repeat(BACKTEST_RULE_ID_SLUG_MAX_LEN + 10))),
+            ) {
+                let r1 = derive_default_rule_id_with_content("backtest", kind, &s1, None);
+                let r2 = derive_default_rule_id_with_content("backtest", kind, &s2, None);
+                let rf_a = derive_default_rule_id_with_content("backtest", kind, &s1, Some(&bytes_a));
+                let rf_b = derive_default_rule_id_with_content("backtest", kind, &s1, Some(&bytes_b));
+                let rl1 = derive_default_rule_id_with_content("backtest", kind, &long1, None);
+                let rl2 = derive_default_rule_id_with_content("backtest", kind, &long2, None);
+                prop_assert!(r1.is_ok() && r2.is_ok() && rf_a.is_ok() && rf_b.is_ok() && rl1.is_ok() && rl2.is_ok());
+                prop_assert_ne!(r1.clone().ok(), r2.ok());
+                prop_assert_ne!(rf_a.ok(), rf_b.ok());
+                prop_assert_ne!(rl1.ok(), rl2.ok());
+                if let Ok(ok_r1) = r1 {
+                    let expected_digest = candidate_short_digest_hex(kind, &s1, None);
+                    let expected_prefix = format!("backtest:{}:", kind.as_str());
+                    let expected_suffix = format!("-{expected_digest}");
+                    prop_assert!(ok_r1.as_str().starts_with(&expected_prefix));
+                    prop_assert!(ok_r1.as_str().ends_with(&expected_suffix));
+                    prop_assert!(ok_r1.as_str().len() <= 128);
+                }
+                prop_assert!(
+                    derive_default_rule_id_with_content("bad\nprefix", kind, &s1, None).is_err()
+                );
+            }
+        }
+    }
+}
+
+mod derive_default_rule_id_with_prefix {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn agrees_with_none_content_and_separates_patterns_and_kinds(
+            kind_idx in 0usize..4usize,
+            stem in "[a-zA-Z0-9_]{1,32}",
+        ) {
+            let kinds = CandidateDetectorKind::members();
+            let kind = kinds[kind_idx];
+            let other_kind = kinds[(kind_idx + 1) % kinds.len()];
+            if let (Ok(p1), Ok(p2)) = (
+                CandidateSpec::try_new(format!("${stem}.unwrap()")),
+                CandidateSpec::try_new(format!("${stem}.unwrap($$$)")),
+            ) {
+                let r1 = derive_default_rule_id_with_prefix("backtest", kind, &p1);
+                let r2 = derive_default_rule_id_with_prefix("backtest", kind, &p2);
+                let r_other = derive_default_rule_id_with_prefix("backtest", other_kind, &p1);
+                prop_assert_eq!(
+                    r1.clone().ok(),
+                    derive_default_rule_id_with_content("backtest", kind, &p1, None).ok()
+                );
+                prop_assert_ne!(r1.clone().ok(), r2.ok());
+                prop_assert_ne!(r1.ok(), r_other.ok());
+                prop_assert!(
+                    derive_default_rule_id_with_prefix("bad\nprefix", kind, &p1).is_err()
+                );
+            }
+        }
+    }
+}
+
+mod derive_burndown_task_id {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn bounded_and_collision_free_across_punctuation_and_long_rules(
+            stem in "[a-z0-9]{1,60}",
+        ) {
+            let long_prefix = "a".repeat(BURNDOWN_TASK_ID_SLUG_MAX_LEN + 8);
+            if let (Ok(r1), Ok(r2), Ok(l1), Ok(l2)) = (
+                RuleId::try_new(format!("rule:{stem}")),
+                RuleId::try_new(format!("rule/{stem}")),
+                RuleId::try_new(format!("{long_prefix}1")),
+                RuleId::try_new(format!("{long_prefix}2")),
+            ) {
+                let t1 = derive_burndown_task_id(&r1);
+                let t2 = derive_burndown_task_id(&r2);
+                let tl1 = derive_burndown_task_id(&l1);
+                let tl2 = derive_burndown_task_id(&l2);
+                prop_assert!(t1.starts_with("T-BURNDOWN-"));
+                prop_assert!(t1.len() <= 128 && tl1.len() <= 128);
+                prop_assert_ne!(&t1, &t2);
+                prop_assert_ne!(&tl1, &tl2);
+                let mut preimage = Vec::new();
+                preimage.extend_from_slice(b"symbiote-burndown-task-v1\0");
+                preimage.extend_from_slice(r1.as_str().as_bytes());
+                let expected_hex =
+                    symbiote_kernel::sha256_hex(&preimage)[..16].to_ascii_uppercase();
+                let expected_suffix = format!("-{expected_hex}");
+                prop_assert!(t1.ends_with(&expected_suffix));
+            }
+        }
+    }
+}
+
+mod verify_ratified_rule_candidate {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn classifies_verified_unverified_legacy_and_mismatch_faithfully(
+            kind_idx in 0usize..4usize,
+            stem in "[a-z0-9]{1,20}",
+        ) {
+            let kinds = CandidateDetectorKind::members();
+            let kind = kinds[kind_idx];
+            let other_kind = kinds[(kind_idx + 1) % kinds.len()];
+            if let (Ok(cand_a), Ok(cand_b), Ok(custom), Ok(other_custom), Ok(oid)) = (
+                CandidateSpec::try_new(format!("${stem}.unwrap()")),
+                CandidateSpec::try_new(format!("${stem}.unwrap($$$)")),
+                RuleId::try_new(format!("custom:{stem}")),
+                RuleId::try_new(format!("custom:other-{stem}")),
+                GitOid::try_new(FIX_OID),
+            ) {
+                let digest_a = candidate_short_digest_hex(kind, &cand_a, None);
+                let digest_b = candidate_short_digest_hex(kind, &cand_b, None);
+                if let (Ok(def_a), Ok(def_b), Ok(leg), Ok(bad_hex), Ok(upper_hex), Ok(short_hex), Ok(no_dash)) = (
+                    derive_default_rule_id_with_content("backtest", kind, &cand_a, None),
+                    derive_default_rule_id_with_content("backtest", kind, &cand_b, None),
+                    RuleId::try_new(format!("backtest:{}:{stem}", kind.as_str())),
+                    RuleId::try_new(format!("backtest:{}:{stem}-zzzzzzzzzzzzzzzz", kind.as_str())),
+                    RuleId::try_new(format!("backtest:{}:{stem}-0123456789ABCDEF", kind.as_str())),
+                    RuleId::try_new(format!("backtest:{}:{stem}-0123456789abcde", kind.as_str())),
+                    RuleId::try_new(format!("backtest:{}:nodash", kind.as_str())),
+                ) {
+                    let empty = SignalLog::with_defaults();
+                    prop_assert_eq!(
+                        verify_ratified_rule_candidate(&empty, "backtest", &def_a, kind, &cand_a, None),
+                        RatifiedCandidateCheck::Verified
+                    );
+                    prop_assert_eq!(
+                        verify_ratified_rule_candidate(&empty, "backtest", &def_b, kind, &cand_a, None),
+                        RatifiedCandidateCheck::CandidateMismatch
+                    );
+                    for l in [&leg, &bad_hex, &upper_hex, &short_hex, &no_dash] {
+                        prop_assert_eq!(
+                            verify_ratified_rule_candidate(&empty, "backtest", l, kind, &cand_a, None),
+                            RatifiedCandidateCheck::LegacyUnhashedRuleId
+                        );
+                    }
+                    prop_assert_eq!(
+                        verify_ratified_rule_candidate(&empty, "backtest", &custom, kind, &cand_a, None),
+                        RatifiedCandidateCheck::UnverifiedExplicitRuleId
+                    );
+
+                    // Proposal with matching digest vs mismatched digest/kind
+                    if let (Ok(p1), Ok(r1), Ok(p2), Ok(r2), Ok(o1), Ok(o2), Ok(o3), Ok(o4)) = (
+                        EventId::try_new(13, 1),
+                        EventId::try_new(14, 1),
+                        EventId::try_new(13, 2),
+                        EventId::try_new(14, 2),
+                        EventId::try_new(15, 1),
+                        EventId::try_new(15, 2),
+                        EventId::try_new(15, 3),
+                        EventId::try_new(15, 4),
+                    ) {
+                        let make_prop = |rid: RuleId, sum: String, rat: String| {
+                            let pl = ProposalPayload::try_new(
+                                rid,
+                                PreventionLayer::DeterministicTool,
+                                None,
+                                SignalSummary::try_new(sum).ok()?,
+                                RationaleText::try_new(rat).ok()?,
+                                None,
+                            )
+                            .ok()?;
+                            SignalEvent::try_new(SignalEventParams {
+                                format_version: FormatVersion::V1,
+                                source: SignalSource::StaticVerify,
+                                stratum: WorkStratum::L2,
+                                status: ClaimStatus::Proposed,
+                                commit_oid: oid.clone(),
+                                affected_crates: AffectedCrates::empty(),
+                                linked_tags: LinkedTags::empty(),
+                                causal_parents: CausalParents::empty(),
+                                body: SignalBody::Proposal(pl),
+                            })
+                            .ok()
+                        };
+                        let make_ruling = |target: EventId| {
+                            SignalEvent::try_new(SignalEventParams {
+                                format_version: FormatVersion::V1,
+                                source: SignalSource::HumanRuling,
+                                stratum: WorkStratum::L2,
+                                status: ClaimStatus::Accepted,
+                                commit_oid: oid.clone(),
+                                affected_crates: AffectedCrates::empty(),
+                                linked_tags: LinkedTags::empty(),
+                                causal_parents: CausalParents::try_new(vec![target]).ok()?,
+                                body: SignalBody::HumanRuling(HumanRulingPayload {
+                                    target_event: target,
+                                    verdict: HumanVerdict::Accepted,
+                                    rationale: RationaleText::try_new("ok".to_owned()).ok()?,
+                                    trade_off: None,
+                                    rule_transitions: None,
+                                }),
+                            })
+                            .ok()
+                        };
+                        let make_obs = |rid: RuleId, sum: String| {
+                            Some(build_backtest_signal_event(symbiote_babl::BacktestEventParams {
+                                fix_commit: oid.clone(),
+                                detector_kind: kind,
+                                rule_id: rid,
+                                stratum: WorkStratum::L2,
+                                pre_fix_caught: true,
+                                post_fix_false_positives: 0,
+                                summary: SignalSummary::try_new(sum).ok()?,
+                                affected_crates: AffectedCrates::empty(),
+                                linked_tags: LinkedTags::empty(),
+                                causal_parents: CausalParents::empty(),
+                            }))
+                        };
+
+                        // Proposal summary digest match & mismatch
+                        let mut log_prop = SignalLog::with_defaults();
+                        if let (Some(ep_o), Some(er_o), Some(ep), Some(er)) = (
+                            make_prop(other_custom.clone(), "other".to_owned(), "r".to_owned()),
+                            make_ruling(p1),
+                            make_prop(
+                                custom.clone(),
+                                format!("kind={} candidate_digest={digest_a}.", kind.as_str()),
+                                "rat".to_owned(),
+                            ),
+                            make_ruling(p2),
+                        ) {
+                            drop(log_prop.admit(p1, ep_o));
+                            drop(log_prop.admit(r1, er_o));
+                            drop(log_prop.admit(p2, ep));
+                            drop(log_prop.admit(r2, er));
+                            prop_assert_eq!(
+                                verify_ratified_rule_candidate(&log_prop, "backtest", &custom, kind, &cand_a, None),
+                                RatifiedCandidateCheck::Verified
+                            );
+                            prop_assert_eq!(
+                                verify_ratified_rule_candidate(&log_prop, "backtest", &custom, kind, &cand_b, None),
+                                RatifiedCandidateCheck::CandidateMismatch
+                            );
+                            prop_assert_eq!(
+                                verify_ratified_rule_candidate(&log_prop, "backtest", &custom, other_kind, &cand_a, None),
+                                RatifiedCandidateCheck::CandidateMismatch
+                            );
+                        }
+
+                        // Proposal rationale mismatch
+                        let mut log_rat = SignalLog::with_defaults();
+                        if let (Some(ep), Some(er)) = (
+                            make_prop(
+                                custom.clone(),
+                                "propose".to_owned(),
+                                format!("candidate_digest={digest_b}"),
+                            ),
+                            make_ruling(p1),
+                        ) {
+                            drop(log_rat.admit(p1, ep));
+                            drop(log_rat.admit(r1, er));
+                            prop_assert_eq!(
+                                verify_ratified_rule_candidate(&log_rat, "backtest", &custom, kind, &cand_a, None),
+                                RatifiedCandidateCheck::CandidateMismatch
+                            );
+                        }
+
+                        // Pre-ratification observation match & post-ratification poisoning ignored
+                        let mut log_obs = SignalLog::with_defaults();
+                        let plain_ev = SignalSummary::try_new("plain".to_owned()).ok().and_then(|summary| {
+                            SignalEvent::try_new(SignalEventParams {
+                                format_version: FormatVersion::V1,
+                                source: SignalSource::StaticVerify,
+                                stratum: WorkStratum::L2,
+                                status: ClaimStatus::Observed,
+                                commit_oid: oid.clone(),
+                                affected_crates: AffectedCrates::empty(),
+                                linked_tags: LinkedTags::empty(),
+                                causal_parents: CausalParents::empty(),
+                                body: SignalBody::Observation(symbiote_babl::ObservationPayload {
+                                    summary,
+                                    target_layer: None,
+                                    witness: None,
+                                }),
+                            })
+                            .ok()
+                        });
+                        if let (Some(pe), Some(ob_other), Some(ob_match), Some(ep), Some(er), Some(ob_post)) = (
+                            plain_ev,
+                            make_obs(other_custom, format!("kind={} candidate_digest={digest_b}", kind.as_str())),
+                            make_obs(custom.clone(), format!("kind={} candidate_digest={digest_a}", kind.as_str())),
+                            make_prop(custom.clone(), "ban kind= candidate_digest=".to_owned(), "r".to_owned()),
+                            make_ruling(p1),
+                            make_obs(custom.clone(), format!("kind={} candidate_digest={digest_b}", kind.as_str())),
+                        ) {
+                            drop(log_obs.admit(o1, pe));
+                            drop(log_obs.admit(o2, ob_other));
+                            drop(log_obs.admit(o3, ob_match));
+                            drop(log_obs.admit(p1, ep));
+                            drop(log_obs.admit(r1, er));
+                            drop(log_obs.admit(o4, ob_post));
+                            prop_assert_eq!(
+                                verify_ratified_rule_candidate(&log_obs, "backtest", &custom, kind, &cand_a, None),
+                                RatifiedCandidateCheck::Verified
+                            );
+                            prop_assert_eq!(
+                                verify_ratified_rule_candidate(&log_obs, "backtest", &custom, kind, &cand_b, None),
+                                RatifiedCandidateCheck::CandidateMismatch
+                            );
+                            prop_assert_eq!(
+                                verify_ratified_rule_candidate(&log_obs, "backtest", &custom, kind, &cand_a, Some(b"x")),
+                                RatifiedCandidateCheck::CandidateMismatch
+                            );
+                        }
+
+                        // Unbound custom rule -> UnverifiedExplicitRuleId
+                        let mut log_unb = SignalLog::with_defaults();
+                        if let (Some(ep), Some(er)) = (
+                            make_prop(custom.clone(), "ban".to_owned(), "r".to_owned()),
+                            make_ruling(p1),
+                        ) {
+                            drop(log_unb.admit(p1, ep));
+                            drop(log_unb.admit(r1, er));
+                            prop_assert_eq!(
+                                verify_ratified_rule_candidate(&log_unb, "backtest", &custom, kind, &cand_a, None),
+                                RatifiedCandidateCheck::UnverifiedExplicitRuleId
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod execute_draft_branch_burndown {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn covers_changed_unchanged_and_error_paths(has_changes in any::<bool>()) {
+            let dir = fresh_prop_dir("rti-draft-bd");
+            let clock = ManualClock::new();
+            let Some(nz) = NonZeroU32::new(52) else {
+                prop_assert!(false);
+                return Ok(());
+            };
+            let temp_id = ManualTempIdPort::new(dir.clone(), nz);
+            if let (Ok(programs), Ok(fix_commit), Ok(candidate), Ok(repo_path), Ok(rid), Ok(target_dir)) = (
+                BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT),
+                GitOid::try_new(FIX_OID),
+                CandidateSpec::try_new("clippy::unwrap_used".to_owned()),
+                WatchRepoPath::try_new(dir.to_string_lossy().into_owned()),
+                RuleId::try_new("rule:unwrap".to_owned()),
+                parse_backtest_working_dir(dir.to_string_lossy().into_owned()),
+            ) {
+                let opts = BablFBacktestOptions {
+                    fix_commit,
+                    candidate,
+                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                    rule_id: Some(rid.clone()),
+                    repo_path,
+                    scratch_dir: None,
+                    signal_log: None,
+                    timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                    stratum: WorkStratum::L2,
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    burndown_mode: BurndownMode::DraftBranch,
+                    plan_file: None,
+                    draft_branch: DraftBranchName::try_new("draft/p".to_owned()).ok(),
+                    autofix_tool: None,
+                    format: OutputFormat::Json,
+                };
+                let huge = PathBuf::from("a".repeat(4080));
+                let mut r_idle = PropRunner::new(Vec::new());
+                let mut cleaned = 0u32;
+                prop_assert!(
+                    execute_draft_branch_burndown(
+                        &mut r_idle,
+                        &clock,
+                        &temp_id,
+                        &programs,
+                        &opts,
+                        &rid,
+                        &huge,
+                        &target_dir,
+                        "draft/p",
+                        &mut cleaned,
+                    )
+                    .is_err()
+                );
+
+                let porcelain = if has_changes { " M a.rs\n" } else { "" };
+                let mut steps = vec![
+                    PropRunner::ok(""),
+                    PropRunner::env(0, "fixed", ""),
+                    PropRunner::ok(porcelain),
+                ];
+                if has_changes {
+                    steps.push(PropRunner::ok(""));
+                    steps.push(PropRunner::ok(""));
+                }
+                steps.push(PropRunner::ok(""));
+                steps.push(PropRunner::ok(""));
+                let mut r_ok = PropRunner::new(steps);
+                let mut cnt = 0u32;
+                let res = execute_draft_branch_burndown(
+                    &mut r_ok,
+                    &clock,
+                    &temp_id,
+                    &programs,
+                    &opts,
+                    &rid,
+                    &dir,
+                    &target_dir,
+                    "draft/p",
+                    &mut cnt,
+                );
+                prop_assert!(res.is_ok());
+                prop_assert_eq!(cnt, 1);
+                if let Ok(rep) = res {
+                    prop_assert_eq!(rep.mode, BurndownMode::DraftBranch);
+                    prop_assert_eq!(rep.gate_status, BurndownGateStatus::Permitted);
+                    prop_assert_eq!(rep.candidate_check, None);
+                    prop_assert_eq!(rep.changed_files.is_empty(), !has_changes);
+                }
+
+                for err_steps in [
+                    vec![PropRunner::fail(128, "", "wt")],
+                    vec![
+                        PropRunner::ok(""),
+                        PropStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed(
+                            "io".to_owned(),
+                        )))),
+                    ],
+                    vec![PropRunner::ok(""), PropRunner::env(1, "", "fix")],
+                    vec![PropRunner::ok(""), PropRunner::env(0, "", ""), PropRunner::fail(1, "", "st")],
+                    vec![
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(" M a.rs\n"),
+                        PropRunner::fail(1, "", "add"),
+                    ],
+                    vec![
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(" M a.rs\n"),
+                        PropRunner::ok(""),
+                        PropRunner::fail(1, "", "cm"),
+                    ],
+                ] {
+                    let mut r_err = PropRunner::new(err_steps);
+                    let mut c = 0u32;
+                    prop_assert!(
+                        execute_draft_branch_burndown(
+                            &mut r_err,
+                            &clock,
+                            &temp_id,
+                            &programs,
+                            &opts,
+                            &rid,
+                            &dir,
+                            &target_dir,
+                            "draft/e",
+                            &mut c,
+                        )
+                        .is_err()
+                    );
+                    prop_assert_eq!(c, 1);
                 }
             }
             drop(fs::remove_dir_all(&dir));

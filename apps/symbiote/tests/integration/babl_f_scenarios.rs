@@ -21,13 +21,16 @@ use symbiote_adapter_cli::{
 };
 use symbiote_babl::{
     AffectedCrates, BacktestVerdict, BurndownGateStatus, BurndownMode, CandidateDetectorKind,
-    CausalParents, ClaimStatus, CompactionProposal, CrateName, FormatVersion, GitOid,
-    HumanRulingPayload, HumanVerdict, LinkedTags, MaintenanceFootprint, ObservationPayload,
+    CandidateSpec, CausalParents, ClaimStatus, CompactionProposal, CrateName, FormatVersion,
+    GitOid, HumanRulingPayload, HumanVerdict, LinkedTags, MaintenanceFootprint, ObservationPayload,
     OrthogonalChallenge, PreferenceAlignmentFinding, PreferenceRule, PreferenceStatus,
     PreferenceTension, PreventionLayer, PromotionProposal, ProposalPayload, RationaleText,
     RequirementTag, RetirementGateStatus, RuleId, SignalBody, SignalEvent, SignalEventParams,
     SignalLog, SignalSource, SignalSummary, WeaknessCluster, WorkStratum,
     format_backtest_summary_text,
+};
+use symbiote_babl_runner::backtest::{
+    RatifiedCandidateCheck, candidate_short_digest_hex, derive_burndown_task_id,
 };
 use symbiote_event_log::EventId;
 use symbiote_runtime::{
@@ -750,13 +753,21 @@ fn normalize_backtest_for_golden(
     tag_str: &str,
 ) -> Result<(), String> {
     let fixed_oid = GitOid::try_new(FIXED_COMMIT_OID).map_err(|e| e.to_string())?;
-    let fixed_summary = format_backtest_summary_text(
-        parsed.detector_kind,
-        &parsed.rule_id,
-        &fixed_oid,
-        parsed.pre_fix_caught,
-        parsed.post_fix_false_positives,
-        parsed.footprint,
+    let candidate = CandidateSpec::try_new(parsed.candidate.clone()).map_err(|e| e.to_string())?;
+    let digest = candidate_short_digest_hex(parsed.detector_kind, &candidate, None);
+    if let SignalBody::Observation(obs) = parsed.event.body() {
+        assert!(obs.summary.as_str().contains(&format!("candidate_digest={digest}")));
+    }
+    let fixed_summary = format!(
+        "{} candidate_digest={digest}",
+        format_backtest_summary_text(
+            parsed.detector_kind,
+            &parsed.rule_id,
+            &fixed_oid,
+            parsed.pre_fix_caught,
+            parsed.post_fix_false_positives,
+            parsed.footprint,
+        ),
     );
     "signals.jsonl".clone_into(&mut parsed.signal_log);
     FIXED_COMMIT_OID.clone_into(&mut parsed.fix_commit);
@@ -951,14 +962,34 @@ fn write_proposed_and_ratified_log(path: &Path, commit: &GitOid) -> Result<(), S
     let mut lines = Vec::new();
     let p_unrat_id = EventId::try_new(13, 1).map_err(|e| format!("{e:?}"))?;
     let p_rat_id = EventId::try_new(13, 2).map_err(|e| format!("{e:?}"))?;
+    let p_legacy_id = EventId::try_new(13, 3).map_err(|e| format!("{e:?}"))?;
     let r_rat_id = EventId::try_new(14, 1).map_err(|e| format!("{e:?}"))?;
+    let r_legacy_id = EventId::try_new(14, 2).map_err(|e| format!("{e:?}"))?;
+    let unwrap_spec =
+        CandidateSpec::try_new("clippy::unwrap_used".to_owned()).map_err(|e| e.to_string())?;
+    let unwrap_digest =
+        candidate_short_digest_hex(CandidateDetectorKind::ClippyConfig, &unwrap_spec, None);
 
-    for (id, rule_name) in [(p_unrat_id, "clippy:unratified"), (p_rat_id, "clippy:unwrap-used")] {
+    for (id, rule_name, summary) in [
+        (p_unrat_id, "clippy:unratified", "propose clippy:unratified".to_owned()),
+        (
+            p_rat_id,
+            "clippy:unwrap-used",
+            format!(
+                "propose clippy:unwrap-used kind=clippy_config candidate_digest={unwrap_digest}"
+            ),
+        ),
+        (
+            p_legacy_id,
+            "backtest:clippy_config:clippy-unwrap-used",
+            "propose legacy clippy unwrap".to_owned(),
+        ),
+    ] {
         let payload = ProposalPayload::try_new(
             RuleId::try_new(rule_name.to_owned()).map_err(|e| e.to_string())?,
             PreventionLayer::DeterministicTool,
             None,
-            SignalSummary::try_new(format!("propose {rule_name}")).map_err(|e| e.to_string())?,
+            SignalSummary::try_new(summary).map_err(|e| e.to_string())?,
             RationaleText::try_new("ban panics".to_owned()).map_err(|e| e.to_string())?,
             None,
         )
@@ -979,26 +1010,30 @@ fn write_proposed_and_ratified_log(path: &Path, commit: &GitOid) -> Result<(), S
         lines.push(encode_babl_signal_record(&acc));
     }
 
-    let ruling = SignalEvent::try_new(SignalEventParams {
-        format_version: FormatVersion::V1,
-        source: SignalSource::HumanRuling,
-        stratum: WorkStratum::L2,
-        status: ClaimStatus::Accepted,
-        commit_oid: commit.clone(),
-        affected_crates: AffectedCrates::empty(),
-        linked_tags: LinkedTags::empty(),
-        causal_parents: CausalParents::try_new(vec![p_rat_id]).map_err(|e| e.to_string())?,
-        body: SignalBody::HumanRuling(HumanRulingPayload {
-            target_event: p_rat_id,
-            verdict: HumanVerdict::Accepted,
-            rationale: RationaleText::try_new("ratified".to_owned()).map_err(|e| e.to_string())?,
-            trade_off: None,
-            rule_transitions: None,
-        }),
-    })
-    .map_err(|e| e.to_string())?;
-    let acc_r = log.admit(r_rat_id, ruling).map_err(|e| format!("{e:?}"))?;
-    lines.push(encode_babl_signal_record(&acc_r));
+    for (ruling_id, target_event) in [(r_rat_id, p_rat_id), (r_legacy_id, p_legacy_id)] {
+        let ruling = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Accepted,
+            commit_oid: commit.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![target_event])
+                .map_err(|e| e.to_string())?,
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event,
+                verdict: HumanVerdict::Accepted,
+                rationale: RationaleText::try_new("ratified".to_owned())
+                    .map_err(|e| e.to_string())?,
+                trade_off: None,
+                rule_transitions: None,
+            }),
+        })
+        .map_err(|e| e.to_string())?;
+        let acc_r = log.admit(ruling_id, ruling).map_err(|e| format!("{e:?}"))?;
+        lines.push(encode_babl_signal_record(&acc_r));
+    }
     fs::write(path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())
 }
 
@@ -1010,9 +1045,22 @@ fn assert_burndown_refusals_and_queue(
     temp_id: &ManualTempIdPort,
     drain: &ManualDrainWait,
 ) -> Result<(), String> {
-    for (rule_id, mode, extra) in [
-        ("clippy:unratified", "queue-plan-task", Vec::<&str>::new()),
-        ("clippy:unwrap-used", "draft-branch", vec!["--draft-branch", "main"]),
+    for (rule_id, candidate, mode, extra) in [
+        (Some("clippy:unratified"), "clippy::unwrap_used", "queue-plan-task", Vec::<&str>::new()),
+        (None, "clippy::unwrap_used", "queue-plan-task", Vec::<&str>::new()),
+        (
+            Some("backtest:clippy_config:clippy-unwrap-used"),
+            "clippy::unwrap_used",
+            "queue-plan-task",
+            Vec::<&str>::new(),
+        ),
+        (Some("clippy:unwrap-used"), "clippy::expect_used", "queue-plan-task", Vec::<&str>::new()),
+        (
+            Some("clippy:unwrap-used"),
+            "clippy::unwrap_used",
+            "draft-branch",
+            vec!["--draft-branch", "main"],
+        ),
     ] {
         let mut argv = vec![
             "babl-f",
@@ -1020,9 +1068,7 @@ fn assert_burndown_refusals_and_queue(
             "--fix",
             fix_oid.as_str(),
             "--candidate",
-            "clippy::unwrap_used",
-            "--rule-id",
-            rule_id,
+            candidate,
             "--repo",
             paths.repo_dir.to_str().ok_or("utf8")?,
             "--scratch-dir",
@@ -1032,6 +1078,10 @@ fn assert_burndown_refusals_and_queue(
             "--burndown",
             mode,
         ];
+        if let Some(rid) = rule_id {
+            argv.push("--rule-id");
+            argv.push(rid);
+        }
         argv.extend(extra);
         let cmd = parse_cli_args(argv).map_err(|e| e.to_string())?;
         assert!(
@@ -1083,10 +1133,11 @@ fn assert_burndown_refusals_and_queue(
         serde_json::from_str(&queue_json).map_err(|e| format!("decode queue: {e}"))?;
     assert_eq!(queue_parsed.burndown.mode, BurndownMode::QueuePlanTask);
     assert_eq!(queue_parsed.burndown.gate_status, BurndownGateStatus::Permitted);
-    assert_eq!(
-        queue_parsed.burndown.queued_task_id.as_deref(),
-        Some("T-BURNDOWN-CLIPPY-UNWRAP-USED")
+    assert_eq!(queue_parsed.burndown.candidate_check, Some(RatifiedCandidateCheck::Verified));
+    let expected_task_id = derive_burndown_task_id(
+        &RuleId::try_new("clippy:unwrap-used".to_owned()).map_err(|e| e.to_string())?,
     );
+    assert_eq!(queue_parsed.burndown.queued_task_id.as_deref(), Some(expected_task_id.as_str()));
     Ok(())
 }
 

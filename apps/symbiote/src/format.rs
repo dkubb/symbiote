@@ -1251,6 +1251,9 @@ pub fn format_babl_f_backtest(output: &BablFBacktestOutput, format: OutputFormat
         output.burndown.mode.as_str(),
         output.burndown.gate_status.as_str(),
     );
+    if let Some(check) = output.burndown.candidate_check {
+        let _ = write!(out, " candidate_check={}", check.as_str());
+    }
     if let Some(task_id) = &output.burndown.queued_task_id {
         let _ = write!(out, " queued_task={task_id}");
     }

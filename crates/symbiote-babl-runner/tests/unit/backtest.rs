@@ -25,18 +25,20 @@ use symbiote_runtime::{
 
 use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
 use symbiote_babl_runner::backtest::{
-    BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_TARGET_PREFIX, BablFBacktestOptions, BacktestPrograms,
+    BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_SHORT_DIGEST_HEX_LEN,
+    BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN, BablFBacktestOptions, BacktestPrograms,
     BacktestRuntimeBins, BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS,
-    DraftBranchName, admit_and_encode_backtest_event, autofix_command_spec,
-    build_backtest_event_from_summary, build_maintenance_footprint, clamp_finding_count,
-    count_detector_findings, default_autofix_tool_for, derive_burndown_task_id,
+    DraftBranchName, RatifiedCandidateCheck, admit_and_encode_backtest_event, autofix_command_spec,
+    build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
+    clamp_finding_count, count_detector_findings, default_autofix_tool_for,
+    derive_burndown_task_id, derive_default_rule_id_with_content,
     derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
     execute_babl_f_backtest_with_programs, execute_draft_branch_burndown, extract_catch_witness,
     measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
     parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
     parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
-    prepare_isolated_target_dir,
+    prepare_isolated_target_dir, read_candidate_rule_file_bytes, verify_ratified_rule_candidate,
 };
 use symbiote_babl_runner::review::SignalLogPath;
 use symbiote_babl_runner::types::{OutputFormat, PlanPath};
@@ -373,8 +375,12 @@ fn programs_parsers_and_rule_derivation_cover_valid_and_error_paths() -> Result<
         &sym_only,
     )
     .map_err(|e| e.to_string())?;
-    assert_eq!(derived_fallback.as_str(), "backtest:clippy_config:candidate");
+    let sym_digest =
+        candidate_short_digest_hex(CandidateDetectorKind::ClippyConfig, &sym_only, None);
+    assert_eq!(derived_fallback.as_str(), format!("backtest:clippy_config:candidate-{sym_digest}"));
     let trailing = CandidateSpec::try_new("foo---".to_owned()).map_err(|e| e.to_string())?;
+    let trailing_digest =
+        candidate_short_digest_hex(CandidateDetectorKind::ClippyConfig, &trailing, None);
     assert_eq!(
         derive_default_rule_id_with_prefix(
             "backtest",
@@ -383,7 +389,7 @@ fn programs_parsers_and_rule_derivation_cover_valid_and_error_paths() -> Result<
         )
         .map_err(|e| e.to_string())?
         .as_str(),
-        "backtest:clippy_config:foo"
+        format!("backtest:clippy_config:foo-{trailing_digest}")
     );
     let long_spec = CandidateSpec::try_new("a".repeat(120)).map_err(|e| e.to_string())?;
     let derived_long = derive_default_rule_id_with_prefix(
@@ -393,9 +399,9 @@ fn programs_parsers_and_rule_derivation_cover_valid_and_error_paths() -> Result<
     )
     .map_err(|e| e.to_string())?;
     assert!(derived_long.as_str().starts_with("backtest:clippy_config:"));
-    assert_eq!(
-        derive_burndown_task_id(&derived_fallback),
-        "T-BURNDOWN-BACKTEST-CLIPPY-CONFIG-CANDIDATE"
+    assert!(
+        derive_burndown_task_id(&derived_fallback)
+            .starts_with("T-BURNDOWN-BACKTEST-CLIPPY-CONFIG-CANDIDATE-")
     );
     Ok(())
 }
@@ -653,6 +659,7 @@ fn admit_overflow_and_burndown_report_serde_round_trip() -> Result<(), String> {
     let rep = BurndownReport {
         mode: BurndownMode::Disabled,
         gate_status: BurndownGateStatus::Disabled,
+        candidate_check: None,
         autofix_tool: None,
         plan_file: None,
         queued_task_id: None,
@@ -724,7 +731,14 @@ fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<
     let q_out = execute_babl_f_backtest_with_ports(&q_opts, &mut q_runner, &clock, &temp_id)
         .map_err(|e| e.to_string())?;
     assert_eq!(q_out.burndown.gate_status, BurndownGateStatus::Permitted);
-    assert_eq!(q_out.burndown.queued_task_id.as_deref(), Some("T-BURNDOWN-RULE-UNWRAP"));
+    assert_eq!(
+        q_out.burndown.candidate_check,
+        Some(RatifiedCandidateCheck::UnverifiedExplicitRuleId)
+    );
+    let expected_task_id = derive_burndown_task_id(
+        &RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?,
+    );
+    assert_eq!(q_out.burndown.queued_task_id.as_deref(), Some(expected_task_id.as_str()));
 
     // 3. Ratified DraftBranch with changed files AND without changed files
     for porcelain in [" M src/lib.rs\n", ""] {
@@ -1591,8 +1605,6 @@ mod execute_babl_f_backtest_with_programs {
         let dir = fresh_dir("rti-exec-programs-append");
         let clock = ManualClock::new();
         let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(35).ok_or("nz")?);
-        let blocker = dir.join("blk");
-        fs::write(&blocker, "x").map_err(|e| e.to_string())?;
 
         let ov_log = dir.join("ov.jsonl");
         write_overflow_log(&ov_log)?;
@@ -1623,9 +1635,19 @@ mod execute_babl_f_backtest_with_programs {
             .is_err()
         );
 
+        let locked_log = dir.join("locked-prog.jsonl");
+        fs::write(&locked_log, "").map_err(|e| e.to_string())?;
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&locked_log)
+            .map_err(|e| e.to_string())?;
+        let held_lock =
+            symbiote_babl_runner::lock_exclusive_file(lock_handle, "hold backtest programs log")
+                .map_err(|e| e.to_string())?;
         let mut unw_o = base_opts(&dir)?;
         unw_o.signal_log = Some(
-            SignalLogPath::try_new(blocker.join("s.jsonl").to_string_lossy().into_owned())
+            SignalLogPath::try_new(locked_log.to_string_lossy().into_owned())
                 .map_err(|e| e.to_string())?,
         );
         let mut r_unw = ScriptedRunner::new(vec![
@@ -1649,6 +1671,1088 @@ mod execute_babl_f_backtest_with_programs {
             )
             .is_err()
         );
+        drop(held_lock);
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn covers_candidate_digest_rule_file_legacy_and_mismatch_paths() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-identity");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(38).ok_or("nz")?);
+        let mut r_idle = ScriptedRunner::new(Vec::new());
+
+        // Missing YAML rule file fails closed before running git
+        let mut missing_yaml = base_opts(&dir)?;
+        missing_yaml.detector_kind = CandidateDetectorKind::AstGrepRule;
+        missing_yaml.candidate =
+            CandidateSpec::try_new("missing-rule.yml".to_owned()).map_err(|e| e.to_string())?;
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &missing_yaml,
+                &mut r_idle,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT,
+            )
+            .is_err()
+        );
+
+        // Rule file content changes derived rule ID
+        let rule_file = dir.join("custom.yml");
+        fs::write(&rule_file, "id: a\nrule:\n  pattern: $X.unwrap()\n")
+            .map_err(|e| e.to_string())?;
+        let mut rf_opts = base_opts(&dir)?;
+        rf_opts.detector_kind = CandidateDetectorKind::AstGrepRule;
+        rf_opts.candidate =
+            CandidateSpec::try_new("custom.yml".to_owned()).map_err(|e| e.to_string())?;
+        let mut r_rf1 = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ]);
+        let rf_out1 = execute_babl_f_backtest_with_programs(
+            &rf_opts,
+            &mut r_rf1,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(&rule_file, "id: a\nrule:\n  pattern: $X.unwrap($$$)\n")
+            .map_err(|e| e.to_string())?;
+        let mut r_rf2 = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+        ]);
+        let rf_out2 = execute_babl_f_backtest_with_programs(
+            &rf_opts,
+            &mut r_rf2,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_ne!(rf_out1.rule_id, rf_out2.rule_id);
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn covers_legacy_unhashed_and_candidate_mismatch_refusals() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-legacy");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(39).ok_or("nz")?);
+        let mut r_idle = ScriptedRunner::new(Vec::new());
+
+        // Legacy unhashed default rule ID fails closed (both omitted --rule-id and explicit --rule-id)
+        let legacy_log = dir.join("legacy.jsonl");
+        write_ratified_log(&legacy_log, "backtest:clippy_config:clippy-unwrap-used")?;
+        let mut leg_omitted = base_opts(&dir)?;
+        leg_omitted.signal_log = Some(
+            SignalLogPath::try_new(legacy_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        leg_omitted.burndown_mode = BurndownMode::QueuePlanTask;
+        let leg_err1 = execute_babl_f_backtest_with_programs(
+            &leg_omitted,
+            &mut r_idle,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .err()
+        .ok_or("legacy omitted must fail")?;
+        assert!(leg_err1.to_string().contains("person must decide"));
+
+        let mut leg_explicit = leg_omitted.clone();
+        leg_explicit.rule_id = Some(
+            RuleId::try_new("backtest:clippy_config:clippy-unwrap-used".to_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        let leg_err2 = execute_babl_f_backtest_with_programs(
+            &leg_explicit,
+            &mut r_idle,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .err()
+        .ok_or("legacy explicit must fail")?;
+        assert!(leg_err2.to_string().contains("person must decide"));
+
+        let mut leg_draft = leg_explicit;
+        leg_draft.burndown_mode = BurndownMode::DraftBranch;
+        leg_draft.draft_branch =
+            Some(DraftBranchName::try_new("draft/leg".to_owned()).map_err(|e| e.to_string())?);
+        let leg_err3 = execute_babl_f_backtest_with_programs(
+            &leg_draft,
+            &mut r_idle,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .err()
+        .ok_or("legacy draft must fail")?;
+        assert!(leg_err3.to_string().contains("person must decide"));
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn covers_mismatch_unratified_and_verified_default_burndown() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-mismatch");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(40).ok_or("nz")?);
+        let mut r_idle = ScriptedRunner::new(Vec::new());
+        let legacy_log = dir.join("legacy.jsonl");
+        write_ratified_log(&legacy_log, "backtest:clippy_config:clippy-unwrap-used")?;
+
+        // Explicit --rule-id ratified for a different hashed candidate fails closed with CandidateMismatch
+        let other_cand =
+            CandidateSpec::try_new("$X.unwrap($$$)".to_owned()).map_err(|e| e.to_string())?;
+        let other_rule = derive_default_rule_id_with_prefix(
+            "backtest",
+            CandidateDetectorKind::AstGrepRule,
+            &other_cand,
+        )
+        .map_err(|e| e.to_string())?;
+        let mismatch_log = dir.join("mismatch.jsonl");
+        write_ratified_log(&mismatch_log, other_rule.as_str())?;
+        let mut mis_opts = base_opts(&dir)?;
+        mis_opts.signal_log = Some(
+            SignalLogPath::try_new(mismatch_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        mis_opts.detector_kind = CandidateDetectorKind::AstGrepRule;
+        mis_opts.candidate =
+            CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        mis_opts.rule_id = Some(other_rule);
+        mis_opts.burndown_mode = BurndownMode::QueuePlanTask;
+        let mis_err = execute_babl_f_backtest_with_programs(
+            &mis_opts,
+            &mut r_idle,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .err()
+        .ok_or("candidate mismatch must fail")?;
+        assert!(mis_err.to_string().contains("different candidate"));
+
+        // Unratified explicit rule ID and omitted rule ID with unrelated accepted rule fail closed
+        let mut unrat_explicit = base_opts(&dir)?;
+        unrat_explicit.signal_log = Some(
+            SignalLogPath::try_new(legacy_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        unrat_explicit.rule_id =
+            Some(RuleId::try_new("rule:unratified".to_owned()).map_err(|e| e.to_string())?);
+        unrat_explicit.burndown_mode = BurndownMode::QueuePlanTask;
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &unrat_explicit,
+                &mut r_idle,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT,
+            )
+            .is_err()
+        );
+        let mut unrat_omitted = base_opts(&dir)?;
+        unrat_omitted.signal_log = unrat_explicit.signal_log;
+        unrat_omitted.candidate =
+            CandidateSpec::try_new("clippy::expect_used".to_owned()).map_err(|e| e.to_string())?;
+        unrat_omitted.burndown_mode = BurndownMode::QueuePlanTask;
+        assert!(
+            execute_babl_f_backtest_with_programs(
+                &unrat_omitted,
+                &mut r_idle,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT,
+            )
+            .is_err()
+        );
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn covers_verified_default_hashed_burndown() -> Result<(), String> {
+        let dir = fresh_dir("rti-exec-programs-verified");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(41).ok_or("nz")?);
+
+        // Verified hashed default rule ID succeeds with candidate_check = Verified
+        let default_clippy = derive_default_rule_id_with_prefix(
+            "backtest",
+            CandidateDetectorKind::ClippyConfig,
+            &base_opts(&dir)?.candidate,
+        )
+        .map_err(|e| e.to_string())?;
+        let verified_log = dir.join("verified.jsonl");
+        write_ratified_log(&verified_log, default_clippy.as_str())?;
+        let mut ver_opts = base_opts(&dir)?;
+        ver_opts.signal_log = Some(
+            SignalLogPath::try_new(verified_log.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())?,
+        );
+        ver_opts.burndown_mode = BurndownMode::QueuePlanTask;
+        let mut r_ver = ScriptedRunner::new(vec![
+            ScriptedRunner::ok_out(PARENT_OID),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(1, "hit", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::env_out(0, "", ""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out(""),
+            ScriptedRunner::ok_out("queued"),
+        ]);
+        let ver_out = execute_babl_f_backtest_with_programs(
+            &ver_opts,
+            &mut r_ver,
+            &clock,
+            &temp_id,
+            BacktestRuntimeBins::DEFAULT,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(ver_out.burndown.candidate_check, Some(RatifiedCandidateCheck::Verified));
+        assert_eq!(ver_out.rule_id, default_clippy);
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+}
+
+mod ratified_candidate_check {
+    use super::*;
+
+    mod permits_burndown {
+        use super::*;
+
+        #[test]
+        fn permits_only_verified_and_unverified_explicit_rule_id() {
+            assert!(RatifiedCandidateCheck::Verified.permits_burndown());
+            assert!(RatifiedCandidateCheck::UnverifiedExplicitRuleId.permits_burndown());
+            assert!(!RatifiedCandidateCheck::LegacyUnhashedRuleId.permits_burndown());
+            assert!(!RatifiedCandidateCheck::CandidateMismatch.permits_burndown());
+        }
+    }
+
+    mod is_candidate_verified {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_verified() {
+            assert!(RatifiedCandidateCheck::Verified.is_candidate_verified());
+            assert!(!RatifiedCandidateCheck::UnverifiedExplicitRuleId.is_candidate_verified());
+            assert!(!RatifiedCandidateCheck::LegacyUnhashedRuleId.is_candidate_verified());
+            assert!(!RatifiedCandidateCheck::CandidateMismatch.is_candidate_verified());
+        }
+    }
+}
+
+mod candidate_short_digest_hex {
+    use super::*;
+
+    #[test]
+    fn computes_injective_16_hex_sha256_over_kind_candidate_and_file_bytes() -> Result<(), String> {
+        let p1 = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        let p2 = CandidateSpec::try_new("$X.unwrap($$$)".to_owned()).map_err(|e| e.to_string())?;
+        let d1 = candidate_short_digest_hex(CandidateDetectorKind::AstGrepRule, &p1, None);
+        let d2 = candidate_short_digest_hex(CandidateDetectorKind::AstGrepRule, &p2, None);
+        let d_other_kind =
+            candidate_short_digest_hex(CandidateDetectorKind::ClippyConfig, &p1, None);
+        let d_empty_file =
+            candidate_short_digest_hex(CandidateDetectorKind::AstGrepRule, &p1, Some(b""));
+        let d_file_a =
+            candidate_short_digest_hex(CandidateDetectorKind::AstGrepRule, &p1, Some(b"a"));
+        let d_file_b =
+            candidate_short_digest_hex(CandidateDetectorKind::AstGrepRule, &p1, Some(b"b"));
+
+        assert_eq!(d1.len(), BACKTEST_SHORT_DIGEST_HEX_LEN);
+        assert!(d1.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')));
+        assert_eq!(d1, candidate_short_digest_hex(CandidateDetectorKind::AstGrepRule, &p1, None));
+        assert_ne!(d1, d2);
+        assert_ne!(d1, d_other_kind);
+        assert_ne!(d1, d_empty_file);
+        assert_ne!(d_empty_file, d_file_a);
+        assert_ne!(d_file_a, d_file_b);
+
+        // Verify exact framed SHA-256 preimage independently
+        let mut expected_preimage = Vec::new();
+        expected_preimage.extend_from_slice(b"symbiote-backtest-candidate-v1\0");
+        expected_preimage.extend_from_slice(&(13u64).to_be_bytes());
+        expected_preimage.extend_from_slice(b"ast_grep_rule");
+        expected_preimage.extend_from_slice(&(11u64).to_be_bytes());
+        expected_preimage.extend_from_slice(b"$X.unwrap()");
+        expected_preimage.push(1);
+        expected_preimage.extend_from_slice(&(1u64).to_be_bytes());
+        expected_preimage.extend_from_slice(b"a");
+        assert_eq!(d_file_a, &symbiote_kernel::sha256_hex(&expected_preimage)[..16]);
+
+        let mut expected_inline = Vec::new();
+        expected_inline.extend_from_slice(b"symbiote-backtest-candidate-v1\0");
+        expected_inline.extend_from_slice(&(13u64).to_be_bytes());
+        expected_inline.extend_from_slice(b"ast_grep_rule");
+        expected_inline.extend_from_slice(&(11u64).to_be_bytes());
+        expected_inline.extend_from_slice(b"$X.unwrap()");
+        expected_inline.push(0);
+        assert_eq!(d1, &symbiote_kernel::sha256_hex(&expected_inline)[..16]);
+        Ok(())
+    }
+}
+
+mod read_candidate_rule_file_bytes {
+    use super::*;
+
+    #[test]
+    fn reads_rule_files_returns_none_for_inline_and_fails_closed_for_missing_yaml()
+    -> Result<(), String> {
+        let dir = fresh_dir("read-rule-file");
+        let repo = WatchRepoPath::try_new(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+        let yml = dir.join("rule.yml");
+        fs::write(&yml, b"id: test\n").map_err(|e| e.to_string())?;
+        let plain = dir.join("notes.rule");
+        fs::write(&plain, b"raw-bytes").map_err(|e| e.to_string())?;
+
+        // Relative YAML rule file
+        let rel_yml = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &rel_yml)
+                .map_err(|e| e.to_string())?,
+            Some(b"id: test\n".to_vec())
+        );
+
+        // Absolute YAML rule file
+        let abs_yml = CandidateSpec::try_new(yml.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &abs_yml)
+                .map_err(|e| e.to_string())?,
+            Some(b"id: test\n".to_vec())
+        );
+
+        // Existing non-YAML regular file
+        let non_yml = CandidateSpec::try_new("notes.rule".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::ClippyConfig, &non_yml)
+                .map_err(|e| e.to_string())?,
+            Some(b"raw-bytes".to_vec())
+        );
+
+        // Inline non-file specs return Ok(None) (including long specs > NAME_MAX and missing .yml for non-AstGrep)
+        let inline = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &inline)
+                .map_err(|e| e.to_string())?,
+            None
+        );
+        let clippy_yml =
+            CandidateSpec::try_new("missing.yml".to_owned()).map_err(|e| e.to_string())?;
+        assert_eq!(
+            read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::ClippyConfig, &clippy_yml)
+                .map_err(|e| e.to_string())?,
+            None
+        );
+
+        // Missing YAML rule file for AstGrepRule fails closed
+        let missing =
+            CandidateSpec::try_new("missing.yaml".to_owned()).map_err(|e| e.to_string())?;
+        assert!(
+            read_candidate_rule_file_bytes(&repo, CandidateDetectorKind::AstGrepRule, &missing)
+                .is_err()
+        );
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+}
+
+mod derive_default_rule_id_with_content {
+    use super::*;
+
+    #[test]
+    fn separates_patterns_long_specs_kinds_and_file_contents_within_bounds() -> Result<(), String> {
+        let p1 = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        let p2 = CandidateSpec::try_new("$X.unwrap($$$)".to_owned()).map_err(|e| e.to_string())?;
+        let r1 = derive_default_rule_id_with_content(
+            "backtest",
+            CandidateDetectorKind::AstGrepRule,
+            &p1,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let r2 = derive_default_rule_id_with_content(
+            "backtest",
+            CandidateDetectorKind::AstGrepRule,
+            &p2,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_ne!(r1, r2);
+        assert_eq!(
+            r1.as_str(),
+            format!(
+                "backtest:ast_grep_rule:x-unwrap-{}",
+                candidate_short_digest_hex(CandidateDetectorKind::AstGrepRule, &p1, None)
+            )
+        );
+
+        // Same rule file path with different contents produces different RuleIds
+        let fspec = CandidateSpec::try_new("rule.yml".to_owned()).map_err(|e| e.to_string())?;
+        let rf1 = derive_default_rule_id_with_content(
+            "backtest",
+            CandidateDetectorKind::AstGrepRule,
+            &fspec,
+            Some(b"pattern: $X.unwrap()"),
+        )
+        .map_err(|e| e.to_string())?;
+        let rf2 = derive_default_rule_id_with_content(
+            "backtest",
+            CandidateDetectorKind::AstGrepRule,
+            &fspec,
+            Some(b"pattern: $X.expect($$$)"),
+        )
+        .map_err(|e| e.to_string())?;
+        assert_ne!(rf1, rf2);
+
+        // Specs differing only after BACKTEST_RULE_ID_SLUG_MAX_LEN stay distinct and bounded
+        let base = "a".repeat(BACKTEST_RULE_ID_SLUG_MAX_LEN + 20);
+        let l1 = CandidateSpec::try_new(format!("{base}1")).map_err(|e| e.to_string())?;
+        let l2 = CandidateSpec::try_new(format!("{base}2")).map_err(|e| e.to_string())?;
+        let rl1 = derive_default_rule_id_with_content(
+            "backtest",
+            CandidateDetectorKind::GeneratorImprovement,
+            &l1,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let rl2 = derive_default_rule_id_with_content(
+            "backtest",
+            CandidateDetectorKind::GeneratorImprovement,
+            &l2,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_ne!(rl1, rl2);
+        assert!(rl1.as_str().len() <= 128);
+        assert_eq!(
+            rl1.as_str(),
+            format!(
+                "backtest:generator_improvement:{}-{}",
+                "a".repeat(BACKTEST_RULE_ID_SLUG_MAX_LEN),
+                candidate_short_digest_hex(CandidateDetectorKind::GeneratorImprovement, &l1, None)
+            )
+        );
+
+        // Invalid prefix fails closed
+        assert!(
+            derive_default_rule_id_with_content(
+                "bad\nprefix",
+                CandidateDetectorKind::ClippyConfig,
+                &p1,
+                None,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+}
+
+mod derive_default_rule_id_with_prefix {
+    use super::*;
+
+    #[test]
+    fn distinguishes_punctuation_and_suffix_differences_and_rejects_bad_prefix()
+    -> Result<(), String> {
+        let p1 = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        let p2 = CandidateSpec::try_new("$X.unwrap($$$)".to_owned()).map_err(|e| e.to_string())?;
+        let r1 =
+            derive_default_rule_id_with_prefix("backtest", CandidateDetectorKind::AstGrepRule, &p1)
+                .map_err(|e| e.to_string())?;
+        let r2 =
+            derive_default_rule_id_with_prefix("backtest", CandidateDetectorKind::AstGrepRule, &p2)
+                .map_err(|e| e.to_string())?;
+        let r_clippy = derive_default_rule_id_with_prefix(
+            "backtest",
+            CandidateDetectorKind::ClippyConfig,
+            &p1,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_ne!(r1, r2);
+        assert_ne!(r1, r_clippy);
+        assert_eq!(
+            r1,
+            derive_default_rule_id_with_content(
+                "backtest",
+                CandidateDetectorKind::AstGrepRule,
+                &p1,
+                None
+            )
+            .map_err(|e| e.to_string())?
+        );
+        assert!(
+            derive_default_rule_id_with_prefix(
+                "bad\nprefix",
+                CandidateDetectorKind::AstGrepRule,
+                &p1,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+}
+
+mod derive_burndown_task_id {
+    use super::*;
+
+    #[test]
+    fn distinguishes_long_and_punctuation_distinct_rules_within_task_id_bounds()
+    -> Result<(), String> {
+        let r_colon = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let r_slash = RuleId::try_new("rule/unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let t_colon = derive_burndown_task_id(&r_colon);
+        let t_slash = derive_burndown_task_id(&r_slash);
+        assert_ne!(t_colon, t_slash);
+
+        let mut expected_preimage = Vec::new();
+        expected_preimage.extend_from_slice(b"symbiote-burndown-task-v1\0");
+        expected_preimage.extend_from_slice(r_colon.as_str().as_bytes());
+        let expected_hex =
+            symbiote_kernel::sha256_hex(&expected_preimage)[..16].to_ascii_uppercase();
+        assert_eq!(t_colon, format!("T-BURNDOWN-RULE-UNWRAP-{expected_hex}"));
+
+        // Two rules identical for the first 48 chars still produce distinct task IDs
+        let prefix = "a".repeat(BURNDOWN_TASK_ID_SLUG_MAX_LEN + 10);
+        let long_a = RuleId::try_new(format!("{prefix}1")).map_err(|e| e.to_string())?;
+        let long_b = RuleId::try_new(format!("{prefix}2")).map_err(|e| e.to_string())?;
+        let ta = derive_burndown_task_id(&long_a);
+        let tb = derive_burndown_task_id(&long_b);
+        assert_ne!(ta, tb);
+        assert!(ta.len() <= 128);
+        assert!(tb.len() <= 128);
+        assert!(
+            ta.starts_with(&format!("T-BURNDOWN-{}-", "A".repeat(BURNDOWN_TASK_ID_SLUG_MAX_LEN)))
+        );
+        Ok(())
+    }
+}
+
+mod verify_ratified_rule_candidate {
+    use super::*;
+
+    fn admit_proposal_and_ruling(
+        log: &mut SignalLog,
+        prop_seq: u64,
+        ruling_seq: u64,
+        rule_id: RuleId,
+        summary: &str,
+        rationale: &str,
+    ) -> Result<(), String> {
+        let oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+        let prop_id = EventId::try_new(13, prop_seq).map_err(|e| format!("{e:?}"))?;
+        let ruling_id = EventId::try_new(14, ruling_seq).map_err(|e| format!("{e:?}"))?;
+        let payload = ProposalPayload::try_new(
+            rule_id,
+            PreventionLayer::DeterministicTool,
+            None,
+            SignalSummary::try_new(summary.to_owned()).map_err(|e| e.to_string())?,
+            RationaleText::try_new(rationale.to_owned()).map_err(|e| e.to_string())?,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let prop_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Proposed,
+            commit_oid: oid.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Proposal(payload),
+        })
+        .map_err(|e| e.to_string())?;
+        let ruling_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Accepted,
+            commit_oid: oid,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![prop_id]).map_err(|e| e.to_string())?,
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: prop_id,
+                verdict: HumanVerdict::Accepted,
+                rationale: RationaleText::try_new("ratified".to_owned())
+                    .map_err(|e| e.to_string())?,
+                trade_off: None,
+                rule_transitions: None,
+            }),
+        })
+        .map_err(|e| e.to_string())?;
+        drop(log.admit(prop_id, prop_ev).map_err(|e| format!("{e:?}"))?);
+        drop(log.admit(ruling_id, ruling_ev).map_err(|e| format!("{e:?}"))?);
+        Ok(())
+    }
+
+    fn admit_backtest_obs(
+        log: &mut SignalLog,
+        seq: u64,
+        kind: CandidateDetectorKind,
+        rule_id: RuleId,
+        summary: &str,
+    ) -> Result<(), String> {
+        let oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+        let ev_id = EventId::try_new(15, seq).map_err(|e| format!("{e:?}"))?;
+        let ev = build_backtest_signal_event(symbiote_babl::BacktestEventParams {
+            fix_commit: oid,
+            detector_kind: kind,
+            rule_id,
+            stratum: WorkStratum::L2,
+            pre_fix_caught: true,
+            post_fix_false_positives: 0,
+            summary: SignalSummary::try_new(summary.to_owned()).map_err(|e| e.to_string())?,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+        });
+        drop(log.admit(ev_id, ev).map_err(|e| format!("{e:?}"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_matching_default_and_explicit_rules_and_rejects_legacy_and_mismatches()
+    -> Result<(), String> {
+        let kind = CandidateDetectorKind::AstGrepRule;
+        let cand_a = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        let cand_b =
+            CandidateSpec::try_new("$X.unwrap($$$)".to_owned()).map_err(|e| e.to_string())?;
+        let default_a = derive_default_rule_id_with_content("backtest", kind, &cand_a, None)
+            .map_err(|e| e.to_string())?;
+        let default_b = derive_default_rule_id_with_content("backtest", kind, &cand_b, None)
+            .map_err(|e| e.to_string())?;
+        let legacy = RuleId::try_new("backtest:ast_grep_rule:x-unwrap".to_owned())
+            .map_err(|e| e.to_string())?;
+        let non_hex_suffix =
+            RuleId::try_new("backtest:ast_grep_rule:x-unwrap-zzzzzzzzzzzzzzzz".to_owned())
+                .map_err(|e| e.to_string())?;
+        let upper_hex_suffix =
+            RuleId::try_new("backtest:ast_grep_rule:x-unwrap-0123456789ABCDEF".to_owned())
+                .map_err(|e| e.to_string())?;
+        let short_suffix =
+            RuleId::try_new("backtest:ast_grep_rule:x-unwrap-0123456789abcde".to_owned())
+                .map_err(|e| e.to_string())?;
+        let no_dash = RuleId::try_new("backtest:ast_grep_rule:xunwrap".to_owned())
+            .map_err(|e| e.to_string())?;
+        let custom = RuleId::try_new("custom:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let other_custom = RuleId::try_new("custom:other".to_owned()).map_err(|e| e.to_string())?;
+
+        // 1. Canonical default rule ID matches directly
+        let empty = SignalLog::with_defaults();
+        assert_eq!(
+            verify_ratified_rule_candidate(&empty, "backtest", &default_a, kind, &cand_a, None),
+            RatifiedCandidateCheck::Verified
+        );
+
+        // 2. Default-namespace rule ID with different valid 16-hex digest -> CandidateMismatch
+        assert_eq!(
+            verify_ratified_rule_candidate(&empty, "backtest", &default_b, kind, &cand_a, None),
+            RatifiedCandidateCheck::CandidateMismatch
+        );
+
+        // 3. Legacy unhashed default-namespace IDs -> LegacyUnhashedRuleId
+        for legacy_id in [&legacy, &non_hex_suffix, &upper_hex_suffix, &short_suffix, &no_dash] {
+            assert_eq!(
+                verify_ratified_rule_candidate(&empty, "backtest", legacy_id, kind, &cand_a, None),
+                RatifiedCandidateCheck::LegacyUnhashedRuleId
+            );
+        }
+
+        // 4. Custom rule absent from log -> UnverifiedExplicitRuleId
+        assert_eq!(
+            verify_ratified_rule_candidate(&empty, "backtest", &custom, kind, &cand_a, None),
+            RatifiedCandidateCheck::UnverifiedExplicitRuleId
+        );
+
+        // 5. Custom rule accepted without candidate digest -> UnverifiedExplicitRuleId
+        let mut unbound_log = SignalLog::with_defaults();
+        admit_proposal_and_ruling(
+            &mut unbound_log,
+            1,
+            1,
+            other_custom.clone(),
+            "propose other",
+            "other",
+        )?;
+        admit_proposal_and_ruling(
+            &mut unbound_log,
+            2,
+            2,
+            custom.clone(),
+            "ban unwrap kind= candidate_digest=",
+            "prevent panics",
+        )?;
+        assert_eq!(
+            verify_ratified_rule_candidate(&unbound_log, "backtest", &custom, kind, &cand_a, None),
+            RatifiedCandidateCheck::UnverifiedExplicitRuleId
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_proposal_summary_and_rationale_digest_bindings() -> Result<(), String> {
+        let kind = CandidateDetectorKind::AstGrepRule;
+        let cand_a = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        let cand_b =
+            CandidateSpec::try_new("$X.unwrap($$$)".to_owned()).map_err(|e| e.to_string())?;
+        let digest_a = candidate_short_digest_hex(kind, &cand_a, None);
+        let digest_b = candidate_short_digest_hex(kind, &cand_b, None);
+        let custom = RuleId::try_new("custom:unwrap".to_owned()).map_err(|e| e.to_string())?;
+
+        // 6. Custom rule with matching candidate_digest in summary -> Verified
+        let mut prop_digest_log = SignalLog::with_defaults();
+        admit_proposal_and_ruling(
+            &mut prop_digest_log,
+            1,
+            1,
+            custom.clone(),
+            &format!("propose unwrap kind=ast_grep_rule candidate_digest={digest_a}."),
+            "rationale",
+        )?;
+        assert_eq!(
+            verify_ratified_rule_candidate(
+                &prop_digest_log,
+                "backtest",
+                &custom,
+                kind,
+                &cand_a,
+                None
+            ),
+            RatifiedCandidateCheck::Verified
+        );
+        assert_eq!(
+            verify_ratified_rule_candidate(
+                &prop_digest_log,
+                "backtest",
+                &custom,
+                kind,
+                &cand_b,
+                None
+            ),
+            RatifiedCandidateCheck::CandidateMismatch
+        );
+        assert_eq!(
+            verify_ratified_rule_candidate(
+                &prop_digest_log,
+                "backtest",
+                &custom,
+                CandidateDetectorKind::ClippyConfig,
+                &cand_a,
+                None
+            ),
+            RatifiedCandidateCheck::CandidateMismatch
+        );
+
+        // 7. Custom rule with mismatched rationale digest or kind -> CandidateMismatch
+        let mut bad_rat_log = SignalLog::with_defaults();
+        admit_proposal_and_ruling(
+            &mut bad_rat_log,
+            1,
+            1,
+            custom.clone(),
+            "propose unwrap",
+            &format!("bound to candidate_digest={digest_b}"),
+        )?;
+        assert_eq!(
+            verify_ratified_rule_candidate(&bad_rat_log, "backtest", &custom, kind, &cand_a, None),
+            RatifiedCandidateCheck::CandidateMismatch
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_pre_ratification_backtest_observations_and_ignores_post_ratification_obs()
+    -> Result<(), String> {
+        let kind = CandidateDetectorKind::AstGrepRule;
+        let cand_a = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        let cand_b =
+            CandidateSpec::try_new("$X.unwrap($$$)".to_owned()).map_err(|e| e.to_string())?;
+        let digest_a = candidate_short_digest_hex(kind, &cand_a, None);
+        let digest_b = candidate_short_digest_hex(kind, &cand_b, None);
+        let custom = RuleId::try_new("custom:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let other_custom = RuleId::try_new("custom:other".to_owned()).map_err(|e| e.to_string())?;
+
+        // 8. Pre-ratification backtest observation binds custom rule; post-ratification obs ignored
+        let mut obs_log = SignalLog::with_defaults();
+        admit_backtest_obs(
+            &mut obs_log,
+            1,
+            kind,
+            other_custom,
+            &format!("ToolCandidateBacktested: kind=ast_grep_rule candidate_digest={digest_b}"),
+        )?;
+        admit_backtest_obs(
+            &mut obs_log,
+            2,
+            kind,
+            custom.clone(),
+            &format!("ToolCandidateBacktested: kind=ast_grep_rule candidate_digest={digest_a}"),
+        )?;
+        admit_proposal_and_ruling(&mut obs_log, 1, 1, custom.clone(), "ban unwrap", "rationale")?;
+        // Post-ratification observation with a different digest cannot poison the ratified rule
+        admit_backtest_obs(
+            &mut obs_log,
+            3,
+            kind,
+            custom.clone(),
+            &format!("ToolCandidateBacktested: kind=ast_grep_rule candidate_digest={digest_b}"),
+        )?;
+        assert_eq!(
+            verify_ratified_rule_candidate(&obs_log, "backtest", &custom, kind, &cand_a, None),
+            RatifiedCandidateCheck::Verified
+        );
+        assert_eq!(
+            verify_ratified_rule_candidate(&obs_log, "backtest", &custom, kind, &cand_b, None),
+            RatifiedCandidateCheck::CandidateMismatch
+        );
+        assert_eq!(
+            verify_ratified_rule_candidate(
+                &obs_log,
+                "backtest",
+                &custom,
+                CandidateDetectorKind::ClippyConfig,
+                &cand_a,
+                None
+            ),
+            RatifiedCandidateCheck::CandidateMismatch
+        );
+
+        // 9. File bytes change digest even for same rule_id/candidate
+        assert_eq!(
+            verify_ratified_rule_candidate(
+                &obs_log,
+                "backtest",
+                &custom,
+                kind,
+                &cand_a,
+                Some(b"file-content")
+            ),
+            RatifiedCandidateCheck::CandidateMismatch
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ignores_non_backtest_observations_before_ratification() -> Result<(), String> {
+        let kind = CandidateDetectorKind::AstGrepRule;
+        let cand_a = CandidateSpec::try_new("$X.unwrap()".to_owned()).map_err(|e| e.to_string())?;
+        let custom = RuleId::try_new("custom:unwrap".to_owned()).map_err(|e| e.to_string())?;
+
+        // 10. Non-backtest observation (no witness) before ratification is ignored safely
+        let mut plain_obs_log = SignalLog::with_defaults();
+        let oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+        let plain_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Observed,
+            commit_oid: oid,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Observation(symbiote_babl::ObservationPayload {
+                summary: SignalSummary::try_new("unrelated".to_owned())
+                    .map_err(|e| e.to_string())?,
+                target_layer: None,
+                witness: None,
+            }),
+        })
+        .map_err(|e| e.to_string())?;
+        drop(
+            plain_obs_log
+                .admit(EventId::try_new(15, 1).map_err(|e| format!("{e:?}"))?, plain_ev)
+                .map_err(|e| format!("{e:?}"))?,
+        );
+        admit_proposal_and_ruling(
+            &mut plain_obs_log,
+            1,
+            1,
+            custom.clone(),
+            "ban unwrap",
+            "rationale",
+        )?;
+        assert_eq!(
+            verify_ratified_rule_candidate(
+                &plain_obs_log,
+                "backtest",
+                &custom,
+                kind,
+                &cand_a,
+                None
+            ),
+            RatifiedCandidateCheck::UnverifiedExplicitRuleId
+        );
+        Ok(())
+    }
+}
+
+mod execute_draft_branch_burndown {
+    use super::*;
+
+    #[test]
+    fn covers_changed_unchanged_and_error_paths() -> Result<(), String> {
+        let dir = fresh_dir("rti-draft-burndown");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(51).ok_or("nz")?);
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let opts = base_opts(&dir)?;
+        let rid = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let target_dir = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+
+        // Oversized scratch path fails closed
+        let huge = PathBuf::from("a".repeat(4080));
+        let mut r_idle = ScriptedRunner::new(Vec::new());
+        let mut cleaned = 0u32;
+        assert!(
+            execute_draft_branch_burndown(
+                &mut r_idle,
+                &clock,
+                &temp_id,
+                &programs,
+                &opts,
+                &rid,
+                &huge,
+                &target_dir,
+                "draft/ok",
+                &mut cleaned,
+            )
+            .is_err()
+        );
+
+        // Happy path with changes and without changes
+        for porcelain in [" M src/lib.rs\n", ""] {
+            let mut steps = vec![
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::env_out(0, "fixed", ""),
+                ScriptedRunner::ok_out(porcelain),
+            ];
+            if !porcelain.is_empty() {
+                steps.push(ScriptedRunner::ok_out(""));
+                steps.push(ScriptedRunner::ok_out(""));
+            }
+            steps.push(ScriptedRunner::ok_out(""));
+            steps.push(ScriptedRunner::ok_out(""));
+            let mut runner = ScriptedRunner::new(steps);
+            let mut count = 0u32;
+            let report = execute_draft_branch_burndown(
+                &mut runner,
+                &clock,
+                &temp_id,
+                &programs,
+                &opts,
+                &rid,
+                &dir,
+                &target_dir,
+                "draft/ok",
+                &mut count,
+            )
+            .map_err(|e| e.to_string())?;
+            assert_eq!(count, 1);
+            assert_eq!(report.mode, BurndownMode::DraftBranch);
+            assert_eq!(report.gate_status, BurndownGateStatus::Permitted);
+            assert_eq!(report.candidate_check, None);
+            assert_eq!(report.draft_branch.as_deref(), Some("draft/ok"));
+            assert_eq!(report.changed_files.is_empty(), porcelain.is_empty());
+        }
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn covers_draft_branch_error_paths_and_cleanup() -> Result<(), String> {
+        let dir = fresh_dir("rti-draft-burndown-err");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(53).ok_or("nz")?);
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let opts = base_opts(&dir)?;
+        let rid = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let target_dir = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+
+        // Error paths: add fail, autofix io err, autofix non-zero, status fail, git add fail, commit fail
+        let error_scripts: Vec<Vec<ScriptStep>> = vec![
+            vec![ScriptedRunner::err_out(128, "", "wt")],
+            vec![
+                ScriptedRunner::ok_out(""),
+                ScriptStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed(
+                    "io".to_owned(),
+                )))),
+            ],
+            vec![ScriptedRunner::ok_out(""), ScriptedRunner::env_out(1, "", "fix")],
+            vec![
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::env_out(0, "", ""),
+                ScriptedRunner::err_out(1, "", "st"),
+            ],
+            vec![
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::env_out(0, "", ""),
+                ScriptedRunner::ok_out(" M a.rs\n"),
+                ScriptedRunner::err_out(1, "", "add"),
+            ],
+            vec![
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::env_out(0, "", ""),
+                ScriptedRunner::ok_out(" M a.rs\n"),
+                ScriptedRunner::ok_out(""),
+                ScriptedRunner::err_out(1, "", "cm"),
+            ],
+        ];
+        for steps in error_scripts {
+            let mut runner = ScriptedRunner::new(steps);
+            let mut count = 0u32;
+            assert!(
+                execute_draft_branch_burndown(
+                    &mut runner,
+                    &clock,
+                    &temp_id,
+                    &programs,
+                    &opts,
+                    &rid,
+                    &dir,
+                    &target_dir,
+                    "draft/err",
+                    &mut count,
+                )
+                .is_err()
+            );
+            assert_eq!(count, 1);
+        }
 
         drop(fs::remove_dir_all(&dir));
         Ok(())

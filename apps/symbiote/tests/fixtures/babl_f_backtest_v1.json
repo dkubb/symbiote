@@ -40,7 +40,7 @@
     "causal_parents": [],
     "body": {
       "kind": "observation",
-      "summary": "ToolCandidateBacktested: kind=clippy_config rule=clippy:unwrap-used fix=0123456789ab verdict=clean_catch fp=0 lines=1 bytes=19 ms=40",
+      "summary": "ToolCandidateBacktested: kind=clippy_config rule=clippy:unwrap-used fix=0123456789ab verdict=clean_catch fp=0 lines=1 bytes=19 ms=40 candidate_digest=fe4523c46cba5d46",
       "target_layer": "deterministic_tool",
       "witness": {
         "witness_kind": "historical_backtest",
