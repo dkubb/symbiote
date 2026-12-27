@@ -293,6 +293,26 @@ fn draw_settings(rng: &mut SimRng, change: usize) -> Settings {
     started
 }
 
+/// Resume with `asked`. It must be refused by one of the names in `refusals`, and do nothing.
+fn refuse(
+    session: &mut Session,
+    asked: &Settings,
+    refusals: &[&'static str],
+) -> Result<&'static str, String> {
+    let before = (image_of(&session.state_dir)?, session.trace.len(), session.starts());
+    let end = session.run(asked, true, usize::MAX)?;
+    let named = match &end {
+        Some(Err(AppError::InvalidConfig { field, .. })) => {
+            refusals.iter().copied().find(|name| name == field)
+        }
+        _ => None,
+    };
+    if before != (image_of(&session.state_dir)?, session.trace.len(), session.starts()) {
+        return Err(": a refused resume did something".to_owned());
+    }
+    named.ok_or_else(|| format!(": no refusal of {refusals:?}, but {end:?}"))
+}
+
 /// Nine seeds in a row change each setting once, and 45 do so for each kind of bindings file.
 fn run_app_resume_settings_seed(seed: u64) -> Result<Resumed, String> {
     let mut rng = SimRng::from_u64(seed ^ 0x5e77_1465);
@@ -338,10 +358,6 @@ fn run_app_resume_settings_seed(seed: u64) -> Result<Resumed, String> {
     let held = downgrade(&bindings, file, &started).map_err(|e| format!("{story}: {e}"))?;
     let no_base = matches!(file, BindingsFile::NoBaseDir | BindingsFile::VersionZero);
     let base_is_lost = no_base && rng.chance_percent(33);
-    if base_is_lost {
-        let task = rng.next_usize_below(session.model.tasks.len());
-        forget_directory(&bindings, task, rng.chance_percent(50))?;
-    }
     let (disposition, _) = session.status().map_err(|e| format!("{story}: {e}"))?;
     if !matches!(
         disposition,
@@ -365,30 +381,26 @@ fn run_app_resume_settings_seed(seed: u64) -> Result<Resumed, String> {
         .filter(|(name, value)| held.get(*name).is_some_and(|held| held != *value))
         .map(|(name, _)| *name)
         .collect();
-    refusals.extend(base_is_lost.then_some("plan_path"));
+    let story = format!("{story}, asked {asked:?}");
+    if base_is_lost {
+        // First the changed setting alone, because the lost directory is a second reason.
+        if !refusals.is_empty() {
+            let _name = refuse(&mut session, &asked, &refusals).map_err(|e| story.clone() + &e)?;
+        }
+        let task = rng.next_usize_below(session.model.tasks.len());
+        forget_directory(&bindings, task, rng.chance_percent(50))?;
+        refusals.push("plan_path");
+    }
 
     if refusals.is_empty() {
-        session.finish(&asked).map_err(|e| format!("{story}, asked {asked:?}: {e}"))?;
+        session.finish(&asked).map_err(|e| format!("{story}: {e}"))?;
         return Ok(Resumed { file, refused: None });
     }
-    let before = (image_of(&session.state_dir)?, session.trace.len(), session.starts());
-    let end = session.run(&asked, true, usize::MAX)?;
-    let named = match &end {
-        Some(Err(AppError::InvalidConfig { field, .. })) => {
-            refusals.iter().copied().find(|name| name == field)
-        }
-        _ => None,
-    };
-    if named.is_none() {
-        return Err(format!("{story}, asked {asked:?}: no refusal of {refusals:?}, but {end:?}"));
-    }
-    if before != (image_of(&session.state_dir)?, session.trace.len(), session.starts()) {
-        return Err(format!("{story}, asked {asked:?}: a refused resume did something"));
-    }
+    let named = refuse(&mut session, &asked, &refusals).map_err(|e| story.clone() + &e)?;
     if !base_is_lost {
         session.finish(&same).map_err(|e| format!("{story}, after a refusal: {e}"))?;
     }
-    Ok(Resumed { file, refused: named })
+    Ok(Resumed { file, refused: Some(named) })
 }
 
 /// Drop the details of a seed, for the seed window.
