@@ -467,3 +467,24 @@ fn different_patterns_have_different_rules() {
     assert_eq!(none, rule("$X.unwrap()"));
     assert_ne!(none, any, "an accepted rule permits another pattern");
 }
+
+/// Known flaw: `T-BUG-BACKTEST-DRAFT-FIXES-OTHER-THINGS`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a draft for a test changes code with clippy")]
+fn draft_without_an_autofix_of_its_own_is_refused() {
+    for kind in
+        [CandidateDetectorKind::GeneratorImprovement, CandidateDetectorKind::XtaskVerifyCheck]
+    {
+        let dir = fresh_dir("no-autofix");
+        let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+        let mut opts = workshop_opts(&dir, "some_test").expect("options");
+        opts.detector_kind = kind;
+        opts.burndown_mode = BurndownMode::DraftBranch;
+        opts.draft_branch = DraftBranchName::try_new("draft/unwrap".to_owned()).ok();
+        let mut tools = Workshop::new(dir.clone());
+        let told = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+        drop(fs::remove_dir_all(&dir));
+        assert!(told.is_err(), "a draft for a test changes code with clippy: {told:?}");
+        assert!(tools.branches.is_empty(), "a refused draft makes no branch");
+    }
+}
