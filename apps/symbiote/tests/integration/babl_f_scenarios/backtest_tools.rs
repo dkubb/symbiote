@@ -452,9 +452,8 @@ fn relative_scratch_directory_is_the_same_one_for_git_and_for_the_detector() {
     );
 }
 
-/// Known flaw: `T-BUG-BACKTEST-PATTERNS-SHARE-RULE-ID`. Remove `should_panic` with the fix.
+/// Regression for `T-BUG-BACKTEST-PATTERNS-SHARE-RULE-ID`: distinct patterns must derive distinct rule IDs.
 #[test]
-#[should_panic(expected = "an accepted rule permits another pattern")]
 fn different_patterns_have_different_rules() {
     let kind = CandidateDetectorKind::AstGrepRule;
     let rule = |pattern: &str| {

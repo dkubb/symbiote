@@ -1426,79 +1426,17 @@ mod format_babl_f {
     #[test]
     fn renders_backtest_in_text_and_json() {
         let checked = (|| -> Option<()> {
-            let oid =
-                symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
-            let parent_oid =
-                symbiote_babl::GitOid::try_new("fedcba9876543210fedcba9876543210fedcba98").ok()?;
-            let bt_rule = symbiote_babl::RuleId::try_new("clippy:unwrap-used".to_owned()).ok()?;
-            let bt_fp = symbiote_babl::MaintenanceFootprint {
-                spec_lines: symbiote_babl::FootprintLines::const_new::<1>(),
-                spec_bytes: symbiote_babl::FootprintBytes::const_new::<19>(),
-                pre_fix_runtime_ms: symbiote_babl::FootprintRuntimeMs::const_new::<40>(),
-                post_fix_runtime_ms: symbiote_babl::FootprintRuntimeMs::const_new::<30>(),
-                external_dependencies: symbiote_babl::FootprintDepsCount::const_new::<0>(),
-            };
-            let bt_event =
-                symbiote_babl::build_backtest_signal_event(symbiote_babl::BacktestEventParams {
-                    fix_commit: oid.clone(),
-                    detector_kind: symbiote_babl::CandidateDetectorKind::ClippyConfig,
-                    rule_id: bt_rule.clone(),
-                    stratum: symbiote_babl::WorkStratum::L2,
-                    pre_fix_caught: true,
-                    post_fix_false_positives: 0,
-                    summary: symbiote_babl::SignalSummary::try_new(
-                        symbiote_babl::format_backtest_summary_text(
-                            symbiote_babl::CandidateDetectorKind::ClippyConfig,
-                            &bt_rule,
-                            &oid,
-                            true,
-                            0,
-                            bt_fp,
-                        ),
-                    )
-                    .ok()?,
-                    affected_crates: symbiote_babl::AffectedCrates::empty(),
-                    linked_tags: symbiote_babl::LinkedTags::empty(),
-                    causal_parents: symbiote_babl::CausalParents::empty(),
-                });
             let bt_out = BablFOutput::Backtest(Box::new(
-                symbiote_babl_runner::backtest::BablFBacktestOutput {
-                    signal_log: symbiote_babl_runner::review::SignalLogPath::try_new(
-                        "signals.jsonl".to_owned(),
-                    )
-                    .ok()?,
-                    event_id: symbiote_event_log::EventId::try_new(15, 1).ok()?,
-                    fix_commit: oid,
-                    parent_commit: parent_oid,
-                    detector_kind: symbiote_babl::CandidateDetectorKind::ClippyConfig,
-                    candidate: symbiote_babl::CandidateSpec::try_new(
-                        "clippy::unwrap_used".to_owned(),
-                    )
-                    .ok()?,
-                    rule_id: bt_rule,
-                    pre_fix_caught: true,
-                    pre_fix_witness: Some("error: unwrap_used".to_owned()),
-                    post_fix_false_positives: 0,
-                    verdict: symbiote_babl::BacktestVerdict::CleanCatch,
-                    footprint: bt_fp,
-                    cleaned_worktrees: 3,
-                    burndown: symbiote_babl_runner::backtest::BurndownReport {
-                        mode: symbiote_babl::BurndownMode::DraftBranch,
-                        gate_status: symbiote_babl::BurndownGateStatus::Permitted,
-                        autofix_tool: Some(symbiote_babl::AutofixToolKind::ClippyFix),
-                        plan_file: None,
-                        queued_task_id: Some("T-BURNDOWN-CLIPPY".to_owned()),
-                        draft_branch: Some("draft/unwrap".to_owned()),
-                        changed_files: vec!["src/lib.rs".to_owned()],
-                    },
-                    event: bt_event,
-                },
+                super::format_babl_f_backtest::sample_backtest_output()?,
             ));
             let bt_text = super::super::format_babl_f_output(&bt_out, OutputFormat::Text);
-            assert!(bt_text.contains("Symbiote babl-f Historical Backtest"));
-            assert!(bt_text.contains("pre_fix_witness: error: unwrap_used"));
-            assert!(bt_text.contains("queued_task=T-BURNDOWN-CLIPPY"));
-            assert!(bt_text.contains("draft_branch=draft/unwrap changed_files=1"));
+            assert!(
+                bt_text.contains("Symbiote babl-f Historical Backtest")
+                    && bt_text.contains("pre_fix_witness: error: unwrap_used")
+                    && bt_text.contains("candidate_check=verified")
+                    && bt_text.contains("queued_task=T-BURNDOWN-CLIPPY")
+                    && bt_text.contains("draft_branch=draft/unwrap changed_files=1")
+            );
             let bt_json: Value = serde_json::from_str(&super::super::format_babl_f_output(
                 &bt_out,
                 OutputFormat::Json,
@@ -1506,21 +1444,135 @@ mod format_babl_f {
             .ok()?;
             assert_eq!(bt_json["format_version"], 1);
             assert_eq!(bt_json["subcommand"], "backtest");
-
+            assert_eq!(bt_json["burndown"]["candidate_check"], "verified");
             if let BablFOutput::Backtest(mut minimal) = bt_out {
                 minimal.pre_fix_witness = None;
+                minimal.burndown.candidate_check = None;
                 minimal.burndown.queued_task_id = None;
                 minimal.burndown.draft_branch = None;
                 let min_text = super::super::format_babl_f_output(
                     &BablFOutput::Backtest(minimal),
                     OutputFormat::Text,
                 );
-                assert!(!min_text.contains("pre_fix_witness:"));
-                assert!(!min_text.contains("queued_task="));
-                assert!(!min_text.contains("draft_branch="));
+                assert!(
+                    !min_text.contains("pre_fix_witness:")
+                        && !min_text.contains("candidate_check=")
+                        && !min_text.contains("queued_task=")
+                        && !min_text.contains("draft_branch=")
+                );
             }
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+}
+
+mod format_babl_f_backtest {
+    use super::*;
+
+    pub(super) fn sample_backtest_output()
+    -> Option<symbiote_babl_runner::backtest::BablFBacktestOutput> {
+        let oid = symbiote_babl::GitOid::try_new("a".repeat(40)).ok()?;
+        let parent_oid = symbiote_babl::GitOid::try_new("b".repeat(40)).ok()?;
+        let bt_rule = symbiote_babl::RuleId::try_new("clippy:unwrap".to_owned()).ok()?;
+        let bt_fp = symbiote_babl::MaintenanceFootprint {
+            spec_lines: symbiote_babl::FootprintLines::try_new(1).ok()?,
+            spec_bytes: symbiote_babl::FootprintBytes::try_new(19).ok()?,
+            pre_fix_runtime_ms: symbiote_babl::FootprintRuntimeMs::try_new(10).ok()?,
+            post_fix_runtime_ms: symbiote_babl::FootprintRuntimeMs::try_new(5).ok()?,
+            external_dependencies: symbiote_babl::FootprintDepsCount::try_new(0).ok()?,
+        };
+        let bt_event =
+            symbiote_babl::build_backtest_signal_event(symbiote_babl::BacktestEventParams {
+                fix_commit: oid.clone(),
+                detector_kind: symbiote_babl::CandidateDetectorKind::ClippyConfig,
+                rule_id: bt_rule.clone(),
+                stratum: symbiote_babl::WorkStratum::L2,
+                pre_fix_caught: true,
+                post_fix_false_positives: 0,
+                summary: symbiote_babl::SignalSummary::try_new(
+                    "ToolCandidateBacktested".to_owned(),
+                )
+                .ok()?,
+                affected_crates: symbiote_babl::AffectedCrates::empty(),
+                linked_tags: symbiote_babl::LinkedTags::empty(),
+                causal_parents: symbiote_babl::CausalParents::empty(),
+            });
+        Some(symbiote_babl_runner::backtest::BablFBacktestOutput {
+            signal_log: symbiote_babl_runner::review::SignalLogPath::try_new(
+                "signals.jsonl".to_owned(),
+            )
+            .ok()?,
+            event_id: symbiote_event_log::EventId::try_new(15, 1).ok()?,
+            fix_commit: oid,
+            parent_commit: parent_oid,
+            detector_kind: symbiote_babl::CandidateDetectorKind::ClippyConfig,
+            candidate: symbiote_babl::CandidateSpec::try_new("clippy::unwrap_used".to_owned())
+                .ok()?,
+            rule_id: bt_rule,
+            pre_fix_caught: true,
+            pre_fix_witness: Some("error: unwrap_used".to_owned()),
+            post_fix_false_positives: 0,
+            verdict: symbiote_babl::BacktestVerdict::CleanCatch,
+            footprint: bt_fp,
+            cleaned_worktrees: 3,
+            burndown: symbiote_babl_runner::backtest::BurndownReport {
+                mode: symbiote_babl::BurndownMode::DraftBranch,
+                gate_status: symbiote_babl::BurndownGateStatus::Permitted,
+                candidate_check: Some(
+                    symbiote_babl_runner::backtest::RatifiedCandidateCheck::Verified,
+                ),
+                autofix_tool: Some(symbiote_babl::AutofixToolKind::ClippyFix),
+                plan_file: None,
+                queued_task_id: Some("T-BURNDOWN-CLIPPY".to_owned()),
+                draft_branch: Some("draft/unwrap".to_owned()),
+                changed_files: vec!["src/lib.rs".to_owned()],
+            },
+            event: bt_event,
+        })
+    }
+
+    #[test]
+    fn formats_json_and_text_with_and_without_optional_fields() -> Result<(), String> {
+        let mut full = sample_backtest_output().ok_or("sample backtest output must build")?;
+        let json_str = super::super::format_babl_f_backtest(&full, OutputFormat::Json);
+        let parsed: Value = serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
+        assert_eq!(parsed["format_version"], 1);
+        assert_eq!(parsed["subcommand"], "backtest");
+        assert_eq!(parsed["rule_id"], "clippy:unwrap");
+        assert_eq!(parsed["burndown"]["candidate_check"], "verified");
+
+        let full_text = super::super::format_babl_f_backtest(&full, OutputFormat::Text);
+        assert!(full_text.contains("Symbiote babl-f Historical Backtest"));
+        assert!(full_text.contains("signal_log: signals.jsonl"));
+        assert!(full_text.contains("event_id: 15:1"));
+        assert!(
+            full_text
+                .contains("candidate: [clippy_config] clippy::unwrap_used (rule=clippy:unwrap)")
+        );
+        assert!(
+            full_text
+                .contains("verdict: clean_catch (pre_fix_caught=true, post_fix_false_positives=0)")
+        );
+        assert!(full_text.contains("pre_fix_witness: error: unwrap_used"));
+        assert!(full_text.contains("footprint: lines=1 bytes=19 pre_ms=10 post_ms=5 deps=0"));
+        assert!(full_text.contains("cleaned_worktrees: 3"));
+        assert!(full_text.contains("burndown: mode=draft_branch gate=permitted candidate_check=verified queued_task=T-BURNDOWN-CLIPPY draft_branch=draft/unwrap changed_files=1"));
+
+        full.pre_fix_witness = None;
+        full.burndown.candidate_check =
+            Some(symbiote_babl_runner::backtest::RatifiedCandidateCheck::UnverifiedExplicitRuleId);
+        let unverified_text = super::super::format_babl_f_backtest(&full, OutputFormat::Text);
+        assert!(unverified_text.contains("candidate_check=unverified_explicit_rule_id"));
+        assert!(!unverified_text.contains("pre_fix_witness:"));
+
+        full.burndown.candidate_check = None;
+        full.burndown.queued_task_id = None;
+        full.burndown.draft_branch = None;
+        let minimal_text = super::super::format_babl_f_backtest(&full, OutputFormat::Text);
+        assert!(!minimal_text.contains("candidate_check="));
+        assert!(!minimal_text.contains("queued_task="));
+        assert!(!minimal_text.contains("draft_branch="));
+        Ok(())
     }
 }

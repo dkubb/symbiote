@@ -197,20 +197,21 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       Given a local Git repository with a buggy parent commit and a fix commit alongside a causal signal log
       When the operator invokes babl-f backtest for ClippyConfig, AstGrepRule, XtaskVerifyCheck, and GeneratorImprovement candidates
       Then detached scratch worktrees evaluate the pre-fix parent commit and fix commit using isolated target directories without modifying main or the active working tree
+      And omitting an explicit rule identifier derives a bounded default rule identifier with a readable prefix and a short cryptographic digest over the detector kind, candidate specification, and on-disk rule file content so distinct candidates never share one rule identifier
       And omitting an explicit scratch directory isolates default backtest scratch directories per repository under the common Git directory digest
       And a relative scratch directory resolves once against the current working directory so Git worktree commands, isolated target directories, detector working directories, and cleanup all target the same absolute directory
       And every scratch worktree is removed deterministically even when detector execution fails
-      And a format_version 1 ToolCandidateBacktested observation with ReproWitness HistoricalBacktest and MaintenanceFootprint is appended durably matching the checked-in V1 backtest golden fixture
+      And a format_version 1 ToolCandidateBacktested observation with ReproWitness HistoricalBacktest, candidate digest, and MaintenanceFootprint is appended durably matching the checked-in V1 backtest golden fixture
 
   Rule: Opt-in sandboxed burn-down requires a ratified rule and never mutates main
 
     @BABL-22
     Scenario: Running babl-f backtest with sandboxed burn-down fails closed on unratified rules or protected branches and isolates ratified autofixes
       Given a causal signal log with proposed and human-ratified rules alongside a local Git repository
-      When the operator invokes babl-f backtest with burn-down targeting an unratified rule, a protected base branch, tracked plan queueing, and a safe draft branch
-      Then unratified rules and protected base branches fail closed without modifying the repository, plan file, or signal log
-      And ratified QueuePlanTask runs the plan tracker and ratified DraftBranch runs the configured AutofixToolKind in an isolated draft worktree without mutating main
-      And versioned JSON output carries format_version 1 matching the checked-in V1 burn-down golden fixture
+      When the operator invokes babl-f backtest with burn-down targeting an unratified rule, a legacy unhashed rule identifier, a candidate mismatched with a ratified rule, a protected base branch, tracked plan queueing, and a safe draft branch
+      Then unratified rules, legacy unhashed rule identifiers requiring a new human decision, candidate mismatches, and protected base branches fail closed without modifying the repository, plan file, or signal log
+      And ratified QueuePlanTask queues a collision-resistant digest-suffixed burn-down task identifier and ratified DraftBranch runs the configured AutofixToolKind in an isolated draft worktree without mutating main
+      And versioned JSON output carries format_version 1 and candidate verification status matching the checked-in V1 burn-down golden fixture
 
   Rule: SignalLogStore recovers cleanly from uncommitted torn trailing writes on reopen
 

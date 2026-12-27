@@ -21,12 +21,14 @@ use symbiote_adapter_cli::{
 };
 use symbiote_babl::{
     AffectedCrates, AutofixToolKind, BacktestEventParams, BacktestVerdict, BurndownGateStatus,
-    BurndownMode, CandidateDetectorKind, CandidateSpec, CausalParents, FootprintBytes,
-    FootprintLines, FootprintRuntimeMs, GitOid, LinkedTags, MaintenanceFootprint, RuleId,
-    SignalEvent, SignalLog, SignalSummary, WorkStratum, build_backtest_signal_event,
-    check_backtest_verdict, evaluate_burndown_gate, format_backtest_summary_text,
+    BurndownMode, CandidateDetectorKind, CandidateSpec, CausalParents, ClaimStatus, FootprintBytes,
+    FootprintLines, FootprintRuntimeMs, GitOid, LinkedTags, MaintenanceFootprint, ProposalPayload,
+    ReproWitness, RuleId, SignalBody, SignalEvent, SignalLog, SignalSummary, WorkStratum,
+    build_backtest_signal_event, check_backtest_verdict, evaluate_burndown_gate,
+    format_backtest_summary_text,
 };
 use symbiote_event_log::EventId;
+use symbiote_kernel::sha256_hex;
 use symbiote_runtime::{ClockPort, TempIdPort, encode_babl_signal_record};
 
 use crate::babl_f::{
@@ -60,11 +62,124 @@ verin::verus! {
     /// Default per-command timeout in seconds for `sym babl-f backtest` (`300`).
     pub const DEFAULT_BACKTEST_TIMEOUT_SECS: u16 = 300;
 
+    /// Maximum byte length of a [`RuleId`] (`128`, matching `symbiote_babl::RuleId`).
+    pub const MAX_BACKTEST_RULE_ID_BYTES: usize = 128;
+
+    /// Maximum byte length of a `dag-chart` `TaskId` (`128`, matching `symbiote_plan::TaskId`).
+    pub const MAX_BURNDOWN_TASK_ID_BYTES: usize = 128;
+
+    /// Fixed length in ASCII hexadecimal characters of the short SHA-256 digest suffix (`16`, 64 bits).
+    pub const BACKTEST_SHORT_DIGEST_HEX_LEN: usize = 16;
+
+    /// Maximum byte length of the readable candidate slug inside a derived [`RuleId`] (`64`).
+    pub const BACKTEST_RULE_ID_SLUG_MAX_LEN: usize = 64;
+
+    /// Maximum byte length of the readable rule slug inside a derived burn-down task ID (`48`).
+    pub const BURNDOWN_TASK_ID_SLUG_MAX_LEN: usize = 48;
+
+    /// Maximum byte length of any [`CandidateDetectorKind`] wire string (`"generator_improvement"`, `21`).
+    pub const MAX_DETECTOR_KIND_WIRE_BYTES: usize = 21;
+
+    /// Byte length of the default backtest rule prefix (`"backtest"`, `8`).
+    pub const DEFAULT_BACKTEST_RULE_PREFIX_BYTES: usize = 8;
+
+    /// Byte length of the burn-down task ID prefix (`"T-BURNDOWN-"`, `11`).
+    pub const BURNDOWN_TASK_ID_PREFIX_BYTES: usize = 11;
+
     /// Formal proof that [`DEFAULT_BACKTEST_TIMEOUT_SECS`] lies within `CliTimeoutSecs` (`1..=3_600`).
     pub(crate) proof fn lemma_backtest_default_timeout_in_bounds()
         ensures
             1 <= DEFAULT_BACKTEST_TIMEOUT_SECS && DEFAULT_BACKTEST_TIMEOUT_SECS <= 3_600,
     {
+    }
+
+    /// Formal proof that a default derived [`RuleId`] (`"<prefix>:<kind>:<slug>-<digest>"`)
+    /// using the default `"backtest"` prefix always fits within [`MAX_BACKTEST_RULE_ID_BYTES`]
+    /// (`1..=128`) for every [`CandidateDetectorKind`] and any non-empty slug up to
+    /// [`BACKTEST_RULE_ID_SLUG_MAX_LEN`].
+    pub(crate) proof fn lemma_default_rule_id_fits_bounds(kind_len: usize, slug_len: usize)
+        requires
+            1 <= kind_len && kind_len <= MAX_DETECTOR_KIND_WIRE_BYTES,
+            1 <= slug_len && slug_len <= BACKTEST_RULE_ID_SLUG_MAX_LEN,
+        ensures
+            1 <= DEFAULT_BACKTEST_RULE_PREFIX_BYTES + 1 + kind_len + 1 + slug_len + 1
+                + BACKTEST_SHORT_DIGEST_HEX_LEN,
+            DEFAULT_BACKTEST_RULE_PREFIX_BYTES + 1 + kind_len + 1 + slug_len + 1
+                + BACKTEST_SHORT_DIGEST_HEX_LEN <= MAX_BACKTEST_RULE_ID_BYTES,
+    {
+    }
+
+    /// Formal proof that a derived burn-down task ID (`"T-BURNDOWN-<SLUG>-<DIGEST>"`)
+    /// always fits within [`MAX_BURNDOWN_TASK_ID_BYTES`] (`1..=128`) for any non-empty
+    /// slug up to [`BURNDOWN_TASK_ID_SLUG_MAX_LEN`].
+    pub(crate) proof fn lemma_burndown_task_id_fits_bounds(slug_len: usize)
+        requires
+            1 <= slug_len && slug_len <= BURNDOWN_TASK_ID_SLUG_MAX_LEN,
+        ensures
+            1 <= BURNDOWN_TASK_ID_PREFIX_BYTES + slug_len + 1 + BACKTEST_SHORT_DIGEST_HEX_LEN,
+            BURNDOWN_TASK_ID_PREFIX_BYTES + slug_len + 1 + BACKTEST_SHORT_DIGEST_HEX_LEN
+                <= MAX_BURNDOWN_TASK_ID_BYTES,
+    {
+    }
+}
+
+/// Closed four-state classification comparing a ratified [`RuleId`] in the signal
+/// log against the current backtest candidate's detector kind, specification, and
+/// on-disk rule-file content.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RatifiedCandidateCheck {
+    /// The ratified rule cryptographically matches the current candidate's kind,
+    /// specification, and rule-file content.
+    #[verin(wire = "verified")]
+    Verified,
+    /// An explicit custom `--rule-id` was accepted in the signal log without any
+    /// recorded candidate digest or contradicting detector kind to compare against.
+    #[verin(wire = "unverified_explicit_rule_id")]
+    UnverifiedExplicitRuleId,
+    /// The rule was accepted under a legacy unhashed default rule ID lacking a
+    /// candidate digest and requires a new decision by a person.
+    #[verin(wire = "legacy_unhashed_rule_id")]
+    LegacyUnhashedRuleId,
+    /// The ratified rule or its pre-ratification backtest evidence belongs to a
+    /// different detector kind, candidate specification, or rule-file content.
+    #[verin(wire = "candidate_mismatch")]
+    CandidateMismatch,
+}
+
+verin::verus! {
+    impl RatifiedCandidateCheck {
+        /// Spec predicate identifying checks that permit burn-down execution.
+        pub open spec fn spec_permits_burndown(self) -> bool {
+            matches!(self, Self::Verified | Self::UnverifiedExplicitRuleId)
+        }
+
+        /// Spec predicate identifying checks where candidate identity matched
+        /// cryptographically against the ratified rule.
+        pub open spec fn spec_is_candidate_verified(self) -> bool {
+            matches!(self, Self::Verified)
+        }
+
+        /// Return `true` iff this candidate check permits burn-down to proceed.
+        #[must_use]
+        pub const fn permits_burndown(self) -> (res: bool)
+            ensures
+                res == self.spec_permits_burndown(),
+                (self == Self::LegacyUnhashedRuleId || self == Self::CandidateMismatch) ==> !res,
+        {
+            matches!(self, Self::Verified | Self::UnverifiedExplicitRuleId)
+        }
+
+        /// Return `true` iff the current candidate's kind, specification, and
+        /// rule-file content matched the ratified rule cryptographically.
+        #[must_use]
+        pub const fn is_candidate_verified(self) -> (res: bool)
+            ensures
+                res == self.spec_is_candidate_verified(),
+                res ==> self.spec_permits_burndown(),
+        {
+            matches!(self, Self::Verified)
+        }
     }
 }
 
@@ -122,6 +237,9 @@ pub struct BurndownReport {
     pub mode: BurndownMode,
     /// Verified [`BurndownGateStatus`] evaluated before any mutation.
     pub gate_status: BurndownGateStatus,
+    /// Candidate-identity verification status for permitted burn-down (`None` when disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_check: Option<RatifiedCandidateCheck>,
     /// Automated rewrite tool executed in [`BurndownMode::DraftBranch`], if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autofix_tool: Option<AutofixToolKind>,
@@ -352,6 +470,9 @@ pub fn default_autofix_tool_for(kind: CandidateDetectorKind) -> AutofixToolKind 
     }
 }
 
+const CANDIDATE_DIGEST_DOMAIN: &[u8] = b"symbiote-backtest-candidate-v1\0";
+const BURNDOWN_TASK_DIGEST_DOMAIN: &[u8] = b"symbiote-burndown-task-v1\0";
+
 fn slugify_ascii_token(raw: &str, max_len: usize) -> String {
     let mut out = String::new();
     let mut prev_dash = true;
@@ -373,7 +494,83 @@ fn slugify_ascii_token(raw: &str, max_len: usize) -> String {
     if out.is_empty() { "candidate".to_owned() } else { out }
 }
 
-/// Derive a deterministic default [`RuleId`] from `prefix`, `kind`, and `candidate`.
+/// Compute the 16-character lowercase hexadecimal SHA-256 short digest identifying
+/// `(kind, candidate, rule_file_bytes)` injectively.
+#[must_use]
+pub fn candidate_short_digest_hex(
+    kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+    rule_file_bytes: Option<&[u8]>,
+) -> String {
+    let kind_bytes = kind.as_str().as_bytes();
+    let spec_bytes = candidate.as_str().as_bytes();
+    let mut preimage = Vec::new();
+    preimage.extend_from_slice(CANDIDATE_DIGEST_DOMAIN);
+    preimage.extend_from_slice(&(kind_bytes.len() as u64).to_be_bytes());
+    preimage.extend_from_slice(kind_bytes);
+    preimage.extend_from_slice(&(spec_bytes.len() as u64).to_be_bytes());
+    preimage.extend_from_slice(spec_bytes);
+    match rule_file_bytes {
+        None => preimage.push(0),
+        Some(bytes) => {
+            preimage.push(1);
+            preimage.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            preimage.extend_from_slice(bytes);
+        }
+    }
+    let hex = sha256_hex(&preimage);
+    hex[..BACKTEST_SHORT_DIGEST_HEX_LEN].to_owned()
+}
+
+/// Read on-disk rule-file content bytes for candidate identity hashing.
+///
+/// Resolves `candidate` against `repo_path` (`Path::join` preserves absolute paths).
+/// When `kind` is [`CandidateDetectorKind::AstGrepRule`] and `candidate` names a YAML
+/// rule file (`.yml` or `.yaml`), fails closed if the file is missing or unreadable.
+/// When `candidate` names any existing regular file, reads its bytes; otherwise
+/// returns `Ok(None)` for inline candidate specifications.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Io`] when a required YAML rule file or an existing rule
+/// file cannot be read.
+pub fn read_candidate_rule_file_bytes(
+    repo_path: &WatchRepoPath,
+    kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+) -> Result<Option<Vec<u8>>, RunnerError> {
+    let candidate_path = Path::new(repo_path.as_str()).join(candidate.as_str());
+    let requires_file =
+        kind == CandidateDetectorKind::AstGrepRule && is_yaml_rule_path(candidate.as_str());
+    if requires_file || candidate_path.is_file() {
+        return fs::read(&candidate_path).map(Some).map_err(|err| RunnerError::Io {
+            operation: "read candidate rule file",
+            detail: err.to_string(),
+        });
+    }
+    Ok(None)
+}
+
+/// Derive a deterministic default [`RuleId`] from `prefix`, `kind`, `candidate`,
+/// and optional on-disk `rule_file_bytes` by pairing a readable slug with a
+/// 16-character SHA-256 short digest.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] when the derived rule identifier violates bounds.
+pub fn derive_default_rule_id_with_content(
+    prefix: &str,
+    kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+    rule_file_bytes: Option<&[u8]>,
+) -> Result<RuleId, RunnerError> {
+    let slug = slugify_ascii_token(candidate.as_str(), BACKTEST_RULE_ID_SLUG_MAX_LEN);
+    let digest = candidate_short_digest_hex(kind, candidate, rule_file_bytes);
+    parse_backtest_rule_id(format!("{prefix}:{}:{slug}-{digest}", kind.as_str()))
+}
+
+/// Derive a deterministic default [`RuleId`] from `prefix`, `kind`, and inline
+/// `candidate` by pairing a readable slug with a 16-character SHA-256 short digest.
 ///
 /// # Errors
 ///
@@ -383,15 +580,148 @@ pub fn derive_default_rule_id_with_prefix(
     kind: CandidateDetectorKind,
     candidate: &CandidateSpec,
 ) -> Result<RuleId, RunnerError> {
-    let slug = slugify_ascii_token(candidate.as_str(), 80);
-    parse_backtest_rule_id(format!("{prefix}:{}:{slug}", kind.as_str()))
+    derive_default_rule_id_with_content(prefix, kind, candidate, None)
 }
 
-/// Derive a deterministic `dag-chart` burn-down task ID from `rule_id`.
+/// Derive a deterministic `dag-chart` burn-down task ID from `rule_id`, pairing
+/// a readable uppercase prefix with a 16-character uppercase SHA-256 short digest
+/// so distinct rules never collide after slugification or truncation.
 #[must_use]
 pub fn derive_burndown_task_id(rule_id: &RuleId) -> String {
-    let slug = slugify_ascii_token(rule_id.as_str(), 48).to_ascii_uppercase();
-    format!("T-BURNDOWN-{slug}")
+    let slug =
+        slugify_ascii_token(rule_id.as_str(), BURNDOWN_TASK_ID_SLUG_MAX_LEN).to_ascii_uppercase();
+    let mut preimage = Vec::new();
+    preimage.extend_from_slice(BURNDOWN_TASK_DIGEST_DOMAIN);
+    preimage.extend_from_slice(rule_id.as_str().as_bytes());
+    let hex = sha256_hex(&preimage);
+    let digest = hex[..BACKTEST_SHORT_DIGEST_HEX_LEN].to_ascii_uppercase();
+    format!("T-BURNDOWN-{slug}-{digest}")
+}
+
+fn is_short_hex_digest(token: &str) -> bool {
+    token.len() == BACKTEST_SHORT_DIGEST_HEX_LEN
+        && token.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn has_short_hex_digest_suffix(raw: &str) -> bool {
+    raw.rsplit_once('-').is_some_and(|(_, suffix)| is_short_hex_digest(suffix))
+}
+
+fn extract_key_value_tokens<'a>(text: &'a str, key: &str) -> impl Iterator<Item = &'a str> {
+    text.split_ascii_whitespace().filter_map(move |word| {
+        word.strip_prefix(key)
+            .map(|val| val.trim_end_matches(['.', ',', ';', ')']))
+            .filter(|val| !val.is_empty())
+    })
+}
+
+fn legacy_unhashed_rule_str(
+    rule_prefix: &str,
+    kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+) -> String {
+    format!("{rule_prefix}:{}:{}", kind.as_str(), slugify_ascii_token(candidate.as_str(), 80))
+}
+
+fn is_rule_str_accepted(log: &SignalLog, rule_str: &str) -> bool {
+    let mut latest_proposal_id = None;
+    for accepted in log.accepted() {
+        if let SignalBody::Proposal(prop) = accepted.payload().body()
+            && prop.rule_id().as_str() == rule_str
+        {
+            latest_proposal_id = Some(accepted.id());
+        }
+    }
+    latest_proposal_id.and_then(|id| log.effective_status(id)) == Some(ClaimStatus::Accepted)
+}
+
+/// Verify whether a ratified [`RuleId`] in `log` matches the current candidate's
+/// detector kind, specification, and optional on-disk rule-file content.
+#[must_use]
+pub fn verify_ratified_rule_candidate(
+    log: &SignalLog,
+    rule_prefix: &str,
+    rule_id: &RuleId,
+    kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+    rule_file_bytes: Option<&[u8]>,
+) -> RatifiedCandidateCheck {
+    let expected_digest = candidate_short_digest_hex(kind, candidate, rule_file_bytes);
+    if derive_default_rule_id_with_content(rule_prefix, kind, candidate, rule_file_bytes)
+        .is_ok_and(|derived| derived == *rule_id)
+    {
+        return RatifiedCandidateCheck::Verified;
+    }
+
+    if rule_id.as_str().strip_prefix(rule_prefix).is_some_and(|rest| rest.starts_with(':')) {
+        return if has_short_hex_digest_suffix(rule_id.as_str()) {
+            RatifiedCandidateCheck::CandidateMismatch
+        } else {
+            RatifiedCandidateCheck::LegacyUnhashedRuleId
+        };
+    }
+
+    let mut latest_proposal: Option<(EventId, &ProposalPayload)> = None;
+    for accepted in log.accepted() {
+        if let SignalBody::Proposal(prop) = accepted.payload().body()
+            && prop.rule_id() == rule_id
+        {
+            latest_proposal = Some((accepted.id(), prop));
+        }
+    }
+    let Some((prop_id, prop)) = latest_proposal else {
+        return RatifiedCandidateCheck::UnverifiedExplicitRuleId;
+    };
+
+    let mut cutoff_idx = log.accepted().len();
+    for (idx, accepted) in log.accepted().iter().enumerate() {
+        if let SignalBody::HumanRuling(ruling) = accepted.payload().body()
+            && ruling.target_event == prop_id
+        {
+            cutoff_idx = idx;
+        }
+    }
+
+    let mut matched_digest = false;
+    let check_text = |text: &str, matched: &mut bool| -> bool {
+        for recorded_kind in extract_key_value_tokens(text, "kind=") {
+            if recorded_kind != kind.as_str() {
+                return false;
+            }
+        }
+        for recorded_digest in extract_key_value_tokens(text, "candidate_digest=") {
+            if recorded_digest != expected_digest {
+                return false;
+            }
+            *matched = true;
+        }
+        true
+    };
+
+    if !check_text(prop.summary().as_str(), &mut matched_digest)
+        || !check_text(prop.rationale().as_str(), &mut matched_digest)
+    {
+        return RatifiedCandidateCheck::CandidateMismatch;
+    }
+    if matched_digest {
+        return RatifiedCandidateCheck::Verified;
+    }
+
+    for accepted in &log.accepted()[..cutoff_idx] {
+        if let SignalBody::Observation(obs) = accepted.payload().body()
+            && let Some(ReproWitness::HistoricalBacktest { detector_rule, .. }) = &obs.witness
+            && detector_rule == rule_id
+            && !check_text(obs.summary.as_str(), &mut matched_digest)
+        {
+            return RatifiedCandidateCheck::CandidateMismatch;
+        }
+    }
+
+    if matched_digest {
+        RatifiedCandidateCheck::Verified
+    } else {
+        RatifiedCandidateCheck::UnverifiedExplicitRuleId
+    }
 }
 
 /// Measure `(spec_lines, spec_bytes)` of a candidate detector spec file or inline spec.
@@ -860,6 +1190,7 @@ fn execute_queue_plan_task_burndown(
     Ok(BurndownReport {
         mode: BurndownMode::QueuePlanTask,
         gate_status: BurndownGateStatus::Permitted,
+        candidate_check: None,
         autofix_tool: None,
         plan_file: Some(plan_file),
         queued_task_id: Some(task_id),
@@ -966,6 +1297,7 @@ pub fn execute_draft_branch_burndown(
     Ok(BurndownReport {
         mode: BurndownMode::DraftBranch,
         gate_status: BurndownGateStatus::Permitted,
+        candidate_check: None,
         autofix_tool: Some(tool),
         plan_file: None,
         queued_task_id: None,
@@ -974,10 +1306,11 @@ pub fn execute_draft_branch_burndown(
     })
 }
 
+#[derive(Clone, Copy)]
 enum VerifiedBurndownPlan<'a> {
     Disabled,
-    QueuePlanTask,
-    DraftBranch(&'a str),
+    QueuePlanTask { candidate_check: RatifiedCandidateCheck },
+    DraftBranch { branch: &'a str, candidate_check: RatifiedCandidateCheck },
 }
 
 struct EvaluatedBacktest {
@@ -1023,6 +1356,7 @@ pub fn build_backtest_event_from_summary(
 fn run_pre_and_post_backtest(
     opts: &BablFBacktestOptions,
     rule_id: &RuleId,
+    candidate_digest: &str,
     parent_commit: &GitOid,
     scratch_dir: &Path,
     target_dir: &WorkingDir,
@@ -1074,13 +1408,16 @@ fn run_pre_and_post_backtest(
     let footprint =
         build_maintenance_footprint(spec_lines, spec_bytes, pre_ms, post_ms, opts.detector_kind)?;
 
-    let summary_text = format_backtest_summary_text(
-        opts.detector_kind,
-        rule_id,
-        &opts.fix_commit,
-        pre_fix_caught,
-        post_fix_false_positives,
-        footprint,
+    let summary_text = format!(
+        "{} candidate_digest={candidate_digest}",
+        format_backtest_summary_text(
+            opts.detector_kind,
+            rule_id,
+            &opts.fix_commit,
+            pre_fix_caught,
+            post_fix_false_positives,
+            footprint,
+        ),
     );
     build_backtest_event_from_summary(
         opts,
@@ -1124,9 +1461,54 @@ pub fn execute_babl_f_backtest_with_ports(
     )
 }
 
+fn check_ratified_candidate_for_burndown(
+    log: &SignalLog,
+    rule_prefix: &str,
+    rule_id: &RuleId,
+    derived_rule_id: &RuleId,
+    kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+    rule_file_bytes: Option<&[u8]>,
+) -> Result<RatifiedCandidateCheck, RunnerError> {
+    let check =
+        verify_ratified_rule_candidate(log, rule_prefix, rule_id, kind, candidate, rule_file_bytes);
+    match check {
+        RatifiedCandidateCheck::Verified | RatifiedCandidateCheck::UnverifiedExplicitRuleId => {
+            Ok(check)
+        }
+        RatifiedCandidateCheck::LegacyUnhashedRuleId => Err(backtest_err(
+            "burndown",
+            format!(
+                "sandboxed burn-down refused: rule `{}` was accepted under a legacy unhashed rule id without a candidate digest; a person must decide on `{}` again before burn-down",
+                rule_id.as_str(),
+                derived_rule_id.as_str(),
+            ),
+        )),
+        RatifiedCandidateCheck::CandidateMismatch => Err(backtest_err(
+            "burndown",
+            format!(
+                "sandboxed burn-down refused: rule `{}` was accepted for a different candidate than `[{}] {}` (expected `{}`); a person must decide on the current candidate again before burn-down",
+                rule_id.as_str(),
+                kind.as_str(),
+                candidate.as_str(),
+                derived_rule_id.as_str(),
+            ),
+        )),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal helper pairing Verus burndown gate with ratified candidate identity verification"
+)]
 fn resolve_burndown_plan<'a>(
     log: &SignalLog,
+    rule_prefix: &str,
     rule_id: &RuleId,
+    derived_rule_id: &RuleId,
+    kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+    rule_file_bytes: Option<&[u8]>,
     burndown_mode: BurndownMode,
     draft_branch: Option<&'a str>,
 ) -> Result<VerifiedBurndownPlan<'a>, RunnerError> {
@@ -1134,10 +1516,44 @@ fn resolve_burndown_plan<'a>(
     match (burndown_mode, gate_status, draft_branch) {
         (BurndownMode::Disabled, _, _) => Ok(VerifiedBurndownPlan::Disabled),
         (BurndownMode::QueuePlanTask, BurndownGateStatus::Permitted, _) => {
-            Ok(VerifiedBurndownPlan::QueuePlanTask)
+            check_ratified_candidate_for_burndown(
+                log,
+                rule_prefix,
+                rule_id,
+                derived_rule_id,
+                kind,
+                candidate,
+                rule_file_bytes,
+            )
+            .map(|candidate_check| VerifiedBurndownPlan::QueuePlanTask { candidate_check })
         }
         (BurndownMode::DraftBranch, BurndownGateStatus::Permitted, Some(branch)) => {
-            Ok(VerifiedBurndownPlan::DraftBranch(branch))
+            check_ratified_candidate_for_burndown(
+                log,
+                rule_prefix,
+                rule_id,
+                derived_rule_id,
+                kind,
+                candidate,
+                rule_file_bytes,
+            )
+            .map(|candidate_check| VerifiedBurndownPlan::DraftBranch { branch, candidate_check })
+        }
+        (_, BurndownGateStatus::UnratifiedRule, _)
+            if rule_id == derived_rule_id
+                && is_rule_str_accepted(
+                    log,
+                    &legacy_unhashed_rule_str(rule_prefix, kind, candidate),
+                ) =>
+        {
+            Err(backtest_err(
+                "burndown",
+                format!(
+                    "sandboxed burn-down refused: rule `{}` was accepted under a legacy unhashed rule id without a candidate digest; a person must decide on `{}` again before burn-down",
+                    legacy_unhashed_rule_str(rule_prefix, kind, candidate),
+                    derived_rule_id.as_str(),
+                ),
+            ))
         }
         _ => Err(backtest_err(
             "burndown",
@@ -1147,6 +1563,57 @@ fn resolve_burndown_plan<'a>(
                 rule_id.as_str(),
             ),
         )),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal helper executing the already-verified burn-down plan"
+)]
+fn execute_verified_burndown(
+    plan: VerifiedBurndownPlan<'_>,
+    runner: &mut dyn ProcessRunner,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
+    programs: &BacktestPrograms,
+    opts: &BablFBacktestOptions,
+    rule_id: &RuleId,
+    scratch_dir: &Path,
+    target_dir: &WorkingDir,
+    cleaned_worktrees: &mut u32,
+) -> Result<BurndownReport, RunnerError> {
+    match plan {
+        VerifiedBurndownPlan::Disabled => Ok(BurndownReport {
+            mode: BurndownMode::Disabled,
+            gate_status: BurndownGateStatus::Disabled,
+            candidate_check: None,
+            autofix_tool: None,
+            plan_file: None,
+            queued_task_id: None,
+            draft_branch: None,
+            changed_files: Vec::new(),
+        }),
+        VerifiedBurndownPlan::QueuePlanTask { candidate_check } => {
+            let mut report = execute_queue_plan_task_burndown(runner, programs, opts, rule_id)?;
+            report.candidate_check = Some(candidate_check);
+            Ok(report)
+        }
+        VerifiedBurndownPlan::DraftBranch { branch, candidate_check } => {
+            let mut report = execute_draft_branch_burndown(
+                runner,
+                clock,
+                temp_id,
+                programs,
+                opts,
+                rule_id,
+                scratch_dir,
+                target_dir,
+                branch,
+                cleaned_worktrees,
+            )?;
+            report.candidate_check = Some(candidate_check);
+            Ok(report)
+        }
     }
 }
 
@@ -1172,18 +1639,30 @@ pub fn execute_babl_f_backtest_with_programs(
         (Some(common), log)
     };
     let (mut log, mut heads) = load_or_empty_signal_log(&signal_log)?;
-    let rule_id = match &opts.rule_id {
-        Some(explicit) => explicit.clone(),
-        None => derive_default_rule_id_with_prefix(
-            bins.rule_prefix,
-            opts.detector_kind,
-            &opts.candidate,
-        )?,
-    };
+    let rule_file_bytes =
+        read_candidate_rule_file_bytes(&opts.repo_path, opts.detector_kind, &opts.candidate)?;
+    let candidate_digest =
+        candidate_short_digest_hex(opts.detector_kind, &opts.candidate, rule_file_bytes.as_deref());
+    let derived_rule_id = derive_default_rule_id_with_content(
+        bins.rule_prefix,
+        opts.detector_kind,
+        &opts.candidate,
+        rule_file_bytes.as_deref(),
+    )?;
+    let rule_id = opts.rule_id.clone().unwrap_or_else(|| derived_rule_id.clone());
 
     let draft_branch_str = opts.draft_branch.as_ref().map(DraftBranchName::as_str);
-    let burndown_plan =
-        resolve_burndown_plan(&log, &rule_id, opts.burndown_mode, draft_branch_str)?;
+    let burndown_plan = resolve_burndown_plan(
+        &log,
+        bins.rule_prefix,
+        &rule_id,
+        &derived_rule_id,
+        opts.detector_kind,
+        &opts.candidate,
+        rule_file_bytes.as_deref(),
+        opts.burndown_mode,
+        draft_branch_str,
+    )?;
 
     let parent_commit =
         resolve_parent_commit_oid(runner, &opts.repo_path, &opts.fix_commit, opts.timeout_secs)?;
@@ -1196,6 +1675,7 @@ pub fn execute_babl_f_backtest_with_programs(
         let eval = run_pre_and_post_backtest(
             opts,
             &rule_id,
+            &candidate_digest,
             &parent_commit,
             &scratch_dir,
             &target_dir,
@@ -1209,32 +1689,18 @@ pub fn execute_babl_f_backtest_with_programs(
             admit_and_encode_backtest_event(&mut log, &mut heads, eval.event.clone())?;
         append_line_durably(Path::new(signal_log.as_str()), &encoded)?;
 
-        let burndown = match burndown_plan {
-            VerifiedBurndownPlan::Disabled => BurndownReport {
-                mode: BurndownMode::Disabled,
-                gate_status: BurndownGateStatus::Disabled,
-                autofix_tool: None,
-                plan_file: None,
-                queued_task_id: None,
-                draft_branch: None,
-                changed_files: Vec::new(),
-            },
-            VerifiedBurndownPlan::QueuePlanTask => {
-                execute_queue_plan_task_burndown(runner, &programs, opts, &rule_id)?
-            }
-            VerifiedBurndownPlan::DraftBranch(branch) => execute_draft_branch_burndown(
-                runner,
-                clock,
-                temp_id,
-                &programs,
-                opts,
-                &rule_id,
-                &scratch_dir,
-                &target_dir,
-                branch,
-                &mut cleaned_worktrees,
-            )?,
-        };
+        let burndown = execute_verified_burndown(
+            burndown_plan,
+            runner,
+            clock,
+            temp_id,
+            &programs,
+            opts,
+            &rule_id,
+            &scratch_dir,
+            &target_dir,
+            &mut cleaned_worktrees,
+        )?;
 
         Ok(BablFBacktestOutput {
             signal_log,
