@@ -546,6 +546,127 @@ mod inspect_session_status {
                 }
             }
         }
+
+        #[test]
+        fn propagates_store_artifact_plan_errors_and_surfaces_v3_vs_legacy_digest_status(
+            goal_item in "[a-z]{3,10}",
+            corrupt_kind in 0u8..=3,
+        ) {
+            let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-status-err") else {
+                return Err(TestCaseError::fail("temp dir"));
+            };
+            let Some(state_dir) = tmp.state_dir() else {
+                return Err(TestCaseError::fail("state dir"));
+            };
+            let Ok(persistence) = SessionPersistence::open(state_dir.as_str()) else {
+                return Err(TestCaseError::fail("open persistence"));
+            };
+            let Ok((store, ctx_log, ctxs)) = persistence.open_session_logs::<String>() else {
+                return Err(TestCaseError::fail("open logs"));
+            };
+            let Some(wf) = super::super::tests::one_step_workflow(None) else {
+                return Err(TestCaseError::fail("workflow"));
+            };
+            let Ok(init_ctx) = Context::try_new(vec![goal_item]) else {
+                return Err(TestCaseError::fail("context"));
+            };
+            let mut coord = Coordinator::with_context_sink(
+                store,
+                InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, GuardTag>::new(),
+                super::super::tests::ScriptedStatusWorker::new(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ctxs,
+                ctx_log,
+            );
+            prop_assert!(
+                coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        wf,
+                        init_ctx,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
+            drop(coord);
+
+            let Ok(v3_summary) = inspect_session_status(&state_dir) else {
+                return Err(TestCaseError::fail("v3 status"));
+            };
+            prop_assert_eq!(
+                v3_summary.event_log_digest_status,
+                symbiote_runtime::LogDigestStatus::Verified
+            );
+            prop_assert_eq!(
+                v3_summary.context_log_digest_status,
+                symbiote_runtime::LogDigestStatus::Verified
+            );
+
+            // Downgrade both logs to V2 -> LegacyUnchecked surfaced in status summary.
+            let ev_path = persistence.event_log_path();
+            let ctx_path = persistence.context_log_path();
+            let (Ok(ev_raw), Ok(ctx_raw)) =
+                (std::fs::read_to_string(&ev_path), std::fs::read_to_string(&ctx_path))
+            else {
+                return Err(TestCaseError::fail("read logs"));
+            };
+            let to_v2 = |raw: &str| -> String {
+                let mut out = String::new();
+                for line in raw.lines() {
+                    if let Some(idx) = line.find(",\"line_digest\":\"") {
+                        out.push_str(
+                            &line[..idx].replace("\"format_version\":3", "\"format_version\":2"),
+                        );
+                        out.push_str("}\n");
+                    }
+                }
+                out
+            };
+            prop_assert!(std::fs::write(&ev_path, to_v2(&ev_raw)).is_ok());
+            prop_assert!(std::fs::write(&ctx_path, to_v2(&ctx_raw)).is_ok());
+            let Ok(v2_summary) = inspect_session_status(&state_dir) else {
+                return Err(TestCaseError::fail("v2 status"));
+            };
+            prop_assert_eq!(
+                v2_summary.event_log_digest_status,
+                symbiote_runtime::LogDigestStatus::LegacyUnchecked
+            );
+            prop_assert_eq!(
+                v2_summary.context_log_digest_status,
+                symbiote_runtime::LogDigestStatus::LegacyUnchecked
+            );
+
+            // Exercise all 4 early-return Err paths in inspect_session_status.
+            match corrupt_kind {
+                0 => {
+                    let missing_path =
+                        std::path::Path::new(state_dir.as_str()).join("missing-subdir");
+                    if let Some(s) = missing_path.to_str()
+                        && let Ok(missing_dir) = crate::cli::StateDirPath::try_new(s.to_owned())
+                    {
+                        prop_assert!(inspect_session_status(&missing_dir).is_err());
+                    }
+                }
+                1 => {
+                    prop_assert!(std::fs::write(&ev_path, b"not-json\n").is_ok());
+                    prop_assert!(inspect_session_status(&state_dir).is_err());
+                }
+                2 => {
+                    let artifacts_path = persistence.artifacts_dir();
+                    drop(std::fs::remove_dir_all(&artifacts_path));
+                    prop_assert!(std::fs::write(&artifacts_path, b"not-a-dir").is_ok());
+                    prop_assert!(inspect_session_status(&state_dir).is_err());
+                }
+                _ => {
+                    let bindings_path =
+                        std::path::Path::new(state_dir.as_str()).join("plan_bindings.json");
+                    let corrupt_bytes = b"{corrupt";
+                    prop_assert!(std::fs::write(&bindings_path, corrupt_bytes).is_ok());
+                    prop_assert!(inspect_session_status(&state_dir).is_err());
+                }
+            }
+        }
     }
 }
 

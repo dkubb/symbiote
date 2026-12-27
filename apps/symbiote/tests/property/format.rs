@@ -348,7 +348,17 @@ mod format_session_status {
                     context_status: ContextRecoveryStatus::Verified,
                     context_warning: None,
                     event_log_tail_health: crate::status::EventLogTailHealth::Clean,
+                    event_log_digest_status: if accepted % 2 == 0 {
+                        symbiote_runtime::LogDigestStatus::Verified
+                    } else {
+                        symbiote_runtime::LogDigestStatus::LegacyUnchecked
+                    },
                     context_log_tail_health: ContextLogTailHealth::Clean,
+                    context_log_digest_status: if rejected % 2 == 0 {
+                        symbiote_runtime::LogDigestStatus::Verified
+                    } else {
+                        symbiote_runtime::LogDigestStatus::LegacyUnchecked
+                    },
                     provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Missing,
                     accepted_events: accepted_dom,
                     rejected_events: rejected_dom,
@@ -367,8 +377,148 @@ mod format_session_status {
                     );
                     prop_assert_eq!(val["disposition"].as_str(), Some(disposition.as_str()));
                     prop_assert_eq!(val["jobs"][0]["phase"].as_str(), Some(phase.as_str()));
+                    if summary.event_log_digest_status.is_legacy_unchecked() {
+                        prop_assert_eq!(val["event_log_digest_status"].as_str(), Some("legacy_unchecked"));
+                    } else {
+                        prop_assert!(val.get("event_log_digest_status").is_none());
+                    }
+                    if summary.context_log_digest_status.is_legacy_unchecked() {
+                        prop_assert_eq!(val["context_log_digest_status"].as_str(), Some("legacy_unchecked"));
+                    } else {
+                        prop_assert!(val.get("context_log_digest_status").is_none());
+                    }
                 }
             }
+        }
+
+        #[test]
+        fn text_and_json_cover_all_optional_sections_and_digest_statuses(
+            has_session in any::<bool>(),
+            session_count in 0usize..=2,
+            has_warning in any::<bool>(),
+            ev_legacy in any::<bool>(),
+            ctx_legacy in any::<bool>(),
+            has_jobs in any::<bool>(),
+            has_final_context in any::<bool>(),
+        ) {
+            let Ok(state_dir) = StateDirPath::from_str(".symbiote/prop-text") else {
+                return Err(TestCaseError::fail("state_dir"));
+            };
+            let multi_session = session_count > 1;
+            let sessions = if session_count == 0 {
+                crate::status::SessionRecordList::default()
+            } else {
+                let (Ok(ev1), Ok(ev2)) = (EventId::try_new(1, 1), EventId::try_new(1, 2)) else {
+                    return Err(TestCaseError::fail("event ids"));
+                };
+                let mut recs = vec![symbiote_kernel::SessionRecord {
+                    session_id: SessionId::const_new::<1>(),
+                    status: symbiote_kernel::SessionStatus::Active,
+                    initial_context_id: symbiote_context::ContextId::const_new::<1>(),
+                    head: symbiote_context::ContextId::const_new::<1>(),
+                    run_salt: None,
+                    start_event: ev1,
+                    steering_state: symbiote_kernel::CoordinatorSteeringState::Running,
+                    late_notification_count:
+                        symbiote_kernel::SessionLateNotificationCount::ZERO,
+                }];
+                if multi_session {
+                    recs.push(symbiote_kernel::SessionRecord {
+                        session_id: SessionId::const_new::<2>(),
+                        status: symbiote_kernel::SessionStatus::Completed,
+                        initial_context_id: symbiote_context::ContextId::const_new::<2>(),
+                        head: symbiote_context::ContextId::const_new::<3>(),
+                        run_salt: None,
+                        start_event: ev2,
+                        steering_state: symbiote_kernel::CoordinatorSteeringState::Paused,
+                        late_notification_count:
+                            symbiote_kernel::SessionLateNotificationCount::ZERO,
+                    });
+                }
+                let Ok(list) = crate::status::SessionRecordList::try_new(recs) else {
+                    return Err(TestCaseError::fail("sessions"));
+                };
+                list
+            };
+            let jobs = if has_jobs {
+                let Ok(list) = JobStatusList::try_new(vec![JobStatusSummary {
+                    job_id: JobId::const_new::<1>(),
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1001>(),
+                    phase: JobPhase::Running,
+                    cancel_state: CancelRequestState::None,
+                    producer: JobProducerProvenance::Unrecorded,
+                    worktree_commits: crate::provenance::WorktreeCommitProvenance::Unrecorded,
+                    reconciliations: crate::provenance::ReconcileProvenanceList::default(),
+                }]) else {
+                    return Err(TestCaseError::fail("jobs"));
+                };
+                list
+            } else {
+                JobStatusList::default()
+            };
+            let context_warning = if has_warning {
+                crate::status::StatusDiagnostic::from_str("corrupt context").ok()
+            } else {
+                None
+            };
+            let final_context = if has_final_context {
+                Context::try_new(vec!["goal".to_owned(), "done".to_owned()]).ok()
+            } else {
+                None
+            };
+            let summary = SessionStatusSummary {
+                state_dir,
+                session_id: if has_session { Some(SessionId::const_new::<1>()) } else { None },
+                sessions,
+                disposition: StatusDisposition::Active,
+                context_status: ContextRecoveryStatus::Verified,
+                context_warning,
+                event_log_tail_health: crate::status::EventLogTailHealth::Clean,
+                event_log_digest_status: if ev_legacy {
+                    symbiote_runtime::LogDigestStatus::LegacyUnchecked
+                } else {
+                    symbiote_runtime::LogDigestStatus::Verified
+                },
+                context_log_tail_health: ContextLogTailHealth::Clean,
+                context_log_digest_status: if ctx_legacy {
+                    symbiote_runtime::LogDigestStatus::LegacyUnchecked
+                } else {
+                    symbiote_runtime::LogDigestStatus::Verified
+                },
+                provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Clean,
+                accepted_events: EventCount::const_new::<2>(),
+                rejected_events: EventCount::const_new::<1>(),
+                admission_count: EventCount::const_new::<0>(),
+                scope_rollup: ScopeRollupList::empty(),
+                jobs,
+                final_context,
+            };
+
+            let text = format_session_status(&summary, OutputFormat::Text);
+            let expected_session = if has_session { "session_id: 1" } else { "session_id: none" };
+            let expected_final = if has_final_context {
+                "final_context: [goal, done]"
+            } else {
+                "final_context: <unavailable>"
+            };
+            prop_assert!(text.contains("Symbiote Session Status"));
+            prop_assert!(text.contains(expected_session));
+            prop_assert_eq!(text.contains("sessions:\n"), multi_session);
+            prop_assert_eq!(text.contains("context_warning: corrupt context"), has_warning);
+            prop_assert_eq!(text.contains("event_log_digest_status: legacy_unchecked"), ev_legacy);
+            prop_assert_eq!(text.contains("context_log_digest_status: legacy_unchecked"), ctx_legacy);
+            prop_assert_eq!(text.contains("job=1 "), has_jobs);
+            prop_assert!(text.contains(expected_final));
+
+            let json_str = format_session_status(&summary, OutputFormat::Json);
+            let Ok(val) = serde_json::from_str::<Value>(&json_str) else {
+                return Err(TestCaseError::fail("json"));
+            };
+            prop_assert_eq!(val.get("sessions").is_some(), multi_session);
+            prop_assert_eq!(val.get("event_log_digest_status").is_some(), ev_legacy);
+            prop_assert_eq!(val.get("context_log_digest_status").is_some(), ctx_legacy);
         }
     }
 }
@@ -907,7 +1057,17 @@ mod complete_text_and_json_formatters {
                         context_status: ContextRecoveryStatus::Unavailable,
                         context_warning: if has_warning { Some(diag) } else { None },
                         event_log_tail_health: crate::status::EventLogTailHealth::Clean,
+                        event_log_digest_status: if has_warning {
+                            symbiote_runtime::LogDigestStatus::LegacyUnchecked
+                        } else {
+                            symbiote_runtime::LogDigestStatus::Verified
+                        },
                         context_log_tail_health: ContextLogTailHealth::Clean,
+                        context_log_digest_status: if has_warning {
+                            symbiote_runtime::LogDigestStatus::LegacyUnchecked
+                        } else {
+                            symbiote_runtime::LogDigestStatus::Verified
+                        },
                         provenance_log_tail_health: ProvenanceLogTailHealth::Clean,
                         accepted_events: EventCount::const_new::<4>(),
                         rejected_events: EventCount::const_new::<1>(),

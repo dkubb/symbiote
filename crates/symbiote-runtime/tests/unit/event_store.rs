@@ -244,12 +244,12 @@ mod store_error {
             assert!(invalid.to_string().contains("json_nesting_depth_exceeded"));
 
             if let Err(ver_err) =
-                crate::FormatVersion::decode_optional(PersistedArtifactKind::EventLog, Some(3))
+                crate::FormatVersion::decode_optional(PersistedArtifactKind::EventLog, Some(4))
             {
                 let unsupported = StoreError::UnsupportedFormatVersion(ver_err);
                 assert_eq!(unsupported.kind(), StoreErrorKind::UnsupportedFormatVersion);
                 assert!(unsupported.is_permanent() && !unsupported.is_permanent_record_error());
-                assert!(unsupported.to_string().contains("unsupported format_version 3"));
+                assert!(unsupported.to_string().contains("unsupported format_version 4"));
             }
 
             let cap = StoreError::CapacityExceeded {

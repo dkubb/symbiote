@@ -213,11 +213,11 @@ Feature: Symbiote composition root and CLI/session policy binary
   Rule: Durable plan_bindings.json carries an explicit FormatVersion discriminator across run-plan, status, and reconcile
 
     @APP-23
-    Scenario: Durable plan_bindings.json writes FormatVersion 2, loads legacy version 0 and version 1 golden fixtures, and fails closed on unsupported future versions
-      Given checked-in golden fixtures for legacy version 0, version 1, current version 2, and unsupported future versions of plan_bindings.json alongside a durable Session directory
+    Scenario: Durable plan_bindings.json writes FormatVersion 3, loads legacy version 0 through 2 golden fixtures, and fails closed on unsupported future versions
+      Given checked-in golden fixtures for legacy version 0, version 1, version 2, current version 3, and unsupported future versions of plan_bindings.json alongside a durable Session directory
       When run-plan persists plan_bindings.json and run-plan --resume, sym status, and sym reconcile inspect each fixture
-      Then newly persisted plan_bindings.json always writes FormatVersion 2
-      And legacy version 0, version 1, and current version 2 golden fixtures resume, inspect, and reconcile cleanly
+      Then newly persisted plan_bindings.json always writes FormatVersion 3
+      And legacy version 0, version 1, version 2, and current version 3 golden fixtures resume, inspect, and reconcile cleanly
       And unsupported future versions and malformed FormatVersion values fail closed across run-plan --resume, sym status, and sym reconcile without silently downgrading
 
   Rule: Durable run-plan persists ProducerDescriptor and prompt artifacts and sym status resolves them read-only
@@ -467,7 +467,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       When sym status, run-plan --resume and sym reconcile read the state directory
       Then sym status changes nothing, and run-plan --resume and sym reconcile both fail closed without any force override if sym status fails or reports disposition "corrupt"
       And a refused command changes no byte in the state directory and starts no worker
-      And each change of an artifact is noticed because its name is its digest
+      And each change of an artifact, or any altered, dropped non-final, duplicated, or reordered line in event_log.jsonl or contexts.jsonl, is noticed by its chained digest while legacy pre-version-3 logs report unchecked line-digest status in sym status
       And a Session that is not refused goes on to the exact Context of its plan, after sym reconcile if it asks for one
 
   Rule: A session outlives any number of process crashes and power losses on one disk

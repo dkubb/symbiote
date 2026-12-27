@@ -58,9 +58,9 @@ verin::verus! {
     ///
     /// Legacy `FormatVersion::LEGACY_V0` (`0`) and `FormatVersion::V1` (`1`)
     /// predate algorithm-labeled digests and accept only unlabeled legacy
-    /// 128-bit FNV-1a digests (`!is_labeled`). `FormatVersion::CURRENT` (`2`)
-    /// accepts both unlabeled legacy digests and explicitly algorithm-labeled
-    /// (`fnv1a128:` / `sha256:`) digests.
+    /// 128-bit FNV-1a digests (`!is_labeled`). `FormatVersion::V2` (`2`) and
+    /// `FormatVersion::CURRENT` (`3`) accept both unlabeled legacy digests and
+    /// explicitly algorithm-labeled (`fnv1a128:` / `sha256:`) digests.
     #[inline]
     #[must_use]
     pub(crate) const fn format_version_allows_labeled_digest(
@@ -69,9 +69,9 @@ verin::verus! {
     ) -> (out: bool)
         ensures
             !is_labeled ==> out,
-            is_labeled ==> (out <==> format_version@ == 2),
+            is_labeled ==> (out <==> format_version@ >= 2),
     {
-        !is_labeled || format_version.as_u8() == 2
+        !is_labeled || format_version.verified_as_u8() >= 2
     }
 }
 
@@ -293,8 +293,9 @@ impl ProducerDescriptor {
     ///
     /// Legacy `FormatVersion::LEGACY_V0` (`0`) and `FormatVersion::V1` (`1`)
     /// accept only unlabeled legacy 128-bit FNV-1a digests;
-    /// `FormatVersion::CURRENT` (`2`) accepts both unlabeled legacy digests
-    /// and algorithm-labeled (`fnv1a128:` / `sha256:`) digests.
+    /// `FormatVersion::V2` (`2`) and `FormatVersion::CURRENT` (`3`) accept both
+    /// unlabeled legacy digests and algorithm-labeled (`fnv1a128:` / `sha256:`)
+    /// digests.
     #[inline]
     #[must_use]
     pub fn format_version_allows_digest(
@@ -703,16 +704,16 @@ fn parse_canonical_pattern(
 impl ProducerDescriptor {
     /// Decode a canonical JSON [`ProducerDescriptor`] without requiring `serde`.
     ///
-    /// Accepts exact canonical v0 (omitted `format_version`), v1, and v2
+    /// Accepts exact canonical v0 (omitted `format_version`), v1, v2, and v3
     /// payloads, fails closed with
     /// [`ProducerDescriptorDecodeError::UnsupportedFormatVersion`] for future
-    /// `format_version > 2`, and rejects non-canonical, malformed, or out-of-bounds
+    /// `format_version > 3`, and rejects non-canonical, malformed, or out-of-bounds
     /// payloads with [`ProducerDescriptorDecodeError::InvalidPayload`].
     ///
     /// # Errors
     ///
     /// Returns [`ProducerDescriptorDecodeError::UnsupportedFormatVersion`] for
-    /// future `format_version > 2` or
+    /// future `format_version > 3` or
     /// [`ProducerDescriptorDecodeError::InvalidPayload`] on malformed,
     /// non-canonical, or domain-invalid bytes.
     pub fn decode_canonical_json(bytes: &[u8]) -> Result<Self, ProducerDescriptorDecodeError> {
@@ -813,13 +814,13 @@ impl ProducerDescriptor {
 #[cfg(feature = "serde")]
 impl ProducerDescriptor {
     /// Decode a [`ProducerDescriptor`] from JSON bytes after validating its explicit
-    /// `format_version` discriminator (`0`, `1`, or `2`) and failing closed on unsupported future
+    /// `format_version` discriminator (`0..=3`) and failing closed on unsupported future
     /// versions or unknown fields.
     ///
     /// # Errors
     ///
     /// Returns [`ProducerDescriptorDecodeError::UnsupportedFormatVersion`] for future
-    /// `format_version > 2` or [`ProducerDescriptorDecodeError::InvalidPayload`] on malformed
+    /// `format_version > 3` or [`ProducerDescriptorDecodeError::InvalidPayload`] on malformed
     /// JSON, unknown fields, or invalid domain values.
     pub fn decode_json(bytes: &[u8]) -> Result<Self, ProducerDescriptorDecodeError> {
         let _format_version =

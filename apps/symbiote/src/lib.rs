@@ -463,7 +463,7 @@ pub use symbiote_babl_runner::{
     watch_artifacts_dir,
 };
 pub use symbiote_plan::{MaxTaskTries, TaskAttempt, TaskTryNumber};
-pub use symbiote_runtime::LogTailHealth;
+pub use symbiote_runtime::{LogDigestStatus, LogIntegrity, LogTailHealth};
 
 pub use crate::status::{
     CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, EventLogTailHealth,

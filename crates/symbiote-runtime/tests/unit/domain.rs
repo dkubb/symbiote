@@ -5,11 +5,12 @@ use verin::{ClosedSet, DomainType};
 
 use super::{
     ArtifactDigest, ArtifactStatus, CorruptLogReason, FormatVersion, InvalidRecordReason,
-    LogTailHealth, PersistedArtifactKind, SessionBinding, SessionOriginDigest, SessionRunSalt,
-    StoreCapacityResource, StoreCausalRefusalKind, StoreErrorKind, StoreFailureClass,
-    StoreIdentityTarget, StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError,
+    LogDigestStatus, LogTailHealth, PersistedArtifactKind, SessionBinding, SessionOriginDigest,
+    SessionRunSalt, StoreCapacityResource, StoreCausalRefusalKind, StoreErrorKind,
+    StoreFailureClass, StoreIdentityTarget, StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError,
     StoreRollbackPhase, StoreUnsupportedOperation, TickKind, TickMode, UnsupportedFormatVersion,
-    WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
+    WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+    check_line_digest_requirement, fnv1a_128_hex,
 };
 
 mod fnv1a_128_hex {
@@ -794,6 +795,111 @@ mod log_tail_health {
     }
 }
 
+mod log_digest_status {
+    use super::*;
+
+    #[test]
+    fn round_trips_closed_set_and_combines_monotonically() {
+        assert_eq!(
+            LogDigestStatus::members(),
+            &[LogDigestStatus::Verified, LogDigestStatus::LegacyUnchecked]
+        );
+        for (idx, &status) in LogDigestStatus::members().iter().enumerate() {
+            assert_eq!(LogDigestStatus::verus_from_index(idx), Some(status));
+            assert_eq!(LogDigestStatus::parse(status.as_str()), Ok(status));
+            assert_eq!(LogDigestStatus::from_str(status.as_str()), Ok(status));
+            assert_eq!(
+                LogDigestStatus::verus_parse_bytes(status.as_str().as_bytes()),
+                Some(status)
+            );
+        }
+        assert_eq!(LogDigestStatus::verus_from_index(2), None);
+        assert!(LogDigestStatus::parse("unknown").is_err());
+    }
+
+    mod is_verified {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_verified() {
+            assert!(LogDigestStatus::Verified.is_verified());
+            assert!(!LogDigestStatus::LegacyUnchecked.is_verified());
+        }
+    }
+
+    mod is_legacy_unchecked {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_legacy_unchecked() {
+            assert!(!LogDigestStatus::Verified.is_legacy_unchecked());
+            assert!(LogDigestStatus::LegacyUnchecked.is_legacy_unchecked());
+        }
+    }
+
+    mod combine {
+        use super::*;
+
+        #[test]
+        fn preserves_verified_identity_and_absorbs_legacy_unchecked() {
+            assert_eq!(
+                LogDigestStatus::Verified.combine(LogDigestStatus::Verified),
+                LogDigestStatus::Verified
+            );
+            assert_eq!(
+                LogDigestStatus::Verified.combine(LogDigestStatus::LegacyUnchecked),
+                LogDigestStatus::LegacyUnchecked
+            );
+            assert_eq!(
+                LogDigestStatus::LegacyUnchecked.combine(LogDigestStatus::Verified),
+                LogDigestStatus::LegacyUnchecked
+            );
+            assert_eq!(
+                LogDigestStatus::LegacyUnchecked.combine(LogDigestStatus::LegacyUnchecked),
+                LogDigestStatus::LegacyUnchecked
+            );
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_invalid_wire_values() {
+        for &status in LogDigestStatus::members() {
+            let encoded = serde_json::to_string(&status).ok();
+            let decoded = encoded.as_deref().and_then(|s| serde_json::from_str(s).ok());
+            assert_eq!(decoded, Some(status));
+        }
+        assert!(serde_json::from_str::<LogDigestStatus>("\"unknown\"").is_err());
+        assert!(serde_json::from_str::<LogDigestStatus>("42").is_err());
+    }
+}
+
+mod check_line_digest_requirement {
+    use super::*;
+
+    #[test]
+    fn enforces_v3_digest_biconditional_across_all_supported_versions() {
+        assert_eq!(
+            check_line_digest_requirement(FormatVersion::CURRENT, true),
+            Ok(LogDigestStatus::Verified)
+        );
+        assert_eq!(
+            check_line_digest_requirement(FormatVersion::CURRENT, false),
+            Err(CorruptLogReason::LineDigestMissing)
+        );
+        for legacy in [FormatVersion::LEGACY_V0, FormatVersion::V1, FormatVersion::V2] {
+            assert_eq!(
+                check_line_digest_requirement(legacy, false),
+                Ok(LogDigestStatus::LegacyUnchecked)
+            );
+            assert_eq!(
+                check_line_digest_requirement(legacy, true),
+                Err(CorruptLogReason::LineDigestMismatch)
+            );
+        }
+    }
+}
+
 mod job_report_seq {
     use core::str::FromStr;
 
@@ -995,19 +1101,21 @@ mod format_version {
     use super::*;
 
     #[test]
-    fn accepts_v0_v1_v2_and_rejects_future_versions() {
+    fn accepts_v0_v1_v2_v3_and_rejects_future_versions() {
         assert_eq!(FormatVersion::LEGACY_V0, FormatVersion::legacy_v0());
         assert_eq!(FormatVersion::CURRENT, FormatVersion::current());
         assert_eq!(FormatVersion::try_new(0), Ok(FormatVersion::LEGACY_V0));
         assert_eq!(FormatVersion::try_new(1), Ok(FormatVersion::V1));
-        assert_eq!(FormatVersion::try_new(2), Ok(FormatVersion::CURRENT));
-        assert!(FormatVersion::try_new(3).is_err());
+        assert_eq!(FormatVersion::try_new(2), Ok(FormatVersion::V2));
+        assert_eq!(FormatVersion::try_new(3), Ok(FormatVersion::CURRENT));
+        assert!(FormatVersion::try_new(4).is_err());
         assert!(FormatVersion::try_new(99).is_err());
         assert!(FormatVersion::try_new(u8::MAX).is_err());
         assert_eq!(FormatVersion::from_str("0"), Ok(FormatVersion::LEGACY_V0));
         assert_eq!(FormatVersion::from_str("1"), Ok(FormatVersion::V1));
-        assert_eq!(FormatVersion::from_str("2"), Ok(FormatVersion::CURRENT));
-        assert!(FormatVersion::from_str("3").is_err());
+        assert_eq!(FormatVersion::from_str("2"), Ok(FormatVersion::V2));
+        assert_eq!(FormatVersion::from_str("3"), Ok(FormatVersion::CURRENT));
+        assert!(FormatVersion::from_str("4").is_err());
         assert!(FormatVersion::from_str("abc").is_err());
         let _schema = FormatVersion::schema();
     }
@@ -1025,8 +1133,8 @@ mod format_version {
         use super::*;
 
         #[test]
-        fn returns_two_version() {
-            assert_eq!(FormatVersion::current().as_u8(), 2);
+        fn returns_three_version() {
+            assert_eq!(FormatVersion::current().as_u8(), 3);
         }
     }
 
@@ -1037,7 +1145,8 @@ mod format_version {
         fn returns_underlying_numeric_version() {
             assert_eq!(FormatVersion::LEGACY_V0.as_u8(), 0);
             assert_eq!(FormatVersion::V1.as_u8(), 1);
-            assert_eq!(FormatVersion::CURRENT.as_u8(), 2);
+            assert_eq!(FormatVersion::V2.as_u8(), 2);
+            assert_eq!(FormatVersion::CURRENT.as_u8(), 3);
         }
     }
 
@@ -1048,6 +1157,7 @@ mod format_version {
         fn identifies_v0_exclusively() {
             assert!(FormatVersion::LEGACY_V0.is_legacy());
             assert!(!FormatVersion::V1.is_legacy());
+            assert!(!FormatVersion::V2.is_legacy());
             assert!(!FormatVersion::CURRENT.is_legacy());
         }
     }
@@ -1056,10 +1166,23 @@ mod format_version {
         use super::*;
 
         #[test]
-        fn identifies_v2_exclusively() {
+        fn identifies_v3_exclusively() {
             assert!(!FormatVersion::LEGACY_V0.is_current());
             assert!(!FormatVersion::V1.is_current());
+            assert!(!FormatVersion::V2.is_current());
             assert!(FormatVersion::CURRENT.is_current());
+        }
+    }
+
+    mod requires_line_digest {
+        use super::*;
+
+        #[test]
+        fn requires_line_digest_for_v3_exclusively() {
+            assert!(!FormatVersion::LEGACY_V0.requires_line_digest());
+            assert!(!FormatVersion::V1.requires_line_digest());
+            assert!(!FormatVersion::V2.requires_line_digest());
+            assert!(FormatVersion::CURRENT.requires_line_digest());
         }
     }
 
@@ -1067,7 +1190,7 @@ mod format_version {
         use super::*;
 
         #[test]
-        fn decodes_omitted_v0_v1_v2_and_rejects_future_versions() {
+        fn decodes_omitted_v0_v1_v2_v3_and_rejects_future_versions() {
             for &artifact in PersistedArtifactKind::members() {
                 assert_eq!(
                     FormatVersion::decode_optional(artifact, None),
@@ -1083,9 +1206,13 @@ mod format_version {
                 );
                 assert_eq!(
                     FormatVersion::decode_optional(artifact, Some(2)),
+                    Ok(FormatVersion::V2)
+                );
+                assert_eq!(
+                    FormatVersion::decode_optional(artifact, Some(3)),
                     Ok(FormatVersion::CURRENT)
                 );
-                for future in [3u64, 99, u64::MAX] {
+                for future in [4u64, 99, u64::MAX] {
                     let err = FormatVersion::decode_optional(artifact, Some(future));
                     assert!(err.is_err());
                     if let Err(unsupported) = err {
@@ -1095,7 +1222,7 @@ mod format_version {
                         let rendered = unsupported.to_string();
                         assert!(rendered.contains(&future.to_string()));
                         assert!(rendered.contains(artifact.as_str()));
-                        assert!(rendered.contains("maximum supported: 2"));
+                        assert!(rendered.contains("maximum supported: 3"));
                     }
                 }
             }
@@ -1107,14 +1234,16 @@ mod format_version {
     fn round_trips_json_and_rejects_future_and_non_integer_values() {
         assert_eq!(serde_json::to_string(&FormatVersion::LEGACY_V0).ok().as_deref(), Some("0"));
         assert_eq!(serde_json::to_string(&FormatVersion::V1).ok().as_deref(), Some("1"));
-        assert_eq!(serde_json::to_string(&FormatVersion::CURRENT).ok().as_deref(), Some("2"));
+        assert_eq!(serde_json::to_string(&FormatVersion::V2).ok().as_deref(), Some("2"));
+        assert_eq!(serde_json::to_string(&FormatVersion::CURRENT).ok().as_deref(), Some("3"));
         assert_eq!(serde_json::from_str::<FormatVersion>("0").ok(), Some(FormatVersion::LEGACY_V0));
         assert_eq!(serde_json::from_str::<FormatVersion>("1").ok(), Some(FormatVersion::V1));
-        assert_eq!(serde_json::from_str::<FormatVersion>("2").ok(), Some(FormatVersion::CURRENT));
-        assert!(serde_json::from_str::<FormatVersion>("3").is_err());
+        assert_eq!(serde_json::from_str::<FormatVersion>("2").ok(), Some(FormatVersion::V2));
+        assert_eq!(serde_json::from_str::<FormatVersion>("3").ok(), Some(FormatVersion::CURRENT));
+        assert!(serde_json::from_str::<FormatVersion>("4").is_err());
         assert!(serde_json::from_str::<FormatVersion>("-1").is_err());
         assert!(serde_json::from_str::<FormatVersion>("null").is_err());
-        assert!(serde_json::from_str::<FormatVersion>("\"2\"").is_err());
+        assert!(serde_json::from_str::<FormatVersion>("\"3\"").is_err());
     }
 }
 
@@ -1126,7 +1255,7 @@ mod unsupported_format_version {
 
         #[test]
         fn returns_rejected_artifact_kind() {
-            let err = FormatVersion::decode_optional(PersistedArtifactKind::PlanBindings, Some(3));
+            let err = FormatVersion::decode_optional(PersistedArtifactKind::PlanBindings, Some(4));
             assert_eq!(
                 err.err().map(UnsupportedFormatVersion::artifact),
                 Some(PersistedArtifactKind::PlanBindings)
@@ -1149,7 +1278,7 @@ mod unsupported_format_version {
 
         #[test]
         fn returns_current_supported_version() {
-            let err = FormatVersion::decode_optional(PersistedArtifactKind::ContextLog, Some(3));
+            let err = FormatVersion::decode_optional(PersistedArtifactKind::ContextLog, Some(4));
             assert_eq!(
                 err.err().map(UnsupportedFormatVersion::max_supported),
                 Some(FormatVersion::CURRENT)
@@ -1335,7 +1464,7 @@ closed_set_unit_tests!(store_capacity_resource, StoreCapacityResource, 6);
 closed_set_unit_tests!(invalid_record_reason, InvalidRecordReason, 14);
 closed_set_unit_tests!(store_unsupported_operation, StoreUnsupportedOperation, 3);
 closed_set_unit_tests!(store_causal_refusal_kind, StoreCausalRefusalKind, 5);
-closed_set_unit_tests!(corrupt_log_reason, CorruptLogReason, 11);
+closed_set_unit_tests!(corrupt_log_reason, CorruptLogReason, 13);
 closed_set_unit_tests!(store_path_error, StorePathError, 5);
 closed_set_unit_tests!(store_kind, StoreKind, 2);
 closed_set_unit_tests!(store_identity_target, StoreIdentityTarget, 3);

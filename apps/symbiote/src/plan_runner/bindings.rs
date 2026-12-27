@@ -399,7 +399,7 @@ struct RawPersistedPlanBindings {
 }
 
 /// Newly encoded `plan_bindings.json` payload carrying a fully-typed
-/// [`SessionRunConfig`] flattened into the `FormatVersion` 2 wire object.
+/// [`SessionRunConfig`] flattened into the [`FormatVersion::CURRENT`] wire object.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(super) struct PersistedPlanBindings {
     pub(super) format_version: FormatVersion,

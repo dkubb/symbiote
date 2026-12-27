@@ -129,7 +129,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-runtime",
-        min_verified: 643,
+        min_verified: 670,
         routing_min_verified: None,
     },
     VerusObligationFloor {

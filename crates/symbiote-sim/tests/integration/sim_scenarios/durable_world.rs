@@ -421,19 +421,28 @@ fn probe_caps(seed: u64, obs: &mut DurableWorldReport) -> Result<(), SimError> {
     }
     let line = fs::read_to_string(tmpl_dir.join("event_log.jsonl"))
         .map_err(|e| io_err(StoreIoOp::ReadFile, &e))?;
-    let make = |seq: u64, reason: &str| {
-        line.replacen("\"seq\":1", &format!("\"seq\":{seq}"), 1).replacen(
-            "\"reason\":\"r\"",
-            &format!("\"reason\":\"{reason}\""),
-            1,
-        )
+    let digest_idx = line.find(",\"line_digest\":\"").ok_or(mismatch("rejected_line_digest"))?;
+    let prefix_tmpl = &line[..digest_idx];
+    let make_chained = |count: u64, reason: &str| {
+        let mut tip = "0".repeat(64);
+        (1..=count)
+            .map(move |seq| {
+                let prefix = prefix_tmpl
+                    .replacen("\"seq\":1", &format!("\"seq\":{seq}"), 1)
+                    .replacen("\"reason\":\"r\"", &format!("\"reason\":\"{reason}\""), 1);
+                let chained = format!("{tip}\n{prefix}");
+                let hex = symbiote_kernel::sha256_hex(chained.as_bytes());
+                tip.clone_from(&hex);
+                format!("{prefix},\"line_digest\":\"sha256:{hex}\"}}\n")
+            })
+            .collect::<Vec<_>>()
     };
-    if !make(7, "x").contains("\"seq\":7") {
+    if !make_chained(7, "x").last().is_some_and(|l| l.contains("\"seq\":7")) {
         return Err(mismatch("rejected_line_template"));
     }
 
     let at_cap = base.0.join("at-cap");
-    write_log_lines(&at_cap, (1..=MAX_REJECTED_EVENTS as u64).map(|s| make(s, "r")))?;
+    write_log_lines(&at_cap, make_chained(MAX_REJECTED_EVENTS as u64, "r").into_iter())?;
     let mut store = rt(FileEventLogStore::open(&at_cap))?;
     let over_id =
         EventId::try_new(2, MAX_REJECTED_EVENTS as u64 + 1).map_err(|_| mismatch("event_id"))?;
@@ -447,7 +456,7 @@ fn probe_caps(seed: u64, obs: &mut DurableWorldReport) -> Result<(), SimError> {
     drop(store);
 
     let over_cap = base.0.join("over-cap");
-    write_log_lines(&over_cap, (1..=MAX_REJECTED_EVENTS as u64 + 1).map(|s| make(s, "r")))?;
+    write_log_lines(&over_cap, make_chained(MAX_REJECTED_EVENTS as u64 + 1, "r").into_iter())?;
     if FileEventLogStore::open(&over_cap).is_ok() {
         return Err(mismatch("rejected_count_cap_open_accepted"));
     }
@@ -456,7 +465,7 @@ fn probe_caps(seed: u64, obs: &mut DurableWorldReport) -> Result<(), SimError> {
     let big = "y".repeat(65_536);
     let n = MAX_REJECTED_REASON_TOTAL_BYTES / 65_536 + 1;
     let over_bytes = base.0.join("over-bytes");
-    write_log_lines(&over_bytes, (1..=n as u64).map(|s| make(s, &big)))?;
+    write_log_lines(&over_bytes, make_chained(n as u64, &big).into_iter())?;
     if FileEventLogStore::open(&over_bytes).is_ok() {
         return Err(mismatch("rejected_bytes_cap_open_accepted"));
     }

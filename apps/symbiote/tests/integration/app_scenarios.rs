@@ -3425,7 +3425,7 @@ fn verify_plan_bindings_rejects_future_and_invalid_versions(
 ) -> Option<()> {
     let bindings_path = PathBuf::from(state_dir.as_str()).join("plan_bindings.json");
     for (raw, expected) in [
-        (include_bytes!("../fixtures/plan_bindings_v3_unsupported.json").as_slice(), 3u64),
+        (include_bytes!("../fixtures/plan_bindings_v4_unsupported.json").as_slice(), 4u64),
         (include_bytes!("../fixtures/plan_bindings_v99_unsupported.json").as_slice(), 99u64),
     ] {
         fs::write(&bindings_path, raw).ok()?;
@@ -3495,7 +3495,7 @@ fn verify_plan_bindings_rejects_future_and_invalid_versions(
     let saved_ctx_log = fs::read(&ctx_log_path).ok()?;
     fs::write(
         &ctx_log_path,
-        b"{\"kind\":\"entry\",\"format_version\":3,\"id\":1,\"context\":[\"future\"]}\n",
+        b"{\"kind\":\"entry\",\"format_version\":4,\"id\":1,\"context\":[\"future\"]}\n",
     )
     .ok()?;
     assert!(matches!(
@@ -3503,7 +3503,7 @@ fn verify_plan_bindings_rejects_future_and_invalid_versions(
         Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
             symbiote_runtime::StoreError::UnsupportedFormatVersion(err)
         ))) if err.artifact() == symbiote_runtime::PersistedArtifactKind::ContextLog
-            && err.found() == 3
+            && err.found() == 4
     ));
     fs::write(&ctx_log_path, &saved_ctx_log).ok()?;
     Some(())
@@ -3629,8 +3629,8 @@ fn app_23_plan_bindings_writes_v2_loads_v0_v1_v2_fixtures_and_fails_closed_on_fu
             ),
             Ok(symbiote_runtime::FormatVersion::CURRENT)
         );
-        let parsed_v2: Value = serde_json::from_slice(&persisted_v1).ok()?;
-        assert_eq!(parsed_v2["format_version"], 2);
+        let parsed_v3: Value = serde_json::from_slice(&persisted_v1).ok()?;
+        assert_eq!(parsed_v3["format_version"], 3);
 
         let resume_opts = RunPlanOptions {
             resume: ResumeMode::Resume,
@@ -3875,7 +3875,7 @@ fn app_25_status_reports_missing_or_tampered_producer_descriptors_and_rejects_fu
         ));
 
         // 3. Unsupported future FormatVersion artifact referenced by event_log fails closed.
-        let future_bytes = br#"{"format_version":3,"provider":"agy","instruction_digest":"343e1662793c64bf6f0d3597ba446f18"}"#;
+        let future_bytes = br#"{"format_version":4,"provider":"agy","instruction_digest":"343e1662793c64bf6f0d3597ba446f18"}"#;
         let future_digest = symbiote_kernel::ArtifactDigest::from_bytes(future_bytes).ok()?;
         fs::write(
             state_path.join(symbiote_runtime::ARTIFACTS_DIR_NAME).join(future_digest.as_str()),
@@ -3884,14 +3884,33 @@ fn app_25_status_reports_missing_or_tampered_producer_descriptors_and_rejects_fu
         .ok()?;
         let ev_log_path = state_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
         let original_log = fs::read_to_string(&ev_log_path).ok()?;
-        let rewritten_log = original_log.replace(digest.as_str(), future_digest.as_str());
+        let mut rewritten_log = String::with_capacity(original_log.len());
+        let mut tip = "0".repeat(64);
+        for line in original_log.lines() {
+            let replaced = line.replace(digest.as_str(), future_digest.as_str());
+            if let Some(idx) = replaced.find(",\"line_digest\":\"") {
+                let prefix = &replaced[..idx];
+                let chained = format!("{tip}\n{prefix}");
+                let hex = symbiote_kernel::sha256_hex(chained.as_bytes());
+                rewritten_log.push_str(prefix);
+                rewritten_log.push_str(",\"line_digest\":\"sha256:");
+                rewritten_log.push_str(&hex);
+                rewritten_log.push_str("\"}\n");
+                tip = hex;
+            } else {
+                let chained = format!("{tip}\n{replaced}");
+                tip = symbiote_kernel::sha256_hex(chained.as_bytes());
+                rewritten_log.push_str(&replaced);
+                rewritten_log.push('\n');
+            }
+        }
         fs::write(&ev_log_path, rewritten_log).ok()?;
         let future_err = inspect_session_status(&state_dir);
         assert!(matches!(
             future_err,
             Err(AppError::UnsupportedFormatVersion(err))
                 if err.artifact() == symbiote_runtime::PersistedArtifactKind::ProducerDescriptor
-                    && err.found() == 3
+                    && err.found() == 4
                     && err.max_supported() == symbiote_runtime::FormatVersion::CURRENT
         ));
         let resumed = execute_plan_with_spawner(
@@ -3998,7 +4017,9 @@ fn build_app_26_canonical_status() -> Option<symbiote::SessionStatusSummary> {
         context_status: ContextRecoveryStatus::Verified,
         context_warning: None,
         event_log_tail_health: symbiote::EventLogTailHealth::Clean,
+        event_log_digest_status: symbiote::LogDigestStatus::Verified,
         context_log_tail_health: symbiote::ContextLogTailHealth::Clean,
+        context_log_digest_status: symbiote::LogDigestStatus::Verified,
         provenance_log_tail_health: symbiote::ProvenanceLogTailHealth::Clean,
         accepted_events: symbiote::EventCount::const_new::<6>(),
         rejected_events: symbiote::EventCount::const_new::<0>(),
@@ -7294,6 +7315,110 @@ fn app_43_unstarted_state_dir_without_event_log_reports_not_started_and_fails_cl
             app_43_assert_fresh_refuses_damage(&plan_path, &state_dir, label);
             assert!(!dir_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME).exists());
         }
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+fn downgrade_v3_jsonl_to_v2(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let idx = line.find(",\"line_digest\":\"")?;
+        let prefix = line[..idx].replace("\"format_version\":3", "\"format_version\":2");
+        out.push_str(&prefix);
+        out.push_str("}\n");
+    }
+    Some(out)
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-46`).
+#[test]
+fn app_46_status_reports_legacy_pre_v3_unchecked_digests_and_rejects_v3_tampering() {
+    let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("app46-legacy-digest-status").ok()?;
+        let plan_file = tmp.0.join("single.yaml");
+        let state_path = tmp.0.join("state");
+        fs::write(&plan_file, "tasks:\n- id: T-1\n  title: Check\n  status: pending\n").ok()?;
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let state_dir = StateDirPath::from_str(state_path.to_str()?).ok()?;
+
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(
+            json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 1, "context_delta": ["check-ok"] }
+            })
+            .to_string(),
+        );
+        let opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
+            model: None,
+            capacity: PlanCapacity::Default,
+            filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<16>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<10>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
+            format: OutputFormat::Json,
+        };
+        drop(run_tracked_plan_with_manual_clock(&opts, runner, |_| {}, "app-46 run")?);
+
+        // 1. Fresh V3 session: verified digests, omitted from V1 status output.
+        let v3_status = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(v3_status.disposition, StatusDisposition::Completed);
+        assert_eq!(v3_status.event_log_digest_status, symbiote::LogDigestStatus::Verified);
+        assert_eq!(v3_status.context_log_digest_status, symbiote::LogDigestStatus::Verified);
+        let v3_text = symbiote::format_session_status(&v3_status, OutputFormat::Text);
+        assert!(!v3_text.contains("legacy_unchecked"));
+        let v3_json: Value =
+            serde_json::from_str(&symbiote::format_session_status(&v3_status, OutputFormat::Json))
+                .ok()?;
+        assert!(v3_json.get("event_log_digest_status").is_none());
+        assert!(v3_json.get("context_log_digest_status").is_none());
+
+        // 2. Downgrade logs to legacy V2: still readable, honestly surfaced as legacy_unchecked.
+        let ev_path = state_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+        let ctx_path = state_path.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
+        let v3_ev = fs::read_to_string(&ev_path).ok()?;
+        let v3_ctx = fs::read_to_string(&ctx_path).ok()?;
+        fs::write(&ev_path, downgrade_v3_jsonl_to_v2(&v3_ev)?).ok()?;
+        fs::write(&ctx_path, downgrade_v3_jsonl_to_v2(&v3_ctx)?).ok()?;
+
+        let v2_status = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(v2_status.disposition, StatusDisposition::Completed);
+        assert_eq!(v2_status.event_log_digest_status, symbiote::LogDigestStatus::LegacyUnchecked);
+        assert_eq!(v2_status.context_log_digest_status, symbiote::LogDigestStatus::LegacyUnchecked);
+        let v2_text = symbiote::format_session_status(&v2_status, OutputFormat::Text);
+        assert!(v2_text.contains("event_log_digest_status: legacy_unchecked"));
+        assert!(v2_text.contains("context_log_digest_status: legacy_unchecked"));
+        let v2_json: Value =
+            serde_json::from_str(&symbiote::format_session_status(&v2_status, OutputFormat::Json))
+                .ok()?;
+        assert_eq!(v2_json["event_log_digest_status"], "legacy_unchecked");
+        assert_eq!(v2_json["context_log_digest_status"], "legacy_unchecked");
+
+        // 3. Restore V3 and flip one byte in contexts.jsonl -> status reports Corrupt.
+        fs::write(&ev_path, &v3_ev).ok()?;
+        fs::write(&ctx_path, v3_ctx.replace("check-ok", "check-no")).ok()?;
+        let corrupt_ctx = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(corrupt_ctx.disposition, StatusDisposition::Corrupt);
+        assert_eq!(corrupt_ctx.context_status, ContextRecoveryStatus::Unavailable);
+
+        // 4. Restore contexts.jsonl and flip one byte in event_log.jsonl -> status fails closed.
+        fs::write(&ctx_path, &v3_ctx).ok()?;
+        let mut bad_ev = v3_ev.into_bytes();
+        bad_ev[10] ^= 1;
+        fs::write(&ev_path, bad_ev).ok()?;
+        assert!(inspect_session_status(&state_dir).is_err());
         Some(())
     })();
     assert_eq!(checked, Some(()));

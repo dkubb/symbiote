@@ -28,7 +28,7 @@ use symbiote_petri::GuardTag;
 use symbiote_plan::{CompileMode, CompiledPlan};
 use symbiote_runtime::{
     ClockPort, Coordinator, DeterministicEnv, DrainWaitKind, DrainWaitPort, FileContextLog,
-    FileEventLogStore, RuntimeError, SessionPersistence, StoreError, TempIdPort,
+    FileEventLogStore, LogDigestStatus, RuntimeError, SessionPersistence, StoreError, TempIdPort,
 };
 
 use crate::cli::{
@@ -475,10 +475,11 @@ fn load_readonly_context_log(
             })
         }
         Ok(_file) => {
-            match FileContextLog::<String>::load_readonly_with_health(state_dir.as_str()) {
-                Ok((loaded_contexts, ctx_tail_health)) => LoadedContextLog::Present(
+            match FileContextLog::<String>::load_readonly_with_integrity(state_dir.as_str()) {
+                Ok((loaded_contexts, integrity)) => LoadedContextLog::Present(
                     loaded_contexts,
-                    ContextLogTailHealth::from(ctx_tail_health),
+                    ContextLogTailHealth::from(integrity.tail_health),
+                    integrity.digest_status,
                 ),
                 Err(store_err) => LoadedContextLog::Unreadable(store_err),
             }
@@ -493,11 +494,15 @@ fn is_unstarted_dir_without_event_log(persistence: &SessionPersistence) -> bool 
 
 fn load_readonly_event_log(
     persistence: &SessionPersistence,
-) -> Result<(symbiote_runtime::EventLogSnapshot, EventLogTailHealth), AppError> {
+) -> Result<(symbiote_runtime::EventLogSnapshot, EventLogTailHealth, LogDigestStatus), AppError> {
     match open_readonly_regular_file(&persistence.event_log_path()) {
         Err(OpenReadOnlyRegularError::NotFound) => {
             if is_unstarted_dir_without_event_log(persistence) {
-                Ok((symbiote_runtime::EventLogSnapshot::new(), EventLogTailHealth::Missing))
+                Ok((
+                    symbiote_runtime::EventLogSnapshot::new(),
+                    EventLogTailHealth::Missing,
+                    LogDigestStatus::Verified,
+                ))
             } else {
                 Err(AppError::Runtime(RuntimeError::Store(StoreError::Io {
                     op: symbiote_runtime::StoreIoOp::OpenFile,
@@ -506,8 +511,10 @@ fn load_readonly_event_log(
             }
         }
         _ => persistence
-            .load_readonly_event_log_snapshot_with_health()
-            .map(|(snapshot, health)| (snapshot, EventLogTailHealth::from(health)))
+            .load_readonly_event_log_snapshot_with_integrity()
+            .map(|(snapshot, integrity)| {
+                (snapshot, EventLogTailHealth::from(integrity.tail_health), integrity.digest_status)
+            })
             .map_err(|err| AppError::Runtime(RuntimeError::Store(err))),
     }
 }
@@ -524,9 +531,16 @@ pub(crate) fn validate_session_state_readonly(
     state_dir: &StateDirPath,
     persistence: SessionPersistence,
 ) -> Result<ValidatedResumeState, AppError> {
-    let (snapshot, event_log_tail_health) = load_readonly_event_log(&persistence)?;
+    let (snapshot, event_log_tail_health, event_log_digest_status) =
+        load_readonly_event_log(&persistence)?;
     let loaded_contexts = load_readonly_context_log(state_dir, &persistence);
-    build_validated_resume_state(persistence, snapshot, event_log_tail_health, loaded_contexts)
+    build_validated_resume_state(
+        persistence,
+        snapshot,
+        event_log_tail_health,
+        event_log_digest_status,
+        loaded_contexts,
+    )
 }
 
 #[cfg(test)]
