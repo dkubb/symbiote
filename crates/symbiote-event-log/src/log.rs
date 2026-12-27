@@ -309,10 +309,7 @@ verin::verus! {
         ensures
             spec_is_next_depth(out, cause_depths@),
     {
-        match compute_next_depth(cause_depths) {
-            Some(depth) => depth,
-            None => CausalDepth::const_new::<65_535>(),
-        }
+        compute_next_depth(cause_depths).unwrap_or(CausalDepth::const_new::<65_535>())
     }
 
     /// Specification predicate: `entries` is strictly ascending by producer identifier.
