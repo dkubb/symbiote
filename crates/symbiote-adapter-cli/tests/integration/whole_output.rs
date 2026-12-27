@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use symbiote_adapter_cli::{
     ChildEnvPolicy, ChildOutputSender, ChildOutputStream, ChildStdinStream, CommandArgs,
     CommandSpec, CommandStdin, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus,
-    ManagedChildPort, ProcessControlPort, ProcessError, ProcessExit, ProcessSpawner as _,
-    ProcessStopStatus, ProgramName, SpawnedProcess as _, StdProcessRunner, StdSpawnedProcess,
+    ManagedChildPort, ProcessControlPort, ProcessError, ProcessExit, ProcessRunner as _,
+    ProcessSpawner as _, ProcessStopStatus, ProgramName, SpawnedProcess as _, StdProcessRunner,
+    StdSpawnedProcess,
 };
 use symbiote_runtime::ManualClock;
 
@@ -102,7 +103,10 @@ fn whole_output_counts_though_a_descendant_holds_the_pipe() {
 const PART: &str = "Delete nothing";
 
 /// A leader that has written everything and exited with 0.
-struct Exited;
+struct Exited {
+    /// How often a look at its group still finds a descendant.
+    looks_until_gone: usize,
+}
 
 impl ManagedChildPort for Exited {
     fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
@@ -122,12 +126,17 @@ impl ManagedChildPort for Exited {
     }
 
     fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
-        Ok(GroupProbeStatus::NoLiveMembers)
+        if self.looks_until_gone == 0 {
+            return Ok(GroupProbeStatus::NoLiveMembers);
+        }
+        self.looks_until_gone -= 1;
+        Ok(GroupProbeStatus::LiveMembersRemain)
     }
 }
 
 /// Gives each stream to the one child that it starts.
 struct Streams {
+    looks_until_gone: usize,
     stdout: Option<ChildOutputStream>,
     stderr: Option<ChildOutputStream>,
 }
@@ -136,7 +145,7 @@ impl ProcessControlPort for Streams {
     type Child = Exited;
 
     fn spawn_child(&mut self, _: &CommandSpec, _: &ChildEnvPolicy) -> io::Result<Exited> {
-        Ok(Exited)
+        Ok(Exited { looks_until_gone: self.looks_until_gone })
     }
 
     fn start_stdin(
@@ -173,9 +182,9 @@ fn end_with_starved(
     assert!(reader.send_bytes(PART.as_bytes().to_vec()));
     let other = ChildOutputStream::ready(b"other".to_vec());
     let streams = if stream == "stdout" {
-        Streams { stdout: Some(starved), stderr: Some(other) }
+        Streams { looks_until_gone: 0, stdout: Some(starved), stderr: Some(other) }
     } else {
-        Streams { stdout: Some(other), stderr: Some(starved) }
+        Streams { looks_until_gone: 0, stdout: Some(other), stderr: Some(starved) }
     };
     let clock = Arc::new(ManualClock::new());
     let mut runner = StdProcessRunner::with_clock_and_control(Arc::clone(&clock), streams);
@@ -229,7 +238,7 @@ type Run = StdSpawnedProcess<Arc<ManualClock>, Exited>;
 
 /// A run whose stdout comes from `stdout`, after the exit of its leader was seen.
 fn exited_with(stdout: ChildOutputStream) -> Option<(Run, Arc<ManualClock>)> {
-    let streams = Streams { stdout: Some(stdout), stderr: None };
+    let streams = Streams { looks_until_gone: 0, stdout: Some(stdout), stderr: None };
     let clock = Arc::new(ManualClock::new());
     let mut runner = StdProcessRunner::with_clock_and_control(Arc::clone(&clock), streams);
     let mut handle = runner.spawn(&spec("cli", Vec::new())?).ok()?;
@@ -359,7 +368,7 @@ fn reader_that_ends_without_the_mark_ends_the_wait() {
 fn output_of_a_descendant_after_the_mark_counts_until_the_time_is_over() {
     let checked = (|| -> Option<()> {
         let (sender, stdout) = ChildOutputStream::paired();
-        let streams = Streams { stdout: Some(stdout), stderr: None };
+        let streams = Streams { looks_until_gone: 0, stdout: Some(stdout), stderr: None };
         let clock = Arc::new(ManualClock::new());
         let mut runner = StdProcessRunner::with_clock_and_control(Arc::clone(&clock), streams);
         let mut handle = runner.spawn(&spec("cli", Vec::new())?).ok()?;
@@ -378,4 +387,36 @@ fn output_of_a_descendant_after_the_mark_counts_until_the_time_is_over() {
         Some(())
     })();
     assert_eq!(checked, Some(()));
+}
+
+/// More looks than one attempt to end the group makes, and less than all attempts of a run make.
+const LOOKS_OF_A_BUSY_MACHINE: usize = 60;
+
+/// A leader that has ended with its whole answer, and whose killed descendant takes long to go.
+fn slow_to_go() -> Streams {
+    let stdout = ChildOutputStream::ready(WHOLE.as_bytes().to_vec());
+    Streams { looks_until_gone: LOOKS_OF_A_BUSY_MACHINE, stdout: Some(stdout), stderr: None }
+}
+
+/// Known flaw: `T-BUG-SLOW-DESCENDANT-LOSES-ANSWER`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "live process group members remained")]
+fn answer_of_a_run_counts_though_its_descendant_is_slow_to_go() {
+    let clock = Arc::new(ManualClock::new());
+    let mut runner = StdProcessRunner::with_clock_and_control(clock, slow_to_go());
+    let ran = runner.run(&spec("cli", Vec::new()).expect("a spec"));
+    assert_eq!(ran.map(|output| output.stdout), Ok(WHOLE.to_owned()));
+}
+
+/// Known flaw: `T-BUG-SLOW-DESCENDANT-LOSES-ANSWER`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "live process group members remained")]
+fn answer_of_a_polled_run_counts_though_its_descendant_is_slow_to_go() {
+    let clock = Arc::new(ManualClock::new());
+    let mut runner = StdProcessRunner::with_clock_and_control(clock, slow_to_go());
+    let mut handle = runner.spawn(&spec("cli", Vec::new()).expect("a spec")).expect("a run");
+    let polled = (0..LOOKS_OF_A_BUSY_MACHINE)
+        .map(|_| stdout_of(handle.try_wait()))
+        .find(|polled| *polled != Ok(None));
+    assert_eq!(polled, Some(Ok(Some(WHOLE.to_owned()))));
 }
