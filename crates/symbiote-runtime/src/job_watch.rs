@@ -296,7 +296,7 @@ impl JobWatches {
             }
             !watch.is_nothing()
         });
-        self.0.iter().filter(|(_, watch)| watch.checked).find_map(|(&job, watch)| {
+        self.0.iter().find_map(|(&job, watch)| {
             let lost = phase(job).and_then(|phase| watch.lost(phase, owned(job)));
             lost.map(|lost| (job, lost))
         })

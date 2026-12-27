@@ -250,37 +250,6 @@ verin::verus! {
             Self { items: Vec::new(), total_bytes: 0 }
         }
 
-        /// Verified internal constructor enforcing both [`MAX_CONTEXT_ITEMS`]
-        /// and [`MAX_CONTEXT_TOTAL_BYTES`] for pre-accumulated `total_bytes`.
-        #[inline]
-        pub(crate) fn from_verified_parts(
-            items: Vec<Item>,
-            total_bytes: usize,
-        ) -> (out: Result<Self, ContextError>)
-            ensures
-                out matches Ok(ctx) ==> (
-                    ctx@ == items@
-                    && items@.len() <= MAX_CONTEXT_ITEMS
-                    && ctx.spec_total_bytes() == total_bytes as nat
-                    && total_bytes <= MAX_CONTEXT_TOTAL_BYTES
-                ),
-                out matches Err(ContextError::LimitExceeded) ==> items@.len() > MAX_CONTEXT_ITEMS,
-                out matches Err(ContextError::ByteLimitExceeded) ==> (
-                    items@.len() <= MAX_CONTEXT_ITEMS && total_bytes > MAX_CONTEXT_TOTAL_BYTES
-                ),
-                out matches Err(err) ==> (
-                    err == ContextError::LimitExceeded || err == ContextError::ByteLimitExceeded
-                ),
-        {
-            if items.len() > MAX_CONTEXT_ITEMS {
-                return Err(ContextError::LimitExceeded);
-            }
-            if total_bytes > MAX_CONTEXT_TOTAL_BYTES {
-                return Err(ContextError::ByteLimitExceeded);
-            }
-            Ok(Self { items, total_bytes })
-        }
-
         /// Verified internal constructor for a single item whose byte size is
         /// already proven `<= MAX_CONTEXT_TOTAL_BYTES`.
         #[inline]

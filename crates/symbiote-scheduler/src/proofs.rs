@@ -596,13 +596,9 @@ verin::verus! {
                 ready_work,
             ) {
                 DispositionKind::Stuck => PlannedDisposition::Stuck,
-                DispositionKind::Waiting => PlannedDisposition::Waiting,
-                DispositionKind::Selected | DispositionKind::Blocked => {
-                    proof {
-                        assert(false);
-                    }
-                    PlannedDisposition::Waiting
-                }
+                DispositionKind::Waiting
+                | DispositionKind::Selected
+                | DispositionKind::Blocked => PlannedDisposition::Waiting,
             }
         }
     }

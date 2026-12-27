@@ -370,14 +370,14 @@ verin::verus! {
             join: usize,
         ) -> bool {
             if fork == 0 && join == 0 {
-                transitions >= 1
-                    && places >= transitions + 1
+                places > transitions
                     && (places as int)
-                        <= 2 + (transitions as int) * ((transitions - 1) as int) / 2
+                        <= 2
+                            + (transitions as int)
+                                * (if transitions > 0 { (transitions - 1) as int } else { 0int })
+                                / 2
             } else {
-                fork <= 1
-                    && join <= 1
-                    && transitions >= 4
+                transitions >= 4
                     && places >= transitions + 2
                     && (places as int) <= if fork == 1 && join == 1 {
                         let tasks = (transitions - 2) as int;
@@ -410,24 +410,29 @@ verin::verus! {
             let join = *join;
 
             if fork == 0 && join == 0 {
-                if transitions < 1 || places <= transitions {
+                if places <= transitions {
                     return false;
                 }
                 let t = transitions as u128;
+                let t_prev = t.saturating_sub(1);
                 proof {
-                    assert((t as int) * ((t - 1) as int) <= u128::MAX as int)
+                    assert((t as int) * (t_prev as int) <= u128::MAX as int)
                         by (nonlinear_arith)
                         requires
-                            1 <= t as int,
-                            t as int <= u64::MAX as int;
-                    assert(2 + (t as int) * ((t - 1) as int) / 2 <= u128::MAX as int)
+                            0 <= t as int,
+                            t as int <= u64::MAX as int,
+                            t_prev as int
+                                == (if transitions > 0 { (transitions - 1) as int } else { 0int });
+                    assert(2 + (t as int) * (t_prev as int) / 2 <= u128::MAX as int)
                         by (nonlinear_arith)
                         requires
-                            1 <= t as int,
-                            t as int <= u64::MAX as int;
+                            0 <= t as int,
+                            t as int <= u64::MAX as int,
+                            t_prev as int
+                                == (if transitions > 0 { (transitions - 1) as int } else { 0int });
                 }
-                (places as u128) <= 2u128 + t * (t - 1) / 2
-            } else if fork <= 1 && join <= 1 && transitions >= 4 && places >= 2 && places - 2 >= transitions {
+                (places as u128) <= 2u128 + t * t_prev / 2
+            } else if transitions >= 4 && (places as u128) >= (transitions as u128) + 2u128 {
                 let tasks = if fork == 1 && join == 1 {
                     (transitions - 2) as u128
                 } else {
