@@ -398,9 +398,7 @@ fn slow_to_go() -> Streams {
     Streams { looks_until_gone: LOOKS_OF_A_BUSY_MACHINE, stdout: Some(stdout), stderr: None }
 }
 
-/// Known flaw: `T-BUG-SLOW-DESCENDANT-LOSES-ANSWER`. Remove `should_panic` with the fix.
 #[test]
-#[should_panic(expected = "live process group members remained")]
 fn answer_of_a_run_counts_though_its_descendant_is_slow_to_go() {
     let clock = Arc::new(ManualClock::new());
     let mut runner = StdProcessRunner::with_clock_and_control(clock, slow_to_go());
@@ -408,9 +406,7 @@ fn answer_of_a_run_counts_though_its_descendant_is_slow_to_go() {
     assert_eq!(ran.map(|output| output.stdout), Ok(WHOLE.to_owned()));
 }
 
-/// Known flaw: `T-BUG-SLOW-DESCENDANT-LOSES-ANSWER`. Remove `should_panic` with the fix.
 #[test]
-#[should_panic(expected = "live process group members remained")]
 fn answer_of_a_polled_run_counts_though_its_descendant_is_slow_to_go() {
     let clock = Arc::new(ManualClock::new());
     let mut runner = StdProcessRunner::with_clock_and_control(clock, slow_to_go());

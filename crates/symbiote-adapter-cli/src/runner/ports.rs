@@ -470,6 +470,19 @@ pub trait SpawnedProcess: Send {
     fn observed_output_bytes(&self) -> u64 {
         0
     }
+
+    /// Return `true` when the direct child leader has already exited and polling
+    /// is only waiting for post-exit output draining or killed process-group
+    /// termination confirmation.
+    ///
+    /// Defaults fail-closed to `false` so handles that do not track leader exit
+    /// remain subject to liveness inactivity timeouts. When `true`, workers skip
+    /// liveness inactivity checks (because an exited leader writes nothing more)
+    /// while still enforcing the absolute wall-clock deadline.
+    #[must_use]
+    fn is_awaiting_post_exit_confirmation(&self) -> bool {
+        false
+    }
 }
 
 /// Owned dynamic [`SpawnedProcess`] wrapper with a concrete nominal type for
@@ -521,6 +534,10 @@ impl SpawnedProcess for BoxedSpawnedProcess {
 
     fn observed_output_bytes(&self) -> u64 {
         self.0.observed_output_bytes()
+    }
+
+    fn is_awaiting_post_exit_confirmation(&self) -> bool {
+        self.0.is_awaiting_post_exit_confirmation()
     }
 }
 
@@ -1002,3 +1019,11 @@ pub trait ProcessControlPort {
     /// callers clean up `child` via the bounded init-abort path.
     fn start_stderr(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>>;
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/runner_ports.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/runner_ports.rs"]
+mod proptests;

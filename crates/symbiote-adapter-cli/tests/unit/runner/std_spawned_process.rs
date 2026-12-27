@@ -220,4 +220,164 @@ mod spawned_process {
             assert_eq!(checked, Some(()));
         }
     }
+
+    mod is_awaiting_post_exit_confirmation {
+        use std::io;
+
+        use symbiote_runtime::ManualClock;
+
+        use super::*;
+        use crate::{
+            ChildOutputStream, ChildStdinStream, GroupKillOutcome, GroupProbeStatus,
+            LeaderPollStatus, ManagedChildPort, ProcessControlPort,
+        };
+
+        struct LifecycleProbeChild {
+            exited: bool,
+            live_members_remaining: usize,
+        }
+
+        impl ManagedChildPort for LifecycleProbeChild {
+            fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+                if self.exited {
+                    Ok(LeaderPollStatus::ExitedUnreaped)
+                } else {
+                    Ok(LeaderPollStatus::Running)
+                }
+            }
+
+            fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+                Ok(Some(ProcessExit::SUCCESS))
+            }
+
+            fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+                Ok(GroupKillOutcome::Signaled)
+            }
+
+            fn kill_direct_child(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+                if self.live_members_remaining == 0 {
+                    return Ok(GroupProbeStatus::NoLiveMembers);
+                }
+                self.live_members_remaining -= 1;
+                Ok(GroupProbeStatus::LiveMembersRemain)
+            }
+
+            fn adopt_orphan_on_drop(&self) -> bool {
+                false
+            }
+        }
+
+        struct LifecycleProbeControl {
+            exited: bool,
+            live_members_remaining: usize,
+            stdout: Option<ChildOutputStream>,
+        }
+
+        impl ProcessControlPort for LifecycleProbeControl {
+            type Child = LifecycleProbeChild;
+
+            fn spawn_child(
+                &mut self,
+                _spec: &CommandSpec,
+                _env_policy: &ChildEnvPolicy,
+            ) -> io::Result<Self::Child> {
+                Ok(LifecycleProbeChild {
+                    exited: self.exited,
+                    live_members_remaining: self.live_members_remaining,
+                })
+            }
+
+            fn start_stdin(
+                &mut self,
+                _child: &mut Self::Child,
+                _stdin: &CommandStdin,
+            ) -> io::Result<Option<ChildStdinStream>> {
+                Ok(None)
+            }
+
+            fn start_stdout(
+                &mut self,
+                _child: &mut Self::Child,
+            ) -> io::Result<Option<ChildOutputStream>> {
+                Ok(self.stdout.take())
+            }
+
+            fn start_stderr(
+                &mut self,
+                _child: &mut Self::Child,
+            ) -> io::Result<Option<ChildOutputStream>> {
+                Ok(None)
+            }
+        }
+
+        #[test]
+        fn reflects_running_confirming_draining_and_confirmed_lifecycle_states() {
+            let checked = sample_spec("cli", &[], "").map(|spec| {
+                // 1. Running leader -> false.
+                let mut running_runner = StdProcessRunner::with_clock_and_control(
+                    Arc::new(ManualClock::new()),
+                    LifecycleProbeControl {
+                        exited: false,
+                        live_members_remaining: 0,
+                        stdout: None,
+                    },
+                );
+                let running_spawn = running_runner.spawn(&spec);
+                assert!(running_spawn.is_ok());
+                if let Ok(mut running) = running_spawn {
+                    assert!(!running.is_awaiting_post_exit_confirmation());
+                    assert_eq!(running.try_wait(), Ok(None));
+                    assert!(!running.is_awaiting_post_exit_confirmation());
+                }
+
+                // 2. Exited leader waiting on slow-exiting descendants -> true until Confirmed -> false.
+                let mut slow_runner = StdProcessRunner::with_clock_and_control(
+                    Arc::new(ManualClock::new()),
+                    LifecycleProbeControl {
+                        exited: true,
+                        live_members_remaining: 60,
+                        stdout: Some(ChildOutputStream::ready(b"ok".to_vec())),
+                    },
+                );
+                let slow_spawn = slow_runner.spawn(&spec);
+                assert!(slow_spawn.is_ok());
+                if let Ok(mut slow) = slow_spawn {
+                    assert!(!slow.is_awaiting_post_exit_confirmation());
+                    assert_eq!(slow.try_wait(), Ok(None));
+                    assert!(slow.is_awaiting_post_exit_confirmation());
+                    let done = slow.try_wait();
+                    assert_eq!(
+                        done.as_ref().ok().and_then(|o| o.as_ref()).map(|o| o.stdout.as_str()),
+                        Some("ok")
+                    );
+                    assert!(!slow.is_awaiting_post_exit_confirmation());
+                }
+
+                // 3. Draining after kill on naturally exited leader -> true until drain finishes -> false.
+                let (sender, stdout) = ChildOutputStream::paired();
+                let mut drain_runner = StdProcessRunner::with_clock_and_control(
+                    Arc::new(ManualClock::new()),
+                    LifecycleProbeControl {
+                        exited: true,
+                        live_members_remaining: 0,
+                        stdout: Some(stdout),
+                    },
+                );
+                let drain_spawn = drain_runner.spawn(&spec);
+                assert!(drain_spawn.is_ok());
+                if let Ok(mut draining) = drain_spawn {
+                    assert!(draining.kill().is_err());
+                    assert!(draining.is_awaiting_post_exit_confirmation());
+                    sender.finish();
+                    assert_eq!(draining.kill(), Ok(()));
+                    assert!(!draining.is_awaiting_post_exit_confirmation());
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
 }

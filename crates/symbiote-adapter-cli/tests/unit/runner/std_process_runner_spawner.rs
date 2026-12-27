@@ -1,4 +1,7 @@
-use crate::runner::ManagedLifecycle;
+use crate::runner::{
+    BOUNDED_REAP_ATTEMPTS, MAX_POST_EXIT_GROUP_REAP_RETRIES, ManagedLifecycle,
+    PostExitGroupReapState,
+};
 
 use super::*;
 
@@ -2721,6 +2724,7 @@ fn reaped_leader_state_completes_and_confirms_without_extra_reap() {
             reap_state: ChildReapState::FullyReaped(ProcessExit::SUCCESS),
             leader_end: crate::runner::lifecycle::LeaderEnd::Unknown,
             kill_refused: false,
+            post_exit_group_reap: PostExitGroupReapState::Idle,
         }),
         streams: StreamSlots::empty(),
         clock: ManualClock::new(),
@@ -2740,6 +2744,7 @@ fn reaped_leader_state_completes_and_confirms_without_extra_reap() {
             reap_state: ChildReapState::FullyReaped(ProcessExit::SUCCESS),
             leader_end: crate::runner::lifecycle::LeaderEnd::Unknown,
             kill_refused: false,
+            post_exit_group_reap: PostExitGroupReapState::Idle,
         }),
         streams: StreamSlots::empty(),
         clock: ManualClock::new(),
@@ -2793,6 +2798,7 @@ const fn after_group_kill(
         leader_end: crate::runner::lifecycle::LeaderEnd::Unknown,
         exited_at: None,
         kill_refused: false,
+        post_exit_group_reap: PostExitGroupReapState::Idle,
     }
 }
 
@@ -2818,7 +2824,7 @@ fn leader_poll_reaped_requires_explicit_group_termination_confirmation() {
     use std::io;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-    use super::super::super::{ActiveChild, ChildReapState, OutputStreamSlot, StreamSlots};
+    use super::super::super::{ActiveChild, OutputStreamSlot, StreamSlots};
 
     // 1. poll_stop_status must NOT confirm LeaderPollStatus::Reaped while live members remain,
     //    or under RestrictedVisibility without prior group kill, or on probe error.
@@ -2893,28 +2899,77 @@ fn leader_poll_reaped_requires_explicit_group_termination_confirmation() {
         Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "done", "")))
     );
     assert_eq!(kills_3.load(AtomicOrdering::Acquire), 1);
+}
 
-    // 4. Live members across entire reap window fail try_wait instead of claiming confirmed.
-    let kills_4 = Arc::new(AtomicUsize::new(0));
-    let mut managed_4 = make_reaped_managed(
+#[test]
+fn leader_poll_reaped_confirms_slow_descendants_within_bound_and_fails_on_exhaustion() {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    use super::super::super::{ActiveChild, ChildReapState, OutputStreamSlot, StreamSlots};
+
+    // Slow-exiting group members confirm on a later poll while preserving output.
+    let kills_4_slow = Arc::new(AtomicUsize::new(0));
+    let mut slow_probes: VecDeque<io::Result<GroupProbeStatus>> =
+        (0..BOUNDED_REAP_ATTEMPTS + 5).map(|_| Ok(GroupProbeStatus::LiveMembersRemain)).collect();
+    slow_probes.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+    let mut managed_4_slow = make_reaped_managed(
+        after_group_kill(GroupCheckedReapedChild {
+            polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
+            probes: slow_probes,
+            absent: VecDeque::new(),
+            group_kills: Arc::clone(&kills_4_slow),
+        }),
+        StreamSlots {
+            stdin: None,
+            stdout: Some(OutputStreamSlot::ready_ok(b"preserved-answer".to_vec())),
+            stderr: Some(OutputStreamSlot::ready_ok(Vec::new())),
+        },
+    );
+    assert_eq!(managed_4_slow.try_wait(), Ok(None));
+    assert!(managed_4_slow.is_active());
+    assert!(managed_4_slow.is_awaiting_post_exit_confirmation());
+    assert_eq!(kills_4_slow.load(AtomicOrdering::Acquire), 1);
+    assert_eq!(
+        managed_4_slow.try_wait(),
+        Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "preserved-answer", "")))
+    );
+    assert_eq!(kills_4_slow.load(AtomicOrdering::Acquire), 2);
+    assert!(!managed_4_slow.is_active());
+
+    // Live members across all bounded post-exit confirmation attempts fail
+    // try_wait with UnconfirmedTermination instead of releasing output.
+    let kills_5 = Arc::new(AtomicUsize::new(0));
+    let mut managed_5 = make_reaped_managed(
         after_group_kill(GroupCheckedReapedChild {
             polls: VecDeque::from([Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))]),
             probes: VecDeque::new(),
             absent: VecDeque::new(),
-            group_kills: Arc::clone(&kills_4),
+            group_kills: Arc::clone(&kills_5),
         }),
         StreamSlots {
             stdin: None,
-            stdout: Some(OutputStreamSlot::ready_ok(Vec::new())),
+            stdout: Some(OutputStreamSlot::ready_ok(b"never-released".to_vec())),
             stderr: Some(OutputStreamSlot::ready_ok(Vec::new())),
         },
     );
-    assert!(matches!(managed_4.try_wait(), Err(ProcessError::IoFailed(_))));
-    assert_eq!(kills_4.load(AtomicOrdering::Acquire), 1);
+    for _ in 0..usize::from(MAX_POST_EXIT_GROUP_REAP_RETRIES) {
+        assert_eq!(managed_5.try_wait(), Ok(None));
+        assert!(managed_5.is_active());
+        assert!(managed_5.is_awaiting_post_exit_confirmation());
+    }
+    assert!(matches!(managed_5.try_wait(), Err(ProcessError::UnconfirmedTermination(_))));
+    assert!(matches!(managed_5.try_wait(), Err(ProcessError::UnconfirmedTermination(_))));
+    assert_eq!(
+        kills_5.load(AtomicOrdering::Acquire),
+        usize::from(MAX_POST_EXIT_GROUP_REAP_RETRIES) + 2
+    );
     assert!(matches!(
-        managed_4.lifecycle,
+        managed_5.lifecycle,
         ManagedLifecycle::Active(ActiveChild {
             reap_state: ChildReapState::LeaderReapedAfterGroupKill(ProcessExit::SUCCESS),
+            post_exit_group_reap: PostExitGroupReapState::Exhausted,
             ..
         })
     ));
@@ -4176,6 +4231,23 @@ fn covers_managed_reaped_leader_try_wait_and_kill_matrix() {
     );
     assert_eq!(m_full_kill.poll_stop_status(), ProcessStopStatus::Inconclusive);
     assert_eq!(m_full_kill.kill(), Ok(()));
+
+    // 4. Post-exit group stop confirmation returning Ok(None) across polls then confirming.
+    let mut st_post_exit = MatrixChildState::new(Arc::clone(&clock));
+    st_post_exit.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+    for _ in 0..BOUNDED_REAP_ATTEMPTS {
+        st_post_exit.group_probes.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+    }
+    st_post_exit.group_probes.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+    let mut m_post_exit = make_managed(
+        MatrixManagedChild(Arc::new(Mutex::new(st_post_exit))),
+        StreamSlots::empty(),
+        Arc::clone(&clock),
+        50_000,
+    );
+    assert_eq!(m_post_exit.try_wait(), Ok(None));
+    assert!(m_post_exit.is_awaiting_post_exit_confirmation());
+    assert!(matches!(m_post_exit.try_wait(), Ok(Some(_))));
 }
 
 #[test]
@@ -4278,4 +4350,239 @@ fn covers_confirm_managed_abort_and_drive_managed_to_completion_matrix() {
         drive_managed_to_completion(&mut m_cancel_err, Some(&AtomicBool::new(true))),
         Err(ProcessError::UnconfirmedTermination(_))
     ));
+}
+
+#[test]
+fn post_exit_reap_separates_leader_not_reaped_failed_kill_exhaustion_and_stream_overflow() {
+    use std::io;
+    use std::sync::atomic::AtomicUsize;
+
+    use symbiote_runtime::ManualClock;
+
+    use super::super::super::{
+        ActiveChild, LeaderPollStatus, ManagedProcess, OutputStreamSlot,
+        POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots,
+    };
+
+    // 1. Group confirmed empty, but leader never reaps -> immediate LeaderNotReaped IoFailed.
+    let mut managed_unreaped_leader = ManagedProcess {
+        lifecycle: ManagedLifecycle::Active(ActiveChild::running(FakeManagedChild::new(
+            vec![Ok(LeaderPollStatus::ExitedUnreaped)],
+            vec![],
+            vec![Ok(())],
+            Arc::new(AtomicUsize::new(0)),
+        ))),
+        streams: StreamSlots {
+            stdin: None,
+            stdout: Some(OutputStreamSlot::ready_ok(b"answer".to_vec())),
+            stderr: None,
+        },
+        clock: ManualClock::new(),
+        deadline: MonotonicInstant::from_millis(60_000),
+        timeout: CliTimeoutSecs::DEFAULT,
+        post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+        leader_probe_interval_ms: 0,
+        last_leader_probe: None,
+    };
+    assert!(matches!(
+        managed_unreaped_leader.try_wait(),
+        Err(ProcessError::IoFailed(ref detail)) if detail.contains("bounded reap window")
+    ));
+
+    // 2. Refused group kill after natural leader exit -> immediate IoFailed, not Confirming.
+    let mut managed_refused = ManagedProcess {
+        lifecycle: ManagedLifecycle::Active(ActiveChild::running(FakeManagedChild::new(
+            vec![Ok(LeaderPollStatus::ExitedUnreaped)],
+            vec![Ok(Some(ProcessExit::SUCCESS))],
+            vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused"))],
+            Arc::new(AtomicUsize::new(0)),
+        ))),
+        streams: StreamSlots {
+            stdin: None,
+            stdout: Some(OutputStreamSlot::ready_ok(b"answer".to_vec())),
+            stderr: None,
+        },
+        clock: ManualClock::new(),
+        deadline: MonotonicInstant::from_millis(60_000),
+        timeout: CliTimeoutSecs::DEFAULT,
+        post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+        leader_probe_interval_ms: 0,
+        last_leader_probe: None,
+    };
+    assert!(matches!(
+        managed_refused.try_wait(),
+        Err(ProcessError::IoFailed(ref detail)) if detail.contains("refused")
+    ));
+    assert!(
+        managed_refused
+            .lifecycle
+            .as_active()
+            .is_some_and(|a| !a.post_exit_group_reap.is_confirming())
+    );
+}
+
+#[test]
+fn sync_drive_handles_post_exit_exhaustion_and_stream_overflow_cleanly() {
+    use std::io;
+    use std::sync::atomic::AtomicUsize;
+
+    use symbiote_runtime::ManualClock;
+
+    use super::super::super::{
+        ActiveChild, LeaderPollStatus, ManagedProcess, OutputStreamSlot,
+        POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots, drive_managed_to_completion_uncancellable,
+    };
+
+    // Synchronous drive_managed_to_completion_uncancellable returns UnconfirmedTermination
+    // when bounded post-exit confirmation exhausts before deadline, keeping handle active.
+    let mut managed_exhausted = ManagedProcess {
+        lifecycle: ManagedLifecycle::Active(ActiveChild::running(
+            FakeManagedChild::new(
+                vec![Ok(LeaderPollStatus::ExitedUnreaped)],
+                vec![Ok(Some(ProcessExit::SUCCESS))],
+                vec![],
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .with_group_checks(
+                (0..BOUNDED_REAP_ATTEMPTS * 20)
+                    .map(|_| Ok(GroupProbeStatus::LiveMembersRemain))
+                    .collect(),
+            ),
+        )),
+        streams: StreamSlots {
+            stdin: None,
+            stdout: Some(OutputStreamSlot::ready_ok(b"never-released".to_vec())),
+            stderr: None,
+        },
+        clock: ManualClock::new(),
+        deadline: MonotonicInstant::from_millis(600_000),
+        timeout: CliTimeoutSecs::DEFAULT,
+        post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+        leader_probe_interval_ms: 0,
+        last_leader_probe: None,
+    };
+    assert!(matches!(
+        drive_managed_to_completion_uncancellable(&mut managed_exhausted),
+        Err(ProcessError::UnconfirmedTermination(_))
+    ));
+    assert!(managed_exhausted.is_active());
+    assert!(!managed_exhausted.is_awaiting_post_exit_confirmation());
+
+    // 4. Stream output limit error with slow descendant on first abort returns exact byte-limit
+    //    error (never bogus "cleanup failed") once follow-up cleanup ends the group.
+    let mut overflow_checks: Vec<io::Result<GroupProbeStatus>> =
+        (0..BOUNDED_REAP_ATTEMPTS + 5).map(|_| Ok(GroupProbeStatus::LiveMembersRemain)).collect();
+    overflow_checks.push(Ok(GroupProbeStatus::NoLiveMembers));
+    let mut managed_overflow = ManagedProcess {
+        lifecycle: ManagedLifecycle::Active(ActiveChild::running(
+            FakeManagedChild::new(
+                vec![Ok(LeaderPollStatus::Running)],
+                vec![Ok(Some(ProcessExit::Signaled))],
+                vec![Ok(()), Ok(())],
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .with_group_checks(overflow_checks),
+        )),
+        streams: StreamSlots {
+            stdin: None,
+            stdout: Some(OutputStreamSlot::ready_err(
+                "process output stream exceeded 4194304 byte limit".to_owned(),
+            )),
+            stderr: None,
+        },
+        clock: ManualClock::new(),
+        deadline: MonotonicInstant::from_millis(60_000),
+        timeout: CliTimeoutSecs::DEFAULT,
+        post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+        leader_probe_interval_ms: 0,
+        last_leader_probe: None,
+    };
+    assert_eq!(
+        drive_managed_to_completion_uncancellable(&mut managed_overflow),
+        Err(ProcessError::IoFailed("process output stream exceeded 4194304 byte limit".to_owned()))
+    );
+    assert!(!managed_overflow.is_active());
+}
+
+#[test]
+fn post_exit_exhaustion_discards_output_and_attempt_49_group_stop_grants_reap_window() {
+    use std::io;
+    use std::sync::atomic::AtomicUsize;
+
+    use symbiote_runtime::ManualClock;
+
+    use super::super::super::{
+        ActiveChild, LeaderPollStatus, ManagedProcess, OutputStreamSlot,
+        POST_EXIT_STREAM_DRAIN_GRACE_MS, ProcessStopStatus, StreamSlots,
+        drive_managed_to_completion_uncancellable,
+    };
+
+    // Once post-exit confirmation exhausts and fails closed, a later stop confirmation
+    // MUST return ConfirmedStopped (never ConfirmedWithOutput resurrecting discarded output).
+    let mut exhausted_then_stops_checks: Vec<io::Result<GroupProbeStatus>> =
+        (0..BOUNDED_REAP_ATTEMPTS * 17).map(|_| Ok(GroupProbeStatus::LiveMembersRemain)).collect();
+    exhausted_then_stops_checks.push(Ok(GroupProbeStatus::NoLiveMembers));
+    let mut managed_exhausted_then_stops = ManagedProcess {
+        lifecycle: ManagedLifecycle::Active(ActiveChild::running(
+            FakeManagedChild::new(
+                vec![Ok(LeaderPollStatus::ExitedUnreaped), Ok(LeaderPollStatus::ExitedUnreaped)],
+                vec![Ok(Some(ProcessExit::SUCCESS))],
+                vec![],
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .with_group_checks(exhausted_then_stops_checks),
+        )),
+        streams: StreamSlots {
+            stdin: None,
+            stdout: Some(OutputStreamSlot::ready_ok(b"never-resurrected".to_vec())),
+            stderr: None,
+        },
+        clock: ManualClock::new(),
+        deadline: MonotonicInstant::from_millis(600_000),
+        timeout: CliTimeoutSecs::DEFAULT,
+        post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+        leader_probe_interval_ms: 0,
+        last_leader_probe: None,
+    };
+    assert!(matches!(
+        drive_managed_to_completion_uncancellable(&mut managed_exhausted_then_stops),
+        Err(ProcessError::UnconfirmedTermination(_))
+    ));
+    assert!(!managed_exhausted_then_stops.is_awaiting_post_exit_confirmation());
+    assert!(matches!(
+        managed_exhausted_then_stops.poll_stop_status(),
+        ProcessStopStatus::ConfirmedStopped(_)
+    ));
+
+    // Group stop confirmed on the very last probe attempt (attempt 49) still grants
+    // leader reaping its own bounded window so a delayed waitpid preserves the answer.
+    let mut late_group_checks: Vec<io::Result<GroupProbeStatus>> =
+        (0..BOUNDED_REAP_ATTEMPTS - 1).map(|_| Ok(GroupProbeStatus::LiveMembersRemain)).collect();
+    late_group_checks.push(Ok(GroupProbeStatus::NoLiveMembers));
+    let mut managed_late_reap = ManagedProcess {
+        lifecycle: ManagedLifecycle::Active(ActiveChild::running(
+            FakeManagedChild::new(
+                vec![Ok(LeaderPollStatus::ExitedUnreaped)],
+                vec![Ok(None), Ok(None), Ok(Some(ProcessExit::SUCCESS))],
+                vec![Ok(())],
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .with_group_checks(late_group_checks),
+        )),
+        streams: StreamSlots {
+            stdin: None,
+            stdout: Some(OutputStreamSlot::ready_ok(b"preserved-after-attempt-49".to_vec())),
+            stderr: None,
+        },
+        clock: ManualClock::new(),
+        deadline: MonotonicInstant::from_millis(60_000),
+        timeout: CliTimeoutSecs::DEFAULT,
+        post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+        leader_probe_interval_ms: 0,
+        last_leader_probe: None,
+    };
+    assert_eq!(
+        managed_late_reap.try_wait(),
+        Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "preserved-after-attempt-49", "")))
+    );
 }

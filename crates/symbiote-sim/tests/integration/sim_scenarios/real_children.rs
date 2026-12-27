@@ -270,14 +270,6 @@ impl Program {
     /// Whether this run says nothing about the runner, so that the program must run again.
     fn must_run_again(&self, ran: &Result<ProcessOutput, ProcessError>) -> bool {
         match ran {
-            // The answer was lost because the killed descendant took long to go, as on a loaded
-            // machine.
-            //
-            // Known flaw: `T-BUG-SLOW-DESCENDANT-LOSES-ANSWER`. Remove this with the fix.
-            Err(ProcessError::IoFailed(text)) => {
-                self.descendant.is_some()
-                    && text == "live process group members remained after termination signal"
-            }
             // The reader of stderr had no time before the wait for it was over.
             Ok(output) => {
                 self.descendant != Some(true)
@@ -292,8 +284,7 @@ impl Program {
     fn judge(self, ran: Result<ProcessOutput, ProcessError>) -> Result<Vec<Case>, SimError> {
         if self.stdout.len() > OUTPUT_LIMIT || self.stderr.len() > OUTPUT_LIMIT {
             let told = format!("process output stream exceeded {OUTPUT_LIMIT} byte limit");
-            // It may add that a process was still there after the first kill.
-            let is_told = matches!(ran, Err(ProcessError::IoFailed(text)) if text.contains(&told));
+            let is_told = matches!(ran, Err(ProcessError::IoFailed(text)) if text == told);
             check(is_told, "children_limit_not_kept")?;
             return Ok(vec![Case::OverLimit]);
         }

@@ -2174,7 +2174,86 @@ mod std_spawned_process {
         use super::*;
 
         mod try_wait {
+            use std::io;
+            use std::sync::Arc;
+
+            use symbiote_runtime::ManualClock;
+
             use super::*;
+            use crate::{
+                ChildEnvPolicy, ChildOutputStream, ChildStdinStream, GroupKillOutcome,
+                GroupProbeStatus, LeaderPollStatus, ManagedChildPort, ProcessControlPort,
+                ProcessError, ProcessExit, ProcessRunner as _,
+            };
+
+            struct PropPostExitFaultChild {
+                live_forever: bool,
+                leader_never_reaps: bool,
+            }
+
+            impl ManagedChildPort for PropPostExitFaultChild {
+                fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+                    Ok(LeaderPollStatus::ExitedUnreaped)
+                }
+                fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+                    if self.leader_never_reaps { Ok(None) } else { Ok(Some(ProcessExit::SUCCESS)) }
+                }
+                fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+                    Ok(GroupKillOutcome::Signaled)
+                }
+                fn kill_direct_child(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+                fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+                    if self.live_forever {
+                        Ok(GroupProbeStatus::LiveMembersRemain)
+                    } else {
+                        Ok(GroupProbeStatus::NoLiveMembers)
+                    }
+                }
+                fn adopt_orphan_on_drop(&self) -> bool {
+                    false
+                }
+            }
+
+            struct PropPostExitFaultControl {
+                live_forever: bool,
+                leader_never_reaps: bool,
+            }
+
+            impl ProcessControlPort for PropPostExitFaultControl {
+                type Child = PropPostExitFaultChild;
+
+                fn spawn_child(
+                    &mut self,
+                    _spec: &CommandSpec,
+                    _env_policy: &ChildEnvPolicy,
+                ) -> io::Result<Self::Child> {
+                    Ok(PropPostExitFaultChild {
+                        live_forever: self.live_forever,
+                        leader_never_reaps: self.leader_never_reaps,
+                    })
+                }
+                fn start_stdin(
+                    &mut self,
+                    _child: &mut Self::Child,
+                    _stdin: &CommandStdin,
+                ) -> io::Result<Option<ChildStdinStream>> {
+                    Ok(None)
+                }
+                fn start_stdout(
+                    &mut self,
+                    _child: &mut Self::Child,
+                ) -> io::Result<Option<ChildOutputStream>> {
+                    Ok(Some(ChildOutputStream::ready(b"answer".to_vec())))
+                }
+                fn start_stderr(
+                    &mut self,
+                    _child: &mut Self::Child,
+                ) -> io::Result<Option<ChildOutputStream>> {
+                    Ok(None)
+                }
+            }
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(4))]
@@ -2188,6 +2267,37 @@ mod std_spawned_process {
                         prop_assert_eq!(handle.try_wait(), Ok(None));
                         prop_assert!(crate::runner::proptests::is_killed_in_time(&mut handle));
                     }
+                }
+
+                #[test]
+                fn distinguishes_leader_not_reaped_from_post_exit_group_exhaustion(
+                    _seed in any::<u8>(),
+                ) {
+                    let spec = CommandSpec {
+                        program: ProgramName::AGY,
+                        args: CommandArgs::empty(),
+                        stdin: CommandStdin::empty(),
+                        working_dir: None,
+                    };
+
+                    // LeaderNotReaped -> immediate IoFailed.
+                    let mut unreaped_runner = StdProcessRunner::with_clock_and_control(
+                        Arc::new(ManualClock::new()),
+                        PropPostExitFaultControl { live_forever: false, leader_never_reaps: true },
+                    );
+                    if let Ok(mut handle) = unreaped_runner.spawn(&spec) {
+                        prop_assert!(matches!(handle.try_wait(), Err(ProcessError::IoFailed(_))));
+                    }
+
+                    // Live group members forever -> run() exhausts post-exit retries with UnconfirmedTermination.
+                    let mut stuck_runner = StdProcessRunner::with_clock_and_control(
+                        Arc::new(ManualClock::new()),
+                        PropPostExitFaultControl { live_forever: true, leader_never_reaps: false },
+                    );
+                    prop_assert!(matches!(
+                        stuck_runner.run(&spec),
+                        Err(ProcessError::UnconfirmedTermination(_))
+                    ));
                 }
             }
         }
@@ -2385,6 +2495,153 @@ mod std_spawned_process {
                     if let Some(mut handle) = handle {
                         prop_assert!(handle.adopt_orphan_on_drop());
                         prop_assert!(crate::runner::proptests::is_killed_in_time(&mut handle));
+                    }
+                }
+            }
+        }
+
+        mod is_awaiting_post_exit_confirmation {
+            use std::io;
+            use std::sync::Arc;
+
+            use symbiote_runtime::ManualClock;
+
+            use super::*;
+            use crate::{
+                ChildEnvPolicy, ChildOutputStream, ChildStdinStream, CommandArgs, CommandSpec,
+                CommandStdin, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus,
+                ManagedChildPort, ProcessControlPort, ProcessExit, ProgramName,
+            };
+
+            struct PropLifecycleChild {
+                exited: bool,
+                live_members: usize,
+            }
+
+            impl ManagedChildPort for PropLifecycleChild {
+                fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
+                    if self.exited {
+                        Ok(LeaderPollStatus::ExitedUnreaped)
+                    } else {
+                        Ok(LeaderPollStatus::Running)
+                    }
+                }
+                fn try_wait_exit(&mut self) -> io::Result<Option<ProcessExit>> {
+                    Ok(Some(ProcessExit::SUCCESS))
+                }
+                fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
+                    Ok(GroupKillOutcome::Signaled)
+                }
+                fn kill_direct_child(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+                fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+                    if self.live_members == 0 {
+                        return Ok(GroupProbeStatus::NoLiveMembers);
+                    }
+                    self.live_members -= 1;
+                    Ok(GroupProbeStatus::LiveMembersRemain)
+                }
+                fn adopt_orphan_on_drop(&self) -> bool {
+                    false
+                }
+            }
+
+            struct PropLifecycleControl {
+                exited: bool,
+                live_members: usize,
+                stdout: Option<ChildOutputStream>,
+            }
+
+            impl ProcessControlPort for PropLifecycleControl {
+                type Child = PropLifecycleChild;
+
+                fn spawn_child(
+                    &mut self,
+                    _spec: &CommandSpec,
+                    _env_policy: &ChildEnvPolicy,
+                ) -> io::Result<Self::Child> {
+                    Ok(PropLifecycleChild { exited: self.exited, live_members: self.live_members })
+                }
+                fn start_stdin(
+                    &mut self,
+                    _child: &mut Self::Child,
+                    _stdin: &CommandStdin,
+                ) -> io::Result<Option<ChildStdinStream>> {
+                    Ok(None)
+                }
+                fn start_stdout(
+                    &mut self,
+                    _child: &mut Self::Child,
+                ) -> io::Result<Option<ChildOutputStream>> {
+                    Ok(self.stdout.take())
+                }
+                fn start_stderr(
+                    &mut self,
+                    _child: &mut Self::Child,
+                ) -> io::Result<Option<ChildOutputStream>> {
+                    Ok(None)
+                }
+            }
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn matches_lifecycle_phase_across_running_confirming_draining_and_confirmed(
+                    extra_looks in 1usize..=20usize,
+                ) {
+                    let spec = CommandSpec {
+                        program: ProgramName::AGY,
+                        args: CommandArgs::empty(),
+                        stdin: CommandStdin::empty(),
+                        working_dir: None,
+                    };
+
+                    // Running -> false.
+                    let mut run_runner = StdProcessRunner::with_clock_and_control(
+                        Arc::new(ManualClock::new()),
+                        PropLifecycleControl { exited: false, live_members: 0, stdout: None },
+                    );
+                    if let Ok(mut h) = run_runner.spawn(&spec) {
+                        prop_assert!(!h.is_awaiting_post_exit_confirmation());
+                        prop_assert_eq!(h.try_wait(), Ok(None));
+                        prop_assert!(!h.is_awaiting_post_exit_confirmation());
+                    }
+
+                    // Active exited + slow descendant -> true until Confirmed -> false.
+                    let mut slow_runner = StdProcessRunner::with_clock_and_control(
+                        Arc::new(ManualClock::new()),
+                        PropLifecycleControl {
+                            exited: true,
+                            live_members: 50 + extra_looks,
+                            stdout: Some(ChildOutputStream::ready(b"ok".to_vec())),
+                        },
+                    );
+                    if let Ok(mut h) = slow_runner.spawn(&spec) {
+                        prop_assert!(!h.is_awaiting_post_exit_confirmation());
+                        prop_assert_eq!(h.try_wait(), Ok(None));
+                        prop_assert!(h.is_awaiting_post_exit_confirmation());
+                        prop_assert!(matches!(h.try_wait(), Ok(Some(_))));
+                        prop_assert!(!h.is_awaiting_post_exit_confirmation());
+                    }
+
+                    // Draining -> true until drain completes -> false.
+                    let (tx, stdout) = ChildOutputStream::paired();
+                    let mut drain_runner = StdProcessRunner::with_clock_and_control(
+                        Arc::new(ManualClock::new()),
+                        PropLifecycleControl {
+                            exited: true,
+                            live_members: 0,
+                            stdout: Some(stdout),
+                        },
+                    );
+                    if let Ok(mut h) = drain_runner.spawn(&spec) {
+                        prop_assert!(h.kill().is_err());
+                        prop_assert!(h.is_awaiting_post_exit_confirmation());
+                        tx.finish();
+                        prop_assert_eq!(h.kill(), Ok(()));
+                        prop_assert!(!h.is_awaiting_post_exit_confirmation());
                     }
                 }
             }
@@ -6401,6 +6658,64 @@ mod batch_c3_runner_core_contracts {
                     a.leader_end = crate::runner::lifecycle::LeaderEnd::Signalled;
                 }
                 prop_assert!(mp_tf2.kill().is_err());
+
+                // Post-exit group stop confirmation on ScriptedManagedChild:
+                // ContinueWaiting -> Confirmed, Exhausted -> ConfirmedStopped (never ConfirmedWithOutput),
+                // LeaderNotReaped -> IoFailed, and Failed kill -> IoFailed.
+                let (ch_slow, inner_slow) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner_slow.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    for _ in 0..BOUNDED_REAP_ATTEMPTS {
+                        g.probe_stopped.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+                    }
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                    g.try_wait.push_back(Ok(Some(exit)));
+                }
+                let mut mp_slow = make_managed(ch_slow, Arc::clone(&dclock), 60_000, StreamSlots::empty());
+                prop_assert_eq!(mp_slow.try_wait(), Ok(None));
+                prop_assert!(mp_slow.is_awaiting_post_exit_confirmation());
+                prop_assert!(matches!(mp_slow.try_wait(), Ok(Some(_))));
+
+                let (ch_exh, inner_exh) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner_exh.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    for _ in 0..BOUNDED_REAP_ATTEMPTS * 17 {
+                        g.probe_stopped.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+                    }
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                    g.try_wait.push_back(Ok(Some(exit)));
+                }
+                let mut mp_exh = make_managed(ch_exh, Arc::clone(&dclock), 600_000, StreamSlots::empty());
+                for _ in 0..16 {
+                    prop_assert_eq!(mp_exh.try_wait(), Ok(None));
+                }
+                prop_assert!(matches!(mp_exh.try_wait(), Err(ProcessError::UnconfirmedTermination(_))));
+                prop_assert!(!mp_exh.is_awaiting_post_exit_confirmation());
+                prop_assert!(matches!(mp_exh.poll_stop_status(), ProcessStopStatus::ConfirmedStopped(_)));
+
+                let (ch_unreaped, inner_unreaped) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner_unreaped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.probe_stopped.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+                    for _ in 0..BOUNDED_REAP_ATTEMPTS {
+                        g.try_wait.push_back(Ok(None));
+                    }
+                }
+                let mut mp_unreaped = make_managed(ch_unreaped, Arc::clone(&dclock), 60_000, StreamSlots::empty());
+                prop_assert!(matches!(mp_unreaped.try_wait(), Err(ProcessError::IoFailed(_))));
+
+                let (ch_fail, inner_fail) = ScriptedManagedChild::new();
+                {
+                    let mut g = inner_fail.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.poll_leader.push_back(Ok(LeaderPollStatus::ExitedUnreaped));
+                    g.kill_group.push_back(Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused")));
+                }
+                let mut mp_fail = make_managed(ch_fail, Arc::clone(&dclock), 60_000, StreamSlots::empty());
+                prop_assert!(matches!(mp_fail.try_wait(), Err(ProcessError::IoFailed(_))));
                 prop_assert!(mp_r.kill().is_ok()); // already Confirmed
 
                 // drain() after `until` with watched stdout where answer_may_still_be_whole() == true!

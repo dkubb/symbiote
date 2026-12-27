@@ -42,6 +42,10 @@ pub use self::containment::{
     ConfirmedTermination, ContainmentTier, ProcessError, ProcessFailure, ProcessOutput,
     SessionEscapeStatus, StdinDeliveryState, TerminationProofBasis,
 };
+pub use self::lifecycle::{
+    MAX_POST_EXIT_GROUP_REAP_RETRIES, PostExitGroupReapRetries, PostExitGroupReapState,
+    PostExitGroupReapStep,
+};
 pub use self::ports::{
     BoxedSpawnedProcess, ManagedChildPort, ProcessControlPort, ProcessRunner, ProcessSpawner,
     ProcessStopStatus, SpawnedProcess,
@@ -861,6 +865,10 @@ impl<C: ClockPort + Send, M: ManagedChildPort + Send + 'static> SpawnedProcess
 
     fn observed_output_bytes(&self) -> u64 {
         self.inner.observed_output_bytes()
+    }
+
+    fn is_awaiting_post_exit_confirmation(&self) -> bool {
+        self.inner.is_awaiting_post_exit_confirmation()
     }
 }
 
