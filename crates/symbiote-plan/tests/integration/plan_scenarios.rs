@@ -1125,3 +1125,21 @@ fn task_fields_that_dag_chart_writes_are_accepted() {
         .collect();
     assert!(refused.is_empty(), "a field that dag-chart writes stops the plan: {refused:?}");
 }
+
+/// Known flaw: `T-BUG-PLAN-REFUSES-NON-ASCII-TITLE`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a letter that is not ASCII stops the plan")]
+fn text_fields_accept_letters_of_every_language() {
+    let task = "tasks:\n- id: T-A\n  title: Do it\n  status: pending\n  description: Größe\n";
+    assert!(TaskGraph::from_str(task).is_ok());
+    let plans = [
+        task.replace("Do it", "Größe prüfen"),
+        format!("{task}  git_branch: dkubb/add/größe\n"),
+        format!("{task}  git_worktree_path: /srv/größe/repo\n"),
+    ];
+    let refused: Vec<String> = plans
+        .iter()
+        .filter_map(|plan| TaskGraph::from_str(plan).err().map(|err| err.to_string()))
+        .collect();
+    assert!(refused.is_empty(), "a letter that is not ASCII stops the plan: {refused:?}");
+}
