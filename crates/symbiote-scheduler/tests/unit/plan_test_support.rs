@@ -59,7 +59,7 @@ pub(super) fn parallel_workflow(
         let pout_raw = u16::try_from(idx * 2 + 4).ok();
         let pair =
             pin_raw.and_then(PlaceId::try_from_u16).zip(pout_raw.and_then(PlaceId::try_from_u16));
-        let (pin, pout) = pair.unwrap_or((entry, exit));
+        let (pin, pout) = pair?;
         places.push(pin);
         places.push(pout);
         branch_in.push(pin);

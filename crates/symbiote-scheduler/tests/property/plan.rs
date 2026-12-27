@@ -685,6 +685,7 @@ mod plan_diagnosis_props {
                 } else {
                     build_ready_work_state(ready_mode)
                 };
+                prop_assert!(state.is_some());
                 if let Some(state) = state {
                     let view = state.view();
                     let sub = plan_submissions(&view, &policy);
