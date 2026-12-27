@@ -503,5 +503,35 @@ proptest! {
         }
         prop_assert!("0".parse::<super::CanaryPassBudgetSecs>().is_err());
         prop_assert!("10".parse::<super::CanaryPassBudgetSecs>().is_err());
+
+        // TopLevelVerifyCheck, RatchetVerifyCheck, VerifyCheck, and classify bijection
+        for &top in super::TopLevelVerifyCheck::members() {
+            prop_assert_eq!(super::TopLevelVerifyCheck::parse(top.as_str()), Ok(top));
+            prop_assert_eq!(
+                super::VerifyCheck::parse(top.as_str()).map(super::VerifyCheck::classify),
+                Ok(super::VerifyCheckKind::TopLevel(top))
+            );
+        }
+        prop_assert!(super::TopLevelVerifyCheck::parse(&bad_stratum).is_err());
+
+        for &ratchet in super::RatchetVerifyCheck::members() {
+            prop_assert_eq!(super::RatchetVerifyCheck::parse(ratchet.as_str()), Ok(ratchet));
+            prop_assert_eq!(
+                super::VerifyCheck::parse(ratchet.as_str()).map(super::VerifyCheck::classify),
+                Ok(super::VerifyCheckKind::Ratchet(ratchet))
+            );
+        }
+        prop_assert!(super::RatchetVerifyCheck::parse(&bad_stratum).is_err());
+
+        for &check in super::VerifyCheck::members() {
+            prop_assert_eq!(super::VerifyCheck::parse(check.as_str()), Ok(check));
+            match check.classify() {
+                super::VerifyCheckKind::TopLevel(top) => prop_assert_eq!(top.as_str(), check.as_str()),
+                super::VerifyCheckKind::Ratchet(ratchet) => {
+                    prop_assert_eq!(ratchet.as_str(), check.as_str());
+                }
+            }
+        }
+        prop_assert!(super::VerifyCheck::parse(&bad_stratum).is_err());
     }
 }

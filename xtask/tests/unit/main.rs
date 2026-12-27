@@ -2108,9 +2108,7 @@ fn run_cli_handles_missing_unknown_repo_root_and_executor_outcomes() {
     assert!(super::dispatch(TaskCommand::Coverage, Path::new("."), &["--bad".to_owned()]).is_err());
 }
 
-/// Known flaw: `T-BUG-XTASK-VERIFY-IGNORES-CHECK-NAME`. Remove `should_panic` with the fix.
 #[test]
-#[should_panic(expected = "the unknown check is not named")]
 fn dispatch_refuses_a_verify_check_that_does_not_exist() {
     let words = ["--check".to_owned(), "no-such-check".to_owned()];
     // Here is no repository, so that verify itself ends at once.
@@ -2118,10 +2116,88 @@ fn dispatch_refuses_a_verify_check_that_does_not_exist() {
     let told = super::dispatch(TaskCommand::Verify, nowhere, &words);
     let error = told.expect_err("a check that does not exist");
     assert!(error.contains("no-such-check"), "the unknown check is not named: {error}");
+    for &check in super::domain::VerifyCheck::members() {
+        assert!(
+            error.contains(check.as_str()),
+            "valid check `{}` missing from error: {error}",
+            check.as_str()
+        );
+    }
 }
 
 #[test]
-fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<(), String> {
+fn verify_arg_parsing_pass_formatting_and_descriptor_parity_preserve_contracts() {
+    use super::domain::{RatchetVerifyCheck, TopLevelVerifyCheck, VerifyCheck};
+
+    assert_eq!(super::parse_verify_args(&[]), Ok(super::VerifySelection::All));
+    assert!(
+        super::format_verify_pass_message(super::VerifySelection::All)
+            .contains("verify: passed no-Python")
+    );
+
+    for &check in VerifyCheck::members() {
+        let split_args = ["--check".to_owned(), check.as_str().to_owned()];
+        assert_eq!(
+            super::parse_verify_args(&split_args),
+            Ok(super::VerifySelection::Single(check))
+        );
+        let eq_args = [format!("--check={}", check.as_str())];
+        assert_eq!(super::parse_verify_args(&eq_args), Ok(super::VerifySelection::Single(check)));
+        assert_eq!(
+            super::format_verify_pass_message(super::VerifySelection::Single(check)),
+            format!("verify: passed {}", check.as_str())
+        );
+    }
+
+    for missing in [
+        vec!["--check".to_owned()],
+        vec!["--check".to_owned(), String::new()],
+        vec!["--check=".to_owned()],
+    ] {
+        let err = super::parse_verify_args(&missing).expect_err("missing check value");
+        assert!(err.contains("missing value for `--check`"), "unexpected error: {err}");
+        assert!(err.contains("check_no_python"), "missing check list: {err}");
+    }
+
+    let eq_unknown =
+        super::parse_verify_args(&["--check=bogus_check".to_owned()]).expect_err("unknown check");
+    assert!(eq_unknown.contains("bogus_check"), "unexpected error: {eq_unknown}");
+    assert!(eq_unknown.contains("check_verin_domain_backing"), "missing check list: {eq_unknown}");
+
+    let single_bad =
+        super::parse_verify_args(&["--unknown".to_owned()]).expect_err("unsupported single arg");
+    assert!(single_bad.contains("unsupported verify argument"), "unexpected error: {single_bad}");
+    assert!(single_bad.contains("--unknown"), "unexpected error: {single_bad}");
+
+    for extra in [
+        vec!["--check".to_owned(), "check_no_python".to_owned(), "extra".to_owned()],
+        vec!["--foo".to_owned(), "bar".to_owned()],
+    ] {
+        let err = super::parse_verify_args(&extra).expect_err("unsupported verify args");
+        assert!(err.contains("unsupported verify arguments"), "unexpected error: {err}");
+    }
+
+    let top_members: Vec<&str> =
+        TopLevelVerifyCheck::members().iter().map(|c| c.as_str()).collect();
+    let top_descs: Vec<&str> =
+        super::TOP_LEVEL_VERIFY_CHECK_DESCRIPTORS.iter().map(|d| d.name).collect();
+    assert_eq!(top_members, top_descs);
+
+    let all_members: Vec<&str> = VerifyCheck::members().iter().map(|c| c.as_str()).collect();
+    let all_descs: Vec<&str> = super::TOP_LEVEL_VERIFY_CHECK_DESCRIPTORS
+        .iter()
+        .chain(super::verify_checks::VERIFY_CHECK_DESCRIPTORS)
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(all_members, all_descs);
+    assert_eq!(
+        RatchetVerifyCheck::members().len() + TopLevelVerifyCheck::members().len(),
+        VerifyCheck::members().len()
+    );
+}
+
+#[test]
+fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
     let ok_path: fn(&Path) -> Result<(), String> = |_| Ok(());
     let ok_args: fn(&Path, &[String]) -> Result<(), String> = |_, _| Ok(());
     let ok_rti: fn(&Path, bool, &[String]) -> Result<(), String> = |_, _, _| Ok(());
@@ -2137,7 +2213,7 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
         test: ok_path,
         docs: ok_path,
         doc_build: ok_path,
-        verify: ok_path,
+        verify: ok_args,
         commit_msg: ok_args,
         verus: ok_path,
         coverage: ok_args,
@@ -2153,8 +2229,17 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
         preferences: ok_args,
     };
 
+    let stray = ["--unexpected".to_owned()];
     for &cmd in TaskCommand::members() {
         assert_eq!(super::dispatch_with(cmd, Path::new("."), &[], &ok_handlers), Ok(()));
+        let with_extra = super::dispatch_with(cmd, Path::new("."), &stray, &ok_handlers);
+        if cmd.accepts_extra_args() {
+            assert_eq!(with_extra, Ok(()));
+        } else {
+            let err = with_extra.expect_err("no-arg command must refuse extra args");
+            assert!(err.contains(cmd.as_str()), "missing command name in error: {err}");
+            assert!(err.contains("--unexpected"), "missing extra arg in error: {err}");
+        }
     }
 
     // Verify every `?` short-circuit inside `TaskCommand::Ci`.
@@ -2165,7 +2250,7 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
         super::CommandHandlers { test: fail_path, ..ok_handlers },
         super::CommandHandlers { docs: fail_path, ..ok_handlers },
         super::CommandHandlers { doc_build: fail_path, ..ok_handlers },
-        super::CommandHandlers { verify: fail_path, ..ok_handlers },
+        super::CommandHandlers { verify: fail_args, ..ok_handlers },
         super::CommandHandlers { commit_msg: fail_args, ..ok_handlers },
         super::CommandHandlers { verus: fail_path, ..ok_handlers },
     ];
@@ -2173,18 +2258,49 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
         assert!(super::dispatch_with(TaskCommand::Ci, Path::new("."), &[], &handlers).is_err());
     }
 
-    // Verify every `?` step and the passing path of `run_verify`.
+    assert_eq!(super::run_verify_tail(Path::new("."), ok_path), Ok(()));
+    assert!(super::run_verify_tail(Path::new("."), fail_path).is_err());
+}
+
+#[test]
+fn run_verify_executes_full_suite_or_isolated_single_check() -> Result<(), String> {
     let bad_py = TestTempDir::new("run-verify-py")?;
     bad_py.write("bad.py", "print('hi')\n")?;
-    assert!(super::run_verify(&bad_py.path).is_err());
+    assert!(super::run_verify(&bad_py.path, &[]).is_err());
+    let py_err =
+        super::run_verify(&bad_py.path, &["--check".to_owned(), "check_no_python".to_owned()])
+            .expect_err("single top-level check must fail on Python file");
+    assert!(py_err.contains("verify check `check_no_python` failed:"), "got: {py_err}");
+    // Single ratchet check ignores top-level `bad.py` and missing `docs/verification.md`.
+    assert_eq!(
+        super::run_verify(
+            &bad_py.path,
+            &["--check".to_owned(), "check_no_personal_paths".to_owned()]
+        ),
+        Ok(())
+    );
+    let ratchet_err = super::run_verify(
+        &bad_py.path,
+        &["--check".to_owned(), "check_glossary_forbidden_synonyms".to_owned()],
+    )
+    .expect_err("single ratchet check must fail when glossary is absent");
+    assert!(
+        ratchet_err.contains("verify check `check_glossary_forbidden_synonyms` failed:"),
+        "got: {ratchet_err}"
+    );
 
+    // Single top-level check runs without touching TCB manifest or ratchet checks.
     let no_tcb = TestTempDir::new("run-verify-tcb")?;
-    assert!(super::run_verify(&no_tcb.path).is_err());
+    assert!(super::run_verify(&no_tcb.path, &[]).is_err());
+    assert_eq!(
+        super::run_verify(&no_tcb.path, &["--check".to_owned(), "check_no_python".to_owned()]),
+        Ok(())
+    );
 
     let bad_rust = TestTempDir::new("run-verify-rust")?;
     bad_rust.write("docs/verification.md", &sample_valid_tcb_manifest(""))?;
     bad_rust.write("crates/demo/src/lib.rs", "pub fn missing_forbid() {}\n")?;
-    assert!(super::run_verify(&bad_rust.path).is_err());
+    assert!(super::run_verify(&bad_rust.path, &[]).is_err());
 
     let bad_tier0 = TestTempDir::new("run-verify-tier0")?;
     bad_tier0.write("docs/verification.md", &sample_valid_tcb_manifest(""))?;
@@ -2194,13 +2310,10 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
         "crates/symbiote-petri/src/lib.rs",
         "#![forbid(unsafe_code)]\npub fn leak_session() {}\n",
     )?;
-    assert!(super::run_verify(&bad_tier0.path).is_err());
+    assert!(super::run_verify(&bad_tier0.path, &[]).is_err());
 
     let bad_checks = TestTempDir::new("run-verify-checks")?;
     bad_checks.write("docs/verification.md", &sample_valid_tcb_manifest(""))?;
-    assert!(super::run_verify(&bad_checks.path).is_err());
-
-    assert_eq!(super::run_verify_tail(Path::new("."), ok_path), Ok(()));
-    assert!(super::run_verify_tail(Path::new("."), fail_path).is_err());
+    assert!(super::run_verify(&bad_checks.path, &[]).is_err());
     Ok(())
 }

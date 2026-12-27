@@ -414,7 +414,12 @@ fn write_synthetic_architecture_doc(
 #[test]
 fn run_all_passes_on_synthetic_repository_and_fails_on_empty_dir() -> Result<(), String> {
     let empty = TempDir::new("run-all-empty")?;
-    assert!(run_all(&empty.path).is_err());
+    assert!(run_all(&empty.path, None).is_err());
+    assert!(run_all(&empty.path, Some(RatchetVerifyCheck::GlossaryForbiddenSynonyms)).is_err());
+
+    // Single-check isolation: `check_no_personal_paths` passes on an empty dir even though
+    // `check_glossary_forbidden_synonyms` fails on that same directory.
+    assert_eq!(run_all(&empty.path, Some(RatchetVerifyCheck::NoPersonalPaths)), Ok(()));
 
     let dir = TempDir::new("run-all-synthetic")?;
     let real_repo = crate::resolve_repo_root()?;
@@ -424,6 +429,10 @@ fn run_all_passes_on_synthetic_repository_and_fails_on_empty_dir() -> Result<(),
     write_synthetic_workspace_crates(&dir, &layout, rev)?;
     write_synthetic_architecture_doc(&dir, &layout)?;
 
-    run_all(&dir.path)?;
+    run_all(&dir.path, None)?;
+    let member_names: Vec<&str> =
+        RatchetVerifyCheck::members().iter().map(|c| c.as_str()).collect();
+    let descriptor_names: Vec<&str> = VERIFY_CHECK_DESCRIPTORS.iter().map(|d| d.name).collect();
+    assert_eq!(member_names, descriptor_names);
     Ok(())
 }

@@ -998,6 +998,210 @@ impl WorkStratum {
     }
 }
 
+/// Closed set of top-level hygiene checks executed directly by `xtask/src/main.rs::run_verify`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TopLevelVerifyCheck {
+    /// Reject Python files, shebangs, and Python command invocations.
+    #[verin(wire = "check_no_python")]
+    NoPython,
+    /// Verify `docs/verification.md` TCB manifest and Verus crate linkage parity.
+    #[verin(wire = "check_tcb_manifest")]
+    TcbManifest,
+    /// Verify `#![forbid(unsafe_code)]`, zero `#[coverage(off)]`, and zero proof escapes.
+    #[verin(wire = "check_rust_hygiene")]
+    RustHygiene,
+    /// Verify Tier 0 crate independence and zero harness vocabulary leakage.
+    #[verin(wire = "check_tier0_isolation")]
+    Tier0Isolation,
+}
+
+/// Closed set of mechanical SDLC ratchet checks executed by `xtask/src/verify_checks/mod.rs::run_all`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RatchetVerifyCheck {
+    /// Reject forbidden glossary synonyms within each architectural scope.
+    #[verin(wire = "check_glossary_forbidden_synonyms")]
+    GlossaryForbiddenSynonyms,
+    /// Reject machine-specific personal filesystem paths.
+    #[verin(wire = "check_no_personal_paths")]
+    NoPersonalPaths,
+    /// Enforce `mod tests` before `mod proptests`.
+    #[verin(wire = "check_tests_before_proptests")]
+    TestsBeforeProptests,
+    /// Enforce out-of-line `./tests/` layout.
+    #[verin(wire = "check_external_test_layout")]
+    ExternalTestLayout,
+    /// Enforce every `proptest!` block resides in `mod proptests`.
+    #[verin(wire = "check_proptest_module_isolation")]
+    ProptestModuleIsolation,
+    /// Enforce public-API-only test imports outside the shrinking allowlist.
+    #[verin(wire = "check_blackbox_unit_prop_imports")]
+    BlackboxUnitPropImports,
+    /// Enforce consistent `verus` feature forwarding across workspace dependencies.
+    #[verin(wire = "check_verus_feature_forwarding")]
+    VerusFeatureForwarding,
+    /// Require crates using `verin` macros to enable Verus verification.
+    #[verin(wire = "check_verin_crates_enable_verus")]
+    VerinCratesEnableVerus,
+    /// Reject `.unwrap_or_default()` on `EventLogStore::load_snapshot()`.
+    #[verin(wire = "check_no_load_snapshot_unwrap_or_default")]
+    NoLoadSnapshotUnwrapOrDefault,
+    /// Reject local `.sort()` normalization on replay-confluence oracles.
+    #[verin(wire = "check_no_oracle_fingerprint_sort")]
+    NoOracleFingerprintSort,
+    /// Verify `skills/` naming, frontmatter, index parity, and relative links.
+    #[verin(wire = "check_skills_artifacts")]
+    SkillsArtifacts,
+    /// Verify 100% `@TAG` and `@DST` scenario parity in `spec/features/*.feature`.
+    #[verin(wire = "check_gherkin_scenario_tag_parity")]
+    GherkinScenarioTagParity,
+    /// Reject Rust implementation leakage in Gherkin `.feature` steps.
+    #[verin(wire = "check_gherkin_no_implementation_leakage")]
+    GherkinNoImplementationLeakage,
+    /// Require generic `JsonSchema` types to override `schema_id`.
+    #[verin(wire = "check_generic_json_schema_id")]
+    GenericJsonSchemaId,
+    /// Verify GitHub Actions workflow pinning and `actions.lock` parity.
+    #[verin(wire = "check_github_workflows_pinned")]
+    GithubWorkflowsPinned,
+    /// Verify identical `verin` git revision across workspace and `xtask` manifests/lockfiles.
+    #[verin(wire = "check_verin_pin_parity")]
+    VerinPinParity,
+    /// Verify closed `PUBLIC_TRAIT_MANIFEST` and simulator port coverage.
+    #[verin(wire = "check_port_parity")]
+    PortParity,
+    /// Verify `docs/architecture.md` crate and trait inventory parity.
+    #[verin(wire = "check_architecture_doc_parity")]
+    ArchitectureDocParity,
+    /// Verify strictly downward workspace crate tier dependencies.
+    #[verin(wire = "check_crate_tier_dependencies")]
+    CrateTierDependencies,
+    /// Confine direct concrete real-world port construction to composition roots.
+    #[verin(wire = "check_composition_root_isolation")]
+    CompositionRootIsolation,
+    /// Verify every documented `cargo xtask <cmd>` matches a valid `TaskCommand`.
+    #[verin(wire = "check_xtask_command_doc_parity")]
+    XtaskCommandDocParity,
+    /// Verify completed `plan.yaml` tasks have reachable commits and non-empty evidence.
+    #[verin(wire = "check_plan_yaml_provenance")]
+    PlanYamlProvenance,
+    /// Enforce `plan.yaml` root/leaf port budget limits.
+    #[verin(wire = "check_plan_yaml_port_budget")]
+    PlanYamlPortBudget,
+    /// Enforce structured constraint provenance across preferences, verify checks, and allowlists.
+    #[verin(wire = "check_constraint_provenance")]
+    ConstraintProvenance,
+    /// Enforce 1:1 readable prose metadata across workspace lints, deny, ast-grep, and preferences.
+    #[verin(wire = "check_preferences_union_provenance")]
+    PreferencesUnionProvenance,
+    /// Verify documented repository file paths resolve to existing files.
+    #[verin(wire = "check_doc_repo_path_references")]
+    DocRepoPathReferences,
+    /// Enforce minimal fixed-width and `NonZero*` backing types on `#[verin::domain]`.
+    #[verin(wire = "check_verin_domain_backing")]
+    VerinDomainBacking,
+}
+
+/// Closed set of all mechanical checks runnable via `cargo xtask verify --check <NAME>`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VerifyCheck {
+    /// Reject Python files, shebangs, and Python command invocations.
+    #[verin(wire = "check_no_python")]
+    NoPython,
+    /// Verify `docs/verification.md` TCB manifest and Verus crate linkage parity.
+    #[verin(wire = "check_tcb_manifest")]
+    TcbManifest,
+    /// Verify `#![forbid(unsafe_code)]`, zero `#[coverage(off)]`, and zero proof escapes.
+    #[verin(wire = "check_rust_hygiene")]
+    RustHygiene,
+    /// Verify Tier 0 crate independence and zero harness vocabulary leakage.
+    #[verin(wire = "check_tier0_isolation")]
+    Tier0Isolation,
+    /// Reject forbidden glossary synonyms within each architectural scope.
+    #[verin(wire = "check_glossary_forbidden_synonyms")]
+    GlossaryForbiddenSynonyms,
+    /// Reject machine-specific personal filesystem paths.
+    #[verin(wire = "check_no_personal_paths")]
+    NoPersonalPaths,
+    /// Enforce `mod tests` before `mod proptests`.
+    #[verin(wire = "check_tests_before_proptests")]
+    TestsBeforeProptests,
+    /// Enforce out-of-line `./tests/` layout.
+    #[verin(wire = "check_external_test_layout")]
+    ExternalTestLayout,
+    /// Enforce every `proptest!` block resides in `mod proptests`.
+    #[verin(wire = "check_proptest_module_isolation")]
+    ProptestModuleIsolation,
+    /// Enforce public-API-only test imports outside the shrinking allowlist.
+    #[verin(wire = "check_blackbox_unit_prop_imports")]
+    BlackboxUnitPropImports,
+    /// Enforce consistent `verus` feature forwarding across workspace dependencies.
+    #[verin(wire = "check_verus_feature_forwarding")]
+    VerusFeatureForwarding,
+    /// Require crates using `verin` macros to enable Verus verification.
+    #[verin(wire = "check_verin_crates_enable_verus")]
+    VerinCratesEnableVerus,
+    /// Reject `.unwrap_or_default()` on `EventLogStore::load_snapshot()`.
+    #[verin(wire = "check_no_load_snapshot_unwrap_or_default")]
+    NoLoadSnapshotUnwrapOrDefault,
+    /// Reject local `.sort()` normalization on replay-confluence oracles.
+    #[verin(wire = "check_no_oracle_fingerprint_sort")]
+    NoOracleFingerprintSort,
+    /// Verify `skills/` naming, frontmatter, index parity, and relative links.
+    #[verin(wire = "check_skills_artifacts")]
+    SkillsArtifacts,
+    /// Verify 100% `@TAG` and `@DST` scenario parity in `spec/features/*.feature`.
+    #[verin(wire = "check_gherkin_scenario_tag_parity")]
+    GherkinScenarioTagParity,
+    /// Reject Rust implementation leakage in Gherkin `.feature` steps.
+    #[verin(wire = "check_gherkin_no_implementation_leakage")]
+    GherkinNoImplementationLeakage,
+    /// Require generic `JsonSchema` types to override `schema_id`.
+    #[verin(wire = "check_generic_json_schema_id")]
+    GenericJsonSchemaId,
+    /// Verify GitHub Actions workflow pinning and `actions.lock` parity.
+    #[verin(wire = "check_github_workflows_pinned")]
+    GithubWorkflowsPinned,
+    /// Verify identical `verin` git revision across workspace and `xtask` manifests/lockfiles.
+    #[verin(wire = "check_verin_pin_parity")]
+    VerinPinParity,
+    /// Verify closed `PUBLIC_TRAIT_MANIFEST` and simulator port coverage.
+    #[verin(wire = "check_port_parity")]
+    PortParity,
+    /// Verify `docs/architecture.md` crate and trait inventory parity.
+    #[verin(wire = "check_architecture_doc_parity")]
+    ArchitectureDocParity,
+    /// Verify strictly downward workspace crate tier dependencies.
+    #[verin(wire = "check_crate_tier_dependencies")]
+    CrateTierDependencies,
+    /// Confine direct concrete real-world port construction to composition roots.
+    #[verin(wire = "check_composition_root_isolation")]
+    CompositionRootIsolation,
+    /// Verify every documented `cargo xtask <cmd>` matches a valid `TaskCommand`.
+    #[verin(wire = "check_xtask_command_doc_parity")]
+    XtaskCommandDocParity,
+    /// Verify completed `plan.yaml` tasks have reachable commits and non-empty evidence.
+    #[verin(wire = "check_plan_yaml_provenance")]
+    PlanYamlProvenance,
+    /// Enforce `plan.yaml` root/leaf port budget limits.
+    #[verin(wire = "check_plan_yaml_port_budget")]
+    PlanYamlPortBudget,
+    /// Enforce structured constraint provenance across preferences, verify checks, and allowlists.
+    #[verin(wire = "check_constraint_provenance")]
+    ConstraintProvenance,
+    /// Enforce 1:1 readable prose metadata across workspace lints, deny, ast-grep, and preferences.
+    #[verin(wire = "check_preferences_union_provenance")]
+    PreferencesUnionProvenance,
+    /// Verify documented repository file paths resolve to existing files.
+    #[verin(wire = "check_doc_repo_path_references")]
+    DocRepoPathReferences,
+    /// Enforce minimal fixed-width and `NonZero*` backing types on `#[verin::domain]`.
+    #[verin(wire = "check_verin_domain_backing")]
+    VerinDomainBacking,
+}
+
 verin::verus! {
     impl AxisCounts {
         /// Specification predicate enforcing exact axis accounting (`covered + notcovered == count`).
@@ -2439,6 +2643,322 @@ verin::verus! {
             let nz = NonZeroU16::new(raw)?;
             Self::try_new(nz).ok()
         }
+    }
+
+    /// Disjoint routing classification of a [`VerifyCheck`] into either a
+    /// [`TopLevelVerifyCheck`] or a [`RatchetVerifyCheck`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum VerifyCheckKind {
+        /// Top-level hygiene check executed directly by `main.rs::run_verify`.
+        TopLevel(TopLevelVerifyCheck),
+        /// Mechanical SDLC ratchet check executed by `verify_checks::run_all`.
+        Ratchet(RatchetVerifyCheck),
+    }
+
+    impl VerifyCheck {
+        /// Specification classification of `self` into its disjoint top-level or ratchet routing group.
+        pub open spec fn spec_classify(self) -> VerifyCheckKind {
+            match self {
+                VerifyCheck::NoPython => VerifyCheckKind::TopLevel(TopLevelVerifyCheck::NoPython),
+                VerifyCheck::TcbManifest => {
+                    VerifyCheckKind::TopLevel(TopLevelVerifyCheck::TcbManifest)
+                }
+                VerifyCheck::RustHygiene => {
+                    VerifyCheckKind::TopLevel(TopLevelVerifyCheck::RustHygiene)
+                }
+                VerifyCheck::Tier0Isolation => {
+                    VerifyCheckKind::TopLevel(TopLevelVerifyCheck::Tier0Isolation)
+                }
+                VerifyCheck::GlossaryForbiddenSynonyms => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::GlossaryForbiddenSynonyms)
+                }
+                VerifyCheck::NoPersonalPaths => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::NoPersonalPaths)
+                }
+                VerifyCheck::TestsBeforeProptests => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::TestsBeforeProptests)
+                }
+                VerifyCheck::ExternalTestLayout => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::ExternalTestLayout)
+                }
+                VerifyCheck::ProptestModuleIsolation => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::ProptestModuleIsolation)
+                }
+                VerifyCheck::BlackboxUnitPropImports => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::BlackboxUnitPropImports)
+                }
+                VerifyCheck::VerusFeatureForwarding => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerusFeatureForwarding)
+                }
+                VerifyCheck::VerinCratesEnableVerus => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinCratesEnableVerus)
+                }
+                VerifyCheck::NoLoadSnapshotUnwrapOrDefault => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::NoLoadSnapshotUnwrapOrDefault)
+                }
+                VerifyCheck::NoOracleFingerprintSort => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::NoOracleFingerprintSort)
+                }
+                VerifyCheck::SkillsArtifacts => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::SkillsArtifacts)
+                }
+                VerifyCheck::GherkinScenarioTagParity => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::GherkinScenarioTagParity)
+                }
+                VerifyCheck::GherkinNoImplementationLeakage => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::GherkinNoImplementationLeakage)
+                }
+                VerifyCheck::GenericJsonSchemaId => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::GenericJsonSchemaId)
+                }
+                VerifyCheck::GithubWorkflowsPinned => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::GithubWorkflowsPinned)
+                }
+                VerifyCheck::VerinPinParity => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinPinParity)
+                }
+                VerifyCheck::PortParity => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::PortParity)
+                }
+                VerifyCheck::ArchitectureDocParity => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::ArchitectureDocParity)
+                }
+                VerifyCheck::CrateTierDependencies => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::CrateTierDependencies)
+                }
+                VerifyCheck::CompositionRootIsolation => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::CompositionRootIsolation)
+                }
+                VerifyCheck::XtaskCommandDocParity => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::XtaskCommandDocParity)
+                }
+                VerifyCheck::PlanYamlProvenance => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlProvenance)
+                }
+                VerifyCheck::PlanYamlPortBudget => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlPortBudget)
+                }
+                VerifyCheck::ConstraintProvenance => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::ConstraintProvenance)
+                }
+                VerifyCheck::PreferencesUnionProvenance => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::PreferencesUnionProvenance)
+                }
+                VerifyCheck::DocRepoPathReferences => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::DocRepoPathReferences)
+                }
+                VerifyCheck::VerinDomainBacking => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinDomainBacking)
+                }
+            }
+        }
+
+        /// Specification inverse mapping from [`VerifyCheckKind`] back to [`VerifyCheck`].
+        pub open spec fn spec_from_kind(kind: VerifyCheckKind) -> VerifyCheck {
+            match kind {
+                VerifyCheckKind::TopLevel(TopLevelVerifyCheck::NoPython) => VerifyCheck::NoPython,
+                VerifyCheckKind::TopLevel(TopLevelVerifyCheck::TcbManifest) => {
+                    VerifyCheck::TcbManifest
+                }
+                VerifyCheckKind::TopLevel(TopLevelVerifyCheck::RustHygiene) => {
+                    VerifyCheck::RustHygiene
+                }
+                VerifyCheckKind::TopLevel(TopLevelVerifyCheck::Tier0Isolation) => {
+                    VerifyCheck::Tier0Isolation
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::GlossaryForbiddenSynonyms) => {
+                    VerifyCheck::GlossaryForbiddenSynonyms
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::NoPersonalPaths) => {
+                    VerifyCheck::NoPersonalPaths
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::TestsBeforeProptests) => {
+                    VerifyCheck::TestsBeforeProptests
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::ExternalTestLayout) => {
+                    VerifyCheck::ExternalTestLayout
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::ProptestModuleIsolation) => {
+                    VerifyCheck::ProptestModuleIsolation
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::BlackboxUnitPropImports) => {
+                    VerifyCheck::BlackboxUnitPropImports
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerusFeatureForwarding) => {
+                    VerifyCheck::VerusFeatureForwarding
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinCratesEnableVerus) => {
+                    VerifyCheck::VerinCratesEnableVerus
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::NoLoadSnapshotUnwrapOrDefault) => {
+                    VerifyCheck::NoLoadSnapshotUnwrapOrDefault
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::NoOracleFingerprintSort) => {
+                    VerifyCheck::NoOracleFingerprintSort
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::SkillsArtifacts) => {
+                    VerifyCheck::SkillsArtifacts
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::GherkinScenarioTagParity) => {
+                    VerifyCheck::GherkinScenarioTagParity
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::GherkinNoImplementationLeakage) => {
+                    VerifyCheck::GherkinNoImplementationLeakage
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::GenericJsonSchemaId) => {
+                    VerifyCheck::GenericJsonSchemaId
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::GithubWorkflowsPinned) => {
+                    VerifyCheck::GithubWorkflowsPinned
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinPinParity) => {
+                    VerifyCheck::VerinPinParity
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::PortParity) => {
+                    VerifyCheck::PortParity
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::ArchitectureDocParity) => {
+                    VerifyCheck::ArchitectureDocParity
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::CrateTierDependencies) => {
+                    VerifyCheck::CrateTierDependencies
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::CompositionRootIsolation) => {
+                    VerifyCheck::CompositionRootIsolation
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::XtaskCommandDocParity) => {
+                    VerifyCheck::XtaskCommandDocParity
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlProvenance) => {
+                    VerifyCheck::PlanYamlProvenance
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlPortBudget) => {
+                    VerifyCheck::PlanYamlPortBudget
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::ConstraintProvenance) => {
+                    VerifyCheck::ConstraintProvenance
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::PreferencesUnionProvenance) => {
+                    VerifyCheck::PreferencesUnionProvenance
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::DocRepoPathReferences) => {
+                    VerifyCheck::DocRepoPathReferences
+                }
+                VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinDomainBacking) => {
+                    VerifyCheck::VerinDomainBacking
+                }
+            }
+        }
+
+        /// Classify `self` into either a [`TopLevelVerifyCheck`] or a [`RatchetVerifyCheck`].
+        #[inline]
+        #[must_use]
+        pub const fn classify(self) -> (out: VerifyCheckKind)
+            ensures
+                out == self.spec_classify(),
+        {
+            match self {
+                Self::NoPython => VerifyCheckKind::TopLevel(TopLevelVerifyCheck::NoPython),
+                Self::TcbManifest => VerifyCheckKind::TopLevel(TopLevelVerifyCheck::TcbManifest),
+                Self::RustHygiene => VerifyCheckKind::TopLevel(TopLevelVerifyCheck::RustHygiene),
+                Self::Tier0Isolation => {
+                    VerifyCheckKind::TopLevel(TopLevelVerifyCheck::Tier0Isolation)
+                }
+                Self::GlossaryForbiddenSynonyms => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::GlossaryForbiddenSynonyms)
+                }
+                Self::NoPersonalPaths => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::NoPersonalPaths)
+                }
+                Self::TestsBeforeProptests => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::TestsBeforeProptests)
+                }
+                Self::ExternalTestLayout => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::ExternalTestLayout)
+                }
+                Self::ProptestModuleIsolation => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::ProptestModuleIsolation)
+                }
+                Self::BlackboxUnitPropImports => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::BlackboxUnitPropImports)
+                }
+                Self::VerusFeatureForwarding => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerusFeatureForwarding)
+                }
+                Self::VerinCratesEnableVerus => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinCratesEnableVerus)
+                }
+                Self::NoLoadSnapshotUnwrapOrDefault => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::NoLoadSnapshotUnwrapOrDefault)
+                }
+                Self::NoOracleFingerprintSort => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::NoOracleFingerprintSort)
+                }
+                Self::SkillsArtifacts => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::SkillsArtifacts)
+                }
+                Self::GherkinScenarioTagParity => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::GherkinScenarioTagParity)
+                }
+                Self::GherkinNoImplementationLeakage => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::GherkinNoImplementationLeakage)
+                }
+                Self::GenericJsonSchemaId => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::GenericJsonSchemaId)
+                }
+                Self::GithubWorkflowsPinned => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::GithubWorkflowsPinned)
+                }
+                Self::VerinPinParity => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinPinParity)
+                }
+                Self::PortParity => VerifyCheckKind::Ratchet(RatchetVerifyCheck::PortParity),
+                Self::ArchitectureDocParity => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::ArchitectureDocParity)
+                }
+                Self::CrateTierDependencies => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::CrateTierDependencies)
+                }
+                Self::CompositionRootIsolation => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::CompositionRootIsolation)
+                }
+                Self::XtaskCommandDocParity => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::XtaskCommandDocParity)
+                }
+                Self::PlanYamlProvenance => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlProvenance)
+                }
+                Self::PlanYamlPortBudget => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::PlanYamlPortBudget)
+                }
+                Self::ConstraintProvenance => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::ConstraintProvenance)
+                }
+                Self::PreferencesUnionProvenance => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::PreferencesUnionProvenance)
+                }
+                Self::DocRepoPathReferences => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::DocRepoPathReferences)
+                }
+                Self::VerinDomainBacking => {
+                    VerifyCheckKind::Ratchet(RatchetVerifyCheck::VerinDomainBacking)
+                }
+            }
+        }
+    }
+
+    /// Prove that `VerifyCheck::spec_classify` is left-inverted by `spec_from_kind` (injective).
+    pub proof fn lemma_verify_check_classify_bijection(check: VerifyCheck)
+        ensures
+            VerifyCheck::spec_from_kind(check.spec_classify()) == check,
+    {
+    }
+
+    /// Prove that `VerifyCheck::spec_classify` is right-inverted by `spec_from_kind` (surjective).
+    pub proof fn lemma_verify_check_kind_round_trip(kind: VerifyCheckKind)
+        ensures
+            VerifyCheck::spec_from_kind(kind).spec_classify() == kind,
+    {
     }
 }
 

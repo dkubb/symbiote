@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::prelude::*;
 
-use super::{ALLOWLIST_PROVENANCE_DESCRIPTORS, VERIFY_CHECK_DESCRIPTORS, run_all};
+use super::{
+    ALLOWLIST_PROVENANCE_DESCRIPTORS, RatchetVerifyCheck, VERIFY_CHECK_DESCRIPTORS, run_all,
+};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -79,11 +81,19 @@ proptest! {
         let Some(repo_root) = manifest_dir.parent() else {
             return Err(TestCaseError::fail("xtask manifest dir missing parent"));
         };
-        let live_res = run_all(repo_root);
+        let live_res = run_all(repo_root, None);
         prop_assert!(live_res.is_ok(), "run_all failed on workspace root: {:?}", live_res);
 
+        let single_ok = run_all(repo_root, Some(RatchetVerifyCheck::NoPersonalPaths));
+        prop_assert!(single_ok.is_ok(), "single check failed on workspace root: {:?}", single_ok);
+
         let empty = PropTempDir::new(&label).map_err(TestCaseError::fail)?;
-        let empty_res = run_all(&empty.path);
+        let empty_res = run_all(&empty.path, None);
         prop_assert!(empty_res.is_err());
+        let empty_single_err =
+            run_all(&empty.path, Some(RatchetVerifyCheck::GlossaryForbiddenSynonyms));
+        prop_assert!(empty_single_err.is_err());
+        let empty_single_ok = run_all(&empty.path, Some(RatchetVerifyCheck::NoPersonalPaths));
+        prop_assert!(empty_single_ok.is_ok());
     }
 }

@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use proptest::prelude::*;
 
 use super::{
-    CommandHandlers, TaskCommand, dispatch, dispatch_with, is_valid_xtask_command, print_usage,
+    CommandHandlers, TaskCommand, VerifySelection, dispatch, dispatch_with,
+    format_verify_pass_message, is_valid_xtask_command, parse_verify_args, print_usage,
     resolve_repo_root, resolve_repo_root_from, run_cli, run_verify, run_verify_tail,
 };
 
@@ -37,7 +38,7 @@ const STUB_HANDLERS: CommandHandlers = CommandHandlers {
     test: step_ok_or_fail,
     docs: step_ok_or_fail,
     doc_build: step_ok_or_fail,
-    verify: step_ok_or_fail,
+    verify: step_args_ok_or_fail,
     commit_msg: step_args_ok_or_fail,
     verus: step_ok_or_fail,
     coverage: step_args_ok_or_fail,
@@ -110,14 +111,61 @@ proptest! {
             ExitCode::FAILURE
         );
 
-        // dispatch_with covers every TaskCommand variant cleanly
+        // dispatch_with routes empty args for every command and fails closed on
+        // unexpected extra args for every no-argument command.
         CI_STEP_FAIL_AT.store(usize::MAX, Ordering::Release);
         CI_STEP_CALLS.store(0, Ordering::Release);
         let repo = Path::new(".");
-        let extras = [extra_arg];
+        let extras = [extra_arg.clone()];
         for &cmd in TaskCommand::members() {
-            prop_assert!(dispatch_with(cmd, repo, &extras, &STUB_HANDLERS).is_ok());
+            prop_assert!(dispatch_with(cmd, repo, &[], &STUB_HANDLERS).is_ok());
+            let with_extra = dispatch_with(cmd, repo, &extras, &STUB_HANDLERS);
+            if cmd.accepts_extra_args() {
+                prop_assert!(with_extra.is_ok());
+            } else {
+                let err = with_extra.err().unwrap_or_default();
+                prop_assert!(err.contains(cmd.as_str()));
+                prop_assert!(err.contains(&extra_arg));
+            }
         }
+
+        // Verify arg parsing & pass-message formatting contracts.
+        prop_assert_eq!(parse_verify_args(&[]), Ok(VerifySelection::All));
+        prop_assert!(format_verify_pass_message(VerifySelection::All).contains("verify: passed"));
+        for &check in super::domain::VerifyCheck::members() {
+            prop_assert_eq!(
+                parse_verify_args(&["--check".to_owned(), check.as_str().to_owned()]),
+                Ok(VerifySelection::Single(check))
+            );
+            prop_assert_eq!(
+                parse_verify_args(&[format!("--check={}", check.as_str())]),
+                Ok(VerifySelection::Single(check))
+            );
+            prop_assert_eq!(
+                format_verify_pass_message(VerifySelection::Single(check)),
+                format!("verify: passed {}", check.as_str())
+            );
+        }
+        prop_assert!(parse_verify_args(&["--check".to_owned()]).is_err());
+        prop_assert!(parse_verify_args(&["--check".to_owned(), String::new()]).is_err());
+        prop_assert!(parse_verify_args(&["--check=".to_owned()]).is_err());
+        let unknown_check_err = parse_verify_args(&["--check".to_owned(), unknown_cmd.clone()])
+            .err()
+            .unwrap_or_default();
+        prop_assert!(unknown_check_err.contains(&unknown_cmd));
+        prop_assert!(unknown_check_err.contains("check_no_python"));
+        let eq_unknown_arg = format!("--check={unknown_cmd}");
+        prop_assert!(parse_verify_args(&[eq_unknown_arg]).is_err());
+        prop_assert!(parse_verify_args(std::slice::from_ref(&extra_arg)).is_err());
+        prop_assert!(parse_verify_args(&[extra_arg.clone(), unknown_cmd.clone()]).is_err());
+        prop_assert!(
+            parse_verify_args(&[
+                "--check".to_owned(),
+                "check_no_python".to_owned(),
+                extra_arg,
+            ])
+            .is_err()
+        );
 
         // CI stops at whichever step fails (every `?` branch in TaskCommand::Ci)
         for target in 0..9 {
@@ -134,6 +182,14 @@ proptest! {
         prop_assert!(
             dispatch(TaskCommand::Dst, repo, &["--definitely-invalid".to_owned()]).is_err()
         );
+        prop_assert!(
+            dispatch(
+                TaskCommand::Verify,
+                repo,
+                &["--check".to_owned(), unknown_cmd]
+            )
+            .is_err()
+        );
 
         // run_verify_tail both Ok and Err, and run_verify failing early on non-repo temp dir
         prop_assert!(run_verify_tail(repo, |_| Ok(())).is_ok());
@@ -147,13 +203,34 @@ proptest! {
         ));
         drop(std::fs::remove_dir_all(&tmp));
         if std::fs::create_dir_all(&tmp).is_ok() {
-            // 1) fails check_no_python
+            // 1) fails check_no_python (both full suite and single check)
             drop(std::fs::write(tmp.join("bad.py"), "print(1)\n"));
-            prop_assert!(run_verify(&tmp).is_err());
+            prop_assert!(run_verify(&tmp, &[]).is_err());
+            let py_err = run_verify(&tmp, &["--check".to_owned(), "check_no_python".to_owned()]);
+            prop_assert!(
+                py_err
+                    .as_ref()
+                    .is_err_and(|msg| msg.contains("verify check `check_no_python` failed:"))
+            );
+            // Single ratchet check ignores top-level `bad.py` and missing TCB manifest.
+            prop_assert!(
+                run_verify(&tmp, &["--check".to_owned(), "check_no_personal_paths".to_owned()])
+                    .is_ok()
+            );
+            let ratchet_err = run_verify(
+                &tmp,
+                &["--check".to_owned(), "check_glossary_forbidden_synonyms".to_owned()],
+            );
+            let has_ratchet_prefix = ratchet_err
+                .as_ref()
+                .is_err_and(|msg| msg.contains("verify check `check_glossary_forbidden_synonyms` failed:"));
+            prop_assert!(has_ratchet_prefix);
             drop(std::fs::remove_file(tmp.join("bad.py")));
-            // 2) fails check_tcb_manifest (missing docs/verification.md)
-            prop_assert!(run_verify(&tmp).is_err());
-            // 3) pass check_tcb_manifest? Run real run_verify against actual repo_root!
+            // 2) fails check_tcb_manifest (missing docs/verification.md), while single `check_no_python` passes
+            prop_assert!(run_verify(&tmp, &[]).is_err());
+            prop_assert!(
+                run_verify(&tmp, &["--check".to_owned(), "check_no_python".to_owned()]).is_ok()
+            );
             drop(std::fs::remove_dir_all(&tmp));
         }
 
@@ -194,7 +271,7 @@ proptest! {
                         "#![forbid(unsafe_code)]\nfn main() {}\n",
                     ));
                     // Even if TCB fails first on minimal crate set, run_verify on real_root covers full chain!
-                    let _ = run_verify(&syn_dir).is_err();
+                    let _ = run_verify(&syn_dir, &[]).is_err();
                 }
                 drop(std::fs::remove_dir_all(&syn_dir));
             }
@@ -235,7 +312,7 @@ Zero escapes: `#![forbid(unsafe_code)]`, `#[coverage(off)]`, `admit(`, `assume(`
                     "#![forbid(unsafe_code)]\nfn main() {}\n",
                 ));
                 // Fails rust_hygiene (symbiote-petri lacks #![forbid(unsafe_code)])
-                let r_hyg = run_verify(&t3);
+                let r_hyg = run_verify(&t3, &[]);
                 prop_assert!(r_hyg.is_err());
 
                 // Fix rust_hygiene -> fail tier0_isolation (harness word `session` in Tier 0)
@@ -243,7 +320,7 @@ Zero escapes: `#![forbid(unsafe_code)]`, `#[coverage(off)]`, `admit(`, `assume(`
                     t3.join("crates/symbiote-petri/src/lib.rs"),
                     "#![forbid(unsafe_code)]\npub fn session() {}\n",
                 ));
-                let r_t0 = run_verify(&t3);
+                let r_t0 = run_verify(&t3, &[]);
                 prop_assert!(r_t0.is_err());
 
                 // Fix tier0_isolation -> reaches run_verify_tail (which fails on missing spec/GLOSSARY.md)
@@ -251,7 +328,7 @@ Zero escapes: `#![forbid(unsafe_code)]`, `#[coverage(off)]`, `admit(`, `assume(`
                     t3.join("crates/symbiote-petri/src/lib.rs"),
                     "#![forbid(unsafe_code)]\npub fn ok() {}\n",
                 ));
-                let r_tail = run_verify(&t3);
+                let r_tail = run_verify(&t3, &[]);
                 prop_assert!(r_tail.is_err());
                 drop(std::fs::remove_dir_all(&t3));
             }
