@@ -308,8 +308,16 @@ impl ProcessRunner for Workshop {
         if let Some(exit) = self.ends.pop_front() {
             return Ok(Some(ProcessOutput::new(exit, "", "error: made to fail")));
         }
-        let told = match spec.program.as_str() {
-            "ast-grep" if !is_autofix => Self::ast_grep(&words, &dir, commit),
+        let told = match (spec.program.as_str(), words.as_slice()) {
+            ("ast-grep", _) if !is_autofix => Self::ast_grep(&words, &dir, commit),
+            ("cargo", ["test", ..]) if !is_autofix => Self::end(
+                0,
+                "running 1 test\ntest some_test ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+            ),
+            ("cargo", ["xtask", "verify", "--check", name]) if !is_autofix => {
+                Self::end(0, &format!("verify: passed {name}\n"))
+            }
+            ("cargo", ["xtask", "verify"]) if !is_autofix => Self::end(0, "verify: passed\n"),
             _ => Self::end(0, ""),
         };
         self.has_changes |= is_autofix;
@@ -327,9 +335,9 @@ fn workshop_opts(dir: &Path, candidate: &str) -> Result<BablFBacktestOptions, St
     Ok(opts)
 }
 
-/// Known flaw: `T-BUG-BACKTEST-BROKEN-DETECTOR-IS-CATCH`. Remove `should_panic` with the fix.
+/// `@BABL-21`: A detector that is killed by a signal or exits with a tool error
+/// fails closed without producing a backtest verdict or writing to the signal log.
 #[test]
-#[should_panic(expected = "a detector did not run, and the backtest has a result")]
 fn detector_that_does_not_run_gives_no_result() {
     let dir = fresh_dir("no-run");
     let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
@@ -355,6 +363,49 @@ fn detector_that_does_not_run_gives_no_result() {
         refused == [true; 4] && is_same,
         "a detector did not run, and the backtest has a result: {refused:?}"
     );
+}
+
+/// `@BABL-21`: Cargo-backed detectors (`ClippyConfig`, `GeneratorImprovement`, and
+/// `XtaskVerifyCheck`) also fail closed on compile errors, zero matching tests, or
+/// unconfirmed verify checks without writing to the signal log.
+#[test]
+fn broken_cargo_detectors_give_no_result_and_preserve_signal_log() {
+    let dir = fresh_dir("cargo-no-run");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    drop(workshop_opts(&dir, "rule.yml").expect("seed log"));
+    let log_before = fs::read(dir.join("signals.jsonl")).expect("a log");
+    let clock = ManualClock::new();
+
+    // Clippy compile error (exit 101 with non-JSON error text) on pre-fix -> Err.
+    let mut clippy_opts = base_opts(&dir).expect("clippy opts");
+    clippy_opts.detector_kind = CandidateDetectorKind::ClippyConfig;
+    let mut tools = Workshop::new(dir.clone());
+    tools.ends.extend([ProcessExit::Exited(ExitCode::new(101)), ProcessExit::SUCCESS]);
+    let res = execute_babl_f_backtest_with_ports(&clippy_opts, &mut tools, &clock, &ids);
+    assert!(res.is_err(), "clippy compile error must fail closed: {res:?}");
+
+    // GeneratorImprovement with 0 matching tests (exit 0 without test summary) -> Err.
+    let mut test_opts = base_opts(&dir).expect("test opts");
+    test_opts.detector_kind = CandidateDetectorKind::GeneratorImprovement;
+    test_opts.candidate =
+        CandidateSpec::try_new("missing_test".to_owned()).expect("candidate spec");
+    let mut tools = Workshop::new(dir.clone());
+    tools.ends.extend([ProcessExit::SUCCESS, ProcessExit::SUCCESS]);
+    let res = execute_babl_f_backtest_with_ports(&test_opts, &mut tools, &clock, &ids);
+    assert!(res.is_err(), "zero-test run must fail closed: {res:?}");
+
+    // XtaskVerifyCheck with exit 101 (xtask failed to compile) -> Err.
+    let mut verify_opts = base_opts(&dir).expect("verify opts");
+    verify_opts.detector_kind = CandidateDetectorKind::XtaskVerifyCheck;
+    verify_opts.candidate = CandidateSpec::try_new("glossary".to_owned()).expect("candidate spec");
+    let mut tools = Workshop::new(dir.clone());
+    tools.ends.extend([ProcessExit::Exited(ExitCode::new(101)), ProcessExit::SUCCESS]);
+    let res = execute_babl_f_backtest_with_ports(&verify_opts, &mut tools, &clock, &ids);
+    assert!(res.is_err(), "xtask compile error must fail closed: {res:?}");
+
+    let log_after = fs::read(dir.join("signals.jsonl")).expect("a log");
+    drop(fs::remove_dir_all(&dir));
+    assert_eq!(log_before, log_after, "failed detectors must not write to the signal log");
 }
 
 /// Known flaw: `T-BUG-BACKTEST-PATTERN-NEVER-RUNS`. Remove `should_panic` with the fix.

@@ -12,20 +12,21 @@
 //! `DraftBranch` via `cargo clippy --fix` / `ast-grep --rewrite`) strictly for
 //! already-ratified rules without ever mutating `main`.
 
+use core::num::NonZeroU32;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProcessOutput,
-    ProcessRunner, ProgramName, SharedBuildCacheMode, WorkingDir,
+    ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProcessExit,
+    ProcessOutput, ProcessRunner, ProgramName, SharedBuildCacheMode, WorkingDir,
 };
 use symbiote_babl::{
     AffectedCrates, AutofixToolKind, BacktestEventParams, BacktestVerdict, BurndownGateStatus,
     BurndownMode, CandidateDetectorKind, CandidateSpec, CausalParents, ClaimStatus, FootprintBytes,
     FootprintLines, FootprintRuntimeMs, GitOid, LinkedTags, MaintenanceFootprint, ProposalPayload,
     ReproWitness, RuleId, SignalBody, SignalEvent, SignalLog, SignalSummary, WorkStratum,
-    build_backtest_signal_event, check_backtest_verdict, evaluate_burndown_gate,
-    format_backtest_summary_text,
+    build_backtest_signal_event, evaluate_burndown_gate, format_backtest_summary_text,
 };
 use symbiote_event_log::EventId;
 use symbiote_kernel::sha256_hex;
@@ -121,6 +122,243 @@ verin::verus! {
                 <= MAX_BURNDOWN_TASK_ID_BYTES,
     {
     }
+
+    /// Closed three-state outcome of one candidate detector run against a single commit.
+    ///
+    /// Separates confirmed zero-finding runs ([`Self::Clean`]), runs with positive
+    /// matching findings ([`Self::Findings`]), and killed, broken, uncompilable, or
+    /// zero-test runs ([`Self::DidNotRun`]) so a non-zero error exit can never
+    /// fabricate a backtest catch.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum DetectorRunOutcome {
+        /// Detector ran and reported zero matching findings.
+        Clean,
+        /// Detector ran and reported one or more matching findings (`>= 1`).
+        Findings(NonZeroU32),
+        /// Detector did not run cleanly (signal kill, tool error, compile error, or zero tests).
+        DidNotRun,
+    }
+
+    /// Evaluated pre-fix and post-fix backtest pair produced only when both runs executed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct BacktestEvaluation {
+        /// Whether the pre-fix detector run reported one or more matching findings.
+        pub pre_fix_caught: bool,
+        /// Count of matching findings emitted on the post-fix commit (`0` when `Clean`).
+        pub post_fix_false_positives: u32,
+        /// Verified [`BacktestVerdict`] for this pair.
+        pub verdict: BacktestVerdict,
+    }
+
+    /// Spec-level classification of a single detector run from its [`ProcessExit`]
+    /// and detector-specific execution evidence.
+    ///
+    /// - Any [`ProcessExit::Signaled`] exit is always [`DetectorRunOutcome::DidNotRun`].
+    /// - Exit `0` is [`DetectorRunOutcome::Clean`] iff `confirmed_clean` holds.
+    /// - A non-zero exit is [`DetectorRunOutcome::Findings`] iff `finding_exit_allowed`
+    ///   holds and `findings` is `Some(count)`.
+    /// - Every other exit or unconfirmed output is [`DetectorRunOutcome::DidNotRun`].
+    pub open spec fn spec_classify_detector_outcome(
+        exit: ProcessExit,
+        confirmed_clean: bool,
+        finding_exit_allowed: bool,
+        findings: Option<NonZeroU32>,
+    ) -> DetectorRunOutcome {
+        match exit {
+            ProcessExit::Signaled => DetectorRunOutcome::DidNotRun,
+            ProcessExit::Exited(code) => {
+                if code.spec_value() == 0 {
+                    if confirmed_clean {
+                        DetectorRunOutcome::Clean
+                    } else {
+                        DetectorRunOutcome::DidNotRun
+                    }
+                } else if finding_exit_allowed {
+                    match findings {
+                        Some(count) => DetectorRunOutcome::Findings(count),
+                        None => DetectorRunOutcome::DidNotRun,
+                    }
+                } else {
+                    DetectorRunOutcome::DidNotRun
+                }
+            }
+        }
+    }
+
+    /// Classify one detector run from its [`ProcessExit`] and parsed execution evidence.
+    #[must_use]
+    pub const fn classify_detector_outcome(
+        exit: ProcessExit,
+        confirmed_clean: bool,
+        finding_exit_allowed: bool,
+        findings: Option<NonZeroU32>,
+    ) -> (out: DetectorRunOutcome)
+        ensures
+            out == spec_classify_detector_outcome(
+                exit,
+                confirmed_clean,
+                finding_exit_allowed,
+                findings,
+            ),
+            (exit == ProcessExit::Signaled) ==> (out == DetectorRunOutcome::DidNotRun),
+            (out matches DetectorRunOutcome::Findings(_)) ==> (
+                exit != ProcessExit::Signaled
+                && !exit.spec_is_success()
+                && finding_exit_allowed
+                && findings is Some
+            ),
+            (out == DetectorRunOutcome::Clean) ==> (
+                exit.spec_is_success() && confirmed_clean
+            ),
+    {
+        match exit {
+            ProcessExit::Signaled => DetectorRunOutcome::DidNotRun,
+            ProcessExit::Exited(code) => {
+                if code.as_u8() == 0 {
+                    if confirmed_clean {
+                        DetectorRunOutcome::Clean
+                    } else {
+                        DetectorRunOutcome::DidNotRun
+                    }
+                } else if finding_exit_allowed {
+                    match findings {
+                        Some(count) => DetectorRunOutcome::Findings(count),
+                        None => DetectorRunOutcome::DidNotRun,
+                    }
+                } else {
+                    DetectorRunOutcome::DidNotRun
+                }
+            }
+        }
+    }
+
+    /// Spec decision combining pre-fix and post-fix [`DetectorRunOutcome`] values.
+    ///
+    /// Fails closed (`None`) whenever either run is [`DetectorRunOutcome::DidNotRun`],
+    /// so a broken detector can never produce a [`BacktestVerdict`] or write a signal.
+    pub open spec fn spec_decide_backtest_evaluation(
+        pre: DetectorRunOutcome,
+        post: DetectorRunOutcome,
+    ) -> Option<BacktestEvaluation> {
+        match (pre, post) {
+            (DetectorRunOutcome::DidNotRun, _) | (_, DetectorRunOutcome::DidNotRun) => None,
+            (DetectorRunOutcome::Clean, DetectorRunOutcome::Clean) => Some(BacktestEvaluation {
+                pre_fix_caught: false,
+                post_fix_false_positives: 0,
+                verdict: BacktestVerdict::MissedPreFix,
+            }),
+            (DetectorRunOutcome::Clean, DetectorRunOutcome::Findings(fp)) => {
+                Some(BacktestEvaluation {
+                    pre_fix_caught: false,
+                    post_fix_false_positives: fp.get(),
+                    verdict: BacktestVerdict::MissedPreFix,
+                })
+            }
+            (DetectorRunOutcome::Findings(_), DetectorRunOutcome::Clean) => {
+                Some(BacktestEvaluation {
+                    pre_fix_caught: true,
+                    post_fix_false_positives: 0,
+                    verdict: BacktestVerdict::CleanCatch,
+                })
+            }
+            (DetectorRunOutcome::Findings(_), DetectorRunOutcome::Findings(fp)) => {
+                Some(BacktestEvaluation {
+                    pre_fix_caught: true,
+                    post_fix_false_positives: fp.get(),
+                    verdict: BacktestVerdict::PostFixFalsePositive,
+                })
+            }
+        }
+    }
+
+    /// Decide the [`BacktestEvaluation`] from pre-fix and post-fix [`DetectorRunOutcome`]s,
+    /// returning `None` fail-closed whenever either run is [`DetectorRunOutcome::DidNotRun`].
+    #[must_use]
+    pub const fn decide_backtest_evaluation(
+        pre: DetectorRunOutcome,
+        post: DetectorRunOutcome,
+    ) -> (out: Option<BacktestEvaluation>)
+        ensures
+            out == spec_decide_backtest_evaluation(pre, post),
+            (pre == DetectorRunOutcome::DidNotRun || post == DetectorRunOutcome::DidNotRun)
+                <==> (out is None),
+            out matches Some(eval) ==> (
+                (eval.verdict == BacktestVerdict::CleanCatch)
+                    <==> (eval.pre_fix_caught && eval.post_fix_false_positives == 0)
+            ),
+            out matches Some(eval) ==> (
+                (eval.verdict == BacktestVerdict::MissedPreFix) <==> !eval.pre_fix_caught
+            ),
+            out matches Some(eval) ==> (
+                (eval.verdict == BacktestVerdict::PostFixFalsePositive)
+                    <==> (eval.pre_fix_caught && eval.post_fix_false_positives > 0)
+            ),
+            out matches Some(eval) ==> (
+                (eval.verdict == BacktestVerdict::CleanCatch)
+                    <==> (pre matches DetectorRunOutcome::Findings(_)
+                        && post == DetectorRunOutcome::Clean)
+            ),
+    {
+        match (pre, post) {
+            (DetectorRunOutcome::DidNotRun, _) | (_, DetectorRunOutcome::DidNotRun) => None,
+            (DetectorRunOutcome::Clean, DetectorRunOutcome::Clean) => Some(BacktestEvaluation {
+                pre_fix_caught: false,
+                post_fix_false_positives: 0,
+                verdict: BacktestVerdict::MissedPreFix,
+            }),
+            (DetectorRunOutcome::Clean, DetectorRunOutcome::Findings(fp)) => {
+                Some(BacktestEvaluation {
+                    pre_fix_caught: false,
+                    post_fix_false_positives: fp.get(),
+                    verdict: BacktestVerdict::MissedPreFix,
+                })
+            }
+            (DetectorRunOutcome::Findings(_), DetectorRunOutcome::Clean) => {
+                Some(BacktestEvaluation {
+                    pre_fix_caught: true,
+                    post_fix_false_positives: 0,
+                    verdict: BacktestVerdict::CleanCatch,
+                })
+            }
+            (DetectorRunOutcome::Findings(_), DetectorRunOutcome::Findings(fp)) => {
+                Some(BacktestEvaluation {
+                    pre_fix_caught: true,
+                    post_fix_false_positives: fp.get(),
+                    verdict: BacktestVerdict::PostFixFalsePositive,
+                })
+            }
+        }
+    }
+
+    /// Formal proof that a signaled detector exit never produces `Findings` or `Clean`,
+    /// regardless of parsed stdout/stderr evidence flags.
+    pub(crate) proof fn lemma_signaled_detector_never_produces_findings(
+        confirmed_clean: bool,
+        finding_exit_allowed: bool,
+        findings: Option<NonZeroU32>,
+    )
+        ensures
+            spec_classify_detector_outcome(
+                ProcessExit::Signaled,
+                confirmed_clean,
+                finding_exit_allowed,
+                findings,
+            ) == DetectorRunOutcome::DidNotRun,
+    {
+    }
+
+    /// Formal proof that a `DidNotRun` outcome on either pre-fix or post-fix never
+    /// produces a [`BacktestEvaluation`] (so no [`BacktestVerdict`] or signal can be emitted).
+    pub(crate) proof fn lemma_did_not_run_never_produces_verdict(
+        pre: DetectorRunOutcome,
+        post: DetectorRunOutcome,
+    )
+        requires
+            pre == DetectorRunOutcome::DidNotRun || post == DetectorRunOutcome::DidNotRun,
+        ensures
+            spec_decide_backtest_evaluation(pre, post) is None,
+    {
+    }
 }
 
 /// Closed four-state classification comparing a ratified [`RuleId`] in the signal
@@ -181,6 +419,15 @@ verin::verus! {
             matches!(self, Self::Verified)
         }
     }
+}
+
+/// Classified result of one candidate detector subprocess execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedDetectorRun {
+    /// Closed three-state outcome (`Clean`, `Findings(count)`, or `DidNotRun`).
+    pub outcome: DetectorRunOutcome,
+    /// Bounded single-line printable catch witness when `outcome` is [`DetectorRunOutcome::Findings`].
+    pub witness: Option<String>,
 }
 
 /// Bounded raw draft branch name supplied to `sym babl-f backtest --draft-branch` (`1..=256` printable bytes).
@@ -784,31 +1031,326 @@ pub fn build_maintenance_footprint(
     })
 }
 
-/// Count non-empty diagnostic findings emitted by a failing detector process.
-#[must_use]
-pub fn count_detector_findings(stdout: &str, stderr: &str, exit_success: bool) -> u32 {
-    if exit_success {
-        return 0;
-    }
-    let primary = if stdout.trim_ascii().is_empty() { stderr } else { stdout };
-    let non_empty = primary.lines().filter(|line| !line.trim_ascii().is_empty()).count();
-    clamp_finding_count(non_empty.max(1))
+fn sanitize_single_line(raw: &str) -> String {
+    raw.trim_ascii().chars().filter(|ch| !ch.is_control()).take(256).collect()
 }
 
-/// Extract a bounded single-line printable catch witness from failing detector output.
-#[must_use]
-pub fn extract_catch_witness(stdout: &str, stderr: &str, exit_success: bool) -> Option<String> {
-    if exit_success {
-        return None;
+fn first_non_empty_sanitized_line(primary: &str, fallback: &str) -> Option<String> {
+    let text = if primary.trim_ascii().is_empty() { fallback } else { primary };
+    text.lines().map(sanitize_single_line).find(|line| !line.is_empty())
+}
+
+fn nonzero_finding_count(count: usize) -> Option<NonZeroU32> {
+    NonZeroU32::new(clamp_finding_count(count))
+}
+
+fn nonzero_finding_count_u64(count: u64) -> Option<NonZeroU32> {
+    NonZeroU32::new(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+fn normalize_lint_name(raw: &str) -> String {
+    raw.trim_ascii()
+        .chars()
+        .map(|ch| if ch == '-' { '_' } else { ch.to_ascii_lowercase() })
+        .collect()
+}
+
+fn clippy_message_matches_candidate(msg: &Value, target_lint: &str) -> bool {
+    let code_matches = msg
+        .get("code")
+        .and_then(|code| code.get("code"))
+        .and_then(Value::as_str)
+        .is_some_and(|code| normalize_lint_name(code) == target_lint);
+    if code_matches {
+        return true;
     }
-    let primary = if stderr.trim_ascii().is_empty() { stdout } else { stderr };
-    let first_line = primary
+    msg.get("children").and_then(Value::as_array).is_some_and(|children| {
+        children.iter().any(|child| {
+            child.get("message").and_then(Value::as_str).is_some_and(|text| {
+                let norm = normalize_lint_name(text);
+                norm.contains("requested on the command line with") && norm.contains(target_lint)
+            })
+        })
+    })
+}
+
+fn parse_clippy_findings(
+    candidate: &CandidateSpec,
+    stdout: &str,
+) -> (Option<NonZeroU32>, Option<String>) {
+    let target_lint = normalize_lint_name(candidate.as_str());
+    let mut count = 0usize;
+    let mut witness: Option<String> = None;
+    for line in stdout.lines() {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if val.get("reason").and_then(Value::as_str) != Some("compiler-message") {
+            continue;
+        }
+        let Some(msg) = val.get("message") else {
+            continue;
+        };
+        if msg.get("level").and_then(Value::as_str) != Some("error")
+            || !clippy_message_matches_candidate(msg, &target_lint)
+        {
+            continue;
+        }
+        count = count.saturating_add(1);
+        if witness.is_none() {
+            let rendered = msg
+                .get("rendered")
+                .and_then(Value::as_str)
+                .and_then(|text| first_non_empty_sanitized_line(text, ""));
+            let summary = msg
+                .get("message")
+                .and_then(Value::as_str)
+                .map(sanitize_single_line)
+                .filter(|line| !line.is_empty());
+            witness = rendered.or(summary);
+        }
+    }
+    (nonzero_finding_count(count), witness)
+}
+
+fn format_ast_grep_json_witness(obj: &Value) -> Option<String> {
+    let file = obj.get("file").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let line_num = obj
+        .get("range")
+        .and_then(|r| r.get("start"))
+        .and_then(|s| s.get("line"))
+        .and_then(Value::as_u64)
+        .map(|l| l.saturating_add(1));
+    let detail = obj
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim_ascii().is_empty())
+        .or_else(|| {
+            obj.get("ruleId").and_then(Value::as_str).filter(|s| !s.trim_ascii().is_empty())
+        })
+        .or_else(|| obj.get("text").and_then(Value::as_str).filter(|s| !s.trim_ascii().is_empty()));
+    let formatted = match (file, line_num, detail) {
+        (Some(f), Some(l), Some(d)) => format!("{f}:{l}: {d}"),
+        (Some(f), None, Some(d)) => format!("{f}: {d}"),
+        (_, _, Some(d)) => d.to_owned(),
+        (Some(f), _, None) => f.to_owned(),
+        (None, _, None) => return None,
+    };
+    let sanitized = sanitize_single_line(&formatted);
+    (!sanitized.is_empty()).then_some(sanitized)
+}
+
+fn parse_ast_grep_error_summary_count(text: &str) -> Option<NonZeroU32> {
+    for line in text.lines() {
+        if let Some(after) = line.trim_ascii().strip_prefix("Error:")
+            && let Some((num_part, _)) = after.split_once("error(s) found in code")
+            && let Ok(parsed) = num_part.trim_ascii().parse::<u32>()
+            && let Some(nz) = NonZeroU32::new(parsed)
+        {
+            return Some(nz);
+        }
+    }
+    None
+}
+
+fn parse_ast_grep_findings(output: &ProcessOutput) -> (Option<NonZeroU32>, Option<String>) {
+    let trimmed_stdout = output.stdout.trim_ascii();
+    if trimmed_stdout.starts_with('[')
+        && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed_stdout)
+    {
+        let mut count = 0usize;
+        let mut witness = None;
+        for item in &items {
+            if item.is_object() {
+                count = count.saturating_add(1);
+                if witness.is_none() {
+                    witness = format_ast_grep_json_witness(item);
+                }
+            }
+        }
+        return (nonzero_finding_count(count), witness);
+    }
+
+    let mut stream_count = 0usize;
+    let mut witness = None;
+    for line in output.stdout.lines() {
+        if let Ok(val) = serde_json::from_str::<Value>(line)
+            && val.is_object()
+        {
+            stream_count = stream_count.saturating_add(1);
+            if witness.is_none() {
+                witness = format_ast_grep_json_witness(&val);
+            }
+        }
+    }
+    if let Some(nz) = nonzero_finding_count(stream_count) {
+        return (Some(nz), witness);
+    }
+
+    let summary_count = parse_ast_grep_error_summary_count(&output.stderr)
+        .or_else(|| parse_ast_grep_error_summary_count(&output.stdout));
+    let count = summary_count.unwrap_or(NonZeroU32::MIN);
+    let fallback_witness = first_non_empty_sanitized_line(&output.stderr, &output.stdout);
+    (Some(count), fallback_witness)
+}
+
+fn parse_cargo_test_counts(stdout: &str) -> (u64, u64) {
+    let mut passed = 0u64;
+    let mut failed = 0u64;
+    for line in stdout.lines() {
+        let Some(after_prefix) = line.trim_ascii().strip_prefix("test result:") else {
+            continue;
+        };
+        let Some((_, stats)) = after_prefix.split_once('.') else {
+            continue;
+        };
+        for seg in stats.split(';') {
+            let trimmed = seg.trim_ascii();
+            if let Some(num) = trimmed.strip_suffix(" passed") {
+                if let Ok(n) = num.trim_ascii().parse::<u64>() {
+                    passed = passed.saturating_add(n);
+                }
+            } else if let Some(num) = trimmed.strip_suffix(" failed")
+                && let Ok(n) = num.trim_ascii().parse::<u64>()
+            {
+                failed = failed.saturating_add(n);
+            }
+        }
+    }
+    (passed, failed)
+}
+
+fn extract_cargo_test_failure_witness(stdout: &str) -> Option<String> {
+    stdout
         .lines()
-        .map(str::trim_ascii)
-        .find(|line| !line.is_empty())
-        .unwrap_or("detector exited with non-zero status");
-    let sanitized: String = first_line.chars().filter(|ch| !ch.is_control()).take(256).collect();
-    Some(sanitized)
+        .map(sanitize_single_line)
+        .find(|line| line.starts_with("test ") && line.ends_with("... FAILED"))
+        .or_else(|| {
+            stdout
+                .lines()
+                .map(sanitize_single_line)
+                .find(|line| line.starts_with("test result: FAILED"))
+        })
+}
+
+const XTASK_INVOCATION_ERROR_MARKERS: &[&str] =
+    &["unknown verify check", "unknown argument", "unexpected argument", "unrecognized", "usage:"];
+
+fn has_xtask_invocation_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    XTASK_INVOCATION_ERROR_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn parse_xtask_verify_findings(
+    candidate: &CandidateSpec,
+    output: &ProcessOutput,
+) -> (Option<NonZeroU32>, Option<String>) {
+    let spec = candidate.as_str();
+    let is_all_verify = spec == "verify";
+    let has_verify_failure = output.stderr.contains("xtask `verify` failed:")
+        || output.stdout.contains("xtask `verify` failed:");
+    let mentions_candidate =
+        is_all_verify || output.stderr.contains(spec) || output.stdout.contains(spec);
+    let is_invocation_error =
+        has_xtask_invocation_error(&output.stderr) || has_xtask_invocation_error(&output.stdout);
+    if has_verify_failure && mentions_candidate && !is_invocation_error {
+        let witness = output
+            .stderr
+            .lines()
+            .chain(output.stdout.lines())
+            .map(sanitize_single_line)
+            .find(|line| line.contains("xtask `verify` failed:"));
+        (Some(NonZeroU32::MIN), witness)
+    } else {
+        (None, None)
+    }
+}
+
+/// Classify a detector subprocess [`ProcessOutput`] into a closed [`DetectorRunOutcome`]
+/// and optional catch witness according to `kind` and `candidate`.
+///
+/// Signal terminations (`ProcessExit::Signaled`), unsupported exit codes, compile errors,
+/// unreadable rule files, zero-test runs, and unconfirmed `xtask verify` runs classify as
+/// [`DetectorRunOutcome::DidNotRun`].
+#[must_use]
+pub fn classify_detector_run(
+    kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+    output: &ProcessOutput,
+) -> ClassifiedDetectorRun {
+    let exit_code = output.exit.exit_code().map(symbiote_adapter_cli::ExitCode::as_u8);
+    let (confirmed_clean, finding_exit_allowed, findings, witness) = match kind {
+        CandidateDetectorKind::ClippyConfig => {
+            let finding_exit_allowed = exit_code == Some(101);
+            let (findings, witness) = if finding_exit_allowed {
+                parse_clippy_findings(candidate, &output.stdout)
+            } else {
+                (None, None)
+            };
+            (true, finding_exit_allowed, findings, witness)
+        }
+        CandidateDetectorKind::AstGrepRule => {
+            let finding_exit_allowed = exit_code == Some(1);
+            let (findings, witness) =
+                if finding_exit_allowed { parse_ast_grep_findings(output) } else { (None, None) };
+            (true, finding_exit_allowed, findings, witness)
+        }
+        CandidateDetectorKind::XtaskVerifyCheck => {
+            let spec = candidate.as_str();
+            let confirmed_clean = if spec == "verify" {
+                output.stdout.contains("verify: passed")
+            } else {
+                let expected = format!("verify: passed {spec}");
+                output.stdout.lines().any(|line| line.trim_ascii() == expected)
+            };
+            let finding_exit_allowed = exit_code == Some(1);
+            let (findings, witness) = if finding_exit_allowed {
+                parse_xtask_verify_findings(candidate, output)
+            } else {
+                (None, None)
+            };
+            (confirmed_clean, finding_exit_allowed, findings, witness)
+        }
+        CandidateDetectorKind::GeneratorImprovement => {
+            let (passed, failed) = parse_cargo_test_counts(&output.stdout);
+            let confirmed_clean = passed > 0 && failed == 0;
+            let finding_exit_allowed = exit_code == Some(101);
+            let findings =
+                if finding_exit_allowed { nonzero_finding_count_u64(failed) } else { None };
+            let witness = findings.and_then(|_| extract_cargo_test_failure_witness(&output.stdout));
+            (confirmed_clean, finding_exit_allowed, findings, witness)
+        }
+    };
+    let outcome =
+        classify_detector_outcome(output.exit, confirmed_clean, finding_exit_allowed, findings);
+    let final_witness = match outcome {
+        DetectorRunOutcome::Findings(_) => Some(
+            witness
+                .or_else(|| first_non_empty_sanitized_line(&output.stderr, &output.stdout))
+                .unwrap_or_else(|| format!("{} detector reported findings", kind.as_str())),
+        ),
+        DetectorRunOutcome::Clean | DetectorRunOutcome::DidNotRun => None,
+    };
+    ClassifiedDetectorRun { outcome, witness: final_witness }
+}
+
+fn format_detector_did_not_run_error(
+    side: &'static str,
+    kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+    output: &ProcessOutput,
+) -> RunnerError {
+    let excerpt = first_non_empty_sanitized_line(&output.stderr, &output.stdout)
+        .unwrap_or_else(|| "no detector output".to_owned());
+    RunnerError::Io {
+        operation: "evaluate backtest detector",
+        detail: format!(
+            "{side}-fix {} detector `{}` did not run (exit {}): {excerpt}",
+            kind.as_str(),
+            candidate.as_str(),
+            output.exit,
+        ),
+    }
 }
 
 fn is_yaml_rule_path(spec: &str) -> bool {
@@ -833,6 +1375,7 @@ pub fn detector_command_spec(
                 "clippy".to_owned(),
                 "--workspace".to_owned(),
                 "--all-targets".to_owned(),
+                "--message-format=json".to_owned(),
                 "--".to_owned(),
                 "-D".to_owned(),
                 spec.to_owned(),
@@ -847,6 +1390,7 @@ pub fn detector_command_spec(
                         "--rule".to_owned(),
                         spec.to_owned(),
                         "--error".to_owned(),
+                        "--json=stream".to_owned(),
                         ".".to_owned(),
                     ]),
                 )
@@ -1381,6 +1925,16 @@ fn run_pre_and_post_backtest(
         opts.timeout_secs,
         cleaned_worktrees,
     )?;
+    let pre_classified = classify_detector_run(opts.detector_kind, &opts.candidate, &pre_out);
+    if decide_backtest_evaluation(pre_classified.outcome, DetectorRunOutcome::Clean).is_none() {
+        return Err(format_detector_did_not_run_error(
+            "pre",
+            opts.detector_kind,
+            &opts.candidate,
+            &pre_out,
+        ));
+    }
+
     let (post_out, post_ms) = evaluate_commit_in_detached_worktree(
         runner,
         clock,
@@ -1396,13 +1950,21 @@ fn run_pre_and_post_backtest(
         opts.timeout_secs,
         cleaned_worktrees,
     )?;
+    let post_classified = classify_detector_run(opts.detector_kind, &opts.candidate, &post_out);
+    let Some(eval) = decide_backtest_evaluation(pre_classified.outcome, post_classified.outcome)
+    else {
+        return Err(format_detector_did_not_run_error(
+            "post",
+            opts.detector_kind,
+            &opts.candidate,
+            &post_out,
+        ));
+    };
 
-    let pre_fix_caught = !pre_out.exit.is_success();
-    let pre_fix_witness =
-        extract_catch_witness(&pre_out.stdout, &pre_out.stderr, pre_out.exit.is_success());
-    let post_fix_false_positives =
-        count_detector_findings(&post_out.stdout, &post_out.stderr, post_out.exit.is_success());
-    let verdict = check_backtest_verdict(pre_fix_caught, post_fix_false_positives);
+    let pre_fix_caught = eval.pre_fix_caught;
+    let pre_fix_witness = pre_classified.witness;
+    let post_fix_false_positives = eval.post_fix_false_positives;
+    let verdict = eval.verdict;
     let (spec_lines, spec_bytes) =
         measure_candidate_spec_footprint(&opts.repo_path, &opts.candidate);
     let footprint =

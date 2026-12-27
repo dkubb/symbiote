@@ -27,15 +27,17 @@ use symbiote_runtime::{
 use symbiote_babl_runner::babl_f::{BABLF_BACKTEST_PRODUCER_ID, ProducerHeads};
 use symbiote_babl_runner::backtest::{
     BACKTEST_RULE_ID_SLUG_MAX_LEN, BACKTEST_SCRATCH_ROOT_DIR_NAME, BACKTEST_SHORT_DIGEST_HEX_LEN,
-    BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN, BablFBacktestOptions, BacktestPrograms,
-    BacktestRuntimeBins, BurndownReport, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS,
-    DraftBranchName, RatifiedCandidateCheck, admit_and_encode_backtest_event, autofix_command_spec,
-    build_backtest_event_from_summary, build_maintenance_footprint, candidate_short_digest_hex,
-    clamp_finding_count, count_detector_findings, default_autofix_tool_for,
+    BACKTEST_TARGET_PREFIX, BURNDOWN_TASK_ID_SLUG_MAX_LEN, BablFBacktestOptions,
+    BacktestEvaluation, BacktestPrograms, BacktestRuntimeBins, BurndownReport,
+    ClassifiedDetectorRun, DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS,
+    DetectorRunOutcome, DraftBranchName, RatifiedCandidateCheck, admit_and_encode_backtest_event,
+    autofix_command_spec, build_backtest_event_from_summary, build_maintenance_footprint,
+    candidate_short_digest_hex, clamp_finding_count, classify_detector_outcome,
+    classify_detector_run, decide_backtest_evaluation, default_autofix_tool_for,
     derive_burndown_task_id, derive_default_rule_id_with_content,
     derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
-    execute_babl_f_backtest_with_programs, execute_draft_branch_burndown, extract_catch_witness,
+    execute_babl_f_backtest_with_programs, execute_draft_branch_burndown,
     measure_candidate_spec_footprint, parse_autofix_tool_kind_arg, parse_backtest_repo_path,
     parse_backtest_rule_id, parse_backtest_summary, parse_backtest_working_dir,
     parse_burndown_mode_arg, parse_candidate_detector_kind_arg, parse_porcelain_changed_files,
@@ -85,6 +87,21 @@ impl PropRunner {
     fn env(code: u8, stdout: &str, stderr: &str) -> PropStep {
         let exit = ProcessExit::Exited(ExitCode::new(code));
         PropStep::Env(Ok(Some(ProcessOutput::new(exit, stdout, stderr))))
+    }
+
+    fn env_signaled(stderr: &str) -> PropStep {
+        PropStep::Env(Ok(Some(ProcessOutput::new(ProcessExit::Signaled, "", stderr))))
+    }
+
+    fn clippy_hit() -> PropStep {
+        Self::env(
+            101,
+            concat!(
+                r#"{"reason":"compiler-message","message":{"level":"error","message":"used unwrap","code":{"code":"clippy::unwrap_used"},"rendered":"src/lib.rs:1: error: clippy::unwrap_used\n"}}"#,
+                "\n"
+            ),
+            "",
+        )
     }
 }
 
@@ -353,16 +370,6 @@ proptest! {
             prop_assert!(build_maintenance_footprint(1, 1, u64::from(MAX_FOOTPRINT_RUNTIME_MS) + 1, 0, CandidateDetectorKind::ClippyConfig).is_err());
             prop_assert!(build_maintenance_footprint(1, 1, 0, u64::from(MAX_FOOTPRINT_RUNTIME_MS) + 1, CandidateDetectorKind::ClippyConfig).is_err());
 
-            prop_assert_eq!(count_detector_findings("x", "", true), 0);
-            prop_assert_eq!(count_detector_findings("a\nb\n", "", false), 2);
-            prop_assert_eq!(count_detector_findings("", "err", false), 1);
-            prop_assert_eq!(count_detector_findings("", "", false), 1);
-
-            prop_assert_eq!(extract_catch_witness("ok", "", true), None);
-            prop_assert!(extract_catch_witness("", "err\x07x", false).is_some());
-            prop_assert!(extract_catch_witness("out", "", false).is_some());
-            prop_assert!(extract_catch_witness("", "", false).is_some());
-
             prop_assert_eq!(
                 parse_porcelain_changed_files(" M x.rs\nab\nM   \n"),
                 vec!["x.rs".to_owned()]
@@ -502,8 +509,13 @@ proptest! {
                     autofix_tool: None,
                     format: OutputFormat::Json,
                 };
-                let pre_code = u8::from(pre_caught);
-                let post_code = u8::from(post_fp_flag);
+                let pre_step =
+                    if pre_caught { PropRunner::clippy_hit() } else { PropRunner::env(0, "", "") };
+                let post_step = if post_fp_flag {
+                    PropRunner::clippy_hit()
+                } else {
+                    PropRunner::env(0, "", "")
+                };
                 let mut primary_opts = opts.clone();
                 if !use_custom_scratch {
                     primary_opts.scratch_dir = None;
@@ -514,11 +526,11 @@ proptest! {
                 }
                 primary_steps.extend([
                     PropRunner::ok(""),
-                    PropRunner::env(pre_code, "", if pre_caught { "caught" } else { "" }),
+                    pre_step,
                     PropRunner::ok(""),
                     PropRunner::ok(""),
                     PropRunner::ok(""),
-                    PropRunner::env(post_code, if post_fp_flag { "fp" } else { "" }, ""),
+                    post_step,
                     PropRunner::ok(""),
                     PropRunner::ok(""),
                 ]);
@@ -555,7 +567,7 @@ proptest! {
                     let mut qr = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "hit", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -574,7 +586,7 @@ proptest! {
                         let mut er = PropRunner::new(vec![
                             PropRunner::ok(PARENT_OID),
                             PropRunner::ok(""),
-                            PropRunner::env(1, "hit", ""),
+                            PropRunner::clippy_hit(),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
@@ -596,7 +608,7 @@ proptest! {
                     let mut d_steps = vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "hit", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -635,7 +647,7 @@ proptest! {
                         let mut s = vec![
                             PropRunner::ok(PARENT_OID),
                             PropRunner::ok(""),
-                            PropRunner::env(1, "hit", ""),
+                            PropRunner::clippy_hit(),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
@@ -659,7 +671,7 @@ proptest! {
                     PropRunner::ok(&format!("{}\n", dir.join("common-git").display())),
                     PropRunner::ok(PARENT_OID),
                     PropRunner::ok(""),
-                    PropRunner::env(1, "h", ""),
+                    PropRunner::clippy_hit(),
                     PropRunner::ok(""),
                     PropRunner::ok(""),
                     PropRunner::ok(""),
@@ -813,7 +825,7 @@ proptest! {
                 let mut r_slow = PropRunner::new(vec![
                     PropRunner::ok(PARENT_OID),
                     PropRunner::ok(""),
-                    PropRunner::env(1, "h", ""),
+                    PropRunner::clippy_hit(),
                     PropRunner::ok(""),
                     PropRunner::ok(""),
                     PropRunner::ok(""),
@@ -831,7 +843,7 @@ proptest! {
                     let mut r_ov = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "h", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -857,7 +869,7 @@ proptest! {
                     let mut r_unw = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "h", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -968,7 +980,7 @@ proptest! {
                         let mut pr = PropPlacedRunner {
                             inner: PropRunner::new(vec![
                                 PropRunner::ok(PARENT_OID),
-                                PropRunner::env(1, "", "caught"),
+                                PropRunner::clippy_hit(),
                                 PropRunner::env(0, "ok", ""),
                             ]),
                             repo: dir.clone(),
@@ -1007,7 +1019,7 @@ proptest! {
                     vec![PropRunner::ok(PARENT_OID), PropRunner::fail(128, "", "wt")],
                     vec![PropRunner::ok(PARENT_OID), PropRunner::ok(""), PropStep::Env(Err(ProcessFailure::from_error(ProcessError::IoFailed("e".to_owned()))))],
                     vec![PropRunner::ok(PARENT_OID), PropRunner::ok(""), PropStep::Env(Ok(None))],
-                    vec![PropRunner::ok(PARENT_OID), PropRunner::ok(""), PropRunner::env(1, "h", ""), PropRunner::ok(""), PropRunner::ok(""), PropRunner::fail(128, "", "post")],
+                    vec![PropRunner::ok(PARENT_OID), PropRunner::ok(""), PropRunner::clippy_hit(), PropRunner::ok(""), PropRunner::ok(""), PropRunner::fail(128, "", "post")],
                 ] {
                     let mut r = PropRunner::new(fail_script);
                     prop_assert!(execute_babl_f_backtest_with_ports(&opts, &mut r, &clock, &temp_id).is_err());
@@ -1126,7 +1138,7 @@ mod execute_babl_f_backtest_with_programs {
                 }
                 steps.extend([
                     PropRunner::ok(""),
-                    PropRunner::env(1, "", "caught"),
+                    PropRunner::clippy_hit(),
                     PropRunner::ok(""),
                     PropRunner::ok(""),
                     PropRunner::ok(""),
@@ -1170,7 +1182,7 @@ mod execute_babl_f_backtest_with_programs {
                     let mut qr = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "h", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -1192,7 +1204,7 @@ mod execute_babl_f_backtest_with_programs {
                     let mut qf = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "h", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -1220,7 +1232,7 @@ mod execute_babl_f_backtest_with_programs {
                     let mut dr = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "h", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -1246,7 +1258,7 @@ mod execute_babl_f_backtest_with_programs {
                     let mut df = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "h", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -1397,7 +1409,7 @@ mod execute_babl_f_backtest_with_programs {
                     let mut r_ov = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "h", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -1431,7 +1443,7 @@ mod execute_babl_f_backtest_with_programs {
                     let mut r_u = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "h", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -1587,7 +1599,7 @@ mod execute_babl_f_backtest_with_programs {
                     let mut r_l = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "h", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -1650,7 +1662,7 @@ mod execute_babl_f_backtest_with_programs {
                         inner: PropRunner::new(vec![
                             PropRunner::ok(PARENT_OID),
                             PropRunner::ok(""),
-                            PropRunner::env(1, "h", ""),
+                            PropRunner::clippy_hit(),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
@@ -1680,12 +1692,12 @@ mod execute_babl_f_backtest_with_programs {
                 let sync_p = dir.join("sync-prop.jsonl");
                 if let Ok(sync_sig) = SignalLogPath::try_new(sync_p.to_string_lossy().into_owned())
                 {
-                    let mut so = base;
+                    let mut so = base.clone();
                     so.signal_log = Some(sync_sig);
                     let mut rs = PropRunner::new(vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
-                        PropRunner::env(1, "h", ""),
+                        PropRunner::clippy_hit(),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
@@ -1706,6 +1718,70 @@ mod execute_babl_f_backtest_with_programs {
                         },
                     );
                     prop_assert!(sync_res.is_err());
+                }
+
+                // Pre-fix and post-fix DidNotRun fail closed without writing signals.
+                if let Ok(dnr_sig) =
+                    SignalLogPath::try_new(dir.join("dnr.jsonl").to_string_lossy().into_owned())
+                {
+                    let mut dnr = base;
+                    dnr.signal_log = Some(dnr_sig);
+                    let mut r_pre_sig = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env_signaled("killed"),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                    ]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &dnr,
+                            &mut r_pre_sig,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                    let mut r_pre_empty = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::env(101, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                    ]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &dnr,
+                            &mut r_pre_empty,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                    let mut r_post_err = PropRunner::new(vec![
+                        PropRunner::ok(PARENT_OID),
+                        PropRunner::ok(""),
+                        PropRunner::clippy_hit(),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                        PropRunner::env(101, "", "compile error"),
+                        PropRunner::ok(""),
+                        PropRunner::ok(""),
+                    ]);
+                    prop_assert!(
+                        execute_babl_f_backtest_with_programs(
+                            &dnr,
+                            &mut r_post_err,
+                            &clock,
+                            &temp_id,
+                            BacktestRuntimeBins::DEFAULT
+                        )
+                        .is_err()
+                    );
+                    prop_assert!(!dir.join("dnr.jsonl").exists());
                 }
             }
             drop(fs::remove_dir_all(&dir));
@@ -2377,6 +2453,392 @@ mod execute_draft_branch_burndown {
                 }
             }
             drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod classify_detector_outcome {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn matches_verified_outcome_laws_for_all_exits_and_flags(
+            exit_kind in 0u8..=2u8,
+            nonzero_code in 1u8..=255u8,
+            confirmed_clean in any::<bool>(),
+            finding_exit_allowed in any::<bool>(),
+            finding_count in prop::option::of(1u32..=100u32),
+        ) {
+            let exit = match exit_kind {
+                0 => ProcessExit::Signaled,
+                1 => ProcessExit::SUCCESS,
+                _ => ProcessExit::Exited(ExitCode::new(nonzero_code)),
+            };
+            let findings = finding_count.and_then(NonZeroU32::new);
+            let out = classify_detector_outcome(exit, confirmed_clean, finding_exit_allowed, findings);
+            match exit {
+                ProcessExit::Signaled => prop_assert_eq!(out, DetectorRunOutcome::DidNotRun),
+                ProcessExit::Exited(code) if code.as_u8() == 0 => {
+                    let expected = if confirmed_clean {
+                        DetectorRunOutcome::Clean
+                    } else {
+                        DetectorRunOutcome::DidNotRun
+                    };
+                    prop_assert_eq!(out, expected);
+                }
+                ProcessExit::Exited(_) => {
+                    let expected = match (finding_exit_allowed, findings) {
+                        (true, Some(n)) => DetectorRunOutcome::Findings(n),
+                        _ => DetectorRunOutcome::DidNotRun,
+                    };
+                    prop_assert_eq!(out, expected);
+                }
+            }
+        }
+    }
+}
+
+mod decide_backtest_evaluation {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn fails_closed_on_did_not_run_and_matches_verdict_otherwise(
+            pre_tag in 0u8..=2u8,
+            post_tag in 0u8..=2u8,
+            pre_n in 1u32..=50u32,
+            post_n in 1u32..=50u32,
+        ) {
+            let pre = match pre_tag {
+                0 => DetectorRunOutcome::Clean,
+                1 => DetectorRunOutcome::Findings(NonZeroU32::new(pre_n).unwrap_or(NonZeroU32::MIN)),
+                _ => DetectorRunOutcome::DidNotRun,
+            };
+            let post = match post_tag {
+                0 => DetectorRunOutcome::Clean,
+                1 => DetectorRunOutcome::Findings(NonZeroU32::new(post_n).unwrap_or(NonZeroU32::MIN)),
+                _ => DetectorRunOutcome::DidNotRun,
+            };
+            let decided = decide_backtest_evaluation(pre, post);
+            match (pre, post) {
+                (DetectorRunOutcome::DidNotRun, _) | (_, DetectorRunOutcome::DidNotRun) => {
+                    prop_assert_eq!(decided, None);
+                }
+                (DetectorRunOutcome::Clean, DetectorRunOutcome::Clean) => {
+                    prop_assert_eq!(
+                        decided,
+                        Some(BacktestEvaluation {
+                            pre_fix_caught: false,
+                            post_fix_false_positives: 0,
+                            verdict: BacktestVerdict::MissedPreFix,
+                        })
+                    );
+                }
+                (DetectorRunOutcome::Clean, DetectorRunOutcome::Findings(fp)) => {
+                    prop_assert_eq!(
+                        decided,
+                        Some(BacktestEvaluation {
+                            pre_fix_caught: false,
+                            post_fix_false_positives: fp.get(),
+                            verdict: BacktestVerdict::MissedPreFix,
+                        })
+                    );
+                }
+                (DetectorRunOutcome::Findings(_), DetectorRunOutcome::Clean) => {
+                    prop_assert_eq!(
+                        decided,
+                        Some(BacktestEvaluation {
+                            pre_fix_caught: true,
+                            post_fix_false_positives: 0,
+                            verdict: BacktestVerdict::CleanCatch,
+                        })
+                    );
+                }
+                (DetectorRunOutcome::Findings(_), DetectorRunOutcome::Findings(fp)) => {
+                    prop_assert_eq!(
+                        decided,
+                        Some(BacktestEvaluation {
+                            pre_fix_caught: true,
+                            post_fix_false_positives: fp.get(),
+                            verdict: BacktestVerdict::PostFixFalsePositive,
+                        })
+                    );
+                }
+            }
+        }
+    }
+}
+
+mod detector_command_spec {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn builds_expected_structured_command_specs_for_all_detector_kinds(
+            use_yaml_ext in any::<bool>(),
+        ) {
+            let dir = fresh_prop_dir("rti-det-cmd");
+            if let (Ok(programs), Ok(wd), Ok(lint), Ok(rule), Ok(pat), Ok(ver), Ok(chk)) = (
+                BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT),
+                parse_backtest_working_dir(dir.to_string_lossy().into_owned()),
+                CandidateSpec::try_new("clippy::unwrap_used".to_owned()),
+                CandidateSpec::try_new(if use_yaml_ext { "r.yaml".to_owned() } else { "r.yml".to_owned() }),
+                CandidateSpec::try_new("$X.unwrap()".to_owned()),
+                CandidateSpec::try_new("verify".to_owned()),
+                CandidateSpec::try_new("glossary".to_owned()),
+            ) {
+                let clippy = detector_command_spec(CandidateDetectorKind::ClippyConfig, &lint, wd.clone(), &programs);
+                prop_assert_eq!(clippy.program.as_str(), "cargo");
+                prop_assert!(clippy.args.as_slice().contains(&"--message-format=json".to_owned()));
+
+                let scan = detector_command_spec(CandidateDetectorKind::AstGrepRule, &rule, wd.clone(), &programs);
+                prop_assert_eq!(scan.program.as_str(), "ast-grep");
+                prop_assert_eq!(scan.args.as_slice()[0].as_str(), "scan");
+                prop_assert!(scan.args.as_slice().contains(&"--json=stream".to_owned()));
+
+                let run = detector_command_spec(CandidateDetectorKind::AstGrepRule, &pat, wd.clone(), &programs);
+                prop_assert_eq!(run.args.as_slice()[0].as_str(), "run");
+
+                let v_all = detector_command_spec(CandidateDetectorKind::XtaskVerifyCheck, &ver, wd.clone(), &programs);
+                prop_assert_eq!(v_all.args.as_slice(), ["xtask", "verify"]);
+
+                let v_chk = detector_command_spec(CandidateDetectorKind::XtaskVerifyCheck, &chk, wd.clone(), &programs);
+                prop_assert_eq!(v_chk.args.as_slice(), ["xtask", "verify", "--check", "glossary"]);
+
+                let gen_c = detector_command_spec(CandidateDetectorKind::GeneratorImprovement, &chk, wd, &programs);
+                prop_assert_eq!(gen_c.args.as_slice(), ["test", "--workspace", "glossary"]);
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod classify_detector_run {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn classifies_all_detector_kinds_and_never_accepts_signaled_or_broken_runs(
+            count in 1u32..=5u32,
+        ) {
+            let ex0 = ProcessExit::SUCCESS;
+            let ex1 = ProcessExit::Exited(ExitCode::new(1));
+            let ex6 = ProcessExit::Exited(ExitCode::new(6));
+            let ex101 = ProcessExit::Exited(ExitCode::new(101));
+
+            if let (Ok(lint), Ok(group), Ok(rule), Ok(ver), Ok(chk), Ok(test_c)) = (
+                CandidateSpec::try_new("clippy::unwrap-used".to_owned()),
+                CandidateSpec::try_new("clippy::pedantic".to_owned()),
+                CandidateSpec::try_new("rule.yml".to_owned()),
+                CandidateSpec::try_new("verify".to_owned()),
+                CandidateSpec::try_new("glossary".to_owned()),
+                CandidateSpec::try_new("babl_20".to_owned()),
+            ) {
+                // Signal is always DidNotRun for every detector kind.
+                for (kind, spec) in [
+                    (CandidateDetectorKind::ClippyConfig, &lint),
+                    (CandidateDetectorKind::AstGrepRule, &rule),
+                    (CandidateDetectorKind::XtaskVerifyCheck, &chk),
+                    (CandidateDetectorKind::GeneratorImprovement, &test_c),
+                ] {
+                    prop_assert_eq!(
+                        classify_detector_run(kind, spec, &ProcessOutput::new(ProcessExit::Signaled, "", "sig")),
+                        ClassifiedDetectorRun { outcome: DetectorRunOutcome::DidNotRun, witness: None }
+                    );
+                }
+
+                // ClippyConfig
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::ClippyConfig, &lint, &ProcessOutput::new(ex0, "", "")).outcome,
+                    DetectorRunOutcome::Clean
+                );
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::ClippyConfig, &lint, &ProcessOutput::new(ex1, "", "bad")).outcome,
+                    DetectorRunOutcome::DidNotRun
+                );
+                let non_match = "not json\n{\"reason\":\"build-finished\"}\n{\"reason\":\"compiler-message\"}\n{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"code\":{\"code\":\"clippy::unwrap_used\"}}}\n{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"code\":{\"code\":\"E0308\"},\"children\":[{\"level\":\"note\",\"message\":\"unrelated note\"},{\"level\":\"note\",\"message\":\"requested on the command line with `-D clippy::other`\"}]}}\n";
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::ClippyConfig, &lint, &ProcessOutput::new(ex101, non_match, "err")).outcome,
+                    DetectorRunOutcome::DidNotRun
+                );
+                let mut clippy_lines = String::new();
+                for _ in 0..count {
+                    clippy_lines.push_str(
+                        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"used unwrap\",\"code\":{\"code\":\"clippy::unwrap_used\"},\"rendered\":\"src/lib.rs:1: error: clippy::unwrap_used\\n\"}}\n",
+                    );
+                }
+                let clippy_res = classify_detector_run(
+                    CandidateDetectorKind::ClippyConfig,
+                    &lint,
+                    &ProcessOutput::new(ex101, &clippy_lines, ""),
+                );
+                prop_assert_eq!(clippy_res.outcome, DetectorRunOutcome::Findings(NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN)));
+                prop_assert_eq!(clippy_res.witness.as_deref(), Some("src/lib.rs:1: error: clippy::unwrap_used"));
+
+                let group_line = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"doc\",\"code\":{\"code\":\"clippy::doc_markdown\"},\"children\":[{\"level\":\"note\",\"message\":\"requested on the command line with `-D clippy::pedantic`\"}]}}\n";
+                let g_res = classify_detector_run(CandidateDetectorKind::ClippyConfig, &group, &ProcessOutput::new(ex101, group_line, ""));
+                prop_assert_eq!(g_res.outcome, DetectorRunOutcome::Findings(NonZeroU32::MIN));
+                prop_assert_eq!(g_res.witness.as_deref(), Some("doc"));
+
+                let blank_line = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"\",\"rendered\":\" \",\"code\":{\"code\":\"clippy::unwrap_used\"}}}\n";
+                prop_assert!(
+                    classify_detector_run(CandidateDetectorKind::ClippyConfig, &lint, &ProcessOutput::new(ex101, blank_line, ""))
+                        .witness
+                        .is_some()
+                );
+
+                // AstGrepRule
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::AstGrepRule, &rule, &ProcessOutput::new(ex0, "", "")).outcome,
+                    DetectorRunOutcome::Clean
+                );
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::AstGrepRule, &rule, &ProcessOutput::new(ex6, "", "err")).outcome,
+                    DetectorRunOutcome::DidNotRun
+                );
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::AstGrepRule, &rule, &ProcessOutput::new(ex1, "[]", "")).outcome,
+                    DetectorRunOutcome::DidNotRun
+                );
+                let arr = "[{\"file\":\"a.rs\",\"range\":{\"start\":{\"line\":0}},\"message\":\"m\"},{\"file\":\"b.rs\",\"ruleId\":\"r\"},1]";
+                let arr_res = classify_detector_run(CandidateDetectorKind::AstGrepRule, &rule, &ProcessOutput::new(ex1, arr, ""));
+                prop_assert_eq!(arr_res.outcome, DetectorRunOutcome::Findings(NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN)));
+                prop_assert_eq!(arr_res.witness.as_deref(), Some("a.rs:1: m"));
+
+                for line in [
+                    "{\"file\":\"a.rs\",\"ruleId\":\"r1\"}\nnot-json\n123\n",
+                    "{\"text\":\"x.unwrap()\"}\n",
+                    "{\"file\":\"only.rs\"}\n",
+                    "{}\n",
+                ] {
+                    let r = classify_detector_run(CandidateDetectorKind::AstGrepRule, &rule, &ProcessOutput::new(ex1, line, ""));
+                    prop_assert_eq!(r.outcome, DetectorRunOutcome::Findings(NonZeroU32::MIN));
+                    prop_assert!(r.witness.is_some());
+                }
+                let mut stream = String::new();
+                for _ in 0..count {
+                    stream.push_str("{\"file\":\"a.rs\",\"text\":\"u\"}\n");
+                }
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::AstGrepRule, &rule, &ProcessOutput::new(ex1, &stream, "")).outcome,
+                    DetectorRunOutcome::Findings(NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN))
+                );
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::AstGrepRule, &rule, &ProcessOutput::new(ex1, "", format!("Error: {count} error(s) found in code.\n"))).outcome,
+                    DetectorRunOutcome::Findings(NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN))
+                );
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::AstGrepRule, &rule, &ProcessOutput::new(ex1, format!("Error: {count} error(s) found in code.\n"), "")).outcome,
+                    DetectorRunOutcome::Findings(NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN))
+                );
+                prop_assert_eq!(
+                    classify_detector_run(
+                        CandidateDetectorKind::AstGrepRule,
+                        &rule,
+                        &ProcessOutput::new(
+                            ex1,
+                            "[not-json\n",
+                            "info: scan\nError: unrelated\nError: abc error(s) found in code.\nError: 0 error(s) found in code.\n",
+                        ),
+                    )
+                    .outcome,
+                    DetectorRunOutcome::Findings(NonZeroU32::MIN)
+                );
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::AstGrepRule, &rule, &ProcessOutput::new(ex1, "", "")).outcome,
+                    DetectorRunOutcome::Findings(NonZeroU32::MIN)
+                );
+
+                // XtaskVerifyCheck
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::XtaskVerifyCheck, &ver, &ProcessOutput::new(ex0, "verify: passed\n", "")).outcome,
+                    DetectorRunOutcome::Clean
+                );
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::XtaskVerifyCheck, &ver, &ProcessOutput::new(ex0, "ok\n", "")).outcome,
+                    DetectorRunOutcome::DidNotRun
+                );
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::XtaskVerifyCheck, &chk, &ProcessOutput::new(ex0, "verify: passed glossary\n", "")).outcome,
+                    DetectorRunOutcome::Clean
+                );
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::XtaskVerifyCheck, &chk, &ProcessOutput::new(ex0, "verify: passed other\n", "")).outcome,
+                    DetectorRunOutcome::DidNotRun
+                );
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::XtaskVerifyCheck, &ver, &ProcessOutput::new(ex1, "", "xtask `verify` failed: bad\n")).outcome,
+                    DetectorRunOutcome::Findings(NonZeroU32::MIN)
+                );
+                prop_assert_eq!(
+                    classify_detector_run(CandidateDetectorKind::XtaskVerifyCheck, &chk, &ProcessOutput::new(ex1, "xtask `verify` failed: glossary mismatch\n", "")).outcome,
+                    DetectorRunOutcome::Findings(NonZeroU32::MIN)
+                );
+                for bad_v in [
+                    ProcessOutput::new(ex1, "", "xtask `verify` failed: other\n"),
+                    ProcessOutput::new(ex1, "", "xtask `verify` failed: unknown verify check glossary\n"),
+                    ProcessOutput::new(ex1, "xtask `verify` failed: usage: glossary\n", ""),
+                    ProcessOutput::new(ex1, "", "other error\n"),
+                    ProcessOutput::new(ex101, "", "compile error\n"),
+                ] {
+                    prop_assert_eq!(
+                        classify_detector_run(CandidateDetectorKind::XtaskVerifyCheck, &chk, &bad_v).outcome,
+                        DetectorRunOutcome::DidNotRun
+                    );
+                }
+
+                // GeneratorImprovement
+                prop_assert_eq!(
+                    classify_detector_run(
+                        CandidateDetectorKind::GeneratorImprovement,
+                        &test_c,
+                        &ProcessOutput::new(ex0, format!("test result: ok. {count} passed; 0 failed;\n"), ""),
+                    ).outcome,
+                    DetectorRunOutcome::Clean
+                );
+                for bad_g in [
+                    ProcessOutput::new(ex0, "test result: ok. 0 passed; 0 failed;\n", ""),
+                    ProcessOutput::new(ex0, "test result: bad\ntest result: ok. x passed; y failed;\n", ""),
+                    ProcessOutput::new(ex0, "test result: ok. 1 passed; 1 failed;\n", ""),
+                    ProcessOutput::new(ex101, "", "compile err\n"),
+                    ProcessOutput::new(ex101, "test result: ok. 1 passed; 0 failed;\n", ""),
+                    ProcessOutput::new(ex1, "test result: FAILED. 0 passed; 1 failed;\n", ""),
+                ] {
+                    prop_assert_eq!(
+                        classify_detector_run(CandidateDetectorKind::GeneratorImprovement, &test_c, &bad_g).outcome,
+                        DetectorRunOutcome::DidNotRun
+                    );
+                }
+                let gf1 = classify_detector_run(
+                    CandidateDetectorKind::GeneratorImprovement,
+                    &test_c,
+                    &ProcessOutput::new(
+                        ex101,
+                        format!(
+                            "running 2 tests\ntest other ... ok\ntest babl_20 ... FAILED\ntest result: FAILED. 1 passed; {count} failed;\n"
+                        ),
+                        "",
+                    ),
+                );
+                prop_assert_eq!(gf1.outcome, DetectorRunOutcome::Findings(NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN)));
+                prop_assert_eq!(gf1.witness.as_deref(), Some("test babl_20 ... FAILED"));
+                let gf2 = classify_detector_run(
+                    CandidateDetectorKind::GeneratorImprovement,
+                    &test_c,
+                    &ProcessOutput::new(ex101, format!("test result: FAILED. 0 passed; {count} failed;\n"), ""),
+                );
+                prop_assert_eq!(gf2.outcome, DetectorRunOutcome::Findings(NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN)));
+                let expected_gf2 = format!("test result: FAILED. 0 passed; {count} failed;");
+                prop_assert_eq!(gf2.witness.as_deref(), Some(expected_gf2.as_str()));
+            }
         }
     }
 }
