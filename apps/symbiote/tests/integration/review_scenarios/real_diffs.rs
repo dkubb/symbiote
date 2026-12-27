@@ -142,3 +142,25 @@ fn unsafe_line_is_found_whatever_the_diff_looks_like() {
     }
     assert!(missed.is_empty(), "the review does not see the unsafe line: {missed:?}");
 }
+
+/// Known flaw: `T-BUG-REVIEW-MISSES-UNSAFE-FORMS`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the review does not see an unsafe form")]
+fn each_form_of_unsafe_is_found() {
+    let forms = [
+        "unsafe trait Two {}\n",
+        "unsafe extern \"C\" { fn two(); }\n",
+        "fn two() { unsafe{ x() } }\n",
+        "fn two() { unsafe\n{ x() } }\n",
+    ];
+    let mut missed = Vec::new();
+    for form in forms {
+        let mut repo = Repo::new("forms").expect("a repository");
+        repo.write("crates/one/src/lib.rs", form).expect("a change");
+        let told = repo.review().expect("a review");
+        if !finds(&told, "no-unsafe") {
+            missed.push(form);
+        }
+    }
+    assert!(missed.is_empty(), "the review does not see an unsafe form: {missed:?}");
+}
