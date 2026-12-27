@@ -61,7 +61,7 @@ pub use crate::proofs::{
     check_failure_class_target_layer, check_format_version_wire, check_human_verdict_status,
     check_layer_gain, check_layer_supersedes, check_orthogonal_challenge_kind,
     check_preference_transition, check_promote_one_layer, check_retirement_gate,
-    check_route_prevention_layer, check_should_parse_legacy_rationale_markers,
-    check_source_allows_status, check_status_applies_rule_transitions,
-    check_verdict_applies_rule_transitions,
+    check_route_prevention_layer, check_ruling_contradicts_trade_off_winner,
+    check_should_parse_legacy_rationale_markers, check_source_allows_status,
+    check_status_applies_rule_transitions, check_verdict_applies_rule_transitions,
 };

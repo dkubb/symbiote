@@ -243,14 +243,16 @@ fn assert_unauthorized_rule_transitions_rejected(
     parent: EventId,
     rationale: RationaleText,
 ) -> Result<(), String> {
+    let r_old = RuleId::try_new(String::from("r:old")).map_err(|e| format!("{e:?}"))?;
+    let r_win = RuleId::try_new(String::from("r:win")).map_err(|e| format!("{e:?}"))?;
     let illegal_transitions = RuleTransitions::try_new(vec![RuleTransition {
-        rule_id: RuleId::try_new(String::from("r:old")).map_err(|e| format!("{e:?}"))?,
+        rule_id: r_old.clone(),
         target: RuleTransitionKind::Superseded,
     }])
     .map_err(|e| format!("{e:?}"))?;
     assert_eq!(
         make_event(
-            oid,
+            oid.clone(),
             SignalSource::HumanRuling,
             WorkStratum::L3,
             ClaimStatus::Rejected,
@@ -258,12 +260,45 @@ fn assert_unauthorized_rule_transitions_rejected(
             SignalBody::HumanRuling(HumanRulingPayload {
                 target_event: parent,
                 verdict: HumanVerdict::Rejected,
-                rationale,
+                rationale: rationale.clone(),
                 trade_off: None,
                 rule_transitions: Some(illegal_transitions),
             }),
         ),
         Err(SignalEventError::UnauthorizedRuleTransitions { verdict: HumanVerdict::Rejected })
+    );
+    let study = TradeOffCaseStudy::try_new(
+        r_win.clone(),
+        r_old,
+        WorkStratum::L3,
+        rationale.clone(),
+        rationale.clone(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let conflicting = RuleTransitions::try_new(vec![RuleTransition {
+        rule_id: r_win.clone(),
+        target: RuleTransitionKind::Retired,
+    }])
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        make_event(
+            oid,
+            SignalSource::HumanRuling,
+            WorkStratum::L3,
+            ClaimStatus::Accepted,
+            CausalParents::try_new(vec![parent]).ok().unwrap_or_default(),
+            SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: parent,
+                verdict: HumanVerdict::Accepted,
+                rationale,
+                trade_off: Some(study),
+                rule_transitions: Some(conflicting),
+            }),
+        ),
+        Err(SignalEventError::ContradictoryRuleTransition {
+            rule_id: r_win,
+            target: RuleTransitionKind::Retired,
+        })
     );
     Ok(())
 }
@@ -630,6 +665,16 @@ fn babl_08_tampered_wire_payloads_fail_closed() {
                     "\"verdict\": \"rejected\", \"rule_transitions\": [{\"rule_id\": \"pref:a\", \"target\": \"retired\"}],",
                     1,
                 ),
+            base_ruling.replacen(
+                "\"verdict\": \"accepted\",",
+                "\"verdict\": \"accepted\", \"rule_transitions\": [{\"rule_id\": \"pref:zero-nightly-abi\", \"target\": \"superseded\"}],",
+                1,
+            ),
+            base_ruling.replacen(
+                "\"verdict\": \"accepted\",",
+                "\"verdict\": \"accepted\", \"rule_transitions\": [{\"rule_id\": \"pref:zero-nightly-abi\", \"target\": \"retired\"}],",
+                1,
+            ),
             base_obs.replacen(
                 "\"causal_parents\": [],",
                 "\"causal_parents\": [], \"extra_unknown\": 1,",
@@ -1044,6 +1089,7 @@ fn babl_16_human_ruling_validates_gates_and_updates_active_preference_ranking() 
         })
     );
     assert_eq!(prefs[0].status, PreferenceStatus::Active);
+    assert_contradictory_winner_ruling_refused(&mut log, &mut prefs, prop_id, &oid, &old_rule_id)?;
 
     let initial_prefs = prefs.clone();
     assert_retire_with_long_rationale_replays(
@@ -1058,6 +1104,48 @@ fn babl_16_human_ruling_validates_gates_and_updates_active_preference_ranking() 
     let after = plan_promotions(&log, &prefs);
     assert!(after.proposals[0].evidence.score < score_before);
     assert_superseded_accepted_proposal(&mut log, &mut prefs, prop_id, oid)?;
+    Ok(())
+}
+
+fn assert_contradictory_winner_ruling_refused(
+    log: &mut SignalLog,
+    prefs: &mut [PreferenceRule],
+    prop_id: EventId,
+    oid: &GitOid,
+    old_rule_id: &RuleId,
+) -> Result<(), String> {
+    let other_rule =
+        RuleId::try_new(String::from("babl:other-rule")).map_err(|e| format!("{e:?}"))?;
+    let conflicting_study = TradeOffCaseStudy::try_new(
+        old_rule_id.clone(),
+        other_rule,
+        WorkStratum::L2,
+        RationaleText::try_new(String::from("winner")).map_err(|e| format!("{e:?}"))?,
+        RationaleText::try_new(String::from("ctx")).map_err(|e| format!("{e:?}"))?,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        apply_human_ruling(
+            log,
+            prefs,
+            RulingRequest {
+                event_id: ev_id(3, 1)?,
+                target_event: prop_id,
+                verdict: HumanVerdict::Accepted,
+                commit_oid: oid.clone(),
+                rationale: RationaleText::try_new(String::from("contradicts winner"))
+                    .map_err(|e| format!("{e:?}"))?,
+                trade_off: Some(conflicting_study),
+                supersedes_rule: Some(old_rule_id.clone()),
+                retirement_gate: None,
+            },
+        ),
+        Err(RulingError::ContradictoryRuleTransition {
+            rule_id: old_rule_id.clone(),
+            target: RuleTransitionKind::Superseded,
+        })
+    );
+    assert_eq!(prefs[0].status, PreferenceStatus::Active);
     Ok(())
 }
 

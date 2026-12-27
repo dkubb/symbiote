@@ -929,6 +929,60 @@ verin::verus! {
         {
             self.len() == 0
         }
+
+        /// Verus-verified implementation of [`RuleTransitions::target_for_rule`].
+        #[must_use]
+        pub(crate) fn verified_target_for_rule(
+            &self,
+            rule_id: &RuleId,
+        ) -> (out: Option<RuleTransitionKind>)
+            ensures
+                obeys_concrete_eq::<RuleId>() ==> match out {
+                    Some(target) => (exists|i: int|
+                        0 <= i < self@.len()
+                            && (#[trigger] self@[i]).rule_id == *rule_id
+                            && self@[i].target == target)
+                        && (forall|j: int|
+                            0 <= j < self@.len()
+                                && (#[trigger] self@[j]).rule_id == *rule_id
+                                ==> self@[j].target == target),
+                    None => forall|i: int|
+                        0 <= i < self@.len()
+                            ==> (#[trigger] self@[i]).rule_id != *rule_id,
+                },
+        {
+            #[cfg(verus_keep_ghost)]
+            proof {
+                use_type_invariant(self);
+            }
+            let len = self.elements.len();
+            let mut i: usize = 0;
+            while i < len
+                invariant
+                    i <= len,
+                    len == self@.len(),
+                    forall|a: int, b: int|
+                        0 <= a < b < self@.len()
+                            ==> (#[trigger] self@[a]).rule_id != (#[trigger] self@[b]).rule_id,
+                    obeys_concrete_eq::<RuleId>() ==> (
+                        forall|k: int|
+                            0 <= k < i as int ==> (#[trigger] self@[k]).rule_id != *rule_id
+                    ),
+                decreases len - i,
+            {
+                #[cfg(verus_keep_ghost)]
+                proof {
+                    if obeys_concrete_eq::<RuleId>() {
+                        reveal(obeys_concrete_eq);
+                    }
+                }
+                if self.elements[i].rule_id == *rule_id {
+                    return Some(self.elements[i].target);
+                }
+                i += 1;
+            }
+            None
+        }
     }
 }
 
@@ -959,6 +1013,14 @@ impl<'de> serde::Deserialize<'de> for RuleTransition {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let dto = RuleTransitionWireDto::deserialize(deserializer)?;
         Ok(Self { rule_id: dto.rule_id, target: dto.target })
+    }
+}
+
+impl RuleTransitions {
+    /// Return the unique [`RuleTransitionKind`] targeting `rule_id`, if present.
+    #[must_use]
+    pub fn target_for_rule(&self, rule_id: &RuleId) -> Option<RuleTransitionKind> {
+        self.verified_target_for_rule(rule_id)
     }
 }
 
@@ -1114,6 +1176,17 @@ pub enum SignalEventError {
         /// Non-agreeing human verdict declared alongside non-empty `rule_transitions`.
         verdict: HumanVerdict,
     },
+    /// A `HumanRuling` cannot both pick a rule as the trade-off winner and transition it to a
+    /// terminal status in `rule_transitions`.
+    #[error(
+        "human_ruling cannot both pick `{rule_id}` as trade-off winner and transition it to `{target}`"
+    )]
+    ContradictoryRuleTransition {
+        /// Rule named as both trade-off winner and explicit transition target.
+        rule_id: RuleId,
+        /// Contradictory absorbing target declared in `rule_transitions`.
+        target: RuleTransitionKind,
+    },
     /// A `PreferenceTension` body's stratum must match the enclosing signal's stratum.
     #[error(
         "preference_tension stratum `{body_stratum}` does not match signal stratum `{signal_stratum}`"
@@ -1223,6 +1296,17 @@ impl SignalEvent {
                     return Err(SignalEventError::UnauthorizedRuleTransitions {
                         verdict: ruling.verdict,
                     });
+                }
+                if let Some((rule_id, target)) =
+                    ruling.trade_off.as_ref().zip(ruling.rule_transitions.as_ref()).and_then(
+                        |(study, transitions)| {
+                            transitions
+                                .target_for_rule(study.winning_rule())
+                                .map(|target| (study.winning_rule().clone(), target))
+                        },
+                    )
+                {
+                    return Err(SignalEventError::ContradictoryRuleTransition { rule_id, target });
                 }
             }
             SignalBody::PreferenceTension(tension) => {

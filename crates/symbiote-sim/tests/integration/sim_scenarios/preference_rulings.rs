@@ -164,6 +164,7 @@ enum Refusal {
     UnknownTarget,
     Claim,
     Gate,
+    Contradiction,
     Rule,
     Admission,
 }
@@ -173,6 +174,7 @@ const fn refusal(error: &RulingError) -> Refusal {
         RulingError::UnknownTargetEvent { .. } => Refusal::UnknownTarget,
         RulingError::InvalidClaimTransition { .. } => Refusal::Claim,
         RulingError::RetirementGateUnsatisfied { .. } => Refusal::Gate,
+        RulingError::ContradictoryRuleTransition { .. } => Refusal::Contradiction,
         RulingError::InvalidPreferenceTransition { .. } => Refusal::Rule,
         RulingError::AdmissionRefused { .. } => Refusal::Admission,
     }
@@ -370,15 +372,8 @@ impl World {
             };
             (new, old, tested, killed)
         });
-        // Known flaw: `T-BUG-BABL-WINNER-SUPERSEDED-ON-REPLAY`. A contested rule that wins and is
-        // superseded in one ruling is active at once, and superseded after a replay. Remove this
-        // exception with the fix.
         let odds = if evidence.is_some() { 90 } else { 30 };
         let supersedes = rng.chance_percent(odds).then(|| rng.next_usize_below(count));
-        let supersedes = supersedes.filter(|old| {
-            self.rules[*old] != PreferenceStatus::Contested
-                || trade_off.is_none_or(|(wins, _)| wins != *old)
-        });
         Ok(Ruling {
             id: used.map_or_else(|| self.next_id(PERSON), Ok)?,
             target: self.some_event(rng)?,
@@ -401,6 +396,11 @@ impl World {
             && gate.is_some_and(|gate| gate != RetirementGateStatus::Satisfied)
         {
             return Err(Refusal::Gate);
+        }
+        if agrees(ruling.verdict)
+            && ruling.trade_off.is_some_and(|(wins, _)| ruling.supersedes == Some(wins))
+        {
+            return Err(Refusal::Contradiction);
         }
         let mut changed = BTreeMap::new();
         if let Some((wins, yields)) = ruling.trade_off {

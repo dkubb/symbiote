@@ -666,7 +666,9 @@ mod apply_human_ruling {
             mutants_killed in 0u32..3,
             include_trade_off in any::<bool>(),
             quote_marker in any::<bool>(),
-            with_supersedes in any::<bool>(),
+            supersede_target in 0u8..3,
+            winner_active in any::<bool>(),
+            with_gate in any::<bool>(),
         ) {
             let mut log = SignalLog::with_defaults();
             let p1 = RuleId::try_new(String::from("p:1")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -723,7 +725,11 @@ mod apply_human_ruling {
                     title: SignalSummary::try_new(String::from("p1")).map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
                     stratum: WorkStratum::L2,
                     layer: PreventionLayer::TypeShape,
-                    status: PreferenceStatus::Contested,
+                    status: if winner_active {
+                        PreferenceStatus::Active
+                    } else {
+                        PreferenceStatus::Contested
+                    },
                     topic: p1.clone(),
                     affected_crates: AffectedCrates::empty(),
                     linked_tags: LinkedTags::empty(),
@@ -820,7 +826,14 @@ mod apply_human_ruling {
             };
             let rationale_val = RationaleText::try_new(rationale_raw.clone())
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
-            let supersedes_rule = with_supersedes.then(|| p2.clone());
+            let supersedes_rule = match supersede_target {
+                1 => Some(p2.clone()),
+                2 => Some(p1.clone()),
+                _ => None,
+            };
+            let retirement_gate = with_gate.then(|| gate.clone());
+            let log_before = log.clone();
+            let prefs_before = prefs.clone();
             let res = apply_human_ruling(
                 &mut log,
                 &mut prefs,
@@ -831,36 +844,59 @@ mod apply_human_ruling {
                     commit_oid: oid()?,
                     rationale: rationale_val,
                     trade_off: trade_off.clone(),
-                    supersedes_rule,
-                    retirement_gate: Some(gate.clone()),
+                    supersedes_rule: supersedes_rule.clone(),
+                    retirement_gate,
                 },
+            );
+            let agrees = matches!(
+                verdict,
+                HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
             );
             if verdict == HumanVerdict::Deferred {
                 let is_invalid = matches!(res, Err(RulingError::InvalidClaimTransition { .. }));
                 prop_assert!(is_invalid);
-            } else if matches!(
-                verdict,
-                HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
-            ) && !gate.is_satisfied()
-            {
+                prop_assert_eq!(log.accepted(), log_before.accepted());
+                prop_assert_eq!(&prefs, &prefs_before);
+            } else if agrees && with_gate && !gate.is_satisfied() {
                 let is_unsat = matches!(res, Err(RulingError::RetirementGateUnsatisfied { .. }));
                 prop_assert!(is_unsat);
+                prop_assert_eq!(log.accepted(), log_before.accepted());
+                prop_assert_eq!(&prefs, &prefs_before);
+            } else if agrees && include_trade_off && supersede_target == 2 {
+                let expected_target = if with_gate {
+                    RuleTransitionKind::Retired
+                } else {
+                    RuleTransitionKind::Superseded
+                };
+                prop_assert_eq!(
+                    res,
+                    Err(RulingError::ContradictoryRuleTransition {
+                        rule_id: p1.clone(),
+                        target: expected_target,
+                    })
+                );
+                prop_assert_eq!(log.accepted(), log_before.accepted());
+                prop_assert_eq!(&prefs, &prefs_before);
             } else {
                 prop_assert!(res.is_ok());
                 if let Ok(outcome) = res {
                     prop_assert_eq!(outcome.prior_status, ClaimStatus::Proposed);
                     prop_assert_eq!(outcome.resulting_status, verdict.resulting_claim_status());
                     prop_assert_eq!(log.effective_status(prop_id), Some(outcome.resulting_status));
-                    let agrees = matches!(
-                        verdict,
-                        HumanVerdict::Accepted | HumanVerdict::Modified | HumanVerdict::Superseded
-                    );
-                    let expected_transitions = if agrees && with_supersedes {
-                        RuleTransitions::try_new(vec![RuleTransition {
-                            rule_id: p2.clone(),
-                            target: RuleTransitionKind::Retired,
-                        }])
-                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?
+                    let expected_kind = if with_gate && gate.is_satisfied() {
+                        RuleTransitionKind::Retired
+                    } else {
+                        RuleTransitionKind::Superseded
+                    };
+                    let expected_transitions = if agrees {
+                        match &supersedes_rule {
+                            Some(sup_id) => RuleTransitions::try_new(vec![RuleTransition {
+                                rule_id: sup_id.clone(),
+                                target: expected_kind,
+                            }])
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                            None => RuleTransitions::empty(),
+                        }
                     } else {
                         RuleTransitions::empty()
                     };
@@ -873,13 +909,21 @@ mod apply_human_ruling {
                     );
                     prop_assert!(payload_matches);
                     if agrees {
-                        let expected_p2 = if include_trade_off {
-                            PreferenceStatus::Superseded
-                        } else if with_supersedes {
-                            PreferenceStatus::Retired
+                        let expected_p1 = if !include_trade_off && supersede_target == 2 {
+                            expected_kind.target_status()
+                        } else if include_trade_off || winner_active {
+                            PreferenceStatus::Active
                         } else {
                             PreferenceStatus::Contested
                         };
+                        let expected_p2 = if include_trade_off {
+                            PreferenceStatus::Superseded
+                        } else if supersede_target == 1 {
+                            expected_kind.target_status()
+                        } else {
+                            PreferenceStatus::Contested
+                        };
+                        prop_assert_eq!(prefs[0].status, expected_p1);
                         prop_assert_eq!(prefs[1].status, expected_p2);
                     } else if include_trade_off {
                         prop_assert_eq!(prefs[0].status, PreferenceStatus::Active);

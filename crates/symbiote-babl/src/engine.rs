@@ -31,7 +31,8 @@ use crate::proofs::{
     check_alignment_score, check_challenge_lane, check_claim_transition,
     check_failure_class_target_layer, check_human_verdict_status, check_layer_gain,
     check_orthogonal_challenge_kind, check_preference_transition, check_promote_one_layer,
-    check_route_prevention_layer, check_verdict_applies_rule_transitions,
+    check_route_prevention_layer, check_ruling_contradicts_trade_off_winner,
+    check_verdict_applies_rule_transitions,
 };
 
 /// Closed five-variant root weakness classification routing clusters along the
@@ -325,6 +326,16 @@ pub enum RulingError {
     RetirementGateUnsatisfied {
         /// Failing [`RetirementGateStatus`].
         status: RetirementGateStatus,
+    },
+    /// The ruling contradicted itself by superseding or retiring its own trade-off winner.
+    #[error(
+        "human ruling cannot both pick `{rule_id}` as trade-off winner and transition it to `{target}`"
+    )]
+    ContradictoryRuleTransition {
+        /// Preference rule named as both trade-off winner and superseded/retired target.
+        rule_id: RuleId,
+        /// Contradictory absorbing transition kind (`Superseded` or `Retired`).
+        target: RuleTransitionKind,
     },
     /// A superseded or retired rule could not legally transition from its current [`PreferenceStatus`].
     #[error("illegal preference transition on `{rule_id}`: `{from}` -> `{to}`")]
@@ -861,6 +872,18 @@ fn plan_preference_transitions(
     request: &RulingRequest,
     retirement_gate_status: Option<RetirementGateStatus>,
 ) -> Result<PlannedPreferenceTransitions, RulingError> {
+    let target_kind = RuleTransitionKind::for_retirement_gate(retirement_gate_status);
+    if let Some(sup_rule) = request.supersedes_rule.as_ref() {
+        let targets_winner =
+            request.trade_off.as_ref().is_some_and(|study| study.winning_rule() == sup_rule);
+        if check_ruling_contradicts_trade_off_winner(request.verdict, targets_winner) {
+            return Err(RulingError::ContradictoryRuleTransition {
+                rule_id: sup_rule.clone(),
+                target: target_kind,
+            });
+        }
+    }
+
     let mut planned: BTreeMap<usize, (RuleId, PreferenceStatus)> = BTreeMap::new();
     if let Some(study) = &request.trade_off {
         for (idx, rule) in preferences.iter().enumerate() {
@@ -887,7 +910,6 @@ fn plan_preference_transitions(
         .as_ref()
         .filter(|_| check_verdict_applies_rule_transitions(request.verdict))
     {
-        let target_kind = RuleTransitionKind::for_retirement_gate(retirement_gate_status);
         let next_pref_status = target_kind.target_status();
         for (idx, rule) in preferences.iter().enumerate() {
             if &rule.rule_id == sup_rule {

@@ -744,6 +744,28 @@ mod rule_transitions {
             Ok(())
         }
     }
+
+    mod target_for_rule {
+        use super::*;
+
+        #[test]
+        fn returns_unique_target_for_matching_rule_or_none() -> Result<(), String> {
+            let r_a = sample_rule("r:a")?;
+            let r_b = sample_rule("r:b")?;
+            let r_c = sample_rule("r:c")?;
+            assert_eq!(RuleTransitions::empty().target_for_rule(&r_a), None);
+
+            let list = RuleTransitions::try_new(vec![
+                RuleTransition { rule_id: r_a.clone(), target: RuleTransitionKind::Superseded },
+                RuleTransition { rule_id: r_b.clone(), target: RuleTransitionKind::Retired },
+            ])
+            .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(list.target_for_rule(&r_a), Some(RuleTransitionKind::Superseded));
+            assert_eq!(list.target_for_rule(&r_b), Some(RuleTransitionKind::Retired));
+            assert_eq!(list.target_for_rule(&r_c), None);
+            Ok(())
+        }
+    }
 }
 
 mod signal_event {
@@ -759,8 +781,19 @@ mod signal_event {
 
             let parent_id = ev_id(1, 1)?;
             let parents = CausalParents::try_new(vec![parent_id]).map_err(|e| format!("{e:?}"))?;
+            let r_win = sample_rule("r:win")?;
+            let r_yield = sample_rule("r:yield")?;
+            let r_old = sample_rule("r:old")?;
+            let study = TradeOffCaseStudy::try_new(
+                r_win.clone(),
+                r_yield.clone(),
+                WorkStratum::L2,
+                sample_rationale("win prevails")?,
+                sample_rationale("ctx")?,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             let non_empty = RuleTransitions::try_new(vec![RuleTransition {
-                rule_id: sample_rule("r:old")?,
+                rule_id: r_old.clone(),
                 target: RuleTransitionKind::Superseded,
             }])
             .map_err(|e| format!("{e:?}"))?;
@@ -778,7 +811,7 @@ mod signal_event {
                                 target_event: parent_id,
                                 verdict,
                                 rationale: sample_rationale("ok")?,
-                                trade_off: None,
+                                trade_off: Some(study.clone()),
                                 rule_transitions: transitions,
                             }),
                         )
@@ -807,6 +840,74 @@ mod signal_event {
                 } else {
                     assert_eq!(res, Err(SignalEventError::UnauthorizedRuleTransitions { verdict }));
                 }
+            }
+            assert_trade_off_winner_contradiction_rejected(
+                parent_id, &parents, &study, &r_win, &r_yield, &r_old,
+            )
+        }
+
+        fn assert_trade_off_winner_contradiction_rejected(
+            parent_id: EventId,
+            parents: &CausalParents,
+            study: &TradeOffCaseStudy,
+            r_win: &RuleId,
+            r_yield: &RuleId,
+            r_old: &RuleId,
+        ) -> Result<(), String> {
+            // Transitioning the yielding rule or an unrelated rule alongside a trade-off succeeds.
+            for target in [RuleTransitionKind::Superseded, RuleTransitionKind::Retired] {
+                for rule_id in [r_yield, r_old] {
+                    let transitions = RuleTransitions::try_new(vec![RuleTransition {
+                        rule_id: rule_id.clone(),
+                        target,
+                    }])
+                    .map_err(|e| format!("{e:?}"))?;
+                    assert!(
+                        make_signal(
+                            SignalSource::HumanRuling,
+                            WorkStratum::L2,
+                            ClaimStatus::Accepted,
+                            parents.clone(),
+                            SignalBody::HumanRuling(HumanRulingPayload {
+                                target_event: parent_id,
+                                verdict: HumanVerdict::Accepted,
+                                rationale: sample_rationale("non-contradictory")?,
+                                trade_off: Some(study.clone()),
+                                rule_transitions: Some(transitions),
+                            }),
+                        )
+                        .is_ok()
+                    );
+                }
+
+                // Transitioning the trade-off winner fails closed with ContradictoryRuleTransition.
+                let bad_transitions = RuleTransitions::try_new(vec![
+                    RuleTransition {
+                        rule_id: r_old.clone(),
+                        target: RuleTransitionKind::Superseded,
+                    },
+                    RuleTransition { rule_id: r_win.clone(), target },
+                ])
+                .map_err(|e| format!("{e:?}"))?;
+                assert_eq!(
+                    make_signal(
+                        SignalSource::HumanRuling,
+                        WorkStratum::L2,
+                        ClaimStatus::Accepted,
+                        parents.clone(),
+                        SignalBody::HumanRuling(HumanRulingPayload {
+                            target_event: parent_id,
+                            verdict: HumanVerdict::Accepted,
+                            rationale: sample_rationale("contradictory")?,
+                            trade_off: Some(study.clone()),
+                            rule_transitions: Some(bad_transitions),
+                        }),
+                    ),
+                    Err(SignalEventError::ContradictoryRuleTransition {
+                        rule_id: r_win.clone(),
+                        target,
+                    })
+                );
             }
             Ok(())
         }
