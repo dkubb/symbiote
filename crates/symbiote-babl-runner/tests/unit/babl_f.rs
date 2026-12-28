@@ -2432,6 +2432,52 @@ mod execute_babl_f_decide {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    /// A ruling whose texts are each within their limit must not make the log unreadable.
+    ///
+    /// Known flaw: `T-BUG-DECIDE-WRITES-LINE-TOO-LONG-TO-READ`. Remove `should_panic` with the
+    /// fix. The fix may refuse the ruling, or write it so that the log can be read again.
+    #[test]
+    #[should_panic(expected = "the log must stay readable after a long ruling")]
+    fn long_ruling_leaves_the_log_readable() {
+        let checked = (|| -> Option<Result<usize, RunnerError>> {
+            let dir = fresh_temp_dir("symbiote-unit-decide-long");
+            let log_file = dir.join("signals.jsonl");
+            fs::write(&log_file, LOG).ok()?;
+            let log_path = SignalLogPath::try_new(log_file.to_string_lossy().into_owned()).ok()?;
+            // JSON writes each of these characters with six bytes.
+            let text = || RationaleText::try_new("\u{1b}".repeat(4_096)).ok();
+            let target = EventId::try_new(7, 1).ok()?;
+            let mut long = opts(Some(log_path), target, HumanVerdict::Deferred, None)?;
+            long.rationale = text()?;
+            long.trade_off = Some(BablFTradeOffInput {
+                winning_rule: RuleId::try_new("local:new-rule".to_owned()).ok()?,
+                yielding_rule: RuleId::try_new("local:old-rule".to_owned()).ok()?,
+                why: text()?,
+                context: text()?,
+            });
+            let ruled = execute_babl_f_decide(&long, &mut FakeProcessRunner::new());
+            let content = fs::read_to_string(&log_file).ok()?;
+            if ruled.is_err() {
+                assert_eq!(content, LOG, "a refused ruling must not change the log");
+                // Only the length may be the reason: the same ruling with short texts is fine.
+                let short = RationaleText::try_new("short".to_owned()).ok()?;
+                long.rationale = short.clone();
+                if let Some(study) = &mut long.trade_off {
+                    study.why = short.clone();
+                    study.context = short;
+                }
+                drop(execute_babl_f_decide(&long, &mut FakeProcessRunner::new()).ok()?);
+            }
+            drop(fs::remove_dir_all(&dir));
+            Some(decode_babl_f_signal_log_str(&content).map(|(log, _)| log.len()))
+        })();
+        assert!(checked.is_some(), "the setup of the long ruling failed");
+        assert!(
+            matches!(checked, Some(Ok(_))),
+            "the log must stay readable after a long ruling: {checked:?}"
+        );
+    }
 }
 
 mod load_babl_f_signal_log_file {
