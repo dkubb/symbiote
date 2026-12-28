@@ -505,7 +505,12 @@ impl<'de> de::Deserializer<'de> for &mut ArityBinaryDeserializer {
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, CodecError> {
         let len = match self.next_token()? {
-            BinToken::U64(n) => usize::try_from(n).unwrap_or(usize::MAX),
+            BinToken::U64(n) => {
+                let len_u32 = u32::try_from(n)
+                    .map_err(|_| CodecError(format!("seq length overflow: {n}")))?;
+                usize::try_from(len_u32)
+                    .map_err(|_| CodecError(format!("seq length overflow: {n}")))?
+            }
             other => return Err(CodecError(format!("expected seq length u64, got {other:?}"))),
         };
         visitor.visit_seq(AritySeqAccess { de: self, remaining: len })

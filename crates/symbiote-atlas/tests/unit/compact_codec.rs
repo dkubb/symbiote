@@ -62,6 +62,10 @@ fn enforces_scalar_seq_and_tuple_codec_contract() {
         Ok(vec![1, 2])
     );
     assert_eq!(decode_tokens::<Vec<u32>>(vec![BinToken::U64(0)]), Ok(Vec::new()));
+    assert_eq!(
+        decode_tokens::<Vec<u32>>(vec![BinToken::U64(1u64 << 32)]),
+        Err(CodecError(String::from("seq length overflow: 4294967296")))
+    );
     assert!(decode_tokens::<Vec<u32>>(vec![BinToken::U32(1)]).is_err());
     assert!(encode_tokens(&vec![1u32], false, Some(0)).is_err());
     assert!(encode_tokens(&vec![1u32], false, Some(1)).is_err());
