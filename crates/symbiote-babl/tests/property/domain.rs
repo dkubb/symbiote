@@ -1,5 +1,6 @@
 use alloc::format;
 use alloc::string::String;
+use core::borrow::Borrow as _;
 use core::str::FromStr as _;
 
 use proptest::prelude::*;
@@ -7,9 +8,9 @@ use verin::Predicate as _;
 
 use symbiote_babl::{
     ClaimStatus, CrateName, FormatVersion, GitOid, GitOidError, HumanVerdict,
-    LeadingLowercaseAscii, LeadingLowercaseError, MutantSpec, PreventionLayer, RationaleText,
-    RequirementTag, RequirementTagError, RuleId, SignalSource, SignalSummary,
-    UnsupportedFormatVersion, WorkStratum,
+    LeadingLowercaseAscii, LeadingLowercaseError, MAX_SIGNAL_SUMMARY_BYTES, MutantSpec,
+    PreventionLayer, RationaleText, RequirementTag, RequirementTagError, RuleId, SignalSource,
+    SignalSummary, UnsupportedFormatVersion, WorkStratum,
 };
 
 fn arb_work_stratum() -> impl Strategy<Value = WorkStratum> {
@@ -328,9 +329,195 @@ proptest! {
     fn arbitrary_feature_impls_produce_valid_git_oids_and_tags(
         oid in any::<GitOid>(),
         tag in any::<RequirementTag>(),
+        summary in any::<SignalSummary>(),
     ) {
         prop_assert_eq!(GitOid::try_new(oid.as_str()), Ok(oid));
         prop_assert_eq!(RequirementTag::parse(&format!("{tag}")), Ok(tag));
+        prop_assert_eq!(SignalSummary::try_new(String::from(summary.as_str())), Ok(summary));
+    }
+}
+
+fn oracle_sanitize_lossy_prop(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_control() || ch == ' ' {
+            if out.is_empty() {
+                continue;
+            }
+            if out.len() < MAX_SIGNAL_SUMMARY_BYTES {
+                out.push(' ');
+            } else {
+                break;
+            }
+        } else if ch.is_ascii() {
+            if out.len() < MAX_SIGNAL_SUMMARY_BYTES {
+                out.push(ch);
+            } else {
+                break;
+            }
+        } else {
+            let esc: String = ch.escape_unicode().collect();
+            if out.len() + esc.len() <= MAX_SIGNAL_SUMMARY_BYTES {
+                out.push_str(&esc);
+            } else {
+                break;
+            }
+        }
+    }
+    let trimmed = out.trim_end_matches(' ');
+    if trimmed.is_empty() { None } else { Some(String::from(trimmed)) }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn signal_summary_try_new_accepts_512_byte_boundary_and_rejects_invalid(
+        body in "[ -~]{1,32}",
+        pad_left in "[ \t\n\r\x0c]{0,4}",
+        pad_right in "[ \t\n\r\x0c]{0,4}",
+        bad_byte in prop_oneof![Just('\x00'), Just('\x1f'), Just('\x7f'), Just('é')],
+    ) {
+        let raw = format!("{pad_left}{body}{pad_right}");
+        let trimmed = raw.trim_ascii();
+        let res = SignalSummary::try_new(raw.clone());
+        if trimmed.is_empty() {
+            prop_assert!(res.is_err());
+        } else {
+            prop_assert_eq!(res.as_ref().map(SignalSummary::as_str), Ok(trimmed));
+            if let Ok(valid) = res {
+                let borrowed: &str = valid.borrow();
+                prop_assert_eq!(borrowed, trimmed);
+                prop_assert_eq!(SignalSummary::from_str(&raw), Ok(valid.clone()));
+                prop_assert_eq!(SignalSummary::try_from(raw.as_str()), Ok(valid.clone()));
+                prop_assert_eq!(SignalSummary::try_from(raw.clone()), Ok(valid.clone()));
+                prop_assert_eq!(valid.as_ref(), trimmed);
+                prop_assert_eq!(format!("{valid}"), trimmed);
+                prop_assert_eq!(valid.as_inner().as_str(), trimmed);
+                #[cfg(feature = "serde")]
+                {
+                    let json = serde_json::to_string(&valid).ok();
+                    prop_assert!(json.is_some());
+                    if let Some(j) = json {
+                        prop_assert_eq!(serde_json::from_str::<SignalSummary>(&j).ok(), Some(valid.clone()));
+                    }
+                }
+                prop_assert_eq!(valid.into_inner(), trimmed);
+            }
+        }
+
+        // Exact 512-byte acceptance boundary and 513-byte rejection boundary.
+        let exact_512 = "a".repeat(MAX_SIGNAL_SUMMARY_BYTES);
+        let exact_512_res = SignalSummary::try_new(exact_512.clone());
+        prop_assert_eq!(exact_512_res.as_ref().map(SignalSummary::as_str), Ok(exact_512.as_str()));
+        let over = "a".repeat(MAX_SIGNAL_SUMMARY_BYTES + 1);
+        prop_assert!(SignalSummary::try_new(over).is_err());
+
+        let bad_raw = format!("x{bad_byte}y");
+        prop_assert!(SignalSummary::try_new(bad_raw).is_err());
+        prop_assert!(SignalSummary::from_str("").is_err());
+        prop_assert!(SignalSummary::try_from(String::new()).is_err());
+        #[cfg(feature = "serde")]
+        {
+            prop_assert!(serde_json::from_str::<SignalSummary>("\"café\"").is_err());
+            prop_assert!(serde_json::from_str::<SignalSummary>("123").is_err());
+            let over_cap = format!("\"{}ok\"", " ".repeat(575));
+            prop_assert!(serde_json::from_str::<SignalSummary>(&over_cap).is_err());
+            let within_cap = format!("\"{}ok\"", " ".repeat(574));
+            let within_cap_ok = serde_json::from_str::<SignalSummary>(&within_cap).ok();
+            prop_assert_eq!(within_cap_ok.as_ref().map(SignalSummary::as_str), Some("ok"));
+        }
+    }
+}
+
+mod signal_summary {
+    use super::*;
+
+    mod try_from_lossy {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn matches_escape_before_truncate_oracle_for_arbitrary_unicode(
+                raw in prop_oneof![
+                    any::<String>(),
+                    "[ \t\n\r\u{85}\u{9f}]{0,8}",
+                    (500usize..=514, prop::sample::select(vec!['a', ' ', 'é', '\u{100}', '─', '😀', '\u{10ffff}']))
+                        .prop_map(|(n, ch)| format!("{}{ch}Z", "a".repeat(n))),
+                ]
+            ) {
+                let got = SignalSummary::try_from_lossy(&raw);
+                let expected = oracle_sanitize_lossy_prop(&raw);
+                prop_assert_eq!(got.as_ref().map(|s| String::from(s.as_str())), expected);
+                if let Some(summary) = got {
+                    let s = summary.as_str();
+                    prop_assert!(!s.is_empty() && s.len() <= MAX_SIGNAL_SUMMARY_BYTES);
+                    prop_assert!(s.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+                    prop_assert!(!s.starts_with(' ') && !s.ends_with(' '));
+                    prop_assert_eq!(SignalSummary::try_new(String::from(s)), Ok(summary));
+                }
+
+                // Exact 512-byte acceptance boundary.
+                let exact_512 = "a".repeat(MAX_SIGNAL_SUMMARY_BYTES);
+                let exact_512_lossy = SignalSummary::try_from_lossy(&exact_512);
+                prop_assert_eq!(
+                    exact_512_lossy.as_ref().map(SignalSummary::as_str),
+                    Some(exact_512.as_str())
+                );
+
+                // Deterministic coverage of all 5 Unicode escape width branches and nibbles 0..=f.
+                let wide = " \x00\u{a0}\u{e9}\u{ff}\u{100}\u{fff}\u{1000}\u{2500}\u{3478}\u{ffff}\u{10000}\u{1f600}\u{fffff}\u{100000}\u{10abcd}\u{10ffff} ";
+                prop_assert_eq!(
+                    SignalSummary::try_from_lossy(wide).as_ref().map(|s| String::from(s.as_str())),
+                    oracle_sanitize_lossy_prop(wide)
+                );
+                let boundary_space = format!("{}   é", "a".repeat(508));
+                let boundary_got = SignalSummary::try_from_lossy(&boundary_space);
+                let expected_508 = "a".repeat(508);
+                prop_assert_eq!(
+                    boundary_got.as_ref().map(SignalSummary::as_str),
+                    Some(expected_508.as_str())
+                );
+                let ascii_cut = format!("{} b", "a".repeat(512));
+                let ascii_got = SignalSummary::try_from_lossy(&ascii_cut);
+                let expected_512 = "a".repeat(512);
+                prop_assert_eq!(
+                    ascii_got.as_ref().map(SignalSummary::as_str),
+                    Some(expected_512.as_str())
+                );
+            }
+        }
+    }
+
+    mod from_lossy_with_fallback {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn always_produces_valid_signal_summary_for_any_unicode_inputs(
+                raw in prop_oneof![any::<String>(), Just(String::from(" \t\n\u{85} "))],
+                fallback in prop_oneof![any::<String>(), Just(String::from(" \x07 "))],
+            ) {
+                let summary = SignalSummary::from_lossy_with_fallback(&raw, &fallback);
+                let s = summary.as_str();
+                prop_assert!(!s.is_empty() && s.len() <= MAX_SIGNAL_SUMMARY_BYTES);
+                prop_assert!(s.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+                prop_assert!(!s.starts_with(' ') && !s.ends_with(' '));
+                let expected = oracle_sanitize_lossy_prop(&raw)
+                    .or_else(|| oracle_sanitize_lossy_prop(&fallback))
+                    .unwrap_or_else(|| String::from("empty summary"));
+                prop_assert_eq!(s, expected.as_str());
+
+                let fb_used = SignalSummary::from_lossy_with_fallback(" \t\u{85} ", "fb ─");
+                prop_assert_eq!(fb_used.as_str(), "fb \\u{2500}");
+                let def_used = SignalSummary::from_lossy_with_fallback(" \t ", " \x07 ");
+                prop_assert_eq!(def_used.as_str(), "empty summary");
+            }
+        }
     }
 }
 

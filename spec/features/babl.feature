@@ -91,12 +91,17 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
   Rule: Operational run-plan telemetry records one signal per job and threshold breach kind alongside parse rejections and retry or in-doubt episodes
 
     @BABL-10
-    Scenario: Operational telemetry emitter records at most one latency and one token or cost excursion signal per job alongside parse rejection and retry or in-doubt observations
-      Given a RunPlanTelemetryEmitter with an injected ClockPort and bounded latency, token, cost, and active-job tracking thresholds
-      When execution polls active jobs across repeated latency, token, or cost threshold breaches and completes, fails, cancels, or retries jobs alongside provider parse rejections and retry or in-doubt episodes
-      Then each operational event is appended to the babl JSONL causal log as ClaimStatus Observed under SignalSource RunPlanTelemetry with explicit format_version 1
-      And each job emits at most one latency excursion signal and at most one token or cost excursion signal across active polls and completion, reporting at the first breach so hung jobs are still observed
-      And ending or retrying a job removes it from bounded active-job tracking after the completion check without evicting active jobs
+    Scenario: Operational telemetry records at most one latency and one token or cost excursion signal per job alongside parse rejection and retry or in-doubt observations
+      Given an operational telemetry emitter with an injected clock and bounded latency, token, cost, and active-job limits
+      When plan execution polls active jobs across threshold breaches and finishes, fails, cancels, or retries jobs
+      And plan execution also records provider parse rejections and retry or in-doubt episodes
+      Then each operational event appends to the causal signal log as an observed run-plan telemetry signal with format version 1
+      And each job emits at most one latency excursion signal and at most one token or cost excursion signal
+      And telemetry reports each excursion at the first breach, even when a job hangs
+      And ending or retrying a job removes it from bounded active-job tracking after completion without evicting active jobs
+      And control characters including Unicode C1 controls in operational diagnostics become spaces
+      And non-control non-ASCII characters in operational diagnostics escape before bounding to 512 bytes without splitting an escape sequence
+      And operational telemetry keeps every observation on non-ASCII or control diagnostics
       And every observation carries its owning affected crates and requirement tags for selective invalidation
 
   Rule: Append-only babl JSONL logs enforce explicit format_version 1 compatibility and fail-closed replay

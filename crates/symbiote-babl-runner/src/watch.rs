@@ -81,6 +81,8 @@ const WATCH_OUTPUT_TRUNCATION_MARKER: &str = "\n...[truncated]...\n";
 /// Bounded per-pass wall-clock budget in seconds (`1..=3_600`), aliasing [`CliTimeoutSecs`].
 pub type WatchPassBudgetSecs = CliTimeoutSecs;
 
+const _: () = assert!(MAX_SIGNAL_SUMMARY_BYTES == symbiote_babl::MAX_SIGNAL_SUMMARY_BYTES);
+
 verin::verus! {
     /// Default Git ref watched by `sym watch` (`"main"`).
     pub const DEFAULT_WATCH_REF: &str = "main";
@@ -2717,7 +2719,8 @@ pub fn parse_dst_failure_line(line: &str) -> Option<DstFailureWitness> {
         return None;
     }
     let error_raw = after_quote.trim_ascii_start().strip_prefix("error=")?;
-    let error: String = error_raw.chars().filter(|ch| !ch.is_control()).collect();
+    let error: String =
+        error_raw.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
     let error = error.trim_ascii().to_owned();
     if error.is_empty() {
         return None;
@@ -3763,28 +3766,30 @@ fn pass_command_args(
     }
 }
 
-/// Format a bounded single-line `sym watch` pass summary string.
+/// Format a bounded single-line printable-ASCII `sym watch` pass summary.
+///
+/// Escapes control characters to spaces and non-ASCII Unicode scalars to
+/// `\u{...}` before bounding to `512` bytes without splitting escape sequences,
+/// so formatting any pass output always produces a valid [`SignalSummary`].
 #[must_use]
 pub fn format_pass_summary(
     pass: WatchPassKind,
     outcome: WatchPassOutcome,
     commit_oid: &GitOid,
     detail: Option<&str>,
-) -> String {
+) -> SignalSummary {
     let short_oid = &commit_oid.as_str()[..12];
-    let mut summary =
+    let prefix =
         format!("sym watch {} {} on commit {}", pass.as_str(), outcome.as_str(), short_oid);
-    if let Some(extra) = detail {
-        let single_line: String = extra.chars().filter(|ch| !ch.is_control()).collect();
-        let trimmed = single_line.trim_ascii();
-        if !trimmed.is_empty() {
-            let max_detail_bytes = MAX_SIGNAL_SUMMARY_BYTES.saturating_sub(summary.len() + 2);
-            let cut = trimmed.floor_char_boundary(max_detail_bytes.min(trimmed.len()));
-            let bounded = trimmed[..cut].trim_ascii_end();
-            let _ = write!(summary, ": {bounded}");
-        }
+    if let Some(trimmed_extra) = detail
+        .map(|extra| extra.trim_matches(|ch: char| ch == ' ' || ch.is_control()))
+        .filter(|s| !s.is_empty())
+    {
+        let combined = format!("{prefix}: {trimmed_extra}");
+        SignalSummary::from_lossy_with_fallback(&combined, &prefix)
+    } else {
+        SignalSummary::from_lossy_with_fallback(&prefix, "sym watch")
     }
-    summary
 }
 
 struct PassRunOutput {
@@ -3866,6 +3871,59 @@ fn run_verification_pass(
     PassRunOutput { outcome, elapsed_ms, stdout, stderr, detail }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single internal helper assembling and appending one WatchLogFormatVersion::CURRENT SignalLogRecord"
+)]
+fn emit_signal_record_with_summary(
+    signal_log_path: &Path,
+    last_seq: &mut u64,
+    commit_oid: &GitOid,
+    pass: WatchPassKind,
+    status: ClaimStatus,
+    summary: &SignalSummary,
+    parent_ids: Vec<EventId>,
+    linked_tag_ids: Vec<RequirementTag>,
+    witness: Option<&ReproWitness>,
+    seed_window: Option<SeedWindow>,
+    coverage_reading: Option<DstCovReading>,
+) -> Result<EventId, RunnerError> {
+    let _ = next_watch_event_id(*last_seq)?;
+    let causal_parents = build_causal_parents(parent_ids)?;
+    let linked_tags = build_linked_tags(linked_tag_ids)?;
+    let target_layer = pass.prevention_layer();
+    let event = parse_signal_event_params(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: pass.signal_source(),
+        stratum: pass.work_stratum(),
+        status,
+        commit_oid: commit_oid.clone(),
+        affected_crates: AffectedCrates::empty(),
+        linked_tags,
+        causal_parents,
+        body: SignalBody::Observation(ObservationPayload {
+            summary: summary.clone(),
+            target_layer: Some(target_layer),
+            witness: witness.cloned(),
+        }),
+    })?;
+    let mut locked = LockedBablSignalLog::open(signal_log_path, true, LockedSignalLogOps::WATCH)?;
+    let disk_last_seq = locked.heads().get(&WATCH_PRODUCER_ID).map_or(0, |(seq, _)| *seq);
+    let event_id = next_watch_event_id((*last_seq).max(disk_last_seq))?;
+    let line = encode_observation_record_json(
+        event_id,
+        &event,
+        summary,
+        target_layer,
+        witness,
+        seed_window,
+        coverage_reading,
+    );
+    let outcome = locked.append_line_result(&line)?;
+    let _settlement = outcome.settle_cursor(last_seq, *event_id.seq())?;
+    Ok(event_id)
+}
+
 /// Assemble, validate, and durably append one `sym watch` [`SignalLogRecord`]
 /// under the exclusive signal-log writer lock.
 ///
@@ -3896,41 +3954,20 @@ pub fn emit_signal_record_from_parts(
     seed_window: Option<SeedWindow>,
     coverage_reading: Option<DstCovReading>,
 ) -> Result<EventId, RunnerError> {
-    let _ = next_watch_event_id(*last_seq)?;
     let summary = parse_signal_summary(summary_raw)?;
-    let causal_parents = build_causal_parents(parent_ids)?;
-    let linked_tags = build_linked_tags(linked_tag_ids)?;
-    let target_layer = pass.prevention_layer();
-    let event = parse_signal_event_params(SignalEventParams {
-        format_version: FormatVersion::V1,
-        source: pass.signal_source(),
-        stratum: pass.work_stratum(),
+    emit_signal_record_with_summary(
+        signal_log_path,
+        last_seq,
+        commit_oid,
+        pass,
         status,
-        commit_oid: commit_oid.clone(),
-        affected_crates: AffectedCrates::empty(),
-        linked_tags,
-        causal_parents,
-        body: SignalBody::Observation(ObservationPayload {
-            summary: summary.clone(),
-            target_layer: Some(target_layer),
-            witness: witness.cloned(),
-        }),
-    })?;
-    let mut locked = LockedBablSignalLog::open(signal_log_path, true, LockedSignalLogOps::WATCH)?;
-    let disk_last_seq = locked.heads().get(&WATCH_PRODUCER_ID).map_or(0, |(seq, _)| *seq);
-    let event_id = next_watch_event_id((*last_seq).max(disk_last_seq))?;
-    let line = encode_observation_record_json(
-        event_id,
-        &event,
         &summary,
-        target_layer,
+        parent_ids,
+        linked_tag_ids,
         witness,
         seed_window,
         coverage_reading,
-    );
-    let outcome = locked.append_line_result(&line)?;
-    let _settlement = outcome.settle_cursor(last_seq, *event_id.seq())?;
-    Ok(event_id)
+    )
 }
 
 #[expect(
@@ -3950,14 +3987,14 @@ fn emit_pass_signal(
     seed_window: Option<SeedWindow>,
     coverage_reading: Option<DstCovReading>,
 ) -> Result<EventId, RunnerError> {
-    let summary_raw = format_pass_summary(pass, outcome, commit_oid, detail);
-    emit_signal_record_from_parts(
+    let summary = format_pass_summary(pass, outcome, commit_oid, detail);
+    emit_signal_record_with_summary(
         signal_log_path,
         last_seq,
         commit_oid,
         pass,
         ClaimStatus::Observed,
-        summary_raw,
+        &summary,
         causal_parent.into_iter().collect(),
         linked_tags,
         witness,

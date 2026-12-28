@@ -134,3 +134,14 @@ Feature: Post-Push Watch Listener Over Immutable Detached Worktrees
       Then the signal log records up to the witness limit of DstSeed ReproWitness observations selected round-robin across failing tracks so every failing track receives at least one witness while capacity permits
       And the signal log appends one additional Observed overflow notice naming the total printed failures, recorded and omitted counts, and every track with an omitted printed failure while prioritizing zero-witness tracks first
       And the commit seed cursor advances cleanly and replaying the signal log admits every emitted SignalEvent into SignalLog with intact causal parent links
+
+  Rule: Control characters become spaces and non-control non-ASCII characters escape before bounding so watch passes keep running
+
+    @WATCH-15
+    Scenario: Failed passes with accented letters, box-drawing characters, emojis, or control characters keep sym watch running
+      Given a watched local repository where a failed pass prints accented letters, box-drawing characters, emojis, or control characters
+      When sym watch formats the pass summary and records the observation in the signal log
+      Then control characters including Unicode C1 controls become spaces
+      And non-control non-ASCII characters escape before bounding to 512 bytes without splitting an escape sequence
+      And sym watch records the observation and keeps running without stopping on the summary
+      And completed seed-window sweeps advance the commit seed cursor while unfinished harness failures keep the cursor unchanged

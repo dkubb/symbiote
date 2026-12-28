@@ -1994,7 +1994,7 @@ fn pass_summary_clamping_and_artifact_collection_fallbacks_enforce_invariants() 
         let oid = GitOid::try_new(OID_A).ok()?;
         let digest = ArtifactDigest::sha256_from_bytes(b"fallback bytes").ok()?;
 
-        // Summary formatting: None, control-only, and >512-byte clamping.
+        // Summary formatting: None, control-only, non-ASCII, and >512-byte clamping.
         let s_none =
             format_pass_summary(WatchPassKind::StaticVerify, WatchPassOutcome::Passed, &oid, None);
         let s_ctrl = format_pass_summary(
@@ -2003,7 +2003,7 @@ fn pass_summary_clamping_and_artifact_collection_fallbacks_enforce_invariants() 
             &oid,
             Some("\x07"),
         );
-        assert_eq!(s_none.replace("passed", "harness_failed"), s_ctrl);
+        assert_eq!(s_none.as_str().replace("passed", "harness_failed"), s_ctrl.as_str());
         let long_detail = "é".repeat(400);
         let s_long = format_pass_summary(
             WatchPassKind::DstSweep,
@@ -2011,7 +2011,30 @@ fn pass_summary_clamping_and_artifact_collection_fallbacks_enforce_invariants() 
             &oid,
             Some(&long_detail),
         );
-        assert!(s_long.len() <= MAX_SIGNAL_SUMMARY_BYTES);
+        assert!(s_long.as_str().len() <= MAX_SIGNAL_SUMMARY_BYTES);
+        assert!(s_long.as_str().contains("\\u{e9}"));
+        assert!(!s_long.as_str().ends_with('\\'));
+        let s_box = format_pass_summary(
+            WatchPassKind::StaticVerify,
+            WatchPassOutcome::HarnessFailed,
+            &oid,
+            Some("  \t╭── café │ 😀 \u{85} ──╯\n"),
+        );
+        assert!(
+            s_box.as_str().contains("\\u{256d}\\u{2500}\\u{2500} caf\\u{e9} \\u{2502} \\u{1f600}")
+        );
+        assert!(s_box.as_str().ends_with("\\u{2500}\\u{2500}\\u{256f}"));
+        let prefix_len = s_none.as_str().replace("passed", "harness_failed").len() + 2;
+        let boundary_detail =
+            format!("{}éZ", "a".repeat(MAX_SIGNAL_SUMMARY_BYTES - prefix_len - 3));
+        let s_boundary = format_pass_summary(
+            WatchPassKind::StaticVerify,
+            WatchPassOutcome::HarnessFailed,
+            &oid,
+            Some(&boundary_detail),
+        );
+        assert_eq!(s_boundary.as_str().len(), MAX_SIGNAL_SUMMARY_BYTES - 3);
+        assert!(!s_boundary.as_str().contains("\\u{"));
 
         // Pure artifact collection edge cases (invalid tag fallback, failed with None detail & None digest).
         let state = CommitExplorationState::default();
@@ -5971,6 +5994,118 @@ mod run_git_command_with_program {
             .err()
             .ok_or("non-zero git exit must fail")?;
         assert!(nz_err.to_string().contains("fatal: bad ref"));
+        Ok(())
+    }
+}
+
+mod format_pass_summary {
+    use super::*;
+
+    #[test]
+    fn produces_valid_escaped_signal_summary_for_ascii_non_ascii_control_and_overlong_details()
+    -> Result<(), String> {
+        let oid = GitOid::try_new(OID_A).map_err(|e| e.to_string())?;
+        let base = format_pass_summary(
+            WatchPassKind::StaticVerify,
+            WatchPassOutcome::HarnessFailed,
+            &oid,
+            None,
+        );
+        assert_eq!(base.as_str(), "sym watch static_verify harness_failed on commit 0123456789ab");
+
+        let blank_detail = format_pass_summary(
+            WatchPassKind::StaticVerify,
+            WatchPassOutcome::HarnessFailed,
+            &oid,
+            Some(" \x07\t\n\u{85} "),
+        );
+        assert_eq!(blank_detail, base);
+
+        let unicode = format_pass_summary(
+            WatchPassKind::DstSweep,
+            WatchPassOutcome::OracleFailed,
+            &oid,
+            Some("  ╭─ café │ 😀 \t\u{85} ─╯  "),
+        );
+        assert_eq!(
+            unicode.as_str(),
+            "sym watch dst_sweep oracle_failed on commit 0123456789ab: \\u{256d}\\u{2500} caf\\u{e9} \\u{2502} \\u{1f600}    \\u{2500}\\u{256f}"
+        );
+
+        let prefix_with_sep = base.as_str().len() + 2;
+        let fill = MAX_SIGNAL_SUMMARY_BYTES - prefix_with_sep - 3;
+        let boundary = format!("{}éZ", "a".repeat(fill));
+        let bounded = format_pass_summary(
+            WatchPassKind::StaticVerify,
+            WatchPassOutcome::HarnessFailed,
+            &oid,
+            Some(&boundary),
+        );
+        assert_eq!(bounded.as_str().len(), MAX_SIGNAL_SUMMARY_BYTES - 3);
+        assert!(!bounded.as_str().contains("\\u{"));
+        Ok(())
+    }
+}
+
+mod parse_dst_failure_line {
+    use super::*;
+
+    #[test]
+    fn maps_embedded_controls_to_spaces_trims_outer_whitespace_and_rejects_malformed()
+    -> Result<(), String> {
+        let single_line = "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true \
+            replay=\"cargo xtask dst --start-seed 3\" error=left\u{85}right";
+        let single =
+            parse_dst_failure_line(single_line).ok_or("single-seed line with C1 must parse")?;
+        assert_eq!(single.track, "power_loss");
+        assert_eq!(single.scope, DstFailureScope::SingleSeed { seed: 3, repeats: true });
+        assert_eq!(single.trials.get(), 8);
+        assert_eq!(single.replay, "cargo xtask dst --start-seed 3");
+        assert_eq!(single.error, "left right");
+
+        let outer_ctrl_line = "  DST-FAILURE track=continuous_sweep start_seed=5000 seeds=25 \
+            trials=4 replay=\"cargo xtask dst --start-seed 5000\" \
+            error=\u{85}\tleft\x07right\u{9f}\n  ";
+        let window = parse_dst_failure_line(outer_ctrl_line)
+            .ok_or("whole-window line with outer controls must parse")?;
+        assert_eq!(window.track, "continuous_sweep");
+        assert_eq!(
+            window.scope,
+            DstFailureScope::WholeWindow {
+                start_seed: 5000,
+                seeds: NonZeroU32::new(25).ok_or("non-zero seeds")?,
+            }
+        );
+        assert_eq!(window.trials.get(), 4);
+        assert_eq!(window.replay, "cargo xtask dst --start-seed 5000");
+        assert_eq!(window.error, "left right");
+
+        for bad in [
+            "Compiling symbiote-sim v0.0.0",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true error=Oracle",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"unclosed error=Oracle",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"   \" error=Oracle",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cmd\x07\" error=Oracle",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cmd\" missing_err",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cmd\" error=\x07",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cmd\" error=\u{85}",
+            "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cmd\" error=   ",
+            "DST-FAILURE badtoken seed=3 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track= seed=3 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=bad\x07 seed=3 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=bad trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t start_seed=bad seeds=5 trials=8 replay=\"cmd\" error=E",
+            "DST-FAILURE track=t start_seed=1 seeds=0 trials=8 replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=1 trials=0 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=1 trials=8 repeats=maybe replay=\"cmd\" error=E",
+            "DST-FAILURE track=t extra=1 seed=1 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=1 start_seed=1 seeds=2 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=1 trials=8 replay=\"cmd\" error=E",
+            "DST-FAILURE seed=1 trials=8 repeats=true replay=\"cmd\" error=E",
+            "DST-FAILURE track=t seed=1 repeats=true replay=\"cmd\" error=E",
+        ] {
+            assert_eq!(parse_dst_failure_line(bad), None, "unexpectedly parsed: {bad}");
+        }
         Ok(())
     }
 }

@@ -1437,15 +1437,28 @@ proptest! {
             prop_assert!(persist_pass_output_artifact(&log_file, &temp_id, b"ren").is_err());
         }
 
-        drop(format_pass_summary(WatchPassKind::StaticVerify, WatchPassOutcome::Passed, &oid, None));
-        drop(format_pass_summary(WatchPassKind::StaticVerify, WatchPassOutcome::HarnessFailed, &oid, Some("\x07")));
+        let s_none = format_pass_summary(WatchPassKind::StaticVerify, WatchPassOutcome::Passed, &oid, None);
+        let s_ctrl = format_pass_summary(WatchPassKind::StaticVerify, WatchPassOutcome::HarnessFailed, &oid, Some("\x07"));
+        prop_assert_eq!(s_none.as_str().replace("passed", "harness_failed"), s_ctrl.as_str());
         let long_sum = format_pass_summary(
             WatchPassKind::DstSweep,
             WatchPassOutcome::OracleFailed,
             &oid,
             Some(&"a".repeat(600)),
         );
-        prop_assert!(long_sum.len() <= MAX_SIGNAL_SUMMARY_BYTES);
+        prop_assert!(long_sum.as_str().len() <= MAX_SIGNAL_SUMMARY_BYTES);
+        let unicode_sum = format_pass_summary(
+            WatchPassKind::DstSweep,
+            WatchPassOutcome::OracleFailed,
+            &oid,
+            Some(&format!("╭─ café 😀 {} ─╯", "─".repeat(80))),
+        );
+        prop_assert!(unicode_sum.as_str().len() <= MAX_SIGNAL_SUMMARY_BYTES);
+        prop_assert!(unicode_sum.as_str().bytes().all(|b| (0x20..=0x7E).contains(&b)));
+        if let Some(open) = unicode_sum.as_str().rfind("\\u{") {
+            let has_close = unicode_sum.as_str()[open..].contains('}');
+            prop_assert!(has_close);
+        }
 
         let st = CommitExplorationState::default();
         drop(collect_pass_artifacts_with_tag(
@@ -4717,6 +4730,159 @@ mod run_git_command_with_program {
                 if let Err(e) = err {
                     prop_assert!(e.to_string().contains(&payload));
                 }
+            }
+        }
+    }
+}
+
+mod format_pass_summary {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn always_produces_valid_printable_ascii_signal_summary_without_splitting_escapes(
+            pass_idx in 0usize..4,
+            outcome_idx in 0usize..5,
+            detail in prop_oneof![
+                Just(None),
+                Just(Some(String::from(" \x07\t\n\u{85} "))),
+                any::<String>().prop_map(Some),
+                (400usize..=460, prop::sample::select(vec!['a', ' ', 'é', '─', '😀']))
+                    .prop_map(|(n, ch)| Some(format!("{}{ch}Z", "a".repeat(n)))),
+            ],
+        ) {
+            let passes = [
+                WatchPassKind::StaticVerify,
+                WatchPassKind::DstSweep,
+                WatchPassKind::DstCovProbe,
+                WatchPassKind::DstMutantsProbe,
+            ];
+            let outcomes = [
+                WatchPassOutcome::Passed,
+                WatchPassOutcome::OracleFailed,
+                WatchPassOutcome::HarnessFailed,
+                WatchPassOutcome::TimedOut,
+                WatchPassOutcome::Preempted,
+            ];
+            let pass = passes[pass_idx];
+            let outcome = outcomes[outcome_idx];
+            if let Ok(oid) = GitOid::try_new(OID_1) {
+                let summary = format_pass_summary(pass, outcome, &oid, detail.as_deref());
+                let text = summary.as_str();
+                let prefix = format!(
+                    "sym watch {} {} on commit {}",
+                    pass.as_str(),
+                    outcome.as_str(),
+                    &oid.as_str()[..12]
+                );
+                let prefix_colon = format!("{prefix}: ");
+                prop_assert!(!text.is_empty() && text.len() <= MAX_SIGNAL_SUMMARY_BYTES);
+                prop_assert!(text.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+                prop_assert!(!text.starts_with(' ') && !text.ends_with(' '));
+                prop_assert!(text.starts_with(&prefix));
+                let trimmed = detail.as_deref().map(|s| s.trim_matches(|ch: char| ch == ' ' || ch.is_control()));
+                if trimmed.is_some_and(|s| !s.is_empty()) {
+                    prop_assert!(text.starts_with(&prefix_colon));
+                } else {
+                    prop_assert_eq!(text, prefix.as_str());
+                }
+                prop_assert_eq!(SignalSummary::try_new(text.to_owned()), Ok(summary));
+            }
+        }
+    }
+}
+
+mod parse_dst_failure_line {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn maps_embedded_controls_to_spaces_and_validates_fields(
+            seed in 0u64..10_000,
+            window_seeds in 1u32..=100,
+            trials in 1u8..=16,
+            repeats in any::<bool>(),
+            error_raw in prop_oneof![
+                Just(String::from("left\u{85}right")),
+                Just(String::from("\u{85}\tleft\x07right\u{9f}")),
+                Just(String::from("\x07\u{85} ")),
+                "[a-z0-9 é─\x07\t\u{85}\u{9f}]{1,24}",
+            ],
+        ) {
+            let expected_error: String = error_raw
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            let expected_error = expected_error.trim_ascii().to_owned();
+
+            let single_line = format!(
+                "DST-FAILURE track=power_loss seed={seed} trials={trials} repeats={repeats} \
+                 replay=\"cargo xtask dst --start-seed {seed}\" error={error_raw}"
+            );
+            let parsed_single = parse_dst_failure_line(&single_line);
+            if expected_error.is_empty() {
+                prop_assert_eq!(parsed_single, None);
+            } else {
+                prop_assert!(parsed_single.is_some());
+                if let Some(witness) = parsed_single {
+                    prop_assert_eq!(witness.track, "power_loss");
+                    prop_assert_eq!(witness.scope, DstFailureScope::SingleSeed { seed, repeats });
+                    prop_assert_eq!(witness.trials.get(), trials);
+                    prop_assert_eq!(
+                        witness.replay,
+                        format!("cargo xtask dst --start-seed {seed}")
+                    );
+                    prop_assert_eq!(witness.error, expected_error);
+                }
+            }
+
+            let window_line = format!(
+                "  DST-FAILURE track=continuous_sweep start_seed={seed} seeds={window_seeds} \
+                 trials={trials} replay=\"cargo xtask dst\" error=left\u{85}right  "
+            );
+            let parsed_window = parse_dst_failure_line(&window_line);
+            prop_assert!(parsed_window.is_some());
+            if let Some(witness) = parsed_window {
+                prop_assert_eq!(witness.track, "continuous_sweep");
+                prop_assert_eq!(
+                    witness.scope,
+                    DstFailureScope::WholeWindow {
+                        start_seed: seed,
+                        seeds: NonZeroU32::new(window_seeds).unwrap_or(NonZeroU32::MIN),
+                    }
+                );
+                prop_assert_eq!(witness.trials.get(), trials);
+                prop_assert_eq!(witness.replay, "cargo xtask dst");
+                prop_assert_eq!(witness.error, "left right");
+            }
+
+            for bad in [
+                "Compiling",
+                "DST-FAILURE track=t seed=1 trials=1 repeats=true error=E",
+                "DST-FAILURE track=t seed=1 trials=1 repeats=true replay=\"open error=E",
+                "DST-FAILURE track=t seed=1 trials=1 repeats=true replay=\" \" error=E",
+                "DST-FAILURE track=t seed=1 trials=1 repeats=true replay=\"x\x07\" error=E",
+                "DST-FAILURE track=t seed=1 trials=1 repeats=true replay=\"x\" nope",
+                "DST-FAILURE track=t seed=1 trials=1 repeats=true replay=\"x\" error=\x07",
+                "DST-FAILURE track=t seed=1 trials=1 repeats=true replay=\"x\" error=\u{85}",
+                "DST-FAILURE bad seed=1 trials=1 repeats=true replay=\"x\" error=E",
+                "DST-FAILURE track= seed=1 trials=1 repeats=true replay=\"x\" error=E",
+                "DST-FAILURE track=t\x07 seed=1 trials=1 repeats=true replay=\"x\" error=E",
+                "DST-FAILURE track=t seed=x trials=1 repeats=true replay=\"x\" error=E",
+                "DST-FAILURE track=t start_seed=x seeds=1 trials=1 replay=\"x\" error=E",
+                "DST-FAILURE track=t start_seed=1 seeds=0 trials=1 replay=\"x\" error=E",
+                "DST-FAILURE track=t seed=1 trials=0 repeats=true replay=\"x\" error=E",
+                "DST-FAILURE track=t seed=1 trials=1 repeats=x replay=\"x\" error=E",
+                "DST-FAILURE track=t k=v seed=1 trials=1 repeats=true replay=\"x\" error=E",
+                "DST-FAILURE track=t seed=1 start_seed=1 seeds=1 trials=1 repeats=true replay=\"x\" error=E",
+                "DST-FAILURE seed=1 trials=1 repeats=true replay=\"x\" error=E",
+                "DST-FAILURE track=t seed=1 repeats=true replay=\"x\" error=E",
+            ] {
+                prop_assert_eq!(parse_dst_failure_line(bad), None);
             }
         }
     }

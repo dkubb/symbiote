@@ -43,8 +43,6 @@ pub const DEFAULT_MAX_TOTAL_TOKENS: u32 = 200_000;
 /// Default per-job cost threshold in micro-USD before emitting a token/cost excursion (`1_000_000` = $1.00).
 pub const DEFAULT_MAX_COST_MICROS: u32 = 1_000_000;
 
-const MAX_SIGNAL_SUMMARY_BYTES: usize = 512;
-
 /// Bounded positive per-job latency threshold in milliseconds (`1..=86_400_000`).
 ///
 /// Backed by [`NonZeroU32`] so `0` is unrepresentable in layout.
@@ -969,21 +967,15 @@ pub const fn operational_signal_target_layer(kind: OperationalSignalKind) -> Pre
     }
 }
 
-/// Normalize arbitrary operational diagnostic text into a bounded single-line printable
-/// [`SignalSummary`] (`1..=512` bytes).
+/// Normalize arbitrary operational diagnostic text into a bounded single-line
+/// printable-ASCII [`SignalSummary`] (`1..=512` bytes).
+///
+/// Escapes control characters to spaces and non-ASCII Unicode scalars to
+/// `\u{...}` before bounding to `512` bytes without splitting escape sequences,
+/// falling back to `fallback` (or `"empty summary"`) when `raw` is blank.
 #[must_use]
-pub fn sanitize_signal_summary(raw: &str, fallback: &str) -> Option<SignalSummary> {
-    let mut cleaned = String::new();
-    for ch in raw.chars() {
-        let mapped = if ch.is_control() { ' ' } else { ch };
-        if cleaned.len() + mapped.len_utf8() > MAX_SIGNAL_SUMMARY_BYTES {
-            break;
-        }
-        cleaned.push(mapped);
-    }
-    let trimmed = cleaned.trim();
-    let candidate = if trimmed.is_empty() { fallback } else { trimmed };
-    SignalSummary::try_new(candidate.to_owned()).ok()
+pub fn sanitize_signal_summary(raw: &str, fallback: &str) -> SignalSummary {
+    SignalSummary::from_lossy_with_fallback(raw, fallback)
 }
 
 /// Construct a validated `ClaimStatus::Observed`, `SignalSource::RunPlanTelemetry`
@@ -996,24 +988,23 @@ pub fn build_operational_signal_event(
     causal_parents: CausalParents,
 ) -> Option<SignalEvent> {
     let (affected_crates, linked_tags) = operational_signal_subgraph(kind);
-    sanitize_signal_summary(summary_text, kind.as_str()).and_then(|summary| {
-        SignalEvent::try_new(SignalEventParams {
-            format_version: BablFormatVersion::V1,
-            source: SignalSource::RunPlanTelemetry,
-            stratum: operational_signal_stratum(kind),
-            status: ClaimStatus::Observed,
-            commit_oid,
-            affected_crates,
-            linked_tags,
-            causal_parents,
-            body: SignalBody::Observation(ObservationPayload {
-                summary,
-                target_layer: Some(operational_signal_target_layer(kind)),
-                witness: None,
-            }),
-        })
-        .ok()
+    let summary = sanitize_signal_summary(summary_text, kind.as_str());
+    SignalEvent::try_new(SignalEventParams {
+        format_version: BablFormatVersion::V1,
+        source: SignalSource::RunPlanTelemetry,
+        stratum: operational_signal_stratum(kind),
+        status: ClaimStatus::Observed,
+        commit_oid,
+        affected_crates,
+        linked_tags,
+        causal_parents,
+        body: SignalBody::Observation(ObservationPayload {
+            summary,
+            target_layer: Some(operational_signal_target_layer(kind)),
+            witness: None,
+        }),
     })
+    .ok()
 }
 
 /// Deferred reusable [`SignalLogStore`] factory injected by a composition root

@@ -29,9 +29,9 @@ pub use crate::backtest::{
 pub use crate::domain::{
     ClaimStatus, CrateName, FormatVersion, GitOid, GitOidError, GitSha1, GitSha256, HumanVerdict,
     LeadingLowercaseAscii, LeadingLowercaseError, MAX_AFFECTED_CRATES, MAX_CAUSAL_PARENTS,
-    MAX_LINKED_TAGS, MAX_RULE_TRANSITIONS, MutantSpec, PreventionLayer, RationaleText,
-    RequirementTag, RequirementTagDigits, RequirementTagError, RequirementTagPrefix, RuleId,
-    SignalSource, SignalSummary, UnsupportedFormatVersion, WorkStratum,
+    MAX_LINKED_TAGS, MAX_RULE_TRANSITIONS, MAX_SIGNAL_SUMMARY_BYTES, MutantSpec, PreventionLayer,
+    RationaleText, RequirementTag, RequirementTagDigits, RequirementTagError, RequirementTagPrefix,
+    RuleId, SignalSource, SignalSummary, UnsupportedFormatVersion, WorkStratum,
 };
 pub use crate::engine::{
     AlignmentEvidence, FailureClass, OrthogonalChallenge, OrthogonalChallengeKind, PromotionPlan,
