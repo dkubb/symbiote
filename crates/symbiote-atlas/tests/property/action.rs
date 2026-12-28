@@ -254,19 +254,13 @@ mod workflow_action {
             op_idx in 0usize..NativeOperation::members().len(),
             cap_idx in 0usize..CapabilityClass::members().len(),
         ) {
-            let built = StepLabel::try_new(raw_label).ok().map(|label| {
+            let built = StepLabel::try_new(raw_label).ok().and_then(|label| {
                 if is_native {
-                    let op = NativeOperation::members()
-                        .get(op_idx)
-                        .copied()
-                        .unwrap_or(NativeOperation::FormatCheck);
-                    (label.clone(), WorkflowAction::native(label, op))
+                    let op = *NativeOperation::members().get(op_idx)?;
+                    Some((label.clone(), WorkflowAction::native(label, op)))
                 } else {
-                    let cap = CapabilityClass::members()
-                        .get(cap_idx)
-                        .copied()
-                        .unwrap_or(CapabilityClass::Implement);
-                    (label.clone(), WorkflowAction::llm(label, cap))
+                    let cap = *CapabilityClass::members().get(cap_idx)?;
+                    Some((label.clone(), WorkflowAction::llm(label, cap)))
                 }
             });
             prop_assert!(built.is_some());
