@@ -433,6 +433,15 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-SANS-IO-ADAPTER-CLI-LIFECYCLE
+- id: T-AUDIT-SANS-IO-CYCLE-1
+  title: Audit Cycle 1 Sans-I/O convergence with fresh eyes and seed Cycle 2
+  description: 'Maturity: publishable. Run in a fresh subagent context with fresh eyes after all Cycle 1 Sans-I/O slices and reorientation tasks land. Audit crates/symbiote-runtime, symbiote-adapter-cli, symbiote-adapter-llm, symbiote-babl-runner, apps/symbiote, symbiote-sim, xtask/src/verify_checks/, docs/architecture.md, and spec/PREFERENCES.md against daas and sdlc: (1) verify empirically whether each extraction simplified Verus, RTI, and DST while reducing I/O-braided complexity, and prune any over-abstraction that stopped paying rent; (2) verify conventions stay consistent across all five I/O-bearing crates without competing idioms; (3) tighten earned mechanical ratchets (COMPOSITION_ROOT_ALLOWLIST, LATERAL_TIER_DEBT_ALLOWLIST, docs/architecture.md, spec/PREFERENCES.md) so cleaned seams cannot drift back; (4) either register Cycle 2 tasks (such as pure WatchMachine/BacktestMachine, pure OrphanScheduler, incremental SseDecoder, or separating concrete file_store OS adapters out of symbiote-runtime) plus T-AUDIT-SANS-IO-CYCLE-2 in plan.yaml via dag-chart, or explicitly conclude the migration if further separation no longer pays rent. Pass dag-chart validate, cargo xtask docs, cargo xtask verify, cargo xtask commit-msg, and cargo xtask ci.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-REORIENT-SANS-IO-DURABLE-SHELLS
+  - T-REORIENT-SANS-IO-STOP-ESCALATION
+  - T-REORIENT-SANS-IO-LOOP-CONVENTIONS
 - id: T-SDLC-CANONICAL-PLAN-YAML
   title: Store plan.yaml in one canonical order and layout
   description: |-
