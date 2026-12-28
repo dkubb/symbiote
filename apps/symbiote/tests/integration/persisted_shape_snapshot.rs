@@ -542,6 +542,7 @@ fn core_cli_v1_golden_fixtures_match_canonical_formatter_outputs() {
             vec![
                 "active_detector_count",
                 "affected_crates",
+                "base_commit_oid",
                 "changed_files",
                 "format_version",
                 "hard_constraint_count",

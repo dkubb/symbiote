@@ -969,6 +969,7 @@ pub fn format_review_summary(summary: &ReviewSummary, format: OutputFormat) -> S
             "pack_version": summary.pack_version.as_str(),
             "pack_schema_version": summary.pack_schema_version.as_u8(),
             "rev_range": summary.rev_range.to_string(),
+            "base_commit_oid": summary.base_commit_oid.as_str(),
             "head_commit_oid": summary.head_commit_oid.as_str(),
             "stratum": summary.stratum.as_str(),
             "loaded_rubrics": summary.loaded_rubrics,
@@ -1002,6 +1003,7 @@ pub fn format_review_summary(summary: &ReviewSummary, format: OutputFormat) -> S
     );
     let _ = writeln!(out, "mode: {} ({})", summary.mode.as_str(), summary.isolation.as_str());
     let _ = writeln!(out, "rev_range: {}", summary.rev_range);
+    let _ = writeln!(out, "base_commit_oid: {}", summary.base_commit_oid.as_str());
     let _ = writeln!(out, "head_commit_oid: {}", summary.head_commit_oid.as_str());
     let _ = writeln!(out, "stratum: {}", summary.stratum.as_str());
     let _ = writeln!(out, "loaded_rubrics: {}", summary.loaded_rubrics.len());

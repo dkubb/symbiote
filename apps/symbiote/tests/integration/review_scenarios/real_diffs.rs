@@ -3,6 +3,7 @@
 //! The other scenarios give `sym review` a diff that was written by hand. Here `git` writes it, with
 //! the names, lines and settings that real repositories have.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,12 +21,28 @@ use symbiote_runtime::SystemClock;
 
 use super::{FOREIGN_PACK_YAML, fresh_scenario_dir, write_foreign_pack};
 
+/// Delayed repository mutation injected after a specific `git` call index.
+enum LateMutation {
+    /// Write `text` to `LIB` and commit it to `HEAD`.
+    CommitHead(&'static str),
+    /// Move the `base` tag to `HEAD`.
+    MoveBaseToHead,
+    /// Commit `text` to `LIB` and move `base` tag to the new `HEAD`.
+    CommitHeadAndMoveBase(&'static str),
+    /// Append an extra file patch block to the stdout of the matching `git` call.
+    AppendExtraPatchFile(&'static str),
+}
+
 /// A repository with one commit, and a pack for the review beside it.
 struct Repo {
     dir: PathBuf,
     git: StdProcessRunner<SystemClock>,
     /// What someone else commits to the library after the next command.
     late: Option<&'static str>,
+    /// Optional 1-based `git` call trigger for adversarial ref-movement tests.
+    triggered_mutation: Option<(usize, LateMutation)>,
+    /// Number of `git` commands executed through [`ProcessRunner`] so far.
+    git_calls: usize,
 }
 
 /// `sym review` starts `git` in the working directory, so take it to the repository.
@@ -34,9 +51,39 @@ impl ProcessRunner for Repo {
         let mut words = vec!["-C".to_owned(), self.dir.join("repo").to_string_lossy().into_owned()];
         words.extend(spec.args.as_slice().iter().cloned());
         let args = CommandArgs::try_new(words).map_err(|_err| ProcessError::NoScriptedResponse)?;
-        let told = self.git.run(&CommandSpec { args, ..spec.clone() });
+        let mut told = self.git.run(&CommandSpec { args, ..spec.clone() });
+        self.git_calls += 1;
         if let Some(text) = self.late.take() {
             self.write(LIB, text).and_then(|()| self.commit()).map_err(ProcessError::IoFailed)?;
+        }
+        if let Some((trigger_call, _)) = &self.triggered_mutation
+            && *trigger_call == self.git_calls
+            && let Some((_, mutation)) = self.triggered_mutation.take()
+        {
+            match mutation {
+                LateMutation::CommitHead(text) => {
+                    self.write(LIB, text)
+                        .and_then(|()| self.commit())
+                        .map_err(ProcessError::IoFailed)?;
+                }
+                LateMutation::MoveBaseToHead => {
+                    self.git(&["tag", "-f", "base", "HEAD"]).map_err(ProcessError::IoFailed)?;
+                }
+                LateMutation::CommitHeadAndMoveBase(text) => {
+                    self.write(LIB, text)
+                        .and_then(|()| self.commit())
+                        .and_then(|()| self.git(&["tag", "-f", "base", "HEAD"]))
+                        .map_err(ProcessError::IoFailed)?;
+                }
+                LateMutation::AppendExtraPatchFile(extra_path) => {
+                    if let Ok(output) = &mut told {
+                        let _ = writeln!(
+                            output.stdout,
+                            "diff --git a/{extra_path} b/{extra_path}\n--- a/{extra_path}\n+++ b/{extra_path}\n@@ -0,0 +1 @@\n+fn extra() {{}}"
+                        );
+                    }
+                }
+            }
         }
         told
     }
@@ -47,12 +94,13 @@ impl Repo {
         let dir = fresh_scenario_dir(label);
         drop(write_foreign_pack(&dir));
         let git = StdProcessRunner::with_clock(SystemClock::new());
-        let mut repo = Self { dir, git, late: None };
+        let mut repo = Self { dir, git, late: None, triggered_mutation: None, git_calls: 0 };
         repo.write("crates/one/src/lib.rs", "fn one() {}\n")?;
         repo.write("docs/notes.md", "Notes.\n")?;
         repo.git(&["init", "-q"])?;
         repo.commit()?;
         repo.git(&["tag", "base"])?;
+        repo.git_calls = 0;
         Ok(repo)
     }
 
@@ -141,21 +189,137 @@ fn unsafe_line_in_a_plain_diff_is_found() {
     assert!(finds(&told, "no-unsafe"));
 }
 
-/// Known flaw: `T-BUG-REVIEW-RANGE-NOT-PINNED`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/review.feature` (`@REVIEW-06`).
 #[test]
-#[should_panic(expected = "the review names one commit and describes another")]
 fn review_describes_the_commit_that_it_names() {
     let mut repo = Repo::new("pinned").expect("a repository");
+    let expected_base =
+        repo.ask(&["rev-parse", "base^{commit}"]).expect("base oid").trim().to_owned();
     repo.write("docs/notes.md", "More notes.\n").expect("a change");
     repo.commit().expect("a commit");
+    let expected_head =
+        repo.ask(&["rev-parse", "HEAD^{commit}"]).expect("head oid").trim().to_owned();
+    repo.git_calls = 0;
     repo.late = Some(UNSAFE_LINE);
     let options = repo.options(WorkStratum::L1).expect("options");
     let told = execute_review_with_runner_and_default_preferences(&options, &mut repo, None)
         .expect("a review");
+    assert_eq!(told.base_commit_oid.as_str(), expected_base);
+    assert_eq!(told.head_commit_oid.as_str(), expected_head);
+    assert!(
+        !finds(&told, "no-unsafe"),
+        "late commit after HEAD resolution must not leak into review"
+    );
     let named = told.head_commit_oid.as_str();
     let files = repo.ask(&["diff", "--name-only", "base", named]).expect("the files of the commit");
     let files: Vec<&str> = files.lines().collect();
     assert_eq!(told.changed_files, files, "the review names one commit and describes another");
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-06`).
+#[test]
+fn review_keeps_pinned_base_when_base_moves_after_resolution_and_records_base_oid() {
+    let mut repo = Repo::new("pinned-base-moves").expect("a repository");
+    let original_base =
+        repo.ask(&["rev-parse", "base^{commit}"]).expect("base oid").trim().to_owned();
+    repo.write(LIB, UNSAFE_LINE).expect("unsafe change");
+    repo.commit().expect("commit");
+    let expected_head =
+        repo.ask(&["rev-parse", "HEAD^{commit}"]).expect("head oid").trim().to_owned();
+    assert_ne!(original_base, expected_head);
+
+    // Move `base` tag to HEAD right after both `rev-parse` calls finish (before either `git diff`).
+    repo.git_calls = 0;
+    repo.triggered_mutation = Some((2, LateMutation::MoveBaseToHead));
+    let options = repo.options(WorkStratum::L1).expect("options");
+    let told = execute_review_with_runner_and_default_preferences(&options, &mut repo, None)
+        .expect("review against pinned base OID");
+
+    assert_eq!(told.base_commit_oid.as_str(), original_base);
+    assert_eq!(told.head_commit_oid.as_str(), expected_head);
+    assert_eq!(told.changed_files, vec![LIB.to_owned()]);
+    assert!(finds(&told, "no-unsafe"), "pinned base diff must still observe the unsafe line");
+
+    // Verify base_commit_oid is recorded in text summary, JSON summary, and signal evidence.
+    let text = format_review_summary(&told, OutputFormat::Text);
+    assert!(
+        text.contains(&format!("base_commit_oid: {original_base}")),
+        "text summary missing base_commit_oid:\n{text}"
+    );
+    let json: Value =
+        serde_json::from_str(&format_review_summary(&told, OutputFormat::Json)).expect("json");
+    assert_eq!(json["base_commit_oid"].as_str(), Some(original_base.as_str()));
+    assert_eq!(json["head_commit_oid"].as_str(), Some(expected_head.as_str()));
+    assert!(
+        told.signals.iter().any(|signal| match signal.body() {
+            SignalBody::Observation(obs) => {
+                obs.summary.as_str().contains(&format!("base={original_base}"))
+            }
+            _ => false,
+        }),
+        "emitted observation evidence must record resolved base_commit_oid"
+    );
+}
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-06`).
+#[test]
+fn review_survives_ref_movement_between_diffs_and_refuses_extra_patch_files() {
+    // 1. Even if both `HEAD` and `base` move between `git diff --name-status` (call 3)
+    //    and `git diff --unified=0` (call 4), both diffs use pinned OIDs so review stays consistent.
+    let mut repo = Repo::new("move-between-diffs").expect("a repository");
+    let original_base =
+        repo.ask(&["rev-parse", "base^{commit}"]).expect("base oid").trim().to_owned();
+    repo.write("docs/notes.md", "Updated notes.\n").expect("notes change");
+    repo.commit().expect("commit");
+    let expected_head =
+        repo.ask(&["rev-parse", "HEAD^{commit}"]).expect("head oid").trim().to_owned();
+
+    repo.git_calls = 0;
+    repo.triggered_mutation = Some((3, LateMutation::CommitHeadAndMoveBase(UNSAFE_LINE)));
+    let options = repo.options(WorkStratum::L1).expect("options");
+    let told = execute_review_with_runner_and_default_preferences(&options, &mut repo, None)
+        .expect("pinned diffs must succeed even if symbolic refs move between them");
+    assert_eq!(told.base_commit_oid.as_str(), original_base);
+    assert_eq!(told.head_commit_oid.as_str(), expected_head);
+    assert_eq!(told.changed_files, vec!["docs/notes.md".to_owned()]);
+    assert!(!finds(&told, "no-unsafe"));
+
+    // 2. If the unified diff patch (call 4) carries an extra file absent from `--name-status -z`,
+    //    bidirectional parity refuses the review fail-closed.
+    let mut mismatch_repo = Repo::new("extra-patch-file").expect("a repository");
+    mismatch_repo.write("docs/notes.md", "Updated notes.\n").expect("notes change");
+    mismatch_repo.commit().expect("commit");
+    mismatch_repo.git_calls = 0;
+    mismatch_repo.triggered_mutation =
+        Some((4, LateMutation::AppendExtraPatchFile("crates/one/src/extra.rs")));
+    let mismatch_opts = mismatch_repo.options(WorkStratum::L1).expect("options");
+    let err = execute_review_with_runner_and_default_preferences(
+        &mismatch_opts,
+        &mut mismatch_repo,
+        None,
+    )
+    .expect_err("patch with extra file not in --name-status must fail closed");
+    assert!(
+        err.to_string().contains("crates/one/src/extra.rs")
+            && err.to_string().contains("unexpected file"),
+        "expected unexpected-file error, got: {err}"
+    );
+
+    // 3. Head moving after both `rev-parse` calls (before `git diff`) is also ignored.
+    let mut late_head = Repo::new("late-head-after-both").expect("a repository");
+    late_head.write("docs/notes.md", "Updated notes.\n").expect("notes change");
+    late_head.commit().expect("commit");
+    let pinned_head =
+        late_head.ask(&["rev-parse", "HEAD^{commit}"]).expect("head oid").trim().to_owned();
+    late_head.git_calls = 0;
+    late_head.triggered_mutation = Some((2, LateMutation::CommitHead(UNSAFE_LINE)));
+    let late_opts = late_head.options(WorkStratum::L1).expect("options");
+    let late_told =
+        execute_review_with_runner_and_default_preferences(&late_opts, &mut late_head, None)
+            .expect("review against pinned head");
+    assert_eq!(late_told.head_commit_oid.as_str(), pinned_head);
+    assert_eq!(late_told.changed_files, vec!["docs/notes.md".to_owned()]);
+    assert!(!finds(&late_told, "no-unsafe"));
 }
 
 /// Bound to `spec/features/review.feature` (`@REVIEW-06`).

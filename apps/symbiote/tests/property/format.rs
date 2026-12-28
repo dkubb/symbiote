@@ -1210,10 +1210,11 @@ mod complete_text_and_json_formatters {
                 prop_assert!(w_text.contains("Symbiote Watch Report"));
             }
 
-            if let (Ok(pack_id), Ok(pack_version), Ok(rev_range), Ok(oid), Ok(krate), Ok(log_p)) = (
+            if let (Ok(pack_id), Ok(pack_version), Ok(rev_range), Ok(base_oid), Ok(oid), Ok(krate), Ok(log_p)) = (
                 symbiote_babl_runner::review::PackId::try_new("foreign-pack".to_owned()),
                 symbiote_babl_runner::review::PackVersion::try_new("1.0.0".to_owned()),
                 symbiote_babl_runner::review::RevisionRange::parse("main..HEAD"),
+                symbiote_babl::GitOid::try_new("fedcba9876543210fedcba9876543210fedcba98"),
                 symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
                 symbiote_babl::CrateName::try_new("symbiote-babl".to_owned()),
                 symbiote_babl_runner::review::SignalLogPath::try_new("signals.jsonl".to_owned()),
@@ -1226,6 +1227,7 @@ mod complete_text_and_json_formatters {
                     mode: symbiote_babl_runner::review::ReviewMode::ReadOnly,
                     isolation: symbiote_babl_runner::review::ReviewIsolation::RevisionPinnedRange,
                     rev_range,
+                    base_commit_oid: base_oid,
                     head_commit_oid: oid,
                     stratum: symbiote_babl::WorkStratum::L4,
                     loaded_rubrics: vec!["rubrics/l4.md".to_owned()],
@@ -1609,10 +1611,11 @@ mod format_review_summary {
             omitted_tags in 0usize..=24,
             has_log in any::<bool>(),
         ) {
-            if let (Ok(pack_id), Ok(pack_version), Ok(rev_range), Ok(oid), Ok(krate), Ok(log_p)) = (
+            if let (Ok(pack_id), Ok(pack_version), Ok(rev_range), Ok(base_oid), Ok(oid), Ok(krate), Ok(log_p)) = (
                 symbiote_babl_runner::review::PackId::try_new("foreign-pack".to_owned()),
                 symbiote_babl_runner::review::PackVersion::try_new("1.0.0".to_owned()),
                 symbiote_babl_runner::review::RevisionRange::parse("main..HEAD"),
+                symbiote_babl::GitOid::try_new("fedcba9876543210fedcba9876543210fedcba98"),
                 symbiote_babl::GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
                 symbiote_babl::CrateName::try_new("symbiote-babl".to_owned()),
                 symbiote_babl_runner::review::SignalLogPath::try_new("signals.jsonl".to_owned()),
@@ -1625,6 +1628,7 @@ mod format_review_summary {
                     mode: symbiote_babl_runner::review::ReviewMode::ReadOnly,
                     isolation: symbiote_babl_runner::review::ReviewIsolation::RevisionPinnedRange,
                     rev_range,
+                    base_commit_oid: base_oid,
                     head_commit_oid: oid,
                     stratum: symbiote_babl::WorkStratum::L4,
                     loaded_rubrics: vec!["rubrics/l4.md".to_owned()],
@@ -1644,6 +1648,12 @@ mod format_review_summary {
                 };
                 let text = super::super::format_review_summary(&summary, OutputFormat::Text);
                 prop_assert!(text.contains("Symbiote Cross-Review Summary"));
+                prop_assert!(
+                    text.contains("base_commit_oid: fedcba9876543210fedcba9876543210fedcba98")
+                );
+                prop_assert!(
+                    text.contains("head_commit_oid: 0123456789abcdef0123456789abcdef01234567")
+                );
                 prop_assert!(text.contains("  - rubrics/l4.md"));
                 prop_assert_eq!(
                     text.contains(&format!("omitted_affected_crates: {omitted_crates}")),
@@ -1664,6 +1674,14 @@ mod format_review_summary {
                 let json_str = super::super::format_review_summary(&summary, OutputFormat::Json);
                 if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
                     prop_assert_eq!(val["format_version"].as_u64(), Some(1));
+                    prop_assert_eq!(
+                        val["base_commit_oid"].as_str(),
+                        Some("fedcba9876543210fedcba9876543210fedcba98")
+                    );
+                    prop_assert_eq!(
+                        val["head_commit_oid"].as_str(),
+                        Some("0123456789abcdef0123456789abcdef01234567")
+                    );
                     prop_assert_eq!(
                         val["omitted_affected_crates"].as_u64(),
                         u64::try_from(omitted_crates).ok()

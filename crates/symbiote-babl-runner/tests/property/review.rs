@@ -144,12 +144,24 @@ fn write_prop_pack(dir: &Path) -> PathBuf {
     manifest_path
 }
 
-fn prop_git_runner(oid: &str, name_status: &str, patch: &str) -> FakeProcessRunner {
+const PROP_BASE_OID: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+fn prop_git_runner_with_base(
+    base_oid: &str,
+    head_oid: &str,
+    name_status: &str,
+    patch: &str,
+) -> FakeProcessRunner {
     let mut runner = FakeProcessRunner::new();
-    runner.push_stdout(format!("{oid}\n"));
+    runner.push_stdout(format!("{head_oid}\n"));
+    runner.push_stdout(format!("{base_oid}\n"));
     runner.push_stdout(name_status.to_owned());
     runner.push_stdout(patch.to_owned());
     runner
+}
+
+fn prop_git_runner(oid: &str, name_status: &str, patch: &str) -> FakeProcessRunner {
+    prop_git_runner_with_base(PROP_BASE_OID, oid, name_status, patch)
 }
 
 fn failing_prop_digester(_bytes: &[u8]) -> Result<ArtifactDigest, ArtifactDigestError> {
@@ -647,13 +659,23 @@ proptest! {
             prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_oid, None).is_err());
             let mut r_s2 = FakeProcessRunner::new();
             r_s2.push_stdout(format!("{oid}\n"));
-            r_s2.push_error(ProcessError::IoFailed("s2".to_owned()));
+            r_s2.push_error(ProcessError::IoFailed("s2-base".to_owned()));
             prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_s2, None).is_err());
+            let mut r_bad_base = FakeProcessRunner::new();
+            r_bad_base.push_stdout(format!("{oid}\n"));
+            r_bad_base.push_stdout("not-a-base-sha\n".to_owned());
+            prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_bad_base, None).is_err());
             let mut r_s3 = FakeProcessRunner::new();
             r_s3.push_stdout(format!("{oid}\n"));
-            r_s3.push_stdout(String::new());
+            r_s3.push_stdout(format!("{PROP_BASE_OID}\n"));
             r_s3.push_error(ProcessError::IoFailed("s3".to_owned()));
             prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_s3, None).is_err());
+            let mut r_s4 = FakeProcessRunner::new();
+            r_s4.push_stdout(format!("{oid}\n"));
+            r_s4.push_stdout(format!("{PROP_BASE_OID}\n"));
+            r_s4.push_stdout(String::new());
+            r_s4.push_error(ProcessError::IoFailed("s4".to_owned()));
+            prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_s4, None).is_err());
 
             let mut r_bad_names = prop_git_runner(oid, "M\tnot-nul\n", "");
             prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_bad_names, None).is_err());
@@ -661,6 +683,8 @@ proptest! {
             prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_bad_patch, None).is_err());
             let mut r_missing_patch = prop_git_runner(oid, "M\0a.rs\0", "");
             prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_missing_patch, None).is_err());
+            let mut r_extra_patch = prop_git_runner(oid, "", "diff --git a/extra.rs b/extra.rs\n");
+            prop_assert!(execute_review_with_runner_and_default_preferences(&opts, &mut r_extra_patch, None).is_err());
 
             let mut over_crates = String::new();
             let mut over_crates_patch = String::new();
@@ -875,13 +899,15 @@ proptest! {
             .is_err()
         );
 
-        if let (Ok(git_oid), Ok(digest), Ok(r1), Ok(r2)) = (
+        if let (Ok(base_oid), Ok(git_oid), Ok(digest), Ok(r1), Ok(r2)) = (
+            GitOid::try_new(PROP_BASE_OID),
             GitOid::try_new(oid),
             ArtifactDigest::sha256_from_bytes(b"w"),
             RuleId::try_new("local:a".to_owned()),
             RuleId::try_new("pack:b".to_owned()),
         ) {
             let insp = GitRangeInspection {
+                base_commit_oid: base_oid,
                 head_commit_oid: git_oid,
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
@@ -960,11 +986,13 @@ mod record_review_signals_to_store {
 
         #[test]
         fn appends_all_events_in_order_and_fails_closed_at_capacity(count in 1usize..=4) {
-            if let (Ok(oid), Ok(digest)) = (
+            if let (Ok(base_oid), Ok(oid), Ok(digest)) = (
+                GitOid::try_new(PROP_BASE_OID),
                 GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
                 ArtifactDigest::sha256_from_bytes(b"prop-rti-review"),
             ) {
                 let insp = GitRangeInspection {
+                    base_commit_oid: base_oid,
                     head_commit_oid: oid,
                     changed_files: Vec::new(),
                     added_lines: Vec::new(),
@@ -1067,11 +1095,13 @@ mod append_signals_jsonl {
             );
             prop_assert!(is_missing_err);
 
-            if let (Ok(oid), Ok(digest)) = (
+            if let (Ok(base_oid), Ok(oid), Ok(digest)) = (
+                GitOid::try_new(PROP_BASE_OID),
                 GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
                 ArtifactDigest::sha256_from_bytes(b"prop-review-jsonl"),
             ) {
                 let insp = GitRangeInspection {
+                    base_commit_oid: base_oid,
                     head_commit_oid: oid,
                     changed_files: Vec::new(),
                     added_lines: Vec::new(),
@@ -1953,6 +1983,241 @@ mod parse_diff_added_lines {
     }
 }
 
+mod pinned_range {
+    mod new {
+        use proptest::prelude::*;
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn preserves_distinct_base_and_head_oids(
+                base_hex in "[0-9a-f]{40}",
+                head_hex in "[0-9a-f]{40}",
+            ) {
+                if let (Ok(base), Ok(head)) = (GitOid::try_new(&base_hex), GitOid::try_new(&head_hex)) {
+                    let pinned = PinnedRange::new(base.clone(), head.clone());
+                    prop_assert_eq!(pinned.base(), &base);
+                    prop_assert_eq!(pinned.head(), &head);
+                }
+            }
+        }
+    }
+
+    mod base {
+        use proptest::prelude::*;
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn borrows_exact_base_oid(base_hex in "[0-9a-f]{40}", head_hex in "[0-9a-f]{40}") {
+                if let (Ok(base), Ok(head)) = (GitOid::try_new(&base_hex), GitOid::try_new(&head_hex)) {
+                    let pinned = PinnedRange::new(base.clone(), head);
+                    prop_assert_eq!(pinned.base(), &base);
+                }
+            }
+        }
+    }
+
+    mod head {
+        use proptest::prelude::*;
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn borrows_exact_head_oid(base_hex in "[0-9a-f]{40}", head_hex in "[0-9a-f]{40}") {
+                if let (Ok(base), Ok(head)) = (GitOid::try_new(&base_hex), GitOid::try_new(&head_hex)) {
+                    let pinned = PinnedRange::new(base, head.clone());
+                    prop_assert_eq!(pinned.head(), &head);
+                }
+            }
+        }
+    }
+
+    mod diff_arg {
+        use proptest::prelude::*;
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn formats_base_dot_dot_head(base_hex in "[0-9a-f]{40}", head_hex in "[0-9a-f]{40}") {
+                if let (Ok(base), Ok(head)) = (GitOid::try_new(&base_hex), GitOid::try_new(&head_hex)) {
+                    let pinned = PinnedRange::new(base, head);
+                    prop_assert_eq!(pinned.diff_arg(), format!("{base_hex}..{head_hex}"));
+                }
+            }
+        }
+    }
+
+    mod name_status_diff_args {
+        use proptest::prelude::*;
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn embeds_pinned_oid_range_in_canonical_name_status_args(
+                base_hex in "[0-9a-f]{40}",
+                head_hex in "[0-9a-f]{40}",
+            ) {
+                if let (Ok(base), Ok(head)) = (GitOid::try_new(&base_hex), GitOid::try_new(&head_hex)) {
+                    let pinned = PinnedRange::new(base, head);
+                    let expected = format!("{base_hex}..{head_hex}");
+                    let args = pinned.name_status_diff_args();
+                    prop_assert_eq!(
+                        args.as_slice(),
+                        [
+                            "diff",
+                            "--name-status",
+                            "-z",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--no-relative",
+                            expected.as_str(),
+                            "--",
+                        ]
+                    );
+                }
+            }
+        }
+    }
+
+    mod unified_patch_diff_args {
+        use proptest::prelude::*;
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn embeds_pinned_oid_range_in_canonical_unified_patch_args(
+                base_hex in "[0-9a-f]{40}",
+                head_hex in "[0-9a-f]{40}",
+            ) {
+                if let (Ok(base), Ok(head)) = (GitOid::try_new(&base_hex), GitOid::try_new(&head_hex)) {
+                    let pinned = PinnedRange::new(base, head);
+                    let expected = format!("{base_hex}..{head_hex}");
+                    let args = pinned.unified_patch_diff_args();
+                    prop_assert_eq!(
+                        args.as_slice(),
+                        [
+                            "diff",
+                            "--unified=0",
+                            "--no-color",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--no-relative",
+                            "--inter-hunk-context=0",
+                            "--submodule=short",
+                            "--src-prefix=a/",
+                            "--dst-prefix=b/",
+                            expected.as_str(),
+                            "--",
+                        ]
+                    );
+                }
+            }
+        }
+    }
+
+    mod fmt {
+        mod display {
+            mod fmt {
+                use proptest::prelude::*;
+                use symbiote_babl::GitOid;
+                use symbiote_babl_runner::review::PinnedRange;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(32))]
+
+                    #[test]
+                    fn displays_base_dot_dot_head(
+                        base_hex in "[0-9a-f]{40}",
+                        head_hex in "[0-9a-f]{40}",
+                    ) {
+                        if let (Ok(base), Ok(head)) =
+                            (GitOid::try_new(&base_hex), GitOid::try_new(&head_hex))
+                        {
+                            let pinned = PinnedRange::new(base, head);
+                            prop_assert_eq!(pinned.to_string(), format!("{base_hex}..{head_hex}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod resolve_pinned_range {
+    use proptest::prelude::*;
+    use symbiote_adapter_cli::{FakeProcessRunner, ProcessError};
+    use symbiote_babl::GitOid;
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::{PinnedRange, RevisionRange, resolve_pinned_range};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn resolves_both_endpoints_or_fails_closed(
+            base_hex in "[0-9a-f]{40}",
+            head_hex in "[0-9a-f]{40}",
+        ) {
+            if let (Ok(base), Ok(head), Ok(rev)) = (
+                GitOid::try_new(&base_hex),
+                GitOid::try_new(&head_hex),
+                RevisionRange::parse("base-ref..head-ref"),
+            ) {
+                let expected = PinnedRange::new(base, head);
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(format!("{head_hex}\n"));
+                runner.push_stdout(format!("{base_hex}\n"));
+                prop_assert_eq!(resolve_pinned_range(&rev, &mut runner), Ok(expected));
+                let cmds = runner.recorded();
+                prop_assert_eq!(cmds.len(), 2);
+                prop_assert_eq!(
+                    cmds[0].args.as_slice(),
+                    ["rev-parse", "--verify", "--quiet", "head-ref^{commit}"]
+                );
+                prop_assert_eq!(
+                    cmds[1].args.as_slice(),
+                    ["rev-parse", "--verify", "--quiet", "base-ref^{commit}"]
+                );
+
+                let mut fail_runner = FakeProcessRunner::new();
+                fail_runner.push_stdout(format!("{head_hex}\n"));
+                fail_runner.push_error(ProcessError::IoFailed("base err".to_owned()));
+                let is_io_err = matches!(
+                    resolve_pinned_range(&rev, &mut fail_runner),
+                    Err(RunnerError::Io { .. })
+                );
+                prop_assert!(is_io_err);
+                let mut bad_oid_runner = FakeProcessRunner::new();
+                bad_oid_runner.push_stdout("bad\n".to_owned());
+                let is_bad_oid_err = matches!(
+                    resolve_pinned_range(&rev, &mut bad_oid_runner),
+                    Err(RunnerError::InvalidConfig { field: "rev", .. })
+                );
+                prop_assert!(is_bad_oid_err);
+            }
+        }
+    }
+}
+
 mod check_patch_accounts_for_changed_files {
     use std::collections::BTreeSet;
 
@@ -1966,25 +2231,90 @@ mod check_patch_accounts_for_changed_files {
         #![proptest_config(ProptestConfig::with_cases(16))]
 
         #[test]
-        fn fails_closed_iff_any_changed_file_is_missing_from_patch(stem in "[a-z0-9]{1,8}") {
-            let present = format!("{stem}.rs");
-            let missing = format!("missing_{stem}.rs");
-            let seen_files: BTreeSet<String> = [present.clone()].into_iter().collect();
+        fn enforces_exact_bidirectional_parity_on_missing_extra_and_prefix_paths(
+            stem in "[a-m][a-z0-9]{0,6}",
+        ) {
+            let empty_patch =
+                ParsedDiffPatch { seen_files: BTreeSet::new(), added_lines: Vec::new() };
+            prop_assert_eq!(check_patch_accounts_for_changed_files(&[], &empty_patch), Ok(()));
+
+            let mid = format!("m_{stem}.rs");
+            let early = format!("a_{stem}.rs");
+            let late = format!("z_{stem}.rs");
+            let longer = format!("m_{stem}.rs.extra");
+            let seen_files: BTreeSet<String> = [mid.clone()].into_iter().collect();
             let patch = ParsedDiffPatch { seen_files, added_lines: Vec::new() };
-            prop_assert_eq!(check_patch_accounts_for_changed_files(&[], &patch), Ok(()));
-            if let (Ok(c_present), Ok(c_missing)) = (
-                DiffFileChange::try_new(DiffFileStatus::Modified, None, present),
-                DiffFileChange::try_new(DiffFileStatus::Deleted, None, missing.clone()),
+            // Empty changed list with non-empty patch must fail closed as unexpected file.
+            let empty_err = matches!(
+                check_patch_accounts_for_changed_files(&[], &patch),
+                Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                    if detail.contains("unexpected file") && detail.contains(&mid)
+            );
+            prop_assert!(empty_err);
+
+            if let (Ok(c_mid), Ok(c_early), Ok(c_late), Ok(c_longer)) = (
+                DiffFileChange::try_new(DiffFileStatus::Modified, None, mid.clone()),
+                DiffFileChange::try_new(DiffFileStatus::Added, None, early.clone()),
+                DiffFileChange::try_new(DiffFileStatus::Deleted, None, late.clone()),
+                DiffFileChange::try_new(DiffFileStatus::Modified, None, longer.clone()),
             ) {
                 prop_assert_eq!(
-                    check_patch_accounts_for_changed_files(std::slice::from_ref(&c_present), &patch),
+                    check_patch_accounts_for_changed_files(std::slice::from_ref(&c_mid), &patch),
                     Ok(())
                 );
-                let is_err = matches!(
-                    check_patch_accounts_for_changed_files(&[c_present, c_missing], &patch),
-                    Err(RunnerError::InvalidConfig { field: "rev", ref detail }) if detail.contains(&missing)
+                // Missing earlier file (`Less` branch) and missing tail file (`i < expected.len()`).
+                let early_missing = matches!(
+                    check_patch_accounts_for_changed_files(&[c_early.clone(), c_mid.clone()], &patch),
+                    Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                        if detail.contains("did not account for") && detail.contains(&early)
                 );
-                prop_assert!(is_err);
+                prop_assert!(early_missing);
+                let late_missing = matches!(
+                    check_patch_accounts_for_changed_files(&[c_mid.clone(), c_late], &patch),
+                    Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                        if detail.contains("did not account for") && detail.contains(&late)
+                );
+                prop_assert!(late_missing);
+
+                // Extra earlier file (`Greater` branch) and extra tail file (`i < actual.len()`).
+                let patch_with_early = ParsedDiffPatch {
+                    seen_files: [early.clone(), mid.clone()].into_iter().collect(),
+                    added_lines: Vec::new(),
+                };
+                let early_extra = matches!(
+                    check_patch_accounts_for_changed_files(std::slice::from_ref(&c_mid), &patch_with_early),
+                    Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                        if detail.contains("unexpected file") && detail.contains(&early)
+                );
+                prop_assert!(early_extra);
+                let patch_with_late = ParsedDiffPatch {
+                    seen_files: [mid.clone(), late.clone()].into_iter().collect(),
+                    added_lines: Vec::new(),
+                };
+                let late_extra = matches!(
+                    check_patch_accounts_for_changed_files(std::slice::from_ref(&c_mid), &patch_with_late),
+                    Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                        if detail.contains("unexpected file") && detail.contains(&late)
+                );
+                prop_assert!(late_extra);
+
+                // Prefix-length comparisons (`a.len() < b.len()` and `a.len() > b.len()`).
+                let patch_longer = ParsedDiffPatch {
+                    seen_files: [longer].into_iter().collect(),
+                    added_lines: Vec::new(),
+                };
+                let short_vs_long = matches!(
+                    check_patch_accounts_for_changed_files(std::slice::from_ref(&c_mid), &patch_longer),
+                    Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                        if detail.contains("did not account for") && detail.contains(&mid)
+                );
+                prop_assert!(short_vs_long);
+                let long_vs_short = matches!(
+                    check_patch_accounts_for_changed_files(&[c_longer], &patch),
+                    Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                        if detail.contains("unexpected file") && detail.contains(&mid)
+                );
+                prop_assert!(long_vs_short);
             }
         }
     }
@@ -2416,13 +2746,15 @@ mod try_build_observation_event_with_tags {
         fn preserves_explicit_tags_and_rejects_empty_summary_or_human_status(
             tag_num in 1u32..=999,
         ) {
-            if let (Ok(oid), Ok(digest), Ok(tag)) = (
+            if let (Ok(base_oid), Ok(oid), Ok(digest), Ok(tag)) = (
+                GitOid::try_new(super::PROP_BASE_OID),
                 GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
                 ArtifactDigest::sha256_from_bytes(b"prop-tags"),
                 RequirementTag::parse(&format!("@TAG-{tag_num}")),
             ) && let Ok(tags) = LinkedTags::try_new(vec![tag.clone()])
             {
                 let insp = GitRangeInspection {
+                    base_commit_oid: base_oid,
                     head_commit_oid: oid,
                     changed_files: Vec::new(),
                     added_lines: Vec::new(),
@@ -2487,13 +2819,15 @@ mod try_build_observation_event {
 
         #[test]
         fn forwards_range_linked_tags_from_inspection(tag_num in 1u32..=999) {
-            if let (Ok(oid), Ok(digest), Ok(tag)) = (
+            if let (Ok(base_oid), Ok(oid), Ok(digest), Ok(tag)) = (
+                GitOid::try_new(super::PROP_BASE_OID),
                 GitOid::try_new("0123456789abcdef0123456789abcdef01234567"),
                 ArtifactDigest::sha256_from_bytes(b"prop-range-tags"),
                 RequirementTag::parse(&format!("@RANGE-{tag_num}")),
             ) && let Ok(tags) = LinkedTags::try_new(vec![tag.clone()])
             {
                 let insp = GitRangeInspection {
+                    base_commit_oid: base_oid,
                     head_commit_oid: oid,
                     changed_files: Vec::new(),
                     added_lines: Vec::new(),

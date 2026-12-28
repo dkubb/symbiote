@@ -3,6 +3,7 @@
   "affected_crates": [
     "symbiote-babl"
   ],
+  "base_commit_oid": "fedcba9876543210fedcba9876543210fedcba98",
   "changed_files": [
     "crates/symbiote-babl/src/lib.rs",
     "skills/symbiote-sdlc/SKILL.md"
@@ -35,10 +36,10 @@
       ],
       "body": {
         "kind": "observation",
-        "summary": "[source_pack=foreign-lint-pack@2026-12-v1 rule=no-unsafe] added unsafe Rust construct in `crates/symbiote-babl/src/lib.rs`",
+        "summary": "[source_pack=foreign-lint-pack@2026-12-v1 base=fedcba9876543210fedcba9876543210fedcba98 rule=no-unsafe] added unsafe Rust construct in `crates/symbiote-babl/src/lib.rs`",
         "target_layer": "type_shape",
         "witness": {
-          "digest": "sha256:16b78c2830111a8185e79b7e14851cc6dbc76f1ad5d69f2ee16d592e7517b15a",
+          "digest": "sha256:74c8d4fabf1fbaae98330bb365c1229c70764572f1ee49bc42f0eb752d91061c",
           "witness_kind": "artifact_evidence"
         }
       },
@@ -58,10 +59,10 @@
       ],
       "body": {
         "kind": "observation",
-        "summary": "[source_pack=foreign-lint-pack@2026-12-v1 rule=no-self-grading] revision range mixes product crates with SDLC or preference artifacts",
+        "summary": "[source_pack=foreign-lint-pack@2026-12-v1 base=fedcba9876543210fedcba9876543210fedcba98 rule=no-self-grading] revision range mixes product crates with SDLC or preference artifacts",
         "target_layer": "guidance",
         "witness": {
-          "digest": "sha256:56581b4f542723ed85338f01af86fc3a0512c25fb394cdb78910b6f2719684ca",
+          "digest": "sha256:cb98a26213c2a40ac0626b8f991ae765b289b74169284cd74ccdbc37cd0c933b",
           "witness_kind": "artifact_evidence"
         }
       },
@@ -81,10 +82,10 @@
       ],
       "body": {
         "kind": "observation",
-        "summary": "[source_pack=foreign-lint-pack@2026-12-v1 rule=foreign-dylint] modified governance skills or preferences requiring read-back review",
+        "summary": "[source_pack=foreign-lint-pack@2026-12-v1 base=fedcba9876543210fedcba9876543210fedcba98 rule=foreign-dylint] modified governance skills or preferences requiring read-back review",
         "target_layer": "guidance",
         "witness": {
-          "digest": "sha256:f2cec47313e5266dc2629d21c5cd734f5833fcf7b4426c88cd08b80cf04b5dbd",
+          "digest": "sha256:781c0d738bdac36c8528d0e411a956c325da170a02bbd16316a2eae3b52000ea",
           "witness_kind": "artifact_evidence"
         }
       },
@@ -103,7 +104,7 @@
         "symbiote-babl"
       ],
       "body": {
-        "context": "source_pack=foreign-lint-pack@2026-12-v1: foreign rule `foreign-dylint` requires `dylint` while local preference `Native Rust lints (`dylint` retired)` forbids `dylint`.",
+        "context": "source_pack=foreign-lint-pack@2026-12-v1 base=fedcba9876543210fedcba9876543210fedcba98: foreign rule `foreign-dylint` requires `dylint` while local preference `Native Rust lints (`dylint` retired)` forbids `dylint`.",
         "first_rule": "local:native-rust-lints-dylint-retired",
         "kind": "preference_tension",
         "second_rule": "pack:foreign-lint-pack/2026-12-v1/foreign-dylint",
@@ -124,7 +125,7 @@
         "symbiote-babl"
       ],
       "body": {
-        "context": "source_pack=foreign-lint-pack@2026-12-v1: foreign rule `rubric/rubrics-l4-governance-md` requires `dylint` while local preference `Native Rust lints (`dylint` retired)` forbids `dylint`.",
+        "context": "source_pack=foreign-lint-pack@2026-12-v1 base=fedcba9876543210fedcba9876543210fedcba98: foreign rule `rubric/rubrics-l4-governance-md` requires `dylint` while local preference `Native Rust lints (`dylint` retired)` forbids `dylint`.",
         "first_rule": "local:native-rust-lints-dylint-retired",
         "kind": "preference_tension",
         "second_rule": "pack:foreign-lint-pack/2026-12-v1/rubric/rubrics-l4-governance-md",

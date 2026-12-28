@@ -100,12 +100,24 @@ fn write_foreign_pack(dir: &Path) -> PathBuf {
     manifest_path
 }
 
-fn git_runner(oid: &str, name_status: &str, patch: &str) -> FakeProcessRunner {
+const DEFAULT_BASE_OID: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+fn git_runner_with_base(
+    base_oid: &str,
+    head_oid: &str,
+    name_status: &str,
+    patch: &str,
+) -> FakeProcessRunner {
     let mut runner = FakeProcessRunner::new();
-    runner.push_stdout(format!("{oid}\n"));
+    runner.push_stdout(format!("{head_oid}\n"));
+    runner.push_stdout(format!("{base_oid}\n"));
     runner.push_stdout(name_status.to_owned());
     runner.push_stdout(patch.to_owned());
     runner
+}
+
+fn git_runner(oid: &str, name_status: &str, patch: &str) -> FakeProcessRunner {
+    git_runner_with_base(DEFAULT_BASE_OID, oid, name_status, patch)
 }
 
 /// Bound to `spec/features/review.feature` (`@REVIEW-01`).
@@ -437,10 +449,12 @@ fn review_05_json_output_and_jsonl_log_carry_format_version_1_and_match_golden_f
 fn review_06_incomplete_patch_fails_closed_and_canonical_git_diff_flags_are_passed() {
     let dir = fresh_scenario_dir("r06");
     let manifest_path = write_foreign_pack(&dir);
-    let oid = "0123456789abcdef0123456789abcdef01234567";
+    let base_oid = DEFAULT_BASE_OID;
+    let head_oid = "0123456789abcdef0123456789abcdef01234567";
+    let pinned_range = format!("{base_oid}..{head_oid}");
 
     let checked = (|| -> Option<()> {
-        let mut runner = git_runner(oid, "M\0crates/one/src/lib.rs\0", "");
+        let mut runner = git_runner_with_base(base_oid, head_oid, "M\0crates/one/src/lib.rs\0", "");
         let opts = ReviewOptions {
             pack: PackManifestPath::try_new(manifest_path.to_string_lossy().into_owned()).ok()?,
             rev: RevisionRange::parse("main..HEAD").ok()?,
@@ -452,15 +466,19 @@ fn review_06_incomplete_patch_fails_closed_and_canonical_git_diff_flags_are_pass
         let res = execute_review_with_runner_and_default_preferences(&opts, &mut runner, None);
         assert!(res.is_err(), "patch omitting a changed file must fail closed");
         let cmds = runner.recorded();
-        assert_eq!(cmds.len(), 3);
-        let name_args = cmds[1].args.as_slice();
+        assert_eq!(cmds.len(), 4);
+        assert_eq!(cmds[0].args.as_slice(), ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+        assert_eq!(cmds[1].args.as_slice(), ["rev-parse", "--verify", "--quiet", "main^{commit}"]);
+        let name_args = cmds[2].args.as_slice();
         assert!(name_args.iter().any(|a| a == "--name-status"));
         assert!(name_args.iter().any(|a| a == "-z"));
         assert!(name_args.iter().any(|a| a == "--no-ext-diff"));
         assert!(name_args.iter().any(|a| a == "--no-textconv"));
         assert!(name_args.iter().any(|a| a == "--no-relative"));
+        assert!(name_args.iter().any(|a| a == &pinned_range));
+        assert!(!name_args.iter().any(|a| a == "main..HEAD"));
         assert_eq!(name_args.last().map(String::as_str), Some("--"));
-        let patch_args = cmds[2].args.as_slice();
+        let patch_args = cmds[3].args.as_slice();
         assert!(patch_args.iter().any(|a| a == "--unified=0"));
         assert!(patch_args.iter().any(|a| a == "--no-color"));
         assert!(patch_args.iter().any(|a| a == "--no-ext-diff"));
@@ -470,7 +488,32 @@ fn review_06_incomplete_patch_fails_closed_and_canonical_git_diff_flags_are_pass
         assert!(patch_args.iter().any(|a| a == "--submodule=short"));
         assert!(patch_args.iter().any(|a| a == "--src-prefix=a/"));
         assert!(patch_args.iter().any(|a| a == "--dst-prefix=b/"));
+        assert!(patch_args.iter().any(|a| a == &pinned_range));
+        assert!(!patch_args.iter().any(|a| a == "main..HEAD"));
         assert_eq!(patch_args.last().map(String::as_str), Some("--"));
+
+        // Patch containing an unexpected extra file absent from `--name-status -z` fails closed.
+        let mut extra_runner = git_runner_with_base(
+            base_oid,
+            head_oid,
+            "M\0crates/one/src/lib.rs\0",
+            concat!(
+                "diff --git a/crates/one/src/lib.rs b/crates/one/src/lib.rs\n",
+                "--- a/crates/one/src/lib.rs\n",
+                "+++ b/crates/one/src/lib.rs\n",
+                "@@ -1 +1 @@\n",
+                "-fn a() {}\n",
+                "+fn b() {}\n",
+                "diff --git a/crates/two/src/lib.rs b/crates/two/src/lib.rs\n",
+                "--- a/crates/two/src/lib.rs\n",
+                "+++ b/crates/two/src/lib.rs\n",
+                "@@ -0,0 +1 @@\n",
+                "+fn extra() {}\n",
+            ),
+        );
+        let extra_res =
+            execute_review_with_runner_and_default_preferences(&opts, &mut extra_runner, None);
+        assert!(extra_res.is_err(), "patch with extra unexpected file must fail closed");
         Some(())
     })();
     assert_eq!(checked, Some(()));

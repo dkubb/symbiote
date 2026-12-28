@@ -369,6 +369,337 @@ pub enum DiffFileStatus {
 }
 
 verin::verus! {
+    /// Immutable two-dot Git commit range pinned exclusively to resolved
+    /// [`GitOid`] endpoints (`base..head`).
+    ///
+    /// Has no constructor from symbolic ref names, making it unrepresentable to
+    /// build a `git diff` command from mutable branch, tag, or `HEAD` names.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct PinnedRange {
+        base: GitOid,
+        head: GitOid,
+    }
+
+    impl PinnedRange {
+        /// Spec accessor for the pinned base commit [`GitOid`].
+        pub closed spec fn spec_base(self) -> GitOid {
+            self.base
+        }
+
+        /// Spec accessor for the pinned head commit [`GitOid`].
+        pub closed spec fn spec_head(self) -> GitOid {
+            self.head
+        }
+
+        /// Construct a [`PinnedRange`] strictly from resolved base and head
+        /// commit [`GitOid`] values.
+        #[inline]
+        #[must_use]
+        pub const fn new(base: GitOid, head: GitOid) -> (out: Self)
+            ensures
+                out.spec_base() == base,
+                out.spec_head() == head,
+        {
+            Self { base, head }
+        }
+
+        /// Borrow the resolved base commit [`GitOid`].
+        #[inline]
+        #[must_use]
+        pub const fn base(&self) -> (out: &GitOid)
+            ensures
+                *out == self.spec_base(),
+        {
+            &self.base
+        }
+
+        /// Borrow the resolved head commit [`GitOid`].
+        #[inline]
+        #[must_use]
+        pub const fn head(&self) -> (out: &GitOid)
+            ensures
+                *out == self.spec_head(),
+        {
+            &self.head
+        }
+    }
+
+    /// Formal proof that every [`PinnedRange`] holds valid resolved [`GitOid`]
+    /// endpoints (40-hex SHA-1 or 64-hex SHA-256) and never raw symbolic names.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_pinned_range_preserves_resolved_endpoints(pinned: PinnedRange)
+        ensures
+            pinned.spec_base() is Sha1 || pinned.spec_base() is Sha256,
+            pinned.spec_head() is Sha1 || pinned.spec_head() is Sha256,
+    {
+    }
+
+    /// Closed lexicographical comparison result for two byte slices.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ByteOrder {
+        Less,
+        Equal,
+        Greater,
+    }
+
+    /// Closed result of checking bidirectional parity between the changed-file
+    /// paths reported by `--name-status -z` and the paths present in the unified
+    /// diff patch.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PatchFileParity {
+        /// Both file sets match exactly (neither missing nor unexpected files).
+        ExactMatch,
+        /// The changed file at `index` in `expected` is absent from `actual`.
+        MissingFromPatch {
+            /// Zero-based index into the sorted expected path list.
+            index: usize,
+        },
+        /// The patch file at `index` in `actual` is absent from `expected`.
+        UnexpectedInPatch {
+            /// Zero-based index into the sorted actual patch path list.
+            index: usize,
+        },
+    }
+
+    /// Recursive spec predicate: byte sequence `a` is strictly less than `b`
+    /// lexicographically starting at `idx`.
+    pub(crate) open spec fn spec_bytes_lt_from(a: Seq<u8>, b: Seq<u8>, idx: int) -> bool
+        decreases a.len() - idx,
+    {
+        if idx < 0 {
+            false
+        } else if idx >= a.len() {
+            idx < b.len()
+        } else if idx >= b.len() {
+            false
+        } else if a[idx] < b[idx] {
+            true
+        } else if a[idx] > b[idx] {
+            false
+        } else {
+            spec_bytes_lt_from(a, b, idx + 1)
+        }
+    }
+
+    /// Spec strict lexicographical ordering on byte sequences (`a < b`).
+    pub(crate) open spec fn spec_bytes_lt(a: Seq<u8>, b: Seq<u8>) -> bool {
+        spec_bytes_lt_from(a, b, 0)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    proof fn lemma_bytes_lt_from_irreflexive(a: Seq<u8>, idx: int)
+        requires
+            0 <= idx,
+        ensures
+            !spec_bytes_lt_from(a, a, idx),
+        decreases a.len() - idx,
+    {
+        if idx < a.len() {
+            lemma_bytes_lt_from_irreflexive(a, idx + 1);
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    proof fn lemma_bytes_lt_from_transitive(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>, idx: int)
+        requires
+            0 <= idx,
+            spec_bytes_lt_from(a, b, idx),
+            spec_bytes_lt_from(b, c, idx),
+        ensures
+            spec_bytes_lt_from(a, c, idx),
+        decreases a.len() - idx,
+    {
+        if idx < a.len() && idx < b.len() && idx < c.len() && a[idx] == b[idx] && b[idx] == c[idx] {
+            lemma_bytes_lt_from_transitive(a, b, c, idx + 1);
+        }
+    }
+
+    /// Compare two byte slices lexicographically with exact biconditional spec.
+    fn compare_bytes(a: &[u8], b: &[u8]) -> (out: ByteOrder)
+        ensures
+            (out == ByteOrder::Less) <==> spec_bytes_lt(a@, b@),
+            (out == ByteOrder::Equal) <==> (a@ == b@),
+            (out == ByteOrder::Greater) <==> spec_bytes_lt(b@, a@),
+    {
+        let mut i: usize = 0;
+        while i < a.len() && i < b.len()
+            invariant
+                i <= a@.len(),
+                i <= b@.len(),
+                forall|k: int| 0 <= k < i ==> #[trigger] a@[k] == b@[k],
+                spec_bytes_lt(a@, b@) == spec_bytes_lt_from(a@, b@, i as int),
+                spec_bytes_lt(b@, a@) == spec_bytes_lt_from(b@, a@, i as int),
+            decreases a@.len() - i,
+        {
+            if a[i] < b[i] {
+                return ByteOrder::Less;
+            }
+            if a[i] > b[i] {
+                return ByteOrder::Greater;
+            }
+            i += 1;
+        }
+        if a.len() < b.len() {
+            ByteOrder::Less
+        } else if a.len() > b.len() {
+            ByteOrder::Greater
+        } else {
+            proof {
+                assert(a@ =~= b@);
+                lemma_bytes_lt_from_irreflexive(a@, 0);
+            }
+            ByteOrder::Equal
+        }
+    }
+
+    /// Spec predicate: `list` is strictly increasing in lexicographical byte order.
+    pub(crate) open spec fn spec_strictly_sorted_bytes(list: Seq<&[u8]>) -> bool {
+        forall|i: int, j: int|
+            0 <= i < j < list.len() ==> spec_bytes_lt((#[trigger] list[i])@, (#[trigger] list[j])@)
+    }
+
+    /// Spec predicate: byte sequence `target` appears in `list`.
+    pub(crate) open spec fn spec_bytes_in_list(list: Seq<&[u8]>, target: Seq<u8>) -> bool {
+        exists|j: int| 0 <= j < list.len() && (#[trigger] list[j])@ == target
+    }
+
+    /// Spec predicate: `expected` and `actual` contain the exact same set of
+    /// byte-slice paths (bidirectional set equality).
+    pub(crate) open spec fn spec_path_sets_equal(
+        expected: Seq<&[u8]>,
+        actual: Seq<&[u8]>,
+    ) -> bool {
+        (forall|i: int|
+            0 <= i < expected.len() ==> spec_bytes_in_list(actual, (#[trigger] expected[i])@))
+            && (forall|j: int|
+                0 <= j < actual.len() ==> spec_bytes_in_list(expected, (#[trigger] actual[j])@))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    proof fn lemma_sorted_mismatch_not_in_other(a: Seq<&[u8]>, b: Seq<&[u8]>, i: int)
+        requires
+            0 <= i < a.len(),
+            i <= b.len(),
+            spec_strictly_sorted_bytes(a),
+            spec_strictly_sorted_bytes(b),
+            forall|k: int| 0 <= k < i ==> (#[trigger] a[k])@ == (#[trigger] b[k])@,
+            i < b.len() ==> spec_bytes_lt(a[i]@, b[i]@),
+        ensures
+            !spec_bytes_in_list(b, a[i]@),
+    {
+        assert forall|j: int| 0 <= j < b.len() implies (#[trigger] b[j])@ != a[i]@ by {
+            if j < i {
+                assert(b[j]@ == a[j]@);
+                assert(spec_bytes_lt(a[j]@, a[i]@));
+                lemma_bytes_lt_from_irreflexive(a[i]@, 0);
+            } else if j == i {
+                lemma_bytes_lt_from_irreflexive(a[i]@, 0);
+            } else {
+                assert(spec_bytes_lt(b[i]@, b[j]@));
+                lemma_bytes_lt_from_transitive(a[i]@, b[i]@, b[j]@, 0);
+                lemma_bytes_lt_from_irreflexive(a[i]@, 0);
+            }
+        };
+    }
+
+    /// Check bidirectional set parity between two strictly sorted byte-slice
+    /// path lists in linear time, returning either [`PatchFileParity::ExactMatch`]
+    /// or the first missing/unexpected path index.
+    fn find_sorted_path_set_parity(expected: &[&[u8]], actual: &[&[u8]]) -> (out: PatchFileParity)
+        requires
+            spec_strictly_sorted_bytes(expected@),
+            spec_strictly_sorted_bytes(actual@),
+        ensures
+            (out == PatchFileParity::ExactMatch) <==> spec_path_sets_equal(expected@, actual@),
+            match out {
+                PatchFileParity::ExactMatch => spec_path_sets_equal(expected@, actual@),
+                PatchFileParity::MissingFromPatch { index } => {
+                    index < expected@.len()
+                        && !spec_bytes_in_list(actual@, expected@[index as int]@)
+                        && !spec_path_sets_equal(expected@, actual@)
+                }
+                PatchFileParity::UnexpectedInPatch { index } => {
+                    index < actual@.len()
+                        && !spec_bytes_in_list(expected@, actual@[index as int]@)
+                        && !spec_path_sets_equal(expected@, actual@)
+                }
+            },
+    {
+        let mut i: usize = 0;
+        while i < expected.len() && i < actual.len()
+            invariant
+                i <= expected@.len(),
+                i <= actual@.len(),
+                spec_strictly_sorted_bytes(expected@),
+                spec_strictly_sorted_bytes(actual@),
+                forall|k: int|
+                    0 <= k < i ==> (#[trigger] expected@[k])@ == (#[trigger] actual@[k])@,
+            decreases expected@.len() - i,
+        {
+            match compare_bytes(expected[i], actual[i]) {
+                ByteOrder::Equal => {
+                    i += 1;
+                }
+                ByteOrder::Less => {
+                    proof {
+                        lemma_sorted_mismatch_not_in_other(expected@, actual@, i as int);
+                    }
+                    return PatchFileParity::MissingFromPatch { index: i };
+                }
+                ByteOrder::Greater => {
+                    proof {
+                        lemma_sorted_mismatch_not_in_other(actual@, expected@, i as int);
+                    }
+                    return PatchFileParity::UnexpectedInPatch { index: i };
+                }
+            }
+        }
+        if i < expected.len() {
+            proof {
+                lemma_sorted_mismatch_not_in_other(expected@, actual@, i as int);
+            }
+            PatchFileParity::MissingFromPatch { index: i }
+        } else if i < actual.len() {
+            proof {
+                lemma_sorted_mismatch_not_in_other(actual@, expected@, i as int);
+            }
+            PatchFileParity::UnexpectedInPatch { index: i }
+        } else {
+            proof {
+                assert forall|k: int| 0 <= k < expected@.len() implies spec_bytes_in_list(
+                    actual@,
+                    (#[trigger] expected@[k])@,
+                ) by {
+                    assert(actual@[k]@ == expected@[k]@);
+                };
+                assert forall|k: int| 0 <= k < actual@.len() implies spec_bytes_in_list(
+                    expected@,
+                    (#[trigger] actual@[k])@,
+                ) by {
+                    assert(expected@[k]@ == actual@[k]@);
+                };
+            }
+            PatchFileParity::ExactMatch
+        }
+    }
+
+    /// Formal proof that bidirectional parity rejects any patch containing an
+    /// unexpected file absent from the `--name-status -z` changed-file list,
+    /// even when every changed file is present in the patch.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_bidirectional_parity_rejects_extra_patch_files(
+        expected: Seq<&[u8]>,
+        actual: Seq<&[u8]>,
+        extra_idx: int,
+    )
+        requires
+            0 <= extra_idx < actual.len(),
+            !spec_bytes_in_list(expected, actual[extra_idx]@),
+        ensures
+            !spec_path_sets_equal(expected, actual),
+    {
+    }
+
     impl PackSchemaVersion {
         /// Return the underlying positive manifest schema discriminator (`1`).
         #[inline]
@@ -973,6 +1304,56 @@ verin::verus! {
     }
 }
 
+impl PinnedRange {
+    /// Format the immutable `<base_oid>..<head_oid>` two-dot range argument for `git diff`.
+    #[must_use]
+    pub fn diff_arg(&self) -> String {
+        format!("{}..{}", self.base.as_str(), self.head.as_str())
+    }
+
+    /// Build canonical `git diff --name-status -z` arguments strictly from the
+    /// pinned commit OIDs.
+    #[must_use]
+    pub fn name_status_diff_args(&self) -> CommandArgs {
+        CommandArgs::from_array([
+            "diff".to_owned(),
+            "--name-status".to_owned(),
+            "-z".to_owned(),
+            "--no-ext-diff".to_owned(),
+            "--no-textconv".to_owned(),
+            "--no-relative".to_owned(),
+            self.diff_arg(),
+            "--".to_owned(),
+        ])
+    }
+
+    /// Build canonical `git diff --unified=0` arguments strictly from the pinned
+    /// commit OIDs.
+    #[must_use]
+    pub fn unified_patch_diff_args(&self) -> CommandArgs {
+        CommandArgs::from_array([
+            "diff".to_owned(),
+            "--unified=0".to_owned(),
+            "--no-color".to_owned(),
+            "--no-ext-diff".to_owned(),
+            "--no-textconv".to_owned(),
+            "--no-relative".to_owned(),
+            "--inter-hunk-context=0".to_owned(),
+            "--submodule=short".to_owned(),
+            "--src-prefix=a/".to_owned(),
+            "--dst-prefix=b/".to_owned(),
+            self.diff_arg(),
+            "--".to_owned(),
+        ])
+    }
+}
+
+impl fmt::Display for PinnedRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}..{}", self.base.as_str(), self.head.as_str())
+    }
+}
+
 /// Validated options for the `sym review` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewOptions {
@@ -1201,6 +1582,8 @@ pub struct ReviewSummary {
     pub isolation: ReviewIsolation,
     /// Pinned Git revision range (`BASE..HEAD`).
     pub rev_range: RevisionRange,
+    /// Exact resolved `BASE` commit [`GitOid`].
+    pub base_commit_oid: GitOid,
     /// Exact resolved `HEAD` commit [`GitOid`].
     pub head_commit_oid: GitOid,
     /// Active [`WorkStratum`] reviewed.
@@ -2211,6 +2594,8 @@ pub struct BoundedLinkedTags {
 /// Read-only inspection snapshot of a pinned `BASE..HEAD` Git revision range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRangeInspection {
+    /// Resolved commit OID of `BASE` in the revision range.
+    pub base_commit_oid: GitOid,
     /// Resolved commit OID of `HEAD` in the revision range.
     pub head_commit_oid: GitOid,
     /// Sorted file changes with preserved Git diff status across the range.
@@ -2644,6 +3029,7 @@ pub fn parse_diff_name_status(stdout: &str) -> Result<Vec<DiffFileChange>, Runne
 pub fn parse_diff_patch(stdout: &str) -> Result<ParsedDiffPatch, RunnerError> {
     let mut seen_files = BTreeSet::new();
     let mut added_lines = Vec::new();
+    let mut pending_diff_git_path: Option<String> = None;
     let mut current_target_file = String::new();
     let mut current_hunk = HunkRemaining { old_remaining: 0, new_remaining: 0 };
 
@@ -2679,8 +3065,10 @@ pub fn parse_diff_patch(stdout: &str) -> Result<ParsedDiffPatch, RunnerError> {
         }
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let b_path = parse_diff_git_b_path(rest)?;
-            let _ = seen_files.insert(b_path);
+            if let Some(fallback) = pending_diff_git_path.take() {
+                let _ = seen_files.insert(fallback);
+            }
+            pending_diff_git_path = Some(parse_diff_git_b_path(rest)?);
             current_target_file.clear();
         } else if let Some(raw_to) =
             line.strip_prefix("rename to ").or_else(|| line.strip_prefix("copy to "))
@@ -2689,6 +3077,7 @@ pub fn parse_diff_patch(stdout: &str) -> Result<ParsedDiffPatch, RunnerError> {
             if path.is_empty() {
                 return Err(diff_parse_err("empty destination path in rename/copy header"));
             }
+            pending_diff_git_path = None;
             let _ = seen_files.insert(path);
         } else if let Some(raw_plus) = line.strip_prefix("+++ ") {
             let token = raw_plus.split_once('\t').map_or(raw_plus, |(head, _)| head);
@@ -2696,6 +3085,7 @@ pub fn parse_diff_patch(stdout: &str) -> Result<ParsedDiffPatch, RunnerError> {
                 current_target_file.clear();
             } else {
                 let path = parse_prefixed_git_path(token, "b/")?;
+                pending_diff_git_path = None;
                 let _ = seen_files.insert(path.clone());
                 current_target_file = path;
             }
@@ -2716,6 +3106,10 @@ pub fn parse_diff_patch(stdout: &str) -> Result<ParsedDiffPatch, RunnerError> {
         ));
     }
 
+    if let Some(fallback) = pending_diff_git_path.take() {
+        let _ = seen_files.insert(fallback);
+    }
+
     Ok(ParsedDiffPatch { seen_files, added_lines })
 }
 
@@ -2729,76 +3123,83 @@ pub fn parse_diff_added_lines(stdout: &str) -> Result<Vec<(String, String)>, Run
     parse_diff_patch(stdout).map(|parsed| parsed.added_lines)
 }
 
-/// Verify fail-closed that every changed file from `git diff --name-status -z`
-/// was accounted for in the parsed unified diff patch.
+/// Verify fail-closed bidirectional parity between the changed-file list from
+/// `git diff --name-status -z` and the parsed unified diff patch.
+///
+/// Rejects both missing changed files (present in `--name-status -z` but absent
+/// from the patch) and unexpected extra patch files (present in the patch but
+/// absent from `--name-status -z`).
 ///
 /// # Errors
 ///
-/// Returns [`RunnerError::InvalidConfig`] if any file in `changed_files` is
-/// absent from `parsed_patch.seen_files`.
+/// Returns [`RunnerError::InvalidConfig`] if `changed_files` and
+/// `parsed_patch.seen_files` do not contain the exact same set of paths.
 pub fn check_patch_accounts_for_changed_files(
     changed_files: &[DiffFileChange],
     parsed_patch: &ParsedDiffPatch,
 ) -> Result<(), RunnerError> {
-    for change in changed_files {
-        let path = change.path();
-        if !parsed_patch.seen_files.contains(path) {
-            return Err(diff_parse_err(format!(
-                "git diff patch did not account for changed file `{path}` reported by `--name-status -z`"
-            )));
-        }
+    let expected_set: BTreeSet<&str> = changed_files.iter().map(DiffFileChange::path).collect();
+    let expected_paths: Vec<&str> = expected_set.into_iter().collect();
+    let expected_bytes: Vec<&[u8]> = expected_paths.iter().map(|p| p.as_bytes()).collect();
+    let actual_paths: Vec<&str> = parsed_patch.seen_files.iter().map(String::as_str).collect();
+    let actual_bytes: Vec<&[u8]> = actual_paths.iter().map(|p| p.as_bytes()).collect();
+    match find_sorted_path_set_parity(&expected_bytes, &actual_bytes) {
+        PatchFileParity::ExactMatch => Ok(()),
+        PatchFileParity::MissingFromPatch { index } => Err(diff_parse_err(format!(
+            "git diff patch did not account for changed file `{}` reported by `--name-status -z`",
+            expected_paths[index]
+        ))),
+        PatchFileParity::UnexpectedInPatch { index } => Err(diff_parse_err(format!(
+            "git diff patch contained unexpected file `{}` not reported by `--name-status -z`",
+            actual_paths[index]
+        ))),
     }
-    Ok(())
+}
+
+fn resolve_commit_oid(
+    ref_spec: &GitRefSpec,
+    runner: &mut dyn ProcessRunner,
+) -> Result<GitOid, RunnerError> {
+    let commit_spec = format!("{}^{{commit}}", ref_spec.as_str());
+    let out = run_readonly_git(
+        runner,
+        CommandArgs::from_array([
+            "rev-parse".to_owned(),
+            "--verify".to_owned(),
+            "--quiet".to_owned(),
+            commit_spec,
+        ]),
+    )?;
+    GitOid::try_new(&out)
+        .map_err(|err| RunnerError::InvalidConfig { field: "rev", detail: err.to_string() })
+}
+
+/// Resolve both symbolic endpoints of `rev_range` into an immutable
+/// [`PinnedRange`] via `git rev-parse --verify --quiet <NAME>^{commit}`.
+///
+/// Resolves `head` and `base` before either `git diff` executes so later ref
+/// movements cannot shift which commits are inspected.
+///
+/// # Errors
+///
+/// Returns [`RunnerError`] if either `git rev-parse` command fails or yields an
+/// invalid [`GitOid`].
+pub fn resolve_pinned_range(
+    rev_range: &RevisionRange,
+    runner: &mut dyn ProcessRunner,
+) -> Result<PinnedRange, RunnerError> {
+    let head_commit_oid = resolve_commit_oid(rev_range.head(), runner)?;
+    let base_commit_oid = resolve_commit_oid(rev_range.base(), runner)?;
+    Ok(PinnedRange::new(base_commit_oid, head_commit_oid))
 }
 
 fn inspect_git_range(
     rev_range: &RevisionRange,
     runner: &mut dyn ProcessRunner,
 ) -> Result<GitRangeInspection, RunnerError> {
-    let head_spec = format!("{}^{{commit}}", rev_range.head().as_str());
-    let head_out = run_readonly_git(
-        runner,
-        CommandArgs::from_array([
-            "rev-parse".to_owned(),
-            "--verify".to_owned(),
-            "--quiet".to_owned(),
-            head_spec,
-        ]),
-    )?;
-    let head_commit_oid = GitOid::try_new(&head_out)
-        .map_err(|err| RunnerError::InvalidConfig { field: "rev", detail: err.to_string() })?;
-
-    let range_arg = rev_range.to_string();
-    let names_out = run_readonly_git(
-        runner,
-        CommandArgs::from_array([
-            "diff".to_owned(),
-            "--name-status".to_owned(),
-            "-z".to_owned(),
-            "--no-ext-diff".to_owned(),
-            "--no-textconv".to_owned(),
-            "--no-relative".to_owned(),
-            range_arg.clone(),
-            "--".to_owned(),
-        ]),
-    )?;
-    let patch_out = run_readonly_git(
-        runner,
-        CommandArgs::from_array([
-            "diff".to_owned(),
-            "--unified=0".to_owned(),
-            "--no-color".to_owned(),
-            "--no-ext-diff".to_owned(),
-            "--no-textconv".to_owned(),
-            "--no-relative".to_owned(),
-            "--inter-hunk-context=0".to_owned(),
-            "--submodule=short".to_owned(),
-            "--src-prefix=a/".to_owned(),
-            "--dst-prefix=b/".to_owned(),
-            range_arg,
-            "--".to_owned(),
-        ]),
-    )?;
+    let pinned = resolve_pinned_range(rev_range, runner)?;
+    let names_out = run_readonly_git(runner, pinned.name_status_diff_args())?;
+    let patch_out = run_readonly_git(runner, pinned.unified_patch_diff_args())?;
 
     let changed_files = parse_diff_name_status(&names_out)?;
     let parsed_patch = parse_diff_patch(&patch_out)?;
@@ -2808,7 +3209,8 @@ fn inspect_git_range(
     let bounded_tags = extract_linked_tags(&added_lines);
 
     Ok(GitRangeInspection {
-        head_commit_oid,
+        base_commit_oid: pinned.base().clone(),
+        head_commit_oid: pinned.head().clone(),
         changed_files,
         added_lines,
         affected_crates: bounded_crates.crates,
@@ -2925,15 +3327,17 @@ fn build_observation_signal_with_tags(
     linked_tags: LinkedTags,
 ) -> Result<SignalEvent, RunnerError> {
     let summary_text = format!(
-        "[source_pack={}@{} rule={rule_id}] {detail}",
+        "[source_pack={}@{} base={} rule={rule_id}] {detail}",
         ctx.manifest.pack_id.as_str(),
-        ctx.manifest.pack_version.as_str()
+        ctx.manifest.pack_version.as_str(),
+        ctx.inspection.base_commit_oid.as_str()
     );
     let witness_input = format!(
-        "{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
         ctx.manifest.pack_id.as_str(),
         ctx.manifest.pack_version.as_str(),
         ctx.rev_range,
+        ctx.inspection.base_commit_oid.as_str(),
         ctx.inspection.head_commit_oid.as_str(),
         rule_id,
         detail
@@ -3500,9 +3904,10 @@ fn evaluate_preference_tensions(
                 StancePolarity::Requires => "requires",
             };
             let context_text = format!(
-                "source_pack={}@{}: foreign rule `{foreign_id}` {foreign_verb} `{subject}` while local preference `{}` {local_verb} `{subject}`.",
+                "source_pack={}@{} base={}: foreign rule `{foreign_id}` {foreign_verb} `{subject}` while local preference `{}` {local_verb} `{subject}`.",
                 manifest.pack_id.as_str(),
                 manifest.pack_version.as_str(),
+                inspection.base_commit_oid.as_str(),
                 local.title
             );
             let event = try_build_tension_event(
@@ -3733,6 +4138,7 @@ pub fn execute_review_internal(
         mode: manifest.cross_review.mode,
         isolation: manifest.cross_review.isolation,
         rev_range: options.rev.clone(),
+        base_commit_oid: inspection.base_commit_oid,
         head_commit_oid: inspection.head_commit_oid,
         stratum: options.stratum,
         loaded_rubrics,

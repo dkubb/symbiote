@@ -147,12 +147,24 @@ fn write_valid_pack(dir: &Path) -> PathBuf {
     manifest_path
 }
 
-fn scripted_git_runner(oid: &str, name_status: &str, patch: &str) -> FakeProcessRunner {
+const DEFAULT_BASE_OID: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+fn scripted_git_runner_with_base(
+    base_oid: &str,
+    head_oid: &str,
+    name_status: &str,
+    patch: &str,
+) -> FakeProcessRunner {
     let mut runner = FakeProcessRunner::new();
-    runner.push_stdout(format!("{oid}\n"));
+    runner.push_stdout(format!("{head_oid}\n"));
+    runner.push_stdout(format!("{base_oid}\n"));
     runner.push_stdout(name_status.to_owned());
     runner.push_stdout(patch.to_owned());
     runner
+}
+
+fn scripted_git_runner(oid: &str, name_status: &str, patch: &str) -> FakeProcessRunner {
+    scripted_git_runner_with_base(DEFAULT_BASE_OID, oid, name_status, patch)
 }
 
 fn failing_digester(_bytes: &[u8]) -> Result<ArtifactDigest, ArtifactDigestError> {
@@ -169,6 +181,7 @@ impl io::Read for FailingRead {
 
 fn sample_inspection() -> Option<GitRangeInspection> {
     Some(GitRangeInspection {
+        base_commit_oid: GitOid::try_new(DEFAULT_BASE_OID).ok()?,
         head_commit_oid: GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?,
         changed_files: Vec::new(),
         added_lines: Vec::new(),
@@ -1438,6 +1451,84 @@ Intro bullet before heading ignored:
     }
 
     #[test]
+    fn records_base_commit_oid_in_summary_and_evidence_and_fails_on_base_errors() {
+        let dir = fresh_temp_dir("exec-base-oid");
+        let manifest_path = write_valid_pack(&dir);
+        let prefs_path = dir.join("PREFERENCES.md");
+        assert!(
+            fs::write(
+                &prefs_path,
+                "## Governance\n\n- **Native lints (`dylint` retired):** Keep `dylint` retired.\n  - `stratum`: `L4 Governance`.\n"
+            )
+            .is_ok()
+        );
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let checked = (|| -> Option<()> {
+            let opts = make_opts(&manifest_path, None, Some(&prefs_path), WorkStratum::L4)?;
+
+            let mut step2_fail = FakeProcessRunner::new();
+            step2_fail.push_stdout(format!("{oid}\n"));
+            step2_fail.push_error(ProcessError::IoFailed("base rev-parse failed".to_owned()));
+            assert!(
+                execute_review_with_runner_and_default_preferences(&opts, &mut step2_fail, None)
+                    .is_err()
+            );
+
+            let mut bad_base_oid_runner = FakeProcessRunner::new();
+            bad_base_oid_runner.push_stdout(format!("{oid}\n"));
+            bad_base_oid_runner.push_stdout("not-a-base-sha\n".to_owned());
+            assert!(matches!(
+                execute_review_with_runner_and_default_preferences(
+                    &opts,
+                    &mut bad_base_oid_runner,
+                    None
+                ),
+                Err(RunnerError::InvalidConfig { field: "rev", .. })
+            ));
+
+            // Changing base_commit_oid updates ReviewSummary, signal summaries/contexts,
+            // and ArtifactEvidence witness digests.
+            let alt_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let sample_names = "M\0crates/a/src/lib.rs\0";
+            let sample_patch = "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -0,0 +1 @@\n+unsafe { }\n";
+            let mut r_b1 =
+                scripted_git_runner_with_base(DEFAULT_BASE_OID, oid, sample_names, sample_patch);
+            let mut r_b2 = scripted_git_runner_with_base(alt_base, oid, sample_names, sample_patch);
+            let s_b1 =
+                execute_review_with_runner_and_default_preferences(&opts, &mut r_b1, None).ok()?;
+            let s_b2 =
+                execute_review_with_runner_and_default_preferences(&opts, &mut r_b2, None).ok()?;
+            assert_eq!(s_b1.base_commit_oid.as_str(), DEFAULT_BASE_OID);
+            assert_eq!(s_b2.base_commit_oid.as_str(), alt_base);
+            assert_eq!(s_b1.head_commit_oid.as_str(), oid);
+            assert_eq!(s_b2.head_commit_oid.as_str(), oid);
+            assert_ne!(s_b1.signals, s_b2.signals);
+            assert!(s_b1.signals.iter().any(|sig| match sig.body() {
+                SignalBody::Observation(obs) =>
+                    obs.summary.as_str().contains(&format!("base={DEFAULT_BASE_OID}")),
+                _ => false,
+            }));
+            assert!(s_b1.signals.iter().any(|sig| match sig.body() {
+                SignalBody::PreferenceTension(t) =>
+                    t.context().as_str().contains(&format!("base={DEFAULT_BASE_OID}")),
+                _ => false,
+            }));
+            let digest_b1 = s_b1.signals.iter().find_map(|sig| match sig.body() {
+                SignalBody::Observation(obs) => obs.witness.clone(),
+                _ => None,
+            });
+            let digest_b2 = s_b2.signals.iter().find_map(|sig| match sig.body() {
+                SignalBody::Observation(obs) => obs.witness.clone(),
+                _ => None,
+            });
+            assert_ne!(digest_b1, digest_b2);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
     fn handles_git_failures_overflows_and_default_preferences_fallback() {
         let dir = fresh_temp_dir("exec-git-errs");
         let manifest_path = write_valid_pack(&dir);
@@ -1453,7 +1544,7 @@ Intro bullet before heading ignored:
         let checked = (|| -> Option<()> {
             let opts = make_opts(&manifest_path, None, Some(&prefs_path), WorkStratum::L4)?;
 
-            // Git command failures at step 1, 2, 3 and overflow crates/tags
+            // Git command failures at step 1, 3, 4 and overflow crates/tags
             let mut err_runner = FakeProcessRunner::new();
             err_runner.push_error(ProcessError::IoFailed("spawn failed".to_owned()));
             assert!(matches!(
@@ -1472,20 +1563,22 @@ Intro bullet before heading ignored:
                 Err(RunnerError::InvalidConfig { field: "rev", .. })
             ));
 
-            let mut step2_fail = FakeProcessRunner::new();
-            step2_fail.push_stdout(format!("{oid}\n"));
-            step2_fail.push_error(ProcessError::IoFailed("diff names failed".to_owned()));
+            let mut step3_fail = FakeProcessRunner::new();
+            step3_fail.push_stdout(format!("{oid}\n"));
+            step3_fail.push_stdout(format!("{DEFAULT_BASE_OID}\n"));
+            step3_fail.push_error(ProcessError::IoFailed("diff names failed".to_owned()));
             assert!(
-                execute_review_with_runner_and_default_preferences(&opts, &mut step2_fail, None)
+                execute_review_with_runner_and_default_preferences(&opts, &mut step3_fail, None)
                     .is_err()
             );
 
-            let mut step3_fail = FakeProcessRunner::new();
-            step3_fail.push_stdout(format!("{oid}\n"));
-            step3_fail.push_stdout(String::new());
-            step3_fail.push_error(ProcessError::IoFailed("diff patch failed".to_owned()));
+            let mut step4_fail = FakeProcessRunner::new();
+            step4_fail.push_stdout(format!("{oid}\n"));
+            step4_fail.push_stdout(format!("{DEFAULT_BASE_OID}\n"));
+            step4_fail.push_stdout(String::new());
+            step4_fail.push_error(ProcessError::IoFailed("diff patch failed".to_owned()));
             assert!(
-                execute_review_with_runner_and_default_preferences(&opts, &mut step3_fail, None)
+                execute_review_with_runner_and_default_preferences(&opts, &mut step4_fail, None)
                     .is_err()
             );
 
@@ -1500,9 +1593,12 @@ Intro bullet before heading ignored:
                 Err(RunnerError::InvalidConfig { field: "rev", .. })
             ));
 
-            for (names, patch) in
-                [("M\tnot-nul\n", ""), ("M\0a.rs\0", "diff --git bad_header\n"), ("M\0a.rs\0", "")]
-            {
+            for (names, patch) in [
+                ("M\tnot-nul\n", ""),
+                ("M\0a.rs\0", "diff --git bad_header\n"),
+                ("M\0a.rs\0", ""),
+                ("", "diff --git a/extra.rs b/extra.rs\n"),
+            ] {
                 let mut r_bad = scripted_git_runner(oid, names, patch);
                 assert!(
                     execute_review_with_runner_and_default_preferences(&opts, &mut r_bad, None)
@@ -1615,8 +1711,10 @@ mod record_review_signals_to_store {
     #[test]
     fn appends_signals_monotonically_and_fails_closed_on_capacity_overflow() {
         let checked = (|| -> Option<()> {
+            let base_oid = GitOid::try_new(DEFAULT_BASE_OID).ok()?;
             let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
             let insp = GitRangeInspection {
+                base_commit_oid: base_oid,
                 head_commit_oid: oid,
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
@@ -1688,9 +1786,11 @@ mod append_signals_jsonl {
     fn enforces_regular_file_locking_batch_rollback_and_fail_closed_rollback_errors() {
         let dir = fresh_temp_dir("rti-append-signals-jsonl");
         let checked = (|| -> Option<()> {
+            let base_oid = GitOid::try_new(DEFAULT_BASE_OID).ok()?;
             let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
             let digest = ArtifactDigest::sha256_from_bytes(b"rti-review-jsonl").ok()?;
             let insp = GitRangeInspection {
+                base_commit_oid: base_oid,
                 head_commit_oid: oid,
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
@@ -1746,9 +1846,11 @@ mod append_signals_jsonl {
     fn rolls_back_failed_sync_batches_and_fails_closed_on_rollback_or_lock_errors() {
         let dir = fresh_temp_dir("rti-append-signals-jsonl-rb");
         let checked = (|| -> Option<()> {
+            let base_oid = GitOid::try_new(DEFAULT_BASE_OID).ok()?;
             let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
             let digest = ArtifactDigest::sha256_from_bytes(b"rti-review-jsonl-rb").ok()?;
             let insp = GitRangeInspection {
+                base_commit_oid: base_oid,
                 head_commit_oid: oid,
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
@@ -1859,9 +1961,11 @@ mod append_signals_jsonl {
         let dir = fresh_temp_dir("rti-append-signals-race");
         let checked = (|| -> Option<()> {
             let log_path = dir.join("review-race.jsonl");
+            let base_oid = GitOid::try_new(DEFAULT_BASE_OID).ok()?;
             let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
             let digest = ArtifactDigest::sha256_from_bytes(b"rti-review-jsonl-race").ok()?;
             let insp = GitRangeInspection {
+                base_commit_oid: base_oid,
                 head_commit_oid: oid,
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
@@ -1939,9 +2043,11 @@ mod append_signals_jsonl {
     fn truncates_torn_tail_under_lock_before_appending_and_propagates_tail_sync_error() {
         let dir = fresh_temp_dir("rti-append-signals-jsonl-torn");
         let checked = (|| -> Option<()> {
+            let base_oid = GitOid::try_new(DEFAULT_BASE_OID).ok()?;
             let oid = GitOid::try_new("0123456789abcdef0123456789abcdef01234567").ok()?;
             let digest = ArtifactDigest::sha256_from_bytes(b"rti-review-jsonl-torn").ok()?;
             let insp = GitRangeInspection {
+                base_commit_oid: base_oid,
                 head_commit_oid: oid,
                 changed_files: Vec::new(),
                 added_lines: Vec::new(),
@@ -2687,6 +2793,248 @@ mod parse_diff_added_lines {
     }
 }
 
+mod pinned_range {
+    const BASE_HEX: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const HEAD_HEX: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    mod new {
+        use super::{BASE_HEX, HEAD_HEX};
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        #[test]
+        fn constructs_from_distinct_base_and_head_oids() {
+            let checked = (|| -> Option<()> {
+                let base = GitOid::try_new(BASE_HEX).ok()?;
+                let head = GitOid::try_new(HEAD_HEX).ok()?;
+                let pinned = PinnedRange::new(base.clone(), head.clone());
+                assert_eq!(pinned.base(), &base);
+                assert_eq!(pinned.head(), &head);
+                assert_ne!(pinned.base(), pinned.head());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod base {
+        use super::{BASE_HEX, HEAD_HEX};
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        #[test]
+        fn returns_resolved_base_oid() {
+            let checked = (|| -> Option<()> {
+                let base = GitOid::try_new(BASE_HEX).ok()?;
+                let head = GitOid::try_new(HEAD_HEX).ok()?;
+                let pinned = PinnedRange::new(base.clone(), head);
+                assert_eq!(pinned.base(), &base);
+                assert_eq!(pinned.base().as_str(), BASE_HEX);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod head {
+        use super::{BASE_HEX, HEAD_HEX};
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        #[test]
+        fn returns_resolved_head_oid() {
+            let checked = (|| -> Option<()> {
+                let base = GitOid::try_new(BASE_HEX).ok()?;
+                let head = GitOid::try_new(HEAD_HEX).ok()?;
+                let pinned = PinnedRange::new(base, head.clone());
+                assert_eq!(pinned.head(), &head);
+                assert_eq!(pinned.head().as_str(), HEAD_HEX);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod diff_arg {
+        use super::{BASE_HEX, HEAD_HEX};
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        #[test]
+        fn formats_two_dot_oid_range() {
+            let checked = (|| -> Option<()> {
+                let base = GitOid::try_new(BASE_HEX).ok()?;
+                let head = GitOid::try_new(HEAD_HEX).ok()?;
+                let pinned = PinnedRange::new(base, head);
+                assert_eq!(pinned.diff_arg(), format!("{BASE_HEX}..{HEAD_HEX}"));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod name_status_diff_args {
+        use super::{BASE_HEX, HEAD_HEX};
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        #[test]
+        fn builds_canonical_name_status_args_with_pinned_oids() {
+            let checked = (|| -> Option<()> {
+                let base = GitOid::try_new(BASE_HEX).ok()?;
+                let head = GitOid::try_new(HEAD_HEX).ok()?;
+                let pinned = PinnedRange::new(base, head);
+                let expected = format!("{BASE_HEX}..{HEAD_HEX}");
+                assert_eq!(
+                    pinned.name_status_diff_args().as_slice(),
+                    [
+                        "diff",
+                        "--name-status",
+                        "-z",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--no-relative",
+                        expected.as_str(),
+                        "--",
+                    ]
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod unified_patch_diff_args {
+        use super::{BASE_HEX, HEAD_HEX};
+        use symbiote_babl::GitOid;
+        use symbiote_babl_runner::review::PinnedRange;
+
+        #[test]
+        fn builds_canonical_unified_patch_args_with_pinned_oids() {
+            let checked = (|| -> Option<()> {
+                let base = GitOid::try_new(BASE_HEX).ok()?;
+                let head = GitOid::try_new(HEAD_HEX).ok()?;
+                let pinned = PinnedRange::new(base, head);
+                let expected = format!("{BASE_HEX}..{HEAD_HEX}");
+                assert_eq!(
+                    pinned.unified_patch_diff_args().as_slice(),
+                    [
+                        "diff",
+                        "--unified=0",
+                        "--no-color",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--no-relative",
+                        "--inter-hunk-context=0",
+                        "--submodule=short",
+                        "--src-prefix=a/",
+                        "--dst-prefix=b/",
+                        expected.as_str(),
+                        "--",
+                    ]
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod fmt {
+        mod display {
+            mod fmt {
+                use super::super::super::{BASE_HEX, HEAD_HEX};
+                use symbiote_babl::GitOid;
+                use symbiote_babl_runner::review::PinnedRange;
+
+                #[test]
+                fn displays_base_dot_dot_head_oids() {
+                    let checked = (|| -> Option<()> {
+                        let base = GitOid::try_new(BASE_HEX).ok()?;
+                        let head = GitOid::try_new(HEAD_HEX).ok()?;
+                        let pinned = PinnedRange::new(base, head);
+                        assert_eq!(pinned.to_string(), format!("{BASE_HEX}..{HEAD_HEX}"));
+                        Some(())
+                    })();
+                    assert_eq!(checked, Some(()));
+                }
+            }
+        }
+    }
+}
+
+mod resolve_pinned_range {
+    use symbiote_adapter_cli::{
+        ExitCode, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput,
+    };
+    use symbiote_babl::GitOid;
+    use symbiote_babl_runner::error::RunnerError;
+    use symbiote_babl_runner::review::{PinnedRange, RevisionRange, resolve_pinned_range};
+
+    #[test]
+    fn resolves_head_and_base_commit_oids_and_fails_closed_on_errors() {
+        let base_hex = "fedcba9876543210fedcba9876543210fedcba98";
+        let head_hex = "0123456789abcdef0123456789abcdef01234567";
+        let checked = (|| -> Option<()> {
+            let base = GitOid::try_new(base_hex).ok()?;
+            let head = GitOid::try_new(head_hex).ok()?;
+            let expected = PinnedRange::new(base, head);
+            let rev = RevisionRange::parse("main..HEAD").ok()?;
+
+            let mut runner = FakeProcessRunner::new();
+            runner.push_stdout(format!("{head_hex}\n"));
+            runner.push_stdout(format!("{base_hex}\n"));
+            let resolved = resolve_pinned_range(&rev, &mut runner).ok()?;
+            assert_eq!(resolved, expected);
+            let recorded = runner.recorded();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                recorded[0].args.as_slice(),
+                ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
+            );
+            assert_eq!(
+                recorded[1].args.as_slice(),
+                ["rev-parse", "--verify", "--quiet", "main^{commit}"]
+            );
+
+            let mut fail_head = FakeProcessRunner::new();
+            fail_head.push_error(ProcessError::IoFailed("head io".to_owned()));
+            assert!(matches!(
+                resolve_pinned_range(&rev, &mut fail_head),
+                Err(RunnerError::Io { .. })
+            ));
+
+            let mut bad_head = FakeProcessRunner::new();
+            bad_head.push_stdout("bad-oid\n".to_owned());
+            assert!(matches!(
+                resolve_pinned_range(&rev, &mut bad_head),
+                Err(RunnerError::InvalidConfig { field: "rev", .. })
+            ));
+
+            let mut fail_base = FakeProcessRunner::new();
+            fail_base.push_stdout(format!("{head_hex}\n"));
+            fail_base.push_output(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::new(128)),
+                String::new(),
+                "fatal: unknown base".to_owned(),
+            ));
+            assert!(matches!(
+                resolve_pinned_range(&rev, &mut fail_base),
+                Err(RunnerError::InvalidConfig { field: "rev", .. })
+            ));
+
+            let mut bad_base = FakeProcessRunner::new();
+            bad_base.push_stdout(format!("{head_hex}\n"));
+            bad_base.push_stdout("not-hex\n".to_owned());
+            assert!(matches!(
+                resolve_pinned_range(&rev, &mut bad_base),
+                Err(RunnerError::InvalidConfig { field: "rev", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
 mod check_patch_accounts_for_changed_files {
     use std::collections::BTreeSet;
 
@@ -2696,7 +3044,10 @@ mod check_patch_accounts_for_changed_files {
     };
 
     #[test]
-    fn accepts_complete_patch_and_rejects_missing_changed_file() {
+    fn enforces_bidirectional_parity_between_changed_files_and_patch() {
+        let empty_patch = ParsedDiffPatch { seen_files: BTreeSet::new(), added_lines: Vec::new() };
+        assert_eq!(check_patch_accounts_for_changed_files(&[], &empty_patch), Ok(()));
+
         let seen_files: BTreeSet<String> =
             ["a.rs".to_owned(), "b.rs".to_owned()].into_iter().collect();
         let patch = ParsedDiffPatch { seen_files, added_lines: Vec::new() };
@@ -2713,18 +3064,94 @@ mod check_patch_accounts_for_changed_files {
         .collect();
         assert_eq!(present.len(), 2);
         assert_eq!(check_patch_accounts_for_changed_files(&present, &patch), Ok(()));
-        assert_eq!(check_patch_accounts_for_changed_files(&[], &patch), Ok(()));
-        let with_missing: Vec<DiffFileChange> = [
+
+        // Empty changed_files with non-empty patch fails closed (unexpected extra file).
+        assert!(matches!(
+            check_patch_accounts_for_changed_files(&[], &patch),
+            Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                if detail.contains("unexpected file") && detail.contains("a.rs")
+        ));
+
+        // Missing file at end of sorted expected list.
+        let with_missing_tail: Vec<DiffFileChange> = [
             DiffFileChange::try_new(DiffFileStatus::Modified, None, "a.rs".to_owned()),
-            DiffFileChange::try_new(DiffFileStatus::Deleted, None, "missing.rs".to_owned()),
+            DiffFileChange::try_new(DiffFileStatus::Modified, None, "b.rs".to_owned()),
+            DiffFileChange::try_new(DiffFileStatus::Deleted, None, "z_missing.rs".to_owned()),
         ]
         .into_iter()
         .filter_map(Result::ok)
         .collect();
         assert!(matches!(
-            check_patch_accounts_for_changed_files(&with_missing, &patch),
+            check_patch_accounts_for_changed_files(&with_missing_tail, &patch),
             Err(RunnerError::InvalidConfig { field: "rev", ref detail })
-                if detail.contains("missing.rs")
+                if detail.contains("did not account for") && detail.contains("z_missing.rs")
+        ));
+
+        // Missing file lexicographically earlier than first patch file (`Less` branch).
+        let with_missing_head: Vec<DiffFileChange> = [
+            DiffFileChange::try_new(DiffFileStatus::Added, None, "0_missing.rs".to_owned()),
+            DiffFileChange::try_new(DiffFileStatus::Modified, None, "a.rs".to_owned()),
+            DiffFileChange::try_new(DiffFileStatus::Modified, None, "b.rs".to_owned()),
+        ]
+        .into_iter()
+        .filter_map(Result::ok)
+        .collect();
+        assert!(matches!(
+            check_patch_accounts_for_changed_files(&with_missing_head, &patch),
+            Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                if detail.contains("did not account for") && detail.contains("0_missing.rs")
+        ));
+
+        // Extra file lexicographically earlier (`Greater` branch) and at end (tail branch).
+        let only_b: Vec<DiffFileChange> =
+            [DiffFileChange::try_new(DiffFileStatus::Modified, None, "b.rs".to_owned())]
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect();
+        assert!(matches!(
+            check_patch_accounts_for_changed_files(&only_b, &patch),
+            Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                if detail.contains("unexpected file") && detail.contains("a.rs")
+        ));
+        let only_a: Vec<DiffFileChange> =
+            [DiffFileChange::try_new(DiffFileStatus::Modified, None, "a.rs".to_owned())]
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect();
+        assert!(matches!(
+            check_patch_accounts_for_changed_files(&only_a, &patch),
+            Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                if detail.contains("unexpected file") && detail.contains("b.rs")
+        ));
+
+        // Prefix-length comparisons (`a` vs `ab` in both directions).
+        let short_change: Vec<DiffFileChange> =
+            [DiffFileChange::try_new(DiffFileStatus::Modified, None, "a".to_owned())]
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect();
+        let long_change: Vec<DiffFileChange> =
+            [DiffFileChange::try_new(DiffFileStatus::Modified, None, "ab".to_owned())]
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect();
+        let short_patch = ParsedDiffPatch {
+            seen_files: ["a".to_owned()].into_iter().collect(),
+            added_lines: Vec::new(),
+        };
+        let long_patch = ParsedDiffPatch {
+            seen_files: ["ab".to_owned()].into_iter().collect(),
+            added_lines: Vec::new(),
+        };
+        assert!(matches!(
+            check_patch_accounts_for_changed_files(&short_change, &long_patch),
+            Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                if detail.contains("did not account for") && detail.contains("`a`")
+        ));
+        assert!(matches!(
+            check_patch_accounts_for_changed_files(&long_change, &short_patch),
+            Err(RunnerError::InvalidConfig { field: "rev", ref detail })
+                if detail.contains("unexpected file") && detail.contains("`a`")
         ));
     }
 }

@@ -44,14 +44,16 @@ Feature: Read-Only Foreign Cross-Review Runner
       Then both the review JSON output and every JSONL line carry explicit format_version 1
       And every output matches the checked-in golden fixtures and decodes cleanly into SignalEvent values
 
-  Rule: Pinned diff inspection resists Git diff configuration overrides, quoted paths, header-like added lines, and incomplete patches
+  Rule: Pinned diff inspection resolves both endpoints before diffing, resists Git diff configuration overrides, quoted paths, and header-like added lines, and enforces bidirectional patch parity
 
     @REVIEW-06
-    Scenario: Review observes every added line under diff config overrides, quoted non-ASCII paths, and header-like added lines while rejecting incomplete patches
-      Given a pinned revision range with diff configuration overrides, a Git-quoted non-ASCII path, or an added line that starts with a diff file header prefix
-      When review inspects the pinned revision range using canonical diff options and hunk line counts
-      Then review attributes every added line to its actual file and emits Observed SignalEvents with printable ASCII summary text
-      And review fails closed when the unified diff patch omits a changed file from the revision file list
+    Scenario: Review pins resolved base and head commit identifiers before diffing, records the base identifier, observes added lines under diff overrides, and rejects missing or unexpected patch files
+      Given a pinned revision range whose head or base reference may move after resolution, with diff configuration overrides, a Git-quoted non-ASCII path, or an added line that starts with a diff file header prefix
+      When review resolves both base and head commit identifiers before running canonical diff commands against only the resolved commit identifiers using hunk line counts
+      Then review describes the exact commits that it names even when the head or base reference moves afterward
+      And review records both resolved base and head commit identifiers in the review summary and in emitted CrossReview SignalEvents
+      And review attributes every added line to its actual file and emits Observed SignalEvents with printable ASCII summary text
+      And review fails closed when the unified diff patch omits a changed file from the revision file list or contains an unexpected file absent from the revision file list
 
   Rule: Added-line observation catches every syntactic form of unsafe Rust, panic shortcuts, and proof escapes outside line comments
 

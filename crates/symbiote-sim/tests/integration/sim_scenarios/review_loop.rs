@@ -8,11 +8,8 @@
 //! - a review has a result exactly if no command failed and the patch was whole;
 //! - its files, crates, tags and findings are those of the commit, and also what it left out;
 //! - each finding names the commit, and a file that has the finding, with the tags of that file;
-//! - a result adds its signals to the log, and else the log stays.
-//!
-//! Known flaw: `T-BUG-REVIEW-RANGE-NOT-PINNED`. A review names the commit of before when someone
-//! commits right after it asked for the head. With the fix, check that [`Repository::described`] has
-//! only [`Repository::named`], instead of leaving out a mixed review.
+//! - a result adds its signals to the log, and else the log stays;
+//! - every diff describes only the commit that `rev-parse` named.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -785,10 +782,11 @@ impl Desk {
         }
         self.commits = git.commits;
         let (failed, named, described) = (git.failed, git.named, git.described);
-        // The two diffs can be of two commits. Then nothing can be said about the result.
-        let is_mixed = described.len() > 1;
         report.moved += usize::from(self.commits.len() > start);
-        if let (false, false, Some(at)) = (is_mixed, failed, described.first()) {
+        if let Some(named) = named {
+            check(described.iter().all(|&at| at == named), "review_describes_another_commit")?;
+        }
+        if let (false, Some(at)) = (failed, described.first()) {
             let has_signals = has_tension(options.stratum)
                 || !self.commits[*at].findings(options.stratum).is_empty();
             check(told.is_ok() != (cannot_sync && has_signals), "review_result")?;
@@ -804,7 +802,7 @@ impl Desk {
             made(if is_torn { fs::write(&self.log, &before) } else { Ok(()) })?;
         }
         let Ok(told) = told else { return Ok(()) };
-        if let (false, Some(named), Some(at)) = (is_mixed, named, described.first()) {
+        if let (Some(named), Some(at)) = (named, described.first()) {
             let commit = &self.commits[*at];
             check_told(&told, &self.commits[named].id, commit)?;
             report.many_crates += usize::from(told.omitted_affected_crates > 0);

@@ -1051,6 +1051,7 @@ mod full_dispatch_and_adapters {
             ]) {
                 let mut rev_runner = UnifiedPropRunner::new(None, 0);
                 rev_runner.push_stdout("0123456789abcdef0123456789abcdef01234567\n".to_owned());
+                rev_runner.push_stdout("fedcba9876543210fedcba9876543210fedcba98\n".to_owned());
                 rev_runner.push_stdout(String::new());
                 rev_runner.push_stdout(String::new());
                 let ok_out = execute_command_with(&rev_cmd, rev_runner, |_| None);

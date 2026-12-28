@@ -57,12 +57,12 @@ pub use crate::review::{
     MAX_PACK_HARD_CONSTRAINTS, MAX_PACK_MANIFEST_BYTES, MAX_PACK_REVIEWERS, MAX_PACK_RUBRIC_FILES,
     MAX_PREFERENCES_BYTES, MAX_RUBRIC_FILE_BYTES, PACK_MANIFEST_FILE_NAME, PackDetector, PackId,
     PackManifest, PackManifestPath, PackSchemaVersion, PackValidationError, PackVersion,
-    PackVersionShape, PackVersionShapeError, PreferencesPath, ReviewIsolation, ReviewMode,
-    ReviewOptions, ReviewSummary, RevisionRange, RevisionRangeError, RubricFileRef, SafeGitRefSpec,
-    StratumRubric, append_signals_jsonl, execute_review_with_runner,
+    PackVersionShape, PackVersionShapeError, PatchFileParity, PinnedRange, PreferencesPath,
+    ReviewIsolation, ReviewMode, ReviewOptions, ReviewSummary, RevisionRange, RevisionRangeError,
+    RubricFileRef, SafeGitRefSpec, StratumRubric, append_signals_jsonl, execute_review_with_runner,
     execute_review_with_runner_and_default_preferences, load_active_stratum_rubrics,
     parse_pack_manifest, parse_preferences_markdown, record_review_signals_to_store,
-    resolve_pack_paths,
+    resolve_pack_paths, resolve_pinned_range,
 };
 pub use crate::telemetry::{
     CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_DEFERRED_SIGNALS,

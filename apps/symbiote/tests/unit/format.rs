@@ -1223,6 +1223,8 @@ mod format_review_summary {
                 mode: ReviewMode::ReadOnly,
                 isolation: ReviewIsolation::RevisionPinnedRange,
                 rev_range: RevisionRange::parse("main..HEAD").ok()?,
+                base_commit_oid: GitOid::try_new("fedcba9876543210fedcba9876543210fedcba98")
+                    .ok()?,
                 head_commit_oid: GitOid::try_new("0123456789abcdef0123456789abcdef01234567")
                     .ok()?,
                 stratum: WorkStratum::L4,
@@ -1242,6 +1244,12 @@ mod format_review_summary {
             };
             let text_none = super::super::format_review_summary(&summary, OutputFormat::Text);
             assert!(text_none.contains("Symbiote Cross-Review Summary"));
+            assert!(
+                text_none.contains("base_commit_oid: fedcba9876543210fedcba9876543210fedcba98")
+            );
+            assert!(
+                text_none.contains("head_commit_oid: 0123456789abcdef0123456789abcdef01234567")
+            );
             assert!(text_none.contains("  - rubrics/l4.md"));
             assert!(!text_none.contains("omitted_affected_crates:"));
             assert!(!text_none.contains("omitted_linked_tags:"));
@@ -1252,6 +1260,8 @@ mod format_review_summary {
             ))
             .ok()?;
             assert_eq!(json_none["format_version"], 1);
+            assert_eq!(json_none["base_commit_oid"], "fedcba9876543210fedcba9876543210fedcba98");
+            assert_eq!(json_none["head_commit_oid"], "0123456789abcdef0123456789abcdef01234567");
             assert_eq!(json_none["omitted_affected_crates"], 0);
             assert_eq!(json_none["omitted_linked_tags"], 0);
             assert!(json_none["output_log"].is_null());
