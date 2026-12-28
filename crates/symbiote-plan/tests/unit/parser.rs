@@ -2299,4 +2299,119 @@ tasks:
             "the parser refuses escapes that dag-chart writes: {refused:?}"
         );
     }
+
+    #[test]
+    fn preserves_exact_yaml_1_2_block_scalar_eof_line_termination() -> TestResult {
+        // EOF without a trailing line break never invents `\n` under Clip or Keep:
+        // non-trimming fields (`status`, `gh_pull_request`) and `id` accept EOF block
+        // scalars across all six headers, and non-trimming `status` rejects Clip/Keep
+        // whenever an explicit `\n`, `\r\n`, or `\r` terminates the content line while
+        // preserving exact trailing blank-line counts under Keep and accepting Strip.
+        for header in ["|", "|-", "|+", ">", ">-", ">+"] {
+            let status_eof =
+                format!("tasks:\n- id: T-1\n  title: Gate\n  status: {header}\n    pending");
+            let graph = parse_str(&status_eof)?;
+            assert_eq!(graph.tasks()[0].status(), TaskStatus::Pending, "header {header} at EOF");
+
+            let pr_eof = format!(
+                "tasks:\n- id: T-1\n  title: Gate\n  status: pending\n  gh_pull_request: {header}\n    dkubb/symbiote#1"
+            );
+            assert_eq!(parse_str(&pr_eof)?.len(), 1, "pr header {header} at EOF");
+
+            let id_eof =
+                format!("tasks:\n- title: Gate\n  status: pending\n  id: {header}\n    T-EOF");
+            assert_eq!(
+                parse_str(&id_eof)?.tasks()[0].id().as_str(),
+                "T-EOF",
+                "id header {header} at EOF"
+            );
+        }
+
+        for eol in ["\n", "\r\n", "\r"] {
+            for header in ["|-", ">-"] {
+                let stripped = format!(
+                    "tasks:{eol}- id: T-1{eol}  title: Gate{eol}  status: {header}{eol}    pending{eol}"
+                );
+                assert_eq!(parse_str(&stripped)?.tasks()[0].status(), TaskStatus::Pending);
+            }
+            for header in ["|", "|+", ">", ">+"] {
+                let terminated = format!(
+                    "tasks:{eol}- id: T-1{eol}  title: Gate{eol}  status: {header}{eol}    pending{eol}"
+                );
+                let expected_single =
+                    TaskStatus::parse("pending\n").err().map(|err| err.to_string());
+                assert!(
+                    matches!(
+                        parse_str(&terminated),
+                        Err(PlanParseError::InvalidFieldValue { field: "status", ref detail, .. })
+                            if Some(detail.as_str()) == expected_single.as_deref()
+                    ),
+                    "expected trailing break rejection for `{header}` with eol `{eol:?}`"
+                );
+                let with_blank = format!(
+                    "tasks:{eol}- id: T-1{eol}  title: Gate{eol}  status: {header}{eol}    pending{eol}{eol}"
+                );
+                let expected_blank = if header.ends_with('+') {
+                    TaskStatus::parse("pending\n\n").err().map(|err| err.to_string())
+                } else {
+                    expected_single.clone()
+                };
+                assert!(
+                    matches!(
+                        parse_str(&with_blank),
+                        Err(PlanParseError::InvalidFieldValue { field: "status", ref detail, .. })
+                            if Some(detail.as_str()) == expected_blank.as_deref()
+                    ),
+                    "expected exact trailing blank-line chomp for `{header}` with eol `{eol:?}`"
+                );
+            }
+        }
+
+        // Multi-line EOF block scalars without a trailing line break fold or preserve internal
+        // line breaks accurately, and trailing blank lines (with or without final breaks) work
+        // cleanly under Strip/Clip/Keep.
+        for (header, expected) in [
+            ("|", "Line1\nLine2"),
+            ("|+", "Line1\nLine2"),
+            ("|-", "Line1\nLine2"),
+            (">", "Line1 Line2"),
+            (">+", "Line1 Line2"),
+            (">-", "Line1 Line2"),
+        ] {
+            let raw = format!(
+                "tasks:\n- id: T-1\n  title: Gate\n  status: pending\n  description: {header}\n    Line1\n    Line2"
+            );
+            assert_eq!(
+                parse_str(&raw)?.tasks()[0].description().map(TaskDescription::as_str),
+                Some(expected),
+                "multiline EOF header {header}"
+            );
+        }
+
+        for body in [
+            "    Gate\n\n",
+            "    Gate\n    ",
+            "    Gate\n\n    ",
+            "    Gate\r\n\r\n",
+            "    Gate\r\r",
+        ] {
+            for header in ["|", "|+", "|-", ">", ">+", ">-"] {
+                let raw = format!(
+                    "tasks:\n- id: T-1\n  title: Gate\n  status: pending\n  description: {header}\n{body}"
+                );
+                assert_eq!(
+                    parse_str(&raw)?.tasks()[0].description().map(TaskDescription::as_str),
+                    Some("Gate"),
+                    "header {header} body {body:?}"
+                );
+            }
+        }
+
+        // Empty block scalar at EOF decodes to `""` and fails `TaskDescription` emptiness check.
+        assert!(matches!(
+            parse_str("tasks:\n- id: T-1\n  title: Gate\n  status: pending\n  description: |\n"),
+            Err(PlanParseError::InvalidFieldValue { field: "description", .. })
+        ));
+        Ok(())
+    }
 }

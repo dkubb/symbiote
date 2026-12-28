@@ -878,5 +878,75 @@ mod parse_plan_yaml {
                 }
             }
         }
+
+        #[test]
+        fn block_scalar_eof_line_termination_matches_yaml_1_2_chomping(
+            header_idx in 0usize..6,
+            eol_idx in 0usize..3,
+            trailing_blanks in 0usize..=3,
+            unterminated_eof_blank in any::<bool>(),
+            has_final_newline in any::<bool>(),
+            body in "[A-Za-z0-9]{1,12}",
+        ) {
+            let headers = ["|", "|-", "|+", ">", ">-", ">+"];
+            let eols = ["\n", "\r\n", "\r"];
+            let header = headers[header_idx];
+            let eol = eols[eol_idx];
+            let is_strip = matches!(header, "|-" | ">-");
+            let is_keep = matches!(header, "|+" | ">+");
+            let is_folded = header.starts_with('>');
+
+            let mut suffix = String::new();
+            if has_final_newline {
+                suffix.push_str(eol);
+                for _ in 0..trailing_blanks {
+                    suffix.push_str(eol);
+                }
+                if unterminated_eof_blank {
+                    suffix.push_str("  ");
+                }
+            }
+
+            // Non-trimming `status` observes exact trailing newline counts (0 for Strip/EOF,
+            // 1 for Clip, trailing_blanks + 1 for Keep) across all six chomping headers and all
+            // three YAML 1.2 line breaks (`\n`, `\r\n`, `\r`).
+            let should_accept_no_trailing_nl = !has_final_newline || is_strip;
+            let status_doc = alloc::format!(
+                "tasks:{eol}- id: T-1{eol}  title: Safe{eol}  status: {header}{eol}    pending{suffix}"
+            );
+            let parsed_status = parse_str(&status_doc);
+            prop_assert_eq!(parsed_status.is_ok(), should_accept_no_trailing_nl);
+            if !should_accept_no_trailing_nl {
+                let expected_newlines = if is_keep { trailing_blanks + 1 } else { 1 };
+                let expected_raw = alloc::format!("pending{}", "\n".repeat(expected_newlines));
+                let expected_detail =
+                    TaskStatus::parse(&expected_raw).err().map(|err| err.to_string());
+                let is_invalid = matches!(
+                    parsed_status,
+                    Err(PlanParseError::InvalidFieldValue { field: "status", ref detail, .. })
+                        if Some(detail.as_str()) == expected_detail.as_deref()
+                );
+                prop_assert!(is_invalid);
+            }
+
+            // Single-line and multi-line block scalars on `description` parse cleanly across all
+            // line-break styles and preserve literal newlines vs folded spaces.
+            let desc_doc = alloc::format!(
+                "tasks:{eol}- id: T-1{eol}  title: Safe{eol}  status: pending{eol}  description: {header}{eol}    {body}{eol}    {body}{suffix}"
+            );
+            let parsed_desc = parse_str(&desc_doc);
+            prop_assert!(parsed_desc.is_ok());
+            if let Ok(graph) = parsed_desc {
+                let expected = if is_folded {
+                    alloc::format!("{body} {body}")
+                } else {
+                    alloc::format!("{body}\n{body}")
+                };
+                prop_assert_eq!(
+                    graph.tasks()[0].description().map(crate::domain::TaskDescription::as_str),
+                    Some(expected.as_str())
+                );
+            }
+        }
     }
 }

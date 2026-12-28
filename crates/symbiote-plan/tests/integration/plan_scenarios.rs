@@ -478,6 +478,24 @@ tasks:
         esc.description().map(TaskDescription::as_str),
         Some("x\0\u{0085}\u{2028}\u{2029}y")
     );
+    assert_eof_block_scalars()
+}
+
+fn assert_eof_block_scalars() -> TestResult {
+    for header in ["|", "|+", ">", ">+"] {
+        let eof_desc = format!(
+            "tasks:\n- id: T-1\n  title: Gate\n  status: pending\n  description: {header}\n    EOF body"
+        );
+        let graph = parse_plan_yaml(&PlanYaml::try_new(eof_desc)?)?;
+        let task = graph.get(&TaskId::from_str("T-1")?).ok_or("missing T-1")?;
+        assert_eq!(task.description().map(TaskDescription::as_str), Some("EOF body"));
+
+        let eof_status =
+            format!("tasks:\n- id: T-1\n  title: Gate\n  status: {header}\n    pending");
+        let status_graph = parse_plan_yaml(&PlanYaml::try_new(eof_status)?)?;
+        let status_task = status_graph.get(&TaskId::from_str("T-1")?).ok_or("missing T-1")?;
+        assert_eq!(status_task.status(), TaskStatus::Pending);
+    }
     Ok(())
 }
 
