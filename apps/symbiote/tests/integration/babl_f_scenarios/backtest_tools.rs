@@ -292,6 +292,15 @@ impl Workshop {
         let Some(looked_for) = looked_for else {
             return Self::end(2, "error: a pattern or a rule is missing");
         };
+        // Neither revision has Python files. A normal scan succeeds silently.
+        if looked_for.contains("language: Python") {
+            let summary = if words.contains(&"--inspect=summary") {
+                "sg: summary|file: scannedFileCount=0,skippedFileCount=0\n"
+            } else {
+                ""
+            };
+            return ProcessOutput::new(ProcessExit::SUCCESS, "", summary);
+        }
         let finds = looked_for.contains("$X.unwrap()") && commit == PARENT_OID;
         Self::end(u8::from(finds == is_scan), "Error: 1 error(s) found in code.")
     }
@@ -1259,4 +1268,27 @@ fn rejects_unknown_clippy_lint_without_recording_a_verdict() {
     drop(fs::remove_dir_all(dir));
     assert!(!recorded, "backtest recorded a verdict for an unknown Clippy lint");
     assert!(result.is_err(), "unknown lint must fail closed");
+}
+
+/// Known flaw: `T-BUG-BACKTEST-ACCEPTS-SCAN-OF-NO-FILES`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "backtest recorded a verdict after scanning zero files")]
+fn rejects_ast_grep_rule_without_matching_source_files() {
+    let dir = fresh_dir("zero-files");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let rule = "id: test\nlanguage: Python\nrule:\n  pattern: $X.unwrap_or_default()\n";
+    fs::write(dir.join("rule.yml"), rule).expect("write Python rule");
+    let opts = workshop_opts(&dir, "rule.yml").expect("valid backtest options");
+    let log = dir.join("signals.jsonl");
+    let before = fs::read(&log).expect("seeded log");
+    let mut tools = Workshop::new(dir.clone());
+    for commit in [PARENT_OID, FIX_OID] {
+        tools.commit_files.push((commit.to_owned(), "lib.rs".to_owned(), "fn f() {}".to_owned()));
+    }
+
+    let result = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    let after = fs::read(log).expect("read log after backtest");
+    drop(fs::remove_dir_all(dir));
+    assert!(before == after, "backtest recorded a verdict after scanning zero files");
+    assert!(result.is_err(), "a scan without source files must fail closed");
 }
