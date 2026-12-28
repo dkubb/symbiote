@@ -35,7 +35,7 @@ verify:
 verus:
     cargo xtask verus
 
-# Run workspace LLVM-cov coverage report (pass e.g. `--floor` or `--report-only`)
+# Run workspace LLVM-cov coverage report (pass e.g. `--fixed`, `--property`, or `--report-only`)
 [positional-arguments]
 coverage *args:
     cargo xtask coverage "$@"
