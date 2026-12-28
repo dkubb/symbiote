@@ -696,17 +696,16 @@ mod session_status {
 
 mod domain_from_str_and_traits {
     use proptest::prelude::*;
-    #[cfg(feature = "serde")]
     use symbiote_event_log::EventId;
 
-    use crate::domain::{
-        ArtifactDigest, CapabilityId, ConsumedGuidanceCount, DigestAlgorithm, JobId,
-        LateNotificationCount, PendingSteeringGuidance, RetryEvidenceCount, RetrySafetyEvidence,
-        RetryWitnessId, RevisionId, ScopeInstanceId, SessionId, SessionLateNotificationCount,
-        SessionRunSalt,
-    };
     #[cfg(feature = "serde")]
-    use crate::domain::{EpochMillis, JobLifecycle, JobPhase};
+    use crate::domain::EpochMillis;
+    use crate::domain::{
+        ArtifactDigest, CapabilityId, ConsumedGuidanceCount, DigestAlgorithm, JobId, JobLifecycle,
+        JobPhase, LateNotificationCount, PendingSteeringGuidance, RetryEvidenceCount,
+        RetrySafetyEvidence, RetryWitnessId, RevisionId, ScopeInstanceId, SessionId,
+        SessionLateNotificationCount, SessionRunSalt,
+    };
 
     proptest! {
         #[test]
