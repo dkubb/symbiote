@@ -586,9 +586,11 @@ mod transition_outputs {
                     }
                 }
 
-                let oversized =
-                    serde_json::to_string(&vec![1u16; MAX_OUTPUT_PLACES + 1]).unwrap_or_default();
-                assert!(serde_json::from_str::<TransitionOutputs>(&oversized).is_err());
+                let oversized = serde_json::to_string(&vec![1u16; MAX_OUTPUT_PLACES + 1]);
+                assert!(oversized.is_ok());
+                if let Ok(oversized) = oversized {
+                    assert!(serde_json::from_str::<TransitionOutputs>(&oversized).is_err());
+                }
                 assert!(serde_json::from_str::<TransitionOutputs>("123").is_err());
                 assert!(serde_json::from_str::<TransitionOutputs>("[0]").is_err());
             }
@@ -630,8 +632,8 @@ mod transition_outputs {
             assert_eq!(TransitionOutputs::schema_name(), "TransitionOutputs");
             assert!(TransitionOutputs::schema_id().ends_with("::TransitionOutputs"));
             let schema = schemars::schema_for!(TransitionOutputs);
-            let serialized = serde_json::to_string(&schema).unwrap_or_default();
-            assert!(serialized.contains("\"maxItems\":64"));
+            let serialized = serde_json::to_string(&schema);
+            assert!(serialized.as_ref().is_ok_and(|raw| raw.contains("\"maxItems\":64")));
         }
     }
 }
