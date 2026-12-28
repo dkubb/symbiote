@@ -1863,6 +1863,30 @@ mod parse_diff_patch {
                     "diff --git a/s_{stem}.rs b/d_{stem}.rs\n",
                     "diff --git a/abcd b/ef\n",
                     "diff --git a/src b/dest\n",
+                    "diff --git a/x b/x\n",
+                    "diff --git a/x c/{stem} b/dest_c_{stem}\n",
+                    "diff --git a/x bx b/dest_bx_{stem}\n",
+                    "diff --git a/ b/{stem} b/out_{stem}\n",
+                    "similarity index 100%\n",
+                    "rename from  b/{stem}\n",
+                    "rename to out_{stem}\n",
+                    "diff --git a/ b/{stem} b/ b/in_{stem}\n",
+                    "rename from  b/{stem}\n",
+                    "rename to  b/in_{stem}\n",
+                    "diff --git a/src_{stem} b/ b/cp_{stem}\n",
+                    "copy from src_{stem}\n",
+                    "copy to  b/cp_{stem}\n",
+                    "diff --git a/x b/{stem} b/plus_{stem}\n",
+                    "--- a/x b/{stem}\n",
+                    "+++ b/plus_{stem}\n",
+                    "@@ -0,0 +1 @@\n",
+                    "+from_ambig\n",
+                    "diff --git a/ b/del_{stem}.rs b/ b/del_{stem}.rs\n",
+                    "deleted file mode 100644\n",
+                    "--- a/ b/del_{stem}.rs\n",
+                    "+++ /dev/null\n",
+                    "@@ -1 +0,0 @@\n",
+                    "-gone\n",
                     "diff --git a/del_{stem}.rs b/del_{stem}.rs\n",
                     "--- a/del_{stem}.rs\n",
                     "+++ /dev/null\n",
@@ -1880,6 +1904,13 @@ mod parse_diff_patch {
                 let ren_path = format!("new \u{e9}_{stem}.rs");
                 let plain_path = format!("plain_{stem}.rs");
                 let dst_path = format!("d_{stem}.rs");
+                let dest_c_path = format!("dest_c_{stem}");
+                let dest_bx_path = format!("dest_bx_{stem}");
+                let out_space_b = format!("out_{stem}");
+                let in_space_b = format!(" b/in_{stem}");
+                let cp_space_b = format!(" b/cp_{stem}");
+                let plus_ambig = format!("plus_{stem}");
+                let del_space_b = format!(" b/del_{stem}.rs");
                 let del_path = format!("del_{stem}.rs");
                 let fake_md = format!("{fake_path}.md");
                 prop_assert!(p.seen_files.contains(&file));
@@ -1890,6 +1921,14 @@ mod parse_diff_patch {
                 prop_assert!(p.seen_files.contains(&dst_path));
                 prop_assert!(p.seen_files.contains("ef"));
                 prop_assert!(p.seen_files.contains("dest"));
+                prop_assert!(p.seen_files.contains("x"));
+                prop_assert!(p.seen_files.contains(&dest_c_path));
+                prop_assert!(p.seen_files.contains(&dest_bx_path));
+                prop_assert!(p.seen_files.contains(&out_space_b));
+                prop_assert!(p.seen_files.contains(&in_space_b));
+                prop_assert!(p.seen_files.contains(&cp_space_b));
+                prop_assert!(p.seen_files.contains(&plus_ambig));
+                prop_assert!(p.seen_files.contains(&del_space_b));
                 prop_assert!(p.seen_files.contains(&del_path));
                 prop_assert!(!p.seen_files.contains(&fake_md));
                 prop_assert_eq!(
@@ -1900,6 +1939,7 @@ mod parse_diff_patch {
                         (file, "unsafe { }".to_owned()),
                         (quoted_file, "unsafe { }".to_owned()),
                         (space_file, "2".to_owned()),
+                        (plus_ambig, "from_ambig".to_owned()),
                     ]
                 );
             }
@@ -1907,13 +1947,20 @@ mod parse_diff_patch {
             for bad in [
                 "diff --git lib.rs lib.rs\n",
                 "diff --git a/only\n",
+                "diff --git a/only_long\n",
                 "diff --git a/ b/\n",
                 "diff --git a/ b/x\n",
+                "diff --git a/ b/longname\n",
+                "diff --git a/ b/ b/g\n",
                 "diff --git a/x b/\n",
+                "diff --git a/x b/f b/g\n",
+                "diff --git a/x b/f b/g\n+++ /dev/null\n",
+                "diff --git a/x b/f b/g\ndiff --git a/ok.rs b/ok.rs\n",
                 "diff --git \"a/unterminated\n",
                 "diff --git \"a/unterminated\\\n",
                 "diff --git \"a/ok\"b/nospace\n",
                 "diff --git \"x/wrong\" b/ok\n",
+                "diff --git \"a/ok\" x/wrong\n",
                 "diff --git a/bad\"quote\n",
                 "diff --git x/bad \"b/ok\"\n",
                 "diff --git a/ok \"x/wrong\"\n",

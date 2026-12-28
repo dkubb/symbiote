@@ -2709,18 +2709,26 @@ mod parse_diff_patch {
         }
     }
 
+    /// Bound to `spec/features/review.feature` (`@REVIEW-06`, `@REVIEW-10`).
     #[test]
     fn rejects_malformed_headers_quotes_hunks_and_underflows() {
         let bad_cases = [
             "diff --git lib.rs lib.rs\n",
             "diff --git a/only\n",
+            "diff --git a/only_long\n",
             "diff --git a/ b/\n",
             "diff --git a/ b/x\n",
+            "diff --git a/ b/longname\n",
+            "diff --git a/ b/ b/g\n",
             "diff --git a/x b/\n",
+            "diff --git a/x b/f b/g\n",
+            "diff --git a/x b/f b/g\n+++ /dev/null\n",
+            "diff --git a/x b/f b/g\ndiff --git a/ok.rs b/ok.rs\n",
             "diff --git \"a/unterminated\n",
             "diff --git \"a/unterminated\\\n",
             "diff --git \"a/ok\"b/nospace\n",
             "diff --git \"x/wrong\" b/ok\n",
+            "diff --git \"a/ok\" x/wrong\n",
             "diff --git a/bad\"quote\n",
             "diff --git x/bad \"b/ok\"\n",
             "diff --git a/ok \"x/wrong\"\n",
@@ -2767,11 +2775,10 @@ mod parse_diff_patch {
         }
     }
 
-    /// A rename out of a folder that is named space and `b` is read like each other rename.
+    /// Bound to `spec/features/review.feature` (`@REVIEW-10`).
     ///
-    /// Known flaw: `T-BUG-REVIEW-REFUSES-RENAME-FROM-SPACE-B`. Remove `should_panic` with the fix.
+    /// A rename out of a folder that is named space and `b` is read like each other rename.
     #[test]
-    #[should_panic(expected = "the rename out of the folder is refused")]
     fn reads_a_rename_out_of_a_folder_named_space_b() {
         let renamed = |from: &str| {
             format!(
@@ -2787,6 +2794,85 @@ mod parse_diff_patch {
             Ok(wanted),
             "the rename out of the folder is refused"
         );
+    }
+
+    /// Bound to `spec/features/review.feature` (`@REVIEW-10`).
+    #[test]
+    fn reads_space_b_folder_copies_edits_mode_changes_deletions_and_quotes() {
+        let patch = concat!(
+            "diff --git a/x b/x\n",
+            "diff --git a/x c/f b/dest_c\n",
+            "diff --git a/x bx b/dest_bx\n",
+            "diff --git a/ b/f b/g\n",
+            "copy from  b/f\n",
+            "copy to g\n",
+            "diff --git a/ b/f b/ b/g\n",
+            "similarity index 100%\n",
+            "rename from  b/f\n",
+            "rename to  b/g\n",
+            "diff --git a/g b/ b/f\n",
+            "similarity index 100%\n",
+            "rename from g\n",
+            "rename to  b/f\n",
+            "diff --git a/x b/f b/dest_ambig\n",
+            "rename from x b/f\n",
+            "rename to dest_ambig\n",
+            "diff --git a/x b/f b/target_plus\n",
+            "--- a/x b/f\n",
+            "+++ b/target_plus\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new_plus\n",
+            "diff --git a/ b/del.rs b/ b/del.rs\n",
+            "deleted file mode 100644\n",
+            "--- a/ b/del.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-gone\n",
+            "diff --git a/ b/mode b/ b/mode\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "diff --git a/ b/edit.rs b/ b/edit.rs\n",
+            "--- a/ b/edit.rs\n",
+            "+++ b/ b/edit.rs\n",
+            "@@ -0,0 +1 @@\n",
+            "+fn ok() {}\n",
+            "diff --git a/ b/f \"b/\\303\\251.rs\"\n",
+            "rename from  b/f\n",
+            "rename to \"\\303\\251.rs\"\n",
+            "diff --git \"a/\\303\\251.rs\" b/ b/from_q.rs\n",
+            "rename from \"\\303\\251.rs\"\n",
+            "rename to  b/from_q.rs\n",
+        );
+        let parsed = parse_diff_patch(patch);
+        assert!(parsed.is_ok(), "{parsed:?}");
+        if let Ok(ParsedDiffPatch { seen_files, added_lines }) = parsed {
+            let expected: BTreeSet<String> = [
+                "x".to_owned(),
+                "dest_c".to_owned(),
+                "dest_bx".to_owned(),
+                "g".to_owned(),
+                " b/g".to_owned(),
+                " b/f".to_owned(),
+                "dest_ambig".to_owned(),
+                "target_plus".to_owned(),
+                " b/del.rs".to_owned(),
+                " b/mode".to_owned(),
+                " b/edit.rs".to_owned(),
+                "\u{e9}.rs".to_owned(),
+                " b/from_q.rs".to_owned(),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(seen_files, expected);
+            assert_eq!(
+                added_lines,
+                vec![
+                    ("target_plus".to_owned(), "new_plus".to_owned()),
+                    (" b/edit.rs".to_owned(), "fn ok() {}".to_owned()),
+                ]
+            );
+        }
     }
 }
 

@@ -642,3 +642,46 @@ fn deleted_and_renamed_files_keep_separation_and_crate_attribution_while_scoping
         .collect();
     assert_eq!(cross_crates, vec!["two"]);
 }
+
+/// Bound to `spec/features/review.feature` (`@REVIEW-10`).
+#[test]
+fn review_handles_renames_edits_and_deletions_in_folder_named_space_b() {
+    let mut repo = Repo::new("space-b-folder").expect("a repository");
+    repo.git(&["config", "diff.renames", "true"]).expect("enable rename detection");
+    repo.write(" b/one.rs", "fn one() {}\n").expect("seed space-b file");
+    repo.write(" b/two.rs", "fn two() {}\n").expect("seed second space-b file");
+    repo.write(" b/keep.rs", "fn keep() {}\n").expect("seed keep space-b file");
+    repo.write(" b/remove.rs", "fn remove() {}\n").expect("seed remove space-b file");
+    repo.commit().expect("seed commit");
+    repo.git(&["tag", "-f", "base"]).expect("move base");
+
+    repo.git(&["mv", " b/one.rs", "moved_out.rs"]).expect("rename out of space-b");
+    repo.git(&["mv", " b/two.rs", " b/two_renamed.rs"]).expect("rename within space-b");
+    repo.git(&["mv", "docs/notes.md", " b/notes_moved_in.md"]).expect("rename into space-b");
+    repo.write(" b/keep.rs", UNSAFE_LINE).expect("unsafe edit in space-b");
+    fs::remove_file(repo.dir.join("repo/ b/remove.rs")).expect("delete in space-b");
+
+    let told = repo.review().expect("review involving folder named space-b must succeed");
+    assert_eq!(
+        told.changed_files,
+        vec![
+            " b/keep.rs".to_owned(),
+            " b/notes_moved_in.md".to_owned(),
+            " b/remove.rs".to_owned(),
+            " b/two_renamed.rs".to_owned(),
+            "moved_out.rs".to_owned(),
+        ]
+    );
+    let has_keep_unsafe = told.signals.iter().any(|signal| match signal.body() {
+        SignalBody::Observation(seen) => {
+            seen.summary.as_str().contains("rule=no-unsafe]")
+                && seen.summary.as_str().contains("` b/keep.rs`")
+        }
+        _ => false,
+    });
+    assert!(
+        has_keep_unsafe,
+        "no-unsafe observation summary must name ` b/keep.rs`: {:?}",
+        told.signals
+    );
+}
