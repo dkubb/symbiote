@@ -180,122 +180,7 @@ or specialized mirror, bridged to runtime code via tests and DST).
 - **CI pinning:** GitHub Actions installs pinned `cargo-nextest@0.9.152` and
     runs with `NEXTEST_PROFILE=ci`.
 
-## 5. Clean-Room Specification Rebuild Drill
-
-To audit specification completeness, a bounded clean-room rebuild drill was
-executed on `crates/symbiote-provider-contract` inside an isolated throwaway
-`/tmp` clone (deleted immediately after verification). With
-`crates/symbiote-provider-contract/src/` deleted and withheld without prior
-inspection, `src/lib.rs`, `src/prompt.rs`, and `src/envelope.rs` were rebuilt
-from `docs/architecture.md`, `docs/verification.md`, `spec/GLOSSARY.md`,
-`spec/features/adapter-cli.feature`, `spec/features/adapter-llm.feature`,
-`crates/symbiote-provider-contract/Cargo.toml`, and the crate's existing test
-suite (`crates/symbiote-provider-contract/tests/`).
-
-- **Observed test outcomes:** The initial rebuild passed 26 of 27 unit and
-    property tests in `symbiote-provider-contract` (failing only on recursive
-    schema `$ref` normalization below); after adding the `#` ->
-    `#/$defs/WorkflowNet` rewrite, 27 of 27 passed and both downstream adapters
-    (`symbiote-adapter-cli`, `symbiote-adapter-llm`) compiled cleanly. Running
-    downstream `symbiote-adapter-cli` tests passed 439 of 440 tests, exposing
-    one undocumented error-summary substring dependency.
-- **Specification and test-boundary gaps discovered:**
-    - **No dedicated Gherkin feature file:** At the time of the drill,
-        `spec/features/` contained no feature file for
-        `symbiote-provider-contract`; its observable contracts were split
-        across `spec/features/adapter-cli.feature` and
-        `spec/features/adapter-llm.feature`.
-    - **Glossary and constant omissions:** At the time of the drill,
-        `PromptText`, `ResponseSchemaProfile`, `ProviderResponseDto`,
-        `ExpansionDto`, `ParsedProviderOutput`, and `ParseError` were absent
-        from `spec/GLOSSARY.md`, and neither `MAX_PROMPT_BYTES` (`131_072`) nor
-        the canonical wire names of `ResponseSchemaProfile` were stated in
-        normative architecture or glossary docs.
-    - **White-box unit-test coupling:** At the time of the drill,
-        `crates/symbiote-provider-contract/tests/` had no black-box integration
-        suite and directly imported internal helpers (`StrictJsonValue`,
-        `strip_null_inline_workflow_guards`,
-        `validate_workflow_net_object_shapes`, `normalize_openai_strict_node`,
-        `schema_allows_null`, `json_error_category_label`) via `super::` and
-        `crate::envelope::`.
-    - **Recursive `$ref` rewriting in strict JSON Schema:** Embedding
-        `WorkflowNet` under `#/$defs/WorkflowNet` requires rewriting
-        `schemars`'s self-referential `$ref: "#"` inside
-        `TransitionBody::Composite` to `#/$defs/WorkflowNet` so OpenAI strict
-        validation resolves every `$ref` under `#/$defs/`.
-    - **Undocumented verbatim formatting and redaction contracts:** Exact
-        `render_job_prompt` header lines, fenced-block acceptance (`json` or
-        bare triple-backtick fences, rejecting other language tags and multiple
-        fences), `ParseError::redacted_summary()` allowlist grammar, and the
-        downstream `symbiote-adapter-cli` assertion expecting
-        `"invalid pattern identifier"` were only discoverable from unit tests
-        rather than external specs.
-- **Gaps closed after Wave 1:** `spec/features/provider-contract.feature`
-    (`@PC-01`–`@PC-06`) and the black-box integration suite
-    `crates/symbiote-provider-contract/tests/integration/provider_contract_scenarios.rs`
-    now specify and verify the wire, schema, `$ref` rewriting, rendering, ACL,
-    and redaction contracts, and `spec/GLOSSARY.md` now defines `PromptText`
-    (`MAX_PROMPT_BYTES` `131_072`), `ResponseSchemaProfile` (`standard`,
-    `openai-strict`), `ProviderResponseDto`, `ExpansionDto`,
-    `ParsedProviderOutput`, and `ParseError` under `runtime` scope.
-
-### Wave 2: Stateful Mid-Tier Clean-Room Drill (`crates/symbiote-plan`)
-
-To extend specification-completeness auditing from a stateless contract crate
-to a stateful mid-tier boundary (without churning Verus-verified Tier 0/1
-foundations), a two-phase blind clean-room rebuild drill was executed on
-`crates/symbiote-plan` inside an isolated throwaway `/tmp` archive exported
-without `.git` history (deleted immediately after verification). With
-`crates/symbiote-plan/src/`, `tests/unit/`, and `tests/property/` deleted, a
-fresh clean-room worker rebuilt `crates/symbiote-plan/src/` from
-`spec/features/plan.feature`, `spec/GLOSSARY.md`, `docs/architecture.md`,
-`docs/verification.md`, `crates/symbiote-plan/Cargo.toml`, and the black-box
-integration suite (`crates/symbiote-plan/tests/integration/plan_scenarios.rs`).
-
-- **Phase A (specs + black-box `plan_scenarios.rs`):** A 5-module, 3,720-line
-    `#![no_std]` / `#![forbid(unsafe_code)]` rebuild passed 11 of 12 scenarios
-    initially (failing only on topological emission-order port-limit
-    precedence on a 1-to-65 fan-out star) and 12 of 12 scenarios across both
-    default (`serde`) and `--no-default-features` once port checks followed
-    `PlanFork` -> tasks -> `PlanJoin` order.
-- **Phase B (downstream parity against `symbiote-sim` and `apps/symbiote`):**
-    Compiling downstream consumers against the Phase A build produced 59
-    compile errors in `symbiote-sim` and 38 in `apps/symbiote`, exposing
-    public API surfaces invisible to `plan.feature` and `plan_scenarios.rs`:
-    role-discriminated `TaskBindingBody` (`PlanFork`, `Task(BoundTask)`,
-    `Gate(BoundGate)`, `GatePass(BoundGatePass)`, `PlanJoin(JoinedLeaves)`),
-    data-carrying `CompileMode::GateLoop(MaxTaskTries)` (contradicting the
-    earlier unit-enum wording in `spec/GLOSSARY.md`), `TaskGraph::from_str`
-    and `TaskGraph::from_yaml`, `TaskGraph::compile_with_mode`,
-    `CompiledPlan::filter` and `binding_for_transition`,
-    `TaskAttempt::is_first_try`, unwrapped `PlanTask::with_*` builders, the
-    five compile-time-asserted tick/capacity constants (`MAX_PLAN_TASKS`,
-    `PETRI_MAX_TRANSITIONS`, `PLAN_TRANSITION_LIFECYCLE_TICKS`,
-    `PLAN_COMPLETION_TICKS`, `MAX_COMPILED_PLAN_TICKS`), and the closed
-    8-variant `CompileError` enum.
-- **Downstream runtime behavioral gaps:** After shimming those APIs (4,040
-    lines total), `apps/symbiote` passed 477 of 478 tests (the 1 failure
-    exposed map-only JSON deserialization on `TaskAttempt` rejecting
-    `"[1, 2]"`) and `symbiote-sim` plan tests passed 18 of 27 lib tests plus
-    `rt_39` gate-loop chaos while exposing three undocumented YAML and domain
-    rules: 64-hex SHA-256 `git_*_revision` acceptance alongside 40-hex SHA-1,
-    permissive UTF-8 / escaped C0/DEL/C1/`\u2028`/`\u2029` round-tripping in
-    `TaskDescription` plus spaces in `TaskBranch`, and next-line indented
-    scalars, next-line flow sequences, folded block paragraphs, and explicit
-    block-scalar indentation indicators (`|2`).
-- **Black-box test isolation and crate ownership:** `crates/symbiote-plan`
-    verifies its unit and property suites through standalone external
-    `[[test]]` binaries (`tests/unit/main.rs` and `tests/property/main.rs`)
-    against the public API alone, keeping `crate::net_size` (`NetSize`,
-    `NetSizeError`, `GateLoopNetSize`) and `PlanTopology` crate-internal.
-    `GateCommandSpec` lives in Tier 5 `apps/symbiote` (`plan_runner`),
-    reflecting its ownership in `spec/GLOSSARY.md`.
-- **Gaps closed in Wave 2:** `spec/GLOSSARY.md`, `spec/features/plan.feature`,
-    and `crates/symbiote-plan/tests/integration/plan_scenarios.rs` were
-    updated in lockstep to document and black-box-assert every Phase A and
-    Phase B contract discovered above.
-
-### Repeatable Periodic Clean-Room Rebuild Drill Recipe
+## 5. Clean-Room Specification Rebuild Recipe
 
 Run this bounded drill periodically on mid-tier (`Tier 2`–`Tier 4`) and
 outer-tier (`Tier 5`) crates when specs or downstream boundaries evolve. Never
@@ -318,10 +203,11 @@ apply rebuild drills to churn Verus-verified Tier 0/1 slow foundations.
     the black-box integration suite.
 1. **Audit white-box coupling and close gaps in lockstep:** Compare against
     private imports in `tests/unit/`, delete the throwaway `/tmp` directory
-    immediately, record every finding in Section 5 of `docs/verification.md`
-    (and emit typed signal events once the telemetry log lands), and close the
-    spec, glossary, and black-box integration test gaps while preserving
-    direct public-function RTI unit/property/mutation tests.
+    immediately, record every unresolved spec, glossary, or test-boundary gap
+    in `plan.yaml` via `dag-chart` (and emit typed signal events via the
+    telemetry log when applicable), and close the spec, glossary, and black-box
+    integration test gaps while preserving direct public-function RTI
+    unit/property/mutation tests.
 
 ## 6. Content-Addressed Artifact Integrity Threat Model
 

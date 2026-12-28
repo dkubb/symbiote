@@ -105,7 +105,7 @@ organized into tiered verification commands:
 - [docs/architecture.md](docs/architecture.md) — design principles, crate
     dependency DAG, and injectable port inventory.
 - [docs/verification.md](docs/verification.md) — Verus proof surface, TCB
-    boundaries, zero-escape policy, and clean-room rebuild drill findings.
+    boundaries, zero-escape policy, and repeatable clean-room rebuild recipe.
 - [spec/GLOSSARY.md](spec/GLOSSARY.md) — canonical domain vocabulary and
     forbidden synonyms.
 - [spec/PREFERENCES.md](spec/PREFERENCES.md) — ratified engineering preferences
