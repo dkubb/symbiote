@@ -1,3 +1,6 @@
+#[path = "../common/state_test_support.rs"]
+mod common_support;
+
 use proptest::prelude::*;
 use symbiote_context::ContextId;
 use symbiote_event_log::{EventId, Proposal, Refusal};
@@ -5,105 +8,36 @@ use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 
-use super::ExecutionState;
-use crate::domain::{CapabilityId, JobId, ROOT_SCOPE_ID, SessionId};
-use crate::protocol::{Command, KernelError};
+use symbiote_kernel::{
+    CapabilityId, Command, ExecutionState, JobId, KernelError, ROOT_SCOPE_ID, SessionId,
+};
 
-fn check_replay_round_trip(session_raw: u64, job_raw: u64, ctx_raw: u64, tag_raw: u16) {
+fn atomic_wf(cap_raw: u16) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     let p1 = PlaceId::const_new::<1>();
     let p2 = PlaceId::const_new::<2>();
     let t1 = TransitionId::const_new::<1>();
-    let cap = CapabilityId::const_new::<1>();
-    let wf = Transition::try_atomic(t1, vec![InputPort::dependency(p1, None)], vec![p2], cap)
-        .ok()
-        .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
-        .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
-    let ids = SessionId::try_from_u64(session_raw)
-        .zip(JobId::try_from_u64(job_raw))
-        .zip(ContextId::try_from_u64(ctx_raw))
-        .zip(GuardTag::try_from_u16(tag_raw));
-    let events = EventId::try_new(1, 1)
-        .ok()
-        .zip(EventId::try_new(1, 2).ok())
-        .zip(EventId::try_new(1, 3).ok())
-        .zip(EventId::try_new(1, 4).ok())
-        .zip(EventId::try_new(1, 5).ok());
-    let checked = wf.zip(ids.zip(events)).map(
-        |(wf, ((((session, job), ctx), tag), ((((e1, e2), e3), e4), e5)))| {
-            let mut state = ExecutionState::new();
-            assert!(
-                state
-                    .apply(Proposal::new(
-                        e1,
-                        Command::StartSession {
-                            session,
-                            workflow: wf,
-                            initial_context_id: ctx,
-                            entry_outcome: tag,
-                            run_salt: None,
-                        },
-                    ))
-                    .is_ok()
-            );
-            assert!(
-                state
-                    .apply(Proposal::new(
-                        e2,
-                        Command::CreateJob {
-                            scope: ROOT_SCOPE_ID,
-                            job,
-                            transition: t1,
-                            selected_indices: vec![0],
-                        },
-                    ))
-                    .is_ok()
-            );
-            assert!(
-                state
-                    .apply(Proposal::new(
-                        e3,
-                        Command::SubmitJob {
-                            job,
-                            deadline_epoch_ms: None,
-                            producer_descriptor_id: None
-                        }
-                    ))
-                    .is_ok()
-            );
-            assert_eq!(state.view().admission_count(), 1);
-            assert!(state.apply(Proposal::new(e4, Command::MarkRunning { job })).is_ok());
-            assert_eq!(state.view().admission_count(), 1);
-            assert!(
-                state
-                    .apply(Proposal::new(
-                        e5,
-                        Command::ReportSuccess {
-                            job,
-                            outcome: tag,
-                            output_context_id: ctx,
-                            proposed_expansion: None,
-                        },
-                    ))
-                    .is_ok()
-            );
-            assert_eq!(state.view().admission_count(), 0);
-            assert!(state.view().is_root_exited());
-            assert_eq!(ExecutionState::replay(state.event_log().accepted()), Ok(state));
-        },
-    );
-    assert_eq!(checked, Some(()));
+    let cap = CapabilityId::try_from_u16(cap_raw)?;
+    let tr =
+        Transition::try_atomic(t1, vec![InputPort::dependency(p1, None)], vec![p2], cap).ok()?;
+    let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+    WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
 }
 
-proptest! {
-    #[test]
-    fn replay_reproduces_identical_state_across_random_ids(
-        session_raw in 1u64..=10_000,
-        job_raw in 1u64..=10_000,
-        ctx_raw in 1u64..=10_000,
-        tag_raw in 1u16..=1024,
-    ) {
-        check_replay_round_trip(session_raw, job_raw, ctx_raw, tag_raw);
-    }
+fn leaf_for_p(
+    cap: symbiote_kernel::CapabilityId,
+) -> Option<symbiote_petri::WorkflowNet<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>> {
+    let p1 = symbiote_petri::PlaceId::const_new::<1>();
+    let p2 = symbiote_petri::PlaceId::const_new::<2>();
+    let t1 = symbiote_petri::TransitionId::const_new::<1>();
+    let tr = symbiote_petri::Transition::try_atomic(
+        t1,
+        vec![symbiote_petri::InputPort::dependency(p1, None)],
+        vec![p2],
+        cap,
+    )
+    .ok()?;
+    let net = symbiote_petri::PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+    symbiote_petri::WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
 }
 
 pub(super) mod execution_state {
@@ -185,7 +119,7 @@ pub(super) mod execution_state {
         use symbiote_context::{Context, ContextStore};
 
         use super::*;
-        use crate::domain::ScopeInstanceId;
+        use symbiote_kernel::ScopeInstanceId;
 
         proptest! {
             #[test]
@@ -429,7 +363,7 @@ pub(super) mod execution_state {
         use symbiote_context::{Context, ContextStore};
 
         use super::*;
-        use crate::domain::ScopeInstanceId;
+        use symbiote_kernel::ScopeInstanceId;
 
         proptest! {
             #[test]
@@ -712,9 +646,7 @@ pub(super) mod execution_state {
                     return Err(TestCaseError::fail("failed to build original store"));
                 };
                 let Some(checked_state) =
-                    crate::state::tests::execution_state::apply_with_contexts::build_two_branch_join_state(
-                        &orig_store, c1, c2,
-                    )
+                    common_support::build_two_branch_join_state(&orig_store, c1, c2)
                 else {
                     return Err(TestCaseError::fail("failed to build two-branch join state"));
                 };
@@ -815,10 +747,7 @@ pub(super) mod execution_state {
                 let Ok(c2) = store.intern(branch_ctx) else {
                     return Err(TestCaseError::fail("failed to intern branch context"));
                 };
-                let Some(state) =
-                    crate::state::tests::execution_state::apply_with_contexts::build_two_branch_join_state(
-                        &store, c1, c2,
-                    )
+                let Some(state) = common_support::build_two_branch_join_state(&store, c1, c2)
                 else {
                     return Err(TestCaseError::fail("failed to build two-branch join state"));
                 };
@@ -837,6 +766,558 @@ pub(super) mod execution_state {
                     prop_assert_eq!(res.ok().map(|e| e.context().len()), Some(2));
                 }
             }
+        }
+
+        use symbiote_kernel::ScopeInstanceId;
+
+        proptest! {
+        #[test]
+        fn shortcut_diamond_same_origin_fan_in_and_passthrough_mismatch_join_correctly(
+            seed_val in 1u8..=50,
+        ) {
+            let checked = (|| -> Option<()> {
+                let [p1, p2, p3, p4, p5] = [
+                    PlaceId::const_new::<1>(),
+                    PlaceId::const_new::<2>(),
+                    PlaceId::const_new::<3>(),
+                    PlaceId::const_new::<4>(),
+                    PlaceId::const_new::<5>(),
+                ];
+                let cap = CapabilityId::const_new::<1>();
+                let g1 = GuardTag::const_new::<1>();
+                let mut store = ContextStore::<u8>::new();
+                let c0 = store.intern(Context::try_new(vec![seed_val]).ok()?).ok()?;
+                let c1 = store.intern(Context::try_new(vec![seed_val, 1]).ok()?).ok()?;
+                let c2 = store.intern(Context::try_new(vec![seed_val, 1, 2]).ok()?).ok()?;
+
+                // Same-origin 2-dep composite entry hits dependency_source multi-input same-source loop.
+                let wf_same = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3, p4],
+                        vec![
+                            Transition::try_atomic(
+                                TransitionId::const_new::<1>(),
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2, p3],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_composite(
+                                TransitionId::const_new::<2>(),
+                                vec![
+                                    InputPort::dependency(p2, None),
+                                    InputPort::dependency(p3, None),
+                                ],
+                                vec![p4],
+                                atomic_wf(1)?,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p4,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut st_same = ExecutionState::new();
+                for (seq, cmd) in [
+                    (
+                        1u64,
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf_same,
+                            initial_context_id: c0,
+                            entry_outcome: g1,
+                            run_salt: None,
+                        },
+                    ),
+                    (
+                        2,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<1>(),
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                    (
+                        3,
+                        Command::SubmitJob {
+                            job: JobId::const_new::<1>(),
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
+                    (4, Command::MarkRunning { job: JobId::const_new::<1>() }),
+                    (
+                        5,
+                        Command::ReportSuccess {
+                            job: JobId::const_new::<1>(),
+                            outcome: g1,
+                            output_context_id: c1,
+                            proposed_expansion: None,
+                        },
+                    ),
+                    (
+                        6,
+                        Command::EnterComposite {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            transition: TransitionId::const_new::<2>(),
+                            selected_indices: vec![0, 0],
+                            entry_context_id: c1,
+                        },
+                    ),
+                    (
+                        7,
+                        Command::CreateJob {
+                            scope: ScopeInstanceId::const_new::<2>(),
+                            job: JobId::const_new::<2>(),
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                ] {
+                    drop(
+                        st_same
+                            .apply_with_contexts(
+                                Proposal::new(EventId::try_new(1, seq).ok()?, cmd),
+                                &store,
+                            )
+                            .ok()?,
+                    );
+                }
+                assert_eq!(
+                    st_same
+                        .derive_effective_input(JobId::const_new::<2>(), &store)
+                        .map(|e| e.context().clone()),
+                    Ok(Context::try_new(vec![seed_val, 1]).ok()?)
+                );
+
+                // Shortcut diamond (t1 -> [p2, p3], t2(p2) -> p4, t3(p4, p3) -> p5) via unchecked
+                // apply exercises duplicate stack entry + seen_stamp dedup in context_join.
+                let wf_short = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3, p4, p5],
+                        vec![
+                            Transition::try_atomic(
+                                TransitionId::const_new::<1>(),
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2, p3],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                TransitionId::const_new::<2>(),
+                                vec![InputPort::dependency(p2, None)],
+                                vec![p4],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                TransitionId::const_new::<3>(),
+                                vec![
+                                    InputPort::dependency(p4, None),
+                                    InputPort::dependency(p3, None),
+                                ],
+                                vec![p5],
+                                cap,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p5,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut st_short = ExecutionState::new();
+                for (seq, cmd) in [
+                    (
+                        1u64,
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf_short,
+                            initial_context_id: c0,
+                            entry_outcome: g1,
+                            run_salt: None,
+                        },
+                    ),
+                    (
+                        2,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<1>(),
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                    (
+                        3,
+                        Command::SubmitJob {
+                            job: JobId::const_new::<1>(),
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
+                    (4, Command::MarkRunning { job: JobId::const_new::<1>() }),
+                    (
+                        5,
+                        Command::ReportSuccess {
+                            job: JobId::const_new::<1>(),
+                            outcome: g1,
+                            output_context_id: c1,
+                            proposed_expansion: None,
+                        },
+                    ),
+                    (
+                        6,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<2>(),
+                            transition: TransitionId::const_new::<2>(),
+                            selected_indices: vec![0],
+                        },
+                    ),
+                    (
+                        7,
+                        Command::SubmitJob {
+                            job: JobId::const_new::<2>(),
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
+                    (8, Command::MarkRunning { job: JobId::const_new::<2>() }),
+                    (
+                        9,
+                        Command::ReportSuccess {
+                            job: JobId::const_new::<2>(),
+                            outcome: g1,
+                            output_context_id: c2,
+                            proposed_expansion: None,
+                        },
+                    ),
+                    (
+                        10,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: JobId::const_new::<3>(),
+                            transition: TransitionId::const_new::<3>(),
+                            selected_indices: vec![0, 0],
+                        },
+                    ),
+                ] {
+                    drop(st_short.apply(Proposal::new(EventId::try_new(2, seq).ok()?, cmd)).ok()?);
+                }
+                assert_eq!(
+                    st_short
+                        .derive_effective_input(JobId::const_new::<3>(), &store)
+                        .map(|e| e.context().clone()),
+                    Ok(Context::try_new(vec![seed_val, 1, 2]).ok()?)
+                );
+
+                // Unchecked 2-dep EnterComposite with a 2-dep fork-join child hits both
+                // passthrough-match and passthrough-mismatch branches in try_provenance_join_slices.
+                let p6 = PlaceId::const_new::<6>();
+                let c_pass_exact =
+                    store.intern(Context::try_new(vec![seed_val, 1, 2]).ok()?).ok()?;
+                let c_pass_long =
+                    store.intern(Context::try_new(vec![seed_val, 1, 2, 99]).ok()?).ok()?;
+                let child_fj = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3, p4],
+                        vec![
+                            Transition::try_atomic(
+                                TransitionId::const_new::<1>(),
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2, p3],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                TransitionId::const_new::<2>(),
+                                vec![
+                                    InputPort::dependency(p2, None),
+                                    InputPort::dependency(p3, None),
+                                ],
+                                vec![p4],
+                                cap,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p4,
+                    Vec::new(),
+                )
+                .ok()?;
+                let wf_comp = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3, p4, p5, p6],
+                        vec![
+                            Transition::try_atomic(
+                                TransitionId::const_new::<1>(),
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2, p3],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                TransitionId::const_new::<2>(),
+                                vec![InputPort::dependency(p2, None)],
+                                vec![p4],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_atomic(
+                                TransitionId::const_new::<3>(),
+                                vec![InputPort::dependency(p3, None)],
+                                vec![p5],
+                                cap,
+                            )
+                            .ok()?,
+                            Transition::try_composite(
+                                TransitionId::const_new::<4>(),
+                                vec![
+                                    InputPort::dependency(p4, None),
+                                    InputPort::dependency(p5, None),
+                                ],
+                                vec![p6],
+                                child_fj,
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p6,
+                    Vec::new(),
+                )
+                .ok()?;
+                for (entry_ctx, expected) in
+                    [(c_pass_exact, vec![seed_val, 1, 2]), (c_pass_long, vec![seed_val, 1, 2, 99])]
+                {
+                    let mut st_pass = ExecutionState::new();
+                    let mut pseq = 1u64;
+                    let mut pstep = |cmd: Command| -> Option<()> {
+                        let eid = EventId::try_new(3, pseq).ok()?;
+                        pseq += 1;
+                        drop(st_pass.apply(Proposal::new(eid, cmd)).ok()?);
+                        Some(())
+                    };
+                    pstep(Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf_comp.clone(),
+                        initial_context_id: c0,
+                        entry_outcome: g1,
+                        run_salt: None,
+                    })?;
+                    let c_branch_r = store.intern(Context::try_new(vec![seed_val, 2]).ok()?).ok()?;
+                    for (job, tr, out) in [
+                        (JobId::const_new::<1>(), TransitionId::const_new::<1>(), c0),
+                        (JobId::const_new::<2>(), TransitionId::const_new::<2>(), c1),
+                        (JobId::const_new::<3>(), TransitionId::const_new::<3>(), c_branch_r),
+                    ] {
+                        pstep(Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job,
+                            transition: tr,
+                            selected_indices: vec![0],
+                        })?;
+                        pstep(Command::SubmitJob {
+                            job,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        })?;
+                        pstep(Command::MarkRunning { job })?;
+                        pstep(Command::ReportSuccess {
+                            job,
+                            outcome: g1,
+                            output_context_id: out,
+                            proposed_expansion: None,
+                        })?;
+                    }
+                    let cs = ScopeInstanceId::const_new::<2>();
+                    pstep(Command::EnterComposite {
+                        parent_scope: ROOT_SCOPE_ID,
+                        child_scope: cs,
+                        transition: TransitionId::const_new::<4>(),
+                        selected_indices: vec![0, 0],
+                        entry_context_id: entry_ctx,
+                    })?;
+                    let j_f = JobId::const_new::<4>();
+                    let j_j = JobId::const_new::<5>();
+                    pstep(Command::CreateJob {
+                        scope: cs,
+                        job: j_f,
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    })?;
+                    pstep(Command::SubmitJob {
+                        job: j_f,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    })?;
+                    pstep(Command::MarkRunning { job: j_f })?;
+                    pstep(Command::ReportSuccess {
+                        job: j_f,
+                        outcome: g1,
+                        output_context_id: entry_ctx,
+                        proposed_expansion: None,
+                    })?;
+                    pstep(Command::CreateJob {
+                        scope: cs,
+                        job: j_j,
+                        transition: TransitionId::const_new::<2>(),
+                        selected_indices: vec![0, 0],
+                    })?;
+                    assert_eq!(
+                        st_pass
+                            .derive_effective_input(j_j, &store)
+                            .map(|e| e.context().clone()),
+                        Ok(Context::try_new(expected).ok()?)
+                    );
+                }
+
+                // Multi-producer checked join exercises cross-producer contribution dedup.
+                let c_mp_r = store.intern(Context::try_new(vec![seed_val, 2]).ok()?).ok()?;
+                let wf_mp = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3, p4, p5, p6],
+                        vec![
+                            Transition::try_atomic(TransitionId::const_new::<1>(), vec![InputPort::dependency(p1, None)], vec![p2, p3], cap).ok()?,
+                            Transition::try_atomic(TransitionId::const_new::<2>(), vec![InputPort::dependency(p2, None)], vec![p4], cap).ok()?,
+                            Transition::try_atomic(TransitionId::const_new::<3>(), vec![InputPort::dependency(p3, None)], vec![p5], cap).ok()?,
+                            Transition::try_atomic(TransitionId::const_new::<4>(), vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)], vec![p6], cap).ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p6,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut st_mp = ExecutionState::new();
+                let mut ms1 = 1u64;
+                let mut ms2 = 1u64;
+                let mp_apply =
+                    |st: &mut ExecutionState, prod: u16, sq: &mut u64, cmd: Command| -> Option<()> {
+                        let eid = EventId::try_new(prod, *sq).ok()?;
+                        *sq += 1;
+                        drop(st.apply_with_contexts(Proposal::new(eid, cmd), &store).ok()?);
+                        Some(())
+                    };
+                mp_apply(&mut st_mp, 1, &mut ms1, Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf_mp,
+                    initial_context_id: c0,
+                    entry_outcome: g1,
+                    run_salt: None,
+                })?;
+                for (prod, job, tr, out) in [
+                    (1u16, JobId::const_new::<1>(), TransitionId::const_new::<1>(), c0),
+                    (1, JobId::const_new::<2>(), TransitionId::const_new::<2>(), c1),
+                    (2, JobId::const_new::<3>(), TransitionId::const_new::<3>(), c_mp_r),
+                ] {
+                    let sq = if prod == 1 { &mut ms1 } else { &mut ms2 };
+                    for cmd in [
+                        Command::CreateJob { scope: ROOT_SCOPE_ID, job, transition: tr, selected_indices: vec![0] },
+                        Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
+                        Command::MarkRunning { job },
+                        Command::ReportSuccess { job, outcome: g1, output_context_id: out, proposed_expansion: None },
+                    ] {
+                        mp_apply(&mut st_mp, prod, sq, cmd)?;
+                    }
+                }
+                mp_apply(&mut st_mp, 1, &mut ms1, Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: JobId::const_new::<4>(),
+                    transition: TransitionId::const_new::<4>(),
+                    selected_indices: vec![0, 0],
+                })?;
+                assert_eq!(
+                    st_mp.derive_effective_input(JobId::const_new::<4>(), &store).map(|e| e.context().clone()),
+                    Ok(Context::try_new(vec![seed_val, 1, 2]).ok()?)
+                );
+
+                // Exercise both collect_dependency_slices Err (MissingContext) and ByteLimitExceeded
+                // in a single String monomorphization of join_dependency_slices.
+                let mut str_store = ContextStore::<String>::new();
+                let cs_r = str_store.intern(Context::try_new(vec![String::from("r")]).ok()?).ok()?;
+                let big_a = "a".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES / 2 + 64);
+                let big_b = "b".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES / 2 + 64);
+                let cs_a = str_store.intern(Context::try_new(vec![String::from("r"), big_a]).ok()?).ok()?;
+                let cs_b = str_store.intern(Context::try_new(vec![String::from("r"), big_b]).ok()?).ok()?;
+                let wf_str = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3, p4, p5, p6],
+                        vec![
+                            Transition::try_atomic(TransitionId::const_new::<1>(), vec![InputPort::dependency(p1, None)], vec![p2, p3], cap).ok()?,
+                            Transition::try_atomic(TransitionId::const_new::<2>(), vec![InputPort::dependency(p2, None)], vec![p4], cap).ok()?,
+                            Transition::try_atomic(TransitionId::const_new::<3>(), vec![InputPort::dependency(p3, None)], vec![p5], cap).ok()?,
+                            Transition::try_atomic(TransitionId::const_new::<4>(), vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)], vec![p6], cap).ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p6,
+                    Vec::new(),
+                )
+                .ok()?;
+                let mut st_str = ExecutionState::new();
+                let mut sseq = 1u64;
+                let mut sstep = |cmd: Command| -> Option<()> {
+                    let eid = EventId::try_new(4, sseq).ok()?;
+                    sseq += 1;
+                    drop(st_str.apply(Proposal::new(eid, cmd)).ok()?);
+                    Some(())
+                };
+                sstep(Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf_str,
+                    initial_context_id: cs_r,
+                    entry_outcome: g1,
+                    run_salt: None,
+                })?;
+                for (job, tr, out) in [
+                    (JobId::const_new::<1>(), TransitionId::const_new::<1>(), cs_r),
+                    (JobId::const_new::<2>(), TransitionId::const_new::<2>(), cs_a),
+                    (JobId::const_new::<3>(), TransitionId::const_new::<3>(), cs_b),
+                ] {
+                    sstep(Command::CreateJob { scope: ROOT_SCOPE_ID, job, transition: tr, selected_indices: vec![0] })?;
+                    sstep(Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
+                    sstep(Command::MarkRunning { job })?;
+                    sstep(Command::ReportSuccess { job, outcome: g1, output_context_id: out, proposed_expansion: None })?;
+                }
+                sstep(Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: JobId::const_new::<4>(),
+                    transition: TransitionId::const_new::<4>(),
+                    selected_indices: vec![0, 0],
+                })?;
+                assert_eq!(
+                    st_str
+                        .derive_effective_input(JobId::const_new::<1>(), &str_store)
+                        .map(|e| e.context().clone()),
+                    Ok(Context::try_new(vec![String::from("r")]).ok()?)
+                );
+                assert_eq!(
+                    st_str.derive_effective_input(JobId::const_new::<4>(), &ContextStore::<String>::new()),
+                    Err(KernelError::MissingContext(cs_a))
+                );
+                assert_eq!(
+                    st_str.derive_effective_input(JobId::const_new::<4>(), &str_store),
+                    Err(KernelError::Context(symbiote_context::ContextError::ByteLimitExceeded))
+                );
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+
+
         }
     }
 
@@ -923,424 +1404,1661 @@ pub(super) mod execution_state {
             }
         }
     }
-}
 
-mod execution_view {
-    use super::*;
-    use crate::domain::ScopeInstanceId;
-
-    mod scope_workflow {
+    mod replay {
         use super::*;
+        use symbiote_kernel::{
+            Fact, MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_RETRY_EVIDENCE_PER_JOB, RetrySafetyEvidence,
+            RetryWitnessId,
+        };
 
-        proptest! {
-            #[test]
-            fn returns_some_only_for_installed_scope_ids(
-                cap_raw in 1u16..=1024,
-                query_root in any::<bool>(),
-                other_scope_raw in 2u64..=10_000,
-            ) {
-                let p1 = PlaceId::const_new::<1>();
-                let p2 = PlaceId::const_new::<2>();
-                let t1 = TransitionId::const_new::<1>();
-                let wf = CapabilityId::try_from_u16(cap_raw)
-                    .and_then(|cap| {
-                        Transition::try_atomic(
-                            t1,
-                            vec![InputPort::dependency(p1, None)],
-                            vec![p2],
-                            cap,
-                        )
-                        .ok()
-                    })
+        fn check_replay_round_trip(session_raw: u64, job_raw: u64, ctx_raw: u64, tag_raw: u16) {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let t1 = TransitionId::const_new::<1>();
+            let cap = CapabilityId::const_new::<1>();
+            let wf =
+                Transition::try_atomic(t1, vec![InputPort::dependency(p1, None)], vec![p2], cap)
+                    .ok()
                     .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
                     .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
-                if let (Some(wf), Ok(e1), Some(other_scope)) = (
-                    wf,
-                    EventId::try_new(1, 1),
-                    ScopeInstanceId::try_from_u64(other_scope_raw),
-                ) {
+            let ids = SessionId::try_from_u64(session_raw)
+                .zip(JobId::try_from_u64(job_raw))
+                .zip(ContextId::try_from_u64(ctx_raw))
+                .zip(GuardTag::try_from_u16(tag_raw));
+            let events = EventId::try_new(1, 1)
+                .ok()
+                .zip(EventId::try_new(1, 2).ok())
+                .zip(EventId::try_new(1, 3).ok())
+                .zip(EventId::try_new(1, 4).ok())
+                .zip(EventId::try_new(1, 5).ok());
+            let checked = wf.zip(ids.zip(events)).map(
+                |(wf, ((((session, job), ctx), tag), ((((e1, e2), e3), e4), e5)))| {
                     let mut state = ExecutionState::new();
-                    let started = state.apply(Proposal::new(
-                        e1,
-                        Command::StartSession {
-                            session: SessionId::const_new::<1>(),
-                            workflow: wf.clone(),
-                            initial_context_id: ContextId::const_new::<1>(),
-                            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e1,
+                                Command::StartSession {
+                                    session,
+                                    workflow: wf,
+                                    initial_context_id: ctx,
+                                    entry_outcome: tag,
+                                    run_salt: None,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e2,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job,
+                                    transition: t1,
+                                    selected_indices: vec![0],
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e3,
+                                Command::SubmitJob {
+                                    job,
+                                    deadline_epoch_ms: None,
+                                    producer_descriptor_id: None
+                                }
+                            ))
+                            .is_ok()
+                    );
+                    assert_eq!(state.view().admission_count(), 1);
+                    assert!(state.apply(Proposal::new(e4, Command::MarkRunning { job })).is_ok());
+                    assert_eq!(state.view().admission_count(), 1);
+                    assert!(
+                        state
+                            .apply(Proposal::new(
+                                e5,
+                                Command::ReportSuccess {
+                                    job,
+                                    outcome: tag,
+                                    output_context_id: ctx,
+                                    proposed_expansion: None,
+                                },
+                            ))
+                            .is_ok()
+                    );
+                    assert_eq!(state.view().admission_count(), 0);
+                    assert!(state.view().is_root_exited());
+                    assert_eq!(ExecutionState::replay(state.event_log().accepted()), Ok(state));
+                },
+            );
+            assert_eq!(checked, Some(()));
+        }
+
+        proptest! {
+            #[test]
+            fn replay_reproduces_identical_state_across_random_ids(
+                session_raw in 1u64..=10_000,
+                job_raw in 1u64..=10_000,
+                ctx_raw in 1u64..=10_000,
+                tag_raw in 1u16..=1024,
+            ) {
+                check_replay_round_trip(session_raw, job_raw, ctx_raw, tag_raw);
+            }
+        }
+
+        proptest! {
+        #[test]
+        fn historical_replay_handles_excess_retry_evidence_and_late_notifications(
+            witness_base in 1u64..=100,
+        ) {
+            use symbiote_event_log::EventLog;
+            use symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_SESSION;
+
+            let checked = (|| -> Option<()> {
+                let wf = atomic_wf(1)?;
+                let mut st = ExecutionState::new();
+                let j1 = JobId::const_new::<1>();
+                let mut seq = 1u64;
+                let mut step = |cmd: Command| -> Option<EventId> {
+                    let eid = EventId::try_new(1, seq).ok()?;
+                    seq += 1;
+                    st.apply(Proposal::new(eid, cmd)).ok().map(|acc| acc.id())
+                };
+                let _ = step(Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf.clone(),
+                    initial_context_id: ContextId::const_new::<1>(),
+                    entry_outcome: GuardTag::const_new::<1>(),
+                    run_salt: None,
+                })?;
+                let _ = step(Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: j1,
+                    transition: TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                })?;
+                let _ = step(Command::SubmitJob {
+                    job: j1,
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                })?;
+                let in_doubt_ev = step(Command::MarkInDoubt { job: j1 })?;
+
+                // Record MAX_RETRY_EVIDENCE_PER_JOB live, then append 17th historical fact and replay.
+                let mut prev_ev = in_doubt_ev;
+                for offset in 0..(MAX_RETRY_EVIDENCE_PER_JOB as u64) {
+                    let wid = RetryWitnessId::try_from_u64(witness_base + offset)?;
+                    prev_ev = step(Command::RecordRetryEvidence {
+                        job: j1,
+                        evidence: RetrySafetyEvidence::typed_semantics(wid),
+                    })?;
+                }
+                let mut log: EventLog<Fact> = EventLog::new();
+                for acc in st.event_log().accepted() {
+                    drop(
+                        log.admit(Proposal::new(acc.id(), acc.payload().clone()), |_, _| {
+                            Ok::<_, ()>(())
+                        })
+                        .ok()?,
+                    );
+                }
+                let eid17 = EventId::try_new(1, seq).ok()?;
+                let wid17 = RetryWitnessId::try_from_u64(
+                    witness_base + (MAX_RETRY_EVIDENCE_PER_JOB as u64),
+                )?;
+                drop(
+                    log.admit(
+                        Proposal::new(
+                            eid17,
+                            Fact::RetryEvidenceRecorded {
+                                job: j1,
+                                evidence: RetrySafetyEvidence::typed_semantics(wid17),
+                                causes: vec![in_doubt_ev, prev_ev],
+                            },
+                        ),
+                        |_, _| Ok::<_, ()>(()),
+                    )
+                    .ok()?,
+                );
+                let replayed = ExecutionState::replay(log.accepted()).ok()?;
+                assert_eq!(
+                    replayed.view().retry_evidence_count(j1),
+                    Some(symbiote_kernel::RetryEvidenceCount::MAX)
+                );
+
+                // Replay historical late notifications above session cap and reject > per-job cap.
+                let mut late_st = ExecutionState::new();
+                let mut lseq = 1u64;
+                let lstep =
+                    |s: &mut ExecutionState, n: &mut u64, cmd: Command| -> Option<EventId> {
+                        let eid = EventId::try_new(2, *n).ok()?;
+                        *n += 1;
+                        s.apply(Proposal::new(eid, cmd)).ok().map(|acc| acc.id())
+                    };
+                let _ = lstep(
+                    &mut late_st,
+                    &mut lseq,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf,
+                        initial_context_id: ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    },
+                )?;
+                let mut job_causes = Vec::new();
+                let jobs_needed =
+                    (MAX_LATE_NOTIFICATIONS_PER_SESSION / MAX_LATE_NOTIFICATIONS_PER_JOB) + 1;
+                let mut cur_job = JobId::const_new::<1>();
+                let _ = lstep(
+                    &mut late_st,
+                    &mut lseq,
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: cur_job,
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                )?;
+                for idx in 0..jobs_needed {
+                    let _ = lstep(
+                        &mut late_st,
+                        &mut lseq,
+                        Command::SubmitJob {
+                            job: cur_job,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
                         },
-                    ));
-                    prop_assert!(started.is_ok());
-                    let view = state.view();
-                    if query_root {
-                        prop_assert_eq!(view.scope_workflow(ROOT_SCOPE_ID), Some(&wf));
-                        prop_assert_eq!(
-                            view.scope_output_state(ROOT_SCOPE_ID),
-                            Some(crate::domain::ScopeOutputState::Pending)
-                        );
-                    } else {
-                        prop_assert_eq!(view.scope_workflow(other_scope), None);
-                        prop_assert_eq!(view.scope_output_state(other_scope), None);
+                    )?;
+                    let _ = lstep(&mut late_st, &mut lseq, Command::MarkInDoubt { job: cur_job })?;
+                    let wid = RetryWitnessId::try_from_u64(witness_base + idx as u64)?;
+                    let ev_id = lstep(
+                        &mut late_st,
+                        &mut lseq,
+                        Command::RecordRetryEvidence {
+                            job: cur_job,
+                            evidence: RetrySafetyEvidence::typed_semantics(wid),
+                        },
+                    )?;
+                    let next_job = JobId::try_from_u64((idx as u64) + 2)?;
+                    let retried_ev = lstep(
+                        &mut late_st,
+                        &mut lseq,
+                        Command::RetryJob {
+                            superseded: cur_job,
+                            replacement: next_job,
+                            evidence_event: ev_id,
+                        },
+                    )?;
+                    job_causes.push((cur_job, retried_ev));
+                    cur_job = next_job;
+                }
+                for &(job, _) in &job_causes[..jobs_needed - 1] {
+                    for n in 0..MAX_LATE_NOTIFICATIONS_PER_JOB {
+                        let _ = lstep(
+                            &mut late_st,
+                            &mut lseq,
+                            Command::RecordLateNotification { job, detail: format!("live-{n}") },
+                        )?;
+                    }
+                }
+                let mut late_log: EventLog<Fact> = EventLog::new();
+                for acc in late_st.event_log().accepted() {
+                    drop(
+                        late_log
+                            .admit(Proposal::new(acc.id(), acc.payload().clone()), |_, _| {
+                                Ok::<_, ()>(())
+                            })
+                            .ok()?,
+                    );
+                }
+                let (extra_job, extra_cause) = job_causes[jobs_needed - 1];
+                let over_sess_eid = EventId::try_new(2, lseq).ok()?;
+                lseq += 1;
+                drop(
+                    late_log
+                        .admit(
+                            Proposal::new(
+                                over_sess_eid,
+                                Fact::LateNotificationRecorded {
+                                    job: extra_job,
+                                    detail: String::from("hist-over-session"),
+                                    causes: vec![extra_cause],
+                                },
+                            ),
+                            |_, _| Ok::<_, ()>(()),
+                        )
+                        .ok()?,
+                );
+                assert!(ExecutionState::replay(late_log.accepted()).is_ok());
+                // 65th late notification on the first job must still be rejected on replay.
+                let over_eid = EventId::try_new(2, lseq).ok()?;
+                let (first_job, first_cause) = job_causes[0];
+                drop(
+                    late_log
+                        .admit(
+                            Proposal::new(
+                                over_eid,
+                                Fact::LateNotificationRecorded {
+                                    job: first_job,
+                                    detail: String::from("over-job-cap"),
+                                    causes: vec![first_cause],
+                                },
+                            ),
+                            |_, _| Ok::<_, ()>(()),
+                        )
+                        .ok()?,
+                );
+                assert_eq!(
+                    ExecutionState::replay(late_log.accepted()),
+                    Err(KernelError::LateNotificationLimitExceeded {
+                        job: first_job,
+                        max: MAX_LATE_NOTIFICATIONS_PER_JOB,
+                    })
+                );
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+
+
+        }
+    }
+
+    mod apply {
+        use super::*;
+        use symbiote_kernel::{ReadyTransition, RevisionId};
+
+        proptest! {
+        #[test]
+        fn nested_continuation_splice_alongside_sibling_continuation_preserves_arena_isolation(
+            cap_raw in 10u16..=40,
+        ) {
+            let checked = (|| -> Option<()> {
+                let c1 = CapabilityId::try_from_u16(cap_raw)?;
+                let c2 = CapabilityId::try_from_u16(cap_raw + 1)?;
+                let c3 = CapabilityId::try_from_u16(cap_raw + 2)?;
+                let c4 = CapabilityId::try_from_u16(cap_raw + 3)?;
+                let g1 = GuardTag::const_new::<1>();
+                let ctx = ContextId::const_new::<1>();
+                let (mut st, _) = common_support::seed_sibling_continuation_state(c1, c2, ctx, g1)?;
+                let ready_in_cont =
+                    |s: &ExecutionState, rev: RevisionId| -> Option<ReadyTransition> {
+                        let view = s.view();
+                        let wf = view
+                            .scope_continuations(ROOT_SCOPE_ID)
+                            .into_iter()
+                            .find(|(r, _)| *r == rev)?
+                            .1;
+                        view.ready_atomic_transitions()
+                            .into_iter()
+                            .find(|r| wf.net().transition(r.transition).is_some())
+                    };
+                let [p1, p2, p3, p4, p5, p6] = [
+                    PlaceId::const_new::<1>(),
+                    PlaceId::const_new::<2>(),
+                    PlaceId::const_new::<3>(),
+                    PlaceId::const_new::<4>(),
+                    PlaceId::const_new::<5>(),
+                    PlaceId::const_new::<6>(),
+                ];
+                let dep = |p| InputPort::dependency(p, None);
+                let sib_wf = WorkflowNet::try_new(
+                    PetriNet::try_new(
+                        vec![p1, p2, p3, p4, p5, p6],
+                        vec![
+                            Transition::try_atomic(TransitionId::const_new::<1>(), vec![dep(p1)], vec![p2, p3], c3).ok()?,
+                            Transition::try_atomic(TransitionId::const_new::<2>(), vec![dep(p2)], vec![p4], c3).ok()?,
+                            Transition::try_atomic(TransitionId::const_new::<3>(), vec![dep(p3)], vec![p4], c3).ok()?,
+                            Transition::try_atomic(TransitionId::const_new::<4>(), vec![dep(p4)], vec![p5], c3).ok()?,
+                            Transition::try_atomic(TransitionId::const_new::<5>(), vec![dep(p5)], vec![p6], c3).ok()?,
+                        ],
+                    )
+                    .ok()?,
+                    p1,
+                    p6,
+                    Vec::new(),
+                )
+                .ok()?;
+                let child = atomic_wf(c4.as_u16())?;
+                let mut seq = 100u64;
+                let run_cmd = |s: &mut ExecutionState, n: &mut u64, cmd: Command| -> Option<EventId> {
+                    let eid = EventId::try_new(2, *n).ok()?;
+                    *n += 1;
+                    s.apply(Proposal::new(eid, cmd)).ok().map(|acc| acc.id())
+                };
+                let finish = |s: &mut ExecutionState,
+                              n: &mut u64,
+                              job: JobId,
+                              ready: &ReadyTransition,
+                              exp: Option<WorkflowNet<CapabilityId, GuardTag>>|
+                 -> Option<EventId> {
+                    let _ = run_cmd(s, n, Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job,
+                        transition: ready.transition,
+                        selected_indices: ready.selected_indices.clone(),
+                    })?;
+                    let _ = run_cmd(s, n, Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
+                    let _ = run_cmd(s, n, Command::MarkRunning { job })?;
+                    run_cmd(s, n, Command::ReportSuccess { job, outcome: g1, output_context_id: ctx, proposed_expansion: exp })
+                };
+                let r3 = ready_in_cont(&st, RevisionId::const_new::<3>())?;
+                let res3 = finish(&mut st, &mut seq, JobId::const_new::<20>(), &r3, Some(sib_wf))?;
+                let _ = run_cmd(&mut st, &mut seq, Command::AdmitSplice {
+                    scope: ROOT_SCOPE_ID,
+                    source_result_event: res3,
+                    new_revision: RevisionId::const_new::<4>(),
+                })?;
+                for j_raw in 21u64..=23 {
+                    let ready = ready_in_cont(&st, RevisionId::const_new::<3>())?;
+                    let _ = finish(&mut st, &mut seq, JobId::try_from_u64(j_raw)?, &ready, None)?;
+                }
+                let t4_r = ready_in_cont(&st, RevisionId::const_new::<3>())?;
+                let [ja, jb] = [JobId::const_new::<24>(), JobId::const_new::<25>()];
+                for job in [ja, jb] {
+                    let _ = run_cmd(&mut st, &mut seq, Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job,
+                        transition: t4_r.transition,
+                        selected_indices: vec![0],
+                    })?;
+                    let _ = run_cmd(&mut st, &mut seq, Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None })?;
+                    let _ = run_cmd(&mut st, &mut seq, Command::MarkRunning { job })?;
+                }
+                let ra = run_cmd(&mut st, &mut seq, Command::ReportSuccess {
+                    job: ja,
+                    outcome: g1,
+                    output_context_id: ctx,
+                    proposed_expansion: Some(child.clone()),
+                })?;
+                let rb = run_cmd(&mut st, &mut seq, Command::ReportSuccess {
+                    job: jb,
+                    outcome: g1,
+                    output_context_id: ctx,
+                    proposed_expansion: Some(child.clone()),
+                })?;
+                for (ev, rev) in [(ra, RevisionId::const_new::<5>()), (rb, RevisionId::const_new::<6>())] {
+                    let _ = run_cmd(&mut st, &mut seq, Command::AdmitSplice {
+                        scope: ROOT_SCOPE_ID,
+                        source_result_event: ev,
+                        new_revision: rev,
+                    })?;
+                }
+                // Splice inside rev 6 while rev 3 exists, then splice on Active while both
+                // continuations exist, exercising both arms of ContinuationArena::other_nets.
+                let r6 = ready_in_cont(&st, RevisionId::const_new::<6>())?;
+                let res6 = finish(&mut st, &mut seq, JobId::const_new::<26>(), &r6, Some(child.clone()))?;
+                let _ = run_cmd(&mut st, &mut seq, Command::AdmitSplice {
+                    scope: ROOT_SCOPE_ID,
+                    source_result_event: res6,
+                    new_revision: RevisionId::const_new::<7>(),
+                })?;
+                let active_r = {
+                    let view = st.view();
+                    let active_wf = view.scope_workflow(ROOT_SCOPE_ID)?;
+                    view.ready_atomic_transitions()
+                        .into_iter()
+                        .find(|r| active_wf.net().transition(r.transition).is_some())?
+                };
+                let res_act = finish(&mut st, &mut seq, JobId::const_new::<27>(), &active_r, Some(child))?;
+                let _ = run_cmd(&mut st, &mut seq, Command::AdmitSplice {
+                    scope: ROOT_SCOPE_ID,
+                    source_result_event: res_act,
+                    new_revision: RevisionId::const_new::<8>(),
+                })?;
+                assert_eq!(st.view().scope_continuations(ROOT_SCOPE_ID).len(), 2);
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+
+        }
+    }
+}
+
+mod view {
+    use super::*;
+
+    mod execution_view {
+        use super::*;
+        use symbiote_kernel::ScopeInstanceId;
+
+        mod scope_workflow {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_some_only_for_installed_scope_ids(
+                    cap_raw in 1u16..=1024,
+                    query_root in any::<bool>(),
+                    other_scope_raw in 2u64..=10_000,
+                ) {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let t1 = TransitionId::const_new::<1>();
+                    let wf = CapabilityId::try_from_u16(cap_raw)
+                        .and_then(|cap| {
+                            Transition::try_atomic(
+                                t1,
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                cap,
+                            )
+                            .ok()
+                        })
+                        .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                        .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    if let (Some(wf), Ok(e1), Some(other_scope)) = (
+                        wf,
+                        EventId::try_new(1, 1),
+                        ScopeInstanceId::try_from_u64(other_scope_raw),
+                    ) {
+                        let mut state = ExecutionState::new();
+                        let started = state.apply(Proposal::new(
+                            e1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf.clone(),
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                            },
+                        ));
+                        prop_assert!(started.is_ok());
+                        let view = state.view();
+                        if query_root {
+                            prop_assert_eq!(view.scope_workflow(ROOT_SCOPE_ID), Some(&wf));
+                            prop_assert_eq!(
+                                view.scope_output_state(ROOT_SCOPE_ID),
+                                Some(symbiote_kernel::ScopeOutputState::Pending)
+                            );
+                        } else {
+                            prop_assert_eq!(view.scope_workflow(other_scope), None);
+                            prop_assert_eq!(view.scope_output_state(other_scope), None);
+                        }
                     }
                 }
             }
         }
-    }
 
-    fn prop_seed_sibling_continuation(
-        first_cap_raw: u16,
-        second_cap_raw: u16,
-        ctx_b_raw: u64,
-        tag_b_raw: u16,
-    ) -> Option<(ExecutionState, EventId, CapabilityId, ContextId, GuardTag)> {
-        let first_cap = CapabilityId::try_from_u16(first_cap_raw)?;
-        let second_cap = CapabilityId::try_from_u16(second_cap_raw)?;
-        let ctx_b = ContextId::try_from_u64(ctx_b_raw)?;
-        let tag_b = GuardTag::try_from_u16(tag_b_raw)?;
-        let (state, second_res) =
-            crate::state::tests::execution_view::seed_sibling_continuation_state(
+        fn prop_seed_sibling_continuation(
+            first_cap_raw: u16,
+            second_cap_raw: u16,
+            ctx_b_raw: u64,
+            tag_b_raw: u16,
+        ) -> Option<(ExecutionState, EventId, CapabilityId, ContextId, GuardTag)> {
+            let first_cap = CapabilityId::try_from_u16(first_cap_raw)?;
+            let second_cap = CapabilityId::try_from_u16(second_cap_raw)?;
+            let ctx_b = ContextId::try_from_u64(ctx_b_raw)?;
+            let tag_b = GuardTag::try_from_u16(tag_b_raw)?;
+            let (state, second_res) = common_support::seed_sibling_continuation_state(
                 first_cap, second_cap, ctx_b, tag_b,
             )?;
-        Some((state, second_res, second_cap, ctx_b, tag_b))
-    }
+            Some((state, second_res, second_cap, ctx_b, tag_b))
+        }
 
-    mod scope_continuations {
-        use symbiote_petri::TransitionBody;
+        mod scope_continuations {
+            use symbiote_petri::TransitionBody;
 
-        use super::*;
-        use crate::domain::RevisionId;
+            use super::*;
+            use symbiote_kernel::RevisionId;
 
-        proptest! {
-            #[test]
-            fn returns_continuation_workflow_for_root_and_empty_for_unknown_scope(
-                first_cap_raw in 10u16..=500,
-                second_cap_raw in 10u16..=500,
-                other_scope_raw in 2u64..=10_000,
-            ) {
-                if let (Some((state, _, second_cap, _, _)), Some(other_scope)) = (
-                    prop_seed_sibling_continuation(first_cap_raw, second_cap_raw, 20, 1),
-                    ScopeInstanceId::try_from_u64(other_scope_raw),
+            proptest! {
+                #[test]
+                fn returns_continuation_workflow_for_root_and_empty_for_unknown_scope(
+                    first_cap_raw in 10u16..=500,
+                    second_cap_raw in 10u16..=500,
+                    other_scope_raw in 2u64..=10_000,
                 ) {
-                    let view = state.view();
-                    let conts = view.scope_continuations(ROOT_SCOPE_ID);
-                    prop_assert_eq!(conts.len(), 1);
-                    prop_assert_eq!(conts[0].0, RevisionId::const_new::<3>());
-                    let caps: Vec<CapabilityId> = conts[0]
-                        .1
-                        .net()
-                        .transitions()
-                        .iter()
-                        .filter_map(|tr| match tr.body() {
-                            TransitionBody::Atomic(cap) => Some(*cap),
-                            TransitionBody::Composite(_) => None,
-                        })
-                        .collect();
-                    prop_assert_eq!(caps, vec![second_cap]);
-                    prop_assert!(view.scope_continuations(other_scope).is_empty());
+                    if let (Some((state, _, second_cap, _, _)), Some(other_scope)) = (
+                        prop_seed_sibling_continuation(first_cap_raw, second_cap_raw, 20, 1),
+                        ScopeInstanceId::try_from_u64(other_scope_raw),
+                    ) {
+                        let view = state.view();
+                        let conts = view.scope_continuations(ROOT_SCOPE_ID);
+                        prop_assert_eq!(conts.len(), 1);
+                        prop_assert_eq!(conts[0].0, RevisionId::const_new::<3>());
+                        let caps: Vec<CapabilityId> = conts[0]
+                            .1
+                            .net()
+                            .transitions()
+                            .iter()
+                            .filter_map(|tr| match tr.body() {
+                                TransitionBody::Atomic(cap) => Some(*cap),
+                                TransitionBody::Composite(_) => None,
+                            })
+                            .collect();
+                        prop_assert_eq!(caps, vec![second_cap]);
+                        prop_assert!(view.scope_continuations(other_scope).is_empty());
+                    }
                 }
             }
         }
-    }
 
-    mod scope_continuation_marking {
-        use super::*;
-        use crate::domain::{KernelToken, RevisionId};
+        mod scope_continuation_marking {
+            use super::*;
+            use symbiote_kernel::{KernelToken, RevisionId};
 
-        proptest! {
-            #[test]
-            fn returns_exact_forwarded_token_iff_matching_scope_and_revision(
-                ctx_b_raw in 10u64..=5_000,
-                tag_b_raw in 1u16..=1024,
-                query_rev_raw in 1u64..=10,
-                query_root in any::<bool>(),
-                other_scope_raw in 2u64..=10_000,
-            ) {
-                if let (
-                    Some((state, second_res, _, ctx_b, tag_b)),
-                    Some(query_rev),
-                    Some(other_scope),
-                ) = (
-                    prop_seed_sibling_continuation(101, 102, ctx_b_raw, tag_b_raw),
-                    RevisionId::try_from_u64(query_rev_raw),
-                    ScopeInstanceId::try_from_u64(other_scope_raw),
+            proptest! {
+                #[test]
+                fn returns_exact_forwarded_token_iff_matching_scope_and_revision(
+                    ctx_b_raw in 10u64..=5_000,
+                    tag_b_raw in 1u16..=1024,
+                    query_rev_raw in 1u64..=10,
+                    query_root in any::<bool>(),
+                    other_scope_raw in 2u64..=10_000,
                 ) {
-                    let view = state.view();
-                    let scope = if query_root { ROOT_SCOPE_ID } else { other_scope };
-                    let marking = view.scope_continuation_marking(scope, query_rev);
-                    let expected_some = query_root && query_rev == RevisionId::const_new::<3>();
-                    prop_assert_eq!(marking.is_some(), expected_some);
-                    if let Some(m) = marking {
-                        let entry = view.scope_continuations(ROOT_SCOPE_ID)[0].1.entry();
+                    if let (
+                        Some((state, second_res, _, ctx_b, tag_b)),
+                        Some(query_rev),
+                        Some(other_scope),
+                    ) = (
+                        prop_seed_sibling_continuation(101, 102, ctx_b_raw, tag_b_raw),
+                        RevisionId::try_from_u64(query_rev_raw),
+                        ScopeInstanceId::try_from_u64(other_scope_raw),
+                    ) {
+                        let view = state.view();
+                        let scope = if query_root { ROOT_SCOPE_ID } else { other_scope };
+                        let marking = view.scope_continuation_marking(scope, query_rev);
+                        let expected_some = query_root && query_rev == RevisionId::const_new::<3>();
+                        prop_assert_eq!(marking.is_some(), expected_some);
+                        if let Some(m) = marking {
+                            let entry = view.scope_continuations(ROOT_SCOPE_ID)[0].1.entry();
+                            prop_assert_eq!(
+                                m.tokens_at(entry),
+                                &[KernelToken::new(second_res, ctx_b, tag_b)]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod pending_splice_admissibility {
+            use super::*;
+            use symbiote_kernel::SpliceAdmissibility;
+
+            proptest! {
+                #[test]
+                fn returns_none_for_unknown_scope_or_non_pending_event(
+                    other_scope_raw in 2u64..=10_000,
+                    non_pending_seq in 10u64..=10_000,
+                ) {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let t1 = TransitionId::const_new::<1>();
+                    let wf = Transition::try_atomic(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    if let (Some(wf), Ok(e1), Ok(e2), Ok(e3), Ok(e4), Ok(e5), Ok(other_ev), Some(other_scope)) = (
+                        wf,
+                        EventId::try_new(1, 1),
+                        EventId::try_new(1, 2),
+                        EventId::try_new(1, 3),
+                        EventId::try_new(1, 4),
+                        EventId::try_new(1, 5),
+                        EventId::try_new(1, non_pending_seq),
+                        ScopeInstanceId::try_from_u64(other_scope_raw),
+                    ) {
+                        let ctx = ContextId::const_new::<1>();
+                        let tag = GuardTag::const_new::<1>();
+                        let job = JobId::const_new::<1>();
+                        let mut state = ExecutionState::new();
+                        let started = state.apply(Proposal::new(
+                            e1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf.clone(),
+                                initial_context_id: ctx,
+                                entry_outcome: tag, run_salt: None,
+                            },
+                        ));
+                        let created = state.apply(Proposal::new(
+                            e2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ));
+                        let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None }));
+                        let running = state.apply(Proposal::new(e4, Command::MarkRunning { job }));
+                        let succeeded = state.apply(Proposal::new(
+                            e5,
+                            Command::ReportSuccess {
+                                job,
+                                outcome: tag,
+                                output_context_id: ctx,
+                                proposed_expansion: Some(wf),
+                            },
+                        ));
+                        prop_assert!(started.is_ok());
+                        prop_assert!(created.is_ok());
+                        prop_assert!(submitted.is_ok());
+                        prop_assert!(running.is_ok());
+                        prop_assert!(succeeded.is_ok());
+                        let view = state.view();
                         prop_assert_eq!(
-                            m.tokens_at(entry),
-                            &[KernelToken::new(second_res, ctx_b, tag_b)]
+                            view.pending_splice_admissibility(ROOT_SCOPE_ID, e5),
+                            Some(SpliceAdmissibility::Admissible)
+                        );
+                        prop_assert_eq!(view.pending_splice_admissibility(other_scope, e5), None);
+                        prop_assert_eq!(view.pending_splice_admissibility(ROOT_SCOPE_ID, other_ev), None);
+                    }
+                }
+            }
+        }
+
+        mod late_notifications {
+            use std::collections::BTreeSet;
+
+            use super::*;
+            use symbiote_kernel::FailureKind;
+
+            proptest! {
+                #[test]
+                fn returns_canonical_event_id_order_across_arrival_permutations(
+                    raw_late in prop::collection::vec((3u16..=500, 1u64..=10_000), 2..=6),
+                ) {
+                    // Keep distinct producers in generated arrival order so every
+                    // permutation of the late notifications is causally valid.
+                    let mut seen_producers = BTreeSet::new();
+                    let arrival_ids: Vec<EventId> = raw_late
+                        .into_iter()
+                        .filter(|&(p, _)| seen_producers.insert(p))
+                        .filter_map(|(p, s)| EventId::try_new(p, s).ok())
+                        .collect();
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let t1 = TransitionId::const_new::<1>();
+                    let wf = Transition::try_atomic(
+                        t1,
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    if let (Some(wf), Ok(e1), Ok(e2), Ok(e3), Ok(e4)) = (
+                        wf,
+                        EventId::try_new(1, 1),
+                        EventId::try_new(1, 2),
+                        EventId::try_new(1, 3),
+                        EventId::try_new(2, 1),
+                    ) {
+                        let job = JobId::const_new::<1>();
+                        let mut state = ExecutionState::new();
+                        let started = state.apply(Proposal::new(
+                            e1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                            },
+                        ));
+                        let created = state.apply(Proposal::new(
+                            e2,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: t1,
+                                selected_indices: vec![0],
+                            },
+                        ));
+                        let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None }));
+                        let failed = state.apply(Proposal::new(
+                            e4,
+                            Command::ReportFailure { job, reason: FailureKind::TimedOut },
+                        ));
+                        prop_assert!(started.is_ok());
+                        prop_assert!(created.is_ok());
+                        prop_assert!(submitted.is_ok());
+                        prop_assert!(failed.is_ok());
+                        for &late_id in &arrival_ids {
+                            let recorded = state.apply(Proposal::new(
+                                late_id,
+                                Command::RecordLateNotification {
+                                    job,
+                                    detail: "late".to_owned(),
+                                },
+                            ));
+                            prop_assert!(recorded.is_ok());
+                        }
+
+                        let mut expected = arrival_ids;
+                        expected.sort();
+                        prop_assert_eq!(state.view().late_notifications(job), expected.as_slice());
+
+                        let mut reversed = state.event_log().accepted().to_vec();
+                        let tail_start = reversed.len() - expected.len();
+                        reversed[tail_start..].reverse();
+                        let replayed = ExecutionState::replay(&reversed);
+                        prop_assert_eq!(
+                            replayed.map(|s| s.view().late_notifications(job).to_vec()),
+                            Ok(expected)
                         );
                     }
                 }
             }
         }
-    }
 
-    mod pending_splice_admissibility {
-        use super::*;
-        use crate::domain::SpliceAdmissibility;
+        mod ready_atomic_transitions {
+            use std::collections::{BTreeMap, BTreeSet};
 
-        proptest! {
-            #[test]
-            fn returns_none_for_unknown_scope_or_non_pending_event(
-                other_scope_raw in 2u64..=10_000,
-                non_pending_seq in 10u64..=10_000,
-            ) {
-                let p1 = PlaceId::const_new::<1>();
-                let p2 = PlaceId::const_new::<2>();
-                let t1 = TransitionId::const_new::<1>();
-                let wf = Transition::try_atomic(
-                    t1,
-                    vec![InputPort::dependency(p1, None)],
-                    vec![p2],
-                    CapabilityId::const_new::<1>(),
-                )
-                .ok()
-                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
-                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
-                if let (Some(wf), Ok(e1), Ok(e2), Ok(e3), Ok(e4), Ok(e5), Ok(other_ev), Some(other_scope)) = (
-                    wf,
-                    EventId::try_new(1, 1),
-                    EventId::try_new(1, 2),
-                    EventId::try_new(1, 3),
-                    EventId::try_new(1, 4),
-                    EventId::try_new(1, 5),
-                    EventId::try_new(1, non_pending_seq),
-                    ScopeInstanceId::try_from_u64(other_scope_raw),
-                ) {
-                    let ctx = ContextId::const_new::<1>();
-                    let tag = GuardTag::const_new::<1>();
-                    let job = JobId::const_new::<1>();
-                    let mut state = ExecutionState::new();
-                    let started = state.apply(Proposal::new(
-                        e1,
-                        Command::StartSession {
-                            session: SessionId::const_new::<1>(),
-                            workflow: wf.clone(),
-                            initial_context_id: ctx,
-                            entry_outcome: tag, run_salt: None,
-                        },
-                    ));
-                    let created = state.apply(Proposal::new(
-                        e2,
-                        Command::CreateJob {
-                            scope: ROOT_SCOPE_ID,
-                            job,
-                            transition: t1,
-                            selected_indices: vec![0],
-                        },
-                    ));
-                    let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None }));
-                    let running = state.apply(Proposal::new(e4, Command::MarkRunning { job }));
-                    let succeeded = state.apply(Proposal::new(
-                        e5,
-                        Command::ReportSuccess {
-                            job,
-                            outcome: tag,
-                            output_context_id: ctx,
-                            proposed_expansion: Some(wf),
-                        },
-                    ));
-                    prop_assert!(started.is_ok());
-                    prop_assert!(created.is_ok());
-                    prop_assert!(submitted.is_ok());
-                    prop_assert!(running.is_ok());
-                    prop_assert!(succeeded.is_ok());
-                    let view = state.view();
-                    prop_assert_eq!(
-                        view.pending_splice_admissibility(ROOT_SCOPE_ID, e5),
-                        Some(SpliceAdmissibility::Admissible)
-                    );
-                    prop_assert_eq!(view.pending_splice_admissibility(other_scope, e5), None);
-                    prop_assert_eq!(view.pending_splice_admissibility(ROOT_SCOPE_ID, other_ev), None);
+            use super::*;
+
+            fn brute_force_matching_indices(
+                inputs: &[InputPort<GuardTag>],
+                place_tokens: &BTreeMap<PlaceId, Vec<GuardTag>>,
+            ) -> Option<Vec<usize>> {
+                fn dfs(
+                    inputs: &[InputPort<GuardTag>],
+                    place_tokens: &BTreeMap<PlaceId, Vec<GuardTag>>,
+                    port_idx: usize,
+                    used: &mut BTreeSet<(PlaceId, usize)>,
+                    chosen: &mut Vec<usize>,
+                ) -> bool {
+                    let Some(port) = inputs.get(port_idx) else {
+                        return true;
+                    };
+                    let place = port.place();
+                    let tokens = place_tokens.get(&place).map_or(&[][..], Vec::as_slice);
+                    for (token_idx, &tag) in tokens.iter().enumerate() {
+                        if used.contains(&(place, token_idx)) {
+                            continue;
+                        }
+                        if let Some(guard) = port.guard()
+                            && tag != *guard
+                        {
+                            continue;
+                        }
+                        let _ = used.insert((place, token_idx));
+                        chosen.push(token_idx);
+                        if dfs(inputs, place_tokens, port_idx + 1, used, chosen) {
+                            return true;
+                        }
+                        let _ = chosen.pop();
+                        let _ = used.remove(&(place, token_idx));
+                    }
+                    false
+                }
+
+                let mut chosen = Vec::with_capacity(inputs.len());
+                let mut used = BTreeSet::new();
+                if dfs(inputs, place_tokens, 0, &mut used, &mut chosen) {
+                    Some(chosen)
+                } else {
+                    None
                 }
             }
-        }
-    }
 
-    mod late_notifications {
-        use std::collections::BTreeSet;
-
-        use super::*;
-        use crate::domain::FailureKind;
-
-        proptest! {
-            #[test]
-            fn returns_canonical_event_id_order_across_arrival_permutations(
-                raw_late in prop::collection::vec((3u16..=500, 1u64..=10_000), 2..=6),
-            ) {
-                // Keep distinct producers in generated arrival order so every
-                // permutation of the late notifications is causally valid.
-                let mut seen_producers = BTreeSet::new();
-                let arrival_ids: Vec<EventId> = raw_late
-                    .into_iter()
-                    .filter(|&(p, _)| seen_producers.insert(p))
-                    .filter_map(|(p, s)| EventId::try_new(p, s).ok())
-                    .collect();
-                let p1 = PlaceId::const_new::<1>();
-                let p2 = PlaceId::const_new::<2>();
-                let t1 = TransitionId::const_new::<1>();
-                let wf = Transition::try_atomic(
-                    t1,
-                    vec![InputPort::dependency(p1, None)],
-                    vec![p2],
-                    CapabilityId::const_new::<1>(),
-                )
-                .ok()
-                .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
-                .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
-                if let (Some(wf), Ok(e1), Ok(e2), Ok(e3), Ok(e4)) = (
-                    wf,
-                    EventId::try_new(1, 1),
-                    EventId::try_new(1, 2),
-                    EventId::try_new(1, 3),
-                    EventId::try_new(2, 1),
+            proptest! {
+                #[test]
+                fn matches_brute_force_lexicographically_smallest_selection(
+                    raw_tokens in prop::collection::vec((1u16..=3, 1u16..=3), 0..=8),
+                    raw_ports in prop::collection::vec((1u16..=3, prop::option::of(1u16..=3), any::<bool>()), 1..=5),
                 ) {
-                    let job = JobId::const_new::<1>();
-                    let mut state = ExecutionState::new();
-                    let started = state.apply(Proposal::new(
-                        e1,
+                    let p_entry = PlaceId::const_new::<10>();
+                    let p_exit = PlaceId::const_new::<11>();
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let p3 = PlaceId::const_new::<3>();
+                    let t_target = TransitionId::const_new::<1>();
+                    let ctx = ContextId::const_new::<1>();
+                    let cap = CapabilityId::const_new::<1>();
+
+                    let mut inputs = Vec::with_capacity(raw_ports.len());
+                    for (raw_place, raw_guard, is_dep) in raw_ports {
+                        let place = PlaceId::try_from_u16(raw_place);
+                        prop_assert!(place.is_some());
+                        if let Some(place) = place {
+                            let guard = raw_guard.and_then(GuardTag::try_from_u16);
+                            inputs.push(if is_dep {
+                                InputPort::dependency(place, guard)
+                            } else {
+                                InputPort::control(place, guard)
+                            });
+                        }
+                    }
+
+                    let mut places = vec![p_entry, p_exit, p1, p2, p3];
+                    let mut transitions = Vec::with_capacity(raw_tokens.len() + 5);
+                    let target_tr = Transition::try_atomic(t_target, inputs.clone(), vec![p_exit], cap);
+                    prop_assert!(target_tr.is_ok());
+                    if let Ok(tr) = target_tr {
+                        transitions.push(tr);
+                    }
+                    // Guard-99 structural edges keep p_entry -> {p1, p2, p3} -> p_exit connected in
+                    // WorkflowNet without ever becoming enabled by generated tokens (tags 1..=3) or
+                    // conflicting with `t_target`'s input guards.
+                    let never_guard = Some(GuardTag::const_new::<99>());
+                    if let Ok(tr) = Transition::try_atomic(
+                        TransitionId::const_new::<90>(),
+                        vec![InputPort::dependency(p_entry, never_guard)],
+                        vec![p1, p2, p3, p_exit],
+                        cap,
+                    ) {
+                        transitions.push(tr);
+                    }
+                    for (drain_idx, drain_p) in [(91u16, p1), (92, p2), (93, p3)] {
+                        let used_by_target = inputs.iter().any(|port| port.place() == drain_p);
+                        if !used_by_target
+                            && let Some(tid) = TransitionId::try_from_u16(drain_idx)
+                            && let Ok(tr) = Transition::try_atomic(
+                                tid,
+                                vec![InputPort::dependency(drain_p, never_guard)],
+                                vec![p_exit],
+                                cap,
+                            )
+                        {
+                            transitions.push(tr);
+                        }
+                    }
+
+                    let mut place_tokens: BTreeMap<PlaceId, Vec<GuardTag>> = BTreeMap::new();
+                    let mut feeder_steps: Vec<(TransitionId, GuardTag)> = Vec::with_capacity(raw_tokens.len());
+                    let token_count = raw_tokens.len();
+                    for (idx, (raw_place, raw_tag)) in raw_tokens.into_iter().enumerate() {
+                        let offset = u16::try_from(idx).ok();
+                        let target_place = PlaceId::try_from_u16(raw_place);
+                        let tag = GuardTag::try_from_u16(raw_tag);
+                        let tid = offset.and_then(|o| TransitionId::try_from_u16(100 + o));
+                        let in_place = if idx == 0 {
+                            Some(p_entry)
+                        } else {
+                            offset.and_then(|o| PlaceId::try_from_u16(20 + o))
+                        };
+                        let next_place = if idx + 1 < token_count {
+                            offset.and_then(|o| PlaceId::try_from_u16(21 + o))
+                        } else {
+                            None
+                        };
+                        if let Some(np) = next_place {
+                            places.push(np);
+                        }
+                        if let (Some(tp), Some(tag), Some(tid), Some(in_p)) =
+                            (target_place, tag, tid, in_place)
+                        {
+                            place_tokens.entry(tp).or_default().push(tag);
+                            let mut outs = vec![tp];
+                            if let Some(np) = next_place {
+                                outs.push(np);
+                            }
+                            let feed_guard = if idx == 0 {
+                                Some(GuardTag::const_new::<1>())
+                            } else {
+                                None
+                            };
+                            let tr = Transition::try_atomic(
+                                tid,
+                                vec![InputPort::dependency(in_p, feed_guard)],
+                                outs,
+                                cap,
+                            );
+                            prop_assert!(tr.is_ok());
+                            if let Ok(tr) = tr {
+                                transitions.push(tr);
+                                feeder_steps.push((tid, tag));
+                            }
+                        }
+                    }
+
+                    let wf = PetriNet::try_new(places, transitions)
+                        .ok()
+                        .and_then(|net| WorkflowNet::try_new(net, p_entry, p_exit, Vec::new()).ok());
+                    prop_assert!(wf.is_some());
+                    if let Some(wf) = wf {
+                        let mut state = ExecutionState::new();
+                        let mut seq = 1u64;
+                        let start_id = EventId::try_new(1, seq);
+                        prop_assert!(start_id.is_ok());
+                        if let Ok(eid) = start_id {
+                            let started = state.apply(Proposal::new(
+                                eid,
+                                Command::StartSession {
+                                    session: SessionId::const_new::<1>(),
+                                    workflow: wf,
+                                    initial_context_id: ctx,
+                                    entry_outcome: GuardTag::const_new::<1>(),
+                                    run_salt: None,
+                                },
+                            ));
+                            prop_assert!(started.is_ok());
+                        }
+
+                        for (step_idx, (tid, tag)) in feeder_steps.into_iter().enumerate() {
+                            let job = JobId::try_from_u64((step_idx + 1) as u64);
+                            prop_assert!(job.is_some());
+                            if let Some(job) = job {
+                                for cmd in [
+                                    Command::CreateJob {
+                                        scope: ROOT_SCOPE_ID,
+                                        job,
+                                        transition: tid,
+                                        selected_indices: vec![0],
+                                    },
+                                    Command::SubmitJob {
+                                        job,
+                                        deadline_epoch_ms: None,
+                                        producer_descriptor_id: None,
+                                    },
+                                    Command::MarkRunning { job },
+                                    Command::ReportSuccess {
+                                        job,
+                                        outcome: tag,
+                                        output_context_id: ctx,
+                                        proposed_expansion: None,
+                                    },
+                                ] {
+                                    seq += 1;
+                                    let eid = EventId::try_new(1, seq);
+                                    prop_assert!(eid.is_ok());
+                                    if let Ok(eid) = eid {
+                                        prop_assert!(state.apply(Proposal::new(eid, cmd)).is_ok());
+                                    }
+                                }
+                            }
+                        }
+
+                        let expected = brute_force_matching_indices(&inputs, &place_tokens);
+                        let ready = state.view().ready_atomic_transitions();
+                        match expected {
+                            Some(expected_indices) => {
+                                prop_assert_eq!(ready.len(), 1);
+                                prop_assert_eq!(ready[0].transition, t_target);
+                                prop_assert_eq!(&ready[0].selected_indices, &expected_indices);
+                            }
+                            None => {
+                                prop_assert!(ready.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+
+            use symbiote_petri::FireError;
+
+            proptest! {
+            #[test]
+            fn shared_place_matching_backtracks_and_rejects_invalid_selections(
+                g_raw in 1u16..=32,
+            ) {
+                let checked = (|| -> Option<()> {
+                    let g1 = GuardTag::try_from_u16(g_raw)?;
+                    let g2 = GuardTag::try_from_u16(if g_raw == 1 { 2 } else { 1 })?;
+                    let [p1, p2, p3, p4, p5, p6] = [
+                        PlaceId::const_new::<1>(),
+                        PlaceId::const_new::<2>(),
+                        PlaceId::const_new::<3>(),
+                        PlaceId::const_new::<4>(),
+                        PlaceId::const_new::<5>(),
+                        PlaceId::const_new::<6>(),
+                    ];
+                    let cap = CapabilityId::const_new::<1>();
+                    let ctx = ContextId::const_new::<1>();
+                    // 3 tokens on p2: [g1, g2, g1] against ports [None, None, Some(g2)] exercises
+                    // slice_contains_usize == true AND available > needed == false/true in greedy match.
+                    let wf = WorkflowNet::try_new(
+                        PetriNet::try_new(
+                            vec![p1, p2, p3, p4, p5, p6],
+                            vec![
+                                Transition::try_atomic(
+                                    TransitionId::const_new::<1>(),
+                                    vec![InputPort::dependency(p1, None)],
+                                    vec![p3, p4, p5],
+                                    cap,
+                                )
+                                .ok()?,
+                                Transition::try_atomic(
+                                    TransitionId::const_new::<2>(),
+                                    vec![InputPort::dependency(p3, None)],
+                                    vec![p2],
+                                    cap,
+                                )
+                                .ok()?,
+                                Transition::try_atomic(
+                                    TransitionId::const_new::<3>(),
+                                    vec![InputPort::dependency(p4, None)],
+                                    vec![p2],
+                                    cap,
+                                )
+                                .ok()?,
+                                Transition::try_atomic(
+                                    TransitionId::const_new::<5>(),
+                                    vec![InputPort::dependency(p5, None)],
+                                    vec![p2],
+                                    cap,
+                                )
+                                .ok()?,
+                                Transition::try_atomic(
+                                    TransitionId::const_new::<4>(),
+                                    vec![
+                                        InputPort::dependency(p2, None),
+                                        InputPort::control(p2, None),
+                                        InputPort::control(p2, Some(g2)),
+                                    ],
+                                    vec![p6],
+                                    cap,
+                                )
+                                .ok()?,
+                            ],
+                        )
+                        .ok()?,
+                        p1,
+                        p6,
+                        Vec::new(),
+                    )
+                    .ok()?;
+
+                    let mut st = ExecutionState::new();
+                    let mut seq = 1u64;
+                    let step = |st: &mut ExecutionState, seq: &mut u64, cmd: Command| -> Option<()> {
+                        let eid = EventId::try_new(1, *seq).ok()?;
+                        *seq += 1;
+                        drop(st.apply(Proposal::new(eid, cmd)).ok()?);
+                        Some(())
+                    };
+                    step(
+                        &mut st,
+                        &mut seq,
                         Command::StartSession {
                             session: SessionId::const_new::<1>(),
                             workflow: wf,
-                            initial_context_id: ContextId::const_new::<1>(),
-                            entry_outcome: GuardTag::const_new::<1>(), run_salt: None,
+                            initial_context_id: ctx,
+                            entry_outcome: g1,
+                            run_salt: None,
                         },
-                    ));
-                    let created = state.apply(Proposal::new(
-                        e2,
+                    )?;
+                    // Fork -> p3, p4, p5; run t2 (g1 at idx 0) and t3 (g2 at idx 1): only 2 tokens for 3 ports.
+                    for (job, tr, out) in [
+                        (JobId::const_new::<1>(), TransitionId::const_new::<1>(), g1),
+                        (JobId::const_new::<2>(), TransitionId::const_new::<2>(), g1),
+                        (JobId::const_new::<3>(), TransitionId::const_new::<3>(), g2),
+                    ] {
+                        step(
+                            &mut st,
+                            &mut seq,
+                            Command::CreateJob {
+                                scope: ROOT_SCOPE_ID,
+                                job,
+                                transition: tr,
+                                selected_indices: vec![0],
+                            },
+                        )?;
+                        step(
+                            &mut st,
+                            &mut seq,
+                            Command::SubmitJob {
+                                job,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        )?;
+                        step(&mut st, &mut seq, Command::MarkRunning { job })?;
+                        step(
+                            &mut st,
+                            &mut seq,
+                            Command::ReportSuccess {
+                                job,
+                                outcome: out,
+                                output_context_id: ctx,
+                                proposed_expansion: None,
+                            },
+                        )?;
+                    }
+                    assert!(
+                        st.view()
+                            .ready_atomic_transitions()
+                            .iter()
+                            .all(|r| r.transition != TransitionId::const_new::<4>())
+                    );
+                    // Run t5 (pushes g1 at idx 2 on p2): greedy picks [0, 2, 1] skipping g2 at idx 1!
+                    let j4 = JobId::const_new::<4>();
+                    step(
+                        &mut st,
+                        &mut seq,
                         Command::CreateJob {
                             scope: ROOT_SCOPE_ID,
-                            job,
-                            transition: t1,
+                            job: j4,
+                            transition: TransitionId::const_new::<5>(),
                             selected_indices: vec![0],
                         },
-                    ));
-                    let submitted = state.apply(Proposal::new(e3, Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None }));
-                    let failed = state.apply(Proposal::new(
-                        e4,
-                        Command::ReportFailure { job, reason: FailureKind::TimedOut },
-                    ));
-                    prop_assert!(started.is_ok());
-                    prop_assert!(created.is_ok());
-                    prop_assert!(submitted.is_ok());
-                    prop_assert!(failed.is_ok());
-                    for &late_id in &arrival_ids {
-                        let recorded = state.apply(Proposal::new(
-                            late_id,
-                            Command::RecordLateNotification {
-                                job,
-                                detail: "late".to_owned(),
-                            },
-                        ));
-                        prop_assert!(recorded.is_ok());
+                    )?;
+                    step(
+                        &mut st,
+                        &mut seq,
+                        Command::SubmitJob {
+                            job: j4,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    )?;
+                    step(&mut st, &mut seq, Command::MarkRunning { job: j4 })?;
+                    step(
+                        &mut st,
+                        &mut seq,
+                        Command::ReportSuccess {
+                            job: j4,
+                            outcome: g1,
+                            output_context_id: ctx,
+                            proposed_expansion: None,
+                        },
+                    )?;
+                    let ready = st.view().ready_atomic_transitions();
+                    assert_eq!(ready.len(), 1);
+                    assert_eq!(ready[0].selected_indices, vec![0, 2, 1]);
+
+                    // Exercise all 5 FireError variants through public CreateJob.
+                    let t4 = TransitionId::const_new::<4>();
+                    for (tr, indices, expected) in [
+                        (
+                            TransitionId::const_new::<99>(),
+                            vec![0, 1, 2],
+                            FireError::UnknownTransition(TransitionId::const_new::<99>()),
+                        ),
+                        (t4, vec![0], FireError::InputArityMismatch { expected: 3, actual: 1 }),
+                        (
+                            t4,
+                            vec![0, 2, 9],
+                            FireError::TokenIndexOutOfBounds { place: p2, index: 9, available: 3 },
+                        ),
+                        (
+                            t4,
+                            vec![0, 0, 1],
+                            FireError::DuplicateTokenSelection { place: p2, index: 0 },
+                        ),
+                        (t4, vec![0, 1, 2], FireError::GuardMismatch { place: p2, port_index: 2 }),
+                    ] {
+                        let eid = EventId::try_new(2, seq).ok()?;
+                        seq += 1;
+                        assert_eq!(
+                            st.apply(Proposal::new(
+                                eid,
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job: JobId::const_new::<9>(),
+                                    transition: tr,
+                                    selected_indices: indices,
+                                },
+                            )),
+                            Err(Refusal::DomainRejected(KernelError::Petri(expected)))
+                        );
+                    }
+                    Some(())
+                })();
+                prop_assert_eq!(checked, Some(()));
+            }
+
+
+            }
+        }
+
+        mod derive_composite_entry_input {
+            use std::collections::BTreeSet;
+
+            use symbiote_context::{Context, ContextStore};
+            use symbiote_kernel::CompositeEntryInput;
+
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn public_joins_preserve_first_seen_order_repeated_origins_empty_and_foreign_store(
+                    seed_items in prop::collection::vec(1u32..=20, 0..=4),
+                    branch_deltas in prop::collection::vec(prop::collection::vec(21u32..=200, 0..=5), 2..=5),
+                    raw_port_order in prop::collection::vec(0usize..5, 2..=6),
+                ) {
+                    let branch_count = branch_deltas.len();
+                    let port_order: Vec<usize> =
+                        raw_port_order.into_iter().map(|b| b % branch_count).collect();
+                    let tag = GuardTag::const_new::<1>();
+                    let cap = CapabilityId::const_new::<1>();
+
+                    let p_entry = PlaceId::const_new::<1>();
+                    let p_exit = PlaceId::const_new::<2>();
+                    let mut places = vec![p_entry, p_exit];
+                    let mut fork_outputs = Vec::with_capacity(branch_count);
+                    let mut join_places = Vec::with_capacity(branch_count);
+                    for b in 0..branch_count {
+                        let offset = u16::try_from(b).ok();
+                        let bp = offset.and_then(|o| PlaceId::try_from_u16(10 + o));
+                        let jp = offset.and_then(|o| PlaceId::try_from_u16(30 + o));
+                        prop_assert!(bp.is_some() && jp.is_some());
+                        if let (Some(bp), Some(jp)) = (bp, jp) {
+                            places.push(bp);
+                            places.push(jp);
+                            fork_outputs.push(bp);
+                            join_places.push(jp);
+                        }
                     }
 
-                    let mut expected = arrival_ids;
-                    expected.sort();
-                    prop_assert_eq!(state.view().late_notifications(job), expected.as_slice());
-
-                    let mut reversed = state.event_log().accepted().to_vec();
-                    let tail_start = reversed.len() - expected.len();
-                    reversed[tail_start..].reverse();
-                    let replayed = ExecutionState::replay(&reversed);
-                    prop_assert_eq!(
-                        replayed.map(|s| s.view().late_notifications(job).to_vec()),
-                        Ok(expected)
+                    let mut transitions = Vec::new();
+                    let t_fork = TransitionId::const_new::<1>();
+                    let fork_tr = Transition::try_atomic(
+                        t_fork,
+                        vec![InputPort::dependency(p_entry, None)],
+                        fork_outputs.clone(),
+                        cap,
                     );
-                }
-            }
-        }
-    }
-
-    mod find_matching_indices_oracle {
-        use std::collections::BTreeSet;
-
-        use symbiote_petri::Marking;
-
-        use super::super::super::find_matching_indices;
-        use super::*;
-        use crate::domain::KernelToken;
-
-        fn brute_force_matching_indices(
-            inputs: &[InputPort<GuardTag>],
-            marking: &Marking<KernelToken>,
-        ) -> Option<Vec<usize>> {
-            fn dfs(
-                inputs: &[InputPort<GuardTag>],
-                marking: &Marking<KernelToken>,
-                port_idx: usize,
-                used: &mut BTreeSet<(PlaceId, usize)>,
-                chosen: &mut Vec<usize>,
-            ) -> bool {
-                let Some(port) = inputs.get(port_idx) else {
-                    return true;
-                };
-                let place = port.place();
-                for (token_idx, token) in marking.tokens_at(place).iter().enumerate() {
-                    if used.contains(&(place, token_idx)) {
-                        continue;
+                    prop_assert!(fork_tr.is_ok());
+                    if let Ok(tr) = fork_tr {
+                        transitions.push(tr);
                     }
-                    if let Some(guard) = port.guard()
-                        && !token.matches_guard(guard)
-                    {
-                        continue;
-                    }
-                    let _ = used.insert((place, token_idx));
-                    chosen.push(token_idx);
-                    if dfs(inputs, marking, port_idx + 1, used, chosen) {
-                        return true;
-                    }
-                    let _ = chosen.pop();
-                    let _ = used.remove(&(place, token_idx));
-                }
-                false
-            }
 
-            let mut chosen = Vec::with_capacity(inputs.len());
-            let mut used = BTreeSet::new();
-            if dfs(inputs, marking, 0, &mut used, &mut chosen) { Some(chosen) } else { None }
-        }
-
-        proptest! {
-            #[test]
-            fn matches_brute_force_lexicographically_smallest_selection(
-                raw_tokens in prop::collection::vec((1u16..=3, 1u16..=3), 0..=8),
-                raw_ports in prop::collection::vec((1u16..=3, prop::option::of(1u16..=3), any::<bool>()), 1..=5),
-            ) {
-                let ctx = ContextId::const_new::<1>();
-                let mut marking = Marking::empty();
-                for (idx, (raw_place, raw_tag)) in raw_tokens.into_iter().enumerate() {
-                    if let (Some(place), Some(tag), Ok(eid)) = (
-                        PlaceId::try_from_u16(raw_place),
-                        GuardTag::try_from_u16(raw_tag),
-                        EventId::try_new(1, (idx + 1) as u64),
-                    ) {
-                        marking.push(place, KernelToken::new(eid, ctx, tag));
+                    let mut branch_tids = Vec::with_capacity(branch_count);
+                    for b in 0..branch_count {
+                        let count = port_order.iter().filter(|&&idx| idx == b).count().max(1);
+                        let tid = u16::try_from(b).ok().and_then(|o| TransitionId::try_from_u16(10 + o));
+                        prop_assert!(tid.is_some());
+                        if let Some(tid) = tid {
+                            let tr = Transition::try_atomic(
+                                tid,
+                                vec![InputPort::dependency(fork_outputs[b], None)],
+                                vec![join_places[b]; count],
+                                cap,
+                            );
+                            prop_assert!(tr.is_ok());
+                            if let Ok(tr) = tr {
+                                transitions.push(tr);
+                                branch_tids.push(tid);
+                            }
+                        }
                     }
-                }
 
-                let mut inputs = Vec::with_capacity(raw_ports.len());
-                for (raw_place, raw_guard, is_dep) in raw_ports {
-                    if let Some(place) = PlaceId::try_from_u16(raw_place) {
-                        let guard = raw_guard.and_then(GuardTag::try_from_u16);
-                        let port = if is_dep {
-                            InputPort::dependency(place, guard)
-                        } else {
-                            InputPort::control(place, guard)
+                    let child = Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p_entry, None)],
+                        vec![p_exit],
+                        CapabilityId::const_new::<2>(),
+                    )
+                    .ok()
+                    .and_then(|tr| PetriNet::try_new(vec![p_entry, p_exit], vec![tr]).ok())
+                    .and_then(|net| WorkflowNet::try_new(net, p_entry, p_exit, Vec::new()).ok());
+                    let comp_inputs: Vec<InputPort<GuardTag>> = port_order
+                        .iter()
+                        .map(|&b| InputPort::dependency(join_places[b], None))
+                        .collect();
+                    let t_comp = TransitionId::const_new::<99>();
+                    if let Some(child_wf) = child {
+                        let comp_tr =
+                            Transition::try_composite(t_comp, comp_inputs, vec![p_exit], child_wf);
+                        prop_assert!(comp_tr.is_ok());
+                        if let Ok(tr) = comp_tr {
+                            transitions.push(tr);
+                        }
+                    }
+                    // Guard-99 drain edges connect any branch not referenced by `port_order` to
+                    // `p_exit` so `WorkflowNet::try_new` always succeeds while never firing them.
+                    let never_guard = Some(GuardTag::const_new::<99>());
+                    for (b, &jp) in join_places.iter().enumerate() {
+                        if !port_order.contains(&b)
+                            && let Some(tid) = u16::try_from(b)
+                                .ok()
+                                .and_then(|o| TransitionId::try_from_u16(50 + o))
+                            && let Ok(tr) = Transition::try_atomic(
+                                tid,
+                                vec![InputPort::dependency(jp, never_guard)],
+                                vec![p_exit],
+                                cap,
+                            )
+                        {
+                            transitions.push(tr);
+                        }
+                    }
+
+                    let wf = PetriNet::try_new(places, transitions)
+                        .ok()
+                        .and_then(|net| WorkflowNet::try_new(net, p_entry, p_exit, Vec::new()).ok());
+                    prop_assert!(wf.is_some());
+
+                    let mut store = ContextStore::<u32>::new();
+                    let seed_ctx_id = Context::try_new(seed_items.clone())
+                        .ok()
+                        .and_then(|c| store.intern(c).ok());
+                    let mut branch_ctx_ids = Vec::with_capacity(branch_count);
+                    for delta in &branch_deltas {
+                        let mut items = seed_items.clone();
+                        items.extend_from_slice(delta);
+                        let cid = Context::try_new(items).ok().and_then(|c| store.intern(c).ok());
+                        prop_assert!(cid.is_some());
+                        if let Some(cid) = cid {
+                            branch_ctx_ids.push(cid);
+                        }
+                    }
+
+                    if let (Some(wf), Some(seed_id)) = (wf, seed_ctx_id) {
+                        let mut state = ExecutionState::new();
+                        let seq = 1u64;
+                        if let Ok(eid) = EventId::try_new(1, seq) {
+                            let started = state.apply_with_contexts(
+                                Proposal::new(
+                                    eid,
+                                    Command::StartSession {
+                                        session: SessionId::const_new::<1>(),
+                                        workflow: wf,
+                                        initial_context_id: seed_id,
+                                        entry_outcome: tag,
+                                        run_salt: None,
+                                    },
+                                ),
+                                &store,
+                            );
+                            prop_assert!(started.is_ok());
+                        }
+
+                        let run_atomic = |st: &mut ExecutionState,
+                                          producer: u16,
+                                          base_seq: u64,
+                                          job_raw: u64,
+                                          tid: TransitionId,
+                                          out_ctx: ContextId| {
+                            let Some(job) = JobId::try_from_u64(job_raw) else {
+                                return false;
+                            };
+                            for (off, cmd) in [
+                                Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    job,
+                                    transition: tid,
+                                    selected_indices: vec![0],
+                                },
+                                Command::SubmitJob {
+                                    job,
+                                    deadline_epoch_ms: None,
+                                    producer_descriptor_id: None,
+                                },
+                                Command::MarkRunning { job },
+                                Command::ReportSuccess {
+                                    job,
+                                    outcome: tag,
+                                    output_context_id: out_ctx,
+                                    proposed_expansion: None,
+                                },
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let Ok(off_u64) = u64::try_from(off) else {
+                                    return false;
+                                };
+                                let Ok(eid) = EventId::try_new(producer, base_seq + off_u64) else {
+                                    return false;
+                                };
+                                if st.apply_with_contexts(Proposal::new(eid, cmd), &store).is_err() {
+                                    return false;
+                                }
+                            }
+                            true
                         };
-                        inputs.push(port);
+
+                        prop_assert!(run_atomic(&mut state, 1, 2, 1, t_fork, seed_id));
+                        // Distinct producers `(b + 2)` share the exact same sequence numbers `10..=13`.
+                        for (b, (&tid, &cid)) in
+                            branch_tids.iter().zip(branch_ctx_ids.iter()).enumerate()
+                        {
+                            let prod = u16::try_from(b + 2);
+                            prop_assert!(prod.is_ok());
+                            if let Ok(prod) = prod {
+                                prop_assert!(run_atomic(
+                                    &mut state,
+                                    prod,
+                                    10,
+                                    (b + 2) as u64,
+                                    tid,
+                                    cid,
+                                ));
+                            }
+                        }
+
+                        let ready = state.view().ready_composite_entries();
+                        prop_assert_eq!(ready.len(), 1);
+                        prop_assert_eq!(ready[0].transition, t_comp);
+
+                        let mut expected_items = seed_items.clone();
+                        let mut seen_branches = BTreeSet::new();
+                        for &b in &port_order {
+                            if seen_branches.insert(b) {
+                                expected_items.extend_from_slice(&branch_deltas[b]);
+                            }
+                        }
+                        let expected_total = expected_items.len();
+                        let expected_ctx = Context::try_new(expected_items);
+                        prop_assert!(expected_ctx.is_ok());
+                        if let Ok(expected_ctx) = expected_ctx {
+                            let derived = state.view().derive_composite_entry_input(&ready[0], &store);
+                            prop_assert_eq!(
+                                derived.as_ref().map(|d| d.context.items().len()),
+                                Ok(expected_total)
+                            );
+                            prop_assert_eq!(
+                                derived,
+                                Ok(CompositeEntryInput { context: expected_ctx, outcome: tag })
+                            );
+                        }
+
+                        // Foreign store missing the interned contexts fails closed.
+                        let foreign_store = ContextStore::<u32>::new();
+                        let foreign_res =
+                            state.view().derive_composite_entry_input(&ready[0], &foreign_store);
+                        prop_assert_eq!(
+                            foreign_res,
+                            Err(KernelError::MissingContext(branch_ctx_ids[port_order[0]]))
+                        );
                     }
                 }
 
-                prop_assert_eq!(
-                    find_matching_indices(&inputs, &marking),
-                    brute_force_matching_indices(&inputs, &marking)
-                );
+                #[test]
+                fn mixed_valid_and_foreign_store_witnesses_in_both_orders_preserve_exact_items(
+                    seed_items in prop::collection::vec(1u32..=20, 0..=4),
+                    delta_l in prop::collection::vec(21u32..=100, 1..=4),
+                    delta_r in prop::collection::vec(101u32..=200, 1..=4),
+                    suffix_l in 500u32..=599,
+                    suffix_r in 600u32..=699,
+                ) {
+                    let tag = GuardTag::const_new::<1>();
+                    let cap = CapabilityId::const_new::<1>();
+                    let [p1, p2, p3, p4, p5, p6] = [
+                        PlaceId::const_new::<1>(),
+                        PlaceId::const_new::<2>(),
+                        PlaceId::const_new::<3>(),
+                        PlaceId::const_new::<4>(),
+                        PlaceId::const_new::<5>(),
+                        PlaceId::const_new::<6>(),
+                    ];
+                    let dep = |p| InputPort::dependency(p, None);
+                    let child = Transition::try_atomic(TransitionId::const_new::<1>(), vec![dep(p1)], vec![p2], cap)
+                        .ok()
+                        .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
+                        .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
+                    let wf = child.and_then(|child_wf| {
+                        let net = PetriNet::try_new(
+                            vec![p1, p2, p3, p4, p5, p6],
+                            vec![
+                                Transition::try_atomic(TransitionId::const_new::<1>(), vec![dep(p1)], vec![p2, p3], cap).ok()?,
+                                Transition::try_atomic(TransitionId::const_new::<2>(), vec![dep(p2)], vec![p4], cap).ok()?,
+                                Transition::try_atomic(TransitionId::const_new::<3>(), vec![dep(p3)], vec![p5], cap).ok()?,
+                                Transition::try_composite(
+                                    TransitionId::const_new::<4>(),
+                                    vec![dep(p4), dep(p5)],
+                                    vec![p6],
+                                    child_wf,
+                                )
+                                .ok()?,
+                            ],
+                        )
+                        .ok()?;
+                        WorkflowNet::try_new(net, p1, p6, Vec::new()).ok()
+                    });
+                    prop_assert!(wf.is_some());
+
+                    let mut l_a = seed_items.clone();
+                    l_a.extend_from_slice(&delta_l);
+                    let mut r_a = seed_items.clone();
+                    r_a.extend_from_slice(&delta_r);
+                    let mut l_b = l_a.clone();
+                    l_b.push(suffix_l);
+                    let mut r_b = r_a.clone();
+                    r_b.push(suffix_r);
+
+                    let stores = (|| -> Option<_> {
+                        let mut base_store = ContextStore::<u32>::new();
+                        let c_root =
+                            base_store.intern(Context::try_new(seed_items.clone()).ok()?).ok()?;
+                        let mut store_a = base_store.clone();
+                        let c_l = store_a.intern(Context::try_new(l_a).ok()?).ok()?;
+                        let c_r = store_a.intern(Context::try_new(r_a).ok()?).ok()?;
+                        let mut store_b = base_store.clone();
+                        let c_l_b = store_b.intern(Context::try_new(l_b).ok()?).ok()?;
+                        let c_r_b = store_b.intern(Context::try_new(r_b).ok()?).ok()?;
+                        (c_l == c_l_b && c_r == c_r_b)
+                            .then_some((base_store, store_a, store_b, c_root, c_l, c_r))
+                    })();
+                    prop_assert!(stores.is_some());
+                    if let (Some(wf), Some((base_store, store_a, store_b, c_root, c_l, c_r))) =
+                        (wf, stores)
+                    {
+                        let mut st = ExecutionState::new();
+                        let apply_ev = |st: &mut ExecutionState,
+                                        prod: u16,
+                                        seq: u64,
+                                        cmd: Command,
+                                        store: &ContextStore<u32>| {
+                            EventId::try_new(prod, seq)
+                                .ok()
+                                .and_then(|eid| st.apply_with_contexts(Proposal::new(eid, cmd), store).ok())
+                                .is_some()
+                        };
+                        let started = apply_ev(
+                            &mut st,
+                            1,
+                            1,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: c_root,
+                                entry_outcome: tag,
+                                run_salt: None,
+                            },
+                            &base_store,
+                        );
+                        prop_assert!(started);
+                        for (prod, base_seq, job, tr, out, store_ref) in [
+                            (1u16, 2u64, JobId::const_new::<1>(), TransitionId::const_new::<1>(), c_root, &base_store),
+                            (2, 10, JobId::const_new::<2>(), TransitionId::const_new::<2>(), c_l, &store_a),
+                            (3, 10, JobId::const_new::<3>(), TransitionId::const_new::<3>(), c_r, &store_b),
+                        ] {
+                            for (off, cmd) in [
+                                Command::CreateJob { scope: ROOT_SCOPE_ID, job, transition: tr, selected_indices: vec![0] },
+                                Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
+                                Command::MarkRunning { job },
+                                Command::ReportSuccess { job, outcome: tag, output_context_id: out, proposed_expansion: None },
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                prop_assert!(apply_ev(&mut st, prod, base_seq + off as u64, cmd, store_ref));
+                            }
+                        }
+                        let ready = st.view().ready_composite_entries();
+                        prop_assert_eq!(ready.len(), 1);
+                        let mut exp_a = seed_items.clone();
+                        exp_a.extend_from_slice(&delta_l);
+                        exp_a.extend_from_slice(&delta_r);
+                        let mut exp_b = seed_items;
+                        exp_b.extend_from_slice(&delta_l);
+                        exp_b.push(suffix_l);
+                        exp_b.extend_from_slice(&delta_r);
+                        exp_b.push(suffix_r);
+                        let ctx_a = Context::try_new(exp_a);
+                        let ctx_b = Context::try_new(exp_b);
+                        prop_assert!(ctx_a.is_ok() && ctx_b.is_ok());
+                        if let (Ok(ctx_a), Ok(ctx_b)) = (ctx_a, ctx_b) {
+                            // Valid witness first, foreign witness second (store_a).
+                            prop_assert_eq!(
+                                st.view().derive_composite_entry_input(&ready[0], &store_a),
+                                Ok(CompositeEntryInput { context: ctx_a, outcome: tag })
+                            );
+                            // Foreign witness first, valid witness second (store_b).
+                            prop_assert_eq!(
+                                st.view().derive_composite_entry_input(&ready[0], &store_b),
+                                Ok(CompositeEntryInput { context: ctx_b, outcome: tag })
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1350,7 +3068,7 @@ mod replay_depth {
     use symbiote_event_log::EventLog;
 
     use super::*;
-    use crate::protocol::{Fact, KernelError};
+    use symbiote_kernel::{Fact, KernelError};
 
     proptest! {
         #[test]
@@ -1520,7 +3238,7 @@ mod replay_depth {
             raw_digest in prop::option::of("[0-9a-f]{32}")
         ) {
             let digest = raw_digest
-                .and_then(|raw| crate::domain::ArtifactDigest::try_new(raw).ok());
+                .and_then(|raw| symbiote_kernel::ArtifactDigest::try_new(raw).ok());
             if let (Ok(e1), Ok(e2), Ok(e3)) = (
                 EventId::try_new(1, 1),
                 EventId::try_new(1, 2),
@@ -1686,17 +3404,15 @@ mod replay_depth {
 }
 
 mod full_state_machine_invariants {
-    use std::collections::BTreeMap;
-
     use symbiote_context::{Context, ContextStore, MAX_CONTEXT_ITEMS};
-    use symbiote_event_log::{CausalDepth, EventCapacity, EventId, Proposal, Refusal};
+    use symbiote_event_log::{EventCapacity, EventId, Proposal, Refusal};
     use symbiote_petri::{
-        FireError, GuardTag, InputPort, Marking, PetriNet, PlaceId, PortKind, Transition,
-        TransitionId, WorkflowNet,
+        FireError, GuardTag, InputPort, PetriNet, PlaceId, PortKind, Transition, TransitionId,
+        WorkflowNet,
     };
 
     use super::*;
-    use crate::domain::{
+    use symbiote_kernel::{
         ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, CoordinatorSteeringState,
         EpochMillis, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken,
         MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_PENDING_STEERING_GUIDANCE, MAX_RETRY_EVIDENCE_PER_JOB,
@@ -1704,21 +3420,7 @@ mod full_state_machine_invariants {
         ScopeOutputState, SessionId, SessionRunSalt, SessionStatus, SpliceAdmissibility,
         SteeringGuidance,
     };
-    use crate::protocol::{Command, Fact, KernelError, ReadyTransition};
-    use crate::state::context_join::{join_contributions, try_provenance_join_slices};
-    use crate::state::matching::{consume_enabled_inputs, find_matching_indices};
-    use crate::state::model::{SessionState, SortedEventIds, TokenLineage};
-
-    fn atomic_wf(cap_raw: u16) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-        let p1 = PlaceId::const_new::<1>();
-        let p2 = PlaceId::const_new::<2>();
-        let t1 = TransitionId::const_new::<1>();
-        let cap = CapabilityId::try_from_u16(cap_raw)?;
-        let tr = Transition::try_atomic(t1, vec![InputPort::dependency(p1, None)], vec![p2], cap)
-            .ok()?;
-        let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
-        WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
-    }
+    use symbiote_kernel::{Command, Fact, KernelError, ReadyTransition};
 
     fn apply_with_persist_mode<
         Item: Clone + Eq + core::hash::Hash + symbiote_context::ContextItemBytes,
@@ -1883,7 +3585,7 @@ mod full_state_machine_invariants {
                         .is_ok()
                 );
                 assert_eq!(
-                    state.view().retry_evidence_count(j1).map(crate::domain::RetryEvidenceCount::as_u8),
+                    state.view().retry_evidence_count(j1).map(symbiote_kernel::RetryEvidenceCount::as_u8),
                     Some(1)
                 );
                 assert_eq!(state.view().retry_evidence(j1, stale_ev_id), Some(&evidence));
@@ -1929,8 +3631,8 @@ mod full_state_machine_invariants {
                         ))
                         .is_ok()
                 );
-                assert_eq!(state.view().job(j1).map(crate::protocol::JobRecord::phase), Some(JobPhase::Retried));
-                assert_eq!(state.view().job(j2).map(crate::protocol::JobRecord::phase), Some(JobPhase::Created));
+                assert_eq!(state.view().job(j1).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::Retried));
+                assert_eq!(state.view().job(j2).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::Created));
 
                 // Late notification on Retried j1 succeeds and updates bounded counts.
                 let late_ev = next_ev()?;
@@ -1947,7 +3649,7 @@ mod full_state_machine_invariants {
                 );
                 assert_eq!(state.view().late_notifications(j1), &[late_ev]);
                 assert_eq!(
-                    state.view().late_notification_count(j1).map(crate::domain::LateNotificationCount::as_u8),
+                    state.view().late_notification_count(j1).map(symbiote_kernel::LateNotificationCount::as_u8),
                     Some(1)
                 );
                 assert_eq!(state.view().session_late_notification_count().as_u16(), 1);
@@ -1955,7 +3657,7 @@ mod full_state_machine_invariants {
                     state
                         .view()
                         .session_late_notification_count_for(session)
-                        .map(crate::domain::SessionLateNotificationCount::as_u16),
+                        .map(symbiote_kernel::SessionLateNotificationCount::as_u16),
                     Some(1)
                 );
 
@@ -2006,7 +3708,7 @@ mod full_state_machine_invariants {
                         ))
                         .is_ok()
                 );
-                assert_eq!(state.view().job(j2).map(crate::protocol::JobRecord::phase), Some(JobPhase::CancelObserved));
+                assert_eq!(state.view().job(j2).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::CancelObserved));
 
                 let failure_kinds = [
                     FailureKind::CapabilityError,
@@ -2026,7 +3728,7 @@ mod full_state_machine_invariants {
                     } else {
                         JobPhase::Failed
                     };
-                    assert_eq!(state.view().job(j2).map(crate::protocol::JobRecord::phase), Some(expected_phase));
+                    assert_eq!(state.view().job(j2).map(symbiote_kernel::JobRecord::phase), Some(expected_phase));
                 } else {
                     assert!(matches!(
                         fail_res,
@@ -2040,7 +3742,7 @@ mod full_state_machine_invariants {
                             ))
                             .is_ok()
                     );
-                    assert_eq!(state.view().job(j2).map(crate::protocol::JobRecord::phase), Some(JobPhase::Failed));
+                    assert_eq!(state.view().job(j2).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::Failed));
                 }
                 // Failure on already-terminal job fails closed.
                 assert!(matches!(
@@ -2925,79 +4627,7 @@ mod full_state_machine_invariants {
                     ));
                 }
 
-                // consume_enabled_inputs all 5 FireError variants + find_matching_indices.
-                let p1 = PlaceId::const_new::<1>();
-                let p2 = PlaceId::const_new::<2>();
-                let t1 = TransitionId::const_new::<1>();
-                let g2 = GuardTag::const_new::<2>();
-                let tr = Transition::try_atomic(
-                    t1,
-                    vec![InputPort::dependency(p1, Some(g1)), InputPort::control(p1, None)],
-                    vec![p2],
-                    CapabilityId::const_new::<1>(),
-                )
-                .ok()?;
-                let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
-                let tok_ok = KernelToken::new(e1, c1, g1);
-                let tok_bad = KernelToken::new(e2, c1, g2);
-                let mut marking = Marking::empty();
-                marking.push(p1, tok_ok);
-                marking.push(p1, tok_bad);
-                assert!(matches!(
-                    consume_enabled_inputs(&net, &marking, TransitionId::const_new::<9>(), &[0, 1]),
-                    Err(KernelError::Petri(FireError::UnknownTransition(_)))
-                ));
-                assert!(matches!(
-                    consume_enabled_inputs(&net, &marking, t1, &[0]),
-                    Err(KernelError::Petri(FireError::InputArityMismatch { .. }))
-                ));
-                assert!(matches!(
-                    consume_enabled_inputs(&net, &marking, t1, &[0, 9]),
-                    Err(KernelError::Petri(FireError::TokenIndexOutOfBounds { .. }))
-                ));
-                assert!(matches!(
-                    consume_enabled_inputs(&net, &marking, t1, &[0, 0]),
-                    Err(KernelError::Petri(FireError::DuplicateTokenSelection { .. }))
-                ));
-                let bad_idx = marking.tokens_at(p1).iter().position(|t| t == &tok_bad)?;
-                let ok_idx = marking.tokens_at(p1).iter().position(|t| t == &tok_ok)?;
-                assert!(matches!(
-                    consume_enabled_inputs(&net, &marking, t1, &[bad_idx, ok_idx]),
-                    Err(KernelError::Petri(FireError::GuardMismatch { .. }))
-                ));
-                assert!(consume_enabled_inputs(&net, &marking, t1, &[ok_idx, bad_idx]).is_ok());
-                assert!(find_matching_indices(net.transition(t1)?.inputs(), &marking).is_some());
-
-                // SortedEventIds dedup + TokenLineage PartialEq + SessionState::advance_head_if_newer.
-                let mut sorted = SortedEventIds::default();
-                sorted.insert(e2);
-                sorted.insert(e1);
-                sorted.insert(e2);
-                assert_eq!(sorted.as_slice(), &[e1, e2]);
-
-                let l1 = TokenLineage {
-                    context_id: c1,
-                    dep_origins: vec![e1],
-                    is_passthrough: false,
-                    verified_contributions: None,
-                };
-                let l_diff_ctx = TokenLineage { context_id: ContextId::const_new::<2>(), ..l1.clone() };
-                let l_diff_dep = TokenLineage { dep_origins: vec![e2], ..l1.clone() };
-                let l_diff_pass = TokenLineage { is_passthrough: true, ..l1.clone() };
-                assert_eq!(l1, l1.clone());
-                assert_ne!(l1, l_diff_ctx);
-                assert_ne!(l1, l_diff_dep);
-                assert_ne!(l1, l_diff_pass);
-
-                let d0 = CausalDepth::try_new(0).ok()?;
-                let d1 = CausalDepth::try_new(1).ok()?;
-                let mut sess = SessionState::new(s1, c1, None, e2, d1);
-                sess.advance_head_if_newer(e1, d0, ContextId::const_new::<9>());
-                assert_eq!(sess.record.head, c1);
-                sess.advance_head_if_newer(e3, d1, ContextId::const_new::<9>());
-                assert_eq!(sess.record.head, ContextId::const_new::<9>());
-
-                let _ = (MAX_CONTEXT_ITEMS, PortKind::Dependency);
+                let _ = (MAX_CONTEXT_ITEMS, PortKind::Dependency, e2, e3, s1);
                 Some(())
             })();
             prop_assert_eq!(checked, Some(()));
@@ -4218,59 +5848,7 @@ mod full_state_machine_invariants {
                     assert_eq!(derived.context.items(), &[seed_val, 10, 20, 30]);
 
                     // Provenance fallback: tampered store where c_left does NOT start with c_fork!
-                    let mut bad_store = ContextStore::<u8>::new();
-                    let _ = bad_store.intern(Context::try_new(vec![seed_val]).ok()?);
-                    let _ = bad_store.intern(Context::try_new(vec![seed_val, 10]).ok()?);
-                    let _ = bad_store.intern(Context::try_new(vec![seed_val, 99, 20]).ok()?);
-                    let _ = bad_store.intern(Context::try_new(vec![seed_val, 10, 30]).ok()?);
-                    // Build a state with tampered c_left via unchecked apply so lineage points to non-monotonic c_left.
-                    let mut lin = BTreeMap::new();
-                    let e_r = EventId::try_new(7, 1).ok()?;
-                    let e_a = EventId::try_new(7, 2).ok()?;
-                    let e_b = EventId::try_new(7, 3).ok()?;
-                    let e_pass = EventId::try_new(7, 4).ok()?;
-                    drop(lin.insert(
-                        e_r,
-                        TokenLineage {
-                            context_id: c_fork,
-                            dep_origins: Vec::new(),
-                            is_passthrough: false,
-                            verified_contributions: None,
-                        },
-                    ));
-                    drop(lin.insert(
-                        e_a,
-                        TokenLineage {
-                            context_id: c_non_mono,
-                            dep_origins: vec![e_r],
-                            is_passthrough: false,
-                            verified_contributions: None,
-                        },
-                    ));
-                    drop(lin.insert(
-                        e_b,
-                        TokenLineage {
-                            context_id: c_right,
-                            dep_origins: vec![e_r],
-                            is_passthrough: false,
-                            verified_contributions: None,
-                        },
-                    ));
-                    drop(lin.insert(
-                        e_pass,
-                        TokenLineage {
-                            context_id: c_left,
-                            dep_origins: vec![e_r],
-                            is_passthrough: true,
-                            verified_contributions: None,
-                        },
-                    ));
-                    // Non-monotonic child -> Ok(None) (triggers common_prefix_len fallback!).
-                    assert_eq!(try_provenance_join_slices(&[e_a, e_b], &lin, &store).ok()?, None);
-                    // Passthrough node with extra items -> Ok(None).
-                    assert_eq!(try_provenance_join_slices(&[e_pass, e_b], &lin, &store).ok()?, None);
-
-                    // Also trigger common_prefix_len fallback directly through ExecutionState::join_dependency_contexts!
+                    // Trigger common_prefix_len fallback via unchecked apply and derive_effective_input.
                     let mut st_fb = ExecutionState::new();
                     let mut fseq = 1u64;
                     let mut fev = || EventId::try_new(8, { let s = fseq; fseq += 1; s }).ok();
@@ -6126,77 +7704,9 @@ mod full_state_machine_invariants {
                     Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
                 ));
 
-                // 3) context_join.rs remaining edges (99:24, 101, 105, 141, 183:12, 236:24, 251:35):
-                //    - Diamond DAG e_r -> {e_a, e_b} -> e_join (hits 183:12 visited.insert false & 236:24 seen_stamp dedup)
-                //    - Valid passthrough node (hits 251:35 is_passthrough && items.len() == prefix_len)
-                //    - join_contributions with unknown root (hits 141)
-                //    - Single-dep token with missing ancestor context (hits 101) & synthetic token not in lineage (hits 99:24)
-                //    - VerifiedContributions join overflow (hits 105)!
+                // Single-dep token with missing ancestor context.
                 let mut cj_store = ContextStore::<u8>::new();
                 let cjr = cj_store.intern(Context::try_new(vec![1u8]).ok()?).ok()?;
-                let cja = cj_store.intern(Context::try_new(vec![1u8, 2u8]).ok()?).ok()?;
-                let cjb = cj_store.intern(Context::try_new(vec![1u8, 3u8]).ok()?).ok()?;
-                let cjj = cj_store.intern(Context::try_new(vec![1u8, 2u8, 3u8]).ok()?).ok()?;
-                let mut lin = BTreeMap::new();
-                let er = EventId::try_new(7, 1).ok()?;
-                let ea = EventId::try_new(7, 2).ok()?;
-                let eb = EventId::try_new(7, 3).ok()?;
-                let ej = EventId::try_new(7, 4).ok()?;
-                let ep = EventId::try_new(7, 5).ok()?;
-                drop(lin.insert(
-                    er,
-                    TokenLineage {
-                        context_id: cjr,
-                        dep_origins: Vec::new(),
-                        is_passthrough: false,
-                        verified_contributions: None,
-                    },
-                ));
-                drop(lin.insert(
-                    ea,
-                    TokenLineage {
-                        context_id: cja,
-                        dep_origins: vec![er],
-                        is_passthrough: false,
-                        verified_contributions: None,
-                    },
-                ));
-                drop(lin.insert(
-                    eb,
-                    TokenLineage {
-                        context_id: cjb,
-                        dep_origins: vec![er],
-                        is_passthrough: false,
-                        verified_contributions: None,
-                    },
-                ));
-                drop(lin.insert(
-                    ej,
-                    TokenLineage {
-                        context_id: cjj,
-                        dep_origins: vec![ea, eb],
-                        is_passthrough: false,
-                        verified_contributions: None,
-                    },
-                ));
-                drop(lin.insert(
-                    ep,
-                    TokenLineage {
-                        context_id: cjr,
-                        dep_origins: vec![er],
-                        is_passthrough: true,
-                        verified_contributions: None,
-                    },
-                ));
-                assert!(try_provenance_join_slices(&[ej], &lin, &cj_store).ok()?.is_some());
-                assert!(try_provenance_join_slices(&[ep], &lin, &cj_store).ok()?.is_some());
-                assert!(
-                    join_contributions(&[EventId::try_new(7, 99).ok()?], &lin, &cj_store)
-                        .ok()?
-                        .is_none()
-                );
-
-                // Single-dep token: missing ancestor context (101) + missing lineage entry (99:24):
                 let mut st_anc = ExecutionState::new();
                 let e_a1 = EventId::try_new(8, 1).ok()?;
                 let e_a2 = EventId::try_new(8, 2).ok()?;
@@ -6299,7 +7809,6 @@ mod full_state_machine_invariants {
                     st_anc.derive_effective_input(j2, &cj_store),
                     Err(KernelError::MissingContext(_))
                 ));
-
 
                 // VerifiedContributions join overflow (context_join.rs:105)!
                 let half_plus = (MAX_CONTEXT_ITEMS / 2) + 1;
@@ -7257,81 +8766,11 @@ mod full_state_machine_invariants {
                     Err(Refusal::DomainRejected(KernelError::MissingContext(_)))
                 ));
 
-                // (f) collect_indexed_lineage duplicate stack entry (!visited.insert(er) at context_join.rs:184):
-                //     e_dup has dep_origins = [ea, er] and ea has dep_origins = [er], so er is pushed from e_dup
-                //     BEFORE ea is popped, then ea pushes er again; the second er pops & visits er, and the
-                //     earlier-pushed er hits `!visited.insert(er)` == true!
-                let e_dup = EventId::try_new(7, 6).ok()?;
-                drop(lin.insert(
-                    e_dup,
-                    TokenLineage {
-                        context_id: cja,
-                        dep_origins: vec![ea, er],
-                        is_passthrough: false,
-                        verified_contributions: None,
-                    },
-                ));
-                assert!(try_provenance_join_slices(&[e_dup], &lin, &cj_store).ok()?.is_some());
-
-                // (g) join_dependency_slices::<String> hitting BOTH collect_dependency_slices Err (L70) AND ByteLimitExceeded (L71) in ONE monomorphization!
-                let mut str_store = ContextStore::<String>::new();
-                let big_a = "a".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES / 2 + 64);
-                let big_b = "b".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES / 2 + 64);
-                let cs_a = str_store.intern(Context::try_new(vec![big_a]).ok()?).ok()?;
-                let cs_b = str_store.intern(Context::try_new(vec![big_b]).ok()?).ok()?;
-                let tok_sa = KernelToken::new(EventId::try_new(19, 1).ok()?, cs_a, g1);
-                let tok_sb = KernelToken::new(EventId::try_new(19, 2).ok()?, cs_b, g1);
-                let tok_smiss = KernelToken::new(EventId::try_new(19, 3).ok()?, ContextId::const_new::<999>(), g1);
-                let mut empty_st = ExecutionState::new();
-                for (tok, cid) in [(tok_sa, cs_a), (tok_sb, cs_b)] {
-                    drop(empty_st.token_lineage.insert(
-                        *tok.origin(),
-                        crate::state::TokenLineage {
-                            context_id: cid,
-                            dep_origins: Vec::new(),
-                            is_passthrough: false,
-                            verified_contributions: None,
-                        },
-                    ));
-                }
-                assert!(
-                    empty_st
-                        .join_dependency_contexts(&[(PortKind::Dependency, tok_sa)], &str_store)
-                        .is_ok()
-                );
-                assert!(matches!(
-                    empty_st.join_dependency_contexts(&[(PortKind::Dependency, tok_smiss)], &str_store),
-                    Err(KernelError::MissingContext(_))
-                ));
-                assert!(matches!(
-                    empty_st.join_dependency_contexts(
-                        &[(PortKind::Dependency, tok_sa), (PortKind::Dependency, tok_sb)],
-                        &str_store,
-                    ),
-                    Err(KernelError::Context(symbiote_context::ContextError::ByteLimitExceeded))
-                ));
-
                 drop(base_start);
                 Some(())
             })();
             prop_assert_eq!(checked, Some(()));
         }
-    }
-}
 
-fn leaf_for_p(
-    cap: crate::domain::CapabilityId,
-) -> Option<symbiote_petri::WorkflowNet<crate::domain::CapabilityId, symbiote_petri::GuardTag>> {
-    let p1 = symbiote_petri::PlaceId::const_new::<1>();
-    let p2 = symbiote_petri::PlaceId::const_new::<2>();
-    let t1 = symbiote_petri::TransitionId::const_new::<1>();
-    let tr = symbiote_petri::Transition::try_atomic(
-        t1,
-        vec![symbiote_petri::InputPort::dependency(p1, None)],
-        vec![p2],
-        cap,
-    )
-    .ok()?;
-    let net = symbiote_petri::PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
-    symbiote_petri::WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+    }
 }

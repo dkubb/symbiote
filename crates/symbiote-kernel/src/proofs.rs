@@ -4222,11 +4222,3 @@ impl<T> ContinuationArena<T> {
         self.entries.iter().find_map(|(rev, _, value)| (*rev == revision).then_some(value))
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/proofs.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/proofs.rs"]
-mod proptests;

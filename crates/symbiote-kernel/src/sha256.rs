@@ -181,11 +181,3 @@ pub(crate) fn sha256_hex_bytes(bytes: &[u8]) -> [u8; 64] {
     }
     out
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/sha256.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/sha256.rs"]
-mod proptests;

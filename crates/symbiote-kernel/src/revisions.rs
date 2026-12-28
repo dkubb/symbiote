@@ -184,7 +184,3 @@ impl ScopeRevision {
         splice_causes(source, self.changed_by, session, &readers)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/revisions.rs"]
-mod tests;

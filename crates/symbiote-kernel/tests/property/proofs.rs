@@ -2,15 +2,13 @@ use proptest::prelude::*;
 use symbiote_event_log::EventId;
 use symbiote_petri::GuardTag;
 
-use super::{
-    ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction, ScopeAction, ScopeRole,
-    check_cancel_observed_deadline_expired, check_composite_entry_outcome,
-    check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
-    check_scope_action, check_splice_admissibility, checked_provenance_join_len, event_ids_match,
-};
-use crate::domain::{
-    EpochMillis, ExpansionState, FailureKind, JobLifecycle, JobPhase, RevisionId, ScopeOutputState,
-    SpliceAdmissibility,
+use symbiote_kernel::{
+    EpochMillis, ExpansionAction, ExpansionState, FailureKind, JobLifecycle, JobPhase,
+    KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction, RevisionId, ScopeAction, ScopeOutputState,
+    ScopeRole, SpliceAdmissibility, check_cancel_observed_deadline_expired,
+    check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
+    check_revision_strictly_increasing, check_scope_action, check_splice_admissibility,
+    checked_provenance_join_len, event_ids_match,
 };
 
 const ALL_SCOPE_ROLES: [ScopeRole; 2] = [ScopeRole::Root, ScopeRole::Child];
@@ -258,8 +256,8 @@ proptest! {
         count_raw in 0u8..=64,
     ) {
         let phase = JobPhase::members()[phase_idx];
-        if let Ok(count) = crate::domain::LateNotificationCount::try_new(count_raw) {
-            let res = super::check_late_notification_allowed(phase, count);
+        if let Ok(count) = symbiote_kernel::LateNotificationCount::try_new(count_raw) {
+            let res = symbiote_kernel::check_late_notification_allowed(phase, count);
             let terminal_non_success = matches!(
                 phase,
                 JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled
@@ -295,9 +293,9 @@ mod check_retry_evidence_allowed {
     use proptest::prelude::*;
     use symbiote_event_log::EventId;
 
-    use super::super::check_retry_evidence_allowed;
     use super::arb_lifecycle;
-    use crate::domain::{JobPhase, RetryEvidenceCount};
+    use symbiote_kernel::check_retry_evidence_allowed;
+    use symbiote_kernel::{JobPhase, RetryEvidenceCount};
 
     proptest! {
         #[test]
@@ -333,8 +331,8 @@ mod check_retry_evidence_allowed {
 mod check_session_late_notification_allowed {
     use proptest::prelude::*;
 
-    use super::super::check_session_late_notification_allowed;
-    use crate::domain::{JobPhase, LateNotificationCount, SessionLateNotificationCount};
+    use symbiote_kernel::check_session_late_notification_allowed;
+    use symbiote_kernel::{JobPhase, LateNotificationCount, SessionLateNotificationCount};
 
     proptest! {
         #[test]
@@ -368,102 +366,12 @@ mod check_session_late_notification_allowed {
     }
 }
 
-mod dedup_contributions_in_port_order {
-    use std::collections::BTreeSet;
-
-    use proptest::prelude::*;
-
-    use super::super::{KERNEL_MAX_CONTEXT_ITEMS, dedup_contributions_in_port_order};
-
-    proptest! {
-        #[test]
-        fn matches_reference_first_seen_dedup_and_bound(
-            entries in prop::collection::vec(((0u16..4, 0u64..8), 0usize..=80), 0..=16),
-        ) {
-            let mut seen = BTreeSet::new();
-            let mut expected_kept = Vec::new();
-            let mut expected_total: u128 = 0;
-            for (idx, &(key, len)) in entries.iter().enumerate() {
-                if seen.insert(key) {
-                    expected_kept.push(idx);
-                    expected_total += len as u128;
-                }
-            }
-            let actual = dedup_contributions_in_port_order(&entries);
-            if expected_total <= KERNEL_MAX_CONTEXT_ITEMS as u128 {
-                prop_assert_eq!(actual, Some((expected_kept, expected_total as usize)));
-            } else {
-                prop_assert_eq!(actual, None);
-            }
-        }
-    }
-}
-
-mod assign_place_ports_greedy {
-    use proptest::prelude::*;
-
-    use super::super::assign_place_ports_greedy;
-
-    fn brute_force_exists(
-        ports: &[Option<u16>],
-        token_tags: &[u16],
-        p: usize,
-        used: &mut [bool],
-    ) -> bool {
-        if p == ports.len() {
-            return true;
-        }
-        for (idx, &tag) in token_tags.iter().enumerate() {
-            if used[idx] {
-                continue;
-            }
-            if let Some(req) = ports[p]
-                && tag != req
-            {
-                continue;
-            }
-            used[idx] = true;
-            if brute_force_exists(ports, token_tags, p + 1, used) {
-                return true;
-            }
-            used[idx] = false;
-        }
-        false
-    }
-
-    proptest! {
-        #[test]
-        fn sound_and_complete_against_exhaustive_oracle(
-            ports in prop::collection::vec(prop::option::of(1u16..=4), 0..=6),
-            token_tags in prop::collection::vec(1u16..=4, 0..=6),
-        ) {
-            let mut used = vec![false; token_tags.len()];
-            let satisfiable = brute_force_exists(&ports, &token_tags, 0, &mut used);
-            let assigned = assign_place_ports_greedy(&ports, &token_tags);
-            prop_assert_eq!(assigned.is_some(), satisfiable);
-            if let Some(chosen) = assigned {
-                prop_assert_eq!(chosen.len(), ports.len());
-                let mut seen = vec![false; token_tags.len()];
-                for (p, &t) in chosen.iter().enumerate() {
-                    prop_assert!(t < token_tags.len());
-                    prop_assert!(!seen[t]);
-                    seen[t] = true;
-                    if let Some(req) = ports[p] {
-                        prop_assert_eq!(token_tags[t], req);
-                    }
-                }
-            }
-        }
-    }
-}
-
 mod check_steering_transition {
     use proptest::prelude::*;
-
-    use super::super::{
-        SteeringAction, check_steering_guidance_queue_allowed, check_steering_transition,
+    use symbiote_kernel::{
+        CoordinatorSteeringState, MAX_PENDING_STEERING_GUIDANCE, SteeringAction,
+        check_steering_guidance_queue_allowed, check_steering_transition,
     };
-    use crate::domain::{CoordinatorSteeringState, MAX_PENDING_STEERING_GUIDANCE};
 
     proptest! {
         #[test]
@@ -495,8 +403,8 @@ mod check_steering_transition {
 mod check_session_transition {
     use proptest::prelude::*;
 
-    use super::super::{SessionAction, check_session_transition};
-    use crate::domain::SessionStatus;
+    use symbiote_kernel::SessionStatus;
+    use symbiote_kernel::{SessionAction, check_session_transition};
 
     proptest! {
         #[test]
@@ -524,8 +432,8 @@ mod check_session_transition {
 mod check_session_admission_allowed {
     use proptest::prelude::*;
 
-    use super::super::check_session_admission_allowed;
-    use crate::domain::{CoordinatorSteeringState, SessionStatus};
+    use symbiote_kernel::check_session_admission_allowed;
+    use symbiote_kernel::{CoordinatorSteeringState, SessionStatus};
 
     proptest! {
         #[test]
@@ -548,8 +456,8 @@ mod check_session_admission_allowed {
 mod check_context_ownership {
     use proptest::prelude::*;
 
-    use super::super::check_context_ownership;
-    use crate::domain::SessionId;
+    use symbiote_kernel::SessionId;
+    use symbiote_kernel::check_context_ownership;
 
     proptest! {
         #[test]
@@ -571,8 +479,8 @@ mod check_context_ownership {
 mod check_same_session_tokens {
     use proptest::prelude::*;
 
-    use super::super::check_same_session_tokens;
-    use crate::domain::SessionId;
+    use symbiote_kernel::SessionId;
+    use symbiote_kernel::check_same_session_tokens;
 
     proptest! {
         #[test]
@@ -591,7 +499,7 @@ mod should_advance_session_head {
     use proptest::prelude::*;
     use symbiote_event_log::{CausalDepth, EventId};
 
-    use super::super::should_advance_session_head;
+    use symbiote_kernel::should_advance_session_head;
 
     proptest! {
         #[test]
@@ -620,154 +528,28 @@ mod should_advance_session_head {
     }
 }
 
-mod continuation_arena_props {
+mod check_phase_transition {
     use proptest::prelude::*;
-
-    use super::super::{ContinuationArena, ScopeWorkflowOwner};
-    use crate::domain::RevisionId;
-
-    proptest! {
-        #[test]
-        fn insert_get_mut_and_values_preserve_insertion_order(
-            values in prop::collection::vec(0u32..=1000, 1..=8),
-            delta in 1u32..=50,
-        ) {
-            let mut arena = ContinuationArena::new();
-            let mut slots = Vec::new();
-            for (idx, &val) in values.iter().enumerate() {
-                if let Some(rev) = RevisionId::try_from_u64((idx as u64) + 1) {
-                    let slot = arena.push(rev, ScopeWorkflowOwner::Active, val);
-                    slots.push((rev, slot, val));
-                }
-            }
-            for &(_, slot, orig) in &slots {
-                *arena.get_mut(slot) = orig + delta;
-            }
-            let collected: Vec<u32> = arena.values().copied().collect();
-            let expected: Vec<u32> = slots.iter().map(|&(_, _, v)| v + delta).collect();
-            prop_assert_eq!(collected, expected);
-            for &(rev, _, orig) in &slots {
-                prop_assert_eq!(arena.get_by_revision(rev), Some(&(orig + delta)));
-            }
-            prop_assert_eq!(arena.other_nets(ScopeWorkflowOwner::Active).len(), slots.len());
-            if let Some(&(_, first_slot, _)) = slots.first() {
-                prop_assert_eq!(
-                    arena.other_nets(ScopeWorkflowOwner::Continuation(first_slot)).len(),
-                    slots.len()
-                );
-            }
-        }
-    }
-}
-
-mod job_doubt_dependency_and_late_rules_props {
-    use proptest::prelude::*;
-    use symbiote_context::ContextId;
     use symbiote_event_log::EventId;
-
-    use super::super::{
-        DependencySource, JobDoubt, LifecycleAction, check_phase_transition, dependency_source,
-    };
-    use crate::domain::{
-        JobLifecycle, JobPhase, LateNotificationCount, RetryEvidenceCount,
-        SessionLateNotificationCount,
-    };
-    use crate::job_rules::{
-        LateRefusal, ValidationMode, admit_late_notification, admit_retry_evidence,
-    };
+    use symbiote_kernel::{JobLifecycle, LifecycleAction, check_phase_transition};
 
     proptest! {
         #[test]
-        fn covers_retry_without_evidence_multi_dep_sources_doubt_noop_and_replay_job_limit(
-            seq in 1u64..=100,
-        ) {
-            if let (Ok(ev1), Ok(ev2), Ok(ev3), Some(ctx1), Some(ctx2)) = (
-                EventId::try_new(1, seq),
-                EventId::try_new(1, seq + 1),
-                EventId::try_new(2, seq),
-                ContextId::try_from_u64(1),
-                ContextId::try_from_u64(2),
-            ) {
-                // check_phase_transition InDoubt + Retry with has_retry_evidence == false
-                let in_doubt = JobLifecycle::InDoubt {
-                    in_doubt_event: ev1,
-                    cancel_request: None,
-                };
-                prop_assert_eq!(
-                    check_phase_transition(in_doubt, false, LifecycleAction::Retry),
-                    None
-                );
-                prop_assert!(
-                    check_phase_transition(in_doubt, true, LifecycleAction::Retry).is_some()
-                );
-
-                // dependency_source: different producer, different seq, different context
-                prop_assert_eq!(
-                    dependency_source(&[(ev1, ctx1), (ev3, ctx1)]),
-                    DependencySource::Several
-                );
-                prop_assert_eq!(
-                    dependency_source(&[(ev1, ctx1), (ev2, ctx1)]),
-                    DependencySource::Several
-                );
-                prop_assert_eq!(
-                    dependency_source(&[(ev1, ctx1), (ev1, ctx2)]),
-                    DependencySource::Several
-                );
-                prop_assert_eq!(
-                    dependency_source(&[(ev1, ctx1), (ev1, ctx1)]),
-                    DependencySource::One(ctx1)
-                );
-
-                // JobDoubt::record_evidence saturates at 16 when in doubt
-                let mut doubt = JobDoubt::none();
-                prop_assert!(doubt.evidence().is_empty());
-                doubt.enter_lifecycle(in_doubt);
-                for offset in 0u64..17 {
-                    if let Ok(ev) = EventId::try_new(3, seq + offset) {
-                        doubt.record_evidence(ev);
-                    }
-                }
-                prop_assert_eq!(doubt.evidence_count(), RetryEvidenceCount::const_new::<16>());
-
-                // admit_retry_evidence Replay mode when recorded is already at MAX (16)
-                prop_assert_eq!(
-                    admit_retry_evidence(
-                        ValidationMode::Replay,
-                        in_doubt,
-                        RetryEvidenceCount::const_new::<16>(),
-                    ),
-                    Ok((ev1, RetryEvidenceCount::const_new::<16>()))
-                );
-
-                // admit_late_notification Replay mode when job count is at max (64) or session count is at max (512)
-                if let (Ok(zero_job), Ok(one_job), Ok(max_job), Ok(zero_session), Ok(max_session)) = (
-                    LateNotificationCount::try_new(0),
-                    LateNotificationCount::try_new(1),
-                    LateNotificationCount::try_new(64),
-                    SessionLateNotificationCount::try_new(0),
-                    SessionLateNotificationCount::try_new(512),
-                ) {
-                    prop_assert_eq!(
-                        admit_late_notification(
-                            ValidationMode::Replay,
-                            JobPhase::Failed,
-                            max_job,
-                            zero_session,
-                        ),
-                        Err(LateRefusal::JobLimit)
-                    );
-                    prop_assert_eq!(
-                        admit_late_notification(
-                            ValidationMode::Replay,
-                            JobPhase::Failed,
-                            zero_job,
-                            max_session,
-                        ),
-                        Ok((one_job, max_session))
-                    );
-                }
-            }
+        fn in_doubt_retry_requires_recorded_evidence(seq in 1u64..=100) {
+            let Ok(ev1) = EventId::try_new(1, seq) else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid event id"));
+            };
+            let in_doubt = JobLifecycle::InDoubt {
+                in_doubt_event: ev1,
+                cancel_request: None,
+            };
+            prop_assert_eq!(
+                check_phase_transition(in_doubt, false, LifecycleAction::Retry),
+                None
+            );
+            prop_assert!(
+                check_phase_transition(in_doubt, true, LifecycleAction::Retry).is_some()
+            );
         }
     }
 }

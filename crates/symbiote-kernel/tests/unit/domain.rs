@@ -4,7 +4,7 @@ use core::str::FromStr;
 use symbiote_petri::{PlaceId, SpliceError, TransitionId};
 use verin::ClosedSet;
 
-use super::{
+use symbiote_kernel::{
     CapabilityId, CompositeEntryRejectionReason, EpochMillis, ExpansionState, FailureKind,
     INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind,
     RetryWitnessId, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
@@ -163,15 +163,20 @@ fn domain_identifiers_enforce_bounds_and_parse() {
     assert!(CapabilityId::from_str("0").is_err());
     assert!(CapabilityId::from_str("bad").is_err());
 
-    assert_eq!(super::LateNotificationCount::ZERO.as_u8(), 0);
-    assert_eq!(super::LateNotificationCount::ZERO.as_usize(), 0);
-    assert!(super::LateNotificationCount::ZERO.can_record());
-    assert_eq!(super::LateNotificationCount::MAX.as_usize(), super::MAX_LATE_NOTIFICATIONS_PER_JOB);
-    assert!(!super::LateNotificationCount::MAX.can_record());
-    assert_eq!(super::LateNotificationCount::MAX.increment(), None);
-    assert!(super::LateNotificationCount::try_new(65).is_err());
+    assert_eq!(symbiote_kernel::LateNotificationCount::ZERO.as_u8(), 0);
+    assert_eq!(symbiote_kernel::LateNotificationCount::ZERO.as_usize(), 0);
+    assert!(symbiote_kernel::LateNotificationCount::ZERO.can_record());
     assert_eq!(
-        super::LateNotificationCount::ZERO.increment().map(super::LateNotificationCount::as_u8),
+        symbiote_kernel::LateNotificationCount::MAX.as_usize(),
+        symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB
+    );
+    assert!(!symbiote_kernel::LateNotificationCount::MAX.can_record());
+    assert_eq!(symbiote_kernel::LateNotificationCount::MAX.increment(), None);
+    assert!(symbiote_kernel::LateNotificationCount::try_new(65).is_err());
+    assert_eq!(
+        symbiote_kernel::LateNotificationCount::ZERO
+            .increment()
+            .map(symbiote_kernel::LateNotificationCount::as_u8),
         Some(1)
     );
 }
@@ -516,9 +521,12 @@ fn domain_types_serde_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let phase_json = serde_json::to_string(&phase)?;
     assert_eq!(serde_json::from_str::<JobPhase>(&phase_json)?, phase);
 
-    let session_status = crate::SessionStatus::Completed;
+    let session_status = symbiote_kernel::SessionStatus::Completed;
     let session_status_json = serde_json::to_string(&session_status)?;
-    assert_eq!(serde_json::from_str::<crate::SessionStatus>(&session_status_json)?, session_status);
+    assert_eq!(
+        serde_json::from_str::<symbiote_kernel::SessionStatus>(&session_status_json)?,
+        session_status
+    );
 
     let output_state = ScopeOutputState::Returned;
     let output_json = serde_json::to_string(&output_state)?;
@@ -563,7 +571,7 @@ mod session_run_salt {
     use core::num::NonZeroU64;
     use core::str::FromStr as _;
 
-    use super::super::SessionRunSalt;
+    use symbiote_kernel::SessionRunSalt;
 
     #[test]
     fn accepts_positive_i64_max_range_and_rejects_zero_or_overflow() {
@@ -595,7 +603,7 @@ mod session_run_salt {
 }
 
 mod retry_evidence_count {
-    use super::super::{MAX_RETRY_EVIDENCE_PER_JOB, RetryEvidenceCount};
+    use symbiote_kernel::{MAX_RETRY_EVIDENCE_PER_JOB, RetryEvidenceCount};
 
     #[test]
     fn enforces_zero_to_max_bound_and_increment() {
@@ -627,7 +635,7 @@ mod retry_evidence_count {
         mod from_str {
             use core::str::FromStr;
 
-            use super::super::super::super::RetryEvidenceCount;
+            use symbiote_kernel::RetryEvidenceCount;
 
             #[test]
             fn parses_valid_and_rejects_invalid_strings() {
@@ -646,7 +654,7 @@ mod retry_evidence_count {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::super::RetryEvidenceCount;
+            use symbiote_kernel::RetryEvidenceCount;
 
             #[test]
             fn round_trips_valid_and_rejects_invalid_wire_values() {
@@ -662,7 +670,7 @@ mod retry_evidence_count {
 }
 
 mod session_late_notification_count {
-    use super::super::{MAX_LATE_NOTIFICATIONS_PER_SESSION, SessionLateNotificationCount};
+    use symbiote_kernel::{MAX_LATE_NOTIFICATIONS_PER_SESSION, SessionLateNotificationCount};
 
     #[test]
     fn enforces_zero_to_max_bound_and_increment() {
@@ -697,7 +705,7 @@ mod session_late_notification_count {
         mod from_str {
             use core::str::FromStr;
 
-            use super::super::super::super::SessionLateNotificationCount;
+            use symbiote_kernel::SessionLateNotificationCount;
 
             #[test]
             fn parses_valid_and_rejects_invalid_strings() {
@@ -722,7 +730,7 @@ mod session_late_notification_count {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::super::SessionLateNotificationCount;
+            use symbiote_kernel::SessionLateNotificationCount;
 
             #[test]
             fn round_trips_valid_and_rejects_invalid_wire_values() {
@@ -746,7 +754,7 @@ mod late_notification_count {
         mod from_str {
             use core::str::FromStr;
 
-            use super::super::super::super::LateNotificationCount;
+            use symbiote_kernel::LateNotificationCount;
 
             #[test]
             fn parses_valid_and_rejects_invalid_strings() {
@@ -771,7 +779,7 @@ mod late_notification_count {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::super::LateNotificationCount;
+            use symbiote_kernel::LateNotificationCount;
 
             #[test]
             fn round_trips_valid_and_rejects_invalid_wire_values() {
@@ -789,7 +797,7 @@ mod late_notification_count {
 mod splice_rejection_reason {
     use symbiote_petri::{PlaceId, SpliceError, TransitionId};
 
-    use super::super::SpliceRejectionReason;
+    use symbiote_kernel::SpliceRejectionReason;
 
     mod from_splice_error {
         use super::*;
@@ -853,7 +861,7 @@ mod splice_rejection_reason {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::SpliceRejectionReason;
+            use symbiote_kernel::SpliceRejectionReason;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -864,7 +872,7 @@ mod splice_rejection_reason {
 }
 
 mod fnv1a_128 {
-    use super::super::fnv1a_128;
+    use symbiote_kernel::fnv1a_128;
 
     #[test]
     fn matches_known_fnv1a_128_vectors() {
@@ -874,7 +882,7 @@ mod fnv1a_128 {
 }
 
 mod fnv1a_128_hex {
-    use super::super::fnv1a_128_hex;
+    use symbiote_kernel::fnv1a_128_hex;
 
     #[test]
     fn matches_known_fnv1a_128_hex_vectors() {
@@ -888,7 +896,7 @@ mod artifact_digest_error {
 
     use verin::ClosedSet;
 
-    use super::super::ArtifactDigestError;
+    use symbiote_kernel::ArtifactDigestError;
 
     #[test]
     fn enforces_three_state_closed_set_round_trip() {
@@ -922,7 +930,7 @@ mod artifact_digest_error {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::ArtifactDigestError;
+            use symbiote_kernel::ArtifactDigestError;
 
             #[test]
             fn round_trips_valid_and_rejects_non_string_wire_values() {
@@ -941,7 +949,7 @@ mod digest_algorithm {
 
     use verin::ClosedSet;
 
-    use super::super::DigestAlgorithm;
+    use symbiote_kernel::DigestAlgorithm;
 
     #[test]
     fn enforces_two_state_closed_set_round_trip() {
@@ -1021,7 +1029,7 @@ mod digest_algorithm {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::DigestAlgorithm;
+            use symbiote_kernel::DigestAlgorithm;
 
             #[test]
             fn round_trips_valid_and_rejects_unknown_or_non_string_wire_values() {
@@ -1043,7 +1051,7 @@ mod digest_algorithm {
 mod artifact_digest {
     use core::str::FromStr;
 
-    use super::super::{ArtifactDigest, ArtifactDigestError, DigestAlgorithm};
+    use symbiote_kernel::{ArtifactDigest, ArtifactDigestError, DigestAlgorithm};
 
     #[test]
     fn accepts_legacy_fnv1a128_labeled_fnv1a128_and_sha256_and_rejects_invalid() {
@@ -1380,7 +1388,7 @@ mod job_phase {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::JobPhase;
+            use symbiote_kernel::JobPhase;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -1398,7 +1406,7 @@ mod scope_output_state {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::ScopeOutputState;
+            use symbiote_kernel::ScopeOutputState;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -1416,7 +1424,7 @@ mod scope_drain_state {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::ScopeDrainState;
+            use symbiote_kernel::ScopeDrainState;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -1434,7 +1442,7 @@ mod expansion_state {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::ExpansionState;
+            use symbiote_kernel::ExpansionState;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -1452,7 +1460,7 @@ mod splice_admissibility {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::SpliceAdmissibility;
+            use symbiote_kernel::SpliceAdmissibility;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -1470,7 +1478,7 @@ mod composite_entry_rejection_reason {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::CompositeEntryRejectionReason;
+            use symbiote_kernel::CompositeEntryRejectionReason;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -1488,7 +1496,7 @@ mod failure_kind {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::FailureKind;
+            use symbiote_kernel::FailureKind;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -1506,7 +1514,7 @@ mod retry_witness_id {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::RetryWitnessId;
+            use symbiote_kernel::RetryWitnessId;
 
             #[test]
             fn rejects_non_integer_wire_values() {
@@ -1524,7 +1532,7 @@ mod retry_safety_kind {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::RetrySafetyKind;
+            use symbiote_kernel::RetrySafetyKind;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -1537,7 +1545,7 @@ mod retry_safety_kind {
 mod job_lifecycle {
     use symbiote_event_log::EventId;
 
-    use crate::domain::{EpochMillis, JobLifecycle, JobPhase};
+    use symbiote_kernel::{EpochMillis, JobLifecycle, JobPhase};
 
     fn sample_lifecycles() -> Option<[JobLifecycle; 15]> {
         let e1 = EventId::try_new(1, 1).ok()?;
@@ -1692,7 +1700,7 @@ mod coordinator_steering_state {
 
     use verin::ClosedSet as _;
 
-    use crate::domain::CoordinatorSteeringState;
+    use symbiote_kernel::CoordinatorSteeringState;
 
     mod allows_admissions {
         use super::*;
@@ -1755,7 +1763,7 @@ mod coordinator_steering_state {
 mod steering_guidance {
     use core::str::FromStr as _;
 
-    use crate::domain::{MAX_STEERING_GUIDANCE_BYTES, SteeringGuidance};
+    use symbiote_kernel::{MAX_STEERING_GUIDANCE_BYTES, SteeringGuidance};
 
     mod try_new {
         use super::*;
@@ -1794,7 +1802,7 @@ mod steering_guidance {
 mod consumed_guidance_count {
     use core::num::NonZeroU8;
 
-    use crate::domain::{ConsumedGuidanceCount, MAX_PENDING_STEERING_GUIDANCE};
+    use symbiote_kernel::{ConsumedGuidanceCount, MAX_PENDING_STEERING_GUIDANCE};
 
     mod from_len {
         use super::*;
@@ -1841,7 +1849,7 @@ mod consumed_guidance_count {
 }
 
 mod pending_steering_guidance {
-    use crate::domain::{
+    use symbiote_kernel::{
         ConsumedGuidanceCount, MAX_PENDING_STEERING_GUIDANCE, PendingSteeringGuidance,
         SteeringGuidance,
     };
@@ -1891,7 +1899,7 @@ mod session_status {
 
     use verin::ClosedSet;
 
-    use crate::domain::SessionStatus;
+    use symbiote_kernel::SessionStatus;
 
     mod is_active {
         use super::*;
@@ -1947,10 +1955,10 @@ mod session_status {
                 assert!(serde_json::from_str::<SessionStatus>("123").is_err());
             }
             assert_eq!(
-                crate::domain::ConsumedGuidanceCount::from_str("1"),
-                Ok(crate::domain::ConsumedGuidanceCount::const_new::<1>())
+                symbiote_kernel::ConsumedGuidanceCount::from_str("1"),
+                Ok(symbiote_kernel::ConsumedGuidanceCount::const_new::<1>())
             );
-            assert!(crate::domain::ConsumedGuidanceCount::from_str("0").is_err());
+            assert!(symbiote_kernel::ConsumedGuidanceCount::from_str("0").is_err());
             #[cfg(feature = "schemars")]
             assert!(schemars::schema_for!(SessionStatus).as_object().is_some());
         }

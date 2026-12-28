@@ -1018,11 +1018,3 @@ impl JobRecord {
         self.lifecycle.cancel_observed_deadline()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/protocol.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/protocol.rs"]
-mod proptests;

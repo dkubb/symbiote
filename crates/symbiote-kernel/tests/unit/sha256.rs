@@ -1,5 +1,6 @@
-use super::{sha256, sha256_hex};
+use symbiote_kernel::{sha256, sha256_hex};
 
+#[expect(clippy::module_inception, reason = "RTI owner path for sha256::sha256")]
 mod sha256 {
     use super::sha256;
 

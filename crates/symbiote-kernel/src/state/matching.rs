@@ -83,21 +83,6 @@ pub(super) fn consume_enabled_inputs<'a>(
     Ok((transition, next_marking, consumed))
 }
 
-#[cfg(test)]
-pub(super) fn find_matching_indices(
-    inputs: &[InputPort<GuardTag>],
-    marking: &Marking<KernelToken>,
-) -> Option<Vec<usize>> {
-    let session = SessionId::const_new::<1>();
-    let mut context_to_session = BTreeMap::new();
-    for port in inputs {
-        for token in marking.tokens_at(port.place()) {
-            let _ = context_to_session.insert(*token.data(), session);
-        }
-    }
-    find_matching_indices_for_session(inputs, marking, &context_to_session, session)
-}
-
 pub(super) fn find_matching_indices_for_session(
     inputs: &[InputPort<GuardTag>],
     marking: &Marking<KernelToken>,

@@ -6,15 +6,15 @@ use symbiote_petri::{
 };
 
 #[cfg(feature = "serde")]
-use super::Command;
-use super::{Fact, KernelError};
+use symbiote_kernel::Command;
 #[cfg(feature = "serde")]
-use crate::domain::SessionRunSalt;
-use crate::domain::{
+use symbiote_kernel::SessionRunSalt;
+use symbiote_kernel::{
     CapabilityId, CompositeEntryRejectionReason, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase,
     KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, RevisionId, SessionId,
     SpliceRejectionReason,
 };
+use symbiote_kernel::{Fact, KernelError};
 
 fn sample_facts_for_causes(
     wf: WorkflowNet<CapabilityId, GuardTag>,
@@ -27,7 +27,7 @@ fn sample_facts_for_causes(
     let tok = KernelToken::new(e1, ctx, tag);
     let job = JobId::const_new::<1>();
     let job2 = JobId::const_new::<2>();
-    let child_scope = crate::domain::ScopeInstanceId::const_new::<2>();
+    let child_scope = symbiote_kernel::ScopeInstanceId::const_new::<2>();
     vec![
         Fact::SessionStarted {
             session: SessionId::const_new::<1>(),
@@ -146,7 +146,7 @@ fn fact_causal_record_exposes_declared_causes_for_all_variants() {
         .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
         .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
     let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
-    let guidance = crate::domain::SteeringGuidance::try_new("focus".to_owned()).ok();
+    let guidance = symbiote_kernel::SteeringGuidance::try_new("focus".to_owned()).ok();
     let checked = wf.zip(events).zip(guidance).map(|((wf, (e1, e2)), guidance)| {
         let mut facts = sample_facts_for_causes(wf, e1, e2);
         facts.extend(sample_multi_session_facts(ContextId::const_new::<1>(), e1, e2));
@@ -195,7 +195,7 @@ fn kernel_error_display_covers_all_variants() {
             KernelError::RetryEvidenceNotFound { job, evidence_event: e1 },
             KernelError::RetryEvidenceLimitExceeded {
                 job,
-                max: crate::domain::MAX_RETRY_EVIDENCE_PER_JOB,
+                max: symbiote_kernel::MAX_RETRY_EVIDENCE_PER_JOB,
             },
             KernelError::CancelRequestedForbidsRetry(job),
             KernelError::LateNotificationRequiresTerminalPredecessor {
@@ -204,10 +204,10 @@ fn kernel_error_display_covers_all_variants() {
             },
             KernelError::LateNotificationLimitExceeded {
                 job,
-                max: crate::domain::MAX_LATE_NOTIFICATIONS_PER_JOB,
+                max: symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB,
             },
             KernelError::SessionLateNotificationLimitExceeded {
-                max: crate::domain::MAX_LATE_NOTIFICATIONS_PER_SESSION,
+                max: symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_SESSION,
             },
             KernelError::PendingExpansionNotFound { scope, source_result_event: e1 },
             KernelError::RevisionNotStrictlyIncreasing {
@@ -227,11 +227,11 @@ fn kernel_error_display_covers_all_variants() {
             KernelError::EventLogCapacityExceeded,
             KernelError::AdmissionsPaused,
             KernelError::InvalidSteeringTransition {
-                current: crate::domain::CoordinatorSteeringState::Paused,
-                target: crate::domain::CoordinatorSteeringState::Paused,
+                current: symbiote_kernel::CoordinatorSteeringState::Paused,
+                target: symbiote_kernel::CoordinatorSteeringState::Paused,
             },
             KernelError::SteeringGuidanceQueueFull {
-                max: crate::domain::MAX_PENDING_STEERING_GUIDANCE,
+                max: symbiote_kernel::MAX_PENDING_STEERING_GUIDANCE,
             },
         ];
 
@@ -318,7 +318,7 @@ fn command_and_fact_serde_round_trip() -> Result<(), Box<dyn std::error::Error>>
     // Durable job deadline metadata round-trips when present and omits / defaults to None
     // for backwards compatibility with legacy logs.
     let deadline_job = JobId::const_new::<1>();
-    let deadline = crate::domain::EpochMillis::from_millis(1_700_000_005_000);
+    let deadline = symbiote_kernel::EpochMillis::from_millis(1_700_000_005_000);
     let submitted_with_deadline = Fact::JobSubmitted {
         job: deadline_job,
         deadline_epoch_ms: Some(deadline),
@@ -332,12 +332,12 @@ fn command_and_fact_serde_round_trip() -> Result<(), Box<dyn std::error::Error>>
     assert!(!submitted_json.contains("consumed_guidance_count"));
     assert_eq!(serde_json::from_str::<Fact>(&submitted_json)?, submitted_with_deadline);
 
-    let descriptor_id = crate::domain::ArtifactDigest::from_bytes(b"producer-descriptor-v1")?;
+    let descriptor_id = symbiote_kernel::ArtifactDigest::from_bytes(b"producer-descriptor-v1")?;
     let submitted_with_provenance = Fact::JobSubmitted {
         job: deadline_job,
         deadline_epoch_ms: Some(deadline),
         producer_descriptor_id: Some(descriptor_id),
-        consumed_guidance_count: Some(crate::domain::ConsumedGuidanceCount::const_new::<2>()),
+        consumed_guidance_count: Some(symbiote_kernel::ConsumedGuidanceCount::const_new::<2>()),
         causes: vec![e1],
     };
     let provenance_json = serde_json::to_string(&submitted_with_provenance)?;
@@ -401,11 +401,11 @@ mod job_record {
     use symbiote_event_log::{CausalDepth, EventId};
     use symbiote_petri::TransitionId;
 
-    use crate::domain::{
+    use symbiote_kernel::JobRecord;
+    use symbiote_kernel::{
         CapabilityId, EpochMillis, JobId, JobLifecycle, JobPhase, RevisionId, ScopeInstanceId,
         SessionId,
     };
-    use crate::protocol::JobRecord;
 
     #[test]
     fn accessors_project_lifecycle_state() {
@@ -451,11 +451,11 @@ mod multi_session_protocol {
     use symbiote_context::ContextId;
     use symbiote_event_log::{CausalRecord as _, EventId};
 
-    use crate::domain::{
+    use symbiote_kernel::{
         CoordinatorSteeringState, SessionId, SessionLateNotificationCount, SessionStatus,
         SteeringGuidance,
     };
-    use crate::protocol::{Fact, KernelError, SessionRecord};
+    use symbiote_kernel::{Fact, KernelError, SessionRecord};
 
     #[test]
     fn multi_session_facts_and_errors_format_and_preserve_causes() {

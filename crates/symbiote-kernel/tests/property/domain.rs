@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 
-use super::{
+use symbiote_kernel::{
     CapabilityId, CompositeEntryRejectionReason, ExpansionState, JobId, RetrySafetyEvidence,
     RetrySafetyKind, RetryWitnessId, RevisionId, ScopeDrainState, ScopeInstanceId,
     ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
@@ -35,7 +35,11 @@ proptest! {
             prop_assert_eq!(r.next().map(RevisionId::as_u64), (raw < MAX_I64_U64).then_some(raw + 1));
         }
         prop_assert_eq!(JobId::try_from_u64(raw).is_some(), expected);
-        prop_assert_eq!(ScopeInstanceId::try_from_u64(raw).is_some(), expected);
+        let scope = ScopeInstanceId::try_from_u64(raw);
+        prop_assert_eq!(scope.is_some(), expected);
+        if let Some(s) = scope {
+            prop_assert_eq!(s.as_u64(), raw);
+        }
     }
 
     #[test]
@@ -145,13 +149,16 @@ proptest! {
 
     #[test]
     fn late_notification_count_respects_bound_and_increment(raw in any::<u8>()) {
-        let parsed = super::LateNotificationCount::try_new(raw);
+        let parsed = symbiote_kernel::LateNotificationCount::try_new(raw);
         prop_assert_eq!(parsed.is_ok(), raw <= 64);
         if let Ok(count) = parsed {
             prop_assert_eq!(count.as_u8(), raw);
             prop_assert_eq!(count.as_usize(), usize::from(raw));
             prop_assert_eq!(count.can_record(), raw < 64);
-            prop_assert_eq!(count.increment().map(super::LateNotificationCount::as_u8), (raw < 64).then_some(raw + 1));
+            prop_assert_eq!(
+                count.increment().map(symbiote_kernel::LateNotificationCount::as_u8),
+                (raw < 64).then_some(raw + 1)
+            );
         }
     }
 }
@@ -161,7 +168,7 @@ mod session_run_salt {
 
     use proptest::prelude::*;
 
-    use super::super::SessionRunSalt;
+    use symbiote_kernel::SessionRunSalt;
 
     proptest! {
         #[test]
@@ -192,7 +199,7 @@ mod session_run_salt {
 mod retry_evidence_count {
     use proptest::prelude::*;
 
-    use super::super::RetryEvidenceCount;
+    use symbiote_kernel::RetryEvidenceCount;
 
     proptest! {
         #[test]
@@ -215,7 +222,7 @@ mod retry_evidence_count {
 mod session_late_notification_count {
     use proptest::prelude::*;
 
-    use super::super::SessionLateNotificationCount;
+    use symbiote_kernel::SessionLateNotificationCount;
 
     proptest! {
         #[test]
@@ -238,7 +245,7 @@ mod session_late_notification_count {
 mod epoch_millis {
     use proptest::prelude::*;
 
-    use super::super::EpochMillis;
+    use symbiote_kernel::EpochMillis;
 
     mod from_millis {
         use super::*;
@@ -322,7 +329,7 @@ mod splice_rejection_reason {
     use proptest::prelude::*;
     use symbiote_petri::{PlaceId, SpliceError, TransitionId};
 
-    use super::super::SpliceRejectionReason;
+    use symbiote_kernel::SpliceRejectionReason;
 
     mod from_splice_error {
         use super::*;
@@ -394,7 +401,7 @@ mod splice_rejection_reason {
 mod fnv1a_128 {
     use proptest::prelude::*;
 
-    use super::super::{fnv1a_128, fnv1a_128_hex};
+    use symbiote_kernel::{fnv1a_128, fnv1a_128_hex};
 
     proptest! {
         #[test]
@@ -410,7 +417,7 @@ mod fnv1a_128 {
 mod fnv1a_128_hex {
     use proptest::prelude::*;
 
-    use super::super::fnv1a_128_hex;
+    use symbiote_kernel::fnv1a_128_hex;
 
     proptest! {
         #[test]
@@ -428,7 +435,7 @@ mod fnv1a_128_hex {
 mod digest_algorithm {
     use proptest::prelude::*;
 
-    use super::super::DigestAlgorithm;
+    use symbiote_kernel::DigestAlgorithm;
 
     proptest! {
         #[test]
@@ -451,8 +458,8 @@ mod digest_algorithm {
 mod artifact_digest {
     use proptest::prelude::*;
 
-    use super::super::{ArtifactDigest, DigestAlgorithm, fnv1a_128_hex};
-    use crate::sha256::sha256_hex;
+    use symbiote_kernel::sha256_hex;
+    use symbiote_kernel::{ArtifactDigest, DigestAlgorithm, fnv1a_128_hex};
 
     proptest! {
         #[test]
@@ -476,7 +483,7 @@ mod artifact_digest {
             let raw = format!("{prefix}:{hex}");
             prop_assert_eq!(
                 ArtifactDigest::try_new(raw),
-                Err(super::super::ArtifactDigestError::UnknownAlgorithm)
+                Err(symbiote_kernel::ArtifactDigestError::UnknownAlgorithm)
             );
         }
     }
@@ -657,7 +664,7 @@ mod artifact_digest {
 mod coordinator_steering_state {
     use proptest::prelude::*;
 
-    use crate::domain::CoordinatorSteeringState;
+    use symbiote_kernel::CoordinatorSteeringState;
 
     proptest! {
         #[test]
@@ -674,7 +681,7 @@ mod coordinator_steering_state {
 mod steering_guidance {
     use proptest::prelude::*;
 
-    use crate::domain::{MAX_STEERING_GUIDANCE_BYTES, SteeringGuidance};
+    use symbiote_kernel::{MAX_STEERING_GUIDANCE_BYTES, SteeringGuidance};
 
     proptest! {
         #[test]
@@ -697,7 +704,7 @@ mod steering_guidance {
 mod consumed_guidance_count {
     use proptest::prelude::*;
 
-    use crate::domain::{ConsumedGuidanceCount, MAX_PENDING_STEERING_GUIDANCE};
+    use symbiote_kernel::{ConsumedGuidanceCount, MAX_PENDING_STEERING_GUIDANCE};
 
     proptest! {
         #[test]
@@ -716,7 +723,7 @@ mod consumed_guidance_count {
 mod session_status {
     use proptest::prelude::*;
 
-    use crate::domain::SessionStatus;
+    use symbiote_kernel::SessionStatus;
 
     mod is_active {
         use super::*;
@@ -757,8 +764,8 @@ mod domain_from_str_and_traits {
     use symbiote_event_log::EventId;
 
     #[cfg(feature = "serde")]
-    use crate::domain::EpochMillis;
-    use crate::domain::{
+    use symbiote_kernel::EpochMillis;
+    use symbiote_kernel::{
         ArtifactDigest, CapabilityId, ConsumedGuidanceCount, DigestAlgorithm, JobId, JobLifecycle,
         JobPhase, LateNotificationCount, PendingSteeringGuidance, RetryEvidenceCount,
         RetrySafetyEvidence, RetryWitnessId, RevisionId, ScopeInstanceId, SessionId,
@@ -874,17 +881,17 @@ mod domain_from_str_and_traits {
             witness_raw in 1u64..=10_000,
             use_policy in any::<bool>(),
         ) {
-            prop_assert_eq!(super::super::SessionId::try_from_u64(0), None);
-            prop_assert_eq!(super::super::RevisionId::try_from_u64(0), None);
+            prop_assert_eq!(symbiote_kernel::SessionId::try_from_u64(0), None);
+            prop_assert_eq!(symbiote_kernel::RevisionId::try_from_u64(0), None);
             prop_assert_eq!(
-                super::super::RevisionId::try_from_u64(9_223_372_036_854_775_807)
-                    .and_then(super::super::RevisionId::next),
+                symbiote_kernel::RevisionId::try_from_u64(9_223_372_036_854_775_807)
+                    .and_then(symbiote_kernel::RevisionId::next),
                 None
             );
-            prop_assert_eq!(super::super::JobId::try_from_u64(0), None);
-            prop_assert_eq!(super::super::ScopeInstanceId::try_from_u64(0), None);
-            prop_assert_eq!(super::super::CapabilityId::try_from_u16(0), None);
-            prop_assert_eq!(super::super::CapabilityId::saturating_from_u16(0).as_u16(), 1);
+            prop_assert_eq!(symbiote_kernel::JobId::try_from_u64(0), None);
+            prop_assert_eq!(symbiote_kernel::ScopeInstanceId::try_from_u64(0), None);
+            prop_assert_eq!(symbiote_kernel::CapabilityId::try_from_u16(0), None);
+            prop_assert_eq!(symbiote_kernel::CapabilityId::saturating_from_u16(0).as_u16(), 1);
             prop_assert_eq!(RetryWitnessId::try_from_u64(0), None);
             prop_assert_eq!(RetryWitnessId::from_masked_u64(0).as_u64(), 1);
 
@@ -930,8 +937,8 @@ mod domain_from_str_and_traits {
             prop_assert!(pending.is_empty());
             prop_assert_eq!(pending.len(), 0);
             prop_assert!(pending.can_push());
-            if let Ok(guidance) = super::super::SteeringGuidance::try_new("focus".to_owned()) {
-                for _ in 0..super::super::MAX_PENDING_STEERING_GUIDANCE {
+            if let Ok(guidance) = symbiote_kernel::SteeringGuidance::try_new("focus".to_owned()) {
+                for _ in 0..symbiote_kernel::MAX_PENDING_STEERING_GUIDANCE {
                     prop_assert!(pending.try_push(guidance.clone()));
                 }
                 prop_assert!(!pending.can_push());

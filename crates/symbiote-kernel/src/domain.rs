@@ -2577,11 +2577,3 @@ impl Clone for PendingSteeringGuidance {
         Self { items: self.items.clone() }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/domain.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/domain.rs"]
-mod proptests;
