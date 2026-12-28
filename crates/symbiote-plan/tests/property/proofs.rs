@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use proptest::prelude::*;
 use symbiote_petri::PortKind;
 
-use crate::{
+use symbiote_plan::{
     CompiledBudget, CompiledBudgetError, GateRouteDecision, MaxTaskTries, PETRI_MAX_PLACES,
     PETRI_MAX_TRANSITIONS, PLAN_GATE_FAIL_GUARD_RAW, PLAN_GATE_PASS_GUARD_RAW,
     PLAN_WORK_DONE_GUARD_RAW, TaskAttempt, TaskTryNumber, WorkOutcomeDecision,
@@ -105,8 +105,8 @@ mod compiled_budget {
             reason = "RTI trait-method selector path mirrors Serialize::serialize"
         )]
         mod serialize {
-            use crate::{CompiledBudget, MAX_COMPILED_PLAN_TICKS};
             use proptest::prelude::*;
+            use symbiote_plan::{CompiledBudget, MAX_COMPILED_PLAN_TICKS};
 
             use super::super::super::compact_serializer::CompactSerializer;
 
@@ -151,8 +151,8 @@ mod compiled_budget {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use crate::CompiledBudget;
             use proptest::prelude::*;
+            use symbiote_plan::CompiledBudget;
 
             proptest! {
                 #[test]
@@ -525,50 +525,6 @@ mod is_safe_unicode_line {
                 prop_assert!(!is_safe_unicode_line(&bad));
             }
             prop_assert!(is_safe_unicode_line("Größe prüfen — 日本語 😀"));
-        }
-    }
-}
-
-mod gate_loop_net_size_limits {
-    use proptest::prelude::*;
-
-    proptest! {
-        #[test]
-        fn rejects_root_leaf_and_dense_transition_overflows(
-            extra_roots in 1usize..=8,
-            extra_leaves in 1usize..=8,
-            dense_edges in 850usize..=950,
-        ) {
-            prop_assert!(
-                crate::net_size::GateLoopNetSize::try_new(
-                    10,
-                    0,
-                    64 + extra_roots,
-                    1,
-                    crate::domain::MaxTaskTries::ONE,
-                )
-                .is_err()
-            );
-            prop_assert!(
-                crate::net_size::GateLoopNetSize::try_new(
-                    10,
-                    0,
-                    1,
-                    64 + extra_leaves,
-                    crate::domain::MaxTaskTries::ONE,
-                )
-                .is_err()
-            );
-            prop_assert!(
-                crate::net_size::GateLoopNetSize::try_new(
-                    100,
-                    dense_edges,
-                    1,
-                    1,
-                    crate::domain::MaxTaskTries::ONE,
-                )
-                .is_err()
-            );
         }
     }
 }

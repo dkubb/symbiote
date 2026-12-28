@@ -9,7 +9,7 @@ mod compact_serializer;
 use alloc::vec;
 use symbiote_petri::PortKind;
 
-use crate::{
+use symbiote_plan::{
     CompiledBudget, CompiledBudgetError, PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP,
     classify_dependency_ports, is_topologically_ordered, task_capability_raw,
 };
@@ -145,7 +145,7 @@ mod compiled_budget {
 
     mod worst_case_clean_ticks {
         use super::*;
-        use crate::MAX_COMPILED_PLAN_TICKS;
+        use symbiote_plan::MAX_COMPILED_PLAN_TICKS;
 
         #[test]
         fn scales_linearly_with_transition_count_up_to_max_compiled_plan_ticks() {
@@ -169,7 +169,7 @@ mod compiled_budget {
         )]
         mod serialize {
             use super::super::super::compact_serializer::CompactSerializer;
-            use crate::CompiledBudget;
+            use symbiote_plan::CompiledBudget;
 
             #[test]
             fn serializes_as_compact_struct_and_propagates_errors() {
@@ -212,7 +212,7 @@ mod task_capability_raw_tests {
 mod gate_loop_proofs {
     use symbiote_petri::GuardTag;
 
-    use crate::{
+    use symbiote_plan::{
         GATE_FAIL_GUARD, GATE_PASS_GUARD, GateRouteDecision, MaxTaskTries, PLAN_FIRST_GATE_CAP,
         PLAN_FIRST_GATE_PASS_CAP, PLAN_LAST_GATE_CAP, PLAN_LAST_GATE_PASS_CAP, TaskAttempt,
         TaskTryNumber, WORK_DONE_GUARD, WorkOutcomeDecision, classify_gate_transition_outcome,
@@ -357,7 +357,7 @@ mod classify_dependency_ports {
 }
 
 mod is_safe_unicode_line_bytes {
-    use crate::is_safe_unicode_line_bytes;
+    use symbiote_plan::is_safe_unicode_line_bytes;
 
     #[test]
     fn accepts_valid_utf8_printable_ascii_and_unicode_across_all_widths() {
@@ -490,7 +490,7 @@ mod is_safe_unicode_line_bytes {
 }
 
 mod is_safe_unicode_line {
-    use crate::is_safe_unicode_line;
+    use symbiote_plan::is_safe_unicode_line;
 
     #[test]
     fn accepts_multilingual_text_and_rejects_controls_separators_and_bidi() {

@@ -4,9 +4,7 @@ use core::str::FromStr;
 
 use proptest::prelude::*;
 
-use crate::domain::{PlanFilter, PlanTask, TaskId, TaskStatus, TaskTitle};
-
-use super::TaskGraph;
+use symbiote_plan::{PlanFilter, PlanTask, TaskGraph, TaskId, TaskStatus, TaskTitle};
 
 proptest! {
     #[test]
@@ -50,47 +48,36 @@ proptest! {
         prop_assert_eq!(&g_fwd, &g_rev);
 
         if let Ok(g) = g_fwd {
+            let all = g.filter(PlanFilter::All);
             let pending = g.filter(PlanFilter::PendingOnly);
             let runnable = g.filter(PlanFilter::Runnable);
+            prop_assert_eq!(all.len(), g.len());
             prop_assert!(pending.len() <= runnable.len());
             prop_assert!(runnable.len() <= g.len());
             for task in pending.tasks() {
                 prop_assert!(runnable.get(task.id()).is_some());
             }
-        }
-    }
-
-    #[cfg(feature = "proptest")]
-    #[test]
-    fn arb_task_graph_always_satisfies_filter_monotonicity_and_topological_order(
-        graph in super::arb_task_graph(12),
-        filter in super::arb_plan_filter(),
-    ) {
-        prop_assert!(!graph.is_empty());
-        let filtered = graph.filter(filter);
-        prop_assert!(filtered.len() <= graph.len());
-        for (idx, task) in filtered.tasks().iter().enumerate() {
-            for dep in task.depends_on() {
-                let dep_idx = filtered.index_of(dep);
-                prop_assert!(dep_idx.is_some_and(|d| d < idx));
+            for (idx, task) in g.tasks().iter().enumerate() {
+                for dep in task.depends_on() {
+                    prop_assert!(g.index_of(dep).is_some_and(|d| d < idx));
+                }
+                for dependent_id in g.dependents(task.id()) {
+                    prop_assert!(
+                        g.get(dependent_id)
+                            .is_some_and(|t| t.depends_on().iter().any(|d| d == task.id()))
+                    );
+                }
             }
-            for dependent_id in filtered.dependents(task.id()) {
-                let dependent = filtered.get(dependent_id);
-                prop_assert!(
-                    dependent.is_some_and(|t| t.depends_on().iter().any(|d| d == task.id()))
-                );
-            }
-        }
-        let budget = filtered.compiled_budget();
-        prop_assert_eq!(budget.is_some(), !filtered.is_empty());
-
-        #[cfg(feature = "serde")]
-        {
-            let wire = serde_json::to_string(&filtered);
-            prop_assert!(wire.is_ok());
-            if let Ok(json) = wire {
-                let decoded = serde_json::from_str::<TaskGraph>(&json).ok();
-                prop_assert_eq!(decoded.as_ref(), Some(&filtered));
+            prop_assert_eq!(pending.compiled_budget().is_some(), !pending.is_empty());
+            prop_assert!(g.compiled_budget().is_some());
+            #[cfg(feature = "serde")]
+            {
+                let wire = serde_json::to_string(&g);
+                prop_assert!(wire.is_ok());
+                if let Ok(json) = wire {
+                    let decoded = serde_json::from_str::<TaskGraph>(&json).ok();
+                    prop_assert_eq!(decoded.as_ref(), Some(&g));
+                }
             }
         }
     }
@@ -102,8 +89,7 @@ proptest! {
     ) {
         use alloc::string::ToString;
 
-        use crate::domain::{MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS};
-        use crate::graph::TaskGraphError;
+        use symbiote_plan::{MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, TaskGraphError};
 
         let make_task = |name: &str, deps: Vec<TaskId>| -> Option<PlanTask> {
             let tid = TaskId::from_str(name).ok()?;
@@ -215,17 +201,6 @@ proptest! {
             );
             prop_assert!(is_too_many);
         }
-
-        #[cfg(feature = "proptest")]
-        {
-            let built = super::build_proptest_task_graph(
-                &[TaskStatus::Pending, TaskStatus::Active, TaskStatus::Completed],
-                &[],
-                &[0, 15, 0],
-                true,
-            );
-            prop_assert!(built.is_some_and(|g| g.len() == 3));
-        }
     }
 }
 
@@ -234,7 +209,7 @@ mod task_graph {
 
     mod compiled_budget {
         use super::*;
-        use crate::{
+        use symbiote_plan::{
             MAX_COMPILED_PLAN_TICKS, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES,
             PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS,
         };
@@ -472,6 +447,75 @@ mod task_graph {
                             prop_assert_eq!(g_tr.compiled_budget(), None);
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "proptest")]
+mod arb_task_status {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn produces_valid_parseable_status_variants(
+            status in symbiote_plan::arb_task_status(),
+        ) {
+            prop_assert_eq!(TaskStatus::from_str(status.as_str()), Ok(status));
+        }
+    }
+}
+
+#[cfg(feature = "proptest")]
+mod arb_plan_filter {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn produces_valid_parseable_filter_variants(
+            filter in symbiote_plan::arb_plan_filter(),
+        ) {
+            prop_assert_eq!(PlanFilter::from_str(filter.as_str()), Ok(filter));
+        }
+    }
+}
+
+#[cfg(feature = "proptest")]
+mod arb_task_graph {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn always_satisfies_filter_monotonicity_and_topological_order(
+            graph in symbiote_plan::arb_task_graph(12),
+            filter in symbiote_plan::arb_plan_filter(),
+        ) {
+            prop_assert!(!graph.is_empty());
+            let filtered = graph.filter(filter);
+            prop_assert!(filtered.len() <= graph.len());
+            for (idx, task) in filtered.tasks().iter().enumerate() {
+                for dep in task.depends_on() {
+                    let dep_idx = filtered.index_of(dep);
+                    prop_assert!(dep_idx.is_some_and(|d| d < idx));
+                }
+                for dependent_id in filtered.dependents(task.id()) {
+                    let dependent = filtered.get(dependent_id);
+                    prop_assert!(
+                        dependent.is_some_and(|t| t.depends_on().iter().any(|d| d == task.id()))
+                    );
+                }
+            }
+            let budget = filtered.compiled_budget();
+            prop_assert_eq!(budget.is_some(), !filtered.is_empty());
+
+            #[cfg(feature = "serde")]
+            {
+                let wire = serde_json::to_string(&filtered);
+                prop_assert!(wire.is_ok());
+                if let Ok(json) = wire {
+                    let decoded = serde_json::from_str::<TaskGraph>(&json).ok();
+                    prop_assert_eq!(decoded.as_ref(), Some(&filtered));
                 }
             }
         }

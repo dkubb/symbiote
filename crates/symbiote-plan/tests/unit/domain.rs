@@ -5,7 +5,7 @@ use core::str::FromStr;
 
 use verin::ClosedSet;
 
-use super::{
+use symbiote_plan::{
     CAP_PLAN_FORK, CAP_PLAN_JOIN, CompileMode, DEFAULT_MAX_TASK_TRIES, FIRST_GATE_CAPABILITY_ID,
     FIRST_GATE_PASS_CAPABILITY_ID, FIRST_TASK_CAPABILITY_ID, GATE_FAIL_GUARD, GATE_PASS_GUARD,
     LAST_GATE_CAPABILITY_ID, LAST_GATE_PASS_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
@@ -149,7 +149,7 @@ mod plan_yaml {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::PlanYaml;
+            use symbiote_plan::PlanYaml;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -190,7 +190,7 @@ mod task_id {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::TaskId;
+            use symbiote_plan::TaskId;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -291,7 +291,7 @@ mod task_status {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::TaskStatus;
+            use symbiote_plan::TaskStatus;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -350,7 +350,7 @@ mod plan_filter {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::PlanFilter;
+            use symbiote_plan::PlanFilter;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -406,7 +406,7 @@ mod plan_step_kind {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::PlanStepKind;
+            use symbiote_plan::PlanStepKind;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -688,7 +688,7 @@ mod task_description {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::TaskDescription;
+            use symbiote_plan::TaskDescription;
 
             #[test]
             fn rejects_non_string_wire_values() {
@@ -1015,7 +1015,7 @@ mod task_attempt {
         )]
         mod serialize {
             use super::super::super::compact_serializer::CompactSerializer;
-            use crate::{MaxTaskTries, TaskAttempt, TaskTryNumber};
+            use symbiote_plan::{MaxTaskTries, TaskAttempt, TaskTryNumber};
 
             #[test]
             fn serializes_as_compact_struct_and_propagates_errors() {

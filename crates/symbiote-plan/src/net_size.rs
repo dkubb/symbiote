@@ -465,7 +465,3 @@ verin::verus! {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/net_size.rs"]
-mod tests;

@@ -1508,11 +1508,3 @@ impl TaskGraph {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/compile.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/compile.rs"]
-mod proptests;

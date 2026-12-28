@@ -6,12 +6,10 @@ use alloc::vec::Vec;
 use core::error::Error;
 use core::str::FromStr;
 
-use crate::domain::{
+use symbiote_plan::{
     MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, PlanFilter, PlanTask, TaskAssignee, TaskBranch,
-    TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+    TaskDescription, TaskGraph, TaskGraphError, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
 };
-
-use super::{TaskGraph, TaskGraphError};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -120,7 +118,6 @@ mod validation {
         let tb = id("T-B")?;
         let tc = id("T-C")?;
         assert_eq!(g.dependents(&id("T-A")?), vec![&tb, &tc]);
-        assert_eq!(g.degree_counts(), (4, 4, 1, 1, 2, 2));
         assert_eq!(g.compiled_budget().map(|b| (*b.places(), *b.transitions())), Some((6, 4)));
 
         #[cfg(feature = "serde")]
@@ -263,6 +260,62 @@ mod filtering {
 }
 
 #[cfg(feature = "proptest")]
+mod arb_task_status {
+    use alloc::collections::BTreeSet;
+    use proptest::strategy::{Strategy as _, ValueTree as _};
+    use proptest::test_runner::TestRunner;
+
+    use super::*;
+
+    #[test]
+    fn samples_all_four_task_status_variants_deterministically() -> TestResult {
+        let strategy = symbiote_plan::arb_task_status();
+        let mut runner = TestRunner::deterministic();
+        let mut seen = BTreeSet::new();
+        for _ in 0..128 {
+            let status = strategy
+                .new_tree(&mut runner)
+                .map_err(|reason| format!("failed to sample arb_task_status: {reason}"))?
+                .current();
+            seen.insert(status.as_str());
+            if seen.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 4);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "proptest")]
+mod arb_plan_filter {
+    use alloc::collections::BTreeSet;
+    use proptest::strategy::{Strategy as _, ValueTree as _};
+    use proptest::test_runner::TestRunner;
+
+    use super::*;
+
+    #[test]
+    fn samples_all_three_plan_filter_variants_deterministically() -> TestResult {
+        let strategy = symbiote_plan::arb_plan_filter();
+        let mut runner = TestRunner::deterministic();
+        let mut seen = BTreeSet::new();
+        for _ in 0..64 {
+            let filter = strategy
+                .new_tree(&mut runner)
+                .map_err(|reason| format!("failed to sample arb_plan_filter: {reason}"))?
+                .current();
+            seen.insert(filter.as_str());
+            if seen.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 3);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "proptest")]
 mod arb_task_graph {
     use alloc::collections::BTreeSet;
     use proptest::strategy::{Strategy as _, ValueTree as _};
@@ -300,49 +353,7 @@ mod arb_task_graph {
         }
         assert_eq!(legal.len(), 16);
 
-        let mut supported = BTreeSet::new();
-        for flag in 0..super::super::TASK_METADATA_FLAG_COMBINATIONS {
-            for reversed in [false, true] {
-                let graph = super::super::build_proptest_task_graph(
-                    &[TaskStatus::Pending],
-                    &[],
-                    &[flag],
-                    reversed,
-                )
-                .ok_or("one-task generator must produce a valid TaskGraph")?;
-                supported.insert(metadata_mask(&graph.tasks()[0]));
-            }
-        }
-        assert_eq!(supported, legal);
-
-        let short_mask_graph = super::super::build_proptest_task_graph(
-            &[TaskStatus::Pending, TaskStatus::Pending],
-            &[],
-            &[0, 15],
-            false,
-        )
-        .ok_or("two-task generator with empty edge_mask must succeed")?;
-        assert_eq!(short_mask_graph.tasks().len(), 2);
-
-        let edge_off_graph = super::super::build_proptest_task_graph(
-            &[TaskStatus::Pending, TaskStatus::Pending],
-            &[false],
-            &[0, 0],
-            false,
-        )
-        .ok_or("two-task generator with false edge_mask must succeed")?;
-        assert_eq!(edge_off_graph.tasks()[1].depends_on().len(), 0);
-
-        let edge_on_graph = super::super::build_proptest_task_graph(
-            &[TaskStatus::Pending, TaskStatus::Pending],
-            &[true],
-            &[0, 0],
-            false,
-        )
-        .ok_or("two-task generator with true edge_mask must succeed")?;
-        assert_eq!(edge_on_graph.tasks()[1].depends_on().len(), 1);
-
-        let filter_strategy = super::super::arb_plan_filter();
+        let filter_strategy = symbiote_plan::arb_plan_filter();
         let mut filter_runner = TestRunner::deterministic();
         let mut seen_filters = BTreeSet::new();
         for _ in 0..64 {
@@ -357,7 +368,7 @@ mod arb_task_graph {
         }
         assert_eq!(seen_filters.len(), 3);
 
-        let strategy = super::super::arb_task_graph(1);
+        let strategy = symbiote_plan::arb_task_graph(1);
         let mut runner = TestRunner::deterministic();
         let mut sampled = BTreeSet::new();
         for _ in 0..512 {
@@ -371,6 +382,27 @@ mod arb_task_graph {
             }
         }
         assert_eq!(sampled, legal);
+
+        let multi_strategy = symbiote_plan::arb_task_graph(2);
+        let mut saw_edge = false;
+        let mut saw_edgeless_pair = false;
+        for _ in 0..64 {
+            let graph = multi_strategy
+                .new_tree(&mut runner)
+                .map_err(|reason| format!("failed to sample multi-task arb_task_graph: {reason}"))?
+                .current();
+            if graph.len() == 2 {
+                if graph.tasks().iter().any(|task| !task.depends_on().is_empty()) {
+                    saw_edge = true;
+                } else {
+                    saw_edgeless_pair = true;
+                }
+            }
+            if saw_edge && saw_edgeless_pair {
+                break;
+            }
+        }
+        assert!(saw_edge && saw_edgeless_pair);
         Ok(())
     }
 }
@@ -380,7 +412,7 @@ mod task_graph {
 
     mod compiled_budget {
         use super::*;
-        use crate::{
+        use symbiote_plan::{
             PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS,
         };
 
@@ -535,7 +567,7 @@ mod task_graph {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use crate::TaskGraph;
+            use symbiote_plan::TaskGraph;
 
             #[test]
             fn rejects_non_object_wire_values() {

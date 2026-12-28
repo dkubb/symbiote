@@ -1,10 +1,14 @@
+#[cfg(feature = "serde")]
+#[path = "../common/compact_serializer.rs"]
+mod compact_serializer;
+
 use alloc::borrow::ToOwned;
 use alloc::string::ToString;
 use core::str::FromStr;
 
 use proptest::prelude::*;
 
-use super::{
+use symbiote_plan::{
     PlanFilter, SafeUnicodeLineError, TaskAssignee, TaskBranch, TaskId, TaskStatus, TaskTitle,
     TaskWorktreePath,
 };
@@ -73,244 +77,9 @@ mod attempts_and_step_kinds {
 
     use proptest::prelude::*;
 
-    use crate::domain::{MaxTaskTries, PlanStepKind, TaskAttempt, TaskAttemptError, TaskTryNumber};
-
     #[cfg(feature = "serde")]
-    struct CompactSer {
-        fail_at: Option<usize>,
-    }
-
-    #[cfg(feature = "serde")]
-    #[derive(Debug)]
-    struct CompactSerErr;
-
-    #[cfg(feature = "serde")]
-    impl core::fmt::Display for CompactSerErr {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.write_str("compact ser error")
-        }
-    }
-
-    #[cfg(feature = "serde")]
-    impl core::error::Error for CompactSerErr {}
-
-    #[cfg(feature = "serde")]
-    impl serde::ser::Error for CompactSerErr {
-        fn custom<T: core::fmt::Display>(_msg: T) -> Self {
-            Self
-        }
-    }
-
-    #[cfg(feature = "serde")]
-    struct CompactSeq {
-        fail_at: Option<usize>,
-        count: usize,
-    }
-
-    #[cfg(feature = "serde")]
-    impl serde::ser::SerializeSeq for CompactSeq {
-        type Ok = usize;
-        type Error = CompactSerErr;
-        fn serialize_element<T: ?Sized + serde::Serialize>(
-            &mut self,
-            _v: &T,
-        ) -> Result<(), Self::Error> {
-            let idx = self.count;
-            self.count += 1;
-            if self.fail_at == Some(idx) { Err(CompactSerErr) } else { Ok(()) }
-        }
-        fn end(self) -> Result<Self::Ok, Self::Error> {
-            if self.fail_at == Some(usize::MAX) { Err(CompactSerErr) } else { Ok(self.count) }
-        }
-    }
-
-    #[cfg(feature = "serde")]
-    impl serde::ser::SerializeTuple for CompactSeq {
-        type Ok = usize;
-        type Error = CompactSerErr;
-        fn serialize_element<T: ?Sized + serde::Serialize>(
-            &mut self,
-            v: &T,
-        ) -> Result<(), Self::Error> {
-            serde::ser::SerializeSeq::serialize_element(self, v)
-        }
-        fn end(self) -> Result<Self::Ok, Self::Error> {
-            serde::ser::SerializeSeq::end(self)
-        }
-    }
-
-    #[cfg(feature = "serde")]
-    impl serde::ser::SerializeTupleStruct for CompactSeq {
-        type Ok = usize;
-        type Error = CompactSerErr;
-        fn serialize_field<T: ?Sized + serde::Serialize>(
-            &mut self,
-            v: &T,
-        ) -> Result<(), Self::Error> {
-            serde::ser::SerializeSeq::serialize_element(self, v)
-        }
-        fn end(self) -> Result<Self::Ok, Self::Error> {
-            serde::ser::SerializeSeq::end(self)
-        }
-    }
-
-    #[cfg(feature = "serde")]
-    impl serde::ser::SerializeStruct for CompactSeq {
-        type Ok = usize;
-        type Error = CompactSerErr;
-        fn serialize_field<T: ?Sized + serde::Serialize>(
-            &mut self,
-            _k: &'static str,
-            v: &T,
-        ) -> Result<(), Self::Error> {
-            serde::ser::SerializeSeq::serialize_element(self, v)
-        }
-        fn end(self) -> Result<Self::Ok, Self::Error> {
-            serde::ser::SerializeSeq::end(self)
-        }
-    }
-
-    #[cfg(feature = "serde")]
-    impl serde::ser::Serializer for CompactSer {
-        type Ok = usize;
-        type Error = CompactSerErr;
-        type SerializeSeq = CompactSeq;
-        type SerializeTuple = CompactSeq;
-        type SerializeTupleStruct = CompactSeq;
-        type SerializeTupleVariant = serde::ser::Impossible<usize, CompactSerErr>;
-        type SerializeMap = serde::ser::Impossible<usize, CompactSerErr>;
-        type SerializeStruct = CompactSeq;
-        type SerializeStructVariant = serde::ser::Impossible<usize, CompactSerErr>;
-        fn is_human_readable(&self) -> bool {
-            false
-        }
-        fn serialize_bool(self, _: bool) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_i8(self, _: i8) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_i16(self, _: i16) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_i32(self, _: i32) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_i64(self, _: i64) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_u8(self, _: u8) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_u16(self, _: u16) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_u32(self, _: u32) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_u64(self, _: u64) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_f32(self, _: f32) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_f64(self, _: f64) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_char(self, _: char) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_str(self, _: &str) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_bytes(self, _: &[u8]) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_none(self) -> Result<usize, CompactSerErr> {
-            Ok(0)
-        }
-        fn serialize_some<T: ?Sized + serde::Serialize>(
-            self,
-            v: &T,
-        ) -> Result<usize, CompactSerErr> {
-            v.serialize(self)
-        }
-        fn serialize_unit(self) -> Result<usize, CompactSerErr> {
-            Ok(0)
-        }
-        fn serialize_unit_struct(self, _: &'static str) -> Result<usize, CompactSerErr> {
-            Ok(0)
-        }
-        fn serialize_unit_variant(
-            self,
-            _: &'static str,
-            _: u32,
-            _: &'static str,
-        ) -> Result<usize, CompactSerErr> {
-            Ok(0)
-        }
-        fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
-            self,
-            _: &'static str,
-            v: &T,
-        ) -> Result<usize, CompactSerErr> {
-            v.serialize(self)
-        }
-        fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
-            self,
-            _: &'static str,
-            _: u32,
-            _: &'static str,
-            _: &T,
-        ) -> Result<usize, CompactSerErr> {
-            Err(CompactSerErr)
-        }
-        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, CompactSerErr> {
-            Ok(CompactSeq { fail_at: self.fail_at, count: 0 })
-        }
-        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, CompactSerErr> {
-            Ok(CompactSeq { fail_at: self.fail_at, count: 0 })
-        }
-        fn serialize_tuple_struct(
-            self,
-            _: &'static str,
-            _: usize,
-        ) -> Result<Self::SerializeTupleStruct, CompactSerErr> {
-            Ok(CompactSeq { fail_at: self.fail_at, count: 0 })
-        }
-        fn serialize_tuple_variant(
-            self,
-            _: &'static str,
-            _: u32,
-            _: &'static str,
-            _: usize,
-        ) -> Result<Self::SerializeTupleVariant, CompactSerErr> {
-            Err(CompactSerErr)
-        }
-        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, CompactSerErr> {
-            Err(CompactSerErr)
-        }
-        fn serialize_struct(
-            self,
-            _: &'static str,
-            _: usize,
-        ) -> Result<Self::SerializeStruct, CompactSerErr> {
-            if self.fail_at == Some(999) {
-                Err(CompactSerErr)
-            } else {
-                Ok(CompactSeq { fail_at: self.fail_at, count: 0 })
-            }
-        }
-        fn serialize_struct_variant(
-            self,
-            _: &'static str,
-            _: u32,
-            _: &'static str,
-            _: usize,
-        ) -> Result<Self::SerializeStructVariant, CompactSerErr> {
-            Err(CompactSerErr)
-        }
-    }
+    use super::compact_serializer::CompactSerializer;
+    use symbiote_plan::{MaxTaskTries, PlanStepKind, TaskAttempt, TaskAttemptError, TaskTryNumber};
 
     proptest! {
         #[test]
@@ -353,12 +122,12 @@ mod attempts_and_step_kinds {
                                 let decoded = serde_json::from_str::<TaskAttempt>(&json).ok();
                                 prop_assert_eq!(decoded, Some(att));
                             }
-                            let c_ok = serde::Serialize::serialize(&att, CompactSer { fail_at: None }).ok();
+                            let c_ok = serde::Serialize::serialize(&att, CompactSerializer { fail_at: None }).ok();
                             prop_assert_eq!(c_ok, Some(2));
                             for fail in [0, 1, 999, usize::MAX] {
                                 let err = serde::Serialize::serialize(
                                     &att,
-                                    CompactSer { fail_at: Some(fail) },
+                                    CompactSerializer { fail_at: Some(fail) },
                                 );
                                 prop_assert!(err.is_err());
                             }

@@ -543,11 +543,3 @@ fn build_proptest_task_graph(
     }
     TaskGraph::try_new(tasks).ok()
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/graph.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/graph.rs"]
-mod proptests;

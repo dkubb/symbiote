@@ -7,13 +7,11 @@ use core::error::Error;
 use core::fmt::Write as _;
 use core::str::FromStr;
 
-use crate::domain::{
-    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanFilter, PlanYaml, TaskBranch,
-    TaskDescription, TaskId, TaskStatus, TaskWorktreePath,
+use symbiote_plan::{
+    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanFilter, PlanParseError,
+    PlanYaml, TaskBranch, TaskDescription, TaskGraph, TaskGraphError, TaskId, TaskStatus,
+    TaskWorktreePath, parse_plan_yaml,
 };
-use crate::graph::{TaskGraph, TaskGraphError};
-
-use super::{PlanParseError, parse_plan_yaml};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -489,7 +487,7 @@ tasks:
         assert_eq!(task.description().map(TaskDescription::as_str), Some("null"));
         assert_eq!(task.git_branch().map(TaskBranch::as_str), Some("null"));
         assert_eq!(task.git_worktree_path().map(TaskWorktreePath::as_str), Some("~"));
-        assert_eq!(task.assignee().map(crate::domain::TaskAssignee::as_str), Some("NULL"));
+        assert_eq!(task.assignee().map(symbiote_plan::TaskAssignee::as_str), Some("NULL"));
         assert_ne!(quoted_and_block, omitted);
 
         // Escaped Unicode separators inside double-quoted scalars remain valid data.
@@ -1631,7 +1629,7 @@ tasks:
             let mut over_cap = String::from(
                 "tasks:\n- id: T-BIG\n  title: Big\n  status: pending\n  depends_on: [\n",
             );
-            for idx in 0..crate::domain::MAX_DEPENDS_PER_TASK {
+            for idx in 0..symbiote_plan::MAX_DEPENDS_PER_TASK {
                 let _ = writeln!(over_cap, "    D-{idx},");
             }
             let _ = writeln!(over_cap, "    {quote}D-64{quote},");
@@ -2043,7 +2041,7 @@ tasks:
                 } else {
                     over_cap.push_str(" [\n");
                 }
-                for idx in 0..crate::domain::MAX_DEPENDS_PER_TASK {
+                for idx in 0..symbiote_plan::MAX_DEPENDS_PER_TASK {
                     let _ = writeln!(over_cap, "    D-{idx},");
                 }
                 let _ = writeln!(over_cap, "    {quote}D-64{quote},");

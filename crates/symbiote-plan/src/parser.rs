@@ -2114,11 +2114,3 @@ fn parse_decision_field(
         })?;
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/parser.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/parser.rs"]
-mod proptests;
