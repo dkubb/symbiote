@@ -271,12 +271,19 @@ mod splice_reservation {
             let checked = chain_wf(3, 3, 2).zip(simple_wf(9, 7, 8, 1)).map(|(first, second)| {
                 assert_eq!(
                     SpliceReservation::for_siblings([&first, &second]).siblings,
-                    SiblingUsage::empty().with_sibling(3, 5, &[4], &[2, 3]).with_sibling(
-                        9,
-                        7,
-                        &[],
-                        &[8],
-                    )
+                    SiblingUsage::empty()
+                        .with_sibling(
+                            PlaceId::const_new::<3>(),
+                            PlaceId::const_new::<5>(),
+                            &[PlaceId::const_new::<4>()],
+                            &[TransitionId::const_new::<2>(), TransitionId::const_new::<3>()],
+                        )
+                        .with_sibling(
+                            PlaceId::const_new::<9>(),
+                            PlaceId::const_new::<7>(),
+                            &[],
+                            &[TransitionId::const_new::<8>()],
+                        )
                 );
             });
             assert_eq!(checked, Some(()));

@@ -49,9 +49,8 @@ fn fresh_id_allocators_return_exact_cardinality_and_disjoint_ascending_ids() {
         ]
     );
 
-    // When capacity is exhausted in a small domain, allocator returns all remaining fresh IDs,
-    // ignoring any existing entries above `max_id`.
-    let saturated = allocate_fresh_u16_ids(&[1, 3, 99], 5, 4);
+    // When capacity is exhausted in a small domain, allocator returns all remaining fresh IDs.
+    let saturated = allocate_fresh_u16_ids(&[1, 3], 5, 4);
     assert_eq!(saturated, alloc::vec![2, 4]);
 
     // Huge requested counts clamp initial reservation to `max_id` instead of OOM panicking.

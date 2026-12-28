@@ -98,6 +98,381 @@ mod splice_reservation {
         }
     }
 
+    mod for_siblings {
+        use alloc::collections::{BTreeMap, BTreeSet};
+
+        use super::*;
+
+        fn build_sparse_chain_wf(
+            place_ids: &[u16],
+            tr_ids: &[u16],
+        ) -> Option<WorkflowNet<u8, GuardTag>> {
+            if place_ids.len() < 2 || tr_ids.len() + 1 != place_ids.len() {
+                return None;
+            }
+            let places: Vec<PlaceId> = place_ids.iter().copied().map(p).collect::<Option<_>>()?;
+            let mut transitions = Vec::with_capacity(tr_ids.len());
+            for (idx, &raw_tid) in tr_ids.iter().enumerate() {
+                let tid = t(raw_tid)?;
+                transitions.push(
+                    Transition::try_atomic(
+                        tid,
+                        vec![InputPort::dependency(places[idx], None)],
+                        vec![places[idx + 1]],
+                        1u8,
+                    )
+                    .ok()?,
+                );
+            }
+            let net = PetriNet::try_new(places.clone(), transitions).ok()?;
+            WorkflowNet::try_new(net, places[0], *places.last()?, Vec::new()).ok()
+        }
+
+        fn build_parallel_wf(
+            entry_raw: u16,
+            exit_raw: u16,
+            first_tr: u16,
+            count: u16,
+        ) -> Option<WorkflowNet<u8, GuardTag>> {
+            let entry = p(entry_raw)?;
+            let exit = p(exit_raw)?;
+            let mut transitions = Vec::with_capacity(usize::from(count));
+            for idx in 0..count {
+                let tid = t(first_tr + idx)?;
+                let guard = g(idx + 1)?;
+                transitions.push(
+                    Transition::try_atomic(
+                        tid,
+                        vec![InputPort::dependency(entry, Some(guard))],
+                        vec![exit],
+                        1u8,
+                    )
+                    .ok()?,
+                );
+            }
+            let net = PetriNet::try_new(vec![entry, exit], transitions).ok()?;
+            WorkflowNet::try_new(net, entry, exit, Vec::new()).ok()
+        }
+
+        fn expected_lowest_free_maps(
+            owner: &WorkflowNet<u8, GuardTag>,
+            siblings: &[WorkflowNet<u8, GuardTag>],
+            child: &WorkflowNet<u8, GuardTag>,
+            isolated: bool,
+        ) -> (BTreeMap<PlaceId, PlaceId>, BTreeMap<TransitionId, TransitionId>) {
+            let mut used_places: BTreeSet<u16> =
+                owner.net().places().iter().map(|id| id.as_u16()).collect();
+            let mut used_trs: BTreeSet<u16> =
+                owner.net().transitions().iter().map(|tr| tr.id().as_u16()).collect();
+            for sib in siblings {
+                used_places.extend(sib.net().places().iter().map(|id| id.as_u16()));
+                used_trs.extend(sib.net().transitions().iter().map(|tr| tr.id().as_u16()));
+            }
+            let expected_child_places: Vec<PlaceId> = if isolated {
+                child.net().places().to_vec()
+            } else {
+                child.net().places().iter().copied().filter(|&pl| pl != child.exit()).collect()
+            };
+            let expected_fresh_p: Vec<PlaceId> = (1u16..=4096)
+                .filter(|id| !used_places.contains(id))
+                .take(expected_child_places.len())
+                .filter_map(p)
+                .collect();
+            let expected_place_map: BTreeMap<PlaceId, PlaceId> =
+                expected_child_places.into_iter().zip(expected_fresh_p).collect();
+
+            let expected_child_trs: Vec<TransitionId> =
+                child.net().transitions().iter().map(Transition::id).collect();
+            let expected_fresh_t: Vec<TransitionId> = (1u16..=4096)
+                .filter(|id| !used_trs.contains(id))
+                .take(expected_child_trs.len())
+                .filter_map(t)
+                .collect();
+            let expected_tr_map: BTreeMap<TransitionId, TransitionId> =
+                expected_child_trs.into_iter().zip(expected_fresh_t).collect();
+            (expected_place_map, expected_tr_map)
+        }
+
+        fn build_permuted_chain_wf(
+            interior_count: usize,
+            reverse_interior: bool,
+        ) -> Option<WorkflowNet<u8, GuardTag>> {
+            let mut ordered = Vec::with_capacity(interior_count + 2);
+            ordered.push(p(100)?);
+            for idx in 0..interior_count {
+                let raw = 110 + u16::try_from(idx).ok()? * 3;
+                ordered.push(p(raw)?);
+            }
+            ordered.push(p(200)?);
+            let mut transitions = Vec::with_capacity(interior_count + 1);
+            for idx in 0..=interior_count {
+                let tid = t(50 + u16::try_from(idx).ok()?)?;
+                transitions.push(
+                    Transition::try_atomic(
+                        tid,
+                        vec![InputPort::dependency(ordered[idx], None)],
+                        vec![ordered[idx + 1]],
+                        2u8,
+                    )
+                    .ok()?,
+                );
+            }
+            // Declare places in permuted (non-ascending) order so allocation order is
+            // distinguished from sorted PlaceId order.
+            let mut declared = ordered.clone();
+            if reverse_interior && interior_count >= 2 {
+                declared[1..=interior_count].reverse();
+            }
+            let net = PetriNet::try_new(declared, transitions).ok()?;
+            WorkflowNet::try_new(net, ordered[0], *ordered.last()?, Vec::new()).ok()
+        }
+
+        proptest! {
+            #[test]
+            fn reserves_exact_lowest_free_ids_in_child_order_across_multi_sibling_shapes(
+                sibling_specs in prop::collection::vec((0usize..=3usize, 0u16..=4u16), 0..=5),
+                child_interior in 1usize..=5usize,
+                reverse_interior in any::<bool>(),
+                isolated in any::<bool>(),
+            ) {
+                // Owner uses low places [1, 2] and transition [1]. Every sibling `s` claims
+                // interleaved low IDs right above the owner so all 0..=5 siblings shift the
+                // child's lowest free IDs!
+                let owner = simple_wf(1, 2, 1, 1);
+                let child = build_permuted_chain_wf(child_interior, reverse_interior);
+                prop_assert!(owner.is_some() && child.is_some());
+                if let (Some(owner), Some(child)) = (owner, child) {
+                    let sib_count = sibling_specs.len();
+                    let Ok(sib_count_u16) = u16::try_from(sib_count) else {
+                        prop_assert!(false, "sibling count must fit in u16");
+                        return Ok(());
+                    };
+                    let mut siblings = Vec::with_capacity(sib_count);
+                    let mut next_extra_p = 3 + sib_count_u16 * 2 + 2;
+                    let mut next_extra_t = 2 + sib_count_u16 + 2;
+                    for (s, (interior_len, gap)) in sibling_specs.into_iter().enumerate() {
+                        let Ok(s_u16) = u16::try_from(s) else {
+                            prop_assert!(false, "sibling index must fit in u16");
+                            return Ok(());
+                        };
+                        let mut p_ids = Vec::with_capacity(2 + interior_len);
+                        p_ids.push(3 + s_u16);
+                        for _ in 0..interior_len {
+                            next_extra_p += 1 + gap;
+                            p_ids.push(next_extra_p);
+                        }
+                        p_ids.push(3 + sib_count_u16 + s_u16);
+
+                        let mut t_ids = Vec::with_capacity(1 + interior_len);
+                        t_ids.push(2 + s_u16);
+                        for _ in 0..interior_len {
+                            next_extra_t += 1 + gap;
+                            t_ids.push(next_extra_t);
+                        }
+                        let sib = build_sparse_chain_wf(&p_ids, &t_ids);
+                        prop_assert!(sib.is_some());
+                        if let Some(sib) = sib {
+                            siblings.push(sib);
+                        }
+                    }
+
+                    let (expected_place_map, expected_tr_map) =
+                        expected_lowest_free_maps(&owner, &siblings, &child, isolated);
+                    let reservation = SpliceReservation::for_siblings(siblings.iter());
+                    let target = TransitionId::const_new::<1>();
+                    if isolated {
+                        let res = owner.splice_isolated_with_reservation(
+                            target,
+                            &child,
+                            &[owner.exit()],
+                            &reservation,
+                        );
+                        prop_assert!(res.is_ok());
+                        if let Ok(iso) = res {
+                            prop_assert_eq!(iso.place_map(), &expected_place_map);
+                            prop_assert_eq!(iso.transition_map(), &expected_tr_map);
+                        }
+                    } else {
+                        let res = owner.splice_with_reservation(target, &child, &reservation);
+                        prop_assert!(res.is_ok());
+                        if let Ok(spliced) = res {
+                            prop_assert_eq!(spliced.place_map(), &expected_place_map);
+                            prop_assert_eq!(spliced.transition_map(), &expected_tr_map);
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn enforces_exact_place_and_transition_occupancy_bounds_across_multiple_siblings(
+                sibling_count in 1usize..=5usize,
+                isolated in any::<bool>(),
+                overflow_places in any::<bool>(),
+            ) {
+                // Build `sibling_count` siblings whose combined logical place count or transition
+                // count reaches exact MAX and MAX+1.
+                let owner = simple_wf(1, 2, 1, 1);
+                let target = TransitionId::const_new::<1>();
+                prop_assert!(owner.is_some());
+                if let Some(owner) = owner {
+                    if overflow_places {
+                        // Owner has 2 places. Partition 1020 logical places across `sibling_count`
+                        // siblings (so owner + siblings = 1022), then test child with 2 vs 3 non-exit places.
+                        let total_sib_logical = MAX_PLACES - 4;
+                        let base_logical = total_sib_logical / sibling_count;
+                        let rem = total_sib_logical % sibling_count;
+                        let mut siblings = Vec::with_capacity(sibling_count);
+                        let mut next_p = 3u16;
+                        let mut next_t = 2u16;
+                        for idx in 0..sibling_count {
+                            let logical = base_logical + usize::from(idx < rem);
+                            let (Ok(place_count), Ok(logical_u16)) =
+                                (u16::try_from(logical + 1), u16::try_from(logical))
+                            else {
+                                prop_assert!(false, "sibling place counts must fit in u16");
+                                return Ok(());
+                            };
+                            let sib = chain_wf(next_p, place_count, next_t);
+                            prop_assert!(sib.is_some());
+                            if let Some(sib) = sib {
+                                siblings.push(sib);
+                            }
+                            next_p += place_count;
+                            next_t += logical_u16;
+                        }
+                        let reservation = SpliceReservation::for_siblings(siblings.iter());
+                        let fit_child = chain_wf(1, 3, 1);
+                        let over_child = chain_wf(1, 4, 1);
+                        prop_assert!(fit_child.is_some() && over_child.is_some());
+                        if let (Some(fit_child), Some(over_child)) = (fit_child, over_child) {
+                            let (exp_pm, exp_tm) =
+                                expected_lowest_free_maps(&owner, &siblings, &fit_child, isolated);
+                            if isolated {
+                                let ok_res = owner.splice_isolated_with_reservation(
+                                    target,
+                                    &fit_child,
+                                    &[owner.exit()],
+                                    &reservation,
+                                );
+                                prop_assert!(ok_res.is_ok());
+                                if let Ok(iso) = ok_res {
+                                    prop_assert_eq!(iso.place_map(), &exp_pm);
+                                    prop_assert_eq!(iso.transition_map(), &exp_tm);
+                                }
+                                prop_assert_eq!(
+                                    owner.splice_isolated_with_reservation(
+                                        target,
+                                        &over_child,
+                                        &[owner.exit()],
+                                        &reservation,
+                                    ),
+                                    Err(SpliceError::PlaceLimitExceeded {
+                                        total: MAX_PLACES + 1,
+                                        max: MAX_PLACES,
+                                    })
+                                );
+                            } else {
+                                let ok_res =
+                                    owner.splice_with_reservation(target, &fit_child, &reservation);
+                                prop_assert!(ok_res.is_ok());
+                                if let Ok(spliced) = ok_res {
+                                    prop_assert_eq!(spliced.place_map(), &exp_pm);
+                                    prop_assert_eq!(spliced.transition_map(), &exp_tm);
+                                }
+                                prop_assert_eq!(
+                                    owner.splice_with_reservation(
+                                        target,
+                                        &over_child,
+                                        &reservation,
+                                    ),
+                                    Err(SpliceError::PlaceLimitExceeded {
+                                        total: MAX_PLACES + 1,
+                                        max: MAX_PLACES,
+                                    })
+                                );
+                            }
+                        }
+                    } else {
+                        // Owner has 1 transition + 2 places. Use parallel transitions on each sibling
+                        // (2 places, many transitions) so transition budget hits MAX_TRANSITIONS before places.
+                        let total_sib_trs = MAX_TRANSITIONS - 2;
+                        let base_trs = total_sib_trs / sibling_count;
+                        let rem = total_sib_trs % sibling_count;
+                        let mut siblings = Vec::with_capacity(sibling_count);
+                        let mut next_p = 3u16;
+                        let mut next_t = 2u16;
+                        for idx in 0..sibling_count {
+                            let Ok(tr_count) = u16::try_from(base_trs + usize::from(idx < rem))
+                            else {
+                                prop_assert!(false, "sibling transition count must fit in u16");
+                                return Ok(());
+                            };
+                            let sib = build_parallel_wf(next_p, next_p + 1, next_t, tr_count);
+                            prop_assert!(sib.is_some());
+                            if let Some(sib) = sib {
+                                siblings.push(sib);
+                            }
+                            next_p += 2;
+                            next_t += tr_count;
+                        }
+                        let reservation = SpliceReservation::for_siblings(siblings.iter());
+                        let fit_child = simple_wf(1, 2, 1, 2);
+                        let over_child = parallel_wf(2);
+                        prop_assert!(fit_child.is_some() && over_child.is_some());
+                        if let (Some(fit_child), Some(over_child)) = (fit_child, over_child) {
+                            let (exp_pm, exp_tm) =
+                                expected_lowest_free_maps(&owner, &siblings, &fit_child, isolated);
+                            if isolated {
+                                let ok_res = owner.splice_isolated_with_reservation(
+                                    target,
+                                    &fit_child,
+                                    &[owner.exit()],
+                                    &reservation,
+                                );
+                                prop_assert!(ok_res.is_ok());
+                                if let Ok(iso) = ok_res {
+                                    prop_assert_eq!(iso.place_map(), &exp_pm);
+                                    prop_assert_eq!(iso.transition_map(), &exp_tm);
+                                }
+                                prop_assert_eq!(
+                                    owner.splice_isolated_with_reservation(
+                                        target,
+                                        &over_child,
+                                        &[owner.exit()],
+                                        &reservation,
+                                    ),
+                                    Err(SpliceError::TransitionLimitExceeded {
+                                        total: MAX_TRANSITIONS + 1,
+                                        max: MAX_TRANSITIONS,
+                                    })
+                                );
+                            } else {
+                                let ok_res =
+                                    owner.splice_with_reservation(target, &fit_child, &reservation);
+                                prop_assert!(ok_res.is_ok());
+                                if let Ok(spliced) = ok_res {
+                                    prop_assert_eq!(spliced.place_map(), &exp_pm);
+                                    prop_assert_eq!(spliced.transition_map(), &exp_tm);
+                                }
+                                prop_assert_eq!(
+                                    owner.splice_with_reservation(
+                                        target,
+                                        &over_child,
+                                        &reservation,
+                                    ),
+                                    Err(SpliceError::TransitionLimitExceeded {
+                                        total: MAX_TRANSITIONS + 1,
+                                        max: MAX_TRANSITIONS,
+                                    })
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod with_extra_terminal_targets {
         use super::*;
 

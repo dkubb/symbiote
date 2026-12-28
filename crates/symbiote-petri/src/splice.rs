@@ -135,14 +135,14 @@ impl<'a> SpliceReservation<'a> {
     ) -> Self {
         let usage = siblings.into_iter().fold(SiblingUsage::empty(), |usage, sibling| {
             let (entry, exit) = (sibling.entry(), sibling.exit());
-            let interior: Vec<u16> = sibling
+            let interior: Vec<PlaceId> = sibling
                 .net()
                 .places()
                 .iter()
-                .filter(|&&place| place != entry && place != exit)
-                .map(|place| place.as_u16())
+                .copied()
+                .filter(|&place| place != entry && place != exit)
                 .collect();
-            usage.with_sibling(entry.as_u16(), exit.as_u16(), &interior, &transition_raws(sibling))
+            usage.with_sibling(entry, exit, &interior, &transition_ids(sibling))
         });
         Self { siblings: usage, ..Self::empty() }
     }
@@ -291,8 +291,8 @@ impl<A, G> IsolatedSplice<A, G> {
     }
 }
 
-fn transition_raws<A, G>(workflow: &WorkflowNet<A, G>) -> Vec<u16> {
-    workflow.net().transitions().iter().map(|tr| tr.id().as_u16()).collect()
+fn transition_ids<A, G>(workflow: &WorkflowNet<A, G>) -> Vec<TransitionId> {
+    workflow.net().transitions().iter().map(Transition::id).collect()
 }
 
 /// Fresh identifiers for a child net, in the child's declaration order.
@@ -308,14 +308,13 @@ fn validate_splice_bounds_and_terminals<A, G>(
     reservation: &SpliceReservation<'_>,
     child_exit: ChildExit,
 ) -> Result<FreshIds, SpliceError> {
-    let parent_places: Vec<u16> = parent.net().places().iter().map(|p| p.as_u16()).collect();
     let places = reservation
         .siblings
-        .allocate_places(&parent_places, non_exit_places(child).count(), child_exit)
+        .allocate_places(parent.net().places(), non_exit_places(child).count(), child_exit)
         .map_err(|total| SpliceError::PlaceLimitExceeded { total, max: MAX_PLACES })?;
     let transitions = reservation
         .siblings
-        .allocate_transitions(&transition_raws(parent), child.net().transitions().len())
+        .allocate_transitions(&transition_ids(parent), child.net().transitions().len())
         .map_err(|total| SpliceError::TransitionLimitExceeded { total, max: MAX_TRANSITIONS })?;
 
     let child_outputs_raw: Vec<u16> = child
