@@ -55,6 +55,8 @@ mod reconcile_kill;
 mod resume_settings;
 #[path = "app_dst/run_plan_kill.rs"]
 mod run_plan_kill;
+#[path = "app_dst/signal_drain.rs"]
+mod signal_drain;
 #[path = "app_dst/state_damage.rs"]
 mod state_damage;
 
@@ -2124,7 +2126,8 @@ mod seed_window {
     use symbiote_sim::{DST_RECEIPT_DIR_ENV, run_seed_window_track_with_env};
 
     use super::{
-        resume_settings, run_app_crash_and_resume_seed, run_app_power_loss_seed, state_damage,
+        resume_settings, run_app_crash_and_resume_seed, run_app_power_loss_seed, signal_drain,
+        state_damage,
     };
 
     /// Print a failure on its own lines because `assert_eq!` escapes line breaks.
@@ -2179,6 +2182,15 @@ mod seed_window {
     #[test]
     fn app_resume_settings() {
         let result = run_track("app_resume_settings", |seed, _| resume_settings::check_seed(seed));
+        assert_eq!(result.map_err(report), Ok(()));
+    }
+
+    /// Seed-window track of `run-plan` that gets a signal to stop, and may be killed after it.
+    ///
+    /// Bound to `spec/features/app.feature` (`@APP-44`, `@APP-48`).
+    #[test]
+    fn app_signal_drain() {
+        let result = run_track("app_signal_drain", |seed, _| signal_drain::check_seed(seed));
         assert_eq!(result.map_err(report), Ok(()));
     }
 

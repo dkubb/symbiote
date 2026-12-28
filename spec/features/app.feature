@@ -481,3 +481,14 @@ Feature: Symbiote composition root and CLI/session policy binary
       And no PlanTask that ended according to the event log starts again
       And a Session that sym status reports as not_started can be started
       And once the faults stop, the Session ends within three runs with the Context of its plan, or halts because a PlanTask of the plan failed
+
+  Rule: A signal to stop ends the programs of run-plan and leaves a session that can be read
+
+    @APP-48
+    Scenario: run-plan that gets a signal at any point starts nothing more, stops its programs and leaves a readable Session
+      Given a run-plan Session of a random plan, with programs that may never end by themselves
+      When SIGINT or SIGTERM comes at any progress line, and the process may be killed while it cleans up
+      Then no program starts after the signal, and each program is stopped when run-plan returns
+      And run-plan reports that it was interrupted, unless its plan had ended before
+      And sym status reads the Session and does not report it as corrupt
+      And after a kill, sym reconcile settles each Job that is in doubt

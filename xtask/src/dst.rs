@@ -58,6 +58,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "app_long_history",
     "app_power_loss",
     "app_resume_settings",
+    "app_signal_drain",
     "app_state_damage",
     "artifact_damage",
     "atlas_routing",
