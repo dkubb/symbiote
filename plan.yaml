@@ -388,6 +388,13 @@ tasks:
     revision: 91c29bf588fc63c20c5e638e064cc0d6f6e6f505
     first_consumer: 14836e025205ef676699b5e602dd4ee25a6e7c5e
   evidence: 'HEAD 5c21705: 5 atomic commits, cargo xtask ci PASS, crate llvm-cov 100.00% (1288/1288 regions, 109/109 fns, 1110/1110 lines), 44 tests, 8 Gherkin scenarios.'
+- id: T-SANS-IO-ADAPTER-CLI-LIFECYCLE
+  title: Extract pure process lifecycle and stream machines in symbiote-adapter-cli
+  description: 'Maturity: publishable. Cycle 1 Sans-I/O Slice 1B (crates/symbiote-adapter-cli/src/runner/lifecycle.rs and streams.rs). Extract a pure Step<ProcessEvent, ProcessEffect> ProcessLifecycleMachine (6-state reap, signal escalation, post-exit grace, deadline, and orphan adoption transitions) and pure OutputStreamSlot state machine out of runner/lifecycle.rs and runner/streams.rs, isolating ManagedChildPort, ClockPort, thread::yield_now, clock.sleep, and pipe-reader threads in the thin shell driver. Keep existing PUBLIC_TRAIT_MANIFEST ports intact (zero new Port traits) and preserve all existing unit, property, and process_control_chaos DST tests as unchanged behavioral oracles. Add zero-thread in-memory unit, property, and deterministic DST interleaving tests for signal, reap, EPERM, setsid, and grace-period sequences. Pass cargo xtask ci, cargo xtask coverage (100.00% 4-axis --fixed and seed-0 --property), cargo xtask verify, cargo xtask verus, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-ADAPTER-CLI
 - id: T-SDLC-CANONICAL-PLAN-YAML
   title: Store plan.yaml in one canonical order and layout
   description: |-
