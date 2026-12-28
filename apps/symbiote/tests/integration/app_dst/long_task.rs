@@ -47,16 +47,16 @@ impl SpawnedProcess for Working {
     }
 }
 
-/// Run a plan with one task of `minutes`, and return if it ended well and the lines on failures.
-fn run_task_of(minutes: u64) -> Result<(bool, String), String> {
+/// Run a plan with one task of `minutes`, and return if it ended well and the lines of `event`.
+fn run_task_of(minutes: u64, poll_ms: &str, event: &str) -> Result<(bool, Vec<String>), String> {
     let scratch = ScratchDir::new("long-task")?;
     let plan = scratch.path().join("plan.yaml");
     fs::write(&plan, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")
         .map_err(|error| format!("write plan: {error}"))?;
     let plan = plan.to_str().ok_or("non-utf8 plan")?;
-    let opts = parse_run_plan_opts(&["run-plan", plan, "--poll-ms", "10000"])?;
+    let opts = parse_run_plan_opts(&["run-plan", plan, "--poll-ms", poll_ms])?;
     let ports = AppDstPorts::new(scratch.path(), 1_700_000_000_000);
-    let mut lines = String::new();
+    let mut lines = Vec::new();
     let ended = execute_plan_with_ports(
         &opts,
         Slow { minutes, clock: Arc::clone(&ports.clock) },
@@ -65,8 +65,8 @@ fn run_task_of(minutes: u64) -> Result<(bool, String), String> {
         &ports.drain_wait,
         &ports.interrupt,
         |line| {
-            if line.contains("job_failed") {
-                lines += line;
+            if line.contains(event) {
+                lines.push(line.to_owned());
             }
         },
     );
@@ -77,9 +77,20 @@ fn run_task_of(minutes: u64) -> Result<(bool, String), String> {
 #[test]
 #[should_panic(expected = "a task of twenty minutes cannot end")]
 fn a_task_may_take_twenty_minutes() {
-    let short = run_task_of(4);
+    let short = run_task_of(4, "10000", "job_failed");
     assert!(matches!(short, Ok((true, _))), "four minutes: {short:?}");
-    let long = run_task_of(20);
+    let long = run_task_of(20, "10000", "job_failed");
     assert!(long.is_ok(), "setup: {long:?}");
     assert!(matches!(long, Ok((true, _))), "a task of twenty minutes cannot end: {long:?}");
+}
+
+/// Known flaw: `T-BUG-TELEMETRY-FLOODS-OUTPUT`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a silent worker gave more than one line for each second")]
+fn a_silent_worker_gives_few_lines() {
+    let ran = run_task_of(4, "50", "worker_telemetry");
+    let Ok((true, lines)) = ran else {
+        return;
+    };
+    assert!(lines.len() <= 4 * 60, "a silent worker gave more than one line for each second");
 }
