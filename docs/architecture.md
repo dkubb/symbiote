@@ -31,9 +31,10 @@ workflow nets on demand to accomplish a goal.
 - **Sans-I/O core and DST seams:** Tiers 0, 1, and 2 (`symbiote-plan` and
     the core `Coordinator` in `symbiote-runtime`) keep state transitions pure
     and clock-free. All external effects enter through injectable `Port` traits
-    tracked in `PUBLIC_TRAIT_MANIFEST` (20 `Port` traits and 5 `DomainTrait`
-    abstractions across `scheduler`, `runtime`, `adapter-cli`, and
-    `adapter-llm`), making single-threaded Deterministic Simulation Testing
+    tracked in `PUBLIC_TRAIT_MANIFEST` (20 `Port` traits across `scheduler`,
+    `runtime`, `adapter-cli`, and `adapter-llm`, plus 5 `DomainTrait`
+    abstractions across `petri`, `event-log`, `context`, `atlas`, and
+    `adapter-cli`), making single-threaded Deterministic Simulation Testing
     (DST) first-class.
 
 ## 2. Crate Dependency DAG
@@ -156,12 +157,12 @@ exceptions:
     orchestration workflows parameterized over Tier 3 `ProcessRunner` and
     `ChildEnvPolicy`).
 - **Tracked lateral debt allowlist:** `symbiote-adapter-llm` ->
-    `symbiote-adapter-cli` (narrowed solely to `CurlHttpTransport`'s
-    `ProcessRunner`/`ChildEnvPolicy` seam after
-    `T-REFACTOR-SHARED-PROVIDER-CONTRACT-CRATE` moved `PromptText`,
-    `ProviderResponseDto`, strict schema, and ACL helpers into
-    `symbiote-provider-contract`; revisit when `T-EFF-NATIVE-PROVIDERS`
-    replaces `curl` with native HTTP).
+    `symbiote-adapter-cli` (scoped solely to `CurlHttpTransport`'s
+    `ProcessRunner`/`ChildEnvPolicy` seam while shared provider DTOs, strict
+    schemas, and ACL helpers live in `symbiote-provider-contract`; decision
+    tracked in `T-Q-UNWIRED-ROUTING-AND-GEMINI`, and the dependency persists
+    until a follow-up implementation replaces `curl` with native HTTP or
+    prunes `CurlHttpTransport`).
 
 ## 3. Crate Responsibilities
 
@@ -271,10 +272,11 @@ exceptions:
     `ConcurrentOpenResponsesWorkerPort`) behind injectable HTTP seams
     (`HttpTransport`, `HttpTransportSpawner`, `SpawnedHttpRequest`) with
     validated `verin` configuration, 1:1 Gateway DTOs, and fail-closed ACL
-    decoding via `symbiote-provider-contract`. Retains only a narrow lateral
+    decoding via `symbiote-provider-contract`. Retains a narrow lateral
     dependency on `symbiote-adapter-cli` for `CurlHttpTransport`'s
-    `ProcessRunner`/`ChildEnvPolicy` seam until `T-EFF-NATIVE-PROVIDERS`
-    replaces `curl` with native HTTP.
+    `ProcessRunner`/`ChildEnvPolicy` seam (decision tracked in
+    `T-Q-UNWIRED-ROUTING-AND-GEMINI`; persists until a follow-up
+    implementation replaces `curl` with native HTTP or prunes it).
 - **`symbiote-babl-runner`:** Wave B/C orchestration workflows extracted out of
     Tier 5 `apps/symbiote` behind injectable ports (`SignalLogStore`,
     `ClockPort`, `ProcessRunner`, `TempIdPort`, `DrainWaitPort`): detached-
