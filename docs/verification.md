@@ -55,7 +55,7 @@ or specialized mirror, bridged to runtime code via tests and DST).
     specifications.
 - **Self-hosted FIPS 180-4 SHA-256 (`crates/symbiote-kernel/src/sha256.rs`):**
     Pure-Rust, `#![forbid(unsafe_code)]`, zero-dependency SHA-256
-    implementation (~194 lines) used strictly for non-secret content-addressed
+    implementation (183 lines) used strictly for non-secret content-addressed
     artifact integrity (`ArtifactDigest`) and validated against NIST FIPS 180-4
     golden vectors plus incremental/chunking property tests.
     - **Build-vs-depend rationale:** `symbiote-kernel` is a Tier 1
@@ -117,8 +117,10 @@ or specialized mirror, bridged to runtime code via tests and DST).
     `crates/symbiote-atlas/src/action.rs`,
     `crates/symbiote-atlas/src/routing.rs`, and
     `crates/symbiote-atlas/src/sdlc.rs` are excluded from the default-feature
-    `cargo xtask coverage` report until `T-EFF-NATIVE-PROVIDERS` wires
-    `routing` into default production builds; `cargo xtask check`,
+    `cargo xtask coverage` report (decision tracked in
+    `T-Q-UNWIRED-ROUTING-AND-GEMINI`; exclusion persists until a follow-up
+    implementation wires `routing` into default production builds or prunes
+    it); `cargo xtask check`,
     `cargo xtask lint`, `cargo xtask test`, and `cargo xtask verus` all
     exercise `symbiote-atlas` with `routing` enabled. `cargo xtask dst-cov`
     runs `symbiote-sim` `sim_scenarios` via `cargo llvm-cov nextest`.
