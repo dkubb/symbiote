@@ -51,6 +51,8 @@ mod long_history;
 mod reconcile_kill;
 #[path = "app_dst/resume_settings.rs"]
 mod resume_settings;
+#[path = "app_dst/run_plan_kill.rs"]
+mod run_plan_kill;
 #[path = "app_dst/state_damage.rs"]
 mod state_damage;
 

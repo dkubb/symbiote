@@ -21,7 +21,7 @@ use super::{ScratchDir, build_seeded_plan};
 /// More syncs than one `sym reconcile` of the session makes.
 const MAX_SYNCS: usize = 64;
 
-fn jobs_of(state_dir: &Path) -> Result<Vec<JobStatusSummary>, String> {
+pub(super) fn jobs_of(state_dir: &Path) -> Result<Vec<JobStatusSummary>, String> {
     let dir = StateDirPath::try_new(state_dir.to_string_lossy().into_owned())
         .map_err(|e| format!("state path: {e}"))?;
     let status = inspect_session_status(&dir).map_err(|e| format!("status: {e}"))?;

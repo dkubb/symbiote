@@ -243,7 +243,7 @@ pub(super) fn new_session(scratch: &ScratchDir, model: PlanModel) -> Result<Sess
 
 /// How a resume ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Resume {
+pub(super) enum Resume {
     Completed {
         right: bool,
     },
@@ -252,7 +252,7 @@ enum Resume {
     Refused,
 }
 
-fn resume(session: &mut Session, settings: &Settings) -> Result<Resume, String> {
+pub(super) fn resume(session: &mut Session, settings: &Settings) -> Result<Resume, String> {
     match session.run(settings, true, usize::MAX)?.ok_or("a run crashed by itself")? {
         Ok(output) => {
             let initial = initial_context_item(&session.plan_path);
