@@ -27,8 +27,9 @@ impl SpawnedProcess for Ready {
     }
 }
 
-/// Answers each task with `bytes` of text.
+/// Answers each task with `notes` texts of `bytes` each.
 struct Answers<'a> {
+    notes: usize,
     bytes: usize,
     started: &'a AtomicUsize,
 }
@@ -41,15 +42,21 @@ impl ProcessSpawner for Answers<'_> {
         let text = format!("{number:<width$}", width = self.bytes);
         let answer = json!({
             "status": "SUCCESS",
-            "structured_output": { "outcome": 1, "context_delta": [text] }
+            "structured_output": { "outcome": 1, "context_delta": vec![text; self.notes] }
         });
         let output = ProcessOutput::new(ProcessExit::SUCCESS, answer.to_string(), String::new());
         Ok(Ready(Some(output)))
     }
 }
 
-/// Run a chain of `tasks`, and return how many started and how the run ended.
-fn run_chain(tasks: usize, bytes: usize) -> Result<(usize, Result<(), String>), String> {
+/// Run a chain of `tasks` with `notes` of `bytes` in each answer.
+///
+/// Returns how many started and how the run ended.
+fn run_chain(
+    tasks: usize,
+    notes: usize,
+    bytes: usize,
+) -> Result<(usize, Result<(), String>), String> {
     let scratch = ScratchDir::new("long-plan")?;
     let path = scratch.path().join("plan.yaml");
     let mut plan = "tasks:\n".to_owned();
@@ -62,7 +69,7 @@ fn run_chain(tasks: usize, bytes: usize) -> Result<(usize, Result<(), String>), 
     fs::write(&path, plan).map_err(|error| format!("write plan: {error}"))?;
     let opts = parse_run_plan_opts(&["run-plan", path.to_str().ok_or("non-utf8 plan")?])?;
     let started = AtomicUsize::new(0);
-    let answers = Answers { bytes, started: &started };
+    let answers = Answers { notes, bytes, started: &started };
     let ended = execute_plan_with_spawner(&opts, answers, |_| {}, |_| {});
     Ok((started.into_inner(), ended.map(drop).map_err(|error| error.to_string())))
 }
@@ -71,8 +78,18 @@ fn run_chain(tasks: usize, bytes: usize) -> Result<(usize, Result<(), String>), 
 #[test]
 #[should_panic(expected = "the plan stopped before its last task")]
 fn a_long_chain_of_ordinary_answers_ends() {
-    assert_eq!(run_chain(60, 1_000), Ok((60, Ok(()))), "short answers");
-    let long = run_chain(60, 2_500);
+    assert_eq!(run_chain(60, 1, 1_000), Ok((60, Ok(()))), "short answers");
+    let long = run_chain(60, 1, 2_500);
     assert!(long.is_ok(), "setup: {long:?}");
     assert_eq!(long, Ok((60, Ok(()))), "the plan stopped before its last task");
+}
+
+/// Known flaw: `T-BUG-LONG-PLAN-OUTGROWS-CONTEXT`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a task that was done stopped the plan")]
+fn a_long_chain_of_answers_with_some_notes_ends() {
+    assert_eq!(run_chain(60, 4, 20), Ok((60, Ok(()))), "four notes");
+    let more = run_chain(60, 5, 20);
+    assert!(more.is_ok(), "setup: {more:?}");
+    assert_eq!(more, Ok((60, Ok(()))), "a task that was done stopped the plan");
 }
