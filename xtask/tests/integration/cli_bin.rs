@@ -87,3 +87,38 @@ mod proptests {
         }
     }
 }
+
+/// `mado check` reads its input when that is not a terminal. So it waits forever when `xtask` has
+/// an input that nobody closes, as it does when an agent or a service starts it.
+///
+/// Known flaw: `T-BUG-XTASK-DOCS-WAITS-FOR-INPUT`. Remove `should_panic` with the fix.
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "the linter got the input of xtask")]
+fn docs_does_not_give_its_input_to_the_linter() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("xtask-docs-input-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let linter = dir.join("mado");
+    let script =
+        "#!/bin/sh\nif read -r line; then echo \"got $line\"; else echo 'got nothing'; fi\n";
+    std::fs::write(&linter, script).expect("a linter");
+    std::fs::set_permissions(&linter, std::fs::Permissions::from_mode(0o755)).expect("a mode");
+    let path = std::env::var("PATH").expect("a path");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("docs")
+        .env("PATH", format!("{}:{path}", dir.display()))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("xtask starts");
+    // With the fix nobody reads this, so that the write can fail.
+    drop(child.stdin.take().map(|mut input| input.write_all(b"input\n")));
+    let output = child.wait_with_output().expect("xtask ends");
+    drop(std::fs::remove_dir_all(&dir));
+    let told = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && told.contains("got "), "the linter did not run: {told}");
+    assert!(told.contains("got nothing"), "the linter got the input of xtask");
+}
