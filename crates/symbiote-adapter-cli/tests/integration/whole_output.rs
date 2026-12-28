@@ -416,3 +416,30 @@ fn answer_of_a_polled_run_counts_though_its_descendant_is_slow_to_go() {
         .find(|polled| *polled != Ok(None));
     assert_eq!(polled, Some(Ok(Some(WHOLE.to_owned()))));
 }
+
+/// Known flaw: `T-BUG-GATE-ERROR-OUTPUT-MAY-BE-CUT`. Remove `should_panic` with the fix.
+///
+/// The gate has exited, but the stderr reader has only passed on the first line.
+#[test]
+#[should_panic(expected = "gate returned before the stderr reader delivered the failure")]
+fn waits_for_the_gate_failure_on_stderr() {
+    let (reader, stderr) = ChildOutputStream::paired();
+    assert!(reader.send_bytes(b"checking\n".to_vec()));
+    let streams = Streams {
+        looks_until_gone: 0,
+        stdout: Some(ChildOutputStream::ready(Vec::new())),
+        stderr: Some(stderr),
+    };
+    let clock = Arc::new(ManualClock::new());
+    let mut runner = StdProcessRunner::with_clock_and_control(Arc::clone(&clock), streams);
+    let mut handle = runner.spawn(&spec("gate", Vec::new()).expect("command")).expect("spawn");
+    assert_eq!(handle.try_wait(), Ok(None));
+    let _ = clock.advance_millis(GRACE_MS);
+    let polled = handle.try_wait().expect("poll");
+    assert!(polled.is_none(), "gate returned before the stderr reader delivered the failure");
+    assert!(reader.send_bytes(b"failed".to_vec()));
+    assert!(reader.leader_output_was_read());
+    let output = handle.try_wait().expect("poll").expect("complete output");
+    assert_eq!(output.stderr, "checking\nfailed");
+    assert_eq!(output.exit, ProcessExit::SUCCESS);
+}
