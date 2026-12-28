@@ -2,7 +2,7 @@ use core::num::NonZeroU8;
 
 use proptest::prelude::*;
 
-use super::{ExitOutputFanout, GuardTag, PlaceId, TransitionId};
+use symbiote_petri::{ExitOutputFanout, GuardTag, PlaceId, TransitionId};
 
 proptest! {
     #[test]
@@ -26,9 +26,12 @@ proptest! {
     }
 
     #[test]
-    fn guard_tag_matches_range(raw in any::<u16>()) {
+    fn guard_tag_matches_range(raw in prop_oneof![Just(0u16), any::<u16>()]) {
         let expected = GuardTag::try_from_u16(raw);
         prop_assert_eq!(expected.is_some(), (1..=1024).contains(&raw));
+        if let Some(tag) = expected {
+            prop_assert_eq!(tag.as_u16(), raw);
+        }
         let raw_str = alloc::format!("{raw}");
         prop_assert_eq!(raw_str.parse::<GuardTag>().ok(), expected);
         let non_numeric = alloc::format!("x{raw}");
@@ -130,8 +133,8 @@ mod workflow_endpoints_serde {
         SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
     };
 
-    use super::super::WorkflowEndpoints;
     use super::*;
+    use symbiote_petri::WorkflowEndpoints;
 
     #[derive(Debug, PartialEq, Eq)]
     struct SerErr(String);

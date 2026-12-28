@@ -6,8 +6,7 @@ use proptest::prelude::*;
 #[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 
-use super::{ColoredToken, GuardedToken};
-use crate::id::GuardTag;
+use symbiote_petri::{ColoredToken, GuardTag, GuardedToken};
 
 proptest! {
     #[test]
@@ -156,8 +155,8 @@ mod colored_token {
             use proptest::prelude::*;
             use serde_json::Value;
 
-            use crate::id::GuardTag;
-            use crate::token::ColoredToken;
+            use symbiote_petri::ColoredToken;
+            use symbiote_petri::GuardTag;
 
             proptest! {
                 #[test]

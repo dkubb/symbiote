@@ -1406,11 +1406,3 @@ where
         RawTransitionBody::<A, G>::json_schema(generator)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/net.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/net.rs"]
-mod proptests;

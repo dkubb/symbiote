@@ -1,19 +1,20 @@
+#[path = "../common/splice_test_support.rs"]
+mod common_support;
+
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroU8;
 
-use proptest::prelude::*;
-
-use super::tests::{
+use common_support::{
     chain_wf, child_with_mid_and_terminal, g, multi_exit_child_wf, multi_mid_target_parent_wf, p,
     parallel_wf, simple_wf, t, terminal_parent_wf, two_writer_child_wf,
 };
-use super::{SpliceError, SpliceReservation};
-use crate::id::{ExitOutputFanout, GuardTag, PlaceId, TransitionId};
-use crate::net::{MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet, Transition};
-use crate::port::InputPort;
-use crate::workflow::WorkflowNet;
+use proptest::prelude::*;
+use symbiote_petri::{
+    ExitOutputFanout, GuardTag, InputPort, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS,
+    PetriNet, PlaceId, SpliceError, SpliceReservation, Transition, TransitionId, WorkflowNet,
+};
 
 /// Sibling size that leaves the two-place parent and child one unit below a limit of 1024.
 const EDGE_LEN: u16 = 1021;
@@ -21,48 +22,44 @@ const EDGE_LEN: u16 = 1021;
 mod splice_error {
     use super::*;
 
-    mod fmt {
+    mod display {
         use super::*;
 
-        mod display {
+        mod fmt {
             use super::*;
 
-            mod fmt {
-                use super::*;
-
-                proptest! {
-                    #[test]
-                    fn renders_non_empty_messages_with_numeric_ids(
-                        id_raw in 1u16..=4096u16,
-                        count in 2usize..=512usize,
-                    ) {
-                        if let (Some(place), Some(tr)) = (p(id_raw), t(id_raw)) {
-                            let variants = [
-                                SpliceError::UnknownTargetTransition(tr),
-                                SpliceError::PlaceLimitExceeded {
-                                    total: count,
-                                    max: MAX_PLACES,
-                                },
-                                SpliceError::TransitionLimitExceeded {
-                                    total: count,
-                                    max: MAX_TRANSITIONS,
-                                },
-                                SpliceError::OutputPortLimitExceeded {
-                                    transition: tr,
-                                    count,
-                                    max: MAX_OUTPUT_PLACES,
-                                },
-                                SpliceError::TerminalInDegreeExceeded {
-                                    place,
-                                    in_degree: count,
-                                },
-                                SpliceError::EmptyTargetOutputs,
-                                SpliceError::UnknownTargetOutputPlace(place),
-                                SpliceError::TargetOutputTargetsEntry(place),
-                            ];
-                            for err in variants {
-                                prop_assert!(!err.to_string().is_empty());
-                            }
+            proptest! {
+                #[test]
+                fn renders_non_empty_messages_with_numeric_ids(
+                    id_raw in 1u16..=4096u16,
+                    count in 2usize..=512usize,
+                ) {
+                    if let (Some(place), Some(tr)) = (p(id_raw), t(id_raw)) {
+                        let variants = [
+                            SpliceError::UnknownTargetTransition(tr),
+                            SpliceError::PlaceLimitExceeded {
+                                total: count,
+                                max: MAX_PLACES,
+                            },
+                            SpliceError::TransitionLimitExceeded {
+                                total: count,
+                                max: MAX_TRANSITIONS,
+                            },
+                            SpliceError::OutputPortLimitExceeded {
+                                transition: tr,
+                                count,
+                                max: MAX_OUTPUT_PLACES,
+                            },
+                            SpliceError::TerminalInDegreeExceeded {
+                                place,
+                                in_degree: count,
+                            },
+                            SpliceError::EmptyTargetOutputs,
+                            SpliceError::UnknownTargetOutputPlace(place),
+                            SpliceError::TargetOutputTargetsEntry(place),
+                        ];
+                        for err in variants {
+                            prop_assert!(!err.to_string().is_empty());
                         }
                     }
                 }
@@ -1160,7 +1157,6 @@ mod workflow_net {
                 }
             }
 
-
             #[test]
             fn enforces_unknown_target_budgets_and_terminals(
                 scenario in 0u8..=5u8,
@@ -1323,6 +1319,8 @@ mod workflow_net {
     }
 
     mod splice_isolated {
+        use alloc::borrow::ToOwned;
+
         use super::*;
 
         proptest! {
@@ -1357,6 +1355,63 @@ mod workflow_net {
                     {
                         let res = parent.splice_isolated(t2, &cwf);
                         prop_assert_eq!(res.is_ok(), !extra_writer);
+                    }
+                }
+            }
+
+            #[test]
+            fn rejects_unknown_target_and_accepts_valid_splices(
+                unknown_raw in 10u16..=64,
+            ) {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                if let (Some(unknown_t), Ok(tr)) = (
+                    TransitionId::try_from_u16(unknown_raw),
+                    Transition::try_atomic(
+                        t1,
+                        vec![InputPort::<GuardTag>::dependency(p1, None)],
+                        vec![p2],
+                        "step".to_owned(),
+                    ),
+                ) && let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![tr])
+                    && let Ok(wf) = WorkflowNet::try_new(net, p1, p2, Vec::new())
+                {
+                    prop_assert_eq!(
+                        wf.splice_isolated(unknown_t, &wf),
+                        Err(SpliceError::UnknownTargetTransition(unknown_t))
+                    );
+                    prop_assert!(wf.splice_isolated(t1, &wf).is_ok());
+                    let p3 = PlaceId::const_new::<3>();
+                    let p4 = PlaceId::const_new::<4>();
+                    let t2 = TransitionId::const_new::<2>();
+                    if let (Ok(pt1), Ok(pt2), Ok(ct1)) = (
+                        Transition::try_atomic(
+                            t1,
+                            vec![InputPort::<GuardTag>::dependency(p1, None)],
+                            vec![p2],
+                            "p1".to_owned(),
+                        ),
+                        Transition::try_atomic(
+                            t2,
+                            vec![InputPort::<GuardTag>::dependency(p2, None)],
+                            vec![p3],
+                            "p2".to_owned(),
+                        ),
+                        Transition::try_atomic(
+                            t1,
+                            vec![InputPort::<GuardTag>::dependency(p1, None)],
+                            vec![p2, p4],
+                            "c1".to_owned(),
+                        ),
+                    ) && let (Ok(pnet), Ok(cnet)) = (
+                        PetriNet::try_new(vec![p1, p2, p3], vec![pt1, pt2]),
+                        PetriNet::try_new(vec![p1, p2, p4], vec![ct1]),
+                    ) && let (Ok(parent_wf), Ok(child_wf)) = (
+                        WorkflowNet::try_new(pnet, p1, p3, Vec::new()),
+                        WorkflowNet::try_new(cnet, p1, p2, vec![p4]),
+                    ) {
+                        prop_assert!(parent_wf.splice(t1, &child_wf).is_ok());
                     }
                 }
             }
@@ -1567,73 +1622,6 @@ mod workflow_net {
                             prop_assert_eq!(iso.target_outputs(), target_outputs.as_slice());
                         }
                     }
-                }
-            }
-        }
-    }
-
-    mod splice_isolated_and_assembly_guards {
-        use alloc::borrow::ToOwned;
-
-        use super::*;
-
-        proptest! {
-            #[test]
-            fn rejects_unknown_target_excess_outputs_and_colliding_remapped_endpoints(
-                unknown_raw in 10u16..=64,
-            ) {
-                let p1 = PlaceId::const_new::<1>();
-                let p2 = PlaceId::const_new::<2>();
-                let t1 = TransitionId::const_new::<1>();
-                if let (Some(unknown_t), Ok(tr)) = (
-                    TransitionId::try_from_u16(unknown_raw),
-                    Transition::try_atomic(
-                        t1,
-                        vec![InputPort::<GuardTag>::dependency(p1, None)],
-                        vec![p2],
-                        "step".to_owned(),
-                    ),
-                ) && let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![tr])
-                    && let Ok(wf) = WorkflowNet::try_new(net, p1, p2, Vec::new())
-                {
-                    prop_assert_eq!(
-                        wf.splice_isolated(unknown_t, &wf),
-                        Err(SpliceError::UnknownTargetTransition(unknown_t))
-                    );
-                    // Verify both `splice` and `splice_isolated` succeed on valid multi-transition / terminal shapes.
-                    prop_assert!(wf.splice_isolated(t1, &wf).is_ok());
-                    let p3 = PlaceId::const_new::<3>();
-                    let p4 = PlaceId::const_new::<4>();
-                    let t2 = TransitionId::const_new::<2>();
-                    if let (Ok(pt1), Ok(pt2), Ok(ct1)) = (
-                        Transition::try_atomic(
-                            t1,
-                            vec![InputPort::<GuardTag>::dependency(p1, None)],
-                            vec![p2],
-                            "p1".to_owned(),
-                        ),
-                        Transition::try_atomic(
-                            t2,
-                            vec![InputPort::<GuardTag>::dependency(p2, None)],
-                            vec![p3],
-                            "p2".to_owned(),
-                        ),
-                        Transition::try_atomic(
-                            t1,
-                            vec![InputPort::<GuardTag>::dependency(p1, None)],
-                            vec![p2, p4],
-                            "c1".to_owned(),
-                        ),
-                    ) && let (Ok(pnet), Ok(cnet)) = (
-                        PetriNet::try_new(vec![p1, p2, p3], vec![pt1, pt2]),
-                        PetriNet::try_new(vec![p1, p2, p4], vec![ct1]),
-                    ) && let (Ok(parent_wf), Ok(child_wf)) = (
-                        WorkflowNet::try_new(pnet, p1, p3, Vec::new()),
-                        WorkflowNet::try_new(cnet, p1, p2, vec![p4]),
-                    ) {
-                        prop_assert!(parent_wf.splice(t1, &child_wf).is_ok());
-                    }
-
                 }
             }
         }

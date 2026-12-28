@@ -3,8 +3,7 @@ use alloc::vec::Vec;
 
 use proptest::prelude::*;
 
-use super::Marking;
-use crate::id::PlaceId;
+use symbiote_petri::{Marking, PlaceId};
 
 proptest! {
     #[test]

@@ -214,7 +214,3 @@ impl<A, G: Eq> WorkflowNet<A, G> {
         self.net().fire(marking, transition_id, selected_indices, produced_token)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/property/fire.rs"]
-mod proptests;

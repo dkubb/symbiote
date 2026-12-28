@@ -474,11 +474,3 @@ where
         RawWorkflowNet::<A, G>::json_schema(generator)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/workflow.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/workflow.rs"]
-mod proptests;

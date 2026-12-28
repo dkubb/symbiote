@@ -2,13 +2,10 @@ use alloc::vec;
 
 use proptest::prelude::*;
 
-use super::FireError;
-use crate::id::{GuardTag, PlaceId, TransitionId};
-use crate::marking::Marking;
-use crate::net::{PetriNet, Transition};
-use crate::port::InputPort;
-use crate::token::ColoredToken;
-use crate::workflow::WorkflowNet;
+use symbiote_petri::{
+    ColoredToken, FireError, GuardTag, InputPort, Marking, PetriNet, PlaceId, Transition,
+    TransitionId, WorkflowNet,
+};
 
 proptest! {
     #[test]

@@ -1,238 +1,66 @@
+#[path = "../common/splice_test_support.rs"]
+mod common_support;
+
 use alloc::collections::BTreeSet;
 use alloc::string::ToString;
 use alloc::vec;
-use alloc::vec::Vec;
 
-use super::{SpliceError, SpliceReservation};
-use crate::id::{ExitOutputFanout, GuardTag, PlaceId, TransitionId};
-use crate::net::{MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet, Transition};
-use crate::port::InputPort;
-use crate::siblings::SiblingUsage;
-use crate::workflow::WorkflowNet;
-
-pub(super) fn p(raw: u16) -> Option<PlaceId> {
-    PlaceId::try_from_u16(raw)
-}
-
-pub(super) fn t(raw: u16) -> Option<TransitionId> {
-    TransitionId::try_from_u16(raw)
-}
-
-pub(super) fn g(raw: u16) -> Option<GuardTag> {
-    GuardTag::try_from_u16(raw)
-}
-
-pub(super) fn simple_wf(
-    p_in: u16,
-    p_out: u16,
-    tr_id: u16,
-    action: u8,
-) -> Option<WorkflowNet<u8, GuardTag>> {
-    let p1 = p(p_in)?;
-    let p2 = p(p_out)?;
-    let tr =
-        Transition::try_atomic(t(tr_id)?, vec![InputPort::dependency(p1, None)], vec![p2], action)
-            .ok()?;
-    let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
-    WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
-}
-
-/// Linear net over places `first..first + places` and transitions `first_tr..`.
-pub(super) fn chain_wf(
-    first: u16,
-    places: u16,
-    first_tr: u16,
-) -> Option<WorkflowNet<u8, GuardTag>> {
-    let ids: Vec<PlaceId> = (first..first + places).map(p).collect::<Option<_>>()?;
-    let trs: Vec<Transition<u8, GuardTag>> = ids
-        .windows(2)
-        .zip(first_tr..)
-        .map(|(pair, tr)| {
-            Transition::try_atomic(
-                t(tr)?,
-                vec![InputPort::dependency(pair[0], None)],
-                vec![pair[1]],
-                3,
-            )
-            .ok()
-        })
-        .collect::<Option<_>>()?;
-    let (&entry, &exit) = ids.first().zip(ids.last())?;
-    WorkflowNet::try_new(PetriNet::try_new(ids, trs).ok()?, entry, exit, Vec::new()).ok()
-}
-
-/// Two-place net with `transitions` guarded alternatives between `p3` and `p4`.
-pub(super) fn parallel_wf(transitions: u16) -> Option<WorkflowNet<u8, GuardTag>> {
-    let (p3, p4) = p(3).zip(p(4))?;
-    let trs: Vec<Transition<u8, GuardTag>> = (1..=transitions)
-        .map(|raw| {
-            Transition::try_atomic(
-                t(raw + 1)?,
-                vec![InputPort::dependency(p3, Some(g(raw)?))],
-                vec![p4],
-                4,
-            )
-            .ok()
-        })
-        .collect::<Option<_>>()?;
-    WorkflowNet::try_new(PetriNet::try_new(vec![p3, p4], trs).ok()?, p3, p4, Vec::new()).ok()
-}
-
-pub(super) fn terminal_parent_wf() -> Option<WorkflowNet<u8, GuardTag>> {
-    let p1 = p(1)?;
-    let p2 = p(2)?;
-    let p3 = p(3)?;
-    let net = PetriNet::try_new(
-        vec![p1, p2, p3],
-        vec![
-            Transition::try_atomic(
-                t(1)?,
-                vec![InputPort::dependency(p1, Some(g(1)?))],
-                vec![p2],
-                1,
-            )
-            .ok()?,
-            Transition::try_atomic(
-                t(2)?,
-                vec![InputPort::dependency(p1, Some(g(2)?))],
-                vec![p3],
-                2,
-            )
-            .ok()?,
-        ],
-    )
-    .ok()?;
-    WorkflowNet::try_new(net, p1, p2, vec![p3]).ok()
-}
-
-pub(super) fn two_writer_child_wf() -> Option<WorkflowNet<u8, GuardTag>> {
-    let p1 = p(1)?;
-    let p2 = p(2)?;
-    let net = PetriNet::try_new(
-        vec![p1, p2],
-        vec![
-            Transition::try_atomic(
-                t(1)?,
-                vec![InputPort::dependency(p1, Some(g(1)?))],
-                vec![p2],
-                10,
-            )
-            .ok()?,
-            Transition::try_atomic(
-                t(2)?,
-                vec![InputPort::dependency(p1, Some(g(2)?))],
-                vec![p2],
-                11,
-            )
-            .ok()?,
-        ],
-    )
-    .ok()?;
-    WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
-}
-
-pub(super) fn child_with_mid_and_terminal() -> Option<WorkflowNet<u8, GuardTag>> {
-    let p1 = p(1)?;
-    let p2 = p(2)?;
-    let p3 = p(3)?;
-    let p4 = p(4)?;
-    let net = PetriNet::try_new(
-        vec![p1, p2, p3, p4],
-        vec![
-            Transition::try_atomic(t(1)?, vec![InputPort::dependency(p1, None)], vec![p2, p4], 10)
-                .ok()?,
-            Transition::try_atomic(t(2)?, vec![InputPort::dependency(p2, None)], vec![p3], 11)
-                .ok()?,
-        ],
-    )
-    .ok()?;
-    WorkflowNet::try_new(net, p1, p3, vec![p4]).ok()
-}
-
-pub(super) fn multi_exit_child_wf(exit_reps: usize) -> Option<WorkflowNet<u8, GuardTag>> {
-    let p1 = p(1)?;
-    let p2 = p(2)?;
-    let tr = Transition::try_atomic(
-        t(1)?,
-        vec![InputPort::dependency(p1, None)],
-        vec![p2; exit_reps],
-        2u8,
-    )
-    .ok()?;
-    let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
-    WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
-}
-
-pub(super) fn multi_mid_target_parent_wf(target_reps: usize) -> Option<WorkflowNet<u8, GuardTag>> {
-    let p1 = p(1)?;
-    let p2 = p(2)?;
-    let p3 = p(3)?;
-    let tr1 = Transition::try_atomic(
-        t(1)?,
-        vec![InputPort::dependency(p1, None)],
-        vec![p2; target_reps],
-        1u8,
-    )
-    .ok()?;
-    let tr2 =
-        Transition::try_atomic(t(2)?, vec![InputPort::dependency(p2, None)], vec![p3], 2u8).ok()?;
-    let net = PetriNet::try_new(vec![p1, p2, p3], vec![tr1, tr2]).ok()?;
-    WorkflowNet::try_new(net, p1, p3, Vec::new()).ok()
-}
+use common_support::{
+    chain_wf, child_with_mid_and_terminal, multi_exit_child_wf, multi_mid_target_parent_wf,
+    parallel_wf, simple_wf, terminal_parent_wf, two_writer_child_wf,
+};
+use symbiote_petri::{
+    ExitOutputFanout, GuardTag, IsolatedSplice, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS,
+    PlaceId, SpliceError, SpliceReservation, SplicedWorkflowNet, Transition, TransitionId,
+    WorkflowNet,
+};
 
 mod splice_error {
     use super::*;
 
-    mod fmt {
+    mod display {
         use super::*;
 
-        mod display {
+        mod fmt {
             use super::*;
 
-            mod fmt {
-                use super::*;
-
-                #[test]
-                fn formats_every_variant_with_diagnostic_details() {
-                    let cases = [
-                        (SpliceError::UnknownTargetTransition(TransitionId::const_new::<7>()), "7"),
-                        (
-                            SpliceError::PlaceLimitExceeded {
-                                total: MAX_PLACES + 1,
-                                max: MAX_PLACES,
-                            },
-                            "1025",
-                        ),
-                        (
-                            SpliceError::TransitionLimitExceeded {
-                                total: MAX_TRANSITIONS + 2,
-                                max: MAX_TRANSITIONS,
-                            },
-                            "1026",
-                        ),
-                        (
-                            SpliceError::OutputPortLimitExceeded {
-                                transition: TransitionId::const_new::<3>(),
-                                count: 66,
-                                max: 64,
-                            },
-                            "66",
-                        ),
-                        (
-                            SpliceError::TerminalInDegreeExceeded {
-                                place: PlaceId::const_new::<5>(),
-                                in_degree: 2,
-                            },
-                            "in-degree 2",
-                        ),
-                        (SpliceError::EmptyTargetOutputs, "at least one place"),
-                        (SpliceError::UnknownTargetOutputPlace(PlaceId::const_new::<9>()), "9"),
-                        (SpliceError::TargetOutputTargetsEntry(PlaceId::const_new::<1>()), "entry"),
-                    ];
-                    for (err, needle) in cases {
-                        let rendered = err.to_string();
-                        assert!(rendered.contains(needle));
-                    }
+            #[test]
+            fn formats_every_variant_with_diagnostic_details() {
+                let cases = [
+                    (SpliceError::UnknownTargetTransition(TransitionId::const_new::<7>()), "7"),
+                    (
+                        SpliceError::PlaceLimitExceeded { total: MAX_PLACES + 1, max: MAX_PLACES },
+                        "1025",
+                    ),
+                    (
+                        SpliceError::TransitionLimitExceeded {
+                            total: MAX_TRANSITIONS + 2,
+                            max: MAX_TRANSITIONS,
+                        },
+                        "1026",
+                    ),
+                    (
+                        SpliceError::OutputPortLimitExceeded {
+                            transition: TransitionId::const_new::<3>(),
+                            count: 66,
+                            max: 64,
+                        },
+                        "66",
+                    ),
+                    (
+                        SpliceError::TerminalInDegreeExceeded {
+                            place: PlaceId::const_new::<5>(),
+                            in_degree: 2,
+                        },
+                        "in-degree 2",
+                    ),
+                    (SpliceError::EmptyTargetOutputs, "at least one place"),
+                    (SpliceError::UnknownTargetOutputPlace(PlaceId::const_new::<9>()), "9"),
+                    (SpliceError::TargetOutputTargetsEntry(PlaceId::const_new::<1>()), "entry"),
+                ];
+                for (err, needle) in cases {
+                    let rendered = err.to_string();
+                    assert!(rendered.contains(needle));
                 }
             }
         }
@@ -257,7 +85,6 @@ mod splice_reservation {
         #[test]
         fn initializes_zero_reservations_and_unit_fanout() {
             let res = SpliceReservation::empty();
-            assert_eq!(res.siblings, SiblingUsage::empty());
             assert_eq!(res.extra_terminal_targets(), &[]);
             assert_eq!(res.exit_output_fanout(), ExitOutputFanout::ONE);
         }
@@ -267,25 +94,42 @@ mod splice_reservation {
         use super::*;
 
         #[test]
-        fn records_every_identifier_of_every_sibling() {
-            let checked = chain_wf(3, 3, 2).zip(simple_wf(9, 7, 8, 1)).map(|(first, second)| {
-                assert_eq!(
-                    SpliceReservation::for_siblings([&first, &second]).siblings,
-                    SiblingUsage::empty()
-                        .with_sibling(
-                            PlaceId::const_new::<3>(),
-                            PlaceId::const_new::<5>(),
-                            &[PlaceId::const_new::<4>()],
-                            &[TransitionId::const_new::<2>(), TransitionId::const_new::<3>()],
-                        )
-                        .with_sibling(
-                            PlaceId::const_new::<9>(),
-                            PlaceId::const_new::<7>(),
-                            &[],
-                            &[TransitionId::const_new::<8>()],
-                        )
-                );
-            });
+        fn reserves_every_identifier_of_every_sibling() {
+            let checked = chain_wf(3, 3, 2)
+                .zip(simple_wf(9, 7, 8, 1))
+                .zip(simple_wf(1, 2, 1, 1))
+                .zip(chain_wf(1, 3, 1))
+                .map(|(((first, second), parent), child)| {
+                    let reservation = SpliceReservation::for_siblings([&first, &second]);
+                    let spliced = parent.splice_with_reservation(
+                        TransitionId::const_new::<1>(),
+                        &child,
+                        &reservation,
+                    );
+                    assert!(spliced.is_ok());
+                    if let Ok(spliced) = spliced {
+                        let reserved_places: BTreeSet<PlaceId> = first
+                            .net()
+                            .places()
+                            .iter()
+                            .chain(second.net().places().iter())
+                            .copied()
+                            .collect();
+                        let reserved_trs: BTreeSet<TransitionId> = first
+                            .net()
+                            .transitions()
+                            .iter()
+                            .chain(second.net().transitions().iter())
+                            .map(Transition::id)
+                            .collect();
+                        for mapped_p in spliced.place_map().values() {
+                            assert!(!reserved_places.contains(mapped_p));
+                        }
+                        for mapped_t in spliced.transition_map().values() {
+                            assert!(!reserved_trs.contains(mapped_t));
+                        }
+                    }
+                });
             assert_eq!(checked, Some(()));
         }
 
@@ -293,6 +137,49 @@ mod splice_reservation {
         fn of_no_siblings_is_empty() {
             let none: [&WorkflowNet<u8, GuardTag>; 0] = [];
             assert_eq!(SpliceReservation::for_siblings(none), SpliceReservation::empty());
+        }
+
+        #[test]
+        fn never_runs_out_of_identifiers_at_the_worst_sibling_shape() {
+            let checked = (|| -> Option<()> {
+                let parent = simple_wf(1, 2, 1, 1)?;
+                let child = simple_wf(1, 2, 1, 2)?;
+                let mut siblings = Vec::with_capacity(1022);
+                for idx in 0..1021u16 {
+                    siblings.push(simple_wf(3 + 2 * idx, 4 + 2 * idx, 2 + idx, 1)?);
+                }
+                let max_res = SpliceReservation::for_siblings(siblings.iter());
+                let isolated = parent.splice_isolated_with_reservation(
+                    TransitionId::const_new::<1>(),
+                    &child,
+                    &[PlaceId::const_new::<2>()],
+                    &max_res,
+                );
+                assert!(isolated.is_ok());
+                if let Ok(isolated) = isolated {
+                    let mapped: Vec<u16> =
+                        isolated.place_map().values().map(|id| id.as_u16()).collect();
+                    assert_eq!(mapped, vec![2045u16, 2046]);
+                    let mapped_trs: Vec<u16> =
+                        isolated.transition_map().values().map(|id| id.as_u16()).collect();
+                    assert_eq!(mapped_trs, vec![1023u16]);
+                }
+
+                // Adding one more two-place sibling pushes logical places to 1025 > MAX_PLACES.
+                siblings.push(simple_wf(2045, 2046, 1023, 1)?);
+                let over_res = SpliceReservation::for_siblings(siblings.iter());
+                assert_eq!(
+                    parent.splice_isolated_with_reservation(
+                        TransitionId::const_new::<1>(),
+                        &child,
+                        &[PlaceId::const_new::<2>()],
+                        &over_res,
+                    ),
+                    Err(SpliceError::PlaceLimitExceeded { total: MAX_PLACES + 1, max: MAX_PLACES })
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
         }
     }
 
@@ -350,7 +237,7 @@ mod splice_reservation {
 mod spliced_workflow_net {
     use super::*;
 
-    fn sample_spliced() -> Option<super::super::SplicedWorkflowNet<u8, GuardTag>> {
+    fn sample_spliced() -> Option<SplicedWorkflowNet<u8, GuardTag>> {
         let parent = simple_wf(1, 2, 1, 1)?;
         let child = child_with_mid_and_terminal()?;
         parent.splice(TransitionId::const_new::<1>(), &child).ok()
@@ -440,7 +327,7 @@ mod spliced_workflow_net {
 mod isolated_splice {
     use super::*;
 
-    fn sample_isolated() -> Option<super::super::IsolatedSplice<u8, GuardTag>> {
+    fn sample_isolated() -> Option<IsolatedSplice<u8, GuardTag>> {
         let parent = simple_wf(1, 2, 1, 1)?;
         let child = child_with_mid_and_terminal()?;
         parent.splice_isolated(TransitionId::const_new::<1>(), &child).ok()
@@ -736,7 +623,7 @@ mod workflow_net {
 
         #[test]
         fn mixed_exit_and_non_exit_rewrite_preserves_distinct_repeated_target_order() {
-            use crate::{InputPort, PetriNet};
+            use symbiote_petri::{InputPort, PetriNet};
 
             let [p1, p2, p3, p4] = [
                 PlaceId::const_new::<1>(),

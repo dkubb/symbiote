@@ -183,11 +183,3 @@ where
         })
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/token.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/token.rs"]
-mod proptests;

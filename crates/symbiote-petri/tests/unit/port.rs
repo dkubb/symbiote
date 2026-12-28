@@ -1,5 +1,4 @@
-use super::InputPort;
-use crate::id::{GuardTag, PlaceId, PortKind};
+use symbiote_petri::{GuardTag, InputPort, PlaceId, PortKind};
 
 #[test]
 fn input_port_constructors_preserve_fields() {
@@ -104,8 +103,8 @@ mod input_port {
         mod schema_id {
             use schemars::JsonSchema;
 
-            use crate::id::GuardTag;
-            use crate::port::InputPort;
+            use symbiote_petri::GuardTag;
+            use symbiote_petri::InputPort;
 
             #[test]
             fn includes_guard_parameter_id() {

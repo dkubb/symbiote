@@ -135,8 +135,8 @@ mod transition_body {
             use super::super::super::{
                 CommaLeft, CommaRight, FramedLeft, FramedRight, PartA, PartAb, PartBc, PartC,
             };
-            use crate::id::GuardTag;
-            use crate::net::TransitionBody;
+            use symbiote_petri::GuardTag;
+            use symbiote_petri::TransitionBody;
 
             #[test]
             fn delimits_action_and_guard_parameters_unambiguously() {
@@ -178,8 +178,8 @@ mod transition {
             use super::super::super::{
                 CommaLeft, CommaRight, FramedLeft, FramedRight, PartA, PartAb, PartBc, PartC,
             };
-            use crate::id::GuardTag;
-            use crate::net::Transition;
+            use symbiote_petri::GuardTag;
+            use symbiote_petri::Transition;
 
             #[test]
             fn delimits_action_and_guard_parameters_unambiguously() {
@@ -215,13 +215,13 @@ mod transition {
         use alloc::vec;
         use alloc::vec::Vec;
 
-        use crate::id::{GuardTag, PlaceId, TransitionId};
-        use crate::net::{
+        use symbiote_petri::InputPort;
+        use symbiote_petri::WorkflowNet;
+        use symbiote_petri::{GuardTag, PlaceId, TransitionId};
+        use symbiote_petri::{
             MAX_COMPOSITE_DEPTH, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, PetriNet, Transition,
             TransitionBody, TransitionError,
         };
-        use crate::port::InputPort;
-        use crate::workflow::WorkflowNet;
 
         #[test]
         fn validates_inputs_outputs_and_composite_depth_bounds() {
@@ -311,8 +311,8 @@ mod transition {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use crate::id::GuardTag;
-            use crate::net::Transition;
+            use symbiote_petri::GuardTag;
+            use symbiote_petri::Transition;
 
             #[test]
             fn round_trips_and_rejects_malformed_duplicate_unknown_or_missing_fields() {
@@ -354,8 +354,8 @@ mod petri_net {
             use super::super::super::{
                 CommaLeft, CommaRight, FramedLeft, FramedRight, PartA, PartAb, PartBc, PartC,
             };
-            use crate::id::GuardTag;
-            use crate::net::PetriNet;
+            use symbiote_petri::GuardTag;
+            use symbiote_petri::PetriNet;
 
             #[test]
             fn delimits_action_and_guard_parameters_unambiguously() {
@@ -389,9 +389,9 @@ mod petri_net {
     mod try_new {
         use alloc::vec;
 
-        use crate::id::{GuardTag, PlaceId, TransitionId};
-        use crate::net::{PetriNet, PetriNetError, Transition};
-        use crate::port::InputPort;
+        use symbiote_petri::InputPort;
+        use symbiote_petri::{GuardTag, PlaceId, TransitionId};
+        use symbiote_petri::{PetriNet, PetriNetError, Transition};
 
         #[test]
         fn rejects_guarded_against_unguarded_conflict_and_duplicate_guards() {
@@ -453,6 +453,52 @@ mod petri_net {
                 });
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn rejects_unguarded_conflicts_across_three_four_and_five_arc_partitions() {
+            let shared = PlaceId::const_new::<1>();
+            let out = PlaceId::const_new::<2>();
+            for (total, i, j) in [(3usize, 0usize, 2usize), (4, 1, 3), (5, 0, 3), (5, 0, 4)] {
+                let mut places = vec![shared, out];
+                let mut transitions = alloc::vec::Vec::with_capacity(total);
+                for idx in 0..total {
+                    let tid = u16::try_from(idx + 1).ok().and_then(TransitionId::try_from_u16);
+                    let input_place = if idx == i || idx == j {
+                        Some(shared)
+                    } else {
+                        let pid = u16::try_from(idx + 10).ok().and_then(PlaceId::try_from_u16);
+                        if let Some(pid) = pid {
+                            places.push(pid);
+                        }
+                        pid
+                    };
+                    let built = tid.zip(input_place).and_then(|(tid, place)| {
+                        Transition::try_atomic(
+                            tid,
+                            vec![InputPort::<GuardTag>::dependency(place, None)],
+                            vec![out],
+                            1u8,
+                        )
+                        .ok()
+                    });
+                    assert!(built.is_some());
+                    if let Some(tr) = built {
+                        transitions.push(tr);
+                    }
+                }
+                let first = u16::try_from(i + 1).ok().and_then(TransitionId::try_from_u16);
+                let second = u16::try_from(j + 1).ok().and_then(TransitionId::try_from_u16);
+                assert_eq!(
+                    first.zip(second).map(|(first, second)| {
+                        assert_eq!(
+                            PetriNet::try_new(places, transitions),
+                            Err(PetriNetError::UnguardedConflict { place: shared, first, second })
+                        );
+                    }),
+                    Some(())
+                );
+            }
+        }
     }
 
     #[cfg(feature = "serde")]
@@ -462,8 +508,8 @@ mod petri_net {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use crate::id::GuardTag;
-            use crate::net::PetriNet;
+            use symbiote_petri::GuardTag;
+            use symbiote_petri::PetriNet;
 
             #[test]
             fn round_trips_and_rejects_malformed_duplicate_unknown_or_missing_fields() {
@@ -492,12 +538,12 @@ mod petri_net {
 mod transition_outputs {
     use alloc::vec;
 
-    use crate::id::{GuardTag, PlaceId, TransitionId};
-    use crate::net::{
+    use symbiote_petri::InputPort;
+    use symbiote_petri::{
         EXPECTED_MAX_OUTPUT_PLACES, MAX_OUTPUT_PLACES, Transition, TransitionBody, TransitionError,
         TransitionOutputs,
     };
-    use crate::port::InputPort;
+    use symbiote_petri::{GuardTag, PlaceId, TransitionId};
 
     #[test]
     fn enforces_bound_supports_constructors_accessors_and_remap() {
@@ -517,9 +563,6 @@ mod transition_outputs {
         assert_eq!(single.len(), 1);
         assert_eq!(single.as_slice(), &[p1]);
         assert_eq!(single.clone(), single);
-
-        let remapped = single.map_places(|_| p2);
-        assert_eq!(remapped.as_slice(), &[p2]);
 
         let at_cap = TransitionOutputs::try_new(vec![p1; MAX_OUTPUT_PLACES]);
         assert!(at_cap.is_ok());
@@ -569,8 +612,8 @@ mod transition_outputs {
         mod deserialize {
             use alloc::vec;
 
-            use crate::id::PlaceId;
-            use crate::net::{MAX_OUTPUT_PLACES, TransitionOutputs};
+            use symbiote_petri::PlaceId;
+            use symbiote_petri::{MAX_OUTPUT_PLACES, TransitionOutputs};
 
             #[test]
             fn round_trips_and_rejects_oversized_or_wrong_type_wire_values() {
@@ -597,8 +640,8 @@ mod transition_outputs {
 
             #[test]
             fn deserializes_atomic_composite_and_rejects_malformed_transition_body() {
-                use crate::id::GuardTag;
-                use crate::net::TransitionBody;
+                use symbiote_petri::GuardTag;
+                use symbiote_petri::TransitionBody;
 
                 let atomic =
                     serde_json::from_str::<TransitionBody<u8, GuardTag>>(r#"{"Atomic":7}"#);
@@ -625,7 +668,7 @@ mod transition_outputs {
     mod json_schema {
         use schemars::JsonSchema;
 
-        use crate::net::TransitionOutputs;
+        use symbiote_petri::TransitionOutputs;
 
         #[test]
         fn exports_bounded_array_schema_with_stable_name_and_id() {

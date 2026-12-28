@@ -9,14 +9,12 @@ use proptest::prelude::*;
 use schemars::JsonSchema;
 
 #[cfg(any(feature = "serde", feature = "schemars"))]
-use super::TransitionBody;
-use super::{
-    MAX_COMPOSITE_DEPTH, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet,
-    PetriNetError, Transition, TransitionError, TransitionOutputs,
+use symbiote_petri::TransitionBody;
+use symbiote_petri::{
+    GuardTag, InputPort, MAX_COMPOSITE_DEPTH, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES,
+    MAX_TRANSITIONS, PetriNet, PetriNetError, PlaceId, Transition, TransitionError, TransitionId,
+    TransitionOutputs, WorkflowNet,
 };
-use crate::id::{GuardTag, PlaceId, TransitionId};
-use crate::port::InputPort;
-use crate::workflow::WorkflowNet;
 
 fn simple_atomic_workflow(label: &str) -> Option<WorkflowNet<String, GuardTag>> {
     let p1 = PlaceId::const_new::<1>();
@@ -39,6 +37,7 @@ proptest! {
     ) {
         let def = TransitionOutputs::default();
         prop_assert!(def.is_empty());
+        prop_assert_eq!(def.len(), 0);
         prop_assert_eq!(&*def, &[] as &[PlaceId]);
         prop_assert_eq!(def.as_ref(), &[] as &[PlaceId]);
 
@@ -53,6 +52,8 @@ proptest! {
         } else {
             prop_assert!(res.is_ok());
             if let Ok(outputs) = res {
+                prop_assert_eq!(outputs.len(), raw_places.len());
+                prop_assert_eq!(outputs.is_empty(), raw_places.is_empty());
                 prop_assert_eq!(&*outputs, raw_places.as_slice());
                 prop_assert_eq!(outputs.as_ref(), raw_places.as_slice());
                 #[cfg(feature = "serde")]
@@ -144,6 +145,7 @@ proptest! {
             let tr = Transition::try_atomic(t1, inputs, vec![p2], label.clone());
             prop_assert!(tr.is_ok());
             if let Ok(tr) = tr {
+                prop_assert!(tr.is_atomic());
                 prop_assert!(!tr.is_composite());
                 prop_assert_eq!(tr.dependency_inputs().count(), dep_count);
                 prop_assert_eq!(tr.control_inputs().count(), ctrl_count);
@@ -161,6 +163,7 @@ proptest! {
                 );
                 prop_assert!(comp.is_ok());
                 if let Ok(comp) = comp {
+                    prop_assert!(!comp.is_atomic());
                     prop_assert!(comp.is_composite());
                     #[cfg(feature = "serde")]
                     {
@@ -595,8 +598,75 @@ mod transition {
     }
 }
 
-#[cfg(feature = "schemars")]
 mod petri_net {
+    mod try_new {
+        use super::super::*;
+
+        fn conflict_pair_case() -> impl Strategy<Value = (usize, usize, usize)> {
+            (3usize..=5).prop_flat_map(|count| {
+                (0..count - 1).prop_flat_map(move |first| {
+                    ((first + 1)..count).prop_map(move |second| (count, first, second))
+                })
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn petri_net_detects_conflict_at_any_pair_position(
+                (count, first_idx, second_idx) in conflict_pair_case(),
+            ) {
+                let shared = PlaceId::const_new::<1>();
+                let out = PlaceId::const_new::<2>();
+                let check_pair = |total: usize, i: usize, j: usize| {
+                    let mut places = vec![shared, out];
+                    let mut transitions = Vec::with_capacity(total);
+                    for idx in 0..total {
+                        let tid_raw = u16::try_from(idx + 1).expect("bounded");
+                        let tid = TransitionId::try_from_u16(tid_raw).expect("valid tid");
+                        let input_place = if idx == i || idx == j {
+                            shared
+                        } else {
+                            let pid_raw = u16::try_from(idx + 10).expect("bounded");
+                            let pid = PlaceId::try_from_u16(pid_raw).expect("valid pid");
+                            places.push(pid);
+                            pid
+                        };
+                        let tr = Transition::try_atomic(
+                            tid,
+                            vec![InputPort::<GuardTag>::dependency(input_place, None)],
+                            vec![out],
+                            "a".to_owned(),
+                        )
+                        .expect("valid transition");
+                        transitions.push(tr);
+                    }
+                    let first_tid =
+                        TransitionId::try_from_u16(u16::try_from(i + 1).expect("bounded"))
+                            .expect("valid first tid");
+                    let second_tid =
+                        TransitionId::try_from_u16(u16::try_from(j + 1).expect("bounded"))
+                            .expect("valid second tid");
+                    (
+                        PetriNet::try_new(places, transitions),
+                        Err(PetriNetError::UnguardedConflict {
+                            place: shared,
+                            first: first_tid,
+                            second: second_tid,
+                        }),
+                    )
+                };
+                let (actual, expected) = check_pair(count, first_idx, second_idx);
+                prop_assert_eq!(actual, expected);
+                // Explicitly exercise 5-arc uneven partition conflict pairs (0, 3) and (0, 4).
+                for (i, j) in [(0, 3), (0, 4)] {
+                    let (a5, e5) = check_pair(5, i, j);
+                    prop_assert_eq!(a5, e5);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "schemars")]
     mod json_schema {
         use super::super::*;
 

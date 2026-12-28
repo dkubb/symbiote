@@ -1,7 +1,6 @@
 use alloc::vec::Vec;
 
-use super::{DensePlaces, dense_transition_ids};
-use crate::id::{PlaceId, TransitionId};
+use symbiote_petri::{DensePlaces, PlaceId, TransitionId, dense_transition_ids};
 
 fn raws(places: &[PlaceId]) -> Vec<u16> {
     places.iter().map(|place| place.as_u16()).collect()

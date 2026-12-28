@@ -1,8 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::Marking;
-use crate::id::PlaceId;
+use symbiote_petri::{Marking, PlaceId};
 
 #[test]
 fn marking_supports_non_fifo_removal_and_canonical_equality() {

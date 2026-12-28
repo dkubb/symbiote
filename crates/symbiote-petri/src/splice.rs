@@ -679,11 +679,3 @@ impl<A, G> WorkflowNet<A, G> {
         ))
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/splice.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/splice.rs"]
-mod proptests;

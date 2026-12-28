@@ -3,7 +3,9 @@ use core::str::FromStr;
 
 use verin::ClosedSet;
 
-use super::{ExitOutputFanout, GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints};
+use symbiote_petri::{
+    ExitOutputFanout, GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints,
+};
 
 #[test]
 fn place_id_accepts_bounds_and_rejects_outside() {
@@ -101,7 +103,7 @@ fn workflow_endpoints_rejects_identical_places() {
     );
     assert_eq!(
         WorkflowEndpoints::try_new(p1, p1),
-        Err(super::WorkflowEndpointsError::SameEntryAndExit)
+        Err(symbiote_petri::WorkflowEndpointsError::SameEntryAndExit)
     );
     assert!(WorkflowEndpoints::try_new_all(p1, p2).is_ok());
     assert!(WorkflowEndpoints::try_new_all(p1, p1).is_err());

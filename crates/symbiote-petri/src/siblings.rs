@@ -406,11 +406,3 @@ verin::verus! {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/siblings.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/siblings.rs"]
-mod proptests;

@@ -135,8 +135,8 @@ mod workflow_net {
             use super::super::super::{
                 CommaLeft, CommaRight, FramedLeft, FramedRight, PartA, PartAb, PartBc, PartC,
             };
-            use crate::id::GuardTag;
-            use crate::workflow::WorkflowNet;
+            use symbiote_petri::GuardTag;
+            use symbiote_petri::WorkflowNet;
 
             #[test]
             fn delimits_action_and_guard_parameters_unambiguously() {
@@ -174,8 +174,8 @@ mod workflow_net {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use crate::id::GuardTag;
-            use crate::workflow::WorkflowNet;
+            use symbiote_petri::GuardTag;
+            use symbiote_petri::WorkflowNet;
 
             #[test]
             fn round_trips_and_rejects_malformed_duplicate_unknown_or_missing_fields() {
@@ -219,10 +219,10 @@ mod workflow_net {
 
     mod debug {
         mod fmt {
-            use crate::id::{PlaceId, TransitionId};
-            use crate::net::{PetriNet, Transition, TransitionBody};
-            use crate::port::InputPort;
-            use crate::workflow::WorkflowNet;
+            use symbiote_petri::InputPort;
+            use symbiote_petri::WorkflowNet;
+            use symbiote_petri::{PetriNet, Transition, TransitionBody};
+            use symbiote_petri::{PlaceId, TransitionId};
 
             #[test]
             fn formats_net_endpoints_and_terminals_and_distinguishes_endpoints_in_eq() {

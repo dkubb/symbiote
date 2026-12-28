@@ -1,9 +1,8 @@
 use proptest::prelude::*;
 
-use super::InputPort;
-#[cfg(any(feature = "serde", feature = "schemars"))]
-use crate::id::GuardTag;
-use crate::id::{PlaceId, PortKind};
+#[cfg(feature = "serde")]
+use symbiote_petri::GuardTag;
+use symbiote_petri::{InputPort, PlaceId, PortKind};
 
 proptest! {
     #[test]
@@ -95,8 +94,8 @@ mod input_port {
         use proptest::prelude::*;
         use schemars::JsonSchema;
 
-        use crate::id::GuardTag;
-        use crate::port::InputPort;
+        use symbiote_petri::GuardTag;
+        use symbiote_petri::InputPort;
 
         proptest! {
             #[test]
@@ -115,8 +114,8 @@ mod input_port {
             use proptest::prelude::*;
             use schemars::JsonSchema;
 
-            use crate::id::GuardTag;
-            use crate::port::InputPort;
+            use symbiote_petri::GuardTag;
+            use symbiote_petri::InputPort;
 
             fn pick_port_id(kind: u8) -> Cow<'static, str> {
                 match kind % 3 {

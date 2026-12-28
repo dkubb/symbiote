@@ -1443,11 +1443,3 @@ verin::verus! {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/proofs.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/proofs.rs"]
-mod proptests;
