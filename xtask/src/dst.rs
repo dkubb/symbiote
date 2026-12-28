@@ -97,6 +97,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "provider_json",
     "real_children",
     "response_stream",
+    "review_loop",
     "runner_contract",
     "setsid_containment",
     "shared_log",

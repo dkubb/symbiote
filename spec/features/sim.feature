@@ -489,3 +489,14 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And a result adds one signal with what the detector told, and a run without a result adds none
       And a branch or a task is made only for a rule that was accepted for this candidate, and no other one changes
       And no worktree, target directory or copy of the rule file is left
+
+  Rule: A review tells what the commits have, and nothing else
+
+    @SIM-48 @DST
+    Scenario: Many reviews of a branch that others commit to find what is in its commits
+      Given commits with names, lines and kinds of changes that are hard to read in a diff, and more crates and tags than a signal can have
+      When sym review runs many times with one signal log, while commands fail, patches are cut off and others commit
+      Then a review has a result exactly if each command worked and the patch was whole
+      And its files, crates, tags and findings are those of the commit, with the number of what was left out
+      And each finding of a file names a file that has it, with the tags of that file
+      And a result adds exactly its signals to the log, and a review without a result adds none

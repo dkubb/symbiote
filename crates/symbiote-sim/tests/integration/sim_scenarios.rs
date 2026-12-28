@@ -59,6 +59,9 @@ mod real_children;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/response_stream.rs"]
 mod response_stream;
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+#[path = "sim_scenarios/review_loop.rs"]
+mod review_loop;
 #[cfg(all(feature = "adapters", unix))]
 #[path = "sim_scenarios/runner_contract.rs"]
 mod runner_contract;
