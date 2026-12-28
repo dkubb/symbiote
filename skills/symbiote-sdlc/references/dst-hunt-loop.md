@@ -223,14 +223,20 @@ Process every DST failure in this exact four-step order, keeping triage and
     - Begin in the task worktree with the smallest failing reproduction (such
         as a `#[should_panic]` expected-fail TDD Red contract test or minimal
         failing regression test) before editing production code.
-    - Answer the **representation-and-twins gate** before patching: *"What
-        tighter `verin` type, closed set, typestate, or Verus invariant makes
-        this bug unrepresentable?"* and *"What twin stores, readers, or callers
-        share the same invariant?"*
-    - Land the representation fix (updating compiler-enforced callers and
-        obvious same-module twins synchronously) and remove `#[should_panic]`
-        (converting the expected-fail repro into a passing regression test) in
-        the atomic fix commit.
+    - Answer the **bug-fix shift-left gate and twins check** before patching
+        (`spec/PREFERENCES.md` Section 1:
+        `Types -> Proofs -> Lints -> Tests -> Prose`): *"Which leftmost
+        practical rung makes this bug unrepresentable (Types), proves its
+        invariant (Proofs), blocks it statically (Lints), or verifies the
+        remaining runtime behavior with regression tests (Tests), capturing
+        residual judgment in Prose only when mechanization is not yet
+        practical?"* and *"What twin stores, readers, or callers share the same
+        invariant?"*
+    - Land the strongest practical fix (preferring tighter types, proofs, or a
+        clean structural lint over ad-hoc runtime checks, updating
+        compiler-enforced callers and obvious same-module twins synchronously)
+        and remove `#[should_panic]` (converting the expected-fail repro into a
+        passing regression test) in the atomic fix commit.
     - Keep Gherkin `.feature` specs (100% `@TAG` executable bindings),
         `verin`/Verus proofs (zero escapes, zero auto-chosen triggers), and
         Rust implementation in lockstep.

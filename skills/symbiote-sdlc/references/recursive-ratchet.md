@@ -210,12 +210,14 @@ review** before finalizing or merging any non-trivial `publishable` PR:
   `git-review`, `atomic-changes`, `daas`, `sdlc`, `data-modelling`,
   Gherkin/Verus contracts, `spec/GLOSSARY.md`, and `spec/PREFERENCES.md`,
   widening to surrounding invariants when a seam could be affected. For every bug
-  fix, explicitly audit the shift-left representation-and-twins gate
-  (`surface-hardening`, then `Type system -> Proofs -> Tests -> Lints` per
-  `spec/PREFERENCES.md` Section 1): *"Could a tighter type, closed set,
-  typestate, or Verus invariant make this bug unrepresentable instead of a
-  point runtime check, and did you update all twin stores, readers, or callers
-  together?"* For `xtask` changes, also audit the parsing
+  fix, explicitly audit the bug-fix shift-left gate and twins check
+  (`surface-hardening`, then `Types -> Proofs -> Lints -> Tests -> Prose` per
+  `spec/PREFERENCES.md` Section 1): *"Which leftmost practical rung makes this
+  bug unrepresentable (Types), proves its invariant (Proofs), blocks it
+  statically (Lints), or verifies the remaining runtime behavior with
+  regression tests (Tests) while reserving Prose for residual judgment, and
+  did you update all twin stores, readers, or callers together?"* For `xtask`
+  changes, also audit the parsing
   hierarchy in `spec/PREFERENCES.md` (structured parser over regex,
   `regex-lite` via `LazyLock<Regex>` over hand-rolled scanning loops, and
   `regex-review` rules for explicit ASCII classes, anchoring, and bounds).
@@ -254,10 +256,10 @@ in chat history:
        what good property it preserves.
     1. **Revisit when** — concrete evidence or changed condition that would
        justify revising or retiring the preference.
-    1. **Enforcement owner & status** — `prose/rubric`, `clippy`,
-       `xtask verify`, `type`, or `test/proof`, tagged explicitly as active or
-       `planned (<TASK-ID>)` (`ast-grep` is probe-only, not a permanent CI
-       owner).
+    1. **Enforcement owner & status** — aligned with the five-rung ladder
+       (`type`, `proof`, `clippy`, `xtask verify`, `test`, or `prose/rubric`),
+       tagged explicitly as active or `planned (<TASK-ID>)` (`ast-grep` is
+       probe-only, not a permanent CI owner).
 - Carry the same **constraint provenance** (`stratum`, `origin_task`,
   `enforcement_owner`, and `Revisit when:`) on every residual entry in
   `spec/PREFERENCES.md`, every mechanical check in `xtask`, every workspace
@@ -267,16 +269,13 @@ in chat history:
   `plan.yaml`) so rules never fossilize after their founding assumption changes.
 - **Per-iteration preference capture and shift-left graduation**: capture newly
   exposed engineering preferences on every iteration in task handoffs, evaluate
-  each preference for shift-left enforcement (compiler type -> Clippy ->
-  `xtask verify` -> residual prose, using `ast-grep` only as a one-off probe
-  before writing `xtask verify` code), and once a preference is
-  100% mechanically enforced with readable prose metadata inside its enforcing
-  tool, graduate it out of `spec/PREFERENCES.md` to shrink worker pre-context
-  while keeping the full union readable via `cargo xtask preferences`.
-  (Note: this prose-preference graduation ladder governs moving human judgment
-  out of `spec/PREFERENCES.md` into tools and is distinct from the four-rung
-  bug-prevention shift-left ladder in `spec/PREFERENCES.md` Section 1:
-  `Type system -> Proofs -> Tests -> Lints`.)
+  each preference along the same unified five-rung shift-left ladder in
+  `spec/PREFERENCES.md` Section 1 (`Types -> Proofs -> Lints -> Tests -> Prose`,
+  using `ast-grep` only as a one-off probe before writing `xtask verify` code),
+  and once a preference is 100% mechanically enforced with readable prose
+  metadata inside its enforcing tool, graduate it out of `spec/PREFERENCES.md`
+  to shrink worker pre-context while keeping the full union readable via
+  `cargo xtask preferences`.
 - **Periodic full-union alignment and contradiction audits**: run
   `cargo xtask preferences` (optionally scoped with
   `--stratum <L4|L3|L2|L1>`) during `T-RATCHET-*` milestones to inspect the
@@ -467,16 +466,21 @@ input to the SDLC itself:
    the type or proof makes it redundant. When tightening a type causes an
    existing bug to fail compilation, land the tighter type and the fix together
    in one atomic commit rather than adding an ad-hoc runtime check.
-1. **Promote SDLC rules to the narrowest durable owner** (for graduating
-   process and preference rules out of prompt text. For bug fixing and
-   prevention, follow the four-rung shift-left ladder in `spec/PREFERENCES.md`
-   Section 1: `Type system -> Proofs -> Tests -> Lints`):
-    1. Compiler/type constraint, built-in Clippy lint, or `xtask verify` check
-       (moves mechanical checking out of prompt text).
-    1. Automated test, property test, mutation ratchet, or Lean invariant.
-    1. Focused method skill (`data-modelling`, `atomic-changes`, etc.) or
-       `spec/PREFERENCES.md` when judgment remains.
-    1. This SOP (`SKILL.md` / `references/`) only for cross-skill composition.
+1. **Promote SDLC rules leftward to the narrowest durable owner** along the
+   unified five-rung shift-left ladder in `spec/PREFERENCES.md` Section 1
+   (`Types -> Proofs -> Lints -> Tests -> Prose`):
+    1. **Types**: compiler/type constraint, sealed visibility, or `verin`
+       domain/model/closed-set invariant.
+    1. **Proofs**: inline Verus `requires`/`ensures`/`type_invariant` or
+       sparing Lean proof.
+    1. **Lints**: built-in Clippy lint or native `syn` `xtask verify` check
+       (moves clean structural checking out of prompt text).
+    1. **Tests**: isolated unit/property test, `cargo xtask rti` mutation
+       ratchet, or DST oracle.
+    1. **Prose**: focused method skill (`data-modelling`, `atomic-changes`,
+       etc.) or `spec/PREFERENCES.md` when judgment remains and cannot yet be
+       mechanized. Reserve this SOP (`SKILL.md` / `references/`) strictly for
+       cross-skill composition and Symbiote-local bindings.
 1. **Ratify and version**: Dan explicitly approves new policy rules before they
    become blocking. When governing meaning, ranking, or assurance changes, bump
    `metadata.version` in `SKILL.md` and run `read-back` on the updated SOP to

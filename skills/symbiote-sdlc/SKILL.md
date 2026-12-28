@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v10"
+  version: "2026-12-v11"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -161,10 +161,11 @@ Fresh workers load their active Work Stratum rubric (plus one adjacent stratum
 when explicitly referenced by a cross-boundary task contract) and compact hard
 constraints (`#![forbid(unsafe_code)]`, zero Python, zero Verus escapes,
 product-vs-SDLC commit separation, `Task:` trailers, current-state-only docs on
-`main`, shift-left bug prevention via `surface-hardening` in strict priority
-order `Type system -> Proofs -> Tests -> Lints`, sequential `rti --mutate` per
-checkout, never treat `rti` exit `2` as pass, and pre-finalization two-tier
-adversarial cross-model review on non-trivial `publishable` PRs per
+`main`, shift-left prevention via `surface-hardening` along the unified
+five-rung ladder `Types -> Proofs -> Lints -> Tests -> Prose`, sequential
+`rti --mutate` per checkout, never treat `rti` exit `2` as pass, and
+pre-finalization two-tier adversarial cross-model review on non-trivial
+`publishable` PRs per
 [`references/recursive-ratchet.md`](references/recursive-ratchet.md) §5)
 instead of reading all references wholesale:
 
@@ -298,32 +299,41 @@ and apply the triad according to task maturity and boundary criticality:
   workspace (never ad-hoc `*_test.rs` siblings), following the
   `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` migration in
   [`references/gates.md`](references/gates.md) §4.
-- **Bug-fix representation gate and async sibling fan-out (`sdlc` §2)**:
+- **Bug-fix shift-left gate and async sibling fan-out
+  (`sdlc` `references/recursive-improvement.md` §2)**:
   when you find a bug, first apply `surface-hardening` and *"shift left"* —
-  moving guarantees leftward as far as practical up the strict four-rung
-  bug-prevention ladder in `spec/PREFERENCES.md` Section 1:
-    1. **Type system**: make impossible states unrepresentable via tighter
-       `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`, and
-       typestates.
-    1. **Proofs**: encode invariants in Verus `requires`, `ensures`,
-       `#[verifier::type_invariant]`, and lemmas.
-    1. **Tests**: verify behavior with fixed unit/integration tests, property
-       tests, and DST.
-    1. **Lints**: catch residual anti-patterns with Clippy and native `syn`
-       `xtask verify` ratchets.
+  moving guarantees leftward as far as practical up the unified five-rung
+  ladder in `spec/PREFERENCES.md` Section 1:
+    1. **Types**: make impossible states unrepresentable via tighter
+       `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`, sealed
+       visibility, and typestates.
+    1. **Proofs**: encode universal semantic invariants in Verus `requires`,
+       `ensures`, `#[verifier::type_invariant]`, and lemmas.
+    1. **Lints**: block clean structural, architectural, and API-misuse
+       patterns statically workspace-wide with Clippy and native `syn`
+       `xtask verify` ratchets. Structural and API-misuse classes skip Proofs.
+       Keep lints syntactic, complement behavioral tests, and retire lints once
+       promoted to Types or Proofs.
+    1. **Tests**: verify remaining semantic runtime behavior with fixed
+       unit/integration tests, property tests, isolated `cargo xtask rti`
+       mutation testing, and DST, and graduate discovered invariants leftward.
+    1. **Prose**: capture residual preferences, rubrics, and review guidance
+       (`spec/PREFERENCES.md`, `skills/*`) when mechanization is not yet
+       practical. Prose cannot be mechanized completely at the limit, yet it
+       nudges humans and agents until a leftward rung owns the rule.
 
   Before implementing any bug fix, answer two explicit questions: *"Which
-  highest practical rung on the shift-left ladder makes this bug
-  unrepresentable (Type system or Proofs) or catches it reliably when types
-  and proofs cannot prevent the defect (Tests or Lints)?"* and *"What twin
+  leftmost practical rung makes this bug unrepresentable (Types), proves its
+  invariant (Proofs), blocks it statically (Lints), or verifies the remaining
+  runtime behavior with regression tests (Tests), capturing residual judgment
+  in Prose only when mechanization is not yet practical?"* and *"What twin
   stores, readers, or callers share the same invariant?"* Land the strongest
-  practical fix (preferring a tighter type or Verus proof, or the strongest
-  test and lint guard when types and proofs cannot eliminate the defect)
-  alongside compiler-enforced callers and obvious same-module twins in the
-  atomic instance commit. Immediately register a decoupled async `T-SWEEP-*`
-  task in `plan.yaml` via `dag-chart` for every confirmed production bug (with
-  a `<5 min` fast-disprove exit via a disposable `ast-grep` probe backtested
-  at `<fix-commit>~1`).
+  practical fix alongside compiler-enforced callers and obvious same-module
+  twins in the atomic instance commit.
+  Immediately register a decoupled async `T-SWEEP-*` task in `plan.yaml` via
+  `dag-chart` for every confirmed production bug (with a `<5 min`
+  fast-disprove exit via a disposable `ast-grep` probe backtested at
+  `<fix-commit>~1`).
 - **Convention-preserving refactor gate**: whenever a refactoring establishes a
   reusable tooling, library, or structural distinction (such as `regex-lite`
   over hand-rolled scanners, structured parsers over text matching, or
@@ -467,8 +477,9 @@ Load [`references/recursive-ratchet.md`](references/recursive-ratchet.md):
   asked *"How do we verify this deterministically?"* and placed each invariant
   into either a mechanical check or a documented pre-/post-context review rule.
 - Every confirmed production bug fix applied `surface-hardening` and shifted
-  prevention as far left as practical on the four-rung ladder
-  (`Type system -> Proofs -> Tests -> Lints`, `spec/PREFERENCES.md` Section 1).
+  prevention as far left as practical on the unified five-rung ladder
+  (`Types -> Proofs -> Lints -> Tests -> Prose`, `spec/PREFERENCES.md`
+  Section 1).
 - Every confirmed production bug fix updated compiler-enforced callers and
   obvious same-module twins synchronously, and queued an async `T-SWEEP-*`
   task (or closed it with fast-disprove probe evidence) with isolated
