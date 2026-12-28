@@ -719,9 +719,8 @@ mod job_doubt_dependency_and_late_rules_props {
                     DependencySource::One(ctx1)
                 );
 
-                // JobDoubt::record_evidence when not in doubt is a no-op; saturates at 16 when in doubt
+                // JobDoubt::record_evidence saturates at 16 when in doubt
                 let mut doubt = JobDoubt::none();
-                doubt.record_evidence(ev1);
                 prop_assert!(doubt.evidence().is_empty());
                 doubt.enter_lifecycle(in_doubt);
                 for offset in 0u64..17 {

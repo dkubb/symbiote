@@ -4064,8 +4064,8 @@ verin::verus! {
     impl JobDoubt {
         /// Spec projection of the active doubt event and its current evidence sequence.
         pub(crate) closed spec fn spec_current(&self) -> Option<(EventId, Seq<EventId>)> {
-            match self.current {
-                Some((event, evidence)) => Some((event, evidence@)),
+            match &self.current {
+                Some((event, evidence)) => Some((*event, evidence@)),
                 None => None,
             }
         }
@@ -4106,13 +4106,21 @@ verin::verus! {
 
         /// Record one retry-evidence `EventId` in the active doubt episode.
         pub(crate) fn record_evidence(&mut self, id: EventId)
+            requires
+                old(self).spec_current() is Some,
             ensures
                 final(self).spec_current()
                     == spec_doubt_step(old(self).spec_current(), DoubtStep::Record(id)),
         {
-            if let Some((_, evidence)) = &mut self.current {
-                evidence.push(id);
-            }
+            let mut owned = Self::none();
+            core::mem::swap(self, &mut owned);
+            #[expect(
+                clippy::unwrap_used,
+                reason = "Verus proves old(self).spec_current() is Some so owned.current is Some"
+            )]
+            let (in_doubt_event, mut evidence) = owned.current.unwrap();
+            evidence.push(id);
+            *self = Self { current: Some((in_doubt_event, evidence)) };
         }
 
         /// Return the evidence `EventId`s recorded in the current doubt episode, oldest first.
@@ -4126,13 +4134,7 @@ verin::verus! {
         {
             match &self.current {
                 Some((_, evidence)) => evidence.as_slice(),
-                None => {
-                    let none: &[EventId] = &[];
-                    proof {
-                        assert(none@ =~= Seq::<EventId>::empty());
-                    }
-                    none
-                }
+                None => &[],
             }
         }
 

@@ -877,10 +877,6 @@ mod job_doubt {
             assert_eq!(doubt.evidence_count(), RetryEvidenceCount::const_new::<0>());
             let e1 = EventId::try_new(1, 1).ok()?;
             let e2 = EventId::try_new(1, 2).ok()?;
-            // Recording outside an active doubt is a no-op.
-            doubt.record_evidence(e1);
-            assert_eq!(doubt.evidence(), []);
-            assert!(!doubt.has_evidence(e1));
 
             doubt.enter_lifecycle(JobLifecycle::InDoubt {
                 in_doubt_event: e1,
