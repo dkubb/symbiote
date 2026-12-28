@@ -1688,3 +1688,62 @@ fn rejects_promotions_for_passing_watch_checks() {
     }
     assert_eq!(recorded.as_deref().ok(), Some(passes));
 }
+
+/// Known flaw: `T-BUG-BACKTEST-ACCEPTS-BROKEN-BUILD`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "backtest recorded a clean catch despite a compiler error")]
+fn rejects_clippy_findings_from_a_workspace_that_failed_to_compile() {
+    let dir = fresh_scenario_dir("broken-build");
+    let log = dir.join("signals.jsonl");
+    let command = parse_cli_args([
+        "babl-f",
+        "backtest",
+        "--fix",
+        FIXED_COMMIT_OID,
+        "--candidate",
+        "clippy::unwrap_used",
+        "--kind",
+        "clippy-config",
+        "--repo",
+        &dir.to_string_lossy(),
+        "--scratch-dir",
+        &dir.to_string_lossy(),
+        "--signal-log",
+        &log.to_string_lossy(),
+    ]);
+    let Ok(command) = command else {
+        assert!(command.is_ok(), "invalid backtest arguments");
+        return;
+    };
+
+    // Parallel Cargo jobs report a denied lint in one crate and a type error in another.
+    let mut runner = symbiote_adapter_cli::FakeProcessRunner::new();
+    runner.push_stdout("1111111111111111111111111111111111111111");
+    runner.push_stdout(""); // Add the parent worktree.
+    runner.push_output(ProcessOutput::new(
+        ProcessExit::Exited(ExitCode::new(101)),
+        concat!(
+            r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"clippy::unwrap_used"},"message":"used unwrap"}}"#,
+            "\n",
+            r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types"}}"#,
+            "\n"
+        ),
+        "error: could not compile",
+    ));
+    // Remove and prune, add the fix, run cleanly, remove and prune.
+    for _ in 0..6 {
+        runner.push_stdout("");
+    }
+    let result = symbiote::execute_command_with(&command, runner, |_| None);
+    let record = fs::read_to_string(&log);
+    assert!(fs::remove_dir_all(dir).is_ok());
+    assert!(
+        !record.as_ref().is_ok_and(|line| line.contains("verdict=clean_catch")),
+        "backtest recorded a clean catch despite a compiler error"
+    );
+    assert!(result.is_err_and(|e| e.to_string().contains("did not run")));
+    assert!(match record {
+        Ok(text) => text.is_empty(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    });
+}
