@@ -137,8 +137,10 @@ pub(super) fn join_contributions<'a, Item>(
     lineage: &BTreeMap<EventId, TokenLineage>,
     store: &'a ContextStore<Item>,
 ) -> Result<Option<VerifiedContributions<'a, Item>>, KernelError> {
-    let parts: Option<Vec<_>> =
-        roots.iter().map(|root| lineage.get(root)?.verified_contributions.as_ref()).collect();
+    let parts: Option<Vec<_>> = roots
+        .iter()
+        .map(|root| lineage.get(root).and_then(|node| node.verified_contributions.as_ref()))
+        .collect();
     let Some(parts) = parts else {
         return Ok(None);
     };
