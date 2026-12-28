@@ -1,4 +1,9 @@
 tasks:
+- id: T-ADD-DST-BABL-COMMANDS-TRACK
+  title: Add a DST track for babl-f on a file and in memory
+  description: 'Maturity: publishable. The functions execute_babl_f_report_with_store, execute_babl_f_propose_with_store and execute_babl_f_decide_with_store in crates/symbiote-babl-runner/src/babl_f.rs are for simulation, but DST does not run them, and nothing shows that they do the same as the commands on a file. DST also does not run the reader for preference rules in that file. Add a seed-window track that runs the same commands on a log in a file and on one in memory and compares answers, refusals and logs, with preference rules that it writes itself, torn last lines and damaged preferences. A refused command must change nothing. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
+  status: active
+  assignee: claude-code://primary/1
 - id: T-ADD-DST-REVIEW-PACK-TRACK
   title: Add a DST track for the manifest of a review pack
   description: 'Maturity: publishable. DST reads only one fixed pack manifest, so parse_pack_manifest and the functions that it calls in crates/symbiote-babl-runner/src/review.rs are the largest group of regions in that file that DST does not run. Add a seed-window track that makes a manifest, writes it in many YAML forms (block and flow lists and mappings, quotes, comments, fields in any order, texts with the characters that matter to YAML), and reads it back. The oracle must compare each field, and a manifest with one wrong thing must be refused with the kind of error and the field of that thing. Cover each limit from both sides. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
