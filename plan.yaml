@@ -1104,6 +1104,14 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-SDLC-CURRENT-STATE-DOCS
+- id: T-DOC-SYNC-CURRENT-STATE-AND-PREFERENCES
+  title: Retire primitive-obsession snapshot, sync live docs, and clean stale triggers
+  description: 'Maturity: publishable. Enforce current-state-only documentation on main and fix audited doc/preference drift: (1) delete historical docs/primitive-obsession-audit.md and remove DOC_REF_HISTORICAL_SNAPSHOT_ALLOWLIST from xtask/src/verify_checks/doc_refs.rs and mod.rs; (2) sync README.md (document watch, review, babl-f CLI subcommands, strict --fixed/--property CI coverage, and active xtask commands), AGENTS.md and justfile (add commit-msg and preferences), docs/architecture.md (update completed T-EFF-NATIVE-PROVIDERS refs to T-Q-UNWIRED-ROUTING-AND-GEMINI and fix DomainTrait owning crate list), and docs/verification.md (trim Wave 1/2 past-tense drill narrative while preserving the repeatable clean-room recipe and sending future findings to plan.yaml, update sha256.rs line count and T-Q-UNWIRED-ROUTING-AND-GEMINI); (3) clean spec/PREFERENCES.md (fold duplicate Preferred bug-fix shape into Shift-left bug-prevention ladder, fix ast-grep Revisit when contradictions, add prose/rubric to Gherkin first enforcement_owner, update fired rti external-[[test]] trigger). Keep xtask Rust edits and doc/preference edits in separate atomic commits. Acceptance: cargo xtask docs, cargo xtask verify, cargo xtask commit-msg, cargo xtask preferences, standard-tier cross-model review, and cargo xtask ci pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-SDLC-CURRENT-STATE-DOCS
+  - T-DOC-RETIRE-VERIN-FEATURE-REQUESTS
 - id: T-SDLC-CONSOLIDATED-RTI-WORKFLOW
   title: Sync symbiote-sdlc with portable sdlc 2026-12-v4 consolidated RTI workflow
   description: 'Maturity: publishable. SDLC-only change. Update skills/symbiote-sdlc/SKILL.md (bump metadata.version to 2026-12-v8) and skills/symbiote-sdlc/references/gates.md (§§ 3–5) to compose portable sdlc (2026-12-v4, references/verification-and-testing.md §§ 3, 5, 8) for the consolidated rust-test-isolator (rti) workflow (--coverage --mutate, --function with generic whitespace normalization, --all-functions --jobs N --fail-fast, --verbose HEAD, --json A..B / A.. ranges, --capture-parent, exit 0/1/2 semantics, zero-mutant accounting, survivor source diffs, and default PROPTEST_RNG_SEED=0 during --coverage) while keeping symbiote-sdlc a thin Symbiote-local overlay retaining cargo xtask rti / rti-all wrappers, RTI_BIN / RTI_MUTANTS (cargo-verus-mutants), and the transitional #[path] / check_blackbox_unit_prop_imports bridge to T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS. Validate with lower-power (flash) read-back probe, dag-chart validate, cargo xtask fmt-check, cargo xtask docs, cargo xtask verify, cargo xtask commit-msg, plan_08, and app_11.'
