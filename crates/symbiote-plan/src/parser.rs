@@ -10,11 +10,12 @@ use core::str::FromStr;
 use vstd::prelude::nat;
 
 use crate::domain::{
-    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanTask, PlanYaml, TaskAssignee,
-    TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanTask, PlanYaml,
+    SafeUnicodeLineError, TaskAssignee, TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle,
+    TaskWorktreePath,
 };
 use crate::graph::{TaskGraph, TaskGraphError};
-use crate::proofs::is_valid_gh_pull_request_bytes;
+use crate::proofs::{is_safe_unicode_line, is_valid_gh_pull_request_bytes};
 
 /// Rejection returned when parsing a `dag-chart` [`PlanYaml`] fails syntax, schema, or DAG checks.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -844,6 +845,21 @@ fn classify_task_key(key: &str) -> TaskKeyClass {
     }
 }
 
+fn ensure_safe_single_line_yaml_scalar(
+    value: &str,
+    line_no: usize,
+    field: &'static str,
+) -> Result<(), PlanParseError> {
+    if !is_safe_unicode_line(value) {
+        return Err(PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field,
+            detail: SafeUnicodeLineError::UnsafeCharacter.to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn parse_optional_scalar_field(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
@@ -867,14 +883,17 @@ fn parse_optional_scalar_field(
                 Some(TaskDescription::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
         OptionalScalarField::GitBranch => {
+            ensure_safe_single_line_yaml_scalar(&val, line_no, field_name)?;
             builder.git_branch =
                 Some(TaskBranch::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
         OptionalScalarField::GitWorktreePath => {
+            ensure_safe_single_line_yaml_scalar(&val, line_no, field_name)?;
             builder.git_worktree_path =
                 Some(TaskWorktreePath::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
         OptionalScalarField::Assignee => {
+            ensure_safe_single_line_yaml_scalar(&val, line_no, field_name)?;
             builder.assignee =
                 Some(TaskAssignee::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
@@ -934,6 +953,7 @@ fn parse_task_field(
         }
         SupportedTaskField::Title => {
             let val = parse_required_scalar(cursor, line_no, raw_val, field_indent, "title")?;
+            ensure_safe_single_line_yaml_scalar(&val, line_no, "title")?;
             builder.title =
                 Some(TaskTitle::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
                     line: line_no,

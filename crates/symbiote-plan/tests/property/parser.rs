@@ -947,6 +947,103 @@ mod parse_plan_yaml {
                     Some(expected.as_str())
                 );
             }
+
+            // End-to-end single-line fields accept EOF-without-newline Clip/Keep and Strip,
+            // and reject Clip/Keep whenever an explicit `\n`, `\r\n`, or `\r` ends the line.
+            for field in ["title", "git_branch", "assignee", "git_worktree_path"] {
+                let doc = if field == "title" {
+                    alloc::format!(
+                        "tasks:{eol}- id: T-1{eol}  status: pending{eol}  title: {header}{eol}    {body}{suffix}"
+                    )
+                } else {
+                    alloc::format!(
+                        "tasks:{eol}- id: T-1{eol}  title: Safe{eol}  status: pending{eol}  {field}: {header}{eol}    {body}{suffix}"
+                    )
+                };
+                let parsed = parse_str(&doc);
+                prop_assert_eq!(parsed.is_ok(), should_accept_no_trailing_nl);
+                if !should_accept_no_trailing_nl {
+                    let is_invalid = matches!(
+                        parsed,
+                        Err(PlanParseError::InvalidFieldValue { field: actual, .. })
+                            if actual == field
+                    );
+                    prop_assert!(is_invalid);
+                }
+            }
+        }
+
+        #[test]
+        fn single_line_fields_refuse_decoded_controls_and_line_separators_at_every_position(
+            byte in any::<u8>(),
+            field_idx in 0usize..4,
+            pos_idx in 0usize..3,
+        ) {
+            const SINGLE_LINE_FIELDS: [&str; 4] = [
+                "title",
+                "git_branch",
+                "assignee",
+                "git_worktree_path",
+            ];
+            let field = SINGLE_LINE_FIELDS[field_idx];
+            let expected_line = if field == "title" { 3 } else { 4 };
+            let hex_esc = alloc::format!("\\u00{byte:02X}");
+            let sample = match pos_idx {
+                0 => alloc::format!("{hex_esc}Gate"),
+                1 => alloc::format!("a{hex_esc}b"),
+                _ => alloc::format!("Gate{hex_esc}"),
+            };
+            let doc = if field == "title" {
+                alloc::format!("tasks:\n- id: T-1\n  title: \"{sample}\"\n  status: pending\n")
+            } else {
+                alloc::format!(
+                    "tasks:\n- id: T-1\n  title: Safe\n  {field}: \"{sample}\"\n  status: pending\n"
+                )
+            };
+            let byte_is_safe = matches!(byte, 0x20..=0x7E | 0xA0..=0xFF);
+            let parsed = parse_str(&doc);
+            prop_assert_eq!(parsed.is_ok(), byte_is_safe);
+            if !byte_is_safe {
+                let is_invalid = matches!(
+                    parsed,
+                    Err(PlanParseError::InvalidFieldValue { line, field: actual, .. })
+                        if line == expected_line && actual == field
+                );
+                prop_assert!(is_invalid);
+            }
+
+            // Leading/trailing `\t`, `\n`, `\r`, `\u2028`, `\u2029`, `\u202E` fail closed on every
+            // single-line field while ordinary spaces `"  Gate  "` still trim and succeed.
+            for boundary_field in SINGLE_LINE_FIELDS {
+                let b_line = if boundary_field == "title" { 3 } else { 4 };
+                for ctrl in ["\\t", "\\n", "\\r", "\\u000C", "\\u2028", "\\u2029", "\\u202E"] {
+                    for edge_sample in [alloc::format!("{ctrl}Gate"), alloc::format!("Gate{ctrl}")] {
+                        let edge_doc = if boundary_field == "title" {
+                            alloc::format!(
+                                "tasks:\n- id: T-1\n  title: \"{edge_sample}\"\n  status: pending\n"
+                            )
+                        } else {
+                            alloc::format!(
+                                "tasks:\n- id: T-1\n  title: Safe\n  {boundary_field}: \"{edge_sample}\"\n  status: pending\n"
+                            )
+                        };
+                        let rejected = matches!(
+                            parse_str(&edge_doc),
+                            Err(PlanParseError::InvalidFieldValue { line, field: actual, .. })
+                                if line == b_line && actual == boundary_field
+                        );
+                        prop_assert!(rejected);
+                    }
+                }
+                let spaced_doc = if boundary_field == "title" {
+                    String::from("tasks:\n- id: T-1\n  title: \"  Gate  \"\n  status: pending\n")
+                } else {
+                    alloc::format!(
+                        "tasks:\n- id: T-1\n  title: Safe\n  {boundary_field}: \"  Gate  \"\n  status: pending\n"
+                    )
+                };
+                prop_assert!(parse_str(&spaced_doc).is_ok());
+            }
         }
     }
 }

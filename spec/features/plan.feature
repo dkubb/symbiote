@@ -44,6 +44,7 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
       When plan YAML parsing runs on each document
       Then the parser accepts valid PlanYaml documents and returns a topologically ordered TaskGraph
       And the parser preserves all PlanTask execution fields and maps optional null tokens to absence
+      And the parser rejects decoded controls, line separators, and bidirectional controls at leading, interior, or trailing positions in "title", "git_branch", "assignee", and "git_worktree_path"
       And the parser rejects every known unsupported dag-chart key or task field with an unsupported-field error naming that key or field
       And the parser rejects every malformed, invalid-value, or unknown-field document with a parse error
 

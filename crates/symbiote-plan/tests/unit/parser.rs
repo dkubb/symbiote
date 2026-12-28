@@ -8,8 +8,8 @@ use core::fmt::Write as _;
 use core::str::FromStr;
 
 use crate::domain::{
-    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanFilter, PlanYaml, TaskBranch,
-    TaskDescription, TaskId, TaskStatus, TaskWorktreePath,
+    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanFilter, PlanYaml, TaskAssignee,
+    TaskBranch, TaskDescription, TaskId, TaskStatus, TaskWorktreePath,
 };
 use crate::graph::{TaskGraph, TaskGraphError};
 
@@ -2412,6 +2412,128 @@ tasks:
             parse_str("tasks:\n- id: T-1\n  title: Gate\n  status: pending\n  description: |\n"),
             Err(PlanParseError::InvalidFieldValue { field: "description", .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_single_line_field_eof_block_scalars() -> TestResult {
+        // Single-line fields accept EOF-without-newline Clip/Keep block scalars,
+        // accept Strip block scalars with a trailing newline, and reject Clip/Keep
+        // block scalars that actually end with a trailing newline.
+        for (field, value) in [
+            ("title", "Gate"),
+            ("git_branch", "main"),
+            ("assignee", "dkubb"),
+            ("git_worktree_path", "/wt"),
+        ] {
+            let build_doc = |header: &str, suffix: &str| -> String {
+                if field == "title" {
+                    format!(
+                        "tasks:\n- id: T-1\n  status: pending\n  title: {header}\n    {value}{suffix}"
+                    )
+                } else {
+                    format!(
+                        "tasks:\n- id: T-1\n  title: Safe\n  status: pending\n  {field}: {header}\n    {value}{suffix}"
+                    )
+                }
+            };
+            let read_field = |graph: &TaskGraph| -> Option<String> {
+                let task = &graph.tasks()[0];
+                match field {
+                    "title" => Some(task.title().as_str().to_string()),
+                    "git_branch" => task.git_branch().map(|v| v.as_str().to_string()),
+                    "assignee" => task.assignee().map(|v| v.as_str().to_string()),
+                    _ => task.git_worktree_path().map(|v| v.as_str().to_string()),
+                }
+            };
+
+            for header in ["|", "|+", ">", ">+"] {
+                let eof_doc = build_doc(header, "");
+                let graph = parse_str(&eof_doc)?;
+                assert_eq!(
+                    read_field(&graph).as_deref(),
+                    Some(value),
+                    "EOF without newline should pass for `{field}` with `{header}`"
+                );
+
+                let newline_doc = build_doc(header, "\n");
+                assert!(
+                    matches!(
+                        parse_str(&newline_doc),
+                        Err(PlanParseError::InvalidFieldValue { field: actual, .. })
+                            if actual == field
+                    ),
+                    "trailing newline under `{header}` must be rejected for `{field}`"
+                );
+            }
+            for header in ["|-", ">-"] {
+                let stripped_doc = build_doc(header, "\n");
+                let graph = parse_str(&stripped_doc)?;
+                assert_eq!(
+                    read_field(&graph).as_deref(),
+                    Some(value),
+                    "Strip `{header}` with trailing newline should pass for `{field}`"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_single_line_field_guards_before_trimming() -> TestResult {
+        // Single-line domains MUST refuse every decoded control, line-separator, and
+        // bidirectional control scalar at leading, interior, AND trailing positions
+        // (before `trim_ascii()` can strip leading/trailing `\t`, `\n`, `\f`, or `\r`),
+        // as well as literal raw HTAB inside quoted scalars.
+        let disallowed_escapes = [
+            "\\t", "\t", "\\n", "\\r", "\\u0000", "\\u0007", "\\u000C", "\\u001F", "\\u007F",
+            "\\u0080", "\\u0085", "\\u009F", "\\u2028", "\\u2029", "\\u202E",
+        ];
+        for field in ["title", "git_branch", "assignee", "git_worktree_path"] {
+            let expected_line = if field == "title" { 3 } else { 4 };
+            for esc in disallowed_escapes {
+                for sample in [
+                    alloc::format!("{esc}Gate"),
+                    alloc::format!("a{esc}b"),
+                    alloc::format!("Gate{esc}"),
+                ] {
+                    let doc = if field == "title" {
+                        alloc::format!(
+                            "tasks:\n- id: T-1\n  title: \"{sample}\"\n  status: pending\n"
+                        )
+                    } else {
+                        alloc::format!(
+                            "tasks:\n- id: T-1\n  title: Safe\n  {field}: \"{sample}\"\n  status: pending\n"
+                        )
+                    };
+                    assert!(
+                        matches!(
+                            parse_str(&doc),
+                            Err(PlanParseError::InvalidFieldValue { line, field: actual, .. })
+                                if line == expected_line && actual == field
+                        ),
+                        "expected InvalidFieldValue on `{field}` line {expected_line} for sample `{sample}`"
+                    );
+                }
+            }
+            // Ordinary leading/trailing spaces (`0x20`) still trim to `"Gate"`.
+            let padded_doc = if field == "title" {
+                String::from("tasks:\n- id: T-1\n  title: \"  Gate  \"\n  status: pending\n")
+            } else {
+                alloc::format!(
+                    "tasks:\n- id: T-1\n  title: Safe\n  {field}: \"  Gate  \"\n  status: pending\n"
+                )
+            };
+            let graph = parse_str(&padded_doc)?;
+            let task = &graph.tasks()[0];
+            let actual = match field {
+                "title" => Some(task.title().as_str()),
+                "git_branch" => task.git_branch().map(TaskBranch::as_str),
+                "assignee" => task.assignee().map(TaskAssignee::as_str),
+                _ => task.git_worktree_path().map(TaskWorktreePath::as_str),
+            };
+            assert_eq!(actual, Some("Gate"), "expected trimmed value on `{field}`");
+        }
         Ok(())
     }
 }

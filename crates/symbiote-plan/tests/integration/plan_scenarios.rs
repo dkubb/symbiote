@@ -496,6 +496,67 @@ fn assert_eof_block_scalars() -> TestResult {
         let status_task = status_graph.get(&TaskId::from_str("T-1")?).ok_or("missing T-1")?;
         assert_eq!(status_task.status(), TaskStatus::Pending);
     }
+
+    for field in ["title", "git_branch", "assignee", "git_worktree_path"] {
+        let expected_line = if field == "title" { 3 } else { 4 };
+        for esc in [
+            "\\t", "\\n", "\\r", "\\u0000", "\\u0007", "\\u000C", "\\u001F", "\\u007F", "\\u0080",
+            "\\u0085", "\\u2028", "\\u2029", "\\u202E",
+        ] {
+            for sample in [format!("{esc}Gate"), format!("a{esc}b"), format!("Gate{esc}")] {
+                let doc = if field == "title" {
+                    format!("tasks:\n- id: T-1\n  title: \"{sample}\"\n  status: pending\n")
+                } else {
+                    format!(
+                        "tasks:\n- id: T-1\n  title: Safe\n  {field}: \"{sample}\"\n  status: pending\n"
+                    )
+                };
+                assert!(
+                    matches!(
+                        parse_plan_yaml(&PlanYaml::try_new(doc)?),
+                        Err(PlanParseError::InvalidFieldValue { line, field: actual, .. })
+                            if line == expected_line && actual == field
+                    ),
+                    "expected InvalidFieldValue on `{field}` line {expected_line} for `{sample}`"
+                );
+            }
+        }
+        let padded_doc = if field == "title" {
+            String::from("tasks:\n- id: T-1\n  title: \"  Gate  \"\n  status: pending\n")
+        } else {
+            format!(
+                "tasks:\n- id: T-1\n  title: Safe\n  {field}: \"  Gate  \"\n  status: pending\n"
+            )
+        };
+        let padded_graph = parse_plan_yaml(&PlanYaml::try_new(padded_doc)?)?;
+        let padded_task = padded_graph.get(&TaskId::from_str("T-1")?).ok_or("missing T-1")?;
+        let actual = match field {
+            "title" => Some(padded_task.title().as_str()),
+            "git_branch" => padded_task.git_branch().map(TaskBranch::as_str),
+            "assignee" => padded_task.assignee().map(TaskAssignee::as_str),
+            _ => padded_task.git_worktree_path().map(TaskWorktreePath::as_str),
+        };
+        assert_eq!(actual, Some("Gate"));
+
+        for header in ["|", "|+", ">", ">+"] {
+            let eof_doc = if field == "title" {
+                format!("tasks:\n- id: T-1\n  status: pending\n  title: {header}\n    Gate")
+            } else {
+                format!(
+                    "tasks:\n- id: T-1\n  title: Safe\n  status: pending\n  {field}: {header}\n    Gate"
+                )
+            };
+            let graph = parse_plan_yaml(&PlanYaml::try_new(eof_doc)?)?;
+            let task = graph.get(&TaskId::from_str("T-1")?).ok_or("missing T-1")?;
+            let eof_actual = match field {
+                "title" => Some(task.title().as_str()),
+                "git_branch" => task.git_branch().map(TaskBranch::as_str),
+                "assignee" => task.assignee().map(TaskAssignee::as_str),
+                _ => task.git_worktree_path().map(TaskWorktreePath::as_str),
+            };
+            assert_eq!(eof_actual, Some("Gate"));
+        }
+    }
     Ok(())
 }
 
