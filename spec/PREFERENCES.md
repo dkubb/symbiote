@@ -353,23 +353,30 @@ stratum rubric plus compact hard constraints:
     `apps/*/tests/{unit,property}/` strictly against each crate's public API
     (`use <crate_name>::...;`, using
     `#[cfg(test)] extern crate self as <crate_name>;` in `src/lib.rs` while
-    `#[path]` test mounts remain active). Exercise and mutation-kill
-    `pub(crate)` helpers through public APIs rather than importing private
-    internals via escaping `super::`, `crate::`, or
-    `<crate_name>::<private_item>`. Existing legacy white-box test files live
-    in the finite shrinking allowlist `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST`
-    (`crates/symbiote-babl` holds zero entries) until the workspace migrates to
-    standalone external `[[test]]` binaries
-    (`planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)`).
+    `#[path]` test mounts remain active on legacy packages). Exercise and
+    mutation-kill `pub(crate)` helpers through public APIs rather than
+    importing private internals via escaping `super::`, `crate::`, or
+    `<crate_name>::<private_item>`. Ten workspace crates (`symbiote-petri`,
+    `symbiote-event-log`, `symbiote-context`, `symbiote-atlas`,
+    `symbiote-kernel`, `symbiote-scheduler`, `symbiote-babl`, `symbiote-plan`,
+    `symbiote-provider-contract`, and `symbiote-babl-runner`) already run
+    standalone external `[[test]]` binaries with zero allowlist entries.
+    Remaining legacy white-box test files in `symbiote-runtime`,
+    `symbiote-adapter-cli`, `symbiote-adapter-llm`, `symbiote-sim`, and
+    `apps/symbiote` live in the finite shrinking allowlist
+    `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST` until
+    `planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)` completes migration off
+    `#[path]` mounts.
     - `stratum`: `L1 Concrete Execution and Triage`.
     - `origin_task`: `T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS`.
     - `enforcement_owner`: `xtask verify` (`check_blackbox_unit_prop_imports`)
       (`active`), `prose/rubric` (`active`), and external `[[test]]`
       migration (`planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)`).
-    - `Revisit when:` `rust-test-isolator` supports external `[[test]]` unit
-      and property binaries for `TargetKind::Library` and
-      `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` migrates the workspace off
-      `#[path]`.
+    - `Revisit when:` `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` migrates the
+      remaining five workspace packages (`symbiote-runtime`,
+      `symbiote-adapter-cli`, `symbiote-adapter-llm`, `symbiote-sim`, and
+      `apps/symbiote`) off `#[path]` mounts to standalone external `[[test]]`
+      binaries and retires `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST`.
 
 ## 4. Planning and Task Prioritization
 
