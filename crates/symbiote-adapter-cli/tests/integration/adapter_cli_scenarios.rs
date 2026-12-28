@@ -4367,3 +4367,58 @@ fn acli_26_slow_descendant_preserves_answer_without_liveness_timeout() {
         Some(CliFailureClass::PollFailed)
     );
 }
+
+/// Known flaw: `T-BUG-CORRECTION-LOSES-OUTPUT-COUNT`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "job telemetry must count both answers")]
+fn corrected_job_counts_output_from_both_asks() {
+    use symbiote_adapter_cli::AnswerRule;
+    use symbiote_runtime::{WorkerPort as _, WorkerReport};
+
+    let first =
+        r#"{"status":"SUCCESS","structured_output":{"outcome":9,"context_delta":["said-9"]}}"#;
+    let second =
+        r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":["said-1"]}}"#;
+    let handle = |output: &str| Acli24LiveBytesHandle {
+        observed_bytes: Arc::new(Mutex::new(0)),
+        ready_output: Arc::new(Mutex::new(Some(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            output,
+            "",
+        )))),
+        killed: Arc::new(Mutex::new(false)),
+    };
+    let spawner = Acli24ScriptedLiveSpawner {
+        handles: [handle(first), handle(second)].into(),
+        seen_specs: Vec::new(),
+        seen_policies: Vec::new(),
+    };
+    let job = JobId::const_new::<1>();
+    let dispatch = acli_24_dispatch_job(job);
+    let route = CliTaskRoute::new(None, None).with_answer_rule(AnswerRule::DoneOrNotDone);
+    let mut router = CapabilityTaskRouter::new();
+    assert_eq!(router.insert(TaskRouteKey::for_job(&dispatch), TaskRoute::Cli(route)), Ok(None));
+    let mut worker = ConcurrentCliWorkerPort::with_clock(
+        CliProviderConfig::agy(),
+        spawner,
+        ManualClock::new(),
+        Vec::new(),
+    )
+    .with_task_router(router);
+
+    assert_eq!(worker.dispatch(dispatch), Ok(()));
+    assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+    let _ = worker.clock().advance_millis(100);
+    assert_eq!(worker.poll_report(), None);
+    assert_eq!(worker.spawner().seen_specs.len(), 2);
+    let _ = worker.clock().advance_millis(100);
+    assert!(matches!(worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+
+    let progress = worker.completed_job_telemetry(job);
+    assert_eq!(progress.map(|p| p.elapsed_ms), Some(200));
+    assert_eq!(
+        progress.and_then(|p| usize::try_from(p.bytes_observed).ok()),
+        Some(first.len() + second.len()),
+        "job telemetry must count both answers"
+    );
+}
