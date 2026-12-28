@@ -395,9 +395,8 @@ pub(super) struct TokenLineage {
 
 impl PartialEq for TokenLineage {
     fn eq(&self, other: &Self) -> bool {
-        self.context_id == other.context_id
-            && self.dep_origins == other.dep_origins
-            && self.is_passthrough == other.is_passthrough
+        (&self.context_id, &self.dep_origins, self.is_passthrough)
+            == (&other.context_id, &other.dep_origins, other.is_passthrough)
     }
 }
 
