@@ -107,6 +107,10 @@ mod watch_loop;
 #[path = "sim_scenarios/watch_power_loss.rs"]
 mod watch_power_loss;
 
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+#[path = "sim_scenarios/reused_process_id.rs"]
+mod reused_process_id;
+
 use symbiote_atlas::{InMemoryPatternCatalog, sequence};
 use symbiote_context::{Context, ContextStore};
 use symbiote_kernel::{
