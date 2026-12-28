@@ -669,6 +669,13 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-EFF-CI-XTASK-FAST-GATES
+- id: T-FIX-TRY-REPARENT-COLLAPSE-AND-DOCS
+  title: Fix try-reparent --collapse SHA mismatch, cache thrash, and docs
+  description: 'Maturity: publishable. Fix confirmed bugs in xtask/src/try_reparent.rs and document the tool: (1) --collapse currently re-runs git cherry-pick (try_reparent.rs:513) with a fresh committer timestamp, minting a new SHA different from the --push-what-if SHA so GitHub check-run lookup (L796-835) returns Empty, fails closed, and deletes the remote temp ref — resolve or persist the exact probe tuple (source, target, candidate SHA) or replay deterministically, keep pending probes available for retry, and add a two-invocation regression test with different timestamps; (2) fetch remote upfront before resolving refs (L407-410), reuse one worktree + shared CARGO_TARGET_DIR across --bisect-parent-prefix probes (L593-610), guard temp worktree cleanup with RAII Drop, refuse promote_branch_cas (L861-871) when the target branch is checked out in an active worktree, and check working-tree cleanliness before mutating plan.yaml (L874-885); (3) document try-reparent in README.md, AGENTS.md, and justfile in a separate docs commit. Acceptance: cargo xtask ci, cargo xtask coverage (100.00% 4-axis), cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-APP
 - id: T-HARDEN-PRIMITIVES
   title: Remediate top primitive obsession findings using verin and Verus
   description: 'Maturity: publishable. Replace the highest-priority primitive obsession and surface-hardening findings documented by T-AUDIT-VERIN with verin refined types, closed sets, and Verus type invariants, ratcheting cargo xtask primitive-audit.'
