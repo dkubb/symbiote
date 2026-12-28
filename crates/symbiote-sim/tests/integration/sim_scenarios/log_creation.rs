@@ -2,11 +2,13 @@
 //!
 //! A session directory starts with each log absent, whole, or with a torn last line. One of the
 //! syncs of the open then fails, or another process replaces a log or the whole directory just
-//! before that sync. Every file that existed is known byte by byte.
+//! before that sync. Or the directory becomes read-only, so that no file in it can be made or
+//! removed any more. Every file that existed is known byte by byte.
 //!
 //! Oracles:
 //! - an open that fails leaves every file that it found with its bytes, less at most the torn
-//!   end of a line, and leaves no file of its own: no new log and no temporary file;
+//!   end of a line, and leaves no file of its own: no new log and no temporary file. In a
+//!   directory that is read-only it may leave one, but then it says that its repair failed;
 //! - a log or directory that another process put there is never removed or changed, and the
 //!   open does not succeed on it;
 //! - after the fault the same directory opens, with the complete lines and nothing else;
@@ -16,18 +18,23 @@
 //! Each directory is first opened as a copy, without trouble. That gives the number of syncs,
 //! so that the trouble always comes at one that there is.
 
+use core::num::NonZeroU32;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use symbiote_context::{Context, ContextId};
 use symbiote_event_log::EventId;
-use symbiote_runtime::sync_probe::with_sync;
-use symbiote_runtime::{ContextStoreSink, EventLogStore, SessionPersistence, StoreError};
+use symbiote_runtime::sync_probe::{SyncFn, with_sync};
+use symbiote_runtime::{
+    ContextStoreSink, EventLogStore, OsTempIdPort, SessionPersistence, StoreError, TempIdPort,
+};
 
 use symbiote_sim::{OracleError, SimError, SimRng};
 
@@ -47,6 +54,10 @@ pub(crate) struct LogCreationReport {
     replaced: usize,
     /// Opens that were refused by the guard or the commit.
     refused: usize,
+    /// Opens in a read-only directory that failed.
+    read_only: usize,
+    /// Opens in a read-only directory that left a file, and said so.
+    stuck: usize,
     /// Opens without any trouble.
     opened: usize,
 }
@@ -114,6 +125,14 @@ enum Trouble {
     ReplacedEvents,
     ReplacedContexts,
     ReplacedDirectory,
+    /// The directory is read-only from the start.
+    ReadOnly,
+    /// The directory becomes read-only when the name for a new log is asked for.
+    ReadOnlyAtName,
+    /// The directory becomes read-only at that sync, which works.
+    ReadOnlyLater,
+    /// The directory becomes read-only at that sync, which fails.
+    ReadOnlyAndFails,
     /// Nothing at a sync, but the caller says no.
     GuardRefuses,
     CommitFails,
@@ -122,6 +141,13 @@ enum Trouble {
 impl Trouble {
     const fn replaces(self) -> bool {
         matches!(self, Self::ReplacedEvents | Self::ReplacedContexts | Self::ReplacedDirectory)
+    }
+
+    const fn is_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::ReadOnly | Self::ReadOnlyAtName | Self::ReadOnlyLater | Self::ReadOnlyAndFails
+        )
     }
 }
 
@@ -190,12 +216,21 @@ fn replace(dir: &Path, aside: &Path, trouble: Trouble) -> io::Result<()> {
             fs::create_dir(dir)?;
             fs::write(dir.join(EVENTS), FOREIGN)
         }
-        Trouble::Once | Trouble::ForGood | Trouble::GuardRefuses | Trouble::CommitFails => Ok(()),
+        Trouble::Once
+        | Trouble::ForGood
+        | Trouble::ReadOnly
+        | Trouble::ReadOnlyAtName
+        | Trouble::ReadOnlyLater
+        | Trouble::ReadOnlyAndFails
+        | Trouble::GuardRefuses
+        | Trouble::CommitFails => Ok(()),
     }
 }
 
 /// Open both logs and say how many lines each has.
-fn open(persistence: &SessionPersistence) -> Result<(usize, usize), StoreError> {
+fn open<T: TempIdPort + Clone>(
+    persistence: &SessionPersistence<T>,
+) -> Result<(usize, usize), StoreError> {
     let (events, contexts, _) = persistence.open_session_logs::<String>()?;
     Ok((events.rejected_reasons().len(), contexts.len()))
 }
@@ -254,6 +289,81 @@ fn check_left(before: &Files, kept: &Files, after: &Files) -> Result<(), SimErro
     Ok(())
 }
 
+/// Let files be made and removed in `dir`, or not.
+fn allow_changes(dir: &Path, are_allowed: bool) -> io::Result<()> {
+    let mode = if are_allowed { 0o755 } else { 0o555 };
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode))
+}
+
+/// Gives the names for temporary files. The directory is read-only from the last one of `left`.
+#[derive(Debug, Clone)]
+struct Names {
+    ids: OsTempIdPort,
+    dir: PathBuf,
+    left: Arc<AtomicUsize>,
+    asked: Arc<AtomicBool>,
+}
+
+impl TempIdPort for Names {
+    fn temp_dir(&self) -> PathBuf {
+        self.ids.temp_dir()
+    }
+
+    fn owner_id(&self) -> NonZeroU32 {
+        self.ids.owner_id()
+    }
+
+    fn next_seq(&self) -> u64 {
+        let left = self.left.load(Ordering::Relaxed);
+        self.left.store(left.saturating_sub(1), Ordering::Relaxed);
+        if left == 1 {
+            self.asked.store(allow_changes(&self.dir, false).is_ok(), Ordering::Relaxed);
+        }
+        self.ids.next_seq()
+    }
+
+    fn next_nonce(&self, attempt: u64) -> u64 {
+        self.ids.next_nonce(attempt)
+    }
+}
+
+/// An open in a directory that is, or became, read-only.
+fn check_read_only(
+    dir: &Path,
+    trouble: Trouble,
+    opened: &Result<(), StoreError>,
+    [before, kept]: [&Files; 2],
+    report: &mut LogCreationReport,
+) -> Result<(), SimError> {
+    let after = files(dir)?;
+    // Files that were there keep their bytes, whatever happens.
+    let found = |files: &Files| -> Files {
+        let names = files.iter().filter(|(name, _)| before.contains_key(*name));
+        names.map(|(name, bytes)| (name.clone(), bytes.clone())).collect()
+    };
+    check_left(before, kept, &found(&after))?;
+    match opened {
+        Ok(()) => {
+            check(trouble != Trouble::ReadOnlyAndFails, "log_creation_failed_sync_ignored")?;
+            return Ok(());
+        }
+        Err(StoreError::RollbackFailed { .. }) => {
+            let has_new = after.keys().any(|name| !before.contains_key(name));
+            check(has_new, "log_creation_nothing_to_repair")?;
+            report.stuck += 1;
+        }
+        Err(StoreError::Io { .. }) => check_left(before, kept, &after)?,
+        Err(_) => return Err(fail("log_creation_other_error")),
+    }
+    // A log that is left has no line, because none was written.
+    for name in [EVENTS, CONTEXTS].into_iter().filter(|name| !before.contains_key(*name)) {
+        let is_empty = after.get(name).is_none_or(Vec::is_empty);
+        check(is_empty, "log_creation_new_log_has_bytes")?;
+    }
+    report.read_only += 1;
+    Ok(())
+}
+
 /// What the open left behind, against what it found.
 fn check_case(
     dir: &Path,
@@ -279,6 +389,12 @@ fn check_case(
             check_left(before, kept, &files(dir)?)?;
             report.rolled_back += 1;
         }
+        Trouble::ReadOnly
+        | Trouble::ReadOnlyAtName
+        | Trouble::ReadOnlyLater
+        | Trouble::ReadOnlyAndFails => {
+            check_read_only(dir, trouble, opened, [before, kept], report)?;
+        }
         Trouble::ReplacedEvents | Trouble::ReplacedContexts | Trouble::ReplacedDirectory => {
             check(opened.is_err(), "log_creation_opened_a_foreign_file")?;
             let foreign = if trouble == Trouble::ReplacedContexts { CONTEXTS } else { EVENTS };
@@ -302,6 +418,52 @@ fn check_case(
         }
     }
     Ok(())
+}
+
+/// Bring the trouble at sync number `at`, and say in `hit` that it came.
+fn trouble_at_sync(
+    trouble: Trouble,
+    at: usize,
+    hit: Rc<Cell<bool>>,
+    dir: PathBuf,
+    aside: PathBuf,
+) -> SyncFn {
+    let count = Cell::new(0);
+    Rc::new(move |_: &File| {
+        let now = count.replace(count.get() + 1);
+        let broken = || Err(io::Error::other(BROKEN));
+        match trouble {
+            Trouble::ReadOnly
+            | Trouble::ReadOnlyAtName
+            | Trouble::GuardRefuses
+            | Trouble::CommitFails => Ok(()),
+            Trouble::ForGood if now >= at => {
+                hit.set(true);
+                broken()
+            }
+            _ if now != at => Ok(()),
+            Trouble::Once => {
+                hit.set(true);
+                broken()
+            }
+            Trouble::ReadOnlyLater => {
+                hit.set(true);
+                allow_changes(&dir, false)
+            }
+            Trouble::ReadOnlyAndFails => {
+                hit.set(true);
+                allow_changes(&dir, false)?;
+                broken()
+            }
+            Trouble::ForGood
+            | Trouble::ReplacedEvents
+            | Trouble::ReplacedContexts
+            | Trouble::ReplacedDirectory => {
+                hit.set(true);
+                replace(&dir, &aside, trouble)
+            }
+        }
+    })
 }
 
 fn run_case(
@@ -333,6 +495,10 @@ fn run_case(
             Trouble::ReplacedEvents,
             Trouble::ReplacedContexts,
             Trouble::ReplacedDirectory,
+            Trouble::ReadOnly,
+            Trouble::ReadOnlyAtName,
+            Trouble::ReadOnlyLater,
+            Trouble::ReadOnlyAndFails,
             Trouble::GuardRefuses,
             Trouble::CommitFails,
         ],
@@ -340,41 +506,31 @@ fn run_case(
     let syncs = open_copy(&root.join(format!("copy-{case}")), &before, &kept)?;
     report.opened += 1;
     let at = rng.next_usize_below(syncs);
-    let persistence = SessionPersistence::open(&dir).map_err(disk)?;
-
-    let (count, hit) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
-    let hook = {
-        let (count, hit, dir, aside) =
-            (Rc::clone(&count), Rc::clone(&hit), dir.clone(), aside.clone());
-        move |_: &File| {
-            let now = count.replace(count.get() + 1);
-            let broken = || Err(io::Error::other(BROKEN));
-            match trouble {
-                Trouble::GuardRefuses | Trouble::CommitFails => Ok(()),
-                Trouble::ForGood if now >= at => {
-                    hit.set(true);
-                    broken()
-                }
-                _ if now != at => Ok(()),
-                Trouble::Once => {
-                    hit.set(true);
-                    broken()
-                }
-                Trouble::ForGood
-                | Trouble::ReplacedEvents
-                | Trouble::ReplacedContexts
-                | Trouble::ReplacedDirectory => {
-                    hit.set(true);
-                    replace(&dir, &aside, trouble)
-                }
-            }
-        }
+    let absent = 2 - before.len();
+    // Without a new log there is no name to ask for.
+    let at_name = trouble == Trouble::ReadOnlyAtName;
+    let trouble = if at_name && absent == 0 { Trouble::ReadOnly } else { trouble };
+    let left = if at_name && absent > 0 { 1 + rng.next_usize_below(absent) } else { 0 };
+    let asked = Arc::new(AtomicBool::new(false));
+    let names = Names {
+        ids: OsTempIdPort::new(),
+        dir: dir.clone(),
+        left: Arc::new(AtomicUsize::new(left)),
+        asked: Arc::clone(&asked),
     };
+    let persistence = SessionPersistence::open_with_temp_id(&dir, names).map_err(disk)?;
+
+    let hit = Rc::new(Cell::new(false));
+    let hook = trouble_at_sync(trouble, at, Rc::clone(&hit), dir.clone(), aside);
     let refuse = || {
         hit.set(true);
         Err(refusal())
     };
-    let opened = with_sync(Rc::new(hook), || match trouble {
+    if trouble == Trouble::ReadOnly {
+        hit.set(true);
+        allow_changes(&dir, false).map_err(disk)?;
+    }
+    let opened = with_sync(hook, || match trouble {
         Trouble::GuardRefuses => persistence
             .open_session_logs_with_guard::<String, StoreError, _>(|_, _| refuse())
             .map(drop),
@@ -387,12 +543,20 @@ fn run_case(
             .map(drop),
         Trouble::Once
         | Trouble::ForGood
+        | Trouble::ReadOnly
+        | Trouble::ReadOnlyAtName
+        | Trouble::ReadOnlyLater
+        | Trouble::ReadOnlyAndFails
         | Trouble::ReplacedEvents
         | Trouble::ReplacedContexts
         | Trouble::ReplacedDirectory => open(&persistence).map(drop),
     });
 
-    check_case(&dir, trouble, hit.get(), &opened, [&before, &kept], report)?;
+    if trouble.is_read_only() {
+        allow_changes(&dir, true).map_err(disk)?;
+    }
+    let hit = hit.get() || asked.load(Ordering::Relaxed);
+    check_case(&dir, trouble, hit, &opened, [&before, &kept], report)?;
     if trouble.replaces() {
         return Ok(());
     }
@@ -423,8 +587,11 @@ fn log_creation_keeps_every_file_and_meets_each_kind_of_trouble() {
         total.rolled_back += report.rolled_back;
         total.replaced += report.replaced;
         total.refused += report.refused;
+        total.read_only += report.read_only;
+        total.stuck += report.stuck;
         total.opened += report.opened;
     }
     assert!(total.rolled_back > 0 && total.replaced > 0 && total.refused > 0, "{total:?}");
+    assert!(total.read_only > total.stuck && total.stuck > 0, "{total:?}");
     assert_eq!(total.opened, 6 * CASES);
 }
