@@ -310,6 +310,11 @@ tasks:
   git_base_revision: 81dc2c79f81075ebd67164724db606acffffc07b
   git_head_revision: f6b1e6eed9fe3dfd807116a81b481567c87881e1
   evidence: 'HEAD f6b1e6e: cargo xtask ci PASS, Verus 67 verified/0 errors/0 triggers, llvm-cov 100.00% (488/488 regions, 58/58 fns, 286/286 lines, 0 missed branches), 17 Gherkin scenarios.'
+- id: T-DRILL-CLEAN-ROOM-REBUILD-PROVIDER-CONTRACT
+  title: Run Mode-A clean-room rebuild rehearsal on provider-contract
+  description: 'Maturity: publishable. Phoenix audit empirical Rung-3 validation: execute a timeboxed Mode-A Clean-Room Specification Rebuild rehearsal (docs/verification.md section 5) in an isolated /tmp git archive against crates/symbiote-provider-contract (831 LOC, 0 #[cfg(test)] mounts, 100% black-box unit/property/integration tests, 24 Verus obligations) to validate the rebuild recipe end-to-end and fold any hidden wire/constant assumptions back into spec/features/provider-contract.feature and spec/GLOSSARY.md before scaling rehearsals to larger Tier 3 crates. Pass dag-chart validate, cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
 - id: T-EVENT-LOG
   title: Implement symbiote-event-log causal EventLog with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-event-log + spec/features/event-log.feature. Model ProducerId, LocalSeq, EventId, CausalRecord trait, Proposal, sealed Accepted<E>, Refusal, and EventLog enforcing fresh IDs, causal closure, same-producer causal monotonicity, permanent rejected-ID consumption, and view-independent causal_depth using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
@@ -413,6 +418,14 @@ tasks:
     revision: f6b1e6eed9fe3dfd807116a81b481567c87881e1
     first_consumer: d70878ab1444f6543025652cc6d74440caf26eeb
   evidence: 'HEAD 7a597c9: 4 atomic commits, cargo xtask ci PASS, Verus 116 verified/0 errors/0 triggers, llvm-cov 100.00% (1899/1899 regions, 134/134 fns, 1798/1798 lines), 9 Gherkin scenarios.'
+- id: T-REFACTOR-UNIFY-PREFERENCES-MARKDOWN-PARSER
+  title: Unify the four divergent PREFERENCES.md Markdown parsers
+  description: 'Maturity: publishable. Phoenix audit F-04 follow-up: compact the 4 divergent spec/PREFERENCES.md parsers (xtask/src/preferences.rs, xtask/src/verify_checks/provenance.rs, crates/symbiote-babl-runner/src/review.rs, and crates/symbiote-babl-runner/src/babl_f.rs) into one canonical tested parser/AST contract so sym review, sym babl-f, and cargo xtask verify/preferences parse identical preference structures after the prerequisite parser bug fixes land. Pass dag-chart validate, cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-REVIEW-READS-PREFERENCES-UNLIKE-XTASK
+  - T-BUG-BABL-F-MISREADS-WRAPPED-PREFERENCES
 - id: T-REMOVE-UNUSED-SIGNAL-LOG-WRITERS
   title: Remove the signal log writers that only tests use
   description: 'Maturity: publishable. Three public functions in crates/symbiote-babl-runner write to the signal log, but only tests call them: append_line_durably in src/babl_f.rs, append_signal_line_with_io (with append_signal_line_result_with_io) and write_signal_line_file in src/watch.rs. The commands use LockedBablSignalLog instead. The copies have their own locking, repair and rollback code, so a fix in the real writer can be missed in them or be made in the wrong one, and their tests show nothing about the commands. Check again that no command calls them, move any case that only their tests have to tests of LockedBablSignalLog, and then remove the functions, their exports and their tests. The coverage of what is left must stay at 100 percent for the fixed and for the property tests. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
@@ -437,6 +450,13 @@ tasks:
   depends_on:
   - T-BUG-DECIDE-WRITES-LINE-TOO-LONG-TO-READ
   - T-BUG-REUSED-PROCESS-ID-BLOCKS-WRITES
+- id: T-REFACTOR-SEAL-LIBRARY-PORT-CONVENIENCE-CONSTRUCTORS
+  title: Seal Tier-2/3 library OS port convenience constructors
+  description: 'Maturity: publishable. Phoenix audit F-03 follow-up: retire or composition-root-gate the 9 Tier 2/3 library convenience constructors currently allowlisted in COMPOSITION_ROOT_ALLOWLIST (xtask/src/verify_checks/composition_root/mod.rs, including default SystemClock/OsTempIdPort/ThreadedProcessSpawner constructors on CliWorkerPort, OpenResponsesWorkerPort, StdProcessRunner, CurlHttpTransport, FileEventLogStore, and FileArtifactStore) so COMPOSITION_ROOT_ALLOWLIST permits real-world port wiring exclusively in Tier 5 apps/symbiote and Tier 4 symbiote-sim parity harnesses. Pass dag-chart validate, cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-SANS-IO-RUNTIME-DURABLE-PROTOCOL
 - id: T-REORIENT-SANS-IO-DURABLE-SHELLS
   title: Reorient babl-runner and app durability shells onto shared runtime protocol
   description: 'Maturity: publishable. Cycle 1 Reorientation A (crates/symbiote-babl-runner/src/{types.rs,babl_f.rs,watch.rs,backtest.rs,review.rs} and apps/symbiote/src/{plan_runner/bindings.rs,plan_runner/platform.rs,provenance.rs,status.rs}). Reorient downstream durability shells onto T-SANS-IO-RUNTIME-DURABLE-PROTOCOL so all layers share one verified durability convention instead of maintaining separate locking, dir-sync, temp-publish, and readonly-file copies. Retire LockedBablSignalLog and review.rs::append_signals_jsonl in favor of SignalLogStore / FileSignalLogStore (unifying execute_babl_f_* and *_with_store), and deduplicate PlanDirAnchor, bindings.rs, open_readonly_regular_file, and provenance.jsonl onto the shared protocol only where semantics genuinely match. Preserve all existing behavioral and power-loss DST tracks as unchanged oracles. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask verus, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
@@ -1149,6 +1169,11 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-SWEEP-NON-ASCII-SIGNAL-SUMMARIES
+- id: T-VERIFY-ANTI-SELF-GRADING-COMMIT-PATHS-AND-CODEOWNERS
+  title: Enforce product-vs-SDLC commit paths and add CODEOWNERS
+  description: 'Maturity: publishable. Phoenix audit F-05 and F-06 follow-up: (1) add .github/CODEOWNERS covering /spec/, /skills/, /docs/, /.github/, /.cargo/, and /xtask/; (2) add a mechanical check in cargo xtask commit-msg or verify enforcing AGENTS.md''s product-vs-SDLC commit-separation rule (rejecting non-bootstrap commits that mix crates/* or apps/* edits with skills/* or spec/PREFERENCES.md governance edits unless explicitly ratified); (3) add a pre-archive provenance checklist/check ensuring enduring negative knowledge from T-Q-* and T-ARCH-* tasks is folded into live spec/ or module docstrings before tasks move to docs/plan-archive.yaml. Pass dag-chart validate, cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
 - id: T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS
   title: Enforce public-API-only imports in tests/unit and tests/property with shrinking allowlist
   description: 'Maturity: publishable. Step 1 of Dan''s two-step bridge to fully black-box external unit and property tests (while rti still discovers library contracts inside --lib via #[path]): (1) Add a fast native syn check in cargo xtask verify (registered in VERIFY_CHECK_DESCRIPTORS with Revisit when: rust-test-isolator supports external [[test]] unit/property binaries for TargetKind::Library and workspace migrates off #[path]) forbidding new super:: and non-public crate:: imports inside tests/unit/ and tests/property/, requiring public crate imports (use <crate_name>::...;); (2) Record an explicit finite shrinking allowlist (with provenance in ALLOWLIST_PROVENANCE_DESCRIPTORS) for existing legacy white-box imports so all new Wave B/C unit and property tests are strictly black-box immediately; (3) Clean crates/symbiote-babl/tests/{unit,property}/ to zero allowlist entries so symbiote-babl leads by example; (4) Update spec/PREFERENCES.md and skills/symbiote-sdlc/references/gates.md in a separate atomic SDLC commit once the check is active. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and isolated per-public-function cargo xtask rti (0 survivors).'
@@ -1167,6 +1192,13 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS
+- id: T-TEST-BABL-RUNNER-BLACKBOX-INTEGRATION-AND-XTASK-IMPORTS
+  title: Add babl-runner black-box integration suite and scan xtask imports
+  description: 'Maturity: publishable. Phoenix audit F-02 follow-up: (1) add a crate-local external black-box crates/symbiote-babl-runner/tests/integration/ suite exercising watch, review, babl_f, backtest, and telemetry solely across symbiote-babl-runner''s public port-injected API so symbiote-babl-runner can pass Phase A of docs/verification.md section 5 Clean-Room Rebuild independently of Tier 5 apps/symbiote; (2) extend check_blackbox_unit_prop_imports (xtask/src/verify_checks/blackbox_imports.rs) to cover xtask/tests/{unit,property}/ as xtask migrates off its 103 #[path] mounts. Pass dag-chart validate, cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS
 - id: T-VERIFY-DST-HUNTER-CANARY
   title: Add an end-to-end planted-defect check for the DST hunter
   description: 'Maturity: publishable. A bug hunter that reports only passes looks the same as one that tests nothing. Add an opt-in check, never wired into cargo xtask ci, that builds a disposable worktree with a defect reachable only at chosen seeds, runs sym watch in continuous mode through the shared seed window, and requires that it finds the defect in the correct window, logs a DstSeed witness, replays to the same failure from the logged command, and appears in sym babl-f report. Include defects in at least one kernel, file store, and app track. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
@@ -1477,3 +1509,11 @@ tasks:
   depends_on:
   - T-AUDIT-DATA-MODEL-APP
   - T-AUDIT-DATA-MODEL-XTASK
+- id: T-VERIFY-TIER3-FS-CONFINEMENT-AND-STATE-DIR-OWNERSHIP
+  title: Confine Tier-3 std::fs and enforce state-dir ownership
+  description: 'Maturity: publishable. Phoenix audit F-01 follow-up: (1) confine direct std::fs operations out of Tier 3 orchestration (crates/symbiote-babl-runner/src/{watch,backtest,review,babl_f,types}.rs [50 sites] and crates/symbiote-adapter-cli/src/worker/schema_temp.rs [15 sites]) behind injectable symbiote-runtime/adapter persistence ports with symbiote-sim fault-injected equivalents; (2) encapsulate .symbiote-state/ directory layout inside symbiote-runtime::SessionPersistence so apps/symbiote/src/plan_runner/* and status.rs stop performing cross-boundary raw file/temp-file inspection; (3) optionally bring babl_signals.jsonl to hash-chained line_digest parity with V3 event_log.jsonl; (4) enforce Tier-3 std::fs confinement mechanically in cargo xtask verify. Pass dag-chart validate, cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-REORIENT-SANS-IO-DURABLE-SHELLS
+  - T-SANS-IO-APP-RECONCILE-AND-LOOP
