@@ -431,20 +431,28 @@ stratum rubric plus compact hard constraints:
     (`main -> child -> grandchild`). Define **already-published history** as
     commits on `main` or another shared base branch — never commits on an
     unmerged PR branch — and never rewrite already-published history:
-    1. **Zero redundant merge nodes and zero foxtrot merges:** When integrating
-       `feature_head` into target `base_ref` at `base_oid = origin/<base>`, if
-       `base_oid` is already an ancestor of `feature_head` (`base_ref` did not
-       move), fast-forward `base_ref` directly to `feature_head` with no merge
-       commit, and fail closed if `HEAD` or any commit in the range is a
-       redundant merge whose parents are already ancestor-comparable. If
-       `base_ref` and `feature_head` diverged (or when joining two or more
-       prerequisite branches), require `HEAD` to be a genuine non-redundant
-       local merge commit with exact parent order `[base_oid, feature_head]`
+    1. **Zero redundant merges, single target-base merge at `HEAD`, and
+       speculative merge queue:** When integrating `feature_head` into target
+       `base_ref` at `base_oid = origin/<base>`, if `base_oid` is already an
+       ancestor of `feature_head` (`base_ref` did not move), fast-forward
+       `base_ref` directly to `feature_head` with no merge commit, and fail
+       closed if `HEAD` or any commit in the range is a redundant merge whose
+       parents are already ancestor-comparable. If `base_ref` and
+       `feature_head` diverged, keep at most **one** target-integration merge
+       commit at `HEAD` with exact parent order `[base_oid, feature_head]`
        (`parent_1 == base_oid`, `parent_2 == feature_head`, neither an
-       ancestor of the other; never GitHub UI merge commits and never reversed
-       foxtrot merges). If `origin/<base>` moves while CI runs, reset the
-       integration branch to the new `base_oid` and re-merge the original
-       `feature_head` rather than stacking merge-on-merge.
+       ancestor of the other, never GitHub UI merge commits and never reversed
+       target-base foxtrot merges). If `origin/<base>` moves while CI runs,
+       reset the integration branch to the new `base_oid` and re-merge the
+       original `feature_head` rather than accumulating a merge-on-merge
+       staircase at `HEAD`. Merges pulling **other branches** (prerequisite or
+       sibling branches) into the feature branch remain valid DAG joins and do
+       not count as repeated target-base merges. When `PR1` already has
+       `Q1 = [origin/<base>, F1]` queued for CI, `PR2` may queue a single
+       speculative `HEAD` merge `Q2 = [Q1, F2]` so both build in parallel,
+       blocking fast-forward merge of `PR2` until `origin/<base> == Q1` (then
+       landing with zero rebuild on the happy path, or dropping `Q2` and
+       re-merging `F2` onto the surviving base if `PR1` is evicted).
     1. **Permitted rebasing on unmerged PR branches:** Permit rebasing an
        unmerged PR branch (1) to fold a CI fix directly into the commit that
        caused it (reproduce, find the owning commit, fix it there, rebase the
