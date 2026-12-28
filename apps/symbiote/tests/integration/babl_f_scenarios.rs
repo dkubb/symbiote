@@ -1657,3 +1657,34 @@ fn babl_22_draft_branch_preserves_space_quoted_utf8_and_renamed_paths_in_real_gi
     drop(fs::remove_dir_all(&dir));
     Ok(())
 }
+
+/// Known flaw: `T-BUG-WATCH-PASSES-BECOME-WEAKNESSES`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "passing watch checks generated promotion proposals")]
+fn rejects_promotions_for_passing_watch_checks() {
+    let dir = fresh_scenario_dir("passing-watch");
+    let log = dir.join("signals.jsonl");
+    let passes = include_str!("../fixtures/watch_signal_log_v2.jsonl");
+    assert!(fs::write(&log, passes).is_ok(), "could not seed watch log");
+    let plan = run_cli([
+        "babl-f",
+        "propose",
+        "--signal-log",
+        &log.to_string_lossy(),
+        "--record",
+        "--json",
+    ])
+    .map_err(|e| e.to_string())
+    .and_then(|json| serde_json::from_str::<GoldenProposeV1>(&json).map_err(|e| e.to_string()));
+    let recorded = fs::read_to_string(&log);
+    drop(fs::remove_dir_all(dir));
+    assert!(plan.is_ok(), "could not read promotion plan: {plan:?}");
+    if let Ok(plan) = plan {
+        assert!(
+            plan.proposals.is_empty() && plan.recorded_event_ids.is_empty(),
+            "passing watch checks generated promotion proposals: {:?}",
+            plan.recorded_event_ids
+        );
+    }
+    assert_eq!(recorded.as_deref().ok(), Some(passes));
+}
