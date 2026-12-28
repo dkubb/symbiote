@@ -20,8 +20,12 @@ tasks:
 - id: T-ADD-DST-SIGNAL-POWER-TRACK
   title: Add a DST track for the signal log when the power is lost
   description: 'Maturity: publishable. DST runs the session store on a disk that loses its power (PowerRecorder in crates/symbiote-sim/src/power_loss.rs), but not the signal log of crates/symbiote-babl-runner. Add a seed-window track that runs sym watch, reviews, proposals and rulings on one log on such a disk over several losses of power. After each loss, all that the ended commands had written must be there, the whole lines must be the first lines of the log, and the next commands must read the log and add to it. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
-  status: active
+  status: completed
   assignee: claude-code://primary/1
+  git_branch: dkubb/add/dst-signal-power-track
+  git_base_revision: 1f1cd2c5595d7b1edef977fb575814c6a383c1db
+  git_head_revision: 9f5ba8f52bd15622db0da5ce22a0a102fd940829
+  evidence: 'The track signal_power is the 60th in the seed window (@SIM-55). 10000 seeds pass, and it finds all 8 planted defects within the 40 seeds of its ordinary test. Not covered, because T-BUG-WATCH-DOES-NOT-SYNC-DIRECTORIES is open: a new log on a disk that keeps only the names that POSIX asks for, and whether artifacts are still there. The fix of that task should take out both exceptions in signal_power.rs. Also not covered: a sync that fails while the power is lost, and two commands at the same time.'
 - id: T-ADD-DST-SWEEP-OUTPUT-TRACK
   title: Add a DST track for the output of a failed sweep
   description: 'Maturity: publishable. sym watch reads failing seeds from the output of cargo xtask dst, and DST gives that reader only lines in one fixed form. Add a seed-window track that makes the failure lines with run_seed_window_track_with_env, puts them into an output as cargo nextest makes it (any order, both streams, indent, other lines, repeats), and reads them with the functions of crates/symbiote-babl-runner/src/watch.rs. The oracle must come from the plan of failing seeds: each failure is read once or is counted as left out, a cut or wrong line is not read, the seed position moves only for a finished window, and each signal has its seed, command and artifact. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
