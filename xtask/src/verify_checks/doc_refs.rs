@@ -44,31 +44,19 @@ static GLOB_OR_PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
 const REPO_ROOT_PREFIXES: &[&str] =
     &["crates/", "apps/", "xtask/", "spec/", "docs/", "skills/", ".github/"];
 
-/// Historical audit snapshot documents whose recorded paths intentionally capture
-/// pre-refactor workspace locations.
-///
-/// `origin_task`: `T-DOC-POST-WAVE5-SYNC-AND-REF-CHECK`.
-/// `Revisit when:` `docs/primitive-obsession-audit.md` is retired or regenerated
-/// against live workspace paths.
-const DOC_REF_HISTORICAL_SNAPSHOT_ALLOWLIST: &[&str] = &["docs/primitive-obsession-audit.md"];
-
 /// Verify that every concrete repo-relative path cited in `docs/*.md`,
 /// `spec/*.md`, and `skills/symbiote-sdlc/**/*.md` exists under `repo_root`.
 ///
 /// Inspects inline backtick code spans and relative Markdown link targets that
 /// begin with a known repository-root prefix (`crates/`, `apps/`, `xtask/`,
-/// `spec/`, `docs/`, `skills/`, `.github/`), skips fenced code blocks and
-/// glob/placeholder tokens (`*`, `<`, `>`, `{`, `}`, `...`, `::`), and skips
-/// dated historical snapshots listed in [`DOC_REF_HISTORICAL_SNAPSHOT_ALLOWLIST`].
+/// `spec/`, `docs/`, `skills/`, `.github/`), and skips fenced code blocks and
+/// glob/placeholder tokens (`*`, `<`, `>`, `{`, `}`, `...`, `::`).
 pub(crate) fn check_doc_repo_path_references(repo_root: &Path) -> Result<(), String> {
     let md_files = collect_doc_ref_markdown_files(repo_root)?;
     let mut violations = Vec::new();
 
     for file in md_files {
         let rel_path = relative_slash_path(repo_root, &file);
-        if is_historical_snapshot_allowlisted(&rel_path) {
-            continue;
-        }
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
         collect_missing_repo_path_refs(repo_root, &rel_path, &content, &mut violations);
@@ -121,10 +109,6 @@ fn collect_doc_ref_markdown_files(repo_root: &Path) -> Result<Vec<PathBuf>, Stri
 fn relative_slash_path(repo_root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(repo_root).unwrap_or(path);
     rel.to_string_lossy().replace('\\', "/")
-}
-
-fn is_historical_snapshot_allowlisted(rel_path: &str) -> bool {
-    DOC_REF_HISTORICAL_SNAPSHOT_ALLOWLIST.contains(&rel_path)
 }
 
 fn collect_missing_repo_path_refs(
