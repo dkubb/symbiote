@@ -478,7 +478,11 @@ mod parse_plan_yaml {
             // Plain continuation ending at EOF, `---`, `# comment`, non-ws `:`/`#`, empty-scalar lookahead, and rejections:
             prop_assert!(parse_str("tasks:\n- id: T-1\n  title: a:b C#dev\n  status: pending\n  description: # comment only\n  assignee: bob\n").is_ok());
             prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description:").is_ok());
-            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n    world").is_err() || parse_str("tasks:\n- id: T-1\n  title: Hello\n    world\n  status: pending\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n    world").is_err());
+            prop_assert!(
+                parse_str("tasks:\n- id: T-1\n  title: Hello\n    world\n  status: pending\n")
+                    .is_ok()
+            );
             prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description: start\n    # comment stops plain\n").is_ok());
             prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description: start\n  git_branch: br\n").is_ok());
             prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description: start").is_ok());
