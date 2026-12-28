@@ -25,6 +25,7 @@ use crate::extra_args::run_extra_args_chaos;
 use crate::log_creation::run_log_creation_chaos;
 use crate::mixed_reports::run_mixed_report_chaos;
 use crate::noisy_reports::run_noisy_report_chaos;
+use crate::plan_text::run_plan_text_chaos;
 use crate::preference_rulings::run_preference_ruling_chaos;
 use crate::producer_descriptor::run_producer_descriptor_chaos;
 use crate::real_children::run_real_children_chaos;
@@ -184,6 +185,7 @@ seed_tracks! {
     };
     provider_json => |seed, _| check(run_provider_json_edge_track(seed));
     plan_grammar => |seed, _| check(run_plan_grammar_and_hostile_yaml_track(seed));
+    plan_text => |seed, _| check(run_plan_text_chaos(seed));
     plan_dag_context => |seed, _| check(run_plan_dag_context_oracle_track(seed));
     atlas_routing => |seed, _| check(run_atlas_combinator_and_routing_track(seed));
 }

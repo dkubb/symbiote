@@ -521,3 +521,12 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then each file is there once with its status and old name, and each added line belongs to its file
       And the crates and requirement tags are those of the changed files and their added lines
       And an output that is cut or changed is refused
+
+  Rule: A plan means the same in each form that YAML has for it
+
+    @SIM-50 @DST
+    Scenario: Plans are written in many forms, and with one thing that is wrong
+      Given plans whose texts have the characters that matter to YAML, and the fields that dag-chart writes
+      When each plan is written with each kind of quote, block, fold, escape, comment, marker and line end, and is read
+      Then each form gives the same plan with the exact text of each field
+      And a plan with one wrong key, field, value, dependency or character is refused for that thing

@@ -47,6 +47,8 @@ mod log_creation;
 mod mixed_reports;
 #[path = "sim_scenarios/noisy_reports.rs"]
 mod noisy_reports;
+#[path = "sim_scenarios/plan_text.rs"]
+mod plan_text;
 #[cfg(feature = "file-store")]
 #[path = "sim_scenarios/preference_rulings.rs"]
 mod preference_rulings;
