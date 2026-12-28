@@ -36,6 +36,19 @@ workflow nets on demand to accomplish a goal.
     abstractions across `petri`, `event-log`, `context`, `atlas`, and
     `adapter-cli`), making single-threaded Deterministic Simulation Testing
     (DST) first-class.
+- **Three independent graphs aligned at join points:** Symbiote keeps its
+    planning DAG (`plan.yaml`), its execution graph (`WorkflowNet` and
+    `EventLog`, including `GateLoop` cycles, retries, cancellation, and
+    dynamic `Splice`), and its Git artifact DAG (1:1 task branches,
+    fine-grained atomic commits, multi-prerequisite joins, and single-`HEAD`
+    speculative merge-queue integration) intentionally separate so forcing
+    them to overlap does not weaken any of the three. They run as parallel
+    streams and align at explicit lifecycle join points: `plan.yaml`
+    compilation into `WorkflowNet` (`CompiledPlan` and `TaskBinding`), task
+    start (resolving prerequisite Git revisions into a task branch and
+    worktree), and task completion and landing (passing verified atomic tips
+    through CI and `cargo xtask merge-pr`, then reconciling `git_head_revision`
+    and `evidence` in `plan.yaml`).
 
 ## 2. Crate Dependency DAG
 
