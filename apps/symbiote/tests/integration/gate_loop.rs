@@ -799,3 +799,60 @@ fn gate_loop_timeout_retries_with_feedback_and_deduplicates_workspace_write_work
     assert_eq!(gate_invocations.len(), 3);
     Ok(())
 }
+
+/// Refuse the first try with a gate that prints `stdout` and `stderr`, and return the next prompt.
+fn prompt_after_refusal(
+    command: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Result<String, Box<dyn Error>> {
+    let root = OwnedTempDir::new("feedback")?;
+    let plan = root.path().join("plan.yaml");
+    fs::write(&plan, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")?;
+    let opts = parse_run_plan(&["run-plan", plan.to_str().ok_or("utf8")?, "--gate-cmd", command])?;
+    let refused = ProcessExit::Exited(ExitCode::const_new::<101>());
+    let (mut prompts, mut gates) = (Vec::new(), Vec::new());
+    let spawner = ScriptedGateAndProvider {
+        work_outcomes: VecDeque::from([(1, "first".to_owned()), (1, "second".to_owned())]),
+        gate_results: VecDeque::from([
+            Ok(ProcessOutput::new(refused, stdout.to_owned(), stderr.to_owned())),
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new())),
+        ]),
+        work_prompts: &mut prompts,
+        gate_invocations: &mut gates,
+    };
+    let _output = execute_plan_with_spawner(&opts, spawner, |_| {}, |_| {})?;
+    let retry = prompts.get(1).ok_or("the task was not tried again")?;
+    if !retry.contains("gate_failed task=T-A try=1/3") {
+        return Err("the next try does not know that a gate failed".into());
+    }
+    Ok(retry.clone())
+}
+
+/// Known flaw: `T-BUG-GATE-FEEDBACK-LOSES-REASON`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the next try does not see why the gate failed")]
+fn the_next_try_sees_the_end_of_a_long_gate_output() {
+    let failed = "test empty_input ... FAILED";
+    let short = prompt_after_refusal("cargo test", failed, "");
+    assert!(matches!(&short, Ok(prompt) if prompt.contains(failed)), "short output: {short:?}");
+
+    let passed = "test some_module::some_case ... ok\n".repeat(120);
+    let built = "   Compiling some-crate v1.0.0\n".repeat(60);
+    let long = prompt_after_refusal("cargo test", &(passed + failed), &built);
+    assert!(long.is_ok(), "setup: {long:?}");
+    let seen = long.is_ok_and(|prompt| prompt.contains(failed));
+    assert!(seen, "the next try does not see why the gate failed");
+}
+
+/// Known flaw: `T-BUG-GATE-FEEDBACK-LOSES-REASON`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the command left no room for the output of the gate")]
+fn the_next_try_sees_the_output_of_a_gate_with_a_long_command() {
+    let command = format!("rustfmt --check{}", " crates/example/src/some_module.rs".repeat(118));
+    let retry = prompt_after_refusal(&command, "Diff in some_module.rs", "");
+    assert!(retry.is_ok(), "setup: {retry:?}");
+    let seen = retry
+        .is_ok_and(|prompt| prompt.contains("exit=code_101") && prompt.contains("Diff in some"));
+    assert!(seen, "the command left no room for the output of the gate");
+}
