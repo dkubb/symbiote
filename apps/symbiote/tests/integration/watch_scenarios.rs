@@ -2271,3 +2271,51 @@ fn watch_14_failed_dst_sweep_over_limit_selects_round_robin_emits_overflow_notic
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Known flaw: `T-BUG-WATCH-REPEATS-PROBES-WITHOUT-DST`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "verify-only watch ran probes without a seed window")]
+fn verify_only_watch_skips_periodic_probes_without_seed_windows() {
+    let root = temp_test_dir("verify-only");
+    let scratch = root.join("scratch");
+    let log = root.join("signals.jsonl");
+    let parsed = parse_cli_args([
+        "watch",
+        "--continuous",
+        "--max-cycles",
+        "3",
+        "--max-passes",
+        "1",
+        "--mutants-probe-every",
+        "1",
+        "--repo",
+        &root.to_string_lossy(),
+        "--scratch-dir",
+        &scratch.to_string_lossy(),
+        "--signal-log",
+        &log.to_string_lossy(),
+    ]);
+    assert!(matches!(parsed, Ok(CliCommand::Watch(_))), "watch options must parse");
+    let Ok(CliCommand::Watch(opts)) = parsed else {
+        return;
+    };
+    let clock = Arc::new(ManualClock::new());
+    let drain = ManualDrainWait::new(Arc::clone(&clock));
+    let temp_id = ManualTempIdPort::new(root.clone(), NonZeroU32::MIN);
+    // Every ref lookup returns the same commit. Other commands ignore the output.
+    let outputs = (0..12).map(|_| ProcessOutput::new(ProcessExit::SUCCESS, OID_S1, "")).collect();
+    let mut runner = RecordingPreemptRunner::new(Arc::clone(&clock), 30, outputs);
+    let report = execute_watch_with_ports(
+        &opts,
+        &mut runner,
+        &clock,
+        &temp_id,
+        &drain,
+        &AtomicBool::new(false),
+    );
+    drop(fs::remove_dir_all(&root));
+    assert!(report.is_ok(), "watch failed: {report:?}");
+    let passes =
+        runner.cargo_specs.iter().map(|(spec, _)| spec.args.as_slice()).collect::<Vec<_>>();
+    assert_eq!(passes.len(), 1, "verify-only watch ran probes without a seed window: {passes:?}");
+}
