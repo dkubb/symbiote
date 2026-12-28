@@ -304,6 +304,14 @@ tasks:
   description: 'Maturity: publishable. Three public functions in crates/symbiote-babl-runner write to the signal log, but only tests call them: append_line_durably in src/babl_f.rs, append_signal_line_with_io (with append_signal_line_result_with_io) and write_signal_line_file in src/watch.rs. The commands use LockedBablSignalLog instead. The copies have their own locking, repair and rollback code, so a fix in the real writer can be missed in them or be made in the wrong one, and their tests show nothing about the commands. Check again that no command calls them, move any case that only their tests have to tests of LockedBablSignalLog, and then remove the functions, their exports and their tests. The coverage of what is left must stay at 100 percent for the fixed and for the property tests. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
   status: pending
   assignee: https://github.com/dkubb
+- id: T-SANS-IO-RUNTIME-DURABLE-PROTOCOL
+  title: Extract pure durable append and publish protocol in symbiote-runtime
+  description: 'Maturity: publishable. Cycle 1 Sans-I/O Slice 1A (crates/symbiote-runtime/src/file_store/* and babl_signal.rs). After the prerequisite runtime durability bugs establish passing behavioral oracles on main, extract one pure Intent -> I/O -> Settlement durable append-log and atomic file-publish protocol (AppendTailState with bounded pre-write line framing, TempNameGenerator with PID and nonce retry, PathIdentityDecision, and AtomicPublishPhase/Settlement with explicit SyncDir witness). Drive FileEventLogStore, FileContextLog, FileArtifactStore, and FileSignalLogStore as thin OS-syscall interpreters over that single protocol. Keep existing cross-crate hexagonal Port traits intact (zero new Port trait explosion in PUBLIC_TRAIT_MANIFEST) and preserve all existing unit, property, and power-loss DST tracks as unchanged behavioral oracles. Add Verus invariants on tail/publish settlement plus zero-disk in-memory unit, property, and DST interleaving tests. Pass cargo xtask ci, cargo xtask coverage (100.00% 4-axis --fixed and seed-0 --property), cargo xtask verify, cargo xtask verus, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-DECIDE-WRITES-LINE-TOO-LONG-TO-READ
+  - T-BUG-REUSED-PROCESS-ID-BLOCKS-WRITES
 - id: T-SCHEDULER
   title: Implement symbiote-scheduler capacity, causal-depth ranking, and stuck diagnosis
   description: 'Maturity: publishable. Tier 1c crate crates/symbiote-scheduler (depends on symbiote-kernel ExecutionView) + spec/features/scheduler.feature. Model Capacity, Ranker trait, SchedulerPolicy, replay-independent admission_count, deterministic (rank, causal_depth, job_id) ranking, and four-state SessionDisposition (Selected, Blocked, Stuck(UnmatchedToken), Waiting) with Verus proofs. Must pass cargo xtask ci (including verus).'
