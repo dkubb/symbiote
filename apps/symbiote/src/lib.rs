@@ -391,7 +391,7 @@ pub use crate::plan_runner::{
     PlanExecutionOutput, PlanRunSummary, SymbioteTempFileKind, SyntheticStepPresence,
     WorkerTelemetryEvent, bounded_excerpt_limit, build_plan_router, classify_fresh_start,
     classify_symbiote_temp_file_name, execute_plan_with_ports,
-    execute_plan_with_spawner_clock_and_temp_id,
+    execute_plan_with_ports_and_warnings, execute_plan_with_spawner_clock_and_temp_id,
     execute_plan_with_spawner_clock_temp_id_and_interrupt, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, format_interrupted_ndjson,
     format_process_containment_ndjson, format_steering_applied_ndjson,
@@ -473,15 +473,16 @@ pub use crate::status::{
     StatusDisposition, inspect_session_status,
 };
 pub use crate::telemetry::{
-    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,
-    JobTelemetrySample, LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter,
-    TelemetryBudget, TokenBudgetLimit, build_operational_signal_event,
-    for_state_dir_telemetry_emitter, is_provider_parse_rejection,
+    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_DEFERRED_SIGNALS,
+    DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS, DeferredSignalLimit, JobTelemetrySample,
+    LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter, SignalLogOpenFailureKind,
+    SignalSinkMode, TelemetryBudget, TokenBudgetLimit, build_operational_signal_event,
+    classify_open_failure, for_state_dir_telemetry_emitter, is_provider_parse_rejection,
     observe_execution_soft_limits_with_log, observe_refusal_soft_limit_with_log,
     open_durable_telemetry_emitter, operational_signal_stratum, operational_signal_subgraph,
     operational_signal_subgraph_spec, operational_signal_target_layer,
     persist_soft_limit_crossings, resolve_telemetry_commit_oid, sanitize_signal_summary,
-    worker_telemetry_to_sample,
+    worker_telemetry_to_sample, write_unsaved_signals_warning,
 };
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through

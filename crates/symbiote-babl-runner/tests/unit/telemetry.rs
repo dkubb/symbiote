@@ -1,26 +1,30 @@
-use core::num::NonZeroU32;
+use core::num::{NonZeroU16, NonZeroU32};
 use core::str::FromStr as _;
 use core::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use symbiote_adapter_cli::{CliFailureClass, CliFailureDiagnostic, WorkerProgressTelemetry};
 use symbiote_babl::{
-    CausalParents, ClaimStatus, FormatVersion as BablFormatVersion, PreventionLayer, SignalSource,
-    WorkStratum,
+    CausalParents, ClaimStatus, FormatVersion as BablFormatVersion, PreventionLayer, SignalBody,
+    SignalSource, WorkStratum,
 };
 use symbiote_event_log::{EventCapacity, EventId};
 use symbiote_kernel::{Fact, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId};
 use symbiote_runtime::{
     BablSignalLogError, BoundedResourceKind, InMemorySignalLogStore, ManualClock, MonotonicInstant,
-    SoftLimitCrossing, resolve_commit_oid,
+    RUN_PLAN_TELEMETRY_PRODUCER_ID, SignalLogStore, SoftLimitCrossing, resolve_commit_oid,
 };
 
 use symbiote_babl_runner::{
-    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,
-    JobTelemetrySample, LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter,
-    TelemetryBudget, TokenBudgetLimit, build_operational_signal_event, is_provider_parse_rejection,
-    operational_signal_stratum, operational_signal_subgraph, operational_signal_subgraph_spec,
-    operational_signal_target_layer, persist_soft_limit_crossings_with_store,
-    sanitize_signal_summary, write_soft_limit_warnings,
+    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_DEFERRED_SIGNALS,
+    DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS, DeferredSignalLimit, JobTelemetrySample,
+    LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter, SignalLogOpenFailureKind,
+    SignalSinkMode, TelemetryBudget, TokenBudgetLimit, build_operational_signal_event,
+    classify_open_failure, is_provider_parse_rejection, operational_signal_stratum,
+    operational_signal_subgraph, operational_signal_subgraph_spec, operational_signal_target_layer,
+    persist_soft_limit_crossings_with_store, sanitize_signal_summary, write_soft_limit_warnings,
+    write_unsaved_signals_warning,
 };
 
 fn tight_budget() -> TelemetryBudget {
@@ -40,6 +44,20 @@ fn validates_budget_domains_subgraphs_and_sanitization() {
     assert_eq!(default_budget.max_total_tokens.as_u64(), u64::from(DEFAULT_MAX_TOTAL_TOKENS));
     assert_eq!(default_budget.max_cost_micros.as_u32(), DEFAULT_MAX_COST_MICROS);
     assert_eq!(default_budget.max_cost_micros.as_u64(), u64::from(DEFAULT_MAX_COST_MICROS));
+    assert_eq!(DeferredSignalLimit::default().as_u16(), DEFAULT_MAX_DEFERRED_SIGNALS);
+    assert_eq!(
+        DeferredSignalLimit::default().as_usize(),
+        usize::from(DEFAULT_MAX_DEFERRED_SIGNALS)
+    );
+    assert!(NonZeroU16::new(4_097).is_some_and(|n| DeferredSignalLimit::try_new(n).is_err()));
+    assert!(DeferredSignalLimit::from_str("256").is_ok());
+    assert!(DeferredSignalLimit::from_str("0").is_err());
+    for &kind in SignalLogOpenFailureKind::members() {
+        assert_eq!(SignalLogOpenFailureKind::from_str(kind.as_str()), Ok(kind));
+    }
+    for &mode in SignalSinkMode::members() {
+        assert_eq!(SignalSinkMode::from_str(mode.as_str()), Ok(mode));
+    }
     assert!(NonZeroU32::new(86_400_001).is_some_and(|n| LatencyBudgetMs::try_new(n).is_err()));
     assert!(NonZeroU32::new(100_000_001).is_some_and(|n| TokenBudgetLimit::try_new(n).is_err()));
     assert!(NonZeroU32::new(1_000_000_001).is_some_and(|n| CostBudgetMicros::try_new(n).is_err()));
@@ -237,7 +255,10 @@ fn emitter_handles_lazy_opener_store_errors_and_soft_limits() {
         oid.clone(),
         tight_budget(),
     );
-    assert!(format!("{lazy_ok:?}").contains("Lazy"));
+    assert!(format!("{lazy_ok:?}").contains("LazyPending"));
+    assert_eq!(lazy_ok.sink_mode(), SignalSinkMode::LazyPending);
+    assert_eq!(lazy_ok.deferred_signal_count(), 0);
+    assert_eq!(lazy_ok.unsaved_signal_count(), 0);
     assert!(lazy_ok.signal_log().is_empty());
     lazy_ok.observe_fact_at(
         MonotonicInstant::from_millis(0),
@@ -245,12 +266,24 @@ fn emitter_handles_lazy_opener_store_errors_and_soft_limits() {
         None,
         None,
     );
+    assert_eq!(lazy_ok.sink_mode(), SignalSinkMode::Active);
+    assert_eq!(lazy_ok.deferred_signal_count(), 0);
+    assert_eq!(lazy_ok.unsaved_signal_count(), 0);
     assert_eq!(lazy_ok.last_persist_error(), None);
     assert_eq!(lazy_ok.signal_log().len(), 1);
+    let mut ok_warn = Vec::new();
+    lazy_ok.finish_and_warn(&mut ok_warn);
+    assert_eq!(ok_warn, Vec::<u8>::new());
 
-    // Lazy opener failure path falls back to in-memory store and records error.
+    // Lazy opener failure path falls back to in-memory store, retains opener on LockHeld,
+    // and warns once on finish_and_warn.
+    let lock_attempts = Arc::new(AtomicUsize::new(0));
+    let lock_attempts_ref = Arc::clone(&lock_attempts);
     let mut lazy_err = RunPlanTelemetryEmitter::lazy_with_opener(
-        Box::new(|| Err(BablSignalLogError::LockHeld)),
+        Box::new(move || {
+            lock_attempts_ref.fetch_add(1, Ordering::Relaxed);
+            Err(BablSignalLogError::LockHeld)
+        }),
         oid.clone(),
         tight_budget(),
     );
@@ -260,6 +293,9 @@ fn emitter_handles_lazy_opener_store_errors_and_soft_limits() {
         None,
         None,
     );
+    assert_eq!(lazy_err.sink_mode(), SignalSinkMode::LazyPending);
+    assert_eq!(lazy_err.deferred_signal_count(), 1);
+    assert_eq!(lazy_err.unsaved_signal_count(), 1);
     assert_eq!(lazy_err.last_persist_error(), Some(&BablSignalLogError::LockHeld));
     assert_eq!(lazy_err.signal_log().len(), 1);
     lazy_err.observe_fact_at(
@@ -268,9 +304,28 @@ fn emitter_handles_lazy_opener_store_errors_and_soft_limits() {
         None,
         None,
     );
+    assert_eq!(lazy_err.deferred_signal_count(), 2);
+    assert_eq!(lazy_err.unsaved_signal_count(), 2);
     assert_eq!(lazy_err.signal_log().len(), 2);
+    let mut lock_warn = Vec::new();
+    lazy_err.finish_and_warn(&mut lock_warn);
+    assert_eq!(lock_attempts.load(Ordering::Relaxed), 3);
+    let lock_warn_text = String::from_utf8_lossy(&lock_warn);
+    assert_eq!(lock_warn_text.lines().count(), 1);
+    assert!(lock_warn_text.contains("2 signals not saved to signal log:"));
+    assert!(lock_warn_text.contains("lock is held by another writer"));
+}
 
-    // Capacity-1 injected store captures CausalAdmission in last_persist_error.
+#[test]
+fn emitter_handles_capacity_errors_and_soft_limit_helpers() {
+    let Some(oid) = resolve_commit_oid(Some("0123456789abcdef0123456789abcdef01234567")) else {
+        assert!(resolve_commit_oid(None).is_some());
+        return;
+    };
+    let j1 = JobId::const_new::<10>();
+    let j2 = JobId::const_new::<11>();
+
+    // Capacity-1 injected store captures CausalAdmission in last_persist_error and unsaved_signal_count.
     let cap_store = InMemorySignalLogStore::with_capacity(
         EventCapacity::const_new::<1>(),
         EventCapacity::const_new::<1>(),
@@ -289,10 +344,15 @@ fn emitter_handles_lazy_opener_store_errors_and_soft_limits() {
         None,
         None,
     );
+    assert_eq!(cap_em.unsaved_signal_count(), 1);
     assert!(matches!(
         cap_em.last_persist_error(),
         Some(BablSignalLogError::CausalAdmission { .. })
     ));
+    let mut cap_warn = Vec::new();
+    cap_em.finish_and_warn(&mut cap_warn);
+    let cap_warn_text = String::from_utf8_lossy(&cap_warn);
+    assert!(cap_warn_text.contains("1 signal not saved to signal log:"));
 
     // Soft-limit warning formatting and store persistence helper.
     if let (Some(c1), Some(c2)) = (
@@ -356,5 +416,296 @@ mod persist_soft_limit_crossings_with_store {
                 Err(BablSignalLogError::CausalAdmission { .. })
             ));
         }
+    }
+}
+
+/// Bound to `spec/features/babl.feature` (`@BABL-29`).
+#[test]
+fn emitter_retries_lock_and_flushes_deferred_signals_fifo_without_warning() {
+    let Some(oid) = resolve_commit_oid(Some("0123456789abcdef0123456789abcdef01234567")) else {
+        assert!(resolve_commit_oid(None).is_some());
+        return;
+    };
+    let j1 = JobId::const_new::<1>();
+    let j2 = JobId::const_new::<2>();
+    let j3 = JobId::const_new::<3>();
+
+    // 1. Idle lazy emitter never invokes opener on finish_and_warn.
+    let idle_calls = Arc::new(AtomicUsize::new(0));
+    let idle_calls_ref = Arc::clone(&idle_calls);
+    let mut idle = RunPlanTelemetryEmitter::lazy_with_opener(
+        Box::new(move || {
+            idle_calls_ref.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(InMemorySignalLogStore::new()))
+        }),
+        oid.clone(),
+        tight_budget(),
+    );
+    let mut idle_warn = Vec::new();
+    idle.finish_and_warn(&mut idle_warn);
+    assert_eq!(idle_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(idle.sink_mode(), SignalSinkMode::LazyPending);
+    assert_eq!(idle_warn, Vec::<u8>::new());
+
+    // 2. Transient LockHeld followed by recovery into a pre-populated store flushes
+    //    deferred signals in FIFO order chained onto existing producer head, with zero warnings.
+    let retry_calls = Arc::new(AtomicUsize::new(0));
+    let retry_calls_ref = Arc::clone(&retry_calls);
+    let pre_oid = oid.clone();
+    let mut recovering = RunPlanTelemetryEmitter::lazy_with_opener(
+        Box::new(move || {
+            let attempt = retry_calls_ref.fetch_add(1, Ordering::Relaxed);
+            if attempt < 2 {
+                Err(BablSignalLogError::LockHeld)
+            } else {
+                let mut pre = InMemorySignalLogStore::new();
+                if let Some(ev) = build_operational_signal_event(
+                    OperationalSignalKind::RetryOrInDoubt,
+                    "prior-event",
+                    pre_oid.clone(),
+                    CausalParents::empty(),
+                ) {
+                    drop(pre.append_next(RUN_PLAN_TELEMETRY_PRODUCER_ID, ev));
+                }
+                Ok(Box::new(pre))
+            }
+        }),
+        oid,
+        tight_budget(),
+    );
+    recovering.observe_fact_at(
+        MonotonicInstant::from_millis(0),
+        &Fact::JobInDoubt { job: j1, causes: vec![] },
+        None,
+        None,
+    );
+    recovering.observe_fact_at(
+        MonotonicInstant::from_millis(0),
+        &Fact::JobInDoubt { job: j2, causes: vec![] },
+        None,
+        None,
+    );
+    assert_eq!(recovering.deferred_signal_count(), 2);
+    assert_eq!(recovering.unsaved_signal_count(), 2);
+    recovering.observe_fact_at(
+        MonotonicInstant::from_millis(0),
+        &Fact::JobInDoubt { job: j3, causes: vec![] },
+        None,
+        None,
+    );
+    assert_eq!(retry_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(recovering.sink_mode(), SignalSinkMode::Active);
+    assert_eq!(recovering.deferred_signal_count(), 0);
+    assert_eq!(recovering.unsaved_signal_count(), 0);
+    assert_eq!(recovering.last_persist_error(), None);
+    let summaries: Vec<String> = recovering
+        .signal_log()
+        .accepted()
+        .iter()
+        .filter_map(|acc| match acc.payload().body() {
+            SignalBody::Observation(obs) => Some(obs.summary.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(summaries.len(), 4);
+    assert_eq!(summaries[0], "prior-event");
+    assert!(summaries[1].contains("job 1:"));
+    assert!(summaries[2].contains("job 2:"));
+    assert!(summaries[3].contains("job 3:"));
+    let mut rec_warn = Vec::new();
+    recovering.finish_and_warn(&mut rec_warn);
+    assert_eq!(rec_warn, Vec::<u8>::new());
+}
+
+/// Bound to `spec/features/babl.feature` (`@BABL-29`).
+#[test]
+fn emitter_bounds_deferred_buffer_handles_flush_failure_and_stops_on_damage() {
+    let Some(oid) = resolve_commit_oid(Some("0123456789abcdef0123456789abcdef01234567")) else {
+        assert!(resolve_commit_oid(None).is_some());
+        return;
+    };
+    let j1 = JobId::const_new::<1>();
+    let j2 = JobId::const_new::<2>();
+    let j3 = JobId::const_new::<3>();
+    let j4 = JobId::const_new::<4>();
+
+    // 1. Deferred buffer bound drops overflow while preserving first N signals in order,
+    //    and retains LockHeld warning for the dropped signals after later open succeeds.
+    let overflow_calls = Arc::new(AtomicUsize::new(0));
+    let overflow_calls_ref = Arc::clone(&overflow_calls);
+    let mut bounded = RunPlanTelemetryEmitter::lazy_with_opener_and_limit(
+        Box::new(move || {
+            let attempt = overflow_calls_ref.fetch_add(1, Ordering::Relaxed);
+            if attempt < 3 {
+                Err(BablSignalLogError::LockHeld)
+            } else {
+                Ok(Box::new(InMemorySignalLogStore::new()))
+            }
+        }),
+        oid.clone(),
+        tight_budget(),
+        DeferredSignalLimit::const_new::<2>(),
+    );
+    for job in [j1, j2, j3] {
+        bounded.observe_fact_at(
+            MonotonicInstant::from_millis(0),
+            &Fact::JobInDoubt { job, causes: vec![] },
+            None,
+            None,
+        );
+    }
+    assert_eq!(bounded.deferred_signal_count(), 2);
+    assert_eq!(bounded.unsaved_signal_count(), 3);
+    bounded.observe_fact_at(
+        MonotonicInstant::from_millis(0),
+        &Fact::JobInDoubt { job: j4, causes: vec![] },
+        None,
+        None,
+    );
+    assert_eq!(bounded.sink_mode(), SignalSinkMode::Active);
+    assert_eq!(bounded.deferred_signal_count(), 0);
+    assert_eq!(bounded.unsaved_signal_count(), 1);
+    assert_eq!(bounded.last_persist_error(), Some(&BablSignalLogError::LockHeld));
+    assert_eq!(bounded.signal_log().len(), 3);
+    let mut ovf_warn = Vec::new();
+    bounded.finish_and_warn(&mut ovf_warn);
+    let ovf_text = String::from_utf8_lossy(&ovf_warn);
+    assert_eq!(ovf_text.lines().count(), 1);
+    assert!(ovf_text.contains("1 signal not saved to signal log:"));
+
+    // 2. Flush failing partway into a capacity-1 store records exact unsaved count.
+    let flush_fail_calls = Arc::new(AtomicUsize::new(0));
+    let flush_fail_calls_ref = Arc::clone(&flush_fail_calls);
+    let mut flush_fail = RunPlanTelemetryEmitter::lazy_with_opener(
+        Box::new(move || {
+            if flush_fail_calls_ref.fetch_add(1, Ordering::Relaxed) < 2 {
+                Err(BablSignalLogError::LockHeld)
+            } else {
+                Ok(Box::new(InMemorySignalLogStore::with_capacity(
+                    EventCapacity::const_new::<1>(),
+                    EventCapacity::const_new::<1>(),
+                )))
+            }
+        }),
+        oid.clone(),
+        tight_budget(),
+    );
+    flush_fail.observe_fact_at(
+        MonotonicInstant::from_millis(0),
+        &Fact::JobInDoubt { job: j1, causes: vec![] },
+        None,
+        None,
+    );
+    flush_fail.observe_fact_at(
+        MonotonicInstant::from_millis(0),
+        &Fact::JobInDoubt { job: j2, causes: vec![] },
+        None,
+        None,
+    );
+    let mut flush_fail_warn = Vec::new();
+    flush_fail.finish_and_warn(&mut flush_fail_warn);
+    assert_eq!(flush_fail.sink_mode(), SignalSinkMode::Active);
+    assert_eq!(flush_fail.unsaved_signal_count(), 1);
+    assert!(matches!(
+        flush_fail.last_persist_error(),
+        Some(BablSignalLogError::CausalAdmission { .. })
+    ));
+    assert!(String::from_utf8_lossy(&flush_fail_warn).contains("1 signal not saved"));
+}
+
+/// Bound to `spec/features/babl.feature` (`@BABL-29`).
+#[test]
+fn emitter_stops_reopening_on_permanent_damage_and_warns_once() {
+    let Some(oid) = resolve_commit_oid(Some("0123456789abcdef0123456789abcdef01234567")) else {
+        assert!(resolve_commit_oid(None).is_some());
+        return;
+    };
+    let j1 = JobId::const_new::<1>();
+    let j2 = JobId::const_new::<2>();
+
+    // Permanent damage drops opener immediately so subsequent signals and finish_and_warn
+    // never re-invoke the opener, and emits one warning with exact count.
+    let dmg_calls = Arc::new(AtomicUsize::new(0));
+    let dmg_calls_ref = Arc::clone(&dmg_calls);
+    let mut damaged = RunPlanTelemetryEmitter::lazy_with_opener(
+        Box::new(move || {
+            dmg_calls_ref.fetch_add(1, Ordering::Relaxed);
+            Err(BablSignalLogError::InvalidLine { line: 1, detail: "bad json".to_owned() })
+        }),
+        oid,
+        tight_budget(),
+    );
+    damaged.observe_fact_at(
+        MonotonicInstant::from_millis(0),
+        &Fact::JobInDoubt { job: j1, causes: vec![] },
+        None,
+        None,
+    );
+    assert!(format!("{damaged:?}").contains("PermanentlyFailed"));
+    damaged.observe_fact_at(
+        MonotonicInstant::from_millis(0),
+        &Fact::JobInDoubt { job: j2, causes: vec![] },
+        None,
+        None,
+    );
+    assert_eq!(damaged.sink_mode(), SignalSinkMode::PermanentlyFailed);
+    assert_eq!(damaged.deferred_signal_count(), 0);
+    assert_eq!(damaged.unsaved_signal_count(), 2);
+    assert_eq!(damaged.signal_log().len(), 2);
+    let mut dmg_warn = Vec::new();
+    damaged.finish_and_warn(&mut dmg_warn);
+    assert_eq!(dmg_calls.load(Ordering::Relaxed), 1);
+    let dmg_text = String::from_utf8_lossy(&dmg_warn);
+    assert_eq!(dmg_text.lines().count(), 1);
+    assert!(dmg_text.contains("2 signals not saved to signal log:"));
+    assert!(dmg_text.contains("invalid babl signal log line 1: bad json"));
+}
+
+mod classify_open_failure {
+    use super::*;
+
+    #[test]
+    fn classifies_lock_held_as_retryable_and_all_other_errors_as_permanent() {
+        assert_eq!(
+            classify_open_failure(&BablSignalLogError::LockHeld),
+            SignalLogOpenFailureKind::Retryable
+        );
+        for permanent in [
+            BablSignalLogError::LineTooLong { line: 1, max: 64 },
+            BablSignalLogError::InvalidLine { line: 1, detail: "corrupt".to_owned() },
+            BablSignalLogError::CausalAdmission { line: 1, detail: "refused".to_owned() },
+            BablSignalLogError::DepthMismatch { line: 1, recorded: 2, computed: 1 },
+            BablSignalLogError::Poisoned,
+            BablSignalLogError::Io { op: "open", detail: "denied".to_owned() },
+        ] {
+            assert_eq!(classify_open_failure(&permanent), SignalLogOpenFailureKind::Permanent);
+        }
+    }
+}
+
+mod write_unsaved_signals_warning {
+    use super::*;
+
+    #[test]
+    fn suppresses_zero_and_formats_singular_and_plural_warnings() {
+        let mut zero_buf = Vec::new();
+        write_unsaved_signals_warning(0, &BablSignalLogError::LockHeld, &mut zero_buf);
+        assert_eq!(zero_buf, Vec::<u8>::new());
+
+        let mut one_buf = Vec::new();
+        write_unsaved_signals_warning(1, &BablSignalLogError::LockHeld, &mut one_buf);
+        let one_text = String::from_utf8_lossy(&one_buf);
+        assert_eq!(
+            one_text,
+            "symbiote: warning: 1 signal not saved to signal log: exclusive babl signal log lock is held by another writer\n"
+        );
+
+        let mut many_buf = Vec::new();
+        write_unsaved_signals_warning(3, &BablSignalLogError::Poisoned, &mut many_buf);
+        let many_text = String::from_utf8_lossy(&many_buf);
+        assert_eq!(
+            many_text,
+            "symbiote: warning: 3 signals not saved to signal log: babl signal log store is poisoned after failed write rollback\n"
+        );
     }
 }

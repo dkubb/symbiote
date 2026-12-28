@@ -755,6 +755,7 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempId
     interrupt: &AtomicBool,
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
 ) -> Result<PlanRunSummary, AppError> {
     SerializedPlanBindings::try_encode(bindings).and_then(|encoded_bindings| {
         initial_plan_context(params.options).and_then(|initial_context| {
@@ -809,6 +810,7 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempId
                                 interrupt,
                                 wait,
                                 progress,
+                                warning_sink,
                             )
                         })
                 })
@@ -830,6 +832,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: ClockPort + Clone, T: Temp
     interrupt: &AtomicBool,
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
 ) -> Result<PlanRunSummary, AppError> {
     let validated = validate_resume_state_readonly(
         state_dir,
@@ -913,6 +916,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: ClockPort + Clone, T: Temp
                             interrupt,
                             wait,
                             progress,
+                            warning_sink,
                         )
                     })
                 })
@@ -1076,6 +1080,10 @@ fn prepare_plan_execution(
     ))))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwards execution ports, callbacks, and warning sink"
+)]
 fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
     options: &RunPlanOptions,
     spawner: S,
@@ -1084,6 +1092,7 @@ fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
     interrupt: &AtomicBool,
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
 ) -> Result<PlanExecutionOutput, AppError> {
     let (
         compiled,
@@ -1126,7 +1135,7 @@ fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
 
     let summary = match target {
         PlanExecutionTarget::FreshInMemory => {
-            execute_fresh_in_memory(&params, worker, interrupt, wait, progress)
+            execute_fresh_in_memory(&params, worker, interrupt, wait, progress, warning_sink)
         }
         PlanExecutionTarget::FreshPersistent(state_dir) => execute_fresh_persistent(
             &state_dir,
@@ -1137,6 +1146,7 @@ fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
             interrupt,
             wait,
             progress,
+            warning_sink,
         ),
         PlanExecutionTarget::ResumedPersistent(state_dir) => execute_resumed_persistent(
             &state_dir,
@@ -1148,6 +1158,7 @@ fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
             interrupt,
             wait,
             progress,
+            warning_sink,
         ),
     };
 
@@ -1160,6 +1171,53 @@ fn forward_drain_wait(drain_wait: &dyn DrainWaitPort) -> impl FnMut(DrainWaitKin
 
 fn forward_sleep_wait(sleep: &mut dyn FnMut(Duration)) -> impl FnMut(DrainWaitKind, Duration) + '_ {
     move |_kind, duration| sleep(duration)
+}
+
+/// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
+/// [`ConcurrentCliWorkerPort`] using injectable [`ProcessSpawner`],
+/// [`ClockPort`], [`TempIdPort`], [`DrainWaitPort`], cooperative interrupt
+/// flag, live NDJSON progress callback, and warning sink.
+///
+/// Every timeout, durable deadline, Codex schema temp file, durable log
+/// creation, `plan_bindings.json` publish, artifact/provenance write,
+/// warning emission, and blocked-poll or drain wait flows through the injected
+/// ports with zero wall-clock or process-global temp counter dependencies.
+///
+/// # Errors
+///
+/// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
+/// recovery, cooperative interruption, or `Coordinator` execution fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public port-injected execution entrypoint pairs progress callback with explicit warning sink"
+)]
+pub fn execute_plan_with_ports_and_warnings<S, Clk, T, W, O>(
+    options: &RunPlanOptions,
+    spawner: S,
+    clock: &Clk,
+    temp_id: &T,
+    drain_wait: &W,
+    interrupt: &AtomicBool,
+    mut progress: O,
+    warning_sink: &mut dyn std::io::Write,
+) -> Result<PlanExecutionOutput, AppError>
+where
+    S: ProcessSpawner,
+    Clk: ClockPort + ?Sized,
+    T: TempIdPort + ?Sized,
+    W: DrainWaitPort + ?Sized,
+    O: FnMut(&str),
+{
+    execute_plan_with_wait_dyn(
+        options,
+        spawner,
+        &clock,
+        &temp_id,
+        interrupt,
+        &mut forward_drain_wait(&drain_wait),
+        &mut progress,
+        warning_sink,
+    )
 }
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
@@ -1183,7 +1241,7 @@ pub fn execute_plan_with_ports<S, Clk, T, W, O>(
     temp_id: &T,
     drain_wait: &W,
     interrupt: &AtomicBool,
-    mut progress: O,
+    progress: O,
 ) -> Result<PlanExecutionOutput, AppError>
 where
     S: ProcessSpawner,
@@ -1192,14 +1250,15 @@ where
     W: DrainWaitPort + ?Sized,
     O: FnMut(&str),
 {
-    execute_plan_with_wait_dyn(
+    execute_plan_with_ports_and_warnings(
         options,
         spawner,
-        &clock,
-        &temp_id,
+        clock,
+        temp_id,
+        drain_wait,
         interrupt,
-        &mut forward_drain_wait(&drain_wait),
-        &mut progress,
+        progress,
+        &mut std::io::stderr(),
     )
 }
 
@@ -1236,6 +1295,7 @@ where
         interrupt,
         &mut forward_sleep_wait(&mut sleep),
         &mut progress,
+        &mut std::io::stderr(),
     )
 }
 

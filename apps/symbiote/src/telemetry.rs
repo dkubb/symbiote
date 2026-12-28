@@ -5,12 +5,14 @@ use std::path::Path;
 
 use symbiote_babl::GitOid;
 pub use symbiote_babl_runner::telemetry::{
-    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,
-    JobTelemetrySample, LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter,
-    TelemetryBudget, TokenBudgetLimit, build_operational_signal_event, is_provider_parse_rejection,
-    operational_signal_stratum, operational_signal_subgraph, operational_signal_subgraph_spec,
-    operational_signal_target_layer, persist_soft_limit_crossings_with_store,
-    sanitize_signal_summary, write_soft_limit_warnings,
+    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_DEFERRED_SIGNALS,
+    DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS, DeferredSignalLimit, JobTelemetrySample,
+    LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter, SignalLogOpenFailureKind,
+    SignalSinkMode, TelemetryBudget, TokenBudgetLimit, build_operational_signal_event,
+    classify_open_failure, is_provider_parse_rejection, operational_signal_stratum,
+    operational_signal_subgraph, operational_signal_subgraph_spec, operational_signal_target_layer,
+    persist_soft_limit_crossings_with_store, sanitize_signal_summary, write_soft_limit_warnings,
+    write_unsaved_signals_warning,
 };
 use symbiote_context::ContextStore;
 use symbiote_kernel::ExecutionView;
@@ -97,9 +99,24 @@ pub fn persist_soft_limit_crossings(
     persist_soft_limit_crossings_with_store(Box::new(store), commit_oid, crossings)
 }
 
+fn persist_soft_limit_crossings_or_warn(
+    path: &Path,
+    commit_oid: GitOid,
+    crossings: &[SoftLimitCrossing],
+    warning_sink: &mut dyn std::io::Write,
+) {
+    if let Err(err) = persist_soft_limit_crossings(path, commit_oid, crossings) {
+        let unsaved = u64::try_from(crossings.len()).unwrap_or(u64::MAX);
+        write_unsaved_signals_warning(unsaved, &err, warning_sink);
+    }
+}
+
 /// Observe execution soft-limit crossings through [`EventLogSoftLimitObserver`],
 /// emitting human-readable warnings to `warning_sink` and persisting any observed
 /// crossings into `<state_dir>/babl_signals.jsonl` when `state_dir` is `Some`.
+///
+/// If persisting soft-limit crossings fails, writes one warning to `warning_sink`
+/// reporting the failure reason and unsaved crossing count.
 pub fn observe_execution_soft_limits_with_log(
     state_dir: Option<&Path>,
     view: ExecutionView<'_>,
@@ -118,11 +135,12 @@ pub fn observe_execution_soft_limits_with_log(
         let crossings = observer.crossings();
         write_soft_limit_warnings(&crossings, warning_sink);
         if let Some(dir) = state_dir {
-            drop(persist_soft_limit_crossings(
+            persist_soft_limit_crossings_or_warn(
                 &dir.join(BABL_SIGNAL_LOG_FILE_NAME),
                 commit_oid,
                 &crossings,
-            ));
+                warning_sink,
+            );
         }
     });
 }
@@ -130,6 +148,9 @@ pub fn observe_execution_soft_limits_with_log(
 /// Observe stored per-job refusal soft-limit crossings through [`EventLogSoftLimitObserver`],
 /// emitting human-readable warnings to `warning_sink` and persisting any observed
 /// crossing into `<state_dir>/babl_signals.jsonl` when `state_dir` is `Some`.
+///
+/// If persisting soft-limit crossings fails, writes one warning to `warning_sink`
+/// reporting the failure reason and unsaved crossing count.
 pub fn observe_refusal_soft_limit_with_log(
     state_dir: Option<&Path>,
     max_stored_refusals_of_job: usize,
@@ -145,11 +166,12 @@ pub fn observe_refusal_soft_limit_with_log(
         let crossings = observer.crossings();
         write_soft_limit_warnings(&crossings, warning_sink);
         if let Some(dir) = state_dir {
-            drop(persist_soft_limit_crossings(
+            persist_soft_limit_crossings_or_warn(
                 &dir.join(BABL_SIGNAL_LOG_FILE_NAME),
                 commit_oid,
                 &crossings,
-            ));
+                warning_sink,
+            );
         }
     });
 }

@@ -99,6 +99,18 @@ fn wires_durable_file_signal_log_store_and_soft_limit_helpers() {
     assert_ne!(warn_buf, Vec::<u8>::new());
     assert!(refusal_dir.join(BABL_SIGNAL_LOG_FILE_NAME).is_file());
 
+    // Held lock on refusal soft-limit log emits an unsaved-signals warning to warning_sink.
+    if let Ok(held_refusal_lock) =
+        FileSignalLogStore::open(refusal_dir.join(BABL_SIGNAL_LOG_FILE_NAME))
+    {
+        let mut held_warn_buf = Vec::new();
+        observe_refusal_soft_limit_with_log(Some(&refusal_dir), 17, &mut held_warn_buf);
+        let held_text = String::from_utf8_lossy(&held_warn_buf);
+        assert!(held_text.contains("1 signal not saved to signal log:"));
+        assert!(held_text.contains("lock is held by another writer"));
+        drop(held_refusal_lock);
+    }
+
     let exec_dir = dir.join("exec");
     let state = ExecutionState::new();
     let mut contexts = ContextStore::<String>::new();
@@ -112,6 +124,20 @@ fn wires_durable_file_signal_log_store_and_soft_limit_helpers() {
         assert_eq!(log.len(), 1);
         assert_eq!(log.accepted()[0].payload().source(), SignalSource::SoftLimit);
         assert_eq!(log.accepted()[0].payload().status(), ClaimStatus::Observed);
+    }
+    // Held lock on execution soft-limit log emits an unsaved-signals warning to warning_sink.
+    if let Ok(held_exec_lock) = FileSignalLogStore::open(exec_dir.join(BABL_SIGNAL_LOG_FILE_NAME)) {
+        let mut held_exec_buf = Vec::new();
+        observe_execution_soft_limits_with_log(
+            Some(&exec_dir),
+            state.view(),
+            &contexts,
+            &mut held_exec_buf,
+        );
+        let held_exec_text = String::from_utf8_lossy(&held_exec_buf);
+        assert!(held_exec_text.contains("1 signal not saved to signal log:"));
+        assert!(held_exec_text.contains("lock is held by another writer"));
+        drop(held_exec_lock);
     }
 
     drop(fs::remove_dir_all(&dir));

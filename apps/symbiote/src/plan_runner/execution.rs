@@ -685,6 +685,10 @@ where
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates budget-stop finalization with telemetry warning sink"
+)]
 fn finish_budget_stop_dyn(
     coord: &mut dyn PlanCoordinatorOps,
     session_id: SessionId,
@@ -693,8 +697,9 @@ fn finish_budget_stop_dyn(
     counts: LoopProgress,
     telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
 ) -> Result<PlanRunSummary, AppError> {
-    telemetry.release_signal_emitter();
+    telemetry.release_signal_emitter(warning_sink);
     let view = coord.view();
     match classify_budget_stop(
         view,
@@ -712,6 +717,7 @@ fn finish_budget_stop_dyn(
                 counts.blocked_polls,
                 &exit_tokens,
                 progress,
+                warning_sink,
             )
         }
         BudgetStopDisposition::Halted(kind) => {
@@ -753,8 +759,10 @@ impl TelemetryEmissionTracker {
         Self { last_emitted: BTreeMap::new(), signal_emitter }
     }
 
-    pub(super) fn release_signal_emitter(&mut self) {
-        self.signal_emitter = None;
+    pub(super) fn release_signal_emitter(&mut self, warning_sink: &mut dyn std::io::Write) {
+        if let Some(mut emitter) = self.signal_emitter.take() {
+            emitter.finish_and_warn(warning_sink);
+        }
     }
 
     pub(super) fn observe_fact(
@@ -1068,6 +1076,7 @@ fn step_plan_tick_dyn(
     telemetry: &mut TelemetryEmissionTracker,
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
 ) -> Result<Option<PlanRunSummary>, AppError> {
     let tick_mode =
         if matches!(mode, LoopMode::Normal) { TickMode::Normal } else { TickMode::DrainOnly };
@@ -1115,11 +1124,18 @@ fn step_plan_tick_dyn(
             .and_then(|step| match step {
                 None => Ok(None),
                 Some(Err(trigger)) => finish_budget_stop_dyn(
-                    coord, session_id, params, trigger, *counts, telemetry, progress,
+                    coord,
+                    session_id,
+                    params,
+                    trigger,
+                    *counts,
+                    telemetry,
+                    progress,
+                    warning_sink,
                 )
                 .map(Some),
                 Some(Ok(exit_tokens)) => {
-                    telemetry.release_signal_emitter();
+                    telemetry.release_signal_emitter(warning_sink);
                     finalize_plan_summary_dyn(
                         params,
                         session_id,
@@ -1128,6 +1144,7 @@ fn step_plan_tick_dyn(
                         counts.blocked_polls,
                         &exit_tokens,
                         progress,
+                        warning_sink,
                     )
                     .map(Some)
                 }
@@ -1136,23 +1153,26 @@ fn step_plan_tick_dyn(
     })
 }
 
-fn drive_plan_coordinator_dyn(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper drives plan loop with borrowed telemetry tracker and warning sink"
+)]
+fn drive_plan_coordinator_loop_dyn(
     coord: &mut dyn PlanCoordinatorOps,
     session_id: SessionId,
     params: &PlanLoopParams<'_>,
     mut worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
+    telemetry: &mut TelemetryEmissionTracker,
     interrupt: &AtomicBool,
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
 ) -> Result<PlanRunSummary, AppError> {
     let tick_limit = params.max_ticks.as_usize();
     let persistence = StatePersistenceMode::from_state_dir(params.options.state_dir.as_ref());
     let mut mode = LoopMode::Normal;
     let mut counts = LoopProgress::default();
     let mut consecutive_blocked: usize = 0;
-    let mut telemetry = TelemetryEmissionTracker::for_state_dir(
-        params.options.state_dir.as_ref().map(|s| Path::new(s.as_str())),
-    );
 
     loop {
         if interrupt.load(Ordering::Acquire) {
@@ -1161,7 +1181,7 @@ fn drive_plan_coordinator_dyn(
                 params,
                 persistence,
                 worktree_tracker,
-                &mut telemetry,
+                telemetry,
                 progress,
             )
             .and_then(Err);
@@ -1183,8 +1203,9 @@ fn drive_plan_coordinator_dyn(
                     params,
                     trigger,
                     counts,
-                    &mut telemetry,
+                    telemetry,
                     progress,
+                    warning_sink,
                 );
             }
             LoopMode::Normal => step_synthetic_in_doubt_recovery_dyn(coord, params.compiled)
@@ -1204,9 +1225,10 @@ fn drive_plan_coordinator_dyn(
                         &mut counts,
                         &mut consecutive_blocked,
                         worktree_tracker.as_deref_mut(),
-                        &mut telemetry,
+                        telemetry,
                         wait,
                         progress,
+                        warning_sink,
                     ),
                 })?,
             LoopMode::Draining(trigger) if !has_drain_work(coord.view(), params.compiled) => {
@@ -1216,8 +1238,9 @@ fn drive_plan_coordinator_dyn(
                     params,
                     trigger,
                     counts,
-                    &mut telemetry,
+                    telemetry,
                     progress,
+                    warning_sink,
                 );
             }
             LoopMode::Draining(_) => step_plan_tick_dyn(
@@ -1228,9 +1251,10 @@ fn drive_plan_coordinator_dyn(
                 &mut counts,
                 &mut consecutive_blocked,
                 worktree_tracker.as_deref_mut(),
-                &mut telemetry,
+                telemetry,
                 wait,
                 progress,
+                warning_sink,
             )?,
         };
         if let Some(summary) = step {
@@ -1239,6 +1263,42 @@ fn drive_plan_coordinator_dyn(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper initializes and releases telemetry emitter around the plan loop"
+)]
+fn drive_plan_coordinator_dyn(
+    coord: &mut dyn PlanCoordinatorOps,
+    session_id: SessionId,
+    params: &PlanLoopParams<'_>,
+    worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
+    interrupt: &AtomicBool,
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
+    progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
+) -> Result<PlanRunSummary, AppError> {
+    let mut telemetry = TelemetryEmissionTracker::for_state_dir(
+        params.options.state_dir.as_ref().map(|s| Path::new(s.as_str())),
+    );
+    let result = drive_plan_coordinator_loop_dyn(
+        coord,
+        session_id,
+        params,
+        worktree_tracker,
+        &mut telemetry,
+        interrupt,
+        wait,
+        progress,
+        warning_sink,
+    );
+    telemetry.release_signal_emitter(warning_sink);
+    result
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal generic adapter forwards coordinator, callbacks, and warning sink"
+)]
 pub(super) fn drive_plan_coordinator<S, C, SP, Clk, T, A>(
     coord: &mut PlanCoordinator<S, C, SP, Clk, T, A>,
     session_id: SessionId,
@@ -1247,6 +1307,7 @@ pub(super) fn drive_plan_coordinator<S, C, SP, Clk, T, A>(
     interrupt: &AtomicBool,
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
 ) -> Result<PlanRunSummary, AppError>
 where
     S: EventLogStore,
@@ -1264,6 +1325,7 @@ where
         interrupt,
         wait,
         progress,
+        warning_sink,
     )
 }
 
@@ -1281,6 +1343,7 @@ fn build_plan_run_summary(
     blocked_polls: BlockedPollCount,
     exit_tokens: &[symbiote_kernel::KernelToken],
     progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
 ) -> Result<PlanRunSummary, AppError> {
     let splices_admitted = snapshot
         .accepted
@@ -1292,7 +1355,7 @@ fn build_plan_run_summary(
         params.options.state_dir.as_ref().map(|s| Path::new(s.as_str())),
         view,
         contexts,
-        &mut std::io::stderr(),
+        warning_sink,
     );
     let scope_rollup = ScopeRollupList::from_proven_bounded(view.scope_rollup());
     derive_final_context(contexts, exit_tokens).and_then(|final_context| {
@@ -1343,6 +1406,10 @@ fn build_plan_run_summary(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper finalizes plan summary and emits soft-limit warnings to sink"
+)]
 pub(super) fn finalize_plan_summary_dyn(
     params: &PlanLoopParams<'_>,
     session_id: SessionId,
@@ -1351,11 +1418,12 @@ pub(super) fn finalize_plan_summary_dyn(
     blocked_polls: BlockedPollCount,
     exit_tokens: &[symbiote_kernel::KernelToken],
     progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
 ) -> Result<PlanRunSummary, AppError> {
     crate::telemetry::observe_refusal_soft_limit_with_log(
         params.options.state_dir.as_ref().map(|s| Path::new(s.as_str())),
         coord.max_stored_refusals_of_job(),
-        &mut std::io::stderr(),
+        warning_sink,
     );
     coord.load_snapshot().map_err(store_err_to_app).and_then(|snapshot| {
         build_plan_run_summary(
@@ -1368,6 +1436,7 @@ pub(super) fn finalize_plan_summary_dyn(
             blocked_polls,
             exit_tokens,
             progress,
+            warning_sink,
         )
     })
 }
@@ -1406,6 +1475,7 @@ pub(super) fn execute_fresh_in_memory<
     interrupt: &AtomicBool,
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
 ) -> Result<PlanRunSummary, AppError> {
     initial_plan_context(params.options).and_then(|initial_context| {
         let mut coord = Coordinator::with_context_sink(
@@ -1429,7 +1499,14 @@ pub(super) fn execute_fresh_in_memory<
             .and_then(|started| {
                 progress(&format_fact_progress_ndjson(&started, params.compiled));
                 drive_plan_coordinator(
-                    &mut coord, session_id, params, None, interrupt, wait, progress,
+                    &mut coord,
+                    session_id,
+                    params,
+                    None,
+                    interrupt,
+                    wait,
+                    progress,
+                    warning_sink,
                 )
             })
     })

@@ -1979,6 +1979,7 @@ tasks:
                 max_blocked_polls: opts.max_blocked_polls,
             };
             let mut events = Vec::new();
+            let mut warnings = Vec::new();
             let summary = finalize_plan_summary_dyn(
                 &params,
                 symbiote_kernel::SessionId::const_new::<1>(),
@@ -1989,6 +1990,7 @@ tasks:
                 &mut |line| {
                     events.push(line.to_owned());
                 },
+                &mut warnings,
             )
             .ok()?;
             assert_eq!(summary.blocked_polls.into_inner(), 1_000_002);
@@ -4519,6 +4521,7 @@ tasks:
             let interrupt = core::sync::atomic::AtomicBool::new(false);
             let run_oversized = |target: &StateDirPath| {
                 let temp_id = symbiote_runtime::OsTempIdPort::new();
+                let mut warnings = Vec::new();
                 super::super::execute_fresh_persistent(
                     target,
                     &oversized_bindings,
@@ -4528,6 +4531,7 @@ tasks:
                     &interrupt,
                     &mut |_, duration| std::thread::sleep(duration),
                     &mut |_| {},
+                    &mut warnings,
                 )
             };
             assert!(matches!(
@@ -9616,6 +9620,7 @@ mod streaming_telemetry_and_interrupt {
             };
             let interrupt = AtomicBool::new(true);
             let mut events = Vec::new();
+            let mut warnings = Vec::new();
             let err = super::super::execution::drive_plan_coordinator(
                 &mut coord,
                 session_id,
@@ -9624,6 +9629,7 @@ mod streaming_telemetry_and_interrupt {
                 &interrupt,
                 &mut |_, _| {},
                 &mut |line| events.push(line.to_owned()),
+                &mut warnings,
             );
             assert_eq!(
                 err,

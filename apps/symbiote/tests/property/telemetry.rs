@@ -12,8 +12,8 @@ use symbiote_adapter_llm::{CostMicros, TokenCount, TokenUsage};
 use symbiote_context::{Context, ContextStore, EXPECTED_MAX_CONTEXT_TOTAL_BYTES};
 use symbiote_kernel::{ExecutionState, Fact, JobId};
 use symbiote_runtime::{
-    BABL_SIGNAL_LOG_FILE_NAME, BablSignalLogError, BoundedResourceKind, MonotonicInstant,
-    SoftLimitCrossing,
+    BABL_SIGNAL_LOG_FILE_NAME, BablSignalLogError, BoundedResourceKind, FileSignalLogStore,
+    MonotonicInstant, SoftLimitCrossing,
 };
 
 static PROP_TMP: AtomicU64 = AtomicU64::new(0);
@@ -87,6 +87,13 @@ proptest! {
         let ref_dir = dir.join("ref");
         observe_refusal_soft_limit_with_log(Some(&ref_dir), 17, &mut buf);
         prop_assert!(!buf.is_empty());
+        if let Ok(held_ref) = FileSignalLogStore::open(ref_dir.join(BABL_SIGNAL_LOG_FILE_NAME)) {
+            let mut held_buf = Vec::new();
+            observe_refusal_soft_limit_with_log(Some(&ref_dir), 17, &mut held_buf);
+            let held_text = String::from_utf8_lossy(&held_buf);
+            prop_assert!(held_text.contains("1 signal not saved to signal log:"));
+            drop(held_ref);
+        }
 
         let state = ExecutionState::new();
         let mut contexts = ContextStore::<String>::new();
@@ -99,6 +106,18 @@ proptest! {
         let mut ebuf = Vec::new();
         observe_execution_soft_limits_with_log(Some(&exec_dir), state.view(), &contexts, &mut ebuf);
         prop_assert!(!ebuf.is_empty());
+        if let Ok(held_exec) = FileSignalLogStore::open(exec_dir.join(BABL_SIGNAL_LOG_FILE_NAME)) {
+            let mut held_ebuf = Vec::new();
+            observe_execution_soft_limits_with_log(
+                Some(&exec_dir),
+                state.view(),
+                &contexts,
+                &mut held_ebuf,
+            );
+            let held_exec_text = String::from_utf8_lossy(&held_ebuf);
+            prop_assert!(held_exec_text.contains("1 signal not saved to signal log:"));
+            drop(held_exec);
+        }
 
         drop(fs::remove_dir_all(&dir));
     }

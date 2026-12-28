@@ -279,3 +279,16 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       And the contending writer fails closed with a signal-log lock error without writing bytes or duplicating any producer event identifier
       And a refused or no-op writing command drops the exclusive lock without mutating the signal log file
       And read-only report and dry-run propose commands still read the committed signal log without acquiring a write lock or modifying the file
+
+  Rule: Operational run-plan telemetry retries transient signal log locks, flushes deferred signals in order, and warns once on unsaved signals
+
+    @BABL-29
+    Scenario: Operational telemetry keeps deferred signals across transient signal log locks and warns once when signals cannot be saved
+      Given a run-plan Session emitting operational and soft-limit SignalEvents to a local causal signal log
+      When the signal log is temporarily held by another writer during earlier observations and becomes free before the run finishes
+      Then subsequent observations or end-of-run finalization reopen the signal log, flush bounded deferred observations in their original order before appending later observations, and emit no unsaved-signal warning
+      When the signal log remains held by another writer until the end of the run
+      Then the Session emits one warning naming the lock reason and the exact count of unsaved signals before releasing the signal log writer
+      When the signal log is damaged or otherwise permanently unopenable
+      Then the Session stops reopening after the first permanent failure and emits one warning naming the failure reason and the exact count of unsaved signals
+      And soft-limit signal persistence failures emit a warning naming the failure reason and the count of unsaved soft-limit signals
