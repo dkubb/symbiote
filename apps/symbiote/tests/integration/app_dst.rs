@@ -44,6 +44,8 @@ use symbiote_sim::{
     simulate_crash,
 };
 
+#[path = "app_dst/interrupt.rs"]
+mod interrupt;
 #[cfg(unix)]
 #[path = "app_dst/long_history.rs"]
 mod long_history;
@@ -819,7 +821,7 @@ struct AppDstPorts {
     clock: Arc<ManualClock>,
     drain_wait: SimDrainWaitPort,
     temp_id: SimTempIdPort,
-    interrupt: AtomicBool,
+    interrupt: Arc<AtomicBool>,
 }
 
 impl AppDstPorts {
@@ -830,7 +832,7 @@ impl AppDstPorts {
         ));
         let drain_wait = SimDrainWaitPort::with_clock(Arc::clone(&clock));
         let temp_id = SimTempIdPort::new(temp_root, NonZeroU32::MIN);
-        Self { clock, drain_wait, temp_id, interrupt: AtomicBool::new(false) }
+        Self { clock, drain_wait, temp_id, interrupt: Arc::new(AtomicBool::new(false)) }
     }
 }
 
