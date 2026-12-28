@@ -62,6 +62,9 @@ mod response_stream;
 #[cfg(all(feature = "adapters", feature = "file-store", unix))]
 #[path = "sim_scenarios/review_loop.rs"]
 mod review_loop;
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+#[path = "sim_scenarios/run_signals.rs"]
+mod run_signals;
 #[cfg(all(feature = "adapters", unix))]
 #[path = "sim_scenarios/runner_contract.rs"]
 mod runner_contract;

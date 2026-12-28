@@ -500,3 +500,14 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And its files, crates, tags and findings are those of the commit, with the number of what was left out
       And each finding of a file names a file that has it, with the tags of that file
       And a result adds exactly its signals to the log, and a review without a result adds none
+
+  Rule: Each signal of a run is saved, waits, or counts as not saved
+
+    @SIM-49 @DST
+    Scenario: Runs with jobs over their budgets share a signal log with other programs
+      Given jobs that take too long, cost too much, fail, are cancelled or tried again, and a log that is free, in use or damaged
+      When sym run-plan looks at its jobs many times while others open, use and close the log
+      Then a job is one signal for its time and one for its cost, however often the run looks at it
+      And each signal is in the log in the order of the events, waits for the log, or counts as not saved
+      And the end of a run tells once how many signals are not saved, and nothing if all are
+      And the signals of other programs and a damaged log stay as they are
