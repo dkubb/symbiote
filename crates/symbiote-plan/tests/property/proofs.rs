@@ -452,11 +452,11 @@ mod model_serde {
         fn plan_topology_and_compiled_budget_round_trip_and_reject_invalid_json(
             tasks in 1usize..=8,
             edges in 0usize..=12,
-            idx in 0usize..=1025,
-            tag_raw in 1u16..=4,
         ) {
             // Build a valid edgeless topology (roots == leaves == tasks).
-            if let Ok(topo) = PlanTopology::try_new(tasks, 0, tasks, tasks, 0, 0) {
+            let topo = PlanTopology::try_new(tasks, 0, tasks, tasks, 0, 0);
+            prop_assert!(topo.is_ok());
+            if let Ok(topo) = topo {
                 let encoded = serde_json::to_string(&topo);
                 prop_assert!(encoded.is_ok());
                 if let Ok(json) = encoded {
@@ -469,7 +469,9 @@ mod model_serde {
                     let err = serde::Serialize::serialize(&topo, CompactSer { fail_at: Some(fail) });
                     prop_assert!(err.is_err());
                 }
-                if let Some(budget) = compiled_net_budget(topo) {
+                let budget = compiled_net_budget(topo);
+                prop_assert_eq!(budget.is_some(), (1..=64).contains(&tasks));
+                if let Some(budget) = budget {
                     let b_enc = serde_json::to_string(&budget);
                     prop_assert!(b_enc.is_ok());
                     if let Ok(b_json) = b_enc {
@@ -489,31 +491,82 @@ mod model_serde {
                     prop_assert!(ticks <= crate::proofs::MAX_COMPILED_PLAN_TICKS);
                 }
             }
-            prop_assert_eq!(crate::proofs::gate_capability_raw(idx).is_some(), idx < PETRI_MAX_TRANSITIONS);
-            prop_assert_eq!(crate::proofs::gate_pass_capability_raw(idx).is_some(), idx < PETRI_MAX_TRANSITIONS);
+            let bad_topo = alloc::format!(
+                "{{\"tasks\":0,\"edges\":{},\"roots\":0,\"leaves\":0,\"max_in_degree\":0,\"max_out_degree\":0}}",
+                edges.max(1)
+            );
+            prop_assert!(serde_json::from_str::<PlanTopology>(&bad_topo).is_err());
+            let bad_budget = "{\"places\":2,\"transitions\":1,\"fork_transitions\":1,\"join_transitions\":0}";
+            prop_assert!(serde_json::from_str::<CompiledBudget>(bad_budget).is_err());
+        }
+    }
+}
+
+mod gate_loop_and_topology_bounds {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn gate_loop_helpers_and_topology_bounds_agree_with_spec(
+            idx in 0usize..=1025,
+            tag_raw in 1u16..=4,
+        ) {
+            prop_assert_eq!(
+                crate::proofs::gate_capability_raw(idx).is_some(),
+                idx < PETRI_MAX_TRANSITIONS
+            );
+            prop_assert_eq!(
+                crate::proofs::gate_pass_capability_raw(idx).is_some(),
+                idx < PETRI_MAX_TRANSITIONS
+            );
             prop_assert_eq!(crate::proofs::gate_capability_raw(PETRI_MAX_TRANSITIONS), None);
             prop_assert_eq!(crate::proofs::gate_pass_capability_raw(PETRI_MAX_TRANSITIONS), None);
-            if let (Some(tag), Ok(att), Ok(final_att)) = (
-                symbiote_petri::GuardTag::try_from_u16(tag_raw),
-                crate::domain::TaskAttempt::try_new(
-                    crate::domain::TaskTryNumber::FIRST,
-                    crate::domain::MaxTaskTries::DEFAULT,
-                ),
-                crate::domain::TaskAttempt::try_new(
-                    crate::domain::TaskTryNumber::FIRST,
-                    crate::domain::MaxTaskTries::ONE,
-                ),
-            ) {
-                let _ = crate::proofs::classify_work_transition_outcome(tag);
-                let _ = crate::proofs::classify_gate_transition_outcome(att, tag);
-                let _ = crate::proofs::classify_gate_transition_outcome(final_att, tag);
-                if let Some(fail_tag) = symbiote_petri::GuardTag::try_from_u16(crate::proofs::PLAN_GATE_FAIL_GUARD_RAW) {
-                    prop_assert_eq!(
-                        crate::proofs::classify_gate_transition_outcome(final_att, fail_tag),
-                        crate::proofs::GateRouteDecision::HaltExhausted
-                    );
-                }
-            }
+
+            let Some(tag) = symbiote_petri::GuardTag::try_from_u16(tag_raw) else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid guard tag"));
+            };
+            let Ok(att) = crate::domain::TaskAttempt::try_new(
+                crate::domain::TaskTryNumber::FIRST,
+                crate::domain::MaxTaskTries::DEFAULT,
+            ) else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid default attempt"));
+            };
+            let Ok(final_att) = crate::domain::TaskAttempt::try_new(
+                crate::domain::TaskTryNumber::FIRST,
+                crate::domain::MaxTaskTries::ONE,
+            ) else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid final attempt"));
+            };
+            let expected_work = if tag_raw == crate::proofs::PLAN_WORK_DONE_GUARD_RAW {
+                crate::proofs::WorkOutcomeDecision::RouteToGate
+            } else {
+                crate::proofs::WorkOutcomeDecision::HaltWithoutGate
+            };
+            prop_assert_eq!(crate::proofs::classify_work_transition_outcome(tag), expected_work);
+            let expected_gate = if tag_raw == crate::proofs::PLAN_GATE_PASS_GUARD_RAW {
+                crate::proofs::GateRouteDecision::AdvanceToTaskExit
+            } else if tag_raw == crate::proofs::PLAN_GATE_FAIL_GUARD_RAW {
+                crate::proofs::GateRouteDecision::RetryNextAttempt(
+                    crate::domain::TaskTryNumber::const_new::<2>(),
+                )
+            } else {
+                crate::proofs::GateRouteDecision::HaltUnmatched
+            };
+            prop_assert_eq!(
+                crate::proofs::classify_gate_transition_outcome(att, tag),
+                expected_gate
+            );
+            let expected_final_gate = if tag_raw == crate::proofs::PLAN_GATE_PASS_GUARD_RAW {
+                crate::proofs::GateRouteDecision::AdvanceToTaskExit
+            } else if tag_raw == crate::proofs::PLAN_GATE_FAIL_GUARD_RAW {
+                crate::proofs::GateRouteDecision::HaltExhausted
+            } else {
+                crate::proofs::GateRouteDecision::HaltUnmatched
+            };
+            prop_assert_eq!(
+                crate::proofs::classify_gate_transition_outcome(final_att, tag),
+                expected_final_gate
+            );
             for (t, e, r, l, mi, mo) in [
                 (0, 1, 0, 0, 0, 0),
                 (0, 0, 1, 0, 0, 0),
@@ -539,25 +592,49 @@ mod model_serde {
             ] {
                 prop_assert!(PlanTopology::try_new(t, e, r, l, mi, mo).is_err());
             }
-            if let Ok(high_in) = PlanTopology::try_new(66, 65, 65, 1, 65, 1) {
+            let high_in = PlanTopology::try_new(66, 65, 65, 1, 65, 1);
+            prop_assert!(high_in.is_ok());
+            if let Ok(high_in) = high_in {
                 prop_assert_eq!(compiled_net_budget(high_in), None);
             }
-            if let Ok(high_out) = PlanTopology::try_new(66, 65, 1, 65, 1, 65) {
+            let high_out = PlanTopology::try_new(66, 65, 1, 65, 1, 65);
+            prop_assert!(high_out.is_ok());
+            if let Ok(high_out) = high_out {
                 prop_assert_eq!(compiled_net_budget(high_out), None);
             }
             prop_assert!(!crate::is_topologically_ordered(&[0, 1], &[(2, 1)]));
             prop_assert!(!crate::is_topologically_ordered(&[0, 1], &[(0, 2)]));
             prop_assert!(!crate::is_topologically_ordered(&[1, 0, 2], &[(0, 1), (1, 2)]));
-            prop_assert!(crate::net_size::GateLoopNetSize::try_new(10, 0, 65, 1, crate::domain::MaxTaskTries::ONE).is_err());
-            prop_assert!(crate::net_size::GateLoopNetSize::try_new(10, 0, 1, 65, crate::domain::MaxTaskTries::ONE).is_err());
-            prop_assert!(crate::net_size::GateLoopNetSize::try_new(100, 900, 1, 1, crate::domain::MaxTaskTries::ONE).is_err());
-            let bad_topo = alloc::format!(
-                "{{\"tasks\":0,\"edges\":{},\"roots\":0,\"leaves\":0,\"max_in_degree\":0,\"max_out_degree\":0}}",
-                edges.max(1)
+            prop_assert!(
+                crate::net_size::GateLoopNetSize::try_new(
+                    10,
+                    0,
+                    65,
+                    1,
+                    crate::domain::MaxTaskTries::ONE
+                )
+                .is_err()
             );
-            prop_assert!(serde_json::from_str::<PlanTopology>(&bad_topo).is_err());
-            let bad_budget = "{\"places\":2,\"transitions\":1,\"fork_transitions\":1,\"join_transitions\":0}";
-            prop_assert!(serde_json::from_str::<CompiledBudget>(bad_budget).is_err());
+            prop_assert!(
+                crate::net_size::GateLoopNetSize::try_new(
+                    10,
+                    0,
+                    1,
+                    65,
+                    crate::domain::MaxTaskTries::ONE
+                )
+                .is_err()
+            );
+            prop_assert!(
+                crate::net_size::GateLoopNetSize::try_new(
+                    100,
+                    900,
+                    1,
+                    1,
+                    crate::domain::MaxTaskTries::ONE
+                )
+                .is_err()
+            );
         }
     }
 }
