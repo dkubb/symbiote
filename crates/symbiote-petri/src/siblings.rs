@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, int, nat, old};
 
-use crate::id::{PlaceId, TransitionId};
+use crate::id::{PlaceId, TransitionId, WorkflowEndpoints};
 use crate::net::{MAX_PLACES, MAX_TRANSITIONS};
 use crate::proofs::{allocate_fresh_place_ids, allocate_fresh_transition_ids};
 
@@ -196,6 +196,99 @@ verin::verus! {
                 };
             }
             Ok(ids)
+        }
+
+        /// Check the logical place budget and allocate fresh `PlaceId`s plus checked
+        /// remapped [`WorkflowEndpoints`] for an isolated splice of `child_places`.
+        pub(crate) fn allocate_isolated_places(
+            &self,
+            owner_places: &[PlaceId],
+            child_places: &[PlaceId],
+            child_endpoints: WorkflowEndpoints,
+        ) -> (out: Result<(Vec<PlaceId>, WorkflowEndpoints), usize>)
+            requires
+                child_places@.len() >= 2,
+                child_endpoints.spec_entry()@ != child_endpoints.spec_exit()@,
+                exists|i: int|
+                    0 <= i < child_places@.len()
+                    && (#[trigger] child_places@[i])@ == child_endpoints.spec_entry()@,
+                exists|j: int|
+                    0 <= j < child_places@.len()
+                    && (#[trigger] child_places@[j])@ == child_endpoints.spec_exit()@,
+            ensures
+                out is Ok <==> owner_places@.len() + self.spec_logical_places()
+                    + (child_places@.len() - 1) <= MAX_PLACES,
+                out matches Err(total) ==> total > MAX_PLACES,
+                out matches Ok((ids, endpoints)) ==> ids@.len() == child_places@.len()
+                    && (forall|a: int, b: int|
+                        0 <= a < b < ids@.len() ==> (#[trigger] ids@[a])@ < (#[trigger] ids@[b])@)
+                    && (forall|k: int, e: int|
+                        0 <= k < ids@.len() && 0 <= e < owner_places@.len()
+                        ==> (#[trigger] ids@[k])@ != (#[trigger] owner_places@[e])@)
+                    && (forall|k: int, e: int|
+                        0 <= k < ids@.len() && 0 <= e < self.spec_places().len()
+                        ==> (#[trigger] ids@[k])@ != (#[trigger] self.spec_places()[e]))
+                    && endpoints.spec_entry()@ != endpoints.spec_exit()@
+                    && exists|i: int, j: int|
+                        0 <= i < child_places@.len()
+                        && 0 <= j < child_places@.len()
+                        && (#[trigger] child_places@[i])@ == child_endpoints.spec_entry()@
+                        && (#[trigger] child_places@[j])@ == child_endpoints.spec_exit()@
+                        && endpoints.spec_entry()@ == ids@[i]@
+                        && endpoints.spec_exit()@ == ids@[j]@,
+        {
+            let ids =
+                self.allocate_places(owner_places, child_places.len() - 1, ChildExit::Isolated)?;
+            let mut entry_idx: usize = 0;
+            let mut exit_idx: usize = 0;
+            let ghost mut saw_entry = false;
+            let ghost mut saw_exit = false;
+            let mut idx: usize = 0;
+            while idx < child_places.len()
+                invariant
+                    idx <= child_places@.len(),
+                    ids@.len() == child_places@.len(),
+                    entry_idx < child_places@.len(),
+                    exit_idx < child_places@.len(),
+                    saw_entry ==> child_places@[entry_idx as int]@ == child_endpoints.spec_entry()@,
+                    saw_exit ==> child_places@[exit_idx as int]@ == child_endpoints.spec_exit()@,
+                    forall|k: int|
+                        0 <= k < idx && (#[trigger] child_places@[k])@ == child_endpoints.spec_entry()@
+                        ==> saw_entry,
+                    forall|k: int|
+                        0 <= k < idx && (#[trigger] child_places@[k])@ == child_endpoints.spec_exit()@
+                        ==> saw_exit,
+                decreases child_places@.len() - idx,
+            {
+                if child_places[idx].as_u16() == child_endpoints.entry().as_u16() {
+                    entry_idx = idx;
+                    proof {
+                        saw_entry = true;
+                    }
+                }
+                if child_places[idx].as_u16() == child_endpoints.exit().as_u16() {
+                    exit_idx = idx;
+                    proof {
+                        saw_exit = true;
+                    }
+                }
+                idx += 1;
+            }
+            proof {
+                assert(saw_entry && saw_exit);
+                assert(entry_idx != exit_idx);
+                if entry_idx < exit_idx {
+                    assert(ids@[entry_idx as int]@ < ids@[exit_idx as int]@);
+                } else {
+                    assert(ids@[exit_idx as int]@ < ids@[entry_idx as int]@);
+                }
+            }
+            #[expect(
+                clippy::unwrap_used,
+                reason = "Verus proves entry_idx != exit_idx and ids is strictly increasing so remapped endpoints are distinct"
+            )]
+            let endpoints = WorkflowEndpoints::try_new(ids[entry_idx], ids[exit_idx]).unwrap();
+            Ok((ids, endpoints))
         }
 
         /// Check the transition budget and allocate the child's fresh `TransitionId`s.
