@@ -3902,4 +3902,26 @@ mod extract_policy_stances {
             "a rule against a thing is not read as one"
         );
     }
+
+    /// The rules in a text do not change if the code in it has a dot, a comma or a bracket.
+    ///
+    /// Known flaw: `T-BUG-REVIEW-SPLITS-CODE-IN-POLICY-TEXT`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "a mark in the code changes the rules")]
+    fn reads_code_with_marks_as_one_piece() {
+        let forbids_unwrap =
+            |text: &str| rules(text).contains(&(StancePolarity::Forbids, "unwrap".to_owned()));
+        assert!(forbids_unwrap("Never call `expect` or `unwrap`."), "the setup is wrong");
+        let found = [
+            "Never call `Vec::from(a, b)` or `unwrap`.",
+            "Never read `env.rs` or `unwrap`.",
+            "Never write `a; b` or `unwrap`.",
+        ]
+        .map(forbids_unwrap);
+        // The word `but` is no code. It is between two pieces of code.
+        let is_made_up = rules("Always read `a.rs` but require `b.rs`.")
+            .iter()
+            .any(|(_, subject)| subject == "but");
+        assert_eq!((found, is_made_up), ([true; 3], false), "a mark in the code changes the rules");
+    }
 }
