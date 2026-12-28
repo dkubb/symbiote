@@ -76,13 +76,16 @@ Symbiote binds the two review tiers as follows:
   subagent as Adversary B (analytical/grammar, sibling, and full rubric audit).
 - **Review focus & triage**: apply `code-review`, `git-review`,
   `atomic-changes`, `daas`, `sdlc`, `data-modelling`, `.feature`/Verus
-  contracts, `spec/GLOSSARY.md`, and `spec/PREFERENCES.md`. For every bug fix,
-  audit the bug-fix shift-left gate and twins check (`spec/PREFERENCES.md` §1:
-  `Types -> Proofs -> Lints -> Tests -> Prose`): *"Which leftmost practical
-  rung makes this bug unrepresentable (Types), proves its invariant (Proofs),
-  blocks it statically (Lints), or verifies the remaining runtime behavior with
-  regression tests (Tests) while reserving Prose for residual judgment, and did
-  you update all twin stores, readers, or callers together?"* For `xtask`,
+  contracts, `spec/GLOSSARY.md`, and `spec/PREFERENCES.md`. Apply `sdlc`
+  `references/verification-and-testing.md` §6 (reverse spec-completeness) to
+  `spec/features/*.feature` or `spec/GLOSSARY.md` (as applicable). For
+  every bug fix, audit the bug-fix shift-left gate and twins check
+  (`spec/PREFERENCES.md` §1: `Types -> Proofs -> Lints -> Tests -> Prose`):
+  *"Which leftmost practical rung makes this bug unrepresentable (Types), proves
+  its invariant (Proofs), blocks it statically (Lints), or verifies the
+  remaining runtime behavior with regression tests (Tests) while reserving Prose
+  for residual judgment, and did you update all twin stores, readers, or callers
+  together?"* For `xtask`,
   audit the parsing hierarchy (`syn`/`serde_json` → `regex-lite` `LazyLock`
   with `regex-review` → hand scanning). File out-of-scope discoveries
   immediately in `plan.yaml`. Fix unshared findings and re-verify with the

@@ -96,6 +96,18 @@ stratum rubric plus compact hard constraints:
       `.feature` before code) (`active`).
     - `Revisit when:` behavioral contracts migrate to another executable
       specification format that preserves 100% scenario-to-test binding.
+- **Reverse spec-completeness audit:** Apply `sdlc` (`2026-12-v8`,
+    `references/verification-and-testing.md` §6) during PR review so observable
+    boundary distinctions stay captured in `spec/features/*.feature` or
+    `spec/GLOSSARY.md` (as applicable) alongside rolling clean-room rebuild
+    drills.
+    - `stratum`: `L2 Contracts and Data Models`.
+    - `origin_task`: `T-SDLC-CLEANROOM-DRILL-WAVE3` (adopted with `sdlc`
+      `2026-12-v8`).
+    - `enforcement_owner`: `prose/rubric` (`active`).
+    - `Revisit when:` semantic spec-completeness or automated clean-room
+      rebuild verification can enforce observable boundary coverage
+      mechanically.
 - **Exhaustive enum matching in `symbiote-sim`:** Enforce
     `#![deny(clippy::wildcard_enum_match_arm)]` in `crates/symbiote-sim`
     generators, oracles, scenario runners, and fault injectors so adding any

@@ -33,7 +33,7 @@ Fresh workers load:
 ```yaml
 schema_version: 1
 pack_id: symbiote-sdlc
-version: "2026-12-v12"
+version: "2026-12-v13"
 authority_order:
   - explicit_owner_intent_and_preferences
   - living_behavioral_specs
