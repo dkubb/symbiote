@@ -3868,3 +3868,38 @@ mod execute_review_with_runner_and_default_preferences {
         drop(fs::remove_dir_all(&dir));
     }
 }
+
+mod extract_policy_stances {
+    use symbiote_babl_runner::review::StancePolarity;
+
+    use super::extract_policy_stances;
+
+    fn rules(text: &str) -> Vec<(StancePolarity, String)> {
+        extract_policy_stances(text)
+            .into_iter()
+            .map(|stance| (stance.polarity, stance.subject))
+            .collect()
+    }
+
+    /// A rule that says not to use a thing forbids it.
+    ///
+    /// Known flaw: `T-BUG-REVIEW-READS-DO-NOT-USE-AS-USE`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "a rule against a thing is not read as one")]
+    fn reads_a_rule_not_to_use_a_thing_as_forbidding_it() {
+        let wanted = vec![(StancePolarity::Forbids, "unwrap".to_owned())];
+        assert_eq!(rules("Never call `unwrap`."), wanted, "the setup is wrong");
+        let texts = [
+            "Do not use `unwrap`.",
+            "Don't use `unwrap`.",
+            "Never use `unwrap`.",
+            "You cannot use `unwrap`.",
+            "`unwrap` must not be used.",
+        ];
+        assert_eq!(
+            texts.map(rules),
+            texts.map(|_| wanted.clone()),
+            "a rule against a thing is not read as one"
+        );
+    }
+}
