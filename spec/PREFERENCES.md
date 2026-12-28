@@ -92,7 +92,8 @@ stratum rubric plus compact hard constraints:
       hardened in `T-VERIFY-GATE-AND-DOC-HONESTY` and
       `T-REFACTOR-GHERKIN-CONTRACT-DECOUPLING`).
     - `enforcement_owner`: `xtask verify` (`check_gherkin_scenario_tag_parity`,
-      `check_gherkin_no_implementation_leakage`) (`active`).
+      `check_gherkin_no_implementation_leakage`) and `prose/rubric` (write
+      `.feature` before code) (`active`).
     - `Revisit when:` behavioral contracts migrate to another executable
       specification format that preserves 100% scenario-to-test binding.
 - **Exhaustive enum matching in `symbiote-sim`:** Enforce
@@ -155,15 +156,21 @@ stratum rubric plus compact hard constraints:
     boundary, or graduate a recurring preference, first apply
     `surface-hardening`, then move guarantees as far left as practical along
     one unified five-rung shift-left ladder
-    (`Types -> Proofs -> Lints -> Tests -> Prose`, composing portable `sdlc`
+    (`Types -> Proofs -> Lints -> Tests -> Prose`, adopted from portable `sdlc`
     `2026-12-v6`):
     1. **Types:** Make impossible states unrepresentable via tighter
        `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`, sealed
-       visibility, and typestates.
+       visibility, and typestates. Prefer fixing a bug by tightening the type,
+       closed enum, or typestate so the buggy state fails to compile rather
+       than layering a runtime guard onto a loose representation. When a
+       tighter representation causes an existing bug to fail compilation, land
+       the representation change and the fix together in one atomic commit.
     1. **Proofs:** Encode universal semantic invariants over values,
        arithmetic, and state transitions in Verus `requires`, `ensures`,
        `#[verifier::type_invariant]`, and lemmas (plus sparing Lean at
-       cross-cutting edges).
+       cross-cutting edges). Prefer encoding buggy state invariants in Verus so
+       invalid transitions fail verification rather than relying only on
+       runtime guards.
     1. **Lints:** Block clean structural, architectural, and API-misuse
        patterns statically across all current and future code using Clippy
        (`disallowed-methods`, workspace lints) and native `syn`
@@ -183,7 +190,8 @@ stratum rubric plus compact hard constraints:
        direction while marking rules that have not yet graduated leftward.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER` (refining
-      `T-SDLC-BUG-SHIFT-LEFT-LADDER`).
+      `T-SDLC-BUG-SHIFT-LEFT-LADDER` and folding
+      `T-BUG-BUDGET-STATUS-AND-FLOOD`).
     - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
       pre-context and post-context review) (`active`).
     - `Revisit when:` domain types, Verus proofs, and deterministic lints
@@ -270,8 +278,9 @@ stratum rubric plus compact hard constraints:
     - `enforcement_owner`: `xtask verify`
       (`check_no_load_snapshot_unwrap_or_default`) and `prose/rubric`
       (`active`).
-    - `Revisit when:` a built-in Clippy or `ast-grep` rule mechanically bans
-      fallible `Result` fallback swallowing across the entire workspace.
+    - `Revisit when:` a built-in Clippy lint or `xtask verify` check
+      mechanically bans fallible `Result` fallback swallowing across the entire
+      workspace.
 - **Typed errors with `thiserror` (no `anyhow`):** Model errors as explicit,
     exhaustive enums using `thiserror` across library and application crates
     (keeping types declared inside `verin::verus!` or `#[verin::closed_set]` on
@@ -332,8 +341,8 @@ stratum rubric plus compact hard constraints:
       and trailing review) and `xtask` `regex-lite`/`serde_json`/`syn` adoption
       (`active`).
     - `Revisit when:` a `#![no_std]` YAML parser replaces
-      `crates/symbiote-plan/src/parser.rs` or an `ast-grep` rule mechanically
-      flags multi-branch hand-rolled string scanners in `xtask`.
+      `crates/symbiote-plan/src/parser.rs` or an `xtask verify` check
+      mechanically flags multi-branch hand-rolled string scanners in `xtask`.
 - **Install CLI binary as `sym` (with `symbiote` alias):** Expose `sym` as the
     primary CLI executable (`default-run = "sym"`, `[[bin]] name = "sym"`,
     `#[command(name = "sym")]`, and all docs/READMEs) while also installing
@@ -351,23 +360,30 @@ stratum rubric plus compact hard constraints:
     `apps/*/tests/{unit,property}/` strictly against each crate's public API
     (`use <crate_name>::...;`, using
     `#[cfg(test)] extern crate self as <crate_name>;` in `src/lib.rs` while
-    `#[path]` test mounts remain active). Exercise and mutation-kill
-    `pub(crate)` helpers through public APIs rather than importing private
-    internals via escaping `super::`, `crate::`, or
-    `<crate_name>::<private_item>`. Existing legacy white-box test files live
-    in the finite shrinking allowlist `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST`
-    (`crates/symbiote-babl` holds zero entries) until the workspace migrates to
-    standalone external `[[test]]` binaries
-    (`planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)`).
+    `#[path]` test mounts remain active on legacy packages). Exercise and
+    mutation-kill `pub(crate)` helpers through public APIs rather than
+    importing private internals via escaping `super::`, `crate::`, or
+    `<crate_name>::<private_item>`. Ten workspace crates (`symbiote-petri`,
+    `symbiote-event-log`, `symbiote-context`, `symbiote-atlas`,
+    `symbiote-kernel`, `symbiote-scheduler`, `symbiote-babl`, `symbiote-plan`,
+    `symbiote-provider-contract`, and `symbiote-babl-runner`) already run
+    standalone external `[[test]]` binaries with zero allowlist entries.
+    Remaining legacy white-box test files in `symbiote-runtime`,
+    `symbiote-adapter-cli`, `symbiote-adapter-llm`, `symbiote-sim`, and
+    `apps/symbiote` live in the finite shrinking allowlist
+    `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST` until
+    `planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)` completes migration off
+    `#[path]` mounts.
     - `stratum`: `L1 Concrete Execution and Triage`.
     - `origin_task`: `T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS`.
     - `enforcement_owner`: `xtask verify` (`check_blackbox_unit_prop_imports`)
       (`active`), `prose/rubric` (`active`), and external `[[test]]`
       migration (`planned (T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS)`).
-    - `Revisit when:` `rust-test-isolator` supports external `[[test]]` unit
-      and property binaries for `TargetKind::Library` and
-      `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` migrates the workspace off
-      `#[path]`.
+    - `Revisit when:` `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` migrates the
+      remaining five workspace packages (`symbiote-runtime`,
+      `symbiote-adapter-cli`, `symbiote-adapter-llm`, `symbiote-sim`, and
+      `apps/symbiote`) off `#[path]` mounts to standalone external `[[test]]`
+      binaries and retires `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST`.
 
 ## 4. Planning and Task Prioritization
 
@@ -415,20 +431,28 @@ stratum rubric plus compact hard constraints:
     (`main -> child -> grandchild`). Define **already-published history** as
     commits on `main` or another shared base branch — never commits on an
     unmerged PR branch — and never rewrite already-published history:
-    1. **Zero redundant merge nodes and zero foxtrot merges:** When integrating
-       `feature_head` into target `base_ref` at `base_oid = origin/<base>`, if
-       `base_oid` is already an ancestor of `feature_head` (`base_ref` did not
-       move), fast-forward `base_ref` directly to `feature_head` with no merge
-       commit, and fail closed if `HEAD` or any commit in the range is a
-       redundant merge whose parents are already ancestor-comparable. If
-       `base_ref` and `feature_head` diverged (or when joining two or more
-       prerequisite branches), require `HEAD` to be a genuine non-redundant
-       local merge commit with exact parent order `[base_oid, feature_head]`
+    1. **Zero redundant merges, single target-base merge at `HEAD`, and
+       speculative merge queue:** When integrating `feature_head` into target
+       `base_ref` at `base_oid = origin/<base>`, if `base_oid` is already an
+       ancestor of `feature_head` (`base_ref` did not move), fast-forward
+       `base_ref` directly to `feature_head` with no merge commit, and fail
+       closed if `HEAD` or any commit in the range is a redundant merge whose
+       parents are already ancestor-comparable. If `base_ref` and
+       `feature_head` diverged, keep at most **one** target-integration merge
+       commit at `HEAD` with exact parent order `[base_oid, feature_head]`
        (`parent_1 == base_oid`, `parent_2 == feature_head`, neither an
-       ancestor of the other; never GitHub UI merge commits and never reversed
-       foxtrot merges). If `origin/<base>` moves while CI runs, reset the
-       integration branch to the new `base_oid` and re-merge the original
-       `feature_head` rather than stacking merge-on-merge.
+       ancestor of the other, never GitHub UI merge commits and never reversed
+       target-base foxtrot merges). If `origin/<base>` moves while CI runs,
+       reset the integration branch to the new `base_oid` and re-merge the
+       original `feature_head` rather than accumulating a merge-on-merge
+       staircase at `HEAD`. Merges pulling **other branches** (prerequisite or
+       sibling branches) into the feature branch remain valid DAG joins and do
+       not count as repeated target-base merges. When `PR1` already has
+       `Q1 = [origin/<base>, F1]` queued for CI, `PR2` may queue a single
+       speculative `HEAD` merge `Q2 = [Q1, F2]` so both build in parallel,
+       blocking fast-forward merge of `PR2` until `origin/<base> == Q1` (then
+       landing with zero rebuild on the happy path, or dropping `Q2` and
+       re-merging `F2` onto the surviving base if `PR1` is evicted).
     1. **Permitted rebasing on unmerged PR branches:** Permit rebasing an
        unmerged PR branch (1) to fold a CI fix directly into the commit that
        caused it (reproduce, find the owning commit, fix it there, rebase the
@@ -455,21 +479,6 @@ stratum rubric plus compact hard constraints:
       `skills/symbiote-sdlc/references/gates.md`) (`active`).
     - `Revisit when:` `dag-chart` integration tooling enforces minimal-DAG
       merge ancestry and ancestor-gated CI across all branches natively.
-- **Preferred bug-fix shape (tighter type over runtime check):** Follow the
-    Section 1 five-rung shift-left ladder
-    (`Types -> Proofs -> Lints -> Tests -> Prose`): prefer fixing a bug by
-    tightening the type, closed enum, typestate, or Verus invariant so the
-    buggy state fails to compile rather than layering a runtime guard onto a
-    loose representation. When a tighter representation causes an existing bug
-    to fail compilation, land the representation change and the fix together in
-    one atomic commit.
-    - `stratum`: `L2 Contracts and Data Models`.
-    - `origin_task`: `T-BUG-BUDGET-STATUS-AND-FLOOD` (ratified in `ba457165`,
-      `b5c86507`).
-    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
-      pre-context and post-context review) (`active`).
-    - `Revisit when:` core domain transitions are exhaustively encoded in types
-      and remaining defects are strictly external I/O failures.
 - **DST-to-invariant graduation loop:** Use the DST as an invariant discovery
     engine, not only as a gate. When a DST oracle holds across thousands of
     seeds and captures a durable system law, promote that invariant upward into

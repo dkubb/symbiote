@@ -31,11 +31,21 @@ doc-build:
 verify:
     cargo xtask verify
 
+# Validate atomic commit subjects and Task: trailers in a Git revision range
+[positional-arguments]
+commit-msg *args:
+    cargo xtask commit-msg "$@"
+
+# Print the complete prose union of deterministic tool rules and residual preferences
+[positional-arguments]
+preferences *args:
+    cargo xtask preferences "$@"
+
 # Run Verus formal verification on all Verus-enabled workspace crates
 verus:
     cargo xtask verus
 
-# Run workspace LLVM-cov coverage report (pass e.g. `--floor` or `--report-only`)
+# Run workspace LLVM-cov coverage report (pass e.g. `--fixed`, `--property`, or `--report-only`)
 [positional-arguments]
 coverage *args:
     cargo xtask coverage "$@"
@@ -83,6 +93,11 @@ primitive-audit *args:
 [positional-arguments]
 merge-pr *args:
     cargo xtask merge-pr "$@"
+
+# Speculatively test reparenting a stacked branch onto a grandparent base
+[positional-arguments]
+try-reparent *args:
+    cargo xtask try-reparent "$@"
 
 # Run the full local PR verification gate
 ci:

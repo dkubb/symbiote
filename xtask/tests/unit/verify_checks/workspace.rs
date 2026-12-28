@@ -20,10 +20,6 @@ fn workspace_member_discovery_covers_explicit_tools_member_and_path_deps() -> Re
         "docs/verification.md",
         &format!("# Verification\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n"),
     )?;
-    dir.write(
-        "docs/verin-feature-requests.md",
-        &format!("# Requests\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n"),
-    )?;
     dir.write("Cargo.lock", &sample_verin_lockfile(REV))?;
     dir.write("xtask/Cargo.lock", &sample_verin_lockfile(REV))?;
     dir.write(

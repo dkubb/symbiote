@@ -26,10 +26,11 @@ locally; CI runs `cargo xtask` directly without `just`):
 
 - **Fast dev loop:** `cargo xtask check`, `cargo xtask fmt-check`,
     `cargo xtask lint`, `cargo xtask test`, `cargo xtask docs`,
-    `cargo xtask verify`.
+    `cargo xtask verify`, `cargo xtask preferences`.
 - **PR / milestone gates:** `cargo xtask ci`, `cargo xtask verus`,
-    `cargo xtask coverage`, `cargo xtask doc-build`, `cargo xtask deny`,
-    `cargo xtask rti`, `cargo xtask merge-pr`.
+    `cargo xtask coverage`, `cargo xtask doc-build`, `cargo xtask commit-msg`,
+    `cargo xtask deny`, `cargo xtask rti`, `cargo xtask merge-pr`,
+    `cargo xtask try-reparent`.
 - **Opt-in / scheduled deep checks:** `cargo xtask rti-all`,
     `cargo xtask dst`, `cargo xtask dst-canary`, `cargo xtask dst-cov`,
     `cargo xtask dst-mutants`, `cargo xtask primitive-audit`. Never wire heavy

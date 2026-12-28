@@ -120,7 +120,6 @@ fn write_valid_pin_repo(
     dir.write("Cargo.lock", &lock_with_non_table)?;
     dir.write("xtask/Cargo.lock", &sample_lockfile(rev))?;
     dir.write("docs/verification.md", &doc_ok)?;
-    dir.write("docs/verin-feature-requests.md", &doc_ok)?;
     Ok((root_ok, xtask_ok, member_ok))
 }
 

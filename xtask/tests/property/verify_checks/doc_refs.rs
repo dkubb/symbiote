@@ -7,8 +7,8 @@ use proptest::prelude::*;
 
 use super::{
     REPO_ROOT_PREFIXES, check_doc_repo_path_references, extract_cited_repo_paths_from_line,
-    is_historical_snapshot_allowlisted, normalize_markdown_link_repo_path,
-    normalize_repo_path_token, relative_slash_path, strip_optional_line_suffix,
+    normalize_markdown_link_repo_path, normalize_repo_path_token, relative_slash_path,
+    strip_optional_line_suffix,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -144,7 +144,7 @@ proptest! {
     }
 
     #[test]
-    fn relative_slash_path_and_allowlist_behave_deterministically(
+    fn relative_slash_path_normalizes_inside_and_outside_paths(
         seg in "[a-z]{1,8}",
     ) {
         let root = Path::new("/repo");
@@ -153,10 +153,6 @@ proptest! {
 
         let outside = Path::new("/elsewhere").join(format!("{seg}.md"));
         prop_assert_eq!(relative_slash_path(root, &outside), format!("/elsewhere/{seg}.md"));
-
-        prop_assert!(is_historical_snapshot_allowlisted("docs/primitive-obsession-audit.md"));
-        let non_allowlisted = format!("docs/{seg}.md");
-        prop_assert!(!is_historical_snapshot_allowlisted(&non_allowlisted));
     }
 }
 
@@ -164,7 +160,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(4))]
 
     #[test]
-    fn check_doc_repo_path_references_enforces_existence_respects_fences_and_allowlist(
+    fn check_doc_repo_path_references_enforces_existence_and_respects_fences(
         target_name in "[a-z]{3,8}",
         missing_name in "[a-z]{3,8}",
         fence_char in prop_oneof![Just("```"), Just("~~~")],
@@ -177,15 +173,13 @@ proptest! {
         let empty_res = check_doc_repo_path_references(&dir.path);
         prop_assert!(empty_res.is_ok());
 
-        // Populate target file, non-md siblings, subdir under docs, allowlisted snapshot,
+        // Populate target file, non-md siblings, subdir under docs,
         // and markdown files under docs/, spec/, and skills/symbiote-sdlc/.
         let existing_rel = format!("crates/{target_name}.rs");
         let missing_rel = format!("crates/{missing_name}.rs");
         dir.write(&existing_rel, b"pub fn ok() {}\n").map_err(TestCaseError::fail)?;
         dir.write("docs/notes.txt", b"`crates/nonexistent.rs`\n").map_err(TestCaseError::fail)?;
         dir.write("docs/subdir/ignored.md", b"`crates/nonexistent.rs`\n")
-            .map_err(TestCaseError::fail)?;
-        dir.write("docs/primitive-obsession-audit.md", format!("`{missing_rel}`\n").as_bytes())
             .map_err(TestCaseError::fail)?;
         dir.write(
             "spec/guide.md",

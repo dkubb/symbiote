@@ -69,7 +69,48 @@ cargo run -p symbiote --bin sym -- reconcile \
   --state-dir .symbiote-state \
   --all \
   --evidence "Verified external worker process exited cleanly"
+
+# Watch a local Git ref and run budgeted verification passes in detached worktrees
+cargo run -p symbiote --bin sym -- watch \
+  --ref main \
+  --once \
+  --json
+
+# Run a read-only babl-f cross-review against a pinned Git revision range
+cargo run -p symbiote --bin sym -- review \
+  --pack path/to/babl-f.pack.yaml \
+  --rev main~1..main \
+  --stratum L2 \
+  --json
+
+# Inspect causal signal clusters and preference alignment from an existing signal log
+cargo run -p symbiote --bin sym -- babl-f report \
+  --preferences spec/PREFERENCES.md \
+  --json
+
+# Rank promotion and compaction proposals (pass --record to append to the signal log)
+cargo run -p symbiote --bin sym -- babl-f propose \
+  --preferences spec/PREFERENCES.md \
+  --json
+
+# Record an explicit human ruling on a causal signal event
+cargo run -p symbiote --bin sym -- babl-f decide \
+  --target 1:1 \
+  --verdict accept \
+  --rationale "Adopt tighter boundary type" \
+  --json
+
+# Backtest a candidate detector against a 40-hex fix commit OID and its parent
+FIX_COMMIT_OID="$(git rev-parse HEAD)"
+cargo run -p symbiote --bin sym -- babl-f backtest \
+  --fix "$FIX_COMMIT_OID" \
+  --candidate "clippy::allow_attributes" \
+  --json
 ```
+
+See
+[skills/symbiote-sdlc/references/babl-f-pack-schema.md](skills/symbiote-sdlc/references/babl-f-pack-schema.md)
+for the `babl-f` review pack manifest schema used by `sym review --pack`.
 
 ## Verification
 
@@ -85,6 +126,8 @@ organized into tiered verification commands:
     - `cargo xtask verify` — enforce `#![forbid(unsafe_code)]`, no-Python,
         Tier 0 isolation, Verus zero-escape hygiene, port parity, Gherkin tag
         parity, plan/archive provenance, and documentation path checks.
+    - `cargo xtask preferences` — print the prose union of deterministic tool
+        rules and residual preferences (optionally filtered by `--stratum`).
 - **PR and milestone gates:**
     - `cargo xtask ci` — run `fmt-check`, `lint`, the isolated feature builds
         from `check`, `test`, `docs`, `doc-build`, `verify`, `commit-msg`, and
@@ -93,19 +136,27 @@ organized into tiered verification commands:
         Verus-enabled package listed in
         [docs/verification.md](docs/verification.md) with per-package
         verified-obligation minimum floors and core `ensures` snapshot checks.
-    - `cargo xtask coverage --floor` — run 4-axis LLVM-cov coverage (regions,
-        functions, lines, branches) against checked-in regression floors.
+    - `cargo xtask coverage --fixed` and `cargo xtask coverage --property` —
+        run 4-axis LLVM-cov coverage (regions, functions, lines, branches) at
+        strict 100.00% independently for fixed and property test suites.
+    - `cargo xtask commit-msg` — validate atomic commit subjects and `Task:`
+        trailers over a Git revision range.
     - `cargo xtask deny` — verify supply-chain licenses, advisories, and bans.
     - `cargo xtask rti` — run diff-scoped isolated coverage and mutation checks.
-- **Opt-in deep checks:** `cargo xtask dst-cov`, `cargo xtask rti-all`, and
-    `cargo xtask primitive-audit`.
+    - `cargo xtask merge-pr` — fail-closed verify PR CI, ancestry, and topology
+        before fast-forwarding the base branch.
+    - `cargo xtask try-reparent` — speculatively test reparenting a stacked
+        branch onto a grandparent base.
+- **Opt-in deep checks:** `cargo xtask dst`, `cargo xtask dst-canary`,
+    `cargo xtask dst-cov`, `cargo xtask dst-mutants`, `cargo xtask rti-all`,
+    and `cargo xtask primitive-audit`.
 
 ## Key Documentation
 
 - [docs/architecture.md](docs/architecture.md) — design principles, crate
     dependency DAG, and injectable port inventory.
 - [docs/verification.md](docs/verification.md) — Verus proof surface, TCB
-    boundaries, zero-escape policy, and clean-room rebuild drill findings.
+    boundaries, zero-escape policy, and repeatable clean-room rebuild recipe.
 - [spec/GLOSSARY.md](spec/GLOSSARY.md) — canonical domain vocabulary and
     forbidden synonyms.
 - [spec/PREFERENCES.md](spec/PREFERENCES.md) — ratified engineering preferences

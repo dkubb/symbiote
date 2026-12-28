@@ -210,7 +210,7 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         distinction: "Bridges #[path]-mounted unit and property tests toward external black-box [[test]] binaries so new tests cannot depend on private internals.",
         origin_task: "T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/blackbox_imports.rs::check_blackbox_unit_prop_imports) (active)",
-        revisit_when: "rust-test-isolator supports external [[test]] unit and property binaries for TargetKind::Library and T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS migrates the workspace off #[path]",
+        revisit_when: "T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS migrates the remaining legacy workspace packages off #[path] mounts to standalone external [[test]] binaries",
     },
     VerifyCheckDescriptor {
         name: "check_verus_feature_forwarding",
@@ -443,18 +443,11 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
         revisit_when: "T-Q-UNWIRED-ROUTING-AND-GEMINI decides whether to replace CurlHttpTransport with native HTTP or prune it so symbiote-adapter-llm drops its remaining ProcessRunner dependency on symbiote-adapter-cli",
     },
     AllowlistProvenanceDescriptor {
-        name: "DOC_REF_HISTORICAL_SNAPSHOT_ALLOWLIST",
-        source_file: "xtask/src/verify_checks/doc_refs.rs",
-        origin_task: "T-DOC-POST-WAVE5-SYNC-AND-REF-CHECK",
-        enforcement_owner: "xtask verify (check_doc_repo_path_references) (active)",
-        revisit_when: "docs/primitive-obsession-audit.md is retired or regenerated against current workspace paths",
-    },
-    AllowlistProvenanceDescriptor {
         name: "BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST",
         source_file: "xtask/src/verify_checks/blackbox_imports.rs",
         origin_task: "T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS",
         enforcement_owner: "xtask verify (check_blackbox_unit_prop_imports) (active)",
-        revisit_when: "rust-test-isolator supports external [[test]] unit and property binaries for TargetKind::Library and T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS migrates the workspace off #[path]",
+        revisit_when: "T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS migrates the remaining legacy workspace packages off #[path] mounts to standalone external [[test]] binaries",
     },
 ];
 

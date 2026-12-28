@@ -212,14 +212,8 @@ fn citation_after_closing_fence_is_still_checked() -> Result<(), String> {
 }
 
 #[test]
-fn historical_snapshot_allowlist_and_non_line_colons_behave_as_expected() -> Result<(), String> {
-    let dir = TempDir::new("allowlist-and-colons")?;
-    dir.write(
-        "docs/primitive-obsession-audit.md",
-        "# Historical Snapshot\n\nHistorical path: `crates/symbiote-adapter-cli/src/envelope.rs:18-44`.\n",
-    )?;
-    check_doc_repo_path_references(&dir.path)?;
-
+fn non_line_colon_citations_fail_with_diagnostics() -> Result<(), String> {
+    let dir = TempDir::new("non-line-colons")?;
     dir.write(
         "docs/colon.md",
         "Non-line colon suffix: `crates/demo:not_a_line` and empty colon: `crates/demo:`.\n",
