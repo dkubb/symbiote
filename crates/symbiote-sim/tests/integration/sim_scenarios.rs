@@ -60,6 +60,9 @@ mod real_children;
 #[path = "sim_scenarios/response_stream.rs"]
 mod response_stream;
 #[cfg(all(feature = "adapters", feature = "file-store", unix))]
+#[path = "sim_scenarios/review_diff.rs"]
+mod review_diff;
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
 #[path = "sim_scenarios/review_loop.rs"]
 mod review_loop;
 #[cfg(all(feature = "adapters", feature = "file-store", unix))]

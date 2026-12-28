@@ -511,3 +511,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And each signal is in the log in the order of the events, waits for the log, or counts as not saved
       And the end of a run tells once how many signals are not saved, and nothing if all are
       And the signals of other programs and a damaged log stay as they are
+
+  Rule: A review sees each changed file and each added line
+
+    @SIM-51 @DST
+    Scenario: The output of git is read for files with unusual names and lines
+      Given changed files whose names and lines have spaces, quotes, control characters and parts that look like a header
+      When sym review reads the list of names and the patch that git writes for them
+      Then each file is there once with its status and old name, and each added line belongs to its file
+      And the crates and requirement tags are those of the changed files and their added lines
+      And an output that is cut or changed is refused
