@@ -6377,3 +6377,68 @@ tasks:
   git_base_revision: 5a5c2f88af1ce10632e9b371dc4a7b32f30017dd
   git_head_revision: 36da5c1530ddc4ba1acc9adea2dd35c54116274f
   evidence: 'HEAD 36da5c1530ddc4ba1acc9adea2dd35c54116274f (3 atomic commits 96dd2319a..36da5c153, macOS arm64): (1) losslessly moved 168 completed tasks (preserving all evidence/git/depends_on fields) from plan.yaml to docs/plan-archive.yaml (240->72 tasks; 41->10 roots, 64->8 leaves; archive 32->200 tasks); (2) added check_plan_yaml_port_budget in xtask/src/verify_checks/plan_ports.rs (48-task soft warning naming count and docs/plan-archive.yaml remedy, 64-port hard limit) with fixed unit and seed-0 property tests (100.00% 4-axis coverage); (3) documented the 48/64 port budget and archive procedure in skills/symbiote-sdlc/references/recursive-ratchet.md. Gates: dag-chart validate PASS; cargo xtask fmt-check, lint, docs, doc-build, deny, verify, commit-msg (792 commits) PASS; cargo xtask test PASS (4832+5+10 workspace + 567 xtask, including plan_08 and app_11); cargo xtask verus PASS (all 16 packages, xtask 745>=745, 0 errors); cargo xtask coverage --fixed and --property PASS (100.00% 4-axis, 0 missed regions/functions/lines/branches across workspace 63311/8326/65693/6796 and xtask 21158/1731/19348/4860).'
+- id: T-ADD-DST-APP-SIGNAL-DRAIN-TRACK
+  title: Add a DST track for signals to run-plan
+  description: 'Maturity: publishable. The app tracks of the DST never send a signal, so what SIGINT and SIGTERM do to sym run-plan in a random plan is not tested. Add a seed-window track that sends the signal at a random progress line, with programs that never end by themselves and with kills during the cleanup. Rules: no program starts after the signal, each program is stopped when run-plan returns, the last line says that the run was interrupted unless the plan had ended, sym status reads the session, and sym reconcile settles the jobs in doubt after a kill. Bind it to a scenario in spec/features/app.feature. A resume after the signal is not part of it as long as T-BUG-RESUME-KEEPS-PAUSE-OF-SIGNAL and T-BUG-SIGNAL-ENDS-RUNNING-TASKS are open.'
+  status: completed
+  assignee: claude-code://primary/1
+  git_branch: dkubb/add/dst-app-signal
+  git_base_revision: ce86771939441d1f79e7fdf29f2fc04029d05c25
+  git_head_revision: 54a39eecbf6076b2c7272db75a44114d2674017f
+  evidence: 'The track app_signal_drain is the 61st in the seed window (@APP-48). 8000 seeds pass, so no new flaw showed. Four planted defects were each found within 400 seeds: only one of several jobs is stopped, the signal is looked at only on some ticks, a job starts during the cleanup, and the last line is left out. The rules on sym status and on sym reconcile after a kill had no planted defect. When both flaw tasks are fixed, the track should also resume the plan and check its result.'
+- id: T-ADD-DST-BABL-COMMANDS-TRACK
+  title: Add a DST track for babl-f on a file and in memory
+  description: 'Maturity: publishable. The functions execute_babl_f_report_with_store, execute_babl_f_propose_with_store and execute_babl_f_decide_with_store in crates/symbiote-babl-runner/src/babl_f.rs are for simulation, but DST does not run them, and nothing shows that they do the same as the commands on a file. DST also does not run the reader for preference rules in that file. Add a seed-window track that runs the same commands on a log in a file and on one in memory and compares answers, refusals and logs, with preference rules that it writes itself, torn last lines and damaged preferences. A refused command must change nothing. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
+  status: completed
+  assignee: claude-code://primary/1
+  git_branch: dkubb/add/dst-babl-commands-track
+  git_base_revision: e1cf866ccda90fb60d7e5ed831cedd54174c8b1e
+  git_head_revision: 2cf73eef717a23c2da6213298d3e4f06a4c66b10
+  evidence: 'The track babl_commands is the 59th in the seed window (@SIM-54). 48000 seeds pass, so no difference between the two versions was found. It finds all 33 planted defects, 32 within 60 seeds; a ruling that ignores earlier rulings first shows at seed 157. Not covered: titles and owners on two lines and blocks of tildes (T-BUG-BABL-F-MISREADS-WRAPPED-PREFERENCES), propose on an empty log without a commit, where only the version for a file has a commit to fall back to, and a write that fails or is cut by a full disk while the process lives on. Failed syncs are covered.'
+- id: T-ADD-DST-READ-ONLY-DIRECTORY
+  title: Add read-only directories to the DST track log_creation
+  description: 'Maturity: publishable. The DST track log_creation in crates/symbiote-sim/tests/integration/sim_scenarios/log_creation.rs opens the logs of a session while syncs fail or files are replaced, but never while a file cannot be made or removed, so repairs that fail themselves in crates/symbiote-runtime/src/file_store/locking.rs are hardly run. Add a directory that becomes read-only before the open, when the name of a new log is asked for, or at a sync. A failed open may leave a new empty log only if it reports RollbackFailed, files that were there keep their bytes, and the directory opens again later. Show planted defects and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
+  status: completed
+  assignee: claude-code://primary/1
+  git_branch: dkubb/add/dst-read-only-directory
+  git_base_revision: e8514284773570dfba7e298fd25ec0e8e609577a
+  git_head_revision: fcde6a6323af1632f83943ab9d934dc06b48a71e
+  evidence: 'The track log_creation (@SIM-31) now has four kinds of read-only directories. 8000 seeds pass, so no defect was found. 600 seeds find 2 of 5 planted defects that hide a failed repair. The other 3 are a link that works followed at once by a remove that fails; nothing outside of the store can act between them, and the unit tests of locking.rs cover them. Not covered: a process that runs as root, which can write to a read-only directory.'
+- id: T-ADD-DST-REVIEW-PACK-TRACK
+  title: Add a DST track for the manifest of a review pack
+  description: 'Maturity: publishable. DST reads only one fixed pack manifest, so parse_pack_manifest and the functions that it calls in crates/symbiote-babl-runner/src/review.rs are the largest group of regions in that file that DST does not run. Add a seed-window track that makes a manifest, writes it in many YAML forms (block and flow lists and mappings, quotes, comments, fields in any order, texts with the characters that matter to YAML), and reads it back. The oracle must compare each field, and a manifest with one wrong thing must be refused with the kind of error and the field of that thing. Cover each limit from both sides. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
+  status: completed
+  assignee: claude-code://primary/1
+  git_branch: dkubb/add/dst-review-pack-track
+  git_base_revision: 8ce9989f1cfb9c52c6fd2ad546d1a0ac89e6565f
+  git_head_revision: bfcd3ed12ea279b503527761517b714bba99e3b2
+  evidence: 'The track review_pack is the 57th in the seed window (@SIM-52). 200000 seeds pass, so no flaw was found in the manifest reader. It finds 24 of 25 planted defects within 90 seeds, among them limits that are one too high or too low, a path out of the pack, a schema number that wraps, a repeated identifier, an optional field that is lost, and an error with the wrong field. The other one changes nothing, because a second check refuses the same paths. Not covered: unknown keys below the top level, which the reader ignores, anchors and aliases, reading the rubric files, and the reader for local preferences, which has open tasks (T-BUG-REVIEW-READS-DO-NOT-USE-AS-USE and the two that depend on it).'
+- id: T-ADD-DST-SIGNAL-POWER-TRACK
+  title: Add a DST track for the signal log when the power is lost
+  description: 'Maturity: publishable. DST runs the session store on a disk that loses its power (PowerRecorder in crates/symbiote-sim/src/power_loss.rs), but not the signal log of crates/symbiote-babl-runner. Add a seed-window track that runs sym watch, reviews, proposals and rulings on one log on such a disk over several losses of power. After each loss, all that the ended commands had written must be there, the whole lines must be the first lines of the log, and the next commands must read the log and add to it. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
+  status: completed
+  assignee: claude-code://primary/1
+  git_branch: dkubb/add/dst-signal-power-track
+  git_base_revision: 1f1cd2c5595d7b1edef977fb575814c6a383c1db
+  git_head_revision: 9f5ba8f52bd15622db0da5ce22a0a102fd940829
+  evidence: 'The track signal_power is the 60th in the seed window (@SIM-55). 10000 seeds pass, and it finds all 8 planted defects within the 40 seeds of its ordinary test. Not covered, because T-BUG-WATCH-DOES-NOT-SYNC-DIRECTORIES is open: a new log on a disk that keeps only the names that POSIX asks for, and whether artifacts are still there. The fix of that task should take out both exceptions in signal_power.rs. Also not covered: a sync that fails while the power is lost, and two commands at the same time.'
+- id: T-ADD-DST-SWEEP-OUTPUT-TRACK
+  title: Add a DST track for the output of a failed sweep
+  description: 'Maturity: publishable. sym watch reads failing seeds from the output of cargo xtask dst, and DST gives that reader only lines in one fixed form. Add a seed-window track that makes the failure lines with run_seed_window_track_with_env, puts them into an output as cargo nextest makes it (any order, both streams, indent, other lines, repeats), and reads them with the functions of crates/symbiote-babl-runner/src/watch.rs. The oracle must come from the plan of failing seeds: each failure is read once or is counted as left out, a cut or wrong line is not read, the seed position moves only for a finished window, and each signal has its seed, command and artifact. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
+  status: completed
+  assignee: claude-code://primary/1
+  git_branch: dkubb/add/dst-sweep-output-track
+  git_base_revision: 1becf6de27b513893a4293a4045c24f4a29cd5d0
+  git_head_revision: 7a9862037fb9e235288997597f93df6ca78b16ea
+  evidence: 'The track sweep_output is the 58th in the seed window (@SIM-53). 200000 seeds pass. It finds 30 of 31 planted defects, among them seeds cut to 32 bits, a failure that is counted twice, a stream that is not read, tracks that are not named when failures are left out, and a seed position that moves without the line for this window. The other one changes nothing, because its fallback gives the same crate name. Not covered: a failure without any text, which no track prints, and the rule that a summary is printable ASCII. That rule is broken today (T-BUG-WATCH-STOPS-AT-NON-ASCII-OUTPUT); its fix should add SignalSummary::try_new to check_signals of this track.'
+- id: T-SDLC-ARCHIVE-COMPLETED-PLAN-TASKS-W2
+  title: Archive completed plan.yaml tasks into docs/plan-archive.yaml (wave 2)
+  description: 'Maturity: publishable. Compact plan.yaml by archiving completed tasks with no pending or active transitive dependents into docs/plan-archive.yaml following skills/symbiote-sdlc/references/recursive-ratchet.md (Archiving completed leaves into docs/plan-archive.yaml). Live plan.yaml currently has 62 first tasks (roots) and 59 end tasks (leaves), approaching the 64-port PlanFork/PlanJoin hard ceiling and triggering both 48-task soft warnings in cargo xtask verify. Move eligible completed tasks losslessly (preserving all evidence, evidence_waived, decision, depends_on, and git_* fields) while preserving T-RUN-PLAN-CLI and its transitive dependencies for app_11 and plan_chaos, keeping plan.yaml at or below 25 roots and 25 leaves with zero port-budget warnings. Verify with dag-chart validate, cargo xtask verify, cargo xtask commit-msg, cargo xtask test, and skill git-review.'
+  status: completed
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-SDLC-BUG-SHIFT-LEFT-LADDER
+  git_branch: dkubb/move/archive-completed-plan-tasks-w2
+  git_base_revision: 956dd0e48e68b27f03d5629652d4c5c4a32a6260
+  git_head_revision: 192ce70ee2675d1a6b4289d4026fb668e6d3e62c
+  evidence: Losslessly moved 66 completed tasks with verified HEAD-ancestor git_head_revision and non-empty evidence from plan.yaml to docs/plan-archive.yaml (192ce70ee2675d1a6b4289d4026fb668e6d3e62c, +626/-626 lines verbatim), reducing plan.yaml roots from 64/64 to 14/64 and leaves from 61/64 to 10/64 (zero soft-limit warnings) while preserving all pending tasks, their transitive dependency closures, and T-RUN-PLAN-CLI and its dependencies for live-plan tests. Verified dag-chart validate, cargo xtask verify (zero warnings), cargo xtask commit-msg, cargo xtask test (plan_08, app_11, plan_chaos PASS), and skill git-review check-messages/check-dates PASS.
