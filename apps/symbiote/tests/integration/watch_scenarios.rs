@@ -1171,6 +1171,37 @@ fn a_failed_sweep_records_the_failing_seed() {
     assert!(recorded, "the signal log has no witness for failing seed 3");
 }
 
+/// A failed sweep that finished its window, with `error` as the text of the failure.
+fn finished_sweep_with_error(error: &str) -> ProcessOutput {
+    let stdout = "dst: all 32 seed-window tracks finished start_seed=0 seeds=10 trials=8 \
+                  (failed: power_loss)\n";
+    let stderr = format!(
+        "DST-FAILURE track=power_loss seed=3 trials=8 repeats=true replay=\"cargo xtask dst\" \
+         error={error}\n"
+    );
+    ProcessOutput::new(ProcessExit::Exited(ExitCode::new(1)), stdout, &stderr)
+}
+
+/// Known flaw: `T-BUG-WATCH-STOPS-AT-NON-ASCII-OUTPUT`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "an accented letter in a failure stopped the watch")]
+fn a_failure_with_an_accented_letter_does_not_stop_the_watch() {
+    let plain = sweep_twice("plain-error", finished_sweep_with_error("lost the text cafe"));
+    assert_eq!(
+        plain.as_ref().map(TwoCycles::start_seeds),
+        Some(vec!["0", "10"]),
+        "the watch does not run with an ASCII error"
+    );
+
+    let accented = sweep_twice("accented-error", finished_sweep_with_error("lost the text café"));
+
+    assert_eq!(
+        accented.as_ref().map(TwoCycles::start_seeds),
+        Some(vec!["0", "10"]),
+        "an accented letter in a failure stopped the watch"
+    );
+}
+
 fn assert_dst_seed_witness(
     rec: &symbiote::SignalLogRecord,
     expected_seed: u64,
