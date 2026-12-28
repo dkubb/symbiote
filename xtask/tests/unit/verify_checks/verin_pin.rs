@@ -256,7 +256,6 @@ fn verin_pin_parity_enforces_root_xtask_members_and_docs() -> Result<(), String>
         "[package]\nname = \"symbiote\"\n[dependencies]\nverin = { workspace = true }\n",
     )?;
     dir.write("docs/verification.md", &docs_ok)?;
-    dir.write("docs/verin-feature-requests.md", &docs_ok)?;
     dir.write("Cargo.lock", &sample_verin_lockfile(REV))?;
     dir.write("xtask/Cargo.lock", &sample_verin_lockfile(REV))?;
     assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
@@ -390,10 +389,6 @@ fn verin_pin_parity_enforces_root_xtask_members_and_docs() -> Result<(), String>
         "docs/verification.md",
         "# Verification\n\n- `https://github.com/dkubb/verin.git` rev `125026e`\n",
     )?;
-    dir.write(
-        "docs/verin-feature-requests.md",
-        "# Requests\n\n- `https://github.com/dkubb/verin.git` rev `125026e`\n",
-    )?;
     dir.write("Cargo.lock", &sample_verin_lockfile("125026e"))?;
     dir.write("xtask/Cargo.lock", &sample_verin_lockfile("125026e"))?;
     let short_err = super::check_verin_pin_parity(&dir.path)
@@ -427,10 +422,6 @@ fn verin_pin_parity_rejects_cargo_patch_and_replace_overrides() -> Result<(), St
     dir.write(
         "docs/verification.md",
         &format!("# Verification\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n"),
-    )?;
-    dir.write(
-        "docs/verin-feature-requests.md",
-        &format!("# Requests\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n"),
     )?;
     dir.write("Cargo.lock", &sample_verin_lockfile(REV))?;
     dir.write("xtask/Cargo.lock", &sample_verin_lockfile(REV))?;
@@ -520,10 +511,6 @@ fn verin_pin_parity_verifies_root_and_xtask_lockfiles() -> Result<(), String> {
         "docs/verification.md",
         &format!("# Verification\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n"),
     )?;
-    dir.write(
-        "docs/verin-feature-requests.md",
-        &format!("# Requests\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n"),
-    )?;
     dir.write("Cargo.lock", &lock_ok)?;
     dir.write("xtask/Cargo.lock", &lock_ok)?;
     assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
@@ -584,7 +571,7 @@ fn verin_pin_parity_verifies_root_and_xtask_lockfiles() -> Result<(), String> {
 }
 
 #[test]
-fn verin_pin_parity_validates_both_docs_independently() -> Result<(), String> {
+fn verin_pin_parity_validates_verification_doc() -> Result<(), String> {
     const REV: &str = "125026ed390ff25d6d20344377719a699ed61cb8";
     const OTHER_REV: &str = "125026ed390ff25d6d20344377719a699ed61cb9";
     let root_ok = format!(
@@ -594,6 +581,7 @@ fn verin_pin_parity_validates_both_docs_independently() -> Result<(), String> {
         "[package]\nname = \"xtask\"\n[dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"
     );
     let doc_ok = format!("# Pin\n\n- `https://github.com/dkubb/verin.git` rev `{REV}`\n");
+    let doc_rel = "docs/verification.md";
 
     let dir = TempDir::new("verin-pin-docs-independent")?;
     dir.write("Cargo.toml", &root_ok)?;
@@ -604,58 +592,53 @@ fn verin_pin_parity_validates_both_docs_independently() -> Result<(), String> {
     )?;
     dir.write("Cargo.lock", &sample_verin_lockfile(REV))?;
     dir.write("xtask/Cargo.lock", &sample_verin_lockfile(REV))?;
-    dir.write("docs/verification.md", &doc_ok)?;
-    dir.write("docs/verin-feature-requests.md", &doc_ok)?;
+    dir.write(doc_rel, &doc_ok)?;
     assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
 
-    for doc_rel in ["docs/verification.md", "docs/verin-feature-requests.md"] {
-        for (label, bad_doc, expected_err) in [
-            (
-                "stale 40-char rev",
-                format!("# Pin\n\n- `https://github.com/dkubb/verin.git` rev `{OTHER_REV}`\n"),
-                "exact pinned `verin` rev",
-            ),
-            (
-                "missing rev",
-                "# Pin\n\n- `https://github.com/dkubb/verin.git`\n".to_owned(),
-                "exact pinned `verin` rev",
-            ),
-            (
-                "missing git url",
-                format!("# Pin\n\n- rev `{REV}`\n"),
-                "must reference `https://github.com/dkubb/verin.git`",
-            ),
-            (
-                "legacy .tools/verin-pin marker",
-                format!(
-                    "# Pin\n\n- `.tools/verin-pin` `https://github.com/dkubb/verin.git` `{REV}`\n"
-                ),
-                "legacy `.tools/verin-pin`",
-            ),
-        ] {
-            dir.write(doc_rel, &bad_doc)?;
-            let err = super::check_verin_pin_parity(&dir.path)
-                .err()
-                .ok_or_else(|| format!("expected `{doc_rel}` failure for `{label}`"))?;
-            assert!(
-                err.contains(doc_rel) && err.contains(expected_err),
-                "`{doc_rel}` case `{label}` expected `{doc_rel}` and `{expected_err}`, got: {err}"
-            );
-        }
-
-        fs::remove_file(dir.path.join(doc_rel))
-            .map_err(|err| format!("failed to remove `{doc_rel}`: {err}"))?;
-        let missing_err = super::check_verin_pin_parity(&dir.path)
+    for (label, bad_doc, expected_err) in [
+        (
+            "stale 40-char rev",
+            format!("# Pin\n\n- `https://github.com/dkubb/verin.git` rev `{OTHER_REV}`\n"),
+            "exact pinned `verin` rev",
+        ),
+        (
+            "missing rev",
+            "# Pin\n\n- `https://github.com/dkubb/verin.git`\n".to_owned(),
+            "exact pinned `verin` rev",
+        ),
+        (
+            "missing git url",
+            format!("# Pin\n\n- rev `{REV}`\n"),
+            "must reference `https://github.com/dkubb/verin.git`",
+        ),
+        (
+            "legacy .tools/verin-pin marker",
+            format!("# Pin\n\n- `.tools/verin-pin` `https://github.com/dkubb/verin.git` `{REV}`\n"),
+            "legacy `.tools/verin-pin`",
+        ),
+    ] {
+        dir.write(doc_rel, &bad_doc)?;
+        let err = super::check_verin_pin_parity(&dir.path)
             .err()
-            .ok_or_else(|| format!("expected missing `{doc_rel}` to fail"))?;
+            .ok_or_else(|| format!("expected `{doc_rel}` failure for `{label}`"))?;
         assert!(
-            missing_err.contains(doc_rel),
-            "missing `{doc_rel}` error should name file, got: {missing_err}"
+            err.contains(doc_rel) && err.contains(expected_err),
+            "`{doc_rel}` case `{label}` expected `{doc_rel}` and `{expected_err}`, got: {err}"
         );
-
-        dir.write(doc_rel, &doc_ok)?;
-        assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
     }
+
+    fs::remove_file(dir.path.join(doc_rel))
+        .map_err(|err| format!("failed to remove `{doc_rel}`: {err}"))?;
+    let missing_err = super::check_verin_pin_parity(&dir.path)
+        .err()
+        .ok_or_else(|| format!("expected missing `{doc_rel}` to fail"))?;
+    assert!(
+        missing_err.contains(doc_rel),
+        "missing `{doc_rel}` error should name file, got: {missing_err}"
+    );
+
+    dir.write(doc_rel, &doc_ok)?;
+    assert_eq!(super::check_verin_pin_parity(&dir.path), Ok(()));
 
     Ok(())
 }
@@ -759,10 +742,10 @@ fn verin_pin_and_forwarding_cover_all_manifest_target_override_and_lockfile_edge
     pin.write("Cargo.lock", &lock_with_non_table)?;
     pin.write("xtask/Cargo.lock", &sample_verin_lockfile(REV))?;
     pin.write("docs/verification.md", &doc_ok)?;
-    pin.write(
-        "docs/verin-feature-requests.md",
-        &format!("https://github.com/dkubb/verin.git\n{REV}"),
-    )?;
+    assert_eq!(check_verin_pin_parity(&pin.path), Ok(()));
+
+    // Exact 40-char SHA right at EOF (m.end() == bytes.len()) must also pass.
+    pin.write("docs/verification.md", &format!("https://github.com/dkubb/verin.git\n{REV}"))?;
     assert_eq!(check_verin_pin_parity(&pin.path), Ok(()));
 
     // Boundary-only SHA in docs (surrounded by alphanumeric chars) must fail.

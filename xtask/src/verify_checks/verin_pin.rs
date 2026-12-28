@@ -223,8 +223,8 @@ fn is_verin_git_url(url: &str) -> bool {
 }
 
 /// Enforce portable `verin` GitHub pin parity across root `Cargo.toml`,
-/// `xtask/Cargo.toml`, workspace crate manifests, both lockfiles,
-/// `docs/verification.md`, and `docs/verin-feature-requests.md`.
+/// `xtask/Cargo.toml`, workspace crate manifests, both lockfiles, and
+/// `docs/verification.md`.
 pub(crate) fn check_verin_pin_parity(repo_root: &Path) -> Result<(), String> {
     let root_path = repo_root.join("Cargo.toml");
     let root_raw = fs::read_to_string(&root_path)
@@ -263,12 +263,10 @@ pub(crate) fn check_verin_pin_parity(repo_root: &Path) -> Result<(), String> {
         check_lockfile_verin_pin(&lock_path, &lock_raw, &root_rev)?;
     }
 
-    for doc_rel in ["docs/verification.md", "docs/verin-feature-requests.md"] {
-        let docs_path = repo_root.join(doc_rel);
-        let docs_md = fs::read_to_string(&docs_path)
-            .map_err(|err| format!("failed to read `{}`: {err}", docs_path.display()))?;
-        check_verification_doc_verin_pin(&docs_path, &docs_md, &root_rev)?;
-    }
+    let docs_path = repo_root.join("docs/verification.md");
+    let docs_md = fs::read_to_string(&docs_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", docs_path.display()))?;
+    check_verification_doc_verin_pin(&docs_path, &docs_md, &root_rev)?;
 
     Ok(())
 }

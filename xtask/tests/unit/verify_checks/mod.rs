@@ -113,12 +113,6 @@ fn write_synthetic_docs_and_provenance(
         ),
     )?;
     dir.write(
-        "docs/verin-feature-requests.md",
-        &format!(
-            "# Verin Feature Requests\n\nTracked against `https://github.com/dkubb/verin.git` (`{rev}`).\n"
-        ),
-    )?;
-    dir.write(
         "xtask/Cargo.toml",
         &format!(
             "[package]\nname = \"xtask\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\nverus = [\"verin/verus\"]\n\n[dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{rev}\", default-features = false }}\n\n[package.metadata.verus]\nverify = true\n"
