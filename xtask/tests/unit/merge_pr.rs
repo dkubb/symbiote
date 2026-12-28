@@ -1371,3 +1371,6 @@ fn run_with_runner_propagates_topology_ancestor_and_ls_remote_errors() {
         assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut runner).is_err());
     }
 }
+
+#[path = "merge_pr/moved_pr_head.rs"]
+mod moved_pr_head;
