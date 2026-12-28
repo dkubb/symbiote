@@ -856,3 +856,42 @@ fn the_next_try_sees_the_output_of_a_gate_with_a_long_command() {
         .is_ok_and(|prompt| prompt.contains("exit=code_101") && prompt.contains("Diff in some"));
     assert!(seen, "the command left no room for the output of the gate");
 }
+
+/// Refuse the only try with a gate that prints `reason`, and return all that the user sees.
+fn shown_after_last_refusal(reason: &str) -> Result<String, Box<dyn Error>> {
+    let root = OwnedTempDir::new("refused")?;
+    let plan = root.path().join("plan.yaml");
+    fs::write(&plan, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")?;
+    let plan = plan.to_str().ok_or("utf8")?;
+    let args = ["run-plan", plan, "--gate-cmd", "cargo test", "--max-task-tries", "1"];
+    let refused = ProcessExit::Exited(ExitCode::const_new::<101>());
+    let (mut prompts, mut gates, mut shown) = (Vec::new(), Vec::new(), String::new());
+    let spawner = ScriptedGateAndProvider {
+        work_outcomes: VecDeque::from([(1, "first".to_owned())]),
+        gate_results: VecDeque::from([Ok(ProcessOutput::new(
+            refused,
+            reason.to_owned(),
+            String::new(),
+        ))]),
+        work_prompts: &mut prompts,
+        gate_invocations: &mut gates,
+    };
+    let ended =
+        execute_plan_with_spawner(&parse_run_plan(&args)?, spawner, |_| {}, |line| shown += line);
+    let Err(AppError::SessionHalted(kind)) = ended else {
+        return Err("the refused plan did not halt".into());
+    };
+    shown += &AppError::SessionHalted(kind).to_string();
+    Ok(shown)
+}
+
+/// Known flaw: `T-BUG-GATE-REFUSAL-IS-NOT-SHOWN`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the user does not see why the gate refused the last try")]
+fn the_user_sees_why_a_gate_refused_the_last_try() {
+    let reason = "test empty_input ... FAILED";
+    let shown = shown_after_last_refusal(reason);
+    assert!(shown.is_ok(), "setup: {shown:?}");
+    let seen = shown.is_ok_and(|text| text.contains(reason));
+    assert!(seen, "the user does not see why the gate refused the last try");
+}
