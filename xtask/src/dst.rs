@@ -100,6 +100,7 @@ pub(crate) const SEED_WINDOW_TRACKS: &[&str] = &[
     "response_stream",
     "review_diff",
     "review_loop",
+    "review_pack",
     "run_signals",
     "runner_contract",
     "setsid_containment",

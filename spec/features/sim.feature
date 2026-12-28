@@ -530,3 +530,12 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When each plan is written with each kind of quote, block, fold, escape, comment, marker and line end, and is read
       Then each form gives the same plan with the exact text of each field
       And a plan with one wrong key, field, value, dependency or character is refused for that thing
+
+  Rule: A review pack is read as it is written, or refused
+
+    @SIM-52 @DST
+    Scenario: The manifest of a pack is written in many forms, and with one thing that is wrong
+      Given review packs with rules, rubric files, detectors and reviewers whose texts have the characters that matter to YAML
+      When each manifest is written with block and flow lists, quotes, comments and fields in any order, and is read
+      Then each field is read as it was written, in order
+      And a manifest with one missing, wrong, repeated or extra thing, or with a path out of the pack, is refused for that thing
