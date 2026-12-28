@@ -20,8 +20,12 @@ tasks:
 - id: T-ADD-DST-RUN-SIGNALS-TRACK
   title: Add a DST track for the signals of sym run-plan
   description: 'Maturity: publishable. DST runs no line of crates/symbiote-babl-runner/src/telemetry.rs (262 regions), and two defects were found there by reading. Add a seed-window track that observes jobs which take too long, cost too much, fail in each way, are cancelled or tried again, while other programs open, use and close the same log, the log is damaged, or a sync fails, over several runs with one log. The oracle must have its own account of the signals that are saved, wait, or count as not saved. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
-  status: active
+  status: completed
   assignee: claude-code://primary/1
+  git_branch: dkubb/add/dst-telemetry-track
+  git_base_revision: 6de546b54b675950f3fd5421bbc0238d3e1d0933
+  git_head_revision: 0b32349cce9c50c6e1658d3dec34281428ceca04
+  evidence: 'The track run_signals is the 54th in the seed window (@SIM-49). 8000 seeds pass. It fails at seed 1 without the fix of T-BUG-RUN-PLAN-REPEATS-SLOW-JOB-SIGNAL. It finds 18 of 19 planted defects within 150 seeds, among them signals that are lost or change order when the log is free again, a log in use that is given up for good, a damaged log that is read for each signal, signals that are left out and not counted, a failed sync without a sign, and the time of the worker or of the run that is ignored. The other one takes away a check that is made twice. Not covered: sym run-plan around the emitter, more than 2048 slow jobs at a time, a full signal log, soft limits, and a kill during a run.'
 - id: T-ADD-DST-SHARED-LOG-TRACK
   title: Add a DST track for the commands that share the signal log
   description: 'Maturity: publishable. sym watch, sym review and sym babl-f share one signal log, but no DST track runs them together, and symbiote-babl-runner has the lowest DST coverage. Add a seed-window track that runs a random mix of them on one log, with rulings that are not allowed, commands that only read, and kills that cut the last lines of a command at any byte. The oracle must have its own account of the signals, claims and preference rules. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
