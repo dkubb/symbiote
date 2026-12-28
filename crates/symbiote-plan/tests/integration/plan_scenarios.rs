@@ -1421,3 +1421,34 @@ fn excludes_blocked_dependents_from_the_reported_cycle() {
         "cycle diagnostic names a task that only waits for the cycle: {message}"
     );
 }
+
+/// Known flaw: `T-BUG-PLAN-NAMES-WRONG-PORT-ERROR-FIRST`. Remove `should_panic` with the fix.
+///
+/// @PLAN-07 checks output ports in emission order in both compilation modes.
+#[test]
+#[should_panic(expected = "PlanFork must report overflow before R0")]
+fn reports_fork_overflow_before_task_overflow() {
+    let entry = |i: usize| {
+        [
+            "- id: R",
+            &i.to_string(),
+            "\n  title: Root\n  status: pending\n",
+            "- id: L",
+            &i.to_string(),
+            "\n  title: Leaf\n  status: pending\n  depends_on: [R0]\n",
+        ]
+        .concat()
+    };
+    let yaml = ["tasks:\n".to_owned(), (0..=MAX_OUTPUT_PLACES).map(entry).collect()].concat();
+    let Ok(graph) = TaskGraph::from_str(&yaml) else {
+        return;
+    };
+    let modes = [CompileMode::Direct, CompileMode::GateLoop(MaxTaskTries::const_new::<1>())];
+    let errors = modes.map(|mode| graph.compile_with_mode(PlanFilter::All, mode).err());
+    let fork = Some(CompileError::OutputPortLimitExceeded {
+        task_id: None,
+        count: MAX_OUTPUT_PLACES + 1,
+        max: MAX_OUTPUT_PLACES,
+    });
+    assert_eq!(errors, [fork.clone(), fork], "PlanFork must report overflow before R0");
+}
