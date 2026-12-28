@@ -8,6 +8,9 @@
 
 #[path = "app_scenarios/run_signals.rs"]
 mod run_signals;
+#[cfg(unix)]
+#[path = "app_scenarios/stop_signals.rs"]
+mod stop_signals;
 #[path = "../support/worker_wait.rs"]
 mod worker_wait;
 
