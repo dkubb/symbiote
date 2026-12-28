@@ -909,3 +909,33 @@ fn reports_panic_shortcuts_in_both_files() {
     assert!(reported("read.rs", "@APP-01"));
     assert!(reported("write.rs", "@APP-02"), "review lost the second file's panic shortcut");
 }
+
+/// Known flaw: `T-BUG-REVIEW-MISSES-UNWRAP-BY-PATH`. Remove `should_panic` with the fix.
+///
+/// Bound to `spec/features/review.feature` (`@REVIEW-07`).
+#[test]
+#[should_panic(expected = "review missed these panic shortcuts")]
+fn reports_panic_shortcuts_named_by_path() {
+    let reports = |line: &str| -> Result<bool, SimError> {
+        let desk = Desk::new(&mut SimRng::from_u64(1))?;
+        let options = desk.options(WorkStratum::L1, false)?;
+        let mut git = symbiote_adapter_cli::FakeProcessRunner::new();
+        git.push_stdout("a".repeat(40));
+        git.push_stdout("b".repeat(40));
+        git.push_stdout("A\0read.rs\0".to_owned());
+        git.push_stdout(format!(
+            "diff --git a/read.rs b/read.rs\n--- /dev/null\n+++ b/read.rs\n@@ -0,0 +1 @@\n+{line}\n"
+        ));
+        let review =
+            made(execute_review_with_runner_and_default_preferences(&options, &mut git, None))?;
+        Ok(review.signals.iter().any(|event| {
+            matches!(event.body(), SignalBody::Observation(seen)
+                if seen.summary.as_str().ends_with("added panic-prone shortcut in `read.rs`"))
+        }))
+    };
+    assert_eq!(reports("let a = x.unwrap();"), Ok(true));
+    assert_eq!(reports("let a = x.unwrap_or(1);"), Ok(false));
+    let forms: [&str; 2] = ["let a = Result::unwrap(x);", "let a = all.map(Option::unwrap);"];
+    let missed: Vec<_> = forms.iter().filter(|form| reports(form) != Ok(true)).collect();
+    assert!(missed.is_empty(), "review missed these panic shortcuts: {missed:?}");
+}
