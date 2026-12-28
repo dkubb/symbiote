@@ -323,6 +323,16 @@ tasks:
   depends_on:
   - T-BUG-DECIDE-WRITES-LINE-TOO-LONG-TO-READ
   - T-BUG-REUSED-PROCESS-ID-BLOCKS-WRITES
+- id: T-REORIENT-SANS-IO-DURABLE-SHELLS
+  title: Reorient babl-runner and app durability shells onto shared runtime protocol
+  description: 'Maturity: publishable. Cycle 1 Reorientation A (crates/symbiote-babl-runner/src/{types.rs,babl_f.rs,watch.rs,backtest.rs,review.rs} and apps/symbiote/src/{plan_runner/bindings.rs,plan_runner/platform.rs,provenance.rs,status.rs}). Reorient downstream durability shells onto T-SANS-IO-RUNTIME-DURABLE-PROTOCOL so all layers share one verified durability convention instead of maintaining separate locking, dir-sync, temp-publish, and readonly-file copies. Retire LockedBablSignalLog and review.rs::append_signals_jsonl in favor of SignalLogStore / FileSignalLogStore (unifying execute_babl_f_* and *_with_store), and deduplicate PlanDirAnchor, bindings.rs, open_readonly_regular_file, and provenance.jsonl onto the shared protocol only where semantics genuinely match. Preserve all existing behavioral and power-loss DST tracks as unchanged oracles. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask verus, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-SANS-IO-RUNTIME-DURABLE-PROTOCOL
+  - T-REMOVE-UNUSED-SIGNAL-LOG-WRITERS
+  - T-BUG-WATCH-DOES-NOT-SYNC-DIRECTORIES
+  - T-BUG-KILLED-BACKTEST-LEAVES-DIRECTORIES
 - id: T-SCHEDULER
   title: Implement symbiote-scheduler capacity, causal-depth ranking, and stuck diagnosis
   description: 'Maturity: publishable. Tier 1c crate crates/symbiote-scheduler (depends on symbiote-kernel ExecutionView) + spec/features/scheduler.feature. Model Capacity, Ranker trait, SchedulerPolicy, replay-independent admission_count, deterministic (rank, causal_depth, job_id) ranking, and four-state SessionDisposition (Selected, Blocked, Stuck(UnmatchedToken), Waiting) with Verus proofs. Must pass cargo xtask ci (including verus).'
