@@ -2256,4 +2256,47 @@ tasks:
             );
         }
     }
+
+    /// Each escape that `dag-chart` writes for a character that needs one is read back.
+    ///
+    /// The list is what `dag-chart` writes when a person gives it a description or evidence with
+    /// such a character, for example the coloured output of a program.
+    ///
+    /// Known flaw: `T-BUG-PLAN-PARSER-REFUSES-DAG-CHART-ESCAPES`. Remove `should_panic` with the
+    /// fix.
+    #[test]
+    #[should_panic(expected = "the parser refuses escapes that dag-chart writes")]
+    fn reads_each_escape_that_dag_chart_writes() {
+        let escapes = [
+            ("\\x01", '\u{1}'),
+            ("\\a", '\u{7}'),
+            ("\\b", '\u{8}'),
+            ("\\v", '\u{b}'),
+            ("\\f", '\u{c}'),
+            ("\\e", '\u{1b}'),
+            ("\\x7F", '\u{7f}'),
+            ("\\x80", '\u{80}'),
+            ("\\N", '\u{85}'),
+            ("\\L", '\u{2028}'),
+            ("\\P", '\u{2029}'),
+        ];
+        let read = |written: &str| {
+            let yaml = format!(
+                "tasks:\n- id: T-1\n  title: Gate\n  description: \"gate: {written}[32mok\"\n  status: pending\n"
+            );
+            let graph = TaskGraph::from_str(&yaml).ok()?;
+            let description = graph.tasks().first()?.description()?;
+            Some(description.as_str().to_string())
+        };
+        assert_eq!(read("\\n").as_deref(), Some("gate: \n[32mok"), "the setup is wrong");
+        let refused: Vec<&str> = escapes
+            .iter()
+            .filter(|(written, wanted)| read(written) != Some(format!("gate: {wanted}[32mok")))
+            .map(|(written, _)| *written)
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "the parser refuses escapes that dag-chart writes: {refused:?}"
+        );
+    }
 }
