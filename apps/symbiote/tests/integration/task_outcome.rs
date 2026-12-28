@@ -55,6 +55,13 @@ impl ProcessSpawner for ScriptedProvider<'_> {
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
         let prompt = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
         self.prompts.push(prompt.clone());
+        // Like Command::spawn, refuse an argument that cannot be passed to exec.
+        for arg in spec.args.as_slice() {
+            std::ffi::CString::new(arg.as_bytes()).map_err(|err| ProcessError::SpawnFailed {
+                program: "agy".to_owned(),
+                detail: err.to_string(),
+            })?;
+        }
         let outcome = if prompt.contains("plan task `T-A`") {
             self.outcomes.pop_front().ok_or(ProcessError::NoScriptedResponse)?
         } else {
@@ -77,12 +84,16 @@ struct Run {
 }
 
 fn run_plan(outcomes: &[u16]) -> Result<Run, Box<dyn Error>> {
+    run_yaml(PLAN, outcomes)
+}
+
+fn run_yaml(yaml: &str, outcomes: &[u16]) -> Result<Run, Box<dyn Error>> {
     let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let name = format!("symbiote-task-outcome-{}-{seq}", std::process::id());
     let root = OwnedTempDir(std::env::temp_dir().join(name));
     fs::create_dir(&root.0)?;
     let (plan, state) = (root.0.join("plan.yaml"), root.0.join("state"));
-    fs::write(&plan, PLAN)?;
+    fs::write(&plan, yaml)?;
     let (plan, state) = (plan.to_str().ok_or("UTF-8")?, state.to_str().ok_or("UTF-8")?);
     let command = parse_cli_args(["run-plan", plan, "--state-dir", state])?;
     let CliCommand::RunPlan(options) = command else {
@@ -220,4 +231,28 @@ fn expansion_steps_keep_any_outcome_for_guarded_branches() -> Result<(), Box<dyn
         vec![JobPhase::Succeeded, JobPhase::Succeeded]
     );
     Ok(())
+}
+
+/// Known flaw: `T-BUG-ZERO-BYTE-IN-TASK-TEXT-STOPS-AGY`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "dependent task has an unusable --print argument after T-A succeeded")]
+fn passes_an_escaped_nul_in_a_description_to_agy() {
+    let yaml = PLAN.replace(
+        "title: Bravo",
+        r#"title: Bravo
+  description: "Handle a\0b in the input""#,
+    );
+    let result = run_yaml(&yaml, &[1]);
+    assert!(result.is_ok(), "could not run the two-task fixture");
+    if let Ok(run) = result {
+        assert_eq!(run.asked.1.len(), 1);
+        let prompt = &run.asked.1[0];
+        assert!(prompt.contains("--print=") && prompt.contains("said-1"));
+        assert!(prompt.contains("Handle a") && prompt.contains("b in the input"));
+        assert_eq!(
+            run.phases,
+            [JobPhase::Succeeded, JobPhase::Succeeded],
+            "dependent task has an unusable --print argument after T-A succeeded"
+        );
+    }
 }
