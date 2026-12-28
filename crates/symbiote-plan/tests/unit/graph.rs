@@ -262,6 +262,7 @@ mod filtering {
     }
 }
 
+#[cfg(feature = "proptest")]
 mod arb_task_graph {
     use alloc::collections::BTreeSet;
     use proptest::strategy::{Strategy as _, ValueTree as _};

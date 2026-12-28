@@ -32,7 +32,7 @@ pub use crate::domain::{
     TaskWorktreePath, WORK_DONE_GUARD,
 };
 pub use crate::graph::{TaskGraph, TaskGraphError};
-#[cfg(any(test, feature = "proptest"))]
+#[cfg(feature = "proptest")]
 pub use crate::graph::{arb_plan_filter, arb_task_graph, arb_task_status};
 pub use crate::parser::{PlanParseError, parse_plan_yaml};
 pub use crate::proofs::{

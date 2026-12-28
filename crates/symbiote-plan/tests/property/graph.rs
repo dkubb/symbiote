@@ -60,6 +60,7 @@ proptest! {
         }
     }
 
+    #[cfg(feature = "proptest")]
     #[test]
     fn arb_task_graph_always_satisfies_filter_monotonicity_and_topological_order(
         graph in super::arb_task_graph(12),
@@ -215,14 +216,16 @@ proptest! {
             prop_assert!(is_too_many);
         }
 
-        // build_proptest_task_graph with truncated edge_mask exercises bit_idx >= edge_mask.len().
-        let built = super::build_proptest_task_graph(
-            &[TaskStatus::Pending, TaskStatus::Active, TaskStatus::Completed],
-            &[],
-            &[0, 15, 0],
-            true,
-        );
-        prop_assert!(built.is_some_and(|g| g.len() == 3));
+        #[cfg(feature = "proptest")]
+        {
+            let built = super::build_proptest_task_graph(
+                &[TaskStatus::Pending, TaskStatus::Active, TaskStatus::Completed],
+                &[],
+                &[0, 15, 0],
+                true,
+            );
+            prop_assert!(built.is_some_and(|g| g.len() == 3));
+        }
     }
 }
 

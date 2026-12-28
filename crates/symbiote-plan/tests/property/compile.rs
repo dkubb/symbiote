@@ -167,129 +167,255 @@ mod bound_task {
     }
 }
 
-mod gate_loop {
-    use proptest::prelude::*;
-    use symbiote_petri::ColoredToken;
+mod task_graph {
+    mod compile_with_gate_loop {
+        use alloc::format;
+        use alloc::vec::Vec;
+        use core::str::FromStr;
 
-    use crate::domain::{
-        GATE_FAIL_GUARD, GATE_PASS_GUARD, MaxTaskTries, PlanFilter, TaskTryNumber, WORK_DONE_GUARD,
-    };
-    use crate::graph::arb_task_graph;
+        use proptest::prelude::*;
+        use symbiote_petri::ColoredToken;
 
-    proptest! {
-        #[test]
-        fn any_small_acyclic_dag_compiles_as_bounded_gate_loop_and_reaches_exit(
-            graph in arb_task_graph(6),
-            max_tries_raw in 1u8..=4u8,
-            pass_on_raw in 1u8..=4u8,
-        ) {
-            if let Some(max_tries) = MaxTaskTries::try_from_u8(max_tries_raw) {
-                let compiled = graph.compile_with_gate_loop(PlanFilter::All, max_tries);
-                prop_assert!(compiled.is_ok());
-                if let Ok(compiled) = compiled {
-                    let k = max_tries.as_usize();
-                    let expected_transitions = 3 * graph.len() * k
-                        + usize::from(compiled.has_plan_fork())
-                        + usize::from(compiled.has_plan_join());
-                    prop_assert_eq!(compiled.workflow().net().transitions().len(), expected_transitions);
-                    prop_assert_eq!(compiled.bindings().len(), expected_transitions);
+        use crate::{
+            CAP_PLAN_FORK, CAP_PLAN_JOIN, GATE_FAIL_GUARD, GATE_PASS_GUARD, MaxTaskTries,
+            PlanFilter, PlanTask, TaskAssignee, TaskBranch, TaskDescription, TaskGraph, TaskId,
+            TaskStatus, TaskTitle, TaskTryNumber, TaskWorktreePath, WORK_DONE_GUARD,
+        };
 
-                    let pass_try = pass_on_raw.min(max_tries_raw);
-                    let wf = compiled.workflow();
-                    let mut marking = wf.initial_marking(ColoredToken::new(1u64, 1u64, WORK_DONE_GUARD));
-                    let mut next_ev = 2u64;
-
-                    if compiled.has_plan_fork()
-                        && let Some(fork) = compiled.binding(crate::domain::CAP_PLAN_FORK)
-                    {
-                        let out = wf.fire(
-                            &marking,
-                            fork.transition_id(),
-                            &[0],
-                            &ColoredToken::new(next_ev, next_ev, WORK_DONE_GUARD),
-                        );
-                        prop_assert!(out.is_ok());
-                        if let Ok(o) = out {
-                            marking = o.marking().clone();
-                        }
-                        next_ev += 1;
-                    }
-
-                    for task_id in compiled.task_order() {
-                        for try_num in 1u8..=pass_try {
-                            if let Some(tn) = TaskTryNumber::try_from_u8(try_num) {
-                                let w = compiled.work_binding_for_task(task_id, tn);
-                                let g = compiled.gate_binding_for_task(task_id, tn);
-                                prop_assert!(w.is_some() && g.is_some());
-                                if let (Some(w), Some(g)) = (w, g) {
-                                    let w_tr = wf.net().transition(w.transition_id());
-                                    let in_len = w_tr.map_or(1, |t| t.inputs().len());
-                                    let out = wf.fire(
-                                        &marking,
-                                        w.transition_id(),
-                                        &alloc::vec![0; in_len],
-                                        &ColoredToken::new(next_ev, next_ev, WORK_DONE_GUARD),
-                                    );
-                                    prop_assert!(out.is_ok());
-                                    if let Ok(o) = out {
-                                        marking = o.marking().clone();
+        fn rich_acyclic_dag(max_tasks: usize) -> impl Strategy<Value = Option<TaskGraph>> {
+            (1usize..=max_tasks).prop_flat_map(|n| {
+                let edge_slots = n.saturating_mul(n.saturating_sub(1)) / 2;
+                (
+                    prop::collection::vec(0usize..4, n),
+                    prop::collection::vec(any::<bool>(), edge_slots),
+                    prop::collection::vec(0u8..16, n),
+                    any::<bool>(),
+                )
+                    .prop_map(
+                        move |(status_idxs, edge_mask, meta_flags, reverse_input)| {
+                            let status_table = [
+                                TaskStatus::Pending,
+                                TaskStatus::Active,
+                                TaskStatus::Completed,
+                                TaskStatus::Error,
+                            ];
+                            let mut tasks = Vec::with_capacity(n);
+                            let mut edges = edge_mask.into_iter();
+                            for i in 0..n {
+                                let mut deps = Vec::new();
+                                for j in 0..i {
+                                    if edges.next() == Some(true) {
+                                        deps.push(TaskId::from_str(&format!("T-{j:02}")).ok()?);
                                     }
-                                    next_ev += 1;
-
-                                    let gate_tag = if try_num == pass_try {
-                                        GATE_PASS_GUARD
-                                    } else {
-                                        GATE_FAIL_GUARD
-                                    };
-                                    let out = wf.fire(
-                                        &marking,
-                                        g.transition_id(),
-                                        &[0],
-                                        &ColoredToken::new(next_ev, next_ev, gate_tag),
-                                    );
-                                    prop_assert!(out.is_ok());
-                                    if let Ok(o) = out {
-                                        marking = o.marking().clone();
-                                    }
-                                    next_ev += 1;
                                 }
+                                let tid = TaskId::from_str(&format!("T-{i:02}")).ok()?;
+                                let title = TaskTitle::from_str(&format!("Task {i}")).ok()?;
+                                let mut task =
+                                    PlanTask::new(tid, title, status_table[status_idxs[i]])
+                                        .with_depends_on(deps);
+                                let flag = meta_flags[i];
+                                if flag & 1 != 0 {
+                                    task = task.with_description(
+                                        TaskDescription::from_str(&format!("Desc {i}")).ok()?,
+                                    );
+                                }
+                                if flag & 2 != 0 {
+                                    task = task.with_git_branch(
+                                        TaskBranch::from_str(&format!("branch-{i}")).ok()?,
+                                    );
+                                }
+                                if flag & 4 != 0 {
+                                    task = task.with_git_worktree_path(
+                                        TaskWorktreePath::from_str(&format!("wt/{i}")).ok()?,
+                                    );
+                                }
+                                if flag & 8 != 0 {
+                                    task = task.with_assignee(
+                                        TaskAssignee::from_str(&format!("worker-{i}")).ok()?,
+                                    );
+                                }
+                                tasks.push(task);
                             }
-                        }
-                        if let Some(tn) = TaskTryNumber::try_from_u8(pass_try)
-                            && let Some(p) = compiled.gate_pass_binding_for_task(task_id, tn)
-                        {
-                            let out = wf.fire(
-                                &marking,
-                                p.transition_id(),
-                                &[0],
-                                &ColoredToken::new(next_ev, next_ev, GATE_PASS_GUARD),
-                            );
-                            prop_assert!(out.is_ok());
-                            if let Ok(o) = out {
-                                marking = o.marking().clone();
+                            if reverse_input {
+                                tasks.reverse();
                             }
-                            next_ev += 1;
-                        }
-                    }
+                            TaskGraph::try_new(tasks).ok()
+                        },
+                    )
+            })
+        }
 
-                    if compiled.has_plan_join()
-                        && let Some(join) = compiled.binding(crate::domain::CAP_PLAN_JOIN)
-                    {
-                        let in_len = join.depends_on().len();
-                        let out = wf.fire(
-                            &marking,
-                            join.transition_id(),
-                            &alloc::vec![0; in_len],
-                            &ColoredToken::new(next_ev, next_ev, GATE_PASS_GUARD),
-                        );
-                        prop_assert!(out.is_ok());
-                        if let Ok(o) = out {
-                            marking = o.marking().clone();
-                        }
-                    }
+        fn fire_step(
+            wf: &symbiote_petri::WorkflowNet<
+                symbiote_kernel::CapabilityId,
+                symbiote_petri::GuardTag,
+            >,
+            marking: &mut symbiote_petri::Marking<ColoredToken<u64, u64, symbiote_petri::GuardTag>>,
+            tr_id: symbiote_petri::TransitionId,
+            in_len: usize,
+            next_ev: &mut u64,
+            tag: symbiote_petri::GuardTag,
+        ) -> Result<(), TestCaseError> {
+            let out = wf.fire(
+                marking,
+                tr_id,
+                &alloc::vec![0; in_len],
+                &ColoredToken::new(*next_ev, *next_ev, tag),
+            );
+            prop_assert!(out.is_ok());
+            if let Ok(o) = out {
+                *marking = o.marking().clone();
+            }
+            *next_ev += 1;
+            Ok(())
+        }
 
-                    prop_assert_eq!(marking.count_at(wf.exit()), 1);
+        fn assert_slot_capabilities(
+            w: &crate::TaskBinding,
+            g: &crate::TaskBinding,
+            p: &crate::TaskBinding,
+            slot: usize,
+        ) -> Result<(), TestCaseError> {
+            let slot_u16 = u16::try_from(slot).ok();
+            prop_assert!(slot_u16.is_some());
+            if let Some(slot_u16) = slot_u16 {
+                prop_assert_eq!(
+                    w.capability_id().as_u16(),
+                    crate::FIRST_TASK_CAPABILITY_ID + slot_u16
+                );
+                prop_assert_eq!(
+                    g.capability_id().as_u16(),
+                    crate::FIRST_GATE_CAPABILITY_ID + slot_u16
+                );
+                prop_assert_eq!(
+                    p.capability_id().as_u16(),
+                    crate::FIRST_GATE_PASS_CAPABILITY_ID + slot_u16
+                );
+            }
+            Ok(())
+        }
+
+        fn check_gate_loop_dag(
+            graph: &TaskGraph,
+            max_tries_raw: u8,
+            pass_on_raw: u8,
+        ) -> Result<(), TestCaseError> {
+            let Some(max_tries) = MaxTaskTries::try_from_u8(max_tries_raw) else {
+                return Err(TestCaseError::fail("valid max_tries"));
+            };
+            let Ok(compiled) = graph.compile_with_gate_loop(PlanFilter::All, max_tries) else {
+                return Err(TestCaseError::fail("valid gate loop compile"));
+            };
+            let k = max_tries.as_usize();
+            let expected_transitions = 3 * graph.len() * k
+                + usize::from(compiled.has_plan_fork())
+                + usize::from(compiled.has_plan_join());
+            prop_assert_eq!(compiled.workflow().net().transitions().len(), expected_transitions);
+            prop_assert_eq!(compiled.bindings().len(), expected_transitions);
+
+            let pass_try = pass_on_raw.min(max_tries_raw);
+            let wf = compiled.workflow();
+            let mut marking = wf.initial_marking(ColoredToken::new(1u64, 1u64, WORK_DONE_GUARD));
+            let mut next_ev = 2u64;
+
+            if compiled.has_plan_fork()
+                && let Some(fork) = compiled.binding(CAP_PLAN_FORK)
+            {
+                fire_step(
+                    wf,
+                    &mut marking,
+                    fork.transition_id(),
+                    1,
+                    &mut next_ev,
+                    WORK_DONE_GUARD,
+                )?;
+            }
+
+            for (task_idx, task_id) in compiled.task_order().iter().enumerate() {
+                for try_idx in 0..k {
+                    let try_num = u8::try_from(try_idx + 1).ok();
+                    let Some(tn) = try_num.and_then(TaskTryNumber::try_from_u8) else {
+                        return Err(TestCaseError::fail("valid try_num"));
+                    };
+                    let (Some(w), Some(g), Some(p)) = (
+                        compiled.work_binding_for_task(task_id, tn),
+                        compiled.gate_binding_for_task(task_id, tn),
+                        compiled.gate_pass_binding_for_task(task_id, tn),
+                    ) else {
+                        return Err(TestCaseError::fail("missing task try bindings"));
+                    };
+                    assert_slot_capabilities(w, g, p, task_idx * k + try_idx)?;
+                    if try_num.is_some_and(|n| n <= pass_try) {
+                        let in_len =
+                            wf.net().transition(w.transition_id()).map_or(1, |t| t.inputs().len());
+                        fire_step(
+                            wf,
+                            &mut marking,
+                            w.transition_id(),
+                            in_len,
+                            &mut next_ev,
+                            WORK_DONE_GUARD,
+                        )?;
+                        let gate_tag = if try_num == Some(pass_try) {
+                            GATE_PASS_GUARD
+                        } else {
+                            GATE_FAIL_GUARD
+                        };
+                        fire_step(wf, &mut marking, g.transition_id(), 1, &mut next_ev, gate_tag)?;
+                    }
                 }
+                if let Some(tn) = TaskTryNumber::try_from_u8(pass_try)
+                    && let Some(p) = compiled.gate_pass_binding_for_task(task_id, tn)
+                {
+                    fire_step(
+                        wf,
+                        &mut marking,
+                        p.transition_id(),
+                        1,
+                        &mut next_ev,
+                        GATE_PASS_GUARD,
+                    )?;
+                }
+            }
+
+            if compiled.has_plan_join()
+                && let Some(join) = compiled.binding(CAP_PLAN_JOIN)
+            {
+                fire_step(
+                    wf,
+                    &mut marking,
+                    join.transition_id(),
+                    join.depends_on().len(),
+                    &mut next_ev,
+                    GATE_PASS_GUARD,
+                )?;
+            }
+
+            prop_assert_eq!(marking.count_at(wf.exit()), 1);
+            Ok(())
+        }
+
+        proptest! {
+            #[test]
+            fn any_small_acyclic_dag_compiles_as_bounded_gate_loop_and_reaches_exit(
+                graph in rich_acyclic_dag(6),
+                max_tries_raw in 1u8..=4u8,
+                pass_on_raw in 1u8..=4u8,
+            ) {
+                prop_assert!(graph.is_some(), "valid-by-construction DAG must succeed");
+                if let Some(graph) = graph {
+                    check_gate_loop_dag(&graph, max_tries_raw, pass_on_raw)?;
+                }
+            }
+
+            #[cfg(feature = "proptest")]
+            #[test]
+            fn arb_task_graph_compiles_as_bounded_gate_loop_and_reaches_exit(
+                graph in crate::arb_task_graph(6),
+                max_tries_raw in 1u8..=4u8,
+                pass_on_raw in 1u8..=4u8,
+            ) {
+                check_gate_loop_dag(&graph, max_tries_raw, pass_on_raw)?;
             }
         }
     }
