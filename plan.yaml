@@ -2,8 +2,12 @@ tasks:
 - id: T-ADD-DST-APP-SIGNAL-DRAIN-TRACK
   title: Add a DST track for signals to run-plan
   description: 'Maturity: publishable. The app tracks of the DST never send a signal, so what SIGINT and SIGTERM do to sym run-plan in a random plan is not tested. Add a seed-window track that sends the signal at a random progress line, with programs that never end by themselves and with kills during the cleanup. Rules: no program starts after the signal, each program is stopped when run-plan returns, the last line says that the run was interrupted unless the plan had ended, sym status reads the session, and sym reconcile settles the jobs in doubt after a kill. Bind it to a scenario in spec/features/app.feature. A resume after the signal is not part of it as long as T-BUG-RESUME-KEEPS-PAUSE-OF-SIGNAL and T-BUG-SIGNAL-ENDS-RUNNING-TASKS are open.'
-  status: active
+  status: completed
   assignee: claude-code://primary/1
+  git_branch: dkubb/add/dst-app-signal
+  git_base_revision: ce86771939441d1f79e7fdf29f2fc04029d05c25
+  git_head_revision: 54a39eecbf6076b2c7272db75a44114d2674017f
+  evidence: 'The track app_signal_drain is the 61st in the seed window (@APP-48). 8000 seeds pass, so no new flaw showed. Four planted defects were each found within 400 seeds: only one of several jobs is stopped, the signal is looked at only on some ticks, a job starts during the cleanup, and the last line is left out. The rules on sym status and on sym reconcile after a kill had no planted defect. When both flaw tasks are fixed, the track should also resume the plan and check its result.'
 - id: T-ADD-DST-BABL-COMMANDS-TRACK
   title: Add a DST track for babl-f on a file and in memory
   description: 'Maturity: publishable. The functions execute_babl_f_report_with_store, execute_babl_f_propose_with_store and execute_babl_f_decide_with_store in crates/symbiote-babl-runner/src/babl_f.rs are for simulation, but DST does not run them, and nothing shows that they do the same as the commands on a file. DST also does not run the reader for preference rules in that file. Add a seed-window track that runs the same commands on a log in a file and on one in memory and compares answers, refusals and logs, with preference rules that it writes itself, torn last lines and damaged preferences. A refused command must change nothing. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
