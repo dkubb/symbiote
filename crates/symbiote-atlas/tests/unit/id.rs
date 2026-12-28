@@ -3,7 +3,7 @@ use alloc::string::ToString;
 use core::num::NonZeroU16;
 use core::str::FromStr;
 
-use super::{ModelName, PatternId, PatternVersion};
+use symbiote_atlas::{ModelName, PatternId, PatternVersion};
 
 mod pattern_id {
     use super::*;

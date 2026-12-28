@@ -316,7 +316,3 @@ verin::verus! {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/job_rules.rs"]
-mod tests;

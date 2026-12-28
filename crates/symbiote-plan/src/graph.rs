@@ -5,11 +5,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-#[cfg(any(test, feature = "proptest"))]
+#[cfg(feature = "proptest")]
 use proptest::prelude::*;
 
 use crate::domain::{MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, PlanFilter, PlanTask, TaskId};
-#[cfg(any(test, feature = "proptest"))]
+#[cfg(feature = "proptest")]
 use crate::domain::{
     TaskAssignee, TaskBranch, TaskDescription, TaskStatus, TaskTitle, TaskWorktreePath,
 };
@@ -315,9 +315,8 @@ impl TaskGraph {
     #[must_use]
     pub fn compiled_budget(&self) -> Option<CompiledBudget> {
         let (n, edges, roots, leaves, max_in, max_out) = self.degree_counts();
-        PlanTopology::try_new(n, edges, roots, leaves, max_in, max_out)
-            .ok()
-            .and_then(compiled_net_budget)
+        let topology = PlanTopology::from_validated_dag(n, edges, roots, leaves, max_in, max_out);
+        compiled_net_budget(topology)
     }
 
     /// Return `(tasks, edges, roots, leaves, max_in_degree, max_out_degree)`.
@@ -448,7 +447,7 @@ impl<'de> serde::Deserialize<'de> for TaskGraph {
 }
 
 /// Reusable `proptest` strategy sampling every closed [`TaskStatus`] variant.
-#[cfg(any(test, feature = "proptest"))]
+#[cfg(feature = "proptest")]
 pub fn arb_task_status() -> impl Strategy<Value = TaskStatus> {
     prop_oneof![
         Just(TaskStatus::Pending),
@@ -459,18 +458,18 @@ pub fn arb_task_status() -> impl Strategy<Value = TaskStatus> {
 }
 
 /// Reusable `proptest` strategy sampling every closed [`PlanFilter`] variant.
-#[cfg(any(test, feature = "proptest"))]
+#[cfg(feature = "proptest")]
 pub fn arb_plan_filter() -> impl Strategy<Value = PlanFilter> {
     prop_oneof![Just(PlanFilter::All), Just(PlanFilter::Runnable), Just(PlanFilter::PendingOnly),]
 }
 
-#[cfg(any(test, feature = "proptest"))]
+#[cfg(feature = "proptest")]
 const TASK_METADATA_FLAG_COMBINATIONS: u8 = 16;
 
 /// Reusable `proptest` strategy constructing valid acyclic [`TaskGraph`] DAGs
 /// with `1..=max_tasks` tasks (clamped to `1..=32`), randomized forward-only
 /// dependencies, statuses, and optional metadata fields.
-#[cfg(any(test, feature = "proptest"))]
+#[cfg(feature = "proptest")]
 pub fn arb_task_graph(max_tasks: usize) -> impl Strategy<Value = TaskGraph> {
     let upper = max_tasks.clamp(1, 32);
     (1usize..=upper).prop_flat_map(|n| {
@@ -490,7 +489,7 @@ pub fn arb_task_graph(max_tasks: usize) -> impl Strategy<Value = TaskGraph> {
     })
 }
 
-#[cfg(any(test, feature = "proptest"))]
+#[cfg(feature = "proptest")]
 fn build_proptest_task_graph(
     statuses: &[TaskStatus],
     edge_mask: &[bool],
@@ -502,14 +501,13 @@ fn build_proptest_task_graph(
 
     let n = statuses.len();
     let mut tasks = Vec::with_capacity(n);
-    let mut bit_idx = 0usize;
+    let mut edges = edge_mask.iter().copied();
     for i in 0..n {
         let mut deps = Vec::new();
         for j in 0..i {
-            if bit_idx < edge_mask.len() && edge_mask[bit_idx] {
+            if edges.next() == Some(true) {
                 deps.extend(TaskId::from_str(&format!("T-{j:02}")));
             }
-            bit_idx += 1;
         }
         let pair = TaskId::from_str(&format!("T-{i:02}"))
             .ok()
@@ -545,11 +543,3 @@ fn build_proptest_task_graph(
     }
     TaskGraph::try_new(tasks).ok()
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/graph.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/graph.rs"]
-mod proptests;

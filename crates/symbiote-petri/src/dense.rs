@@ -111,11 +111,3 @@ impl DensePlaces {
         self.ids
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/dense.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/dense.rs"]
-mod proptests;

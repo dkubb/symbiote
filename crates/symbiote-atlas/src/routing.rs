@@ -6,7 +6,7 @@ use core::fmt;
 
 use symbiote_petri::{TransitionBody, WorkflowNet};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, int, nat, seq};
+use vstd::prelude::{Seq, int, nat, old, seq};
 
 use crate::action::{
     CapabilityClass, MAX_TOKEN_BUDGET, ModelName, NativeOperation, ProviderFamily, TokenBudget,
@@ -1083,31 +1083,83 @@ verin::verus! {
         }
         Some(summary)
     }
-}
+    /// Maximum number of atomic transitions projected before stopping early to
+    /// witness [`CostSummaryError::TransitionCountOverflow`] (`u16::MAX + 1`).
+    const MAX_PROJECTED_ATOMIC_NODES: usize = (u16::MAX as usize) + 1;
 
-/// Maximum number of atomic transitions projected before stopping early to
-/// witness [`CostSummaryError::TransitionCountOverflow`] (`u16::MAX + 1`).
-const MAX_PROJECTED_ATOMIC_NODES: usize = (u16::MAX as usize) + 1;
+    /// Verus-verified monotonic counter enforcing that bounded workflow
+    /// projection never records more than [`MAX_PROJECTED_ATOMIC_NODES`]
+    /// (`u16::MAX + 1`) atomic transitions across arbitrary composite nesting.
+    struct ProjectionBudget {
+        observed: usize,
+    }
+
+    impl ProjectionBudget {
+        #[verifier::type_invariant]
+        spec fn inv(self) -> bool {
+            self.observed <= MAX_PROJECTED_ATOMIC_NODES
+        }
+
+        closed spec fn spec_observed(self) -> usize {
+            self.observed
+        }
+
+        const fn new() -> (out: Self)
+            ensures
+                out.spec_observed() == 0,
+        {
+            Self { observed: 0 }
+        }
+
+        fn has_remaining(&self) -> (cont: bool)
+            ensures
+                cont <==> self.spec_observed() < MAX_PROJECTED_ATOMIC_NODES,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.observed < MAX_PROJECTED_ATOMIC_NODES
+        }
+
+        fn try_record_atomic(&mut self) -> (recorded: bool)
+            ensures
+                recorded <==> old(self).spec_observed() < MAX_PROJECTED_ATOMIC_NODES,
+                recorded ==> final(self).spec_observed() == old(self).spec_observed() + 1,
+                !recorded ==> final(self).spec_observed() == old(self).spec_observed()
+                    && final(self).spec_observed() == MAX_PROJECTED_ATOMIC_NODES,
+                final(self).spec_observed() <= MAX_PROJECTED_ATOMIC_NODES,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&*self);
+            }
+            if self.observed < MAX_PROJECTED_ATOMIC_NODES {
+                self.observed += 1;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
 
 fn project_action_nodes_bounded<G>(
     workflow: &WorkflowNet<WorkflowAction, G>,
-    observed_atomic: &mut usize,
+    budget: &mut ProjectionBudget,
 ) -> Vec<ActionTreeNode> {
     let mut nodes = Vec::new();
     for transition in workflow.net().transitions() {
-        if *observed_atomic >= MAX_PROJECTED_ATOMIC_NODES {
-            break;
-        }
         match transition.body() {
             TransitionBody::Atomic(action) => {
-                *observed_atomic += 1;
+                if !budget.try_record_atomic() {
+                    break;
+                }
                 nodes.push(ActionTreeNode::Atomic(ActionCostKind::from_action(action)));
             }
             TransitionBody::Composite(child) => {
-                nodes.push(ActionTreeNode::Composite(project_action_nodes_bounded(
-                    child,
-                    observed_atomic,
-                )));
+                if !budget.has_remaining() {
+                    break;
+                }
+                nodes.push(ActionTreeNode::Composite(project_action_nodes_bounded(child, budget)));
             }
         }
     }
@@ -1133,8 +1185,8 @@ impl RoutingPolicy {
         &self,
         workflow: &WorkflowNet<WorkflowAction, G>,
     ) -> Result<WorkflowCostSummary, CostSummaryError> {
-        let mut observed_atomic = 0usize;
-        let nodes = project_action_nodes_bounded(workflow, &mut observed_atomic);
+        let mut budget = ProjectionBudget::new();
+        let nodes = project_action_nodes_bounded(workflow, &mut budget);
         summarize_action_nodes(self, &nodes).ok_or(CostSummaryError::TransitionCountOverflow)
     }
 }
@@ -1632,11 +1684,3 @@ impl proptest::arbitrary::Arbitrary for ActionExecutionPlan {
         .boxed()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/routing.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/routing.rs"]
-mod proptests;

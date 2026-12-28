@@ -182,11 +182,3 @@ where
         Ok(marking)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/marking.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/marking.rs"]
-mod proptests;

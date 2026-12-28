@@ -108,11 +108,3 @@ impl<'a, Item> VerifiedContributions<'a, Item> {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/contributions.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/contributions.rs"]
-mod proptests;

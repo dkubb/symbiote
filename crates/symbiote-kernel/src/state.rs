@@ -17,15 +17,6 @@ use symbiote_petri::{GuardTag, WorkflowNet};
 
 pub use self::view::ExecutionView;
 
-#[cfg(test)]
-use self::context_join::{
-    BorrowedSliceJoin, dependency_origins, join_contributions, token_dependencies,
-    try_provenance_join_slices,
-};
-#[cfg(test)]
-use self::matching::find_matching_indices;
-#[cfg(test)]
-use self::model::SortedEventIds;
 use self::model::{
     JobState, PendingExpansion, ScopeState, SessionState, TokenLineage, TransitionEffect,
     ValidatedTransition,
@@ -474,11 +465,3 @@ impl ExecutionState {
         Ok(EffectiveInput::new(job_state.record.capability, context))
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/state.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/state.rs"]
-mod proptests;

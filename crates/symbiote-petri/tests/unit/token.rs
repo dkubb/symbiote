@@ -1,5 +1,4 @@
-use super::{ColoredToken, GuardedToken};
-use crate::id::GuardTag;
+use symbiote_petri::{ColoredToken, GuardTag, GuardedToken};
 
 #[test]
 fn colored_token_exposes_parts_and_matches_guard() {
@@ -20,7 +19,7 @@ fn colored_token_exposes_parts_and_matches_guard() {
 fn guarded_token_single_tag_contract_guarantees_sibling_guard_disjointness() {
     use alloc::vec;
 
-    use crate::{InputPort, Marking, PetriNet, PlaceId, Transition, TransitionId};
+    use symbiote_petri::{InputPort, Marking, PetriNet, PlaceId, Transition, TransitionId};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     struct SingleTagToken(u16);
@@ -66,8 +65,8 @@ mod colored_token {
             use alloc::string::String;
             use schemars::JsonSchema;
 
-            use crate::id::GuardTag;
-            use crate::token::ColoredToken;
+            use symbiote_petri::ColoredToken;
+            use symbiote_petri::GuardTag;
 
             struct PartA;
             impl JsonSchema for PartA {
@@ -211,8 +210,8 @@ mod colored_token {
             use alloc::string::String;
             use serde_json::Value;
 
-            use crate::id::GuardTag;
-            use crate::token::ColoredToken;
+            use symbiote_petri::ColoredToken;
+            use symbiote_petri::GuardTag;
 
             #[test]
             fn requires_all_three_fields_even_when_option_typed() {
@@ -235,8 +234,8 @@ mod colored_token {
             use alloc::string::String;
             use serde_json::Value;
 
-            use crate::id::GuardTag;
-            use crate::token::ColoredToken;
+            use symbiote_petri::ColoredToken;
+            use symbiote_petri::GuardTag;
 
             #[test]
             fn marks_origin_data_and_tag_required_and_closed_even_for_option_fields() {
@@ -267,8 +266,8 @@ mod colored_token {
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use crate::id::GuardTag;
-            use crate::token::ColoredToken;
+            use symbiote_petri::ColoredToken;
+            use symbiote_petri::GuardTag;
 
             #[test]
             fn round_trips_and_rejects_malformed_duplicate_or_missing_fields() {

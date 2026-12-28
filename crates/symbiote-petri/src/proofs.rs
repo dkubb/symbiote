@@ -466,6 +466,8 @@ verin::verus! {
     /// One pass over `existing`, so that a search for fresh IDs does not scan it again for
     /// each candidate.
     pub(crate) fn used_ids(existing: &[u16], max_id: u16) -> (used: Vec<bool>)
+        requires
+            forall|i: int| 0 <= i < existing@.len() ==> (#[trigger] existing@[i]) <= max_id,
         ensures
             used@.len() == max_id as int + 1,
             forall|id: int|
@@ -479,6 +481,7 @@ verin::verus! {
             invariant
                 idx <= existing@.len(),
                 used@.len() == max_id as int + 1,
+                forall|i: int| 0 <= i < existing@.len() ==> (#[trigger] existing@[i]) <= max_id,
                 forall|id: int|
                     0 <= id <= max_id ==> ((#[trigger] used@[id]) <==> (
                         exists|i: int| 0 <= i < idx && (#[trigger] existing@[i]) as int == id
@@ -486,9 +489,7 @@ verin::verus! {
             decreases existing@.len() - idx,
         {
             let id = existing[idx];
-            if id <= max_id {
-                used[usize::from(id)] = true;
-            }
+            used[usize::from(id)] = true;
             proof {
                 assert(existing@[idx as int] == id);
             }
@@ -628,6 +629,7 @@ verin::verus! {
     ) -> (out: Vec<u16>)
         requires
             max_id >= 1,
+            forall|i: int| 0 <= i < existing@.len() ==> (#[trigger] existing@[i]) <= max_id,
         ensures
             out@.len() == (if spec_fresh_count_in_range(existing@, 1, max_id as int) <= count as nat {
                 spec_fresh_count_in_range(existing@, 1, max_id as int)
@@ -720,6 +722,8 @@ verin::verus! {
         existing_raw: &[u16],
         count: usize,
     ) -> (out: Vec<PlaceId>)
+        requires
+            forall|i: int| 0 <= i < existing_raw@.len() ==> (#[trigger] existing_raw@[i]) <= 4096,
         ensures
             out@.len() <= count,
             out@.len() == (if spec_fresh_count_in_range(existing_raw@, 1, 4096) <= count as nat {
@@ -747,6 +751,8 @@ verin::verus! {
         existing_raw: &[u16],
         count: usize,
     ) -> (out: Vec<TransitionId>)
+        requires
+            forall|i: int| 0 <= i < existing_raw@.len() ==> (#[trigger] existing_raw@[i]) <= 4096,
         ensures
             out@.len() <= count,
             out@.len() == (if spec_fresh_count_in_range(existing_raw@, 1, 4096) <= count as nat {
@@ -1437,11 +1443,3 @@ verin::verus! {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/proofs.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/proofs.rs"]
-mod proptests;

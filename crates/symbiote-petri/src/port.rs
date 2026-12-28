@@ -191,11 +191,3 @@ where
         })
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/port.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/port.rs"]
-mod proptests;

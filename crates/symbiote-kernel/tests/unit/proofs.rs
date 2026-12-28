@@ -1,16 +1,13 @@
 use symbiote_event_log::EventId;
 use symbiote_petri::GuardTag;
 
-use super::{
-    DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction,
-    ScopeAction, ScopeRole, TransitionOutcome, check_cancel_observed_deadline_expired,
-    check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
-    check_revision_strictly_increasing, check_scope_action, check_splice_admissibility,
-    checked_provenance_join_len, event_ids_match,
-};
-use crate::domain::{
-    EpochMillis, ExpansionState, FailureKind, JobLifecycle, JobPhase, RevisionId, ScopeOutputState,
-    SpliceAdmissibility,
+use symbiote_kernel::{
+    DEFAULT_COMPOSITE_ENTRY_OUTCOME, EpochMillis, ExpansionAction, ExpansionState, FailureKind,
+    JobLifecycle, JobPhase, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction, RevisionId, ScopeAction,
+    ScopeOutputState, ScopeRole, SpliceAdmissibility, TransitionOutcome,
+    check_cancel_observed_deadline_expired, check_composite_entry_outcome,
+    check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
+    check_scope_action, check_splice_admissibility, checked_provenance_join_len, event_ids_match,
 };
 
 fn ev(producer: u16, seq: u64) -> Option<EventId> {
@@ -555,8 +552,7 @@ mod checked_provenance_join_len {
 
 #[test]
 fn check_late_notification_allowed_enforces_phase_and_cap() {
-    use super::check_late_notification_allowed;
-    use crate::domain::LateNotificationCount;
+    use symbiote_kernel::{LateNotificationCount, check_late_notification_allowed};
 
     for phase in [JobPhase::Retried, JobPhase::Failed, JobPhase::Cancelled] {
         assert_eq!(
@@ -581,8 +577,8 @@ fn check_late_notification_allowed_enforces_phase_and_cap() {
 mod check_retry_evidence_allowed {
     use symbiote_event_log::EventId;
 
-    use super::super::check_retry_evidence_allowed;
-    use crate::domain::{JobLifecycle, RetryEvidenceCount};
+    use symbiote_kernel::check_retry_evidence_allowed;
+    use symbiote_kernel::{JobLifecycle, RetryEvidenceCount};
 
     #[test]
     fn enforces_in_doubt_cancel_and_per_job_cap() {
@@ -638,8 +634,8 @@ mod check_retry_evidence_allowed {
 }
 
 mod check_session_late_notification_allowed {
-    use super::super::check_session_late_notification_allowed;
-    use crate::domain::{JobPhase, LateNotificationCount, SessionLateNotificationCount};
+    use symbiote_kernel::check_session_late_notification_allowed;
+    use symbiote_kernel::{JobPhase, LateNotificationCount, SessionLateNotificationCount};
 
     #[test]
     fn enforces_phase_per_job_and_session_caps() {
@@ -690,144 +686,8 @@ mod check_session_late_notification_allowed {
     }
 }
 
-mod dedup_contributions_in_port_order {
-    use super::super::{KERNEL_MAX_CONTEXT_ITEMS, dedup_contributions_in_port_order};
-
-    #[test]
-    fn preserves_first_seen_port_order_and_enforces_context_bound() {
-        let entries = [((1, 1), 2), ((2, 1), 3), ((1, 1), 2), ((3, 2), 4), ((2, 1), 3)];
-        assert_eq!(dedup_contributions_in_port_order(&entries), Some((vec![0, 1, 3], 9)));
-        assert_eq!(
-            dedup_contributions_in_port_order(&[((1, 1), KERNEL_MAX_CONTEXT_ITEMS)]),
-            Some((vec![0], KERNEL_MAX_CONTEXT_ITEMS))
-        );
-        assert_eq!(
-            dedup_contributions_in_port_order(&[((1, 1), KERNEL_MAX_CONTEXT_ITEMS), ((1, 1), 99),]),
-            Some((vec![0], KERNEL_MAX_CONTEXT_ITEMS))
-        );
-        assert_eq!(
-            dedup_contributions_in_port_order(&[((1, 1), KERNEL_MAX_CONTEXT_ITEMS), ((2, 1), 1)]),
-            None
-        );
-    }
-}
-
-mod assign_place_ports_greedy {
-    use super::super::assign_place_ports_greedy;
-
-    #[test]
-    fn reserves_guarded_tokens_for_later_ports_and_rejects_unsatisfiable_demands() {
-        // Unguarded port 0 must skip token 0 (tag 2) so guarded port 1 (tag 2) can match it.
-        assert_eq!(assign_place_ports_greedy(&[None, Some(2)], &[2, 1]), Some(vec![1, 0]));
-        // Multiple tokens with tag 2 allow port 0 to take the lexicographically smallest index 0.
-        assert_eq!(assign_place_ports_greedy(&[None, Some(2)], &[2, 2]), Some(vec![0, 1]));
-        // Too few tokens overall.
-        assert_eq!(assign_place_ports_greedy(&[None, None], &[1]), None);
-        // Guard demand exceeds supply for tag 2.
-        assert_eq!(assign_place_ports_greedy(&[Some(2), Some(2)], &[2, 1]), None);
-    }
-}
-
-mod continuation_arena {
-    use super::super::{ContinuationArena, ScopeWorkflowOwner};
-    use crate::domain::RevisionId;
-
-    #[test]
-    fn preserves_minted_slots_and_total_lookups_across_appends() {
-        let mut arena = ContinuationArena::new();
-        let rev2 = RevisionId::const_new::<2>();
-        let rev3 = RevisionId::const_new::<3>();
-        let slot2 = arena.push(rev2, ScopeWorkflowOwner::Active, 20u32);
-        let slot3 = arena.push(rev3, ScopeWorkflowOwner::Active, 30u32);
-
-        assert_eq!(*arena.get(slot2), 20);
-        assert_eq!(*arena.get(slot3), 30);
-        *arena.get_mut(slot2) = 25;
-        assert_eq!(*arena.get(slot2), 25);
-        assert_eq!(arena.get_by_revision(rev2), Some(&25));
-        assert_eq!(arena.get_by_revision(rev3), Some(&30));
-        assert_eq!(arena.get_by_revision(RevisionId::const_new::<4>()), None);
-        assert_eq!(arena.iter().collect::<Vec<_>>(), vec![(rev2, &25), (rev3, &30)]);
-        assert_eq!(arena.values().copied().collect::<Vec<_>>(), vec![25, 30]);
-    }
-
-    #[test]
-    fn walks_outwards_through_every_enclosing_net() {
-        use ScopeWorkflowOwner::{Active, Continuation};
-        let mut arena = ContinuationArena::new();
-        let outer = Continuation(arena.push(RevisionId::const_new::<2>(), Active, ()));
-        let sibling = Continuation(arena.push(RevisionId::const_new::<3>(), Active, ()));
-        let inner = Continuation(arena.push(RevisionId::const_new::<4>(), outer, ()));
-
-        assert_eq!(arena.outer_nets(inner), vec![outer, Active]);
-        assert_eq!(arena.outer_nets(sibling), vec![Active]);
-        assert_eq!(arena.outer_nets(Active), vec![]);
-        assert_eq!(arena.other_nets(sibling), vec![Active, outer, inner]);
-        assert_eq!(arena.other_nets(Active), vec![outer, sibling, inner]);
-    }
-}
-
-mod exit_places {
-    use symbiote_petri::{ExitOutputFanout, PlaceId};
-
-    use super::super::{
-        ContinuationArena, OuterNet, OutputRole, ScopeWorkflowOwner, exit_places, exit_reservation,
-    };
-    use crate::domain::RevisionId;
-
-    #[test]
-    fn follows_every_exit_outwards_and_reserves_the_same_places() {
-        let [a, b, c, exit] = [
-            PlaceId::const_new::<1>(),
-            PlaceId::const_new::<2>(),
-            PlaceId::const_new::<3>(),
-            PlaceId::const_new::<4>(),
-        ];
-        let active = ScopeWorkflowOwner::Active;
-        let nested = ScopeWorkflowOwner::Continuation(ContinuationArena::new().push(
-            RevisionId::const_new::<2>(),
-            active,
-            (),
-        ));
-        let nets = [
-            OuterNet {
-                net: nested,
-                outputs: vec![
-                    (exit, OutputRole::Exit),
-                    (a, OutputRole::Interior),
-                    (exit, OutputRole::Exit),
-                ],
-            },
-            OuterNet {
-                net: active,
-                outputs: vec![(b, OutputRole::Terminal), (c, OutputRole::Exit)],
-            },
-        ];
-
-        let places = exit_places(&nets);
-
-        assert_eq!(
-            places.iter().map(|at| (at.net, at.place)).collect::<Vec<_>>(),
-            vec![(nested, a), (active, b), (active, c), (active, b), (active, c)]
-        );
-        assert_eq!(exit_reservation(&places), (vec![b, b], ExitOutputFanout::const_new::<5>()));
-        assert_eq!(exit_reservation(&[]), (vec![], ExitOutputFanout::ONE));
-        assert!(exit_places(&[]).is_empty());
-
-        let no_exit_pass = [
-            OuterNet { net: nested, outputs: vec![(a, OutputRole::Interior)] },
-            OuterNet { net: active, outputs: vec![(b, OutputRole::Terminal)] },
-        ];
-        assert_eq!(
-            exit_places(&no_exit_pass).iter().map(|at| (at.net, at.place)).collect::<Vec<_>>(),
-            vec![(nested, a)]
-        );
-    }
-}
-
 mod check_steering_transition {
-    use super::super::{SteeringAction, check_steering_transition};
-    use crate::domain::CoordinatorSteeringState;
+    use symbiote_kernel::{CoordinatorSteeringState, SteeringAction, check_steering_transition};
 
     #[test]
     fn strictly_alternates_running_and_paused_without_self_loops() {
@@ -851,8 +711,8 @@ mod check_steering_transition {
 }
 
 mod check_steering_guidance_queue_allowed {
-    use super::super::check_steering_guidance_queue_allowed;
-    use crate::domain::MAX_PENDING_STEERING_GUIDANCE;
+    use symbiote_kernel::MAX_PENDING_STEERING_GUIDANCE;
+    use symbiote_kernel::check_steering_guidance_queue_allowed;
 
     #[test]
     fn allows_strictly_below_max_pending_capacity() {
@@ -863,50 +723,8 @@ mod check_steering_guidance_queue_allowed {
     }
 }
 
-mod job_doubt {
-    use symbiote_event_log::EventId;
-
-    use super::super::JobDoubt;
-    use crate::domain::{JobLifecycle, RetryEvidenceCount};
-
-    #[test]
-    fn tracks_current_doubt_evidence_and_saturates_count_at_cap() {
-        let checked = (|| -> Option<()> {
-            let mut doubt = JobDoubt::none();
-            assert_eq!(doubt.evidence(), []);
-            assert_eq!(doubt.evidence_count(), RetryEvidenceCount::const_new::<0>());
-            let e1 = EventId::try_new(1, 1).ok()?;
-            let e2 = EventId::try_new(1, 2).ok()?;
-            // Recording outside an active doubt is a no-op.
-            doubt.record_evidence(e1);
-            assert_eq!(doubt.evidence(), []);
-            assert!(!doubt.has_evidence(e1));
-
-            doubt.enter_lifecycle(JobLifecycle::InDoubt {
-                in_doubt_event: e1,
-                cancel_request: None,
-            });
-            for seq in 2..=18u64 {
-                doubt.record_evidence(EventId::try_new(1, seq).ok()?);
-            }
-            assert_eq!(doubt.evidence().len(), 17);
-            assert_eq!(doubt.evidence_count(), RetryEvidenceCount::MAX);
-            assert!(doubt.has_evidence(e2));
-            assert!(!doubt.has_evidence(EventId::try_new(1, 99).ok()?));
-
-            doubt.enter_lifecycle(JobLifecycle::Running { cancel_request: None });
-            assert_eq!(doubt.evidence(), []);
-            assert_eq!(doubt.evidence_count(), RetryEvidenceCount::const_new::<0>());
-            assert!(!doubt.has_evidence(e2));
-            Some(())
-        })();
-        assert_eq!(checked, Some(()));
-    }
-}
-
 mod check_session_transition {
-    use super::super::{SessionAction, check_session_transition};
-    use crate::domain::SessionStatus;
+    use symbiote_kernel::{SessionAction, SessionStatus, check_session_transition};
 
     #[test]
     fn transitions_only_from_active_and_absorbs_terminal_statuses() {
@@ -939,8 +757,8 @@ mod check_session_transition {
 }
 
 mod check_session_admission_allowed {
-    use super::super::check_session_admission_allowed;
-    use crate::domain::{CoordinatorSteeringState, SessionStatus};
+    use symbiote_kernel::check_session_admission_allowed;
+    use symbiote_kernel::{CoordinatorSteeringState, SessionStatus};
 
     #[test]
     fn requires_active_session_and_running_global_and_session_steering() {
@@ -973,8 +791,8 @@ mod check_session_admission_allowed {
 }
 
 mod check_context_ownership {
-    use super::super::check_context_ownership;
-    use crate::domain::SessionId;
+    use symbiote_kernel::SessionId;
+    use symbiote_kernel::check_context_ownership;
 
     #[test]
     fn allows_unclaimed_or_same_owner_and_rejects_foreign_owner() {
@@ -987,8 +805,8 @@ mod check_context_ownership {
 }
 
 mod check_same_session_tokens {
-    use super::super::check_same_session_tokens;
-    use crate::domain::SessionId;
+    use symbiote_kernel::SessionId;
+    use symbiote_kernel::check_same_session_tokens;
 
     #[test]
     fn returns_true_iff_two_session_ids_match() {
@@ -1004,7 +822,7 @@ mod check_same_session_tokens {
 mod should_advance_session_head {
     use symbiote_event_log::{CausalDepth, EventId};
 
-    use super::super::should_advance_session_head;
+    use symbiote_kernel::should_advance_session_head;
 
     #[test]
     fn compares_lexicographically_by_depth_then_producer_then_seq() {

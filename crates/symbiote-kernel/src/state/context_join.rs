@@ -95,9 +95,8 @@ impl ExecutionState {
                 .get(&dep_origins[0])
                 .and_then(|lineage| lineage.verified_contributions.as_ref())
                 .and_then(|cached| cached.for_store(store));
-            if contribs.is_none()
-                && let Some(nodes) = collect_indexed_lineage(&dep_origins, &self.token_lineage)
-            {
+            if contribs.is_none() {
+                let nodes = collect_indexed_lineage(&dep_origins, &self.token_lineage);
                 drop(collect_lineage_contexts(&nodes, store)?);
             }
             return Ok((vec![dep_contexts[0].items()], contribs));
@@ -137,8 +136,10 @@ pub(super) fn join_contributions<'a, Item>(
     lineage: &BTreeMap<EventId, TokenLineage>,
     store: &'a ContextStore<Item>,
 ) -> Result<Option<VerifiedContributions<'a, Item>>, KernelError> {
-    let parts: Option<Vec<_>> =
-        roots.iter().map(|root| lineage.get(root)?.verified_contributions.as_ref()).collect();
+    let parts: Option<Vec<_>> = roots
+        .iter()
+        .map(|root| lineage.get(root).and_then(|node| node.verified_contributions.as_ref()))
+        .collect();
     let Some(parts) = parts else {
         return Ok(None);
     };
@@ -154,7 +155,7 @@ struct IndexedLineageNode {
 fn collect_indexed_lineage(
     roots: &[EventId],
     lineage: &BTreeMap<EventId, TokenLineage>,
-) -> Option<Vec<IndexedLineageNode>> {
+) -> Vec<IndexedLineageNode> {
     let mut visited = BTreeSet::new();
     let mut idx_by_event: BTreeMap<EventId, usize> = BTreeMap::new();
     let mut nodes: Vec<IndexedLineageNode> = Vec::new();
@@ -166,11 +167,8 @@ fn collect_indexed_lineage(
 
     while let Some((event_id, expanded_node)) = stack.pop() {
         if let Some(node) = expanded_node {
-            let parent_indices: Vec<usize> = node
-                .dep_origins
-                .iter()
-                .filter_map(|parent| idx_by_event.get(parent).copied())
-                .collect();
+            let parent_indices: Vec<usize> =
+                node.dep_origins.iter().map(|parent| idx_by_event[parent]).collect();
             let idx = nodes.len();
             let _ = idx_by_event.insert(event_id, idx);
             nodes.push(IndexedLineageNode {
@@ -183,7 +181,7 @@ fn collect_indexed_lineage(
         if !visited.insert(event_id) {
             continue;
         }
-        let node = lineage.get(&event_id)?;
+        let node = &lineage[&event_id];
         stack.push((event_id, Some(node)));
         for &parent in node.dep_origins.iter().rev() {
             if !visited.contains(&parent) {
@@ -191,7 +189,7 @@ fn collect_indexed_lineage(
             }
         }
     }
-    Some(nodes)
+    nodes
 }
 
 fn collect_lineage_contexts<'a, Item>(
@@ -213,9 +211,7 @@ pub(super) fn try_provenance_join_slices<'a, Item: Eq + ContextItemBytes>(
     lineage: &BTreeMap<EventId, TokenLineage>,
     store: &'a ContextStore<Item>,
 ) -> Result<Option<BorrowedSliceJoin<'a, Item>>, KernelError> {
-    let Some(nodes) = collect_indexed_lineage(roots, lineage) else {
-        return Ok(None);
-    };
+    let nodes = collect_indexed_lineage(roots, lineage);
     let node_contexts = collect_lineage_contexts(&nodes, store)?;
     let mut deltas: Vec<&'a [Item]> = Vec::with_capacity(nodes.len());
     let mut delta_lens: Vec<usize> = Vec::with_capacity(nodes.len());

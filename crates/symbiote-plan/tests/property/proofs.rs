@@ -1,12 +1,23 @@
+#[cfg(feature = "serde")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "blackbox_imports forbids cross-module crate::/super:: imports in tests/{unit,property}/"
+)]
+#[path = "../common/compact_serializer.rs"]
+mod compact_serializer;
+
 use alloc::vec;
 use alloc::vec::Vec;
 use proptest::prelude::*;
 use symbiote_petri::PortKind;
 
-use super::{
-    CompiledBudget, CompiledBudgetError, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES,
-    PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS, PlanTopology, classify_dependency_ports,
-    compiled_net_budget, task_capability_raw,
+use symbiote_plan::{
+    CompiledBudget, CompiledBudgetError, GateRouteDecision, MaxTaskTries, PETRI_MAX_PLACES,
+    PETRI_MAX_TRANSITIONS, PLAN_GATE_FAIL_GUARD_RAW, PLAN_GATE_PASS_GUARD_RAW,
+    PLAN_WORK_DONE_GUARD_RAW, TaskAttempt, TaskTryNumber, WorkOutcomeDecision,
+    classify_dependency_ports, classify_gate_transition_outcome, classify_work_transition_outcome,
+    gate_capability_raw, gate_pass_capability_raw, is_safe_unicode_line,
+    is_safe_unicode_line_bytes, is_topologically_ordered, task_capability_raw,
 };
 
 mod compiled_budget {
@@ -86,55 +97,109 @@ mod compiled_budget {
             }
         }
     }
-}
 
-proptest! {
-    #[test]
-    fn budget_never_exceeds_petri_limits(
-        tasks in prop_oneof![0usize..=64, (PETRI_MAX_TRANSITIONS - 16)..=PETRI_MAX_TRANSITIONS],
-        edges in prop_oneof![0usize..=64, (PETRI_MAX_PLACES - 16)..=(PETRI_MAX_PLACES + 16)],
-        roots in 0usize..=70,
-        leaves in 0usize..=70,
-        max_in in 0usize..=70,
-        max_out in 0usize..=70,
-    ) {
-        if let Ok(topo) = PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out) {
-            if tasks == 0 {
-                prop_assert_eq!(edges, 0);
-                prop_assert_eq!(roots, 0);
-                prop_assert_eq!(leaves, 0);
-            } else if edges == 0 {
-                prop_assert_eq!(roots, tasks);
-                prop_assert_eq!(leaves, tasks);
-            } else {
-                prop_assert!(roots >= 1 && roots < tasks);
-                prop_assert!(leaves >= 1 && leaves < tasks);
-                prop_assert!(edges <= tasks * (tasks - 1) / 2);
-            }
-            if let Some(budget) = compiled_net_budget(topo) {
-                prop_assert!(*budget.places() >= 2);
-                prop_assert!(*budget.places() <= PETRI_MAX_PLACES);
-                prop_assert!(*budget.transitions() >= 1);
-                prop_assert!(*budget.transitions() <= PETRI_MAX_TRANSITIONS);
-                prop_assert!(max_in <= PETRI_MAX_INPUT_PORTS);
-                prop_assert!(max_out <= PETRI_MAX_OUTPUT_PLACES);
+    #[cfg(feature = "serde")]
+    mod serialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Serialize::serialize"
+        )]
+        mod serialize {
+            use proptest::prelude::*;
+            use symbiote_plan::{CompiledBudget, MAX_COMPILED_PLAN_TICKS};
+
+            use super::super::super::compact_serializer::CompactSerializer;
+
+            proptest! {
+                #[test]
+                fn serializes_compact_and_json_with_bounded_ticks(
+                    tasks in 1usize..=8,
+                ) {
+                    let (places, transitions, fork, join) = if tasks == 1 {
+                        (2usize, 1usize, 0usize, 0usize)
+                    } else {
+                        (2 + 2 * tasks, tasks + 2, 1usize, 1usize)
+                    };
+                    let budget = CompiledBudget::try_new(places, transitions, fork, join);
+                    prop_assert!(budget.is_ok());
+                    if let Ok(budget) = budget {
+                        let b_c = serde::Serialize::serialize(
+                            &budget,
+                            CompactSerializer { fail_at: None },
+                        )
+                        .ok();
+                        prop_assert_eq!(b_c, Some(4));
+                        for fail in [0, 1, 2, 3, 999, usize::MAX] {
+                            let err = serde::Serialize::serialize(
+                                &budget,
+                                CompactSerializer { fail_at: Some(fail) },
+                            );
+                            prop_assert!(err.is_err());
+                        }
+                        let ticks = budget.worst_case_clean_ticks();
+                        prop_assert!(ticks <= MAX_COMPILED_PLAN_TICKS);
+                    }
+                }
             }
         }
     }
 
-    #[test]
-    fn capability_mapping_is_strictly_increasing(
-        i in 0usize..(PETRI_MAX_TRANSITIONS - 1),
-        delta in 1usize..=PETRI_MAX_TRANSITIONS,
-    ) {
-        let j = i + delta;
-        if j < PETRI_MAX_TRANSITIONS {
-            let ci = task_capability_raw(i);
-            let cj = task_capability_raw(j);
-            prop_assert!(ci.is_some() && cj.is_some());
-            prop_assert!(ci < cj);
-        } else {
-            prop_assert_eq!(task_capability_raw(j), None);
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use proptest::prelude::*;
+            use symbiote_plan::CompiledBudget;
+
+            proptest! {
+                #[test]
+                fn round_trips_valid_and_rejects_invalid_json(
+                    tasks in 1usize..=8,
+                ) {
+                    let (places, transitions, fork, join) = if tasks == 1 {
+                        (2usize, 1usize, 0usize, 0usize)
+                    } else {
+                        (2 + 2 * tasks, tasks + 2, 1usize, 1usize)
+                    };
+                    let budget = CompiledBudget::try_new(places, transitions, fork, join);
+                    prop_assert!(budget.is_ok());
+                    if let Ok(budget) = budget {
+                        let b_enc = serde_json::to_string(&budget);
+                        prop_assert!(b_enc.is_ok());
+                        if let Ok(b_json) = b_enc {
+                            let b_dec = serde_json::from_str::<CompiledBudget>(&b_json).ok();
+                            prop_assert_eq!(b_dec, Some(budget));
+                        }
+                    }
+                    let bad_budget = "{\"places\":2,\"transitions\":1,\"fork_transitions\":1,\"join_transitions\":0}";
+                    prop_assert!(serde_json::from_str::<CompiledBudget>(bad_budget).is_err());
+                }
+            }
+        }
+    }
+}
+
+mod task_capability_raw {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn capability_mapping_is_strictly_increasing(
+            i in 0usize..(PETRI_MAX_TRANSITIONS - 1),
+            delta in 1usize..=PETRI_MAX_TRANSITIONS,
+        ) {
+            let j = i + delta;
+            if j < PETRI_MAX_TRANSITIONS {
+                let ci = task_capability_raw(i);
+                let cj = task_capability_raw(j);
+                prop_assert!(ci.is_some() && cj.is_some());
+                prop_assert!(ci < cj);
+            } else {
+                prop_assert_eq!(task_capability_raw(j), None);
+            }
         }
     }
 }
@@ -217,347 +282,95 @@ mod classify_dependency_ports {
     }
 }
 
-#[cfg(feature = "serde")]
-mod model_serde {
+mod gate_capability_raw {
     use super::*;
-
-    struct CompactSer {
-        fail_at: Option<usize>,
-    }
-
-    #[derive(Debug)]
-    struct CompactSerErr;
-
-    impl core::fmt::Display for CompactSerErr {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.write_str("compact ser error")
-        }
-    }
-
-    impl core::error::Error for CompactSerErr {}
-
-    impl serde::ser::Error for CompactSerErr {
-        fn custom<T: core::fmt::Display>(_msg: T) -> Self {
-            Self
-        }
-    }
-
-    struct CompactSeq {
-        fail_at: Option<usize>,
-        count: usize,
-    }
-
-    impl serde::ser::SerializeSeq for CompactSeq {
-        type Ok = usize;
-        type Error = CompactSerErr;
-        fn serialize_element<T: ?Sized + serde::Serialize>(
-            &mut self,
-            _v: &T,
-        ) -> Result<(), Self::Error> {
-            let idx = self.count;
-            self.count += 1;
-            if self.fail_at == Some(idx) { Err(CompactSerErr) } else { Ok(()) }
-        }
-        fn end(self) -> Result<Self::Ok, Self::Error> {
-            if self.fail_at == Some(usize::MAX) { Err(CompactSerErr) } else { Ok(self.count) }
-        }
-    }
-
-    impl serde::ser::SerializeTuple for CompactSeq {
-        type Ok = usize;
-        type Error = CompactSerErr;
-        fn serialize_element<T: ?Sized + serde::Serialize>(
-            &mut self,
-            v: &T,
-        ) -> Result<(), Self::Error> {
-            serde::ser::SerializeSeq::serialize_element(self, v)
-        }
-        fn end(self) -> Result<Self::Ok, Self::Error> {
-            serde::ser::SerializeSeq::end(self)
-        }
-    }
-
-    impl serde::ser::SerializeTupleStruct for CompactSeq {
-        type Ok = usize;
-        type Error = CompactSerErr;
-        fn serialize_field<T: ?Sized + serde::Serialize>(
-            &mut self,
-            v: &T,
-        ) -> Result<(), Self::Error> {
-            serde::ser::SerializeSeq::serialize_element(self, v)
-        }
-        fn end(self) -> Result<Self::Ok, Self::Error> {
-            serde::ser::SerializeSeq::end(self)
-        }
-    }
-
-    impl serde::ser::SerializeStruct for CompactSeq {
-        type Ok = usize;
-        type Error = CompactSerErr;
-        fn serialize_field<T: ?Sized + serde::Serialize>(
-            &mut self,
-            _k: &'static str,
-            v: &T,
-        ) -> Result<(), Self::Error> {
-            serde::ser::SerializeSeq::serialize_element(self, v)
-        }
-        fn end(self) -> Result<Self::Ok, Self::Error> {
-            serde::ser::SerializeSeq::end(self)
-        }
-    }
-
-    impl serde::ser::Serializer for CompactSer {
-        type Ok = usize;
-        type Error = CompactSerErr;
-        type SerializeSeq = CompactSeq;
-        type SerializeTuple = CompactSeq;
-        type SerializeTupleStruct = CompactSeq;
-        type SerializeTupleVariant = serde::ser::Impossible<usize, CompactSerErr>;
-        type SerializeMap = serde::ser::Impossible<usize, CompactSerErr>;
-        type SerializeStruct = CompactSeq;
-        type SerializeStructVariant = serde::ser::Impossible<usize, CompactSerErr>;
-        fn is_human_readable(&self) -> bool {
-            false
-        }
-        fn serialize_bool(self, _: bool) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_i8(self, _: i8) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_i16(self, _: i16) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_i32(self, _: i32) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_i64(self, _: i64) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_u8(self, _: u8) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_u16(self, _: u16) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_u32(self, _: u32) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_u64(self, _: u64) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_f32(self, _: f32) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_f64(self, _: f64) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_char(self, _: char) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_str(self, _: &str) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_bytes(self, _: &[u8]) -> Result<usize, CompactSerErr> {
-            Ok(1)
-        }
-        fn serialize_none(self) -> Result<usize, CompactSerErr> {
-            Ok(0)
-        }
-        fn serialize_some<T: ?Sized + serde::Serialize>(
-            self,
-            v: &T,
-        ) -> Result<usize, CompactSerErr> {
-            v.serialize(self)
-        }
-        fn serialize_unit(self) -> Result<usize, CompactSerErr> {
-            Ok(0)
-        }
-        fn serialize_unit_struct(self, _: &'static str) -> Result<usize, CompactSerErr> {
-            Ok(0)
-        }
-        fn serialize_unit_variant(
-            self,
-            _: &'static str,
-            _: u32,
-            _: &'static str,
-        ) -> Result<usize, CompactSerErr> {
-            Ok(0)
-        }
-        fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
-            self,
-            _: &'static str,
-            v: &T,
-        ) -> Result<usize, CompactSerErr> {
-            v.serialize(self)
-        }
-        fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
-            self,
-            _: &'static str,
-            _: u32,
-            _: &'static str,
-            _: &T,
-        ) -> Result<usize, CompactSerErr> {
-            Err(CompactSerErr)
-        }
-        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, CompactSerErr> {
-            Ok(CompactSeq { fail_at: self.fail_at, count: 0 })
-        }
-        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, CompactSerErr> {
-            Ok(CompactSeq { fail_at: self.fail_at, count: 0 })
-        }
-        fn serialize_tuple_struct(
-            self,
-            _: &'static str,
-            _: usize,
-        ) -> Result<Self::SerializeTupleStruct, CompactSerErr> {
-            Ok(CompactSeq { fail_at: self.fail_at, count: 0 })
-        }
-        fn serialize_tuple_variant(
-            self,
-            _: &'static str,
-            _: u32,
-            _: &'static str,
-            _: usize,
-        ) -> Result<Self::SerializeTupleVariant, CompactSerErr> {
-            Err(CompactSerErr)
-        }
-        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, CompactSerErr> {
-            Err(CompactSerErr)
-        }
-        fn serialize_struct(
-            self,
-            _: &'static str,
-            _: usize,
-        ) -> Result<Self::SerializeStruct, CompactSerErr> {
-            if self.fail_at == Some(999) {
-                Err(CompactSerErr)
-            } else {
-                Ok(CompactSeq { fail_at: self.fail_at, count: 0 })
-            }
-        }
-        fn serialize_struct_variant(
-            self,
-            _: &'static str,
-            _: u32,
-            _: &'static str,
-            _: usize,
-        ) -> Result<Self::SerializeStructVariant, CompactSerErr> {
-            Err(CompactSerErr)
-        }
-    }
 
     proptest! {
         #[test]
-        fn plan_topology_and_compiled_budget_round_trip_and_reject_invalid_json(
-            tasks in 1usize..=8,
-            edges in 0usize..=12,
-            idx in 0usize..=1025,
-            tag_raw in 1u16..=4,
-        ) {
-            // Build a valid edgeless topology (roots == leaves == tasks).
-            if let Ok(topo) = PlanTopology::try_new(tasks, 0, tasks, tasks, 0, 0) {
-                let encoded = serde_json::to_string(&topo);
-                prop_assert!(encoded.is_ok());
-                if let Ok(json) = encoded {
-                    let decoded = serde_json::from_str::<PlanTopology>(&json).ok();
-                    prop_assert_eq!(decoded, Some(topo));
-                }
-                let t_c = serde::Serialize::serialize(&topo, CompactSer { fail_at: None }).ok();
-                prop_assert_eq!(t_c, Some(6));
-                for fail in [0, 1, 2, 3, 4, 5, 999, usize::MAX] {
-                    let err = serde::Serialize::serialize(&topo, CompactSer { fail_at: Some(fail) });
-                    prop_assert!(err.is_err());
-                }
-                if let Some(budget) = compiled_net_budget(topo) {
-                    let b_enc = serde_json::to_string(&budget);
-                    prop_assert!(b_enc.is_ok());
-                    if let Ok(b_json) = b_enc {
-                        let b_dec = serde_json::from_str::<CompiledBudget>(&b_json).ok();
-                        prop_assert_eq!(b_dec, Some(budget));
-                    }
-                    let b_c = serde::Serialize::serialize(&budget, CompactSer { fail_at: None }).ok();
-                    prop_assert_eq!(b_c, Some(4));
-                    for fail in [0, 1, 2, 3, 999, usize::MAX] {
-                        let err = serde::Serialize::serialize(
-                            &budget,
-                            CompactSer { fail_at: Some(fail) },
-                        );
-                        prop_assert!(err.is_err());
-                    }
-                    let ticks = budget.worst_case_clean_ticks();
-                    prop_assert!(ticks <= crate::proofs::MAX_COMPILED_PLAN_TICKS);
-                }
-            }
-            prop_assert_eq!(crate::proofs::gate_capability_raw(idx).is_some(), idx < PETRI_MAX_TRANSITIONS);
-            prop_assert_eq!(crate::proofs::gate_pass_capability_raw(idx).is_some(), idx < PETRI_MAX_TRANSITIONS);
-            prop_assert_eq!(crate::proofs::gate_capability_raw(PETRI_MAX_TRANSITIONS), None);
-            prop_assert_eq!(crate::proofs::gate_pass_capability_raw(PETRI_MAX_TRANSITIONS), None);
-            if let (Some(tag), Ok(att), Ok(final_att)) = (
-                symbiote_petri::GuardTag::try_from_u16(tag_raw),
-                crate::domain::TaskAttempt::try_new(
-                    crate::domain::TaskTryNumber::FIRST,
-                    crate::domain::MaxTaskTries::DEFAULT,
-                ),
-                crate::domain::TaskAttempt::try_new(
-                    crate::domain::TaskTryNumber::FIRST,
-                    crate::domain::MaxTaskTries::ONE,
-                ),
-            ) {
-                let _ = crate::proofs::classify_work_transition_outcome(tag);
-                let _ = crate::proofs::classify_gate_transition_outcome(att, tag);
-                let _ = crate::proofs::classify_gate_transition_outcome(final_att, tag);
-                if let Some(fail_tag) = symbiote_petri::GuardTag::try_from_u16(crate::proofs::PLAN_GATE_FAIL_GUARD_RAW) {
-                    prop_assert_eq!(
-                        crate::proofs::classify_gate_transition_outcome(final_att, fail_tag),
-                        crate::proofs::GateRouteDecision::HaltExhausted
-                    );
-                }
-            }
-            for (t, e, r, l, mi, mo) in [
-                (0, 1, 0, 0, 0, 0),
-                (0, 0, 1, 0, 0, 0),
-                (0, 0, 0, 1, 0, 0),
-                (0, 0, 0, 0, 1, 0),
-                (0, 0, 0, 0, 0, 1),
-                (2, 0, 1, 2, 0, 0),
-                (2, 0, 2, 1, 0, 0),
-                (2, 0, 2, 2, 1, 0),
-                (2, 0, 2, 2, 0, 1),
-                (3, 2, 1, 1, 0, 1),
-                (3, 2, 1, 1, 3, 1),
-                (4, 1, 1, 1, 2, 1),
-                (3, 2, 1, 1, 1, 3),
-                (4, 1, 1, 1, 1, 2),
-                (4, 2, 1, 1, 1, 1),
-                (4, 3, 1, 2, 2, 1),
-                (4, 3, 2, 1, 1, 2),
-                (4, 3, 1, 1, 2, 3),
-                (4, 3, 1, 1, 3, 2),
-                (5, 2, 3, 1, 1, 1),
-                (5, 4, 2, 2, 2, 1),
-            ] {
-                prop_assert!(PlanTopology::try_new(t, e, r, l, mi, mo).is_err());
-            }
-            if let Ok(high_in) = PlanTopology::try_new(66, 65, 65, 1, 65, 1) {
-                prop_assert_eq!(compiled_net_budget(high_in), None);
-            }
-            if let Ok(high_out) = PlanTopology::try_new(66, 65, 1, 65, 1, 65) {
-                prop_assert_eq!(compiled_net_budget(high_out), None);
-            }
-            prop_assert!(!crate::is_topologically_ordered(&[0, 1], &[(2, 1)]));
-            prop_assert!(!crate::is_topologically_ordered(&[0, 1], &[(0, 2)]));
-            prop_assert!(!crate::is_topologically_ordered(&[1, 0, 2], &[(0, 1), (1, 2)]));
-            prop_assert!(crate::net_size::GateLoopNetSize::try_new(10, 0, 65, 1, crate::domain::MaxTaskTries::ONE).is_err());
-            prop_assert!(crate::net_size::GateLoopNetSize::try_new(10, 0, 1, 65, crate::domain::MaxTaskTries::ONE).is_err());
-            prop_assert!(crate::net_size::GateLoopNetSize::try_new(100, 900, 1, 1, crate::domain::MaxTaskTries::ONE).is_err());
-            let bad_topo = alloc::format!(
-                "{{\"tasks\":0,\"edges\":{},\"roots\":0,\"leaves\":0,\"max_in_degree\":0,\"max_out_degree\":0}}",
-                edges.max(1)
-            );
-            prop_assert!(serde_json::from_str::<PlanTopology>(&bad_topo).is_err());
-            let bad_budget = "{\"places\":2,\"transitions\":1,\"fork_transitions\":1,\"join_transitions\":0}";
-            prop_assert!(serde_json::from_str::<CompiledBudget>(bad_budget).is_err());
+        fn maps_within_petri_transition_bound_and_rejects_overflow(idx in 0usize..=1025) {
+            prop_assert_eq!(gate_capability_raw(idx).is_some(), idx < PETRI_MAX_TRANSITIONS);
+            prop_assert_eq!(gate_capability_raw(PETRI_MAX_TRANSITIONS), None);
+        }
+    }
+}
+
+mod gate_pass_capability_raw {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn maps_within_petri_transition_bound_and_rejects_overflow(idx in 0usize..=1025) {
+            prop_assert_eq!(gate_pass_capability_raw(idx).is_some(), idx < PETRI_MAX_TRANSITIONS);
+            prop_assert_eq!(gate_pass_capability_raw(PETRI_MAX_TRANSITIONS), None);
+        }
+    }
+}
+
+mod classify_work_transition_outcome {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn routes_work_done_to_gate_and_halts_other_tags(tag_raw in 1u16..=4) {
+            let Some(tag) = symbiote_petri::GuardTag::try_from_u16(tag_raw) else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid guard tag"));
+            };
+            let expected_work = if tag_raw == PLAN_WORK_DONE_GUARD_RAW {
+                WorkOutcomeDecision::RouteToGate
+            } else {
+                WorkOutcomeDecision::HaltWithoutGate
+            };
+            prop_assert_eq!(classify_work_transition_outcome(tag), expected_work);
+        }
+    }
+}
+
+mod classify_gate_transition_outcome {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn routes_pass_retry_and_exhausted_decisions_by_attempt_and_guard(tag_raw in 1u16..=4) {
+            let Some(tag) = symbiote_petri::GuardTag::try_from_u16(tag_raw) else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid guard tag"));
+            };
+            let Ok(att) = TaskAttempt::try_new(TaskTryNumber::FIRST, MaxTaskTries::DEFAULT) else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid default attempt"));
+            };
+            let Ok(final_att) = TaskAttempt::try_new(TaskTryNumber::FIRST, MaxTaskTries::ONE) else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid final attempt"));
+            };
+            let expected_gate = if tag_raw == PLAN_GATE_PASS_GUARD_RAW {
+                GateRouteDecision::AdvanceToTaskExit
+            } else if tag_raw == PLAN_GATE_FAIL_GUARD_RAW {
+                GateRouteDecision::RetryNextAttempt(TaskTryNumber::const_new::<2>())
+            } else {
+                GateRouteDecision::HaltUnmatched
+            };
+            prop_assert_eq!(classify_gate_transition_outcome(att, tag), expected_gate);
+            let expected_final_gate = if tag_raw == PLAN_GATE_PASS_GUARD_RAW {
+                GateRouteDecision::AdvanceToTaskExit
+            } else if tag_raw == PLAN_GATE_FAIL_GUARD_RAW {
+                GateRouteDecision::HaltExhausted
+            } else {
+                GateRouteDecision::HaltUnmatched
+            };
+            prop_assert_eq!(classify_gate_transition_outcome(final_att, tag), expected_final_gate);
+        }
+    }
+}
+
+mod is_topologically_ordered {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn rejects_out_of_bounds_and_reversed_dependency_edges(extra in 0usize..=8) {
+            let out_of_range = 2 + extra;
+            prop_assert!(!is_topologically_ordered(&[0, 1], &[(out_of_range, 1)]));
+            prop_assert!(!is_topologically_ordered(&[0, 1], &[(0, out_of_range)]));
+            prop_assert!(!is_topologically_ordered(&[1, 0, 2], &[(0, 1), (1, 2)]));
+            prop_assert!(is_topologically_ordered(&[0, 1, 2], &[(0, 1), (1, 2)]));
         }
     }
 }
@@ -584,7 +397,6 @@ use test_support::{oracle_is_safe_unicode_line_bytes, oracle_is_safe_unicode_sca
 
 mod is_safe_unicode_line_bytes {
     use super::*;
-    use crate::proofs::is_safe_unicode_line_bytes;
 
     proptest! {
         #[test]
@@ -694,7 +506,6 @@ mod is_safe_unicode_line_bytes {
 
 mod is_safe_unicode_line {
     use super::*;
-    use crate::proofs::is_safe_unicode_line;
 
     proptest! {
         #[test]

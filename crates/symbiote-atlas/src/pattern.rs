@@ -300,11 +300,3 @@ where
 {
     schemars::schema_for!(Pattern<A, G>)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/pattern.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/pattern.rs"]
-mod proptests;

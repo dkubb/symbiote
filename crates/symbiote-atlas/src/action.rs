@@ -649,11 +649,3 @@ impl proptest::arbitrary::Arbitrary for WorkflowAction {
         .boxed()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/action.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/action.rs"]
-mod proptests;

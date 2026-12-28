@@ -3,10 +3,10 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{CatalogError, InMemoryPatternCatalog, PatternCatalog};
-use crate::combinators::sequence;
-use crate::id::{PatternId, PatternVersion};
-use crate::pattern::Pattern;
+use symbiote_atlas::{
+    CatalogError, InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion,
+    sequence,
+};
 
 fn make_pattern(raw_id: &str, raw_version: u16, action: &str) -> Option<Pattern<String>> {
     let id = PatternId::try_new(raw_id.to_owned()).ok();

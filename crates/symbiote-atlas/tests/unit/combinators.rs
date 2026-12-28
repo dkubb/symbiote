@@ -10,7 +10,7 @@ use symbiote_petri::{
 };
 use verin::ClosedSet;
 
-use super::{
+use symbiote_atlas::{
     CombinatorError, JoinerMode, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
     fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
     sequence_place_count, with_terminal_branch,
@@ -361,72 +361,83 @@ mod guarded_branch {
             Err(CombinatorError::DuplicateGuard(g1))
         );
 
-        let too_many_no_join: Vec<(GuardTag, usize)> = (1..=MAX_TRANSITIONS)
-            .filter_map(|n| u16::try_from(n).ok().and_then(GuardTag::try_from_u16))
+        let too_many_no_join: Option<Vec<(GuardTag, usize)>> = (1..=MAX_TRANSITIONS)
             .enumerate()
-            .map(|(idx, tag)| (tag, idx))
+            .map(|(idx, n)| {
+                u16::try_from(n).ok().and_then(GuardTag::try_from_u16).map(|tag| (tag, idx))
+            })
             .collect();
         assert_eq!(
-            guarded_branch(0usize, too_many_no_join, None),
-            Err(CombinatorError::BranchLimitExceeded {
+            too_many_no_join.map(|branches| guarded_branch(0usize, branches, None)),
+            Some(Err(CombinatorError::BranchLimitExceeded {
                 count: MAX_TRANSITIONS,
                 max: MAX_TRANSITIONS - 1,
-            })
+            }))
         );
 
-        let too_many_with_join: Vec<(GuardTag, usize)> = (1..MAX_TRANSITIONS)
-            .filter_map(|n| u16::try_from(n).ok().and_then(GuardTag::try_from_u16))
+        let too_many_with_join: Option<Vec<(GuardTag, usize)>> = (1..MAX_TRANSITIONS)
             .enumerate()
-            .map(|(idx, tag)| (tag, idx))
+            .map(|(idx, n)| {
+                u16::try_from(n).ok().and_then(GuardTag::try_from_u16).map(|tag| (tag, idx))
+            })
             .collect();
         assert_eq!(
-            guarded_branch(0usize, too_many_with_join, Some(999usize)),
-            Err(CombinatorError::BranchLimitExceeded {
+            too_many_with_join.map(|branches| guarded_branch(0usize, branches, Some(999usize))),
+            Some(Err(CombinatorError::BranchLimitExceeded {
                 count: MAX_TRANSITIONS - 1,
                 max: MAX_TRANSITIONS - 2,
-            })
+            }))
         );
     }
 
     #[test]
     fn accepts_max_minus_three_and_max_minus_two_branches_with_joiner_and_rejects_overflow() {
-        let make_branches = |count: usize| -> Vec<(GuardTag, usize)> {
+        let make_branches = |count: usize| -> Option<Vec<(GuardTag, usize)>> {
             (1..=count)
-                .filter_map(|n| u16::try_from(n).ok().and_then(GuardTag::try_from_u16))
                 .enumerate()
-                .map(|(idx, tag)| (tag, idx))
+                .map(|(idx, n)| {
+                    u16::try_from(n).ok().and_then(GuardTag::try_from_u16).map(|tag| (tag, idx))
+                })
                 .collect()
         };
 
-        let wf_near_max =
-            guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 3), Some(999usize));
+        let wf_near_max = make_branches(MAX_TRANSITIONS - 3)
+            .map(|branches| guarded_branch(0usize, branches, Some(999usize)));
         assert_eq!(
-            wf_near_max.map(|wf| (wf.net().places().len(), wf.net().transitions().len())),
-            Ok((4, MAX_TRANSITIONS - 1))
+            wf_near_max
+                .map(|res| res.map(|wf| (wf.net().places().len(), wf.net().transitions().len()))),
+            Some(Ok((4, MAX_TRANSITIONS - 1)))
         );
 
-        let wf_at_max = guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 2), Some(999usize));
+        let wf_at_max = make_branches(MAX_TRANSITIONS - 2)
+            .map(|branches| guarded_branch(0usize, branches, Some(999usize)));
         assert_eq!(
-            wf_at_max.as_ref().map(|wf| (
+            wf_at_max.as_ref().map(|res| res.as_ref().map(|wf| (
                 wf.net().places().len(),
                 wf.net().transitions().len(),
                 wf.net().transitions().last().map(|t| t.id().as_u16()),
-            )),
-            Ok((4, MAX_TRANSITIONS, u16::try_from(MAX_TRANSITIONS).ok()))
+            ))),
+            Some(Ok((4, MAX_TRANSITIONS, u16::try_from(MAX_TRANSITIONS).ok())))
         );
 
         assert_eq!(
-            guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 1), Some(999usize)),
-            Err(CombinatorError::BranchLimitExceeded {
+            make_branches(MAX_TRANSITIONS - 1).map(|branches| guarded_branch(
+                0usize,
+                branches,
+                Some(999usize)
+            )),
+            Some(Err(CombinatorError::BranchLimitExceeded {
                 count: MAX_TRANSITIONS - 1,
                 max: MAX_TRANSITIONS - 2,
-            })
+            }))
         );
 
-        let wf_direct_max = guarded_branch(0usize, make_branches(MAX_TRANSITIONS - 1), None);
+        let wf_direct_max = make_branches(MAX_TRANSITIONS - 1)
+            .map(|branches| guarded_branch(0usize, branches, None));
         assert_eq!(
-            wf_direct_max.map(|wf| (wf.net().places().len(), wf.net().transitions().len())),
-            Ok((3, MAX_TRANSITIONS))
+            wf_direct_max
+                .map(|res| res.map(|wf| (wf.net().places().len(), wf.net().transitions().len()))),
+            Some(Ok((3, MAX_TRANSITIONS)))
         );
     }
 }

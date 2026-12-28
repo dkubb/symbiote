@@ -4,16 +4,17 @@ use alloc::vec::Vec;
 use proptest::prelude::*;
 use symbiote_petri::{ColoredToken, GuardTag, TransitionBody, TransitionId};
 
-use super::{
-    GUARD_PIPELINE_APPROVED, GUARD_PIPELINE_REVISE, GUARD_REVIEW_CLEAN, GUARD_REVIEW_FINDINGS,
-    builtin_sdlc_patterns, register_builtin_sdlc_patterns, sdlc_full_pipeline_pattern,
-    sdlc_implement_and_gate_pattern, sdlc_integrate_pattern, sdlc_review_and_fixup_pattern,
+use symbiote_atlas::{
+    CatalogError, GUARD_PIPELINE_APPROVED, GUARD_PIPELINE_REVISE, GUARD_REVIEW_CLEAN,
+    GUARD_REVIEW_FINDINGS, InMemoryPatternCatalog, MAX_TOKEN_BUDGET, ModelName, ModelRoute,
+    Pattern, PatternCatalog, PatternId, PatternVersion, ProviderFamily, RoutingPolicy, TokenBudget,
+    WorkflowAction, builtin_sdlc_patterns, register_builtin_sdlc_patterns,
+    sdlc_full_pipeline_pattern, sdlc_implement_and_gate_pattern, sdlc_integrate_pattern,
+    sdlc_review_and_fixup_pattern,
 };
-use crate::action::{MAX_TOKEN_BUDGET, ModelName, ProviderFamily, TokenBudget, WorkflowAction};
-use crate::catalog::{CatalogError, InMemoryPatternCatalog, PatternCatalog};
-use crate::id::{PatternId, PatternVersion};
-use crate::pattern::Pattern;
-use crate::routing::{ModelRoute, RoutingPolicy};
+
+#[path = "../common/sdlc_test_support.rs"]
+mod test_support;
 
 fn policy_from_budgets(budgets: [u32; 5]) -> Option<RoutingPolicy> {
     let make = |provider: ProviderFamily, name: &str, raw_budget: u32| -> Option<ModelRoute> {
@@ -257,7 +258,7 @@ mod builtin_sdlc_patterns {
 }
 
 mod register_builtin_sdlc_patterns {
-    use super::super::test_support::BatchOnlyCatalog;
+    use super::test_support::BatchOnlyCatalog;
     use super::*;
 
     struct PropRecordingCatalog {

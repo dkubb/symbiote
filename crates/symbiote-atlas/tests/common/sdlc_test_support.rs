@@ -1,11 +1,10 @@
 use alloc::vec::Vec;
 
+use symbiote_atlas::{
+    CatalogError, InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion,
+    WorkflowAction,
+};
 use symbiote_petri::GuardTag;
-
-use crate::action::WorkflowAction;
-use crate::catalog::{CatalogError, InMemoryPatternCatalog, PatternCatalog};
-use crate::id::{PatternId, PatternVersion};
-use crate::pattern::Pattern;
 
 pub(super) struct BatchOnlyCatalog {
     pub(super) inner: InMemoryPatternCatalog<WorkflowAction, GuardTag>,

@@ -316,15 +316,3 @@ pub fn register_builtin_sdlc_patterns(
 ) -> Result<(), CatalogError> {
     catalog.register_batch(builtin_sdlc_patterns())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/sdlc_test_support.rs"]
-mod test_support;
-
-#[cfg(test)]
-#[path = "../tests/unit/sdlc.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/sdlc.rs"]
-mod proptests;

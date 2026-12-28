@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
-use vstd::prelude::{FnWithRequiresEnsures, nat};
+use vstd::prelude::{FnWithRequiresEnsures, Seq, int, nat, old};
 
 use crate::id::{GuardTag, PlaceId, TransitionId};
 use crate::port::InputPort;
@@ -254,6 +254,288 @@ verin::verus! {
                 idx += 1;
             }
             Self { places: mapped }
+        }
+
+        /// Compute the saturating rewritten output length when each `child_exit`
+        /// occurrence expands to `effective_exit_weight` ports.
+        fn rewritten_len_saturated(
+            &self,
+            child_exit: PlaceId,
+            effective_exit_weight: usize,
+        ) -> (total: usize)
+            ensures
+                total as int
+                    == if spec_rewritten_len(self@, child_exit, effective_exit_weight as nat)
+                        > usize::MAX as nat
+                    {
+                        usize::MAX as int
+                    } else {
+                        spec_rewritten_len(self@, child_exit, effective_exit_weight as nat) as int
+                    },
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            let len = self.places.len();
+            let mut total: usize = 0;
+            let mut idx: usize = 0;
+            while idx < len
+                invariant
+                    idx <= len,
+                    len == self.places@.len(),
+                    len <= MAX_OUTPUT_PLACES,
+                    total as int
+                        == if spec_rewritten_len(
+                            self.places@.subrange(0, idx as int),
+                            child_exit,
+                            effective_exit_weight as nat,
+                        ) > usize::MAX as nat {
+                            usize::MAX as int
+                        } else {
+                            spec_rewritten_len(
+                                self.places@.subrange(0, idx as int),
+                                child_exit,
+                                effective_exit_weight as nat,
+                            ) as int
+                        },
+                decreases len - idx,
+            {
+                let ghost prev = self.places@.subrange(0, idx as int);
+                let ghost next = self.places@.subrange(0, (idx + 1) as int);
+                proof {
+                    assert(next.drop_last() =~= prev);
+                    assert(next.last() == self.places@[idx as int]);
+                }
+                if self.places[idx].as_u16() == child_exit.as_u16() {
+                    total = total.saturating_add(effective_exit_weight);
+                } else {
+                    total = total.saturating_add(1);
+                }
+                idx += 1;
+            }
+            proof {
+                assert(self.places@.subrange(0, len as int) =~= self.places@);
+            }
+            total
+        }
+
+        /// Rewrite `self` for a structural splice by expanding every `child_exit`
+        /// occurrence into `target_outputs` and mapping every non-exit place through
+        /// `map_non_exit`, failing when the effective output fan-out exceeds
+        /// `MAX_OUTPUT_PLACES`.
+        pub(crate) fn try_rewrite_exit<F>(
+            &self,
+            child_exit: PlaceId,
+            target_outputs: &[PlaceId],
+            effective_exit_weight: usize,
+            map_non_exit: F,
+        ) -> (out: Result<Self, usize>)
+        where
+            F: Fn(PlaceId) -> PlaceId,
+            requires
+                target_outputs@.len() <= effective_exit_weight,
+                forall|i: int|
+                    0 <= i < self@.len() && (#[trigger] self@[i])@ != child_exit@
+                        ==> map_non_exit.requires((self@[i],)),
+            ensures
+                out is Ok <==> spec_rewritten_len(self@, child_exit, effective_exit_weight as nat)
+                    <= MAX_OUTPUT_PLACES,
+                out matches Err(total) ==> total > MAX_OUTPUT_PLACES
+                    && total as int == if spec_rewritten_len(
+                        self@,
+                        child_exit,
+                        effective_exit_weight as nat,
+                    ) > usize::MAX as nat {
+                        usize::MAX as int
+                    } else {
+                        spec_rewritten_len(self@, child_exit, effective_exit_weight as nat) as int
+                    },
+                out matches Ok(rewritten) ==> rewritten@.len()
+                    == spec_rewritten_len(self@, child_exit, target_outputs@.len())
+                    && rewritten@.len() <= MAX_OUTPUT_PLACES
+                    && spec_matches_rewrite(
+                        self@,
+                        child_exit,
+                        target_outputs@,
+                        map_non_exit,
+                        rewritten@,
+                    ),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            let total = self.rewritten_len_saturated(child_exit, effective_exit_weight);
+            if total > MAX_OUTPUT_PLACES {
+                return Err(total);
+            }
+            proof {
+                lemma_spec_rewritten_len_mono(
+                    self.places@,
+                    child_exit,
+                    target_outputs@.len(),
+                    effective_exit_weight as nat,
+                );
+            }
+            let len = self.places.len();
+            let mut rewritten = Vec::with_capacity(total);
+            let mut out_idx: usize = 0;
+            while out_idx < len
+                invariant
+                    out_idx <= len,
+                    len == self.places@.len(),
+                    len <= MAX_OUTPUT_PLACES,
+                    target_outputs@.len() <= effective_exit_weight,
+                    spec_rewritten_len(self.places@, child_exit, target_outputs@.len())
+                        <= MAX_OUTPUT_PLACES,
+                    rewritten@.len() == spec_rewritten_len(
+                        self.places@.subrange(0, out_idx as int),
+                        child_exit,
+                        target_outputs@.len(),
+                    ),
+                    spec_matches_rewrite(
+                        self.places@.subrange(0, out_idx as int),
+                        child_exit,
+                        target_outputs@,
+                        map_non_exit,
+                        rewritten@,
+                    ),
+                    forall|i: int|
+                        0 <= i < self.places@.len() && (#[trigger] self.places@[i])@ != child_exit@
+                            ==> map_non_exit.requires((self.places@[i],)),
+                decreases len - out_idx,
+            {
+                let ghost prev = self.places@.subrange(0, out_idx as int);
+                let ghost next = self.places@.subrange(0, (out_idx + 1) as int);
+                let ghost prev_rewritten = rewritten@;
+                proof {
+                    assert(next.drop_last() =~= prev);
+                    assert(next.last() == self.places@[out_idx as int]);
+                }
+                let place = self.places[out_idx];
+                if place.as_u16() == child_exit.as_u16() {
+                    extend_places(&mut rewritten, target_outputs);
+                    proof {
+                        assert(rewritten@ =~= prev_rewritten + target_outputs@);
+                        assert(rewritten@.subrange(
+                            rewritten@.len() - target_outputs@.len(),
+                            rewritten@.len() as int,
+                        ) =~= target_outputs@);
+                        assert(rewritten@.subrange(
+                            0,
+                            rewritten@.len() - target_outputs@.len(),
+                        ) =~= prev_rewritten);
+                    }
+                } else {
+                    let mapped = map_non_exit(place);
+                    rewritten.push(mapped);
+                    proof {
+                        assert(rewritten@.last() == mapped);
+                        assert(rewritten@.drop_last() =~= prev_rewritten);
+                    }
+                }
+                out_idx += 1;
+            }
+            proof {
+                assert(self.places@.subrange(0, len as int) =~= self.places@);
+            }
+            Ok(Self { places: rewritten })
+        }
+    }
+
+    fn extend_places(dst: &mut Vec<PlaceId>, src: &[PlaceId])
+        ensures
+            final(dst)@ =~= old(dst)@ + src@,
+    {
+        let mut idx: usize = 0;
+        while idx < src.len()
+            invariant
+                idx <= src@.len(),
+                dst@ =~= old(dst)@ + src@.subrange(0, idx as int),
+            decreases src@.len() - idx,
+        {
+            let place = src[idx];
+            dst.push(place);
+            proof {
+                assert(src@.subrange(0, (idx + 1) as int).drop_last()
+                    =~= src@.subrange(0, idx as int));
+            }
+            idx += 1;
+        }
+        proof {
+            assert(src@.subrange(0, src@.len() as int) =~= src@);
+        }
+    }
+
+    #[verifier::prophetic]
+    pub(crate) open spec fn spec_matches_rewrite<F: Fn(PlaceId) -> PlaceId>(
+        src: Seq<PlaceId>,
+        child_exit: PlaceId,
+        target_outputs: Seq<PlaceId>,
+        map_non_exit: F,
+        dst: Seq<PlaceId>,
+    ) -> bool
+        decreases src.len(),
+    {
+        if src.len() == 0 {
+            dst.len() == 0
+        } else {
+            let prefix = src.drop_last();
+            let last = src.last();
+            if last@ == child_exit@ {
+                dst.len() >= target_outputs.len()
+                    && dst.subrange(dst.len() - target_outputs.len(), dst.len() as int)
+                        =~= target_outputs
+                    && spec_matches_rewrite(
+                        prefix,
+                        child_exit,
+                        target_outputs,
+                        map_non_exit,
+                        dst.subrange(0, dst.len() - target_outputs.len()),
+                    )
+            } else {
+                dst.len() >= 1
+                    && map_non_exit.ensures((last,), dst.last())
+                    && spec_matches_rewrite(
+                        prefix,
+                        child_exit,
+                        target_outputs,
+                        map_non_exit,
+                        dst.drop_last(),
+                    )
+            }
+        }
+    }
+
+    pub(crate) open spec fn spec_rewritten_len(
+        places: Seq<PlaceId>,
+        child_exit: PlaceId,
+        weight: nat,
+    ) -> nat
+        decreases places.len(),
+    {
+        if places.len() == 0 {
+            0
+        } else {
+            spec_rewritten_len(places.drop_last(), child_exit, weight)
+                + if places.last()@ == child_exit@ { weight } else { 1nat }
+        }
+    }
+
+    proof fn lemma_spec_rewritten_len_mono(
+        places: Seq<PlaceId>,
+        child_exit: PlaceId,
+        w_lo: nat,
+        w_hi: nat,
+    )
+        requires
+            w_lo <= w_hi,
+        ensures
+            spec_rewritten_len(places, child_exit, w_lo)
+                <= spec_rewritten_len(places, child_exit, w_hi),
+        decreases places.len(),
+    {
+        if places.len() > 0 {
+            lemma_spec_rewritten_len_mono(places.drop_last(), child_exit, w_lo, w_hi);
         }
     }
 }
@@ -1124,11 +1406,3 @@ where
         RawTransitionBody::<A, G>::json_schema(generator)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/net.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/net.rs"]
-mod proptests;

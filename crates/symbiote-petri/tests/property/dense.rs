@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use proptest::prelude::*;
 
-use super::{DensePlaces, dense_transition_ids};
+use symbiote_petri::{DensePlaces, dense_transition_ids};
 
 proptest! {
     #[test]

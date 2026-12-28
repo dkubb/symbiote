@@ -1,179 +1,18 @@
+#[cfg(feature = "serde")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "blackbox_imports forbids cross-module crate::/super:: imports in tests/{unit,property}/"
+)]
+#[path = "../common/compact_serializer.rs"]
+mod compact_serializer;
+
 use alloc::vec;
 use symbiote_petri::PortKind;
 
-use super::{
-    CompiledBudget, CompiledBudgetError, PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES,
-    PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP, PlanTopology,
-    classify_dependency_ports, compiled_net_budget, is_topologically_ordered, task_capability_raw,
+use symbiote_plan::{
+    CompiledBudget, CompiledBudgetError, PETRI_MAX_TRANSITIONS, PLAN_FIRST_TASK_CAP,
+    classify_dependency_ports, is_topologically_ordered, task_capability_raw,
 };
-
-mod plan_topology {
-    use super::*;
-
-    #[test]
-    fn validates_bounds_and_exposes_getters() {
-        assert_eq!(
-            PlanTopology::try_new(0, 0, 0, 0, 0, 0).map(|t| (
-                *t.tasks(),
-                *t.edges(),
-                *t.roots(),
-                *t.leaves(),
-                *t.max_in_degree(),
-                *t.max_out_degree(),
-            )),
-            Ok((0, 0, 0, 0, 0, 0))
-        );
-        assert_eq!(
-            PlanTopology::try_new(7, 6, 3, 3, 3, 3).map(|t| (
-                *t.tasks(),
-                *t.edges(),
-                *t.roots(),
-                *t.leaves(),
-                *t.max_in_degree(),
-                *t.max_out_degree(),
-            )),
-            Ok((7, 6, 3, 3, 3, 3))
-        );
-        assert!(PlanTopology::try_new(1025, 0, 0, 0, 0, 0).is_err());
-        assert!(PlanTopology::try_new(1, 65537, 1, 1, 0, 0).is_err());
-        assert!(CompiledBudget::try_new(1, 1, 0, 0).is_err());
-    }
-
-    #[test]
-    fn rejects_structurally_inconsistent_dag_topologies_at_construction() {
-        let inconsistent = [
-            // Empty tasks with any non-zero count.
-            (0, 1, 0, 0, 0, 0),
-            (0, 0, 1, 0, 0, 0),
-            (0, 0, 0, 1, 0, 0),
-            (0, 0, 0, 0, 1, 0),
-            (0, 0, 0, 0, 0, 1),
-            // Edgeless non-empty graph must have roots == tasks, leaves == tasks, degrees == 0.
-            (2, 0, 1, 1, 0, 0),
-            (2, 0, 2, 1, 0, 0),
-            (2, 0, 2, 2, 1, 0),
-            (2, 0, 2, 2, 0, 1),
-            // Non-empty graph with edges: root/leaf bounds.
-            (3, 2, 0, 1, 1, 1),
-            (3, 2, 3, 1, 1, 1),
-            (3, 2, 1, 0, 1, 1),
-            (3, 2, 1, 3, 1, 1),
-            // Non-empty graph with edges: degree bounds.
-            (3, 2, 1, 1, 0, 1),
-            (3, 2, 1, 1, 3, 1),
-            (3, 1, 2, 2, 2, 1),
-            (3, 2, 1, 1, 1, 0),
-            (3, 2, 1, 1, 1, 3),
-            (3, 1, 2, 2, 1, 2),
-            // Edge count vs non-root/non-leaf degree capacity.
-            (4, 2, 1, 1, 2, 2),
-            (4, 3, 2, 1, 1, 3),
-            (4, 2, 2, 1, 2, 2),
-            (4, 3, 1, 2, 3, 1),
-            (5, 2, 3, 1, 1, 1),
-            (5, 4, 2, 2, 2, 1),
-            // Exceeding simple-DAG maximum `tasks * (tasks - 1) / 2`.
-            (3, 4, 1, 1, 2, 2),
-            (4, 7, 1, 1, 3, 3),
-            (20, 191, 1, 1, 19, 19),
-            (20, 255, 1, 1, 19, 19),
-            (64, 2017, 1, 1, 63, 63),
-            // Exceeding root/leaf-refined simple-DAG bounds (including roots + leaves > tasks).
-            (4, 3, 1, 3, 3, 3),
-            (4, 3, 3, 1, 3, 3),
-            (4, 2, 3, 3, 2, 2),
-            (4, 2, 3, 3, 1, 1),
-            (5, 9, 2, 2, 3, 3),
-            (3, 2, 2, 2, 1, 1),
-            (4, 3, 3, 2, 2, 2),
-            (5, 3, 4, 3, 2, 1),
-            (6, 5, 4, 4, 2, 2),
-            // Exceeding degree-excess bounds `max_deg - 1 <= edges - (tasks - roots|leaves)`.
-            (3, 2, 1, 1, 2, 1),
-            (3, 2, 1, 1, 1, 2),
-            (4, 2, 2, 2, 1, 2),
-            (5, 3, 3, 3, 1, 2),
-            (6, 4, 4, 4, 1, 2),
-        ];
-        for (tasks, edges, roots, leaves, max_in, max_out) in inconsistent {
-            assert!(PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out).is_err());
-        }
-    }
-
-    #[test]
-    fn accepts_exact_simple_dag_edge_maximum_and_rejects_max_plus_one() {
-        for tasks in [2usize, 3, 4, 20, 64] {
-            let max_edges = tasks * (tasks - 1) / 2;
-            let max_deg = tasks - 1;
-            assert!(
-                PlanTopology::try_new(tasks, max_edges, 1, 1, max_deg, max_deg).is_ok(),
-                "expected valid complete simple DAG for tasks={tasks}, edges={max_edges}"
-            );
-            assert!(
-                PlanTopology::try_new(tasks, max_edges + 1, 1, 1, max_deg, max_deg).is_err(),
-                "expected rejection for tasks={tasks}, edges={}",
-                max_edges + 1
-            );
-        }
-        // Valid tight root/leaf-refined shapes: `roots + leaves <= tasks` and `roots + leaves > tasks`.
-        assert!(PlanTopology::try_new(5, 8, 2, 2, 3, 3).is_ok());
-        assert!(PlanTopology::try_new(4, 1, 3, 3, 1, 1).is_ok());
-        assert!(PlanTopology::try_new(3, 1, 2, 2, 1, 1).is_ok());
-        assert!(PlanTopology::try_new(4, 2, 3, 2, 2, 1).is_ok());
-        assert!(PlanTopology::try_new(5, 2, 4, 3, 2, 1).is_ok());
-        assert!(PlanTopology::try_new(6, 4, 4, 4, 2, 2).is_ok());
-    }
-
-    #[cfg(feature = "serde")]
-    mod serialize {
-        #[expect(
-            clippy::module_inception,
-            reason = "RTI trait-method selector path mirrors Serialize::serialize"
-        )]
-        mod serialize {
-            use super::super::super::{CompactSerializer, PlanTopology};
-
-            #[test]
-            fn serializes_as_compact_struct_and_propagates_errors() {
-                if let Ok(topo) = PlanTopology::try_new(1, 0, 1, 1, 0, 0) {
-                    assert_eq!(
-                        serde::Serialize::serialize(&topo, CompactSerializer { fail_at: None })
-                            .ok(),
-                        Some(6)
-                    );
-                    for fail in [0, 5, usize::MAX] {
-                        assert!(
-                            serde::Serialize::serialize(
-                                &topo,
-                                CompactSerializer { fail_at: Some(fail) }
-                            )
-                            .is_err()
-                        );
-                    }
-                }
-                if let Ok(attempt) = crate::domain::TaskAttempt::try_new(
-                    crate::domain::TaskTryNumber::FIRST,
-                    crate::domain::MaxTaskTries::DEFAULT,
-                ) {
-                    assert_eq!(
-                        serde::Serialize::serialize(&attempt, CompactSerializer { fail_at: None })
-                            .ok(),
-                        Some(2)
-                    );
-                    for fail in [0, 1, usize::MAX] {
-                        assert!(
-                            serde::Serialize::serialize(
-                                &attempt,
-                                CompactSerializer { fail_at: Some(fail) }
-                            )
-                            .is_err()
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
 
 mod compiled_budget {
     use super::*;
@@ -306,7 +145,7 @@ mod compiled_budget {
 
     mod worst_case_clean_ticks {
         use super::*;
-        use crate::MAX_COMPILED_PLAN_TICKS;
+        use symbiote_plan::MAX_COMPILED_PLAN_TICKS;
 
         #[test]
         fn scales_linearly_with_transition_count_up_to_max_compiled_plan_ticks() {
@@ -320,52 +159,6 @@ mod compiled_budget {
             assert_eq!(max_chain.map(CompiledBudget::worst_case_clean_ticks), Ok(4_093));
             assert_eq!(MAX_COMPILED_PLAN_TICKS, 4_097);
         }
-
-        #[test]
-        fn covers_topology_inconsistent_clauses_degree_caps_and_topological_range_edges() {
-            // tasks == 0 invalid clauses
-            for (tasks, edges, roots, leaves, max_in, max_out) in [
-                (0, 1, 0, 0, 0, 0),
-                (0, 0, 1, 0, 0, 0),
-                (0, 0, 0, 1, 0, 0),
-                (0, 0, 0, 0, 1, 0),
-                (0, 0, 0, 0, 0, 1),
-                // edges == 0 invalid clauses
-                (2, 0, 1, 2, 0, 0),
-                (2, 0, 2, 1, 0, 0),
-                (2, 0, 2, 2, 1, 0),
-                (2, 0, 2, 2, 0, 1),
-                // edges > 0 degree/edge-bound clauses
-                (3, 2, 1, 1, 3, 1),
-                (4, 1, 1, 1, 2, 1),
-                (3, 2, 1, 1, 1, 3),
-                (4, 1, 1, 1, 1, 2),
-                (4, 2, 1, 1, 1, 1),
-                (4, 3, 1, 2, 2, 1),
-                (4, 3, 2, 1, 1, 2),
-                (4, 3, 1, 1, 2, 3),
-                (4, 3, 1, 1, 3, 2),
-            ] {
-                assert!(
-                    PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out).is_err()
-                );
-            }
-            // compiled_net_budget rejects max_in_degree > 64 and max_out_degree > 64
-            let high_in = PlanTopology::try_new(66, 65, 65, 1, 65, 1);
-            assert!(high_in.is_ok());
-            if let Ok(topo) = high_in {
-                assert_eq!(compiled_net_budget(topo), None);
-            }
-            let high_out = PlanTopology::try_new(66, 65, 1, 65, 1, 65);
-            assert!(high_out.is_ok());
-            if let Ok(topo) = high_out {
-                assert_eq!(compiled_net_budget(topo), None);
-            }
-            // is_topologically_ordered out-of-range indices and left-half failure
-            assert!(!is_topologically_ordered(&[0, 1], &[(2, 1)]));
-            assert!(!is_topologically_ordered(&[0, 1], &[(0, 2)]));
-            assert!(!is_topologically_ordered(&[1, 0, 2], &[(0, 1), (1, 2)]));
-        }
     }
 
     #[cfg(feature = "serde")]
@@ -375,7 +168,8 @@ mod compiled_budget {
             reason = "RTI trait-method selector path mirrors Serialize::serialize"
         )]
         mod serialize {
-            use super::super::super::{CompactSerializer, CompiledBudget};
+            use super::super::super::compact_serializer::CompactSerializer;
+            use symbiote_plan::CompiledBudget;
 
             #[test]
             fn serializes_as_compact_struct_and_propagates_errors() {
@@ -385,7 +179,7 @@ mod compiled_budget {
                             .ok(),
                         Some(4)
                     );
-                    for fail in [0, 3, usize::MAX] {
+                    for fail in [0, 3, 999, usize::MAX] {
                         assert!(
                             serde::Serialize::serialize(
                                 &budget,
@@ -396,108 +190,6 @@ mod compiled_budget {
                     }
                 }
             }
-        }
-    }
-}
-
-mod compiled_net_budget_tests {
-    use super::*;
-
-    #[test]
-    fn computes_exact_counts_for_single_diamond_and_multi_root_shapes() {
-        let single = PlanTopology::try_new(1, 0, 1, 1, 0, 0);
-        assert_eq!(
-            single.ok().and_then(compiled_net_budget).map(|b| (
-                *b.places(),
-                *b.transitions(),
-                *b.fork_transitions(),
-                *b.join_transitions(),
-                b.has_fork(),
-                b.has_join(),
-            )),
-            Some((2, 1, 0, 0, false, false))
-        );
-
-        let diamond = PlanTopology::try_new(4, 4, 1, 1, 2, 2);
-        assert_eq!(
-            diamond.ok().and_then(compiled_net_budget).map(|b| (
-                *b.places(),
-                *b.transitions(),
-                b.has_fork(),
-                b.has_join(),
-            )),
-            Some((6, 4, false, false))
-        );
-
-        let runnable = PlanTopology::try_new(7, 6, 3, 3, 3, 3);
-        assert_eq!(
-            runnable.ok().and_then(compiled_net_budget).map(|b| (
-                *b.places(),
-                *b.transitions(),
-                *b.fork_transitions(),
-                *b.join_transitions(),
-                b.has_fork(),
-                b.has_join(),
-            )),
-            Some((14, 9, 1, 1, true, true))
-        );
-    }
-
-    #[test]
-    fn rejects_empty_and_oversized_topologies() {
-        let valid_but_uncompilable = [
-            // Empty DAG.
-            (0, 0, 0, 0, 0, 0),
-            // Edges exceed PETRI_MAX_PLACES (47 * 46 / 2 = 1081 >= 1025).
-            (47, PETRI_MAX_PLACES + 1, 1, 1, 46, 46),
-            // max_in_degree exceeds PETRI_MAX_INPUT_PORTS.
-            (
-                PETRI_MAX_INPUT_PORTS + 2,
-                PETRI_MAX_INPUT_PORTS + 1,
-                PETRI_MAX_INPUT_PORTS + 1,
-                1,
-                PETRI_MAX_INPUT_PORTS + 1,
-                1,
-            ),
-            // max_out_degree exceeds PETRI_MAX_OUTPUT_PLACES.
-            (
-                PETRI_MAX_OUTPUT_PLACES + 2,
-                PETRI_MAX_OUTPUT_PLACES + 1,
-                1,
-                PETRI_MAX_OUTPUT_PLACES + 1,
-                1,
-                PETRI_MAX_OUTPUT_PLACES + 1,
-            ),
-            // Synthetic PlanFork output places exceed PETRI_MAX_OUTPUT_PLACES.
-            (
-                PETRI_MAX_OUTPUT_PLACES + 1,
-                0,
-                PETRI_MAX_OUTPUT_PLACES + 1,
-                PETRI_MAX_OUTPUT_PLACES + 1,
-                0,
-                0,
-            ),
-            // Synthetic PlanJoin input ports exceed PETRI_MAX_INPUT_PORTS (with roots <= 64 and degrees <= 64).
-            (
-                PETRI_MAX_INPUT_PORTS + 3,
-                PETRI_MAX_INPUT_PORTS + 1,
-                2,
-                PETRI_MAX_INPUT_PORTS + 1,
-                1,
-                33,
-            ),
-            // Tasks + synthetic fork/join transitions exceed PETRI_MAX_TRANSITIONS.
-            (PETRI_MAX_TRANSITIONS, PETRI_MAX_TRANSITIONS - 2, 2, 2, 1, 1),
-            // 2 + edges exceeds PETRI_MAX_PLACES (46 * 45 / 2 = 1035 >= 1023).
-            (46, PETRI_MAX_PLACES - 1, 1, 1, 45, 45),
-        ];
-        for (tasks, edges, roots, leaves, max_in, max_out) in valid_but_uncompilable {
-            let topo = PlanTopology::try_new(tasks, edges, roots, leaves, max_in, max_out);
-            assert!(
-                topo.is_ok(),
-                "expected valid topology for ({tasks}, {edges}, {roots}, {leaves}, {max_in}, {max_out})"
-            );
-            assert_eq!(topo.ok().and_then(compiled_net_budget), None);
         }
     }
 }
@@ -520,12 +212,10 @@ mod task_capability_raw_tests {
 mod gate_loop_proofs {
     use symbiote_petri::GuardTag;
 
-    use crate::domain::{
-        GATE_FAIL_GUARD, GATE_PASS_GUARD, MaxTaskTries, TaskAttempt, TaskTryNumber, WORK_DONE_GUARD,
-    };
-    use crate::proofs::{
-        GateRouteDecision, PLAN_FIRST_GATE_CAP, PLAN_FIRST_GATE_PASS_CAP, PLAN_LAST_GATE_CAP,
-        PLAN_LAST_GATE_PASS_CAP, WorkOutcomeDecision, classify_gate_transition_outcome,
+    use symbiote_plan::{
+        GATE_FAIL_GUARD, GATE_PASS_GUARD, GateRouteDecision, MaxTaskTries, PLAN_FIRST_GATE_CAP,
+        PLAN_FIRST_GATE_PASS_CAP, PLAN_LAST_GATE_CAP, PLAN_LAST_GATE_PASS_CAP, TaskAttempt,
+        TaskTryNumber, WORK_DONE_GUARD, WorkOutcomeDecision, classify_gate_transition_outcome,
         classify_work_transition_outcome, gate_capability_raw, gate_pass_capability_raw,
     };
 
@@ -588,7 +278,7 @@ mod gate_loop_proofs {
     }
 }
 
-mod is_topologically_ordered_tests {
+mod is_topologically_ordered {
     use super::*;
 
     #[test]
@@ -600,6 +290,14 @@ mod is_topologically_ordered_tests {
         assert!(!is_topologically_ordered(&pos, &[(1, 1)]));
         assert!(!is_topologically_ordered(&pos, &[(4, 1)]));
         assert!(!is_topologically_ordered(&pos, &[(0, 4)]));
+    }
+
+    #[test]
+    fn rejects_topological_range_and_order_edge_cases() {
+        // is_topologically_ordered out-of-range indices and left-half failure
+        assert!(!is_topologically_ordered(&[0, 1], &[(2, 1)]));
+        assert!(!is_topologically_ordered(&[0, 1], &[(0, 2)]));
+        assert!(!is_topologically_ordered(&[1, 0, 2], &[(0, 1), (1, 2)]));
     }
 }
 
@@ -658,203 +356,8 @@ mod classify_dependency_ports {
     }
 }
 
-#[cfg(feature = "serde")]
-#[derive(Debug)]
-struct CompactSerError;
-
-#[cfg(feature = "serde")]
-impl core::fmt::Display for CompactSerError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("compact ser error")
-    }
-}
-
-#[cfg(feature = "serde")]
-impl core::error::Error for CompactSerError {}
-
-#[cfg(feature = "serde")]
-impl serde::ser::Error for CompactSerError {
-    fn custom<T: core::fmt::Display>(_msg: T) -> Self {
-        Self
-    }
-}
-
-#[cfg(feature = "serde")]
-struct CompactStruct {
-    fields: usize,
-    fail_at: Option<usize>,
-}
-
-#[cfg(feature = "serde")]
-impl serde::ser::SerializeStruct for CompactStruct {
-    type Ok = usize;
-    type Error = CompactSerError;
-
-    fn serialize_field<T: ?Sized + serde::Serialize>(
-        &mut self,
-        _key: &'static str,
-        _value: &T,
-    ) -> Result<(), CompactSerError> {
-        use serde::ser::Error as _;
-
-        if self.fail_at == Some(self.fields) {
-            return Err(CompactSerError::custom("field error"));
-        }
-        self.fields += 1;
-        Ok(())
-    }
-
-    fn end(self) -> Result<usize, CompactSerError> {
-        Ok(self.fields)
-    }
-}
-
-#[cfg(feature = "serde")]
-struct CompactSerializer {
-    fail_at: Option<usize>,
-}
-
-#[cfg(feature = "serde")]
-impl serde::ser::Serializer for CompactSerializer {
-    type Ok = usize;
-    type Error = CompactSerError;
-    type SerializeSeq = serde::ser::Impossible<usize, CompactSerError>;
-    type SerializeTuple = serde::ser::Impossible<usize, CompactSerError>;
-    type SerializeTupleStruct = serde::ser::Impossible<usize, CompactSerError>;
-    type SerializeTupleVariant = serde::ser::Impossible<usize, CompactSerError>;
-    type SerializeMap = serde::ser::Impossible<usize, CompactSerError>;
-    type SerializeStruct = CompactStruct;
-    type SerializeStructVariant = serde::ser::Impossible<usize, CompactSerError>;
-
-    fn is_human_readable(&self) -> bool {
-        false
-    }
-    fn serialize_bool(self, _: bool) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_i8(self, _: i8) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_i16(self, _: i16) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_i32(self, _: i32) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_i64(self, _: i64) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_u8(self, _: u8) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_u16(self, _: u16) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_u32(self, _: u32) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_u64(self, _: u64) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_f32(self, _: f32) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_f64(self, _: f64) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_char(self, _: char) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_str(self, _: &str) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_bytes(self, _: &[u8]) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_none(self) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_some<T: ?Sized + serde::Serialize>(self, _: &T) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_unit(self) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_unit_struct(self, _: &'static str) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_unit_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-    ) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
-        self,
-        _: &'static str,
-        _: &T,
-    ) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: &T,
-    ) -> Result<usize, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_tuple_struct(
-        self,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleStruct, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_tuple_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleVariant, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, CompactSerError> {
-        Err(CompactSerError)
-    }
-    fn serialize_struct(
-        self,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeStruct, CompactSerError> {
-        if self.fail_at == Some(usize::MAX) {
-            return Err(CompactSerError);
-        }
-        Ok(CompactStruct { fields: 0, fail_at: self.fail_at })
-    }
-    fn serialize_struct_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeStructVariant, CompactSerError> {
-        Err(CompactSerError)
-    }
-}
-
 mod is_safe_unicode_line_bytes {
-    use super::super::is_safe_unicode_line_bytes;
+    use symbiote_plan::is_safe_unicode_line_bytes;
 
     #[test]
     fn accepts_valid_utf8_printable_ascii_and_unicode_across_all_widths() {
@@ -987,7 +490,7 @@ mod is_safe_unicode_line_bytes {
 }
 
 mod is_safe_unicode_line {
-    use super::super::is_safe_unicode_line;
+    use symbiote_plan::is_safe_unicode_line;
 
     #[test]
     fn accepts_multilingual_text_and_rejects_controls_separators_and_bidi() {

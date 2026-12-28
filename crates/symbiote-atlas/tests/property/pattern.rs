@@ -2,7 +2,7 @@ use alloc::borrow::ToOwned;
 
 use proptest::prelude::*;
 
-use super::PatternJson;
+use symbiote_atlas::PatternJson;
 
 mod pattern_json {
     use super::*;
@@ -21,6 +21,10 @@ mod pattern_json {
     }
 }
 
+#[expect(
+    clippy::module_inception,
+    reason = "RTI owner path mirrors module pattern and type Pattern"
+)]
 mod pattern {
     #[cfg(feature = "serde")]
     use alloc::string::String;
@@ -31,10 +35,9 @@ mod pattern {
     };
 
     use super::*;
-    use crate::id::{PatternId, PatternVersion};
-    use crate::pattern::Pattern;
     #[cfg(feature = "serde")]
-    use crate::pattern::{MAX_PATTERN_JSON_BYTES, PatternSerializeError};
+    use symbiote_atlas::{MAX_PATTERN_JSON_BYTES, PatternSerializeError};
+    use symbiote_atlas::{Pattern, PatternId, PatternVersion};
 
     proptest! {
         #[test]
@@ -53,14 +56,17 @@ mod pattern {
             );
             let id = PatternId::try_new(raw_id);
             let ver = PatternVersion::try_from_u16(raw_ver);
-            if let (Ok(tr), Ok(id), Some(ver)) = (tr, id, ver)
-                && let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![tr])
-                && let Ok(wf) = WorkflowNet::try_new(net, p1, p2, vec![])
-            {
-                let pattern = Pattern::new(id.clone(), ver, wf.clone());
-                prop_assert_eq!(pattern.clone().into_workflow(), wf.clone());
-                prop_assert_eq!(pattern.into_parts(), (id, ver, wf));
-            }
+            let built = tr.ok().zip(id.ok()).zip(ver).and_then(|((tr, id), ver)| {
+                let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+                let wf = WorkflowNet::try_new(net, p1, p2, vec![]).ok()?;
+                Some((id, ver, wf))
+            });
+            let Some((id, ver, wf)) = built else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid pattern fixture"));
+            };
+            let pattern = Pattern::new(id.clone(), ver, wf.clone());
+            prop_assert_eq!(pattern.clone().into_workflow(), wf.clone());
+            prop_assert_eq!(pattern.into_parts(), (id, ver, wf));
         }
     }
 
@@ -101,17 +107,19 @@ mod pattern {
             );
             let id = PatternId::try_new(raw_id);
             let ver = PatternVersion::try_from_u16(raw_ver);
-            if let (Ok(tr), Ok(id), Some(ver)) = (tr, id, ver)
-                && let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![tr])
-                && let Ok(wf) = WorkflowNet::try_new(net, p1, p2, vec![])
-            {
-                let pattern = Pattern::new(id, ver, wf);
-                let encoded = pattern.to_json();
-                prop_assert!(encoded.is_ok());
-                if let Ok(pj) = encoded {
-                    let decoded = Pattern::<String>::from_json(&pj);
-                    prop_assert_eq!(decoded.ok(), Some(pattern));
-                }
+            let built = tr.ok().zip(id.ok()).zip(ver).and_then(|((tr, id), ver)| {
+                let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+                let wf = WorkflowNet::try_new(net, p1, p2, vec![]).ok()?;
+                Some(Pattern::new(id, ver, wf))
+            });
+            let Some(pattern) = built else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid pattern fixture"));
+            };
+            let encoded = pattern.to_json();
+            prop_assert!(encoded.is_ok());
+            if let Ok(pj) = encoded {
+                let decoded = Pattern::<String>::from_json(&pj);
+                prop_assert_eq!(decoded.ok(), Some(pattern));
             }
         }
 
@@ -175,13 +183,12 @@ mod pattern {
             let positional = alloc::format!(r#"["{raw_id}",{raw_ver},{wf_json}]"#);
             prop_assert!(serde_json::from_str::<Pattern<String>>(&positional).is_err());
 
-            // Non-string field identifier hits PatternFieldVisitor::expecting.
-            let bad_field_key: serde::de::value::U32Deserializer<serde::de::value::Error> =
-                serde::de::value::U32Deserializer::new(u32::from(raw_ver));
-            let field_err_msg =
-                <super::super::PatternField as serde::Deserialize>::deserialize(bad_field_key)
-                    .err()
-                    .map(|e| alloc::format!("{e}"));
+            // Non-string field identifier hits PatternFieldVisitor::expecting via public Deserialize.
+            let bad_map: serde::de::value::MapDeserializer<'_, _, serde::de::value::Error> =
+                serde::de::value::MapDeserializer::new(core::iter::once((u32::from(raw_ver), 2u32)));
+            let field_err_msg = <Pattern<String> as serde::Deserialize>::deserialize(bad_map)
+                .err()
+                .map(|e| alloc::format!("{e}"));
             prop_assert!(field_err_msg.is_some_and(|msg| msg.contains("Pattern field")));
 
             // Short unknown field is echoed; >64-byte unknown field is bounded as `<oversized>`.
@@ -228,7 +235,7 @@ mod pattern {
         use schemars::JsonSchema;
         use symbiote_petri::GuardTag;
 
-        use crate::pattern::{Pattern, pattern_json_schema};
+        use symbiote_atlas::{Pattern, pattern_json_schema};
 
         proptest! {
             #[test]
@@ -254,7 +261,7 @@ mod pattern {
             use schemars::JsonSchema;
             use symbiote_petri::GuardTag;
 
-            use crate::pattern::Pattern;
+            use symbiote_atlas::Pattern;
 
             fn pick_pattern_id(action: u8, guard: u8) -> Cow<'static, str> {
                 match (action % 3, guard % 3) {

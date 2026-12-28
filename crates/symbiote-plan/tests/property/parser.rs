@@ -3,8 +3,9 @@ use alloc::string::String;
 
 use proptest::prelude::*;
 
-use crate::domain::TaskStatus;
-use crate::graph::TaskGraph;
+use symbiote_plan::{
+    PlanParseError, TaskAssignee, TaskBranch, TaskGraph, TaskStatus, TaskWorktreePath,
+};
 
 proptest! {
     #[test]
@@ -44,7 +45,7 @@ proptest! {
         );
         let is_syntax_err = matches!(
             yaml.parse::<TaskGraph>(),
-            Err(super::PlanParseError::YamlSyntax { line: 7, .. })
+            Err(PlanParseError::YamlSyntax { line: 7, .. })
         );
         prop_assert!(is_syntax_err);
     }
@@ -70,15 +71,15 @@ proptest! {
             let task = &graph.tasks()[0];
             if quoted {
                 prop_assert_eq!(
-                    task.git_branch().map(crate::domain::TaskBranch::as_str),
+                    task.git_branch().map(TaskBranch::as_str),
                     Some(token)
                 );
                 prop_assert_eq!(
-                    task.git_worktree_path().map(crate::domain::TaskWorktreePath::as_str),
+                    task.git_worktree_path().map(TaskWorktreePath::as_str),
                     Some(token)
                 );
                 prop_assert_eq!(
-                    task.assignee().map(crate::domain::TaskAssignee::as_str),
+                    task.assignee().map(TaskAssignee::as_str),
                     Some(token)
                 );
             } else {
@@ -165,7 +166,7 @@ proptest! {
         let err = yaml.parse::<TaskGraph>();
         let matches_line = matches!(
             err,
-            Err(super::PlanParseError::YamlSyntax { line, .. }) if line == expected_line
+            Err(PlanParseError::YamlSyntax { line, .. }) if line == expected_line
         );
         prop_assert!(matches_line);
     }
@@ -178,10 +179,12 @@ mod parse_plan_yaml {
 
     use proptest::prelude::*;
 
-    use crate::domain::{PlanYaml, TaskStatus};
-    use crate::parser::{PlanParseError, parse_plan_yaml};
+    use symbiote_plan::{
+        MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanParseError, PlanYaml,
+        TaskDescription, TaskGraph, TaskGraphError, TaskStatus, parse_plan_yaml,
+    };
 
-    fn parse_str(raw: &str) -> Result<crate::graph::TaskGraph, PlanParseError> {
+    fn parse_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
         let yaml = PlanYaml::try_new(raw.to_owned())
             .map_err(|err| PlanParseError::InvalidYamlDocument(err.to_string()))?;
         parse_plan_yaml(&yaml)
@@ -290,7 +293,7 @@ mod parse_plan_yaml {
             } else {
                 yaml.push_str(" [\n");
             }
-            for idx in 0..crate::domain::MAX_DEPENDS_PER_TASK {
+            for idx in 0..MAX_DEPENDS_PER_TASK {
                 let _ = writeln!(yaml, "    D-{idx},");
             }
             let _ = writeln!(yaml, "    {q}D-64{q},");
@@ -375,9 +378,9 @@ mod parse_plan_yaml {
             let yaml_obj = PlanYaml::try_new(doc.clone());
             prop_assert!(yaml_obj.is_ok());
             if let Ok(yaml_obj) = yaml_obj {
-                let parsed = crate::graph::TaskGraph::from_yaml(&yaml_obj);
+                let parsed = TaskGraph::from_yaml(&yaml_obj);
                 prop_assert!(parsed.is_ok());
-                let via_from_str = doc.parse::<crate::graph::TaskGraph>();
+                let via_from_str = doc.parse::<TaskGraph>();
                 prop_assert_eq!(&via_from_str, &parsed);
                 if let Ok(g) = parsed {
                     prop_assert_eq!(g.len(), 1);
@@ -398,7 +401,7 @@ mod parse_plan_yaml {
 
             // Top-level & document structural errors:
             prop_assert!(parse_str("tasks:\n- id:\tT-1\n  title:\tHi\n  status:\tpending\n").is_ok());
-            assert!(matches!("".parse::<crate::graph::TaskGraph>(), Err(PlanParseError::InvalidYamlDocument(_))));
+            assert!(matches!("".parse::<TaskGraph>(), Err(PlanParseError::InvalidYamlDocument(_))));
             assert!(matches!(parse_str("# only comment\n"), Err(PlanParseError::MissingTasksSection)));
             assert!(matches!(parse_str("\ttasks: []\n"), Err(PlanParseError::YamlSyntax { .. })));
             assert!(matches!(parse_str("  tasks: []\n"), Err(PlanParseError::YamlSyntax { .. })));
@@ -470,7 +473,7 @@ mod parse_plan_yaml {
                     alloc::format!("line1{blanks}line2")
                 };
                 prop_assert_eq!(
-                    g.tasks()[0].description().map(crate::domain::TaskDescription::as_str),
+                    g.tasks()[0].description().map(TaskDescription::as_str),
                     Some(expected_desc.as_str())
                 );
                 prop_assert_eq!(g.tasks()[1].description(), None);
@@ -478,7 +481,11 @@ mod parse_plan_yaml {
             // Plain continuation ending at EOF, `---`, `# comment`, non-ws `:`/`#`, empty-scalar lookahead, and rejections:
             prop_assert!(parse_str("tasks:\n- id: T-1\n  title: a:b C#dev\n  status: pending\n  description: # comment only\n  assignee: bob\n").is_ok());
             prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description:").is_ok());
-            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n    world").is_err() || parse_str("tasks:\n- id: T-1\n  title: Hello\n    world\n  status: pending\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n    world").is_err());
+            prop_assert!(
+                parse_str("tasks:\n- id: T-1\n  title: Hello\n    world\n  status: pending\n")
+                    .is_ok()
+            );
             prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description: start\n    # comment stops plain\n").is_ok());
             prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description: start\n  git_branch: br\n").is_ok());
             prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description: start").is_ok());
@@ -554,7 +561,7 @@ mod parse_plan_yaml {
                     "a\"b\\c/d\0e\x07f\x08g\th\ti\nj\x0Bk\x0Cl\rm\x1Bn o\u{0085}p\u{00A0}q\u{2028}r\u{2029}s\tt\x1Au\u{00AF}vAwB {blanks}cont{expected_fold}end"
                 );
                 prop_assert_eq!(
-                    g.tasks()[0].description().map(crate::domain::TaskDescription::as_str),
+                    g.tasks()[0].description().map(symbiote_plan::TaskDescription::as_str),
                     Some(expected.as_str())
                 );
             }
@@ -636,7 +643,7 @@ mod parse_plan_yaml {
             if let Ok(graph) = parsed_desc {
                 let expected = alloc::format!("<{}>", char::from(byte));
                 prop_assert_eq!(
-                    graph.tasks()[0].description().map(crate::domain::TaskDescription::as_str),
+                    graph.tasks()[0].description().map(symbiote_plan::TaskDescription::as_str),
                     Some(expected.as_str())
                 );
             }
@@ -676,7 +683,7 @@ mod parse_plan_yaml {
             if let Ok(graph) = parsed_single {
                 let expected = alloc::format!("<{decoded}>");
                 prop_assert_eq!(
-                    graph.tasks()[0].description().map(crate::domain::TaskDescription::as_str),
+                    graph.tasks()[0].description().map(symbiote_plan::TaskDescription::as_str),
                     Some(expected.as_str())
                 );
             }
@@ -859,27 +866,27 @@ mod parse_plan_yaml {
             extra in 1usize..=2,
         ) {
             // > MAX_PLAN_YAML_BYTES via FromStr:
-            let huge = "a".repeat(crate::domain::MAX_PLAN_YAML_BYTES + extra);
+            let huge = "a".repeat(MAX_PLAN_YAML_BYTES + extra);
             let is_huge_err = matches!(
-                huge.parse::<crate::graph::TaskGraph>(),
+                huge.parse::<TaskGraph>(),
                 Err(PlanParseError::InvalidYamlDocument(_))
             );
             prop_assert!(is_huge_err);
 
             // > MAX_PLAN_TASKS in YAML:
             let mut many_tasks = String::from("tasks:\n");
-            for i in 0..=crate::domain::MAX_PLAN_TASKS {
+            for i in 0..=MAX_PLAN_TASKS {
                 let _ = writeln!(many_tasks, "- id: T-{i}\n  title: T {i}\n  status: pending");
             }
             let is_too_many = matches!(
                 parse_str(&many_tasks),
-                Err(PlanParseError::InvalidGraph(crate::graph::TaskGraphError::TooManyTasks { .. }))
+                Err(PlanParseError::InvalidGraph(TaskGraphError::TooManyTasks { .. }))
             );
             prop_assert!(is_too_many);
 
             // > MAX_DEPENDS_PER_TASK in block depends_on:
             let mut many_deps = String::from("tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on:\n");
-            for i in 0..=crate::domain::MAX_DEPENDS_PER_TASK {
+            for i in 0..=MAX_DEPENDS_PER_TASK {
                 let _ = writeln!(many_deps, "    - D-{i}");
             }
             let is_too_many_deps = matches!(
@@ -891,7 +898,7 @@ mod parse_plan_yaml {
             // > MAX_DEPENDS_PER_TASK in git_prerequisites:
             let oid = "0123456789abcdef0123456789abcdef01234567";
             let mut many_gp = String::from("tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n");
-            for i in 0..=crate::domain::MAX_DEPENDS_PER_TASK {
+            for i in 0..=MAX_DEPENDS_PER_TASK {
                 let _ = writeln!(many_gp, "    - id: P-{i}\n      revision: {oid}\n      first_consumer: {oid}");
             }
             let is_too_many_gp = matches!(
@@ -1118,7 +1125,7 @@ mod parse_plan_yaml {
                     alloc::format!("{body}\n{body}")
                 };
                 prop_assert_eq!(
-                    graph.tasks()[0].description().map(crate::domain::TaskDescription::as_str),
+                    graph.tasks()[0].description().map(symbiote_plan::TaskDescription::as_str),
                     Some(expected.as_str())
                 );
             }

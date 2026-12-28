@@ -160,35 +160,24 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// Compute the 64-character lowercase hexadecimal FIPS 180-4 SHA-256 digest of `bytes`.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
-
-    let digest = sha256(bytes);
+    let hex_bytes = sha256_hex_bytes(bytes);
     let mut hex = String::with_capacity(64);
-    for byte in digest {
-        hex.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        hex.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+    for byte in hex_bytes {
+        hex.push(char::from(byte));
     }
     hex
 }
 
-/// Constant-time equality comparison over byte slices.
-#[inline]
+/// Compute the 64-byte lowercase hexadecimal ASCII FIPS 180-4 SHA-256 digest of `bytes`.
 #[must_use]
-pub(crate) fn constant_time_eq_bytes(lhs: &[u8], rhs: &[u8]) -> bool {
-    if lhs.len() != rhs.len() {
-        return false;
+pub(crate) fn sha256_hex_bytes(bytes: &[u8]) -> [u8; 64] {
+    const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
+
+    let digest = sha256(bytes);
+    let mut out = [0u8; 64];
+    for (idx, byte) in digest.into_iter().enumerate() {
+        out[idx * 2] = HEX_DIGITS[usize::from(byte >> 4)];
+        out[idx * 2 + 1] = HEX_DIGITS[usize::from(byte & 0x0f)];
     }
-    let mut diff = 0u8;
-    for (&left, &right) in lhs.iter().zip(rhs.iter()) {
-        diff |= left ^ right;
-    }
-    diff == 0
+    out
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/sha256.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/sha256.rs"]
-mod proptests;

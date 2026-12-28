@@ -21,6 +21,9 @@ const _: () = assert!(PETRI_MAX_PLACES == MAX_PLACES);
 const _: () = assert!(PETRI_MAX_TRANSITIONS == MAX_TRANSITIONS);
 const _: () = assert!(PETRI_MAX_TRANSITIONS == crate::domain::MAX_PLAN_TASKS);
 const _: () = assert!(PETRI_MAX_INPUT_PORTS == MAX_INPUT_PORTS);
+const _: () = assert!(crate::domain::MAX_DEPENDS_PER_TASK <= PETRI_MAX_INPUT_PORTS);
+const _: () =
+    assert!(crate::domain::MAX_PLAN_TASKS * crate::domain::MAX_DEPENDS_PER_TASK == 65_536);
 const _: () = assert!(PETRI_MAX_OUTPUT_PLACES == MAX_OUTPUT_PLACES);
 const _: () = assert!(PLAN_FIRST_TASK_CAP == FIRST_TASK_CAPABILITY_ID);
 const _: () = assert!(PLAN_LAST_TASK_CAP == LAST_TASK_CAPABILITY_ID);
@@ -44,36 +47,6 @@ const _: () = assert!(PLAN_MAX_TASK_TRIES == MAX_TASK_TRIES);
 const _: () = assert!(PLAN_WORK_DONE_GUARD_RAW == WORK_DONE_GUARD.as_u16());
 const _: () = assert!(PLAN_GATE_PASS_GUARD_RAW == GATE_PASS_GUARD.as_u16());
 const _: () = assert!(PLAN_GATE_FAIL_GUARD_RAW == GATE_FAIL_GUARD.as_u16());
-
-/// Topological counts summarizing a filtered `TaskGraph` prior to `WorkflowNet` compilation.
-#[verin::model]
-#[verin::check(
-    InconsistentTopology,
-    "task topology counts must satisfy acyclic DAG degree invariants",
-    exec = Self::check_consistent,
-    spec = Self::spec_consistent
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlanTopology {
-    /// Number of tasks in the filtered subgraph (`0..=1024`).
-    #[verin(0..=1024)]
-    tasks: usize,
-    /// Number of internal dependency edges (`0..=65536`).
-    #[verin(0..=65536)]
-    edges: usize,
-    /// Number of root tasks with zero in-subgraph dependencies (`0..=1024`).
-    #[verin(0..=1024)]
-    roots: usize,
-    /// Number of leaf tasks with zero in-subgraph dependents (`0..=1024`).
-    #[verin(0..=1024)]
-    leaves: usize,
-    /// Maximum in-subgraph dependency count across all tasks (`0..=1024`).
-    #[verin(0..=1024)]
-    max_in_degree: usize,
-    /// Maximum in-subgraph dependent count across all tasks (`0..=1024`).
-    #[verin(0..=1024)]
-    max_out_degree: usize,
-}
 
 /// Exact `Place` and `Transition` resource budget verified against `symbiote-petri` bounds.
 #[verin::model]
@@ -171,7 +144,110 @@ verin::verus! {
     pub const MAX_COMPILED_PLAN_TICKS: u16 =
         (PETRI_MAX_TRANSITIONS as u16) * PLAN_TRANSITION_LIFECYCLE_TICKS + PLAN_COMPLETION_TICKS;
 
+    /// Crate-internal topological counts summarizing a validated `TaskGraph` prior to
+    /// `WorkflowNet` compilation.
+    ///
+    /// Kept crate-internal because arbitrary 6-tuples `(tasks, edges, roots, leaves,
+    /// max_in_degree, max_out_degree)` admit mathematically impossible simple-DAG
+    /// degree sequences; only [`crate::TaskGraph::compiled_budget`] derives instances
+    /// from an actual acyclic `TaskGraph`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct PlanTopology {
+        tasks: usize,
+        edges: usize,
+        roots: usize,
+        leaves: usize,
+        max_in_degree: usize,
+        max_out_degree: usize,
+    }
+
     impl PlanTopology {
+        #[verifier::type_invariant]
+        closed spec fn inv(&self) -> bool {
+            self.tasks <= PETRI_MAX_TRANSITIONS
+                && self.edges <= 65_536
+                && self.roots <= PETRI_MAX_TRANSITIONS
+                && self.leaves <= PETRI_MAX_TRANSITIONS
+                && self.max_in_degree <= PETRI_MAX_INPUT_PORTS
+                && self.max_out_degree <= PETRI_MAX_TRANSITIONS
+                && Self::spec_consistent(
+                    self.tasks,
+                    self.edges,
+                    self.roots,
+                    self.leaves,
+                    self.max_in_degree,
+                    self.max_out_degree,
+                )
+        }
+
+        /// Spec projection of task count.
+        pub(crate) closed spec fn spec_tasks(self) -> usize {
+            self.tasks
+        }
+
+        /// Spec projection of internal edge count.
+        pub(crate) closed spec fn spec_edges(self) -> usize {
+            self.edges
+        }
+
+        /// Spec projection of root count.
+        pub(crate) closed spec fn spec_roots(self) -> usize {
+            self.roots
+        }
+
+        /// Spec projection of leaf count.
+        pub(crate) closed spec fn spec_leaves(self) -> usize {
+            self.leaves
+        }
+
+        /// Spec projection of maximum in-degree.
+        pub(crate) closed spec fn spec_max_in_degree(self) -> usize {
+            self.max_in_degree
+        }
+
+        /// Spec projection of maximum out-degree.
+        pub(crate) closed spec fn spec_max_out_degree(self) -> usize {
+            self.max_out_degree
+        }
+
+        /// Construct a crate-internal [`PlanTopology`] from degree counts already derived
+        /// from a validated acyclic [`crate::TaskGraph`].
+        #[inline]
+        #[must_use]
+        pub(crate) const fn from_validated_dag(
+            tasks: usize,
+            edges: usize,
+            roots: usize,
+            leaves: usize,
+            max_in_degree: usize,
+            max_out_degree: usize,
+        ) -> (out: Self)
+            requires
+                tasks <= PETRI_MAX_TRANSITIONS,
+                edges <= 65_536,
+                roots <= PETRI_MAX_TRANSITIONS,
+                leaves <= PETRI_MAX_TRANSITIONS,
+                max_in_degree <= PETRI_MAX_INPUT_PORTS,
+                max_out_degree <= PETRI_MAX_TRANSITIONS,
+                Self::spec_consistent(
+                    tasks,
+                    edges,
+                    roots,
+                    leaves,
+                    max_in_degree,
+                    max_out_degree,
+                ),
+            ensures
+                out.spec_tasks() == tasks,
+                out.spec_edges() == edges,
+                out.spec_roots() == roots,
+                out.spec_leaves() == leaves,
+                out.spec_max_in_degree() == max_in_degree,
+                out.spec_max_out_degree() == max_out_degree,
+        {
+            Self { tasks, edges, roots, leaves, max_in_degree, max_out_degree }
+        }
+
         /// Specification predicate enforcing finite simple DAG structural invariants:
         ///
         /// - Empty graphs (`tasks == 0`) have zero edges, roots, leaves, and degrees.
@@ -182,7 +258,7 @@ verin::verus! {
         ///   root and one leaf, strictly fewer than `tasks` roots and leaves, positive
         ///   bounded degrees, edge counts consistent with non-root/non-leaf counts,
         ///   and at most `tasks * (tasks - 1) / 2` simple-DAG edges.
-        pub open spec fn spec_consistent(
+        pub(crate) open spec fn spec_consistent(
             tasks: usize,
             edges: usize,
             roots: usize,
@@ -225,106 +301,6 @@ verin::verus! {
                     } else {
                         ((tasks - leaves) as int) * ((tasks - roots) as int)
                     }
-            }
-        }
-
-        /// Executable predicate matching [`Self::spec_consistent`].
-        #[inline]
-        #[expect(
-            clippy::trivially_copy_pass_by_ref,
-            reason = "verin::check passes model fields by shared reference"
-        )]
-        const fn check_consistent(
-            tasks: &usize,
-            edges: &usize,
-            roots: &usize,
-            leaves: &usize,
-            max_in_degree: &usize,
-            max_out_degree: &usize,
-        ) -> (out: bool)
-            ensures
-                out == Self::spec_consistent(
-                    *tasks,
-                    *edges,
-                    *roots,
-                    *leaves,
-                    *max_in_degree,
-                    *max_out_degree,
-                ),
-        {
-            let tasks = *tasks;
-            let edges = *edges;
-            let roots = *roots;
-            let leaves = *leaves;
-            let max_in_degree = *max_in_degree;
-            let max_out_degree = *max_out_degree;
-
-            if tasks == 0 {
-                edges == 0
-                    && roots == 0
-                    && leaves == 0
-                    && max_in_degree == 0
-                    && max_out_degree == 0
-            } else if edges == 0 {
-                roots == tasks
-                    && leaves == tasks
-                    && max_in_degree == 0
-                    && max_out_degree == 0
-            } else if roots >= 1
-                && roots < tasks
-                && leaves >= 1
-                && leaves < tasks
-                && max_in_degree >= 1
-                && max_in_degree <= tasks - leaves
-                && max_in_degree <= edges
-                && max_out_degree >= 1
-                && max_out_degree <= tasks - roots
-                && max_out_degree <= edges
-                && edges >= tasks - roots
-                && max_in_degree - 1 <= edges - (tasks - roots)
-                && (edges - 1) / max_in_degree < tasks - roots
-                && edges >= tasks - leaves
-                && max_out_degree - 1 <= edges - (tasks - leaves)
-                && (edges - 1) / max_out_degree < tasks - leaves
-            {
-                let t = tasks as u128;
-                let r = roots as u128;
-                let l = leaves as u128;
-                proof {
-                    assert((t as int) * ((t - 1) as int) <= u128::MAX as int)
-                        by (nonlinear_arith)
-                        requires
-                            2 <= t as int,
-                            t as int <= u64::MAX as int;
-                    if r + l <= t {
-                        assert(
-                            (r as int) * ((r - 1) as int) / 2
-                                + (l as int) * ((l - 1) as int) / 2
-                                <= (t as int) * ((t - 1) as int) / 2
-                        ) by (nonlinear_arith)
-                            requires
-                                1 <= r as int,
-                                1 <= l as int,
-                                (r as int) + (l as int) <= t as int;
-                    } else {
-                        assert(((t - l) as int) * ((t - r) as int) <= u128::MAX as int)
-                            by (nonlinear_arith)
-                            requires
-                                1 <= r as int,
-                                (r as int) < (t as int),
-                                1 <= l as int,
-                                (l as int) < (t as int),
-                                t as int <= u64::MAX as int;
-                    }
-                }
-                let max_edges = if r + l <= t {
-                    t * (t - 1) / 2 - r * (r - 1) / 2 - l * (l - 1) / 2
-                } else {
-                    (t - l) * (t - r)
-                };
-                (edges as u128) <= max_edges
-            } else {
-                false
             }
         }
     }
@@ -525,7 +501,7 @@ verin::verus! {
         clippy::too_many_lines,
         reason = "Verus proof blocks and specification clauses expand the source line span"
     )]
-    pub fn compiled_net_budget(topology: PlanTopology) -> (out: Option<CompiledBudget>)
+    pub(crate) fn compiled_net_budget(topology: PlanTopology) -> (out: Option<CompiledBudget>)
         ensures
             out.is_some() <==> (
                 topology.spec_tasks() > 0
@@ -570,17 +546,16 @@ verin::verus! {
                 && (topology.spec_leaves() > 1 ==> topology.spec_leaves() <= PETRI_MAX_INPUT_PORTS)
             ),
     {
-        let tasks = *topology.tasks();
-        let edges = *topology.edges();
-        let roots = *topology.roots();
-        let leaves = *topology.leaves();
-        let max_in_degree = *topology.max_in_degree();
-        let max_out_degree = *topology.max_out_degree();
+        proof {
+            vstd::prelude::use_type_invariant(&topology);
+        }
+        let tasks = topology.tasks;
+        let edges = topology.edges;
+        let roots = topology.roots;
+        let leaves = topology.leaves;
+        let max_out_degree = topology.max_out_degree;
 
-        if tasks == 0
-            || max_in_degree > PETRI_MAX_INPUT_PORTS
-            || max_out_degree > PETRI_MAX_OUTPUT_PLACES
-        {
+        if tasks == 0 || max_out_degree > PETRI_MAX_OUTPUT_PLACES {
             return None;
         }
 
@@ -696,6 +671,233 @@ verin::verus! {
         }
 
         CompiledBudget::try_new(places, transitions, fork_transitions, join_transitions).ok()
+    }
+
+    /// Empty DAG topologies satisfy `PlanTopology::spec_consistent` iff all counts are zero.
+    proof fn lemma_empty_topology_consistent(
+        edges: usize,
+        roots: usize,
+        leaves: usize,
+        max_in: usize,
+        max_out: usize,
+    )
+        ensures
+            PlanTopology::spec_consistent(0, edges, roots, leaves, max_in, max_out)
+                <==> (edges == 0 && roots == 0 && leaves == 0 && max_in == 0 && max_out == 0),
+    {
+    }
+
+    /// Every non-empty edgeless DAG has every task as both a root and a leaf.
+    proof fn lemma_edgeless_topology_consistent(tasks: usize)
+        requires
+            1 <= tasks <= PETRI_MAX_TRANSITIONS,
+        ensures
+            PlanTopology::spec_consistent(tasks, 0, tasks, tasks, 0, 0),
+    {
+    }
+
+    /// Every single-task consistent topology is edgeless with one root and one leaf.
+    proof fn lemma_single_task_topology_forced(tracked topology: PlanTopology)
+        requires
+            topology.spec_tasks() == 1,
+        ensures
+            topology.spec_edges() == 0,
+            topology.spec_roots() == 1,
+            topology.spec_leaves() == 1,
+            topology.spec_max_in_degree() == 0,
+            topology.spec_max_out_degree() == 0,
+    {
+        vstd::prelude::use_type_invariant(&topology);
+    }
+
+    /// Every linear chain of `n >= 2` tasks satisfies `PlanTopology::spec_consistent`.
+    proof fn lemma_chain_topology_consistent(n: usize)
+        requires
+            2 <= n <= PETRI_MAX_TRANSITIONS,
+        ensures
+            PlanTopology::spec_consistent(n, (n - 1) as usize, 1, 1, 1, 1),
+    {
+        assert(((n - 1) as int) <= (n as int) * ((n - 1) as int) / 2) by (nonlinear_arith)
+            requires
+                2 <= n as int;
+    }
+
+    /// Every 1-to-`k` star fan-out DAG satisfies `PlanTopology::spec_consistent`.
+    proof fn lemma_star_fanout_topology_consistent(k: usize)
+        requires
+            1 <= k < PETRI_MAX_TRANSITIONS,
+        ensures
+            PlanTopology::spec_consistent((k + 1) as usize, k, 1, k, 1, k),
+    {
+        let t = (k + 1) as int;
+        assert(
+            t * (t - 1) / 2 - (k as int) * ((k - 1) as int) / 2 == k as int
+                && ((k as int) - 1) / (k as int) == 0
+                && ((k as int) - 1) / 1 < k as int
+        ) by (nonlinear_arith)
+            requires
+                1 <= k as int,
+                t == k as int + 1;
+    }
+
+    /// Every `k`-to-1 star fan-in DAG satisfies `PlanTopology::spec_consistent`.
+    proof fn lemma_star_fanin_topology_consistent(k: usize)
+        requires
+            1 <= k <= PETRI_MAX_INPUT_PORTS,
+        ensures
+            PlanTopology::spec_consistent((k + 1) as usize, k, k, 1, k, 1),
+    {
+        let t = (k + 1) as int;
+        assert(
+            t * (t - 1) / 2 - (k as int) * ((k - 1) as int) / 2 == k as int
+                && ((k as int) - 1) / (k as int) == 0
+                && ((k as int) - 1) / 1 < k as int
+        ) by (nonlinear_arith)
+            requires
+                1 <= k as int,
+                t == k as int + 1;
+    }
+
+    /// A complete acyclic tournament on `n` tasks reaches the exact simple-DAG edge ceiling.
+    proof fn lemma_complete_dag_reaches_exact_edge_ceiling(n: usize)
+        requires
+            2 <= n <= PETRI_MAX_INPUT_PORTS,
+        ensures
+            PlanTopology::spec_consistent(
+                n,
+                ((n as int) * ((n - 1) as int) / 2) as usize,
+                1,
+                1,
+                (n - 1) as usize,
+                (n - 1) as usize,
+            ),
+            !PlanTopology::spec_consistent(
+                n,
+                ((n as int) * ((n - 1) as int) / 2 + 1) as usize,
+                1,
+                1,
+                (n - 1) as usize,
+                (n - 1) as usize,
+            ),
+    {
+        let m = (n as int) * ((n - 1) as int) / 2;
+        assert(
+            1 <= m
+                && m + 1 <= 2048
+                && m >= (n - 1) as int
+                && (n - 1) as int - 1 <= m - ((n - 1) as int)
+                && (m - 1) / ((n - 1) as int) < (n - 1) as int
+        ) by (nonlinear_arith)
+            requires
+                2 <= n as int,
+                n as int <= 64,
+                m == (n as int) * ((n - 1) as int) / 2;
+    }
+
+    /// When `roots + leaves <= tasks`, simple-DAG consistency forbids edges among roots or leaves.
+    proof fn lemma_disjoint_root_leaf_edge_bound(tracked topology: PlanTopology)
+        requires
+            topology.spec_edges() > 0,
+            (topology.spec_roots() as int) + (topology.spec_leaves() as int)
+                <= topology.spec_tasks() as int,
+        ensures
+            (topology.spec_edges() as int)
+                <= (topology.spec_tasks() as int) * ((topology.spec_tasks() - 1) as int) / 2
+                    - (topology.spec_roots() as int) * ((topology.spec_roots() - 1) as int) / 2
+                    - (topology.spec_leaves() as int) * ((topology.spec_leaves() - 1) as int) / 2,
+    {
+        vstd::prelude::use_type_invariant(&topology);
+    }
+
+    /// When `roots + leaves > tasks`, simple-DAG consistency bounds edges by `(tasks - leaves) * (tasks - roots)`.
+    proof fn lemma_overlapping_root_leaf_edge_bound(tracked topology: PlanTopology)
+        requires
+            topology.spec_edges() > 0,
+            (topology.spec_roots() as int) + (topology.spec_leaves() as int)
+                > topology.spec_tasks() as int,
+        ensures
+            (topology.spec_edges() as int)
+                <= ((topology.spec_tasks() - topology.spec_leaves()) as int)
+                    * ((topology.spec_tasks() - topology.spec_roots()) as int),
+    {
+        vstd::prelude::use_type_invariant(&topology);
+    }
+
+    /// Any topology admitted into a `CompiledBudget` has at most `PETRI_MAX_PLACES - 2` edges.
+    proof fn lemma_admitted_topology_edges_bounded(topology: PlanTopology)
+        requires
+            topology.spec_tasks() > 0,
+            2 + topology.spec_edges()
+                + (if topology.spec_roots() > 1 { topology.spec_roots() } else { 0usize })
+                + (if topology.spec_leaves() > 1 { topology.spec_leaves() } else { 0usize })
+                <= PETRI_MAX_PLACES,
+        ensures
+            topology.spec_edges() <= PETRI_MAX_PLACES - 2,
+    {
+    }
+
+    /// Every `CompiledBudget` always allocates strictly more places than transitions.
+    proof fn lemma_compiled_budget_places_exceed_transitions(tracked budget: CompiledBudget)
+        ensures
+            budget.spec_places() > budget.spec_transitions(),
+    {
+        vstd::prelude::use_type_invariant(&budget);
+    }
+
+    /// Every `CompiledBudget` leaves at least one non-synthetic task transition.
+    proof fn lemma_compiled_budget_retains_task_transition(tracked budget: CompiledBudget)
+        ensures
+            budget.spec_fork_transitions() + budget.spec_join_transitions()
+                < budget.spec_transitions(),
+    {
+        vstd::prelude::use_type_invariant(&budget);
+    }
+
+    /// Worst-case clean ticks increase strictly with compiled transition count.
+    proof fn lemma_compiled_budget_ticks_strictly_monotonic(
+        smaller: CompiledBudget,
+        larger: CompiledBudget,
+    )
+        requires
+            smaller.spec_transitions() < larger.spec_transitions(),
+        ensures
+            (smaller.spec_transitions() as int) * (PLAN_TRANSITION_LIFECYCLE_TICKS as int)
+                + (PLAN_COMPLETION_TICKS as int)
+                < (larger.spec_transitions() as int) * (PLAN_TRANSITION_LIFECYCLE_TICKS as int)
+                    + (PLAN_COMPLETION_TICKS as int),
+    {
+    }
+
+    /// Synthetic fork/join presence forces at least 4 transitions and `transitions + 2` places.
+    proof fn lemma_synthetic_steps_enforce_lower_bounds(tracked budget: CompiledBudget)
+        requires
+            budget.spec_fork_transitions() == 1 || budget.spec_join_transitions() == 1,
+        ensures
+            budget.spec_transitions() >= 4,
+            budget.spec_places() >= budget.spec_transitions() + 2,
+    {
+        vstd::prelude::use_type_invariant(&budget);
+    }
+
+    /// Every `PlanTopology` invariant bounds `max_in_degree` within `PETRI_MAX_INPUT_PORTS`.
+    proof fn lemma_topology_in_degree_within_petri_limit(tracked topology: PlanTopology)
+        ensures
+            topology.spec_max_in_degree() <= PETRI_MAX_INPUT_PORTS,
+    {
+        vstd::prelude::use_type_invariant(&topology);
+    }
+
+    /// The three gate-loop capability bands partition `1001..=4072` in strictly ascending order.
+    proof fn lemma_capability_bands_strictly_ordered(i: usize, j: usize, k: usize)
+        requires
+            i < PETRI_MAX_TRANSITIONS,
+            j < PETRI_MAX_TRANSITIONS,
+            k < PETRI_MAX_TRANSITIONS,
+        ensures
+            (PLAN_FIRST_TASK_CAP as int) + (i as int) < (PLAN_FIRST_GATE_CAP as int) + (j as int),
+            (PLAN_FIRST_GATE_CAP as int) + (j as int)
+                < (PLAN_FIRST_GATE_PASS_CAP as int) + (k as int),
+    {
     }
 
     /// Map a canonical topological task index (`0..PETRI_MAX_TRANSITIONS`) to its
@@ -2535,11 +2737,3 @@ verin::verus! {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/proofs.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/proofs.rs"]
-mod proptests;

@@ -6,12 +6,10 @@ use alloc::vec::Vec;
 use core::error::Error;
 use core::str::FromStr;
 
-use crate::domain::{
+use symbiote_plan::{
     MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, PlanFilter, PlanTask, TaskAssignee, TaskBranch,
-    TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+    TaskDescription, TaskGraph, TaskGraphError, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
 };
-
-use super::{TaskGraph, TaskGraphError};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -120,7 +118,6 @@ mod validation {
         let tb = id("T-B")?;
         let tc = id("T-C")?;
         assert_eq!(g.dependents(&id("T-A")?), vec![&tb, &tc]);
-        assert_eq!(g.degree_counts(), (4, 4, 1, 1, 2, 2));
         assert_eq!(g.compiled_budget().map(|b| (*b.places(), *b.transitions())), Some((6, 4)));
 
         #[cfg(feature = "serde")]
@@ -262,6 +259,63 @@ mod filtering {
     }
 }
 
+#[cfg(feature = "proptest")]
+mod arb_task_status {
+    use alloc::collections::BTreeSet;
+    use proptest::strategy::{Strategy as _, ValueTree as _};
+    use proptest::test_runner::TestRunner;
+
+    use super::*;
+
+    #[test]
+    fn samples_all_four_task_status_variants_deterministically() -> TestResult {
+        let strategy = symbiote_plan::arb_task_status();
+        let mut runner = TestRunner::deterministic();
+        let mut seen = BTreeSet::new();
+        for _ in 0..128 {
+            let status = strategy
+                .new_tree(&mut runner)
+                .map_err(|reason| format!("failed to sample arb_task_status: {reason}"))?
+                .current();
+            seen.insert(status.as_str());
+            if seen.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 4);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "proptest")]
+mod arb_plan_filter {
+    use alloc::collections::BTreeSet;
+    use proptest::strategy::{Strategy as _, ValueTree as _};
+    use proptest::test_runner::TestRunner;
+
+    use super::*;
+
+    #[test]
+    fn samples_all_three_plan_filter_variants_deterministically() -> TestResult {
+        let strategy = symbiote_plan::arb_plan_filter();
+        let mut runner = TestRunner::deterministic();
+        let mut seen = BTreeSet::new();
+        for _ in 0..64 {
+            let filter = strategy
+                .new_tree(&mut runner)
+                .map_err(|reason| format!("failed to sample arb_plan_filter: {reason}"))?
+                .current();
+            seen.insert(filter.as_str());
+            if seen.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 3);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "proptest")]
 mod arb_task_graph {
     use alloc::collections::BTreeSet;
     use proptest::strategy::{Strategy as _, ValueTree as _};
@@ -299,49 +353,7 @@ mod arb_task_graph {
         }
         assert_eq!(legal.len(), 16);
 
-        let mut supported = BTreeSet::new();
-        for flag in 0..super::super::TASK_METADATA_FLAG_COMBINATIONS {
-            for reversed in [false, true] {
-                let graph = super::super::build_proptest_task_graph(
-                    &[TaskStatus::Pending],
-                    &[],
-                    &[flag],
-                    reversed,
-                )
-                .ok_or("one-task generator must produce a valid TaskGraph")?;
-                supported.insert(metadata_mask(&graph.tasks()[0]));
-            }
-        }
-        assert_eq!(supported, legal);
-
-        let short_mask_graph = super::super::build_proptest_task_graph(
-            &[TaskStatus::Pending, TaskStatus::Pending],
-            &[],
-            &[0, 15],
-            false,
-        )
-        .ok_or("two-task generator with empty edge_mask must succeed")?;
-        assert_eq!(short_mask_graph.tasks().len(), 2);
-
-        let edge_off_graph = super::super::build_proptest_task_graph(
-            &[TaskStatus::Pending, TaskStatus::Pending],
-            &[false],
-            &[0, 0],
-            false,
-        )
-        .ok_or("two-task generator with false edge_mask must succeed")?;
-        assert_eq!(edge_off_graph.tasks()[1].depends_on().len(), 0);
-
-        let edge_on_graph = super::super::build_proptest_task_graph(
-            &[TaskStatus::Pending, TaskStatus::Pending],
-            &[true],
-            &[0, 0],
-            false,
-        )
-        .ok_or("two-task generator with true edge_mask must succeed")?;
-        assert_eq!(edge_on_graph.tasks()[1].depends_on().len(), 1);
-
-        let filter_strategy = super::super::arb_plan_filter();
+        let filter_strategy = symbiote_plan::arb_plan_filter();
         let mut filter_runner = TestRunner::deterministic();
         let mut seen_filters = BTreeSet::new();
         for _ in 0..64 {
@@ -356,7 +368,7 @@ mod arb_task_graph {
         }
         assert_eq!(seen_filters.len(), 3);
 
-        let strategy = super::super::arb_task_graph(1);
+        let strategy = symbiote_plan::arb_task_graph(1);
         let mut runner = TestRunner::deterministic();
         let mut sampled = BTreeSet::new();
         for _ in 0..512 {
@@ -370,19 +382,192 @@ mod arb_task_graph {
             }
         }
         assert_eq!(sampled, legal);
+
+        let multi_strategy = symbiote_plan::arb_task_graph(2);
+        let mut saw_edge = false;
+        let mut saw_edgeless_pair = false;
+        for _ in 0..64 {
+            let graph = multi_strategy
+                .new_tree(&mut runner)
+                .map_err(|reason| format!("failed to sample multi-task arb_task_graph: {reason}"))?
+                .current();
+            if graph.len() == 2 {
+                if graph.tasks().iter().any(|task| !task.depends_on().is_empty()) {
+                    saw_edge = true;
+                } else {
+                    saw_edgeless_pair = true;
+                }
+            }
+            if saw_edge && saw_edgeless_pair {
+                break;
+            }
+        }
+        assert!(saw_edge && saw_edgeless_pair);
         Ok(())
     }
 }
 
-#[cfg(feature = "serde")]
 mod task_graph {
+    use super::*;
+
+    mod compiled_budget {
+        use super::*;
+        use symbiote_plan::{
+            PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS,
+        };
+
+        #[test]
+        fn computes_exact_counts_for_single_diamond_and_multi_root_multi_leaf_shapes() -> TestResult
+        {
+            let empty = TaskGraph::try_new(Vec::new())?;
+            assert_eq!(empty.compiled_budget(), None);
+
+            let single = TaskGraph::try_new(vec![make_task("T-1", TaskStatus::Pending, &[])?])?;
+            assert_eq!(
+                single.compiled_budget().map(|b| (
+                    *b.places(),
+                    *b.transitions(),
+                    *b.fork_transitions(),
+                    *b.join_transitions(),
+                    b.has_fork(),
+                    b.has_join(),
+                )),
+                Some((2, 1, 0, 0, false, false))
+            );
+
+            let diamond = TaskGraph::try_new(vec![
+                make_task("T-A", TaskStatus::Pending, &[])?,
+                make_task("T-B", TaskStatus::Pending, &["T-A"])?,
+                make_task("T-C", TaskStatus::Pending, &["T-A"])?,
+                make_task("T-D", TaskStatus::Pending, &["T-B", "T-C"])?,
+            ])?;
+            assert_eq!(
+                diamond.compiled_budget().map(|b| (
+                    *b.places(),
+                    *b.transitions(),
+                    b.has_fork(),
+                    b.has_join()
+                )),
+                Some((6, 4, false, false))
+            );
+
+            // 3 roots, 3 leaves, 7 tasks, 6 edges: fork + join -> 14 places, 9 transitions.
+            let multi = TaskGraph::try_new(vec![
+                make_task("R-1", TaskStatus::Pending, &[])?,
+                make_task("R-2", TaskStatus::Pending, &[])?,
+                make_task("R-3", TaskStatus::Pending, &[])?,
+                make_task("MID", TaskStatus::Pending, &["R-1", "R-2", "R-3"])?,
+                make_task("L-1", TaskStatus::Pending, &["MID"])?,
+                make_task("L-2", TaskStatus::Pending, &["MID"])?,
+                make_task("L-3", TaskStatus::Pending, &["MID"])?,
+            ])?;
+            assert_eq!(
+                multi.compiled_budget().map(|b| (
+                    *b.places(),
+                    *b.transitions(),
+                    *b.fork_transitions(),
+                    *b.join_transitions(),
+                    b.has_fork(),
+                    b.has_join(),
+                )),
+                Some((14, 9, 1, 1, true, true))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_every_reachable_petri_limit_overflow_and_accepts_exact_bounds() -> TestResult {
+            // max_out_degree == 64 fits; 65-child fan with C-000 -> C-001 keeps leaves == 64 so
+            // ONLY max_out_degree == 65 triggers None (separated from leaf-count overflow).
+            let mut fan64 = vec![make_task("ROOT", TaskStatus::Pending, &[])?];
+            for idx in 0..PETRI_MAX_OUTPUT_PLACES {
+                fan64.push(make_task(&format!("C-{idx:03}"), TaskStatus::Pending, &["ROOT"])?);
+            }
+            assert!(TaskGraph::try_new(fan64)?.compiled_budget().is_some());
+            let mut fan65_out_only = vec![
+                make_task("ROOT", TaskStatus::Pending, &[])?,
+                make_task("C-000", TaskStatus::Pending, &["ROOT"])?,
+                make_task("C-001", TaskStatus::Pending, &["ROOT", "C-000"])?,
+            ];
+            for idx in 2..=PETRI_MAX_OUTPUT_PLACES {
+                fan65_out_only.push(make_task(
+                    &format!("C-{idx:03}"),
+                    TaskStatus::Pending,
+                    &["ROOT"],
+                )?);
+            }
+            assert_eq!(TaskGraph::try_new(fan65_out_only)?.compiled_budget(), None);
+
+            // roots == 64 fits; 65 roots with a sink consuming R-000 and R-001 keeps leaves == 64
+            // so ONLY roots == 65 triggers None (separated from leaf-count overflow).
+            let mut roots64 = Vec::with_capacity(PETRI_MAX_OUTPUT_PLACES + 2);
+            for idx in 0..PETRI_MAX_OUTPUT_PLACES {
+                roots64.push(make_task(&format!("R-{idx:03}"), TaskStatus::Pending, &[])?);
+            }
+            assert!(TaskGraph::try_new(roots64.clone())?.compiled_budget().is_some());
+            roots64.push(make_task("R-OVER", TaskStatus::Pending, &[])?);
+            roots64.push(make_task("SINK", TaskStatus::Pending, &["R-000", "R-001"])?);
+            assert_eq!(TaskGraph::try_new(roots64)?.compiled_budget(), None);
+
+            // leaves == 65 (with max_out_degree <= 33 and roots == 1) returns None.
+            let mut wide_leaves = vec![
+                make_task("R0", TaskStatus::Pending, &[])?,
+                make_task("M1", TaskStatus::Pending, &["R0"])?,
+                make_task("M2", TaskStatus::Pending, &["R0"])?,
+            ];
+            for idx in 0..=PETRI_MAX_INPUT_PORTS {
+                let parent = if idx < 33 { "M1" } else { "M2" };
+                wide_leaves.push(make_task(
+                    &format!("L-{idx:03}"),
+                    TaskStatus::Pending,
+                    &[parent],
+                )?);
+            }
+            assert_eq!(TaskGraph::try_new(wide_leaves)?.compiled_budget(), None);
+
+            // 1023-task chain has 1024 places and 1023 transitions (fits exact place bound).
+            let mut chain1023 = Vec::with_capacity(PETRI_MAX_TRANSITIONS);
+            for idx in 0..(PETRI_MAX_PLACES - 1) {
+                let prev = (idx > 0).then(|| format!("CH-{:04}", idx - 1));
+                let deps: Vec<&str> = prev.as_deref().into_iter().collect();
+                chain1023.push(make_task(&format!("CH-{idx:04}"), TaskStatus::Pending, &deps)?);
+            }
+            assert_eq!(
+                TaskGraph::try_new(chain1023.clone())?
+                    .compiled_budget()
+                    .map(|b| (*b.places(), *b.transitions())),
+                Some((PETRI_MAX_PLACES, PETRI_MAX_PLACES - 1))
+            );
+            // 1024-task chain exceeds PETRI_MAX_PLACES (2 + 1023 = 1025).
+            chain1023.push(make_task("CH-1023", TaskStatus::Pending, &["CH-1022"])?);
+            assert_eq!(TaskGraph::try_new(chain1023)?.compiled_budget(), None);
+
+            // 1024 tasks in two 512-task chains: 1024 + fork + join = 1026 > PETRI_MAX_TRANSITIONS.
+            let mut two_chains = Vec::with_capacity(PETRI_MAX_TRANSITIONS);
+            for branch in 0..2usize {
+                for idx in 0..512usize {
+                    let prev = (idx > 0).then(|| format!("B{branch}-{:03}", idx - 1));
+                    let deps: Vec<&str> = prev.as_deref().into_iter().collect();
+                    two_chains.push(make_task(
+                        &format!("B{branch}-{idx:03}"),
+                        TaskStatus::Pending,
+                        &deps,
+                    )?);
+                }
+            }
+            assert_eq!(TaskGraph::try_new(two_chains)?.compiled_budget(), None);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "serde")]
     mod deserialize {
         #[expect(
             clippy::module_inception,
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::TaskGraph;
+            use symbiote_plan::TaskGraph;
 
             #[test]
             fn rejects_non_object_wire_values() {

@@ -3,17 +3,18 @@ use alloc::vec::Vec;
 
 use symbiote_petri::{ColoredToken, TransitionId};
 
-use super::{
-    GUARD_PIPELINE_APPROVED, GUARD_PIPELINE_REVISE, GUARD_REVIEW_CLEAN, GUARD_REVIEW_FINDINGS,
-    builtin_sdlc_patterns, register_builtin_sdlc_patterns, sdlc_full_pipeline_pattern,
-    sdlc_implement_and_gate_pattern, sdlc_integrate_pattern, sdlc_review_and_fixup_pattern,
-};
-use crate::action::{ModelName, ProviderFamily, TokenBudget};
-use crate::catalog::{CatalogError, InMemoryPatternCatalog, PatternCatalog};
-use crate::id::{PatternId, PatternVersion};
 #[cfg(feature = "serde")]
-use crate::pattern::Pattern;
-use crate::routing::{ModelRoute, RoutingPolicy};
+use symbiote_atlas::Pattern;
+use symbiote_atlas::{
+    CatalogError, GUARD_PIPELINE_APPROVED, GUARD_PIPELINE_REVISE, GUARD_REVIEW_CLEAN,
+    GUARD_REVIEW_FINDINGS, InMemoryPatternCatalog, ModelName, ModelRoute, PatternCatalog,
+    PatternId, PatternVersion, ProviderFamily, RoutingPolicy, TokenBudget, builtin_sdlc_patterns,
+    register_builtin_sdlc_patterns, sdlc_full_pipeline_pattern, sdlc_implement_and_gate_pattern,
+    sdlc_integrate_pattern, sdlc_review_and_fixup_pattern,
+};
+
+#[path = "../common/sdlc_test_support.rs"]
+mod test_support;
 
 fn sample_policy() -> Option<RoutingPolicy> {
     let make = |provider: ProviderFamily, model: &str, budget: TokenBudget| {
@@ -156,7 +157,7 @@ mod sdlc_full_pipeline_pattern {
     use symbiote_petri::TransitionBody;
 
     use super::*;
-    use crate::action::{CapabilityClass, NativeOperation, StepLabel, WorkflowAction};
+    use symbiote_atlas::{CapabilityClass, NativeOperation, StepLabel, WorkflowAction};
 
     #[test]
     fn composes_guarded_revision_composite_with_more_native_than_llm_transitions() {
@@ -312,10 +313,9 @@ mod builtin_sdlc_patterns {
 }
 
 mod register_builtin_sdlc_patterns {
-    use super::super::test_support::BatchOnlyCatalog;
+    use super::test_support::BatchOnlyCatalog;
     use super::*;
-    use crate::action::WorkflowAction;
-    use crate::pattern::Pattern;
+    use symbiote_atlas::{Pattern, WorkflowAction};
     use symbiote_petri::GuardTag;
 
     struct RecordingCatalog {

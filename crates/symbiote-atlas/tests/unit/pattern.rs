@@ -8,11 +8,10 @@ use symbiote_petri::GuardTag;
 use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
 
 #[cfg(feature = "schemars")]
-use super::pattern_json_schema;
+use symbiote_atlas::pattern_json_schema;
 #[cfg(feature = "serde")]
-use super::{MAX_PATTERN_JSON_BYTES, PatternSerializeError};
-use super::{Pattern, PatternJson};
-use crate::id::{PatternId, PatternVersion};
+use symbiote_atlas::{MAX_PATTERN_JSON_BYTES, PatternSerializeError};
+use symbiote_atlas::{Pattern, PatternId, PatternJson, PatternVersion};
 
 mod pattern_json {
     use super::*;
@@ -65,6 +64,10 @@ fn sample_workflow(action: &str) -> Option<WorkflowNet<String>> {
     .and_then(|net| WorkflowNet::try_new(net, p1, p2, vec![]).ok())
 }
 
+#[expect(
+    clippy::module_inception,
+    reason = "RTI owner path mirrors module pattern and type Pattern"
+)]
 mod pattern {
     use super::*;
 
@@ -192,11 +195,11 @@ mod pattern {
             assert_eq!(Pattern::<String>::from_json(&exact_pj).ok(), Some(exact_pat));
 
             // Astra's 96-composite x 100-atomic witness must stay under 1 MiB and round-trip.
-            let child_wf = crate::sequence(vec![1001u16; 100]).ok()?;
+            let child_wf = symbiote_atlas::sequence(vec![1001u16; 100]).ok()?;
             let n = 96u16;
-            let ps: Vec<PlaceId> = (1..=n + 1).filter_map(PlaceId::try_from_u16).collect();
+            let ps: Vec<PlaceId> = (1..=n + 1).map(PlaceId::try_from_u16).collect::<Option<_>>()?;
             let steps: Vec<Transition<u16>> = (1..=n)
-                .filter_map(|i| {
+                .map(|i| {
                     Transition::try_composite(
                         TransitionId::try_from_u16(i)?,
                         vec![InputPort::dependency(ps[usize::from(i - 1)], None)],
@@ -205,7 +208,7 @@ mod pattern {
                     )
                     .ok()
                 })
-                .collect();
+                .collect::<Option<_>>()?;
             let wf = WorkflowNet::try_new(
                 PetriNet::try_new(ps.clone(), steps).ok()?,
                 ps[0],
@@ -409,7 +412,7 @@ mod pattern {
             use schemars::JsonSchema;
             use symbiote_petri::GuardTag;
 
-            use crate::pattern::Pattern;
+            use symbiote_atlas::Pattern;
 
             struct PartA;
             impl JsonSchema for PartA {
@@ -546,7 +549,7 @@ mod pattern {
 }
 
 #[cfg(feature = "schemars")]
-mod pattern_json_schema_tests {
+mod pattern_json_schema {
     use super::*;
 
     #[test]

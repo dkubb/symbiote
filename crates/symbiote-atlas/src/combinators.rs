@@ -419,11 +419,3 @@ pub fn with_terminal_branch<A>(
             )
         })
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/combinators.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/combinators.rs"]
-mod proptests;

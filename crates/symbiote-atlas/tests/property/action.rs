@@ -4,10 +4,14 @@ use core::num::NonZeroU32;
 use proptest::prelude::*;
 use verin::ClosedSet;
 
-use super::{
+use symbiote_atlas::{
     CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, NativeOperation, NativeTransition,
     ProviderFamily, StepLabel, TokenBudget, WorkflowAction,
 };
+
+#[cfg(feature = "serde")]
+#[path = "../common/compact_codec.rs"]
+mod compact_codec;
 
 fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
@@ -254,19 +258,13 @@ mod workflow_action {
             op_idx in 0usize..NativeOperation::members().len(),
             cap_idx in 0usize..CapabilityClass::members().len(),
         ) {
-            let built = StepLabel::try_new(raw_label).ok().map(|label| {
+            let built = StepLabel::try_new(raw_label).ok().and_then(|label| {
                 if is_native {
-                    let op = NativeOperation::members()
-                        .get(op_idx)
-                        .copied()
-                        .unwrap_or(NativeOperation::FormatCheck);
-                    (label.clone(), WorkflowAction::native(label, op))
+                    let op = *NativeOperation::members().get(op_idx)?;
+                    Some((label.clone(), WorkflowAction::native(label, op)))
                 } else {
-                    let cap = CapabilityClass::members()
-                        .get(cap_idx)
-                        .copied()
-                        .unwrap_or(CapabilityClass::Implement);
-                    (label.clone(), WorkflowAction::llm(label, cap))
+                    let cap = *CapabilityClass::members().get(cap_idx)?;
+                    Some((label.clone(), WorkflowAction::llm(label, cap)))
                 }
             });
             prop_assert!(built.is_some());
@@ -489,7 +487,7 @@ mod workflow_action {
 
         mod serialize {
             use super::*;
-            use crate::compact_codec::{BinToken, encode_tokens};
+            use compact_codec::{BinToken, encode_tokens};
 
             proptest! {
                 #[test]
@@ -578,9 +576,7 @@ mod workflow_action {
             use alloc::string::ToString;
 
             use super::*;
-            use crate::compact_codec::{
-                BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
-            };
+            use compact_codec::{BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens};
 
             proptest! {
                 #[test]

@@ -4,7 +4,7 @@ use proptest::prelude::*;
 use symbiote_petri::{GuardTag, MAX_PLACES, MAX_TRANSITIONS, PortKind, TransitionBody};
 use verin::ClosedSet;
 
-use super::{
+use symbiote_atlas::{
     CombinatorError, JoinerMode, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
     fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
     sequence_place_count, with_terminal_branch,
@@ -170,13 +170,19 @@ mod guarded_branch {
             ],
             has_joiner in any::<bool>(),
         ) {
-            let branches: Vec<(GuardTag, usize)> = (1..=len)
-                .filter_map(|n| {
-                    u16::try_from(((n - 1) % 1024) + 1).ok().and_then(GuardTag::try_from_u16)
-                })
+            let branches: Option<Vec<(GuardTag, usize)>> = (1..=len)
                 .enumerate()
-                .map(|(idx, tag)| (tag, idx))
+                .map(|(idx, n)| {
+                    u16::try_from(((n - 1) % 1024) + 1)
+                        .ok()
+                        .and_then(GuardTag::try_from_u16)
+                        .map(|tag| (tag, idx))
+                })
                 .collect();
+            prop_assert_eq!(branches.as_ref().map(Vec::len), Some(len));
+            let Some(branches) = branches else {
+                return Err(proptest::test_runner::TestCaseError::fail("branch tags failed"));
+            };
             let joiner = has_joiner.then_some(usize::MAX);
             let result = guarded_branch(0usize, branches, joiner);
             let max = if has_joiner { MAX_TRANSITIONS - 2 } else { MAX_TRANSITIONS - 1 };
@@ -198,11 +204,12 @@ mod guarded_branch {
             raw_tag in 1u16..=1024,
             has_joiner in any::<bool>(),
         ) {
-            if let Some(tag) = GuardTag::try_from_u16(raw_tag) {
-                let joiner = has_joiner.then_some(usize::MAX);
-                let result = guarded_branch(0usize, alloc::vec![(tag, 1usize), (tag, 2usize)], joiner);
-                prop_assert_eq!(result, Err(CombinatorError::DuplicateGuard(tag)));
-            }
+            let Some(tag) = GuardTag::try_from_u16(raw_tag) else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid guard tag"));
+            };
+            let joiner = has_joiner.then_some(usize::MAX);
+            let result = guarded_branch(0usize, alloc::vec![(tag, 1usize), (tag, 2usize)], joiner);
+            prop_assert_eq!(result, Err(CombinatorError::DuplicateGuard(tag)));
         }
     }
 }

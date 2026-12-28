@@ -3,7 +3,9 @@ use core::str::FromStr;
 
 use verin::ClosedSet;
 
-use super::{ExitOutputFanout, GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints};
+use symbiote_petri::{
+    ExitOutputFanout, GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints,
+};
 
 #[test]
 fn place_id_accepts_bounds_and_rejects_outside() {
@@ -101,7 +103,7 @@ fn workflow_endpoints_rejects_identical_places() {
     );
     assert_eq!(
         WorkflowEndpoints::try_new(p1, p1),
-        Err(super::WorkflowEndpointsError::SameEntryAndExit)
+        Err(symbiote_petri::WorkflowEndpointsError::SameEntryAndExit)
     );
     assert!(WorkflowEndpoints::try_new_all(p1, p2).is_ok());
     assert!(WorkflowEndpoints::try_new_all(p1, p1).is_err());
@@ -413,9 +415,12 @@ mod workflow_endpoints {
 
             #[test]
             fn serializes_as_compact_struct_and_propagates_errors() {
-                if let Ok(endpoints) =
-                    WorkflowEndpoints::try_new(PlaceId::const_new::<1>(), PlaceId::const_new::<2>())
-                {
+                let endpoints = WorkflowEndpoints::try_new(
+                    PlaceId::const_new::<1>(),
+                    PlaceId::const_new::<2>(),
+                );
+                assert!(endpoints.is_ok());
+                if let Ok(endpoints) = endpoints {
                     assert_eq!(
                         serde::Serialize::serialize(
                             &endpoints,

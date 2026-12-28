@@ -4,7 +4,7 @@ use symbiote_context::{ContextId, MAX_CONTEXT_ITEMS};
 use symbiote_event_log::{CausalDepth, EventCapacity, EventId};
 use symbiote_petri::{ExitOutputFanout, GuardTag, PlaceId, PortKind};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Map, Seq, SpecNeg, int, nat, old, seq};
+use vstd::prelude::{Map, Seq, SpecBitOr, SpecBitXor, SpecNeg, int, nat, old, seq};
 
 use crate::domain::{
     CoordinatorSteeringState, EpochMillis, ExpansionState, FailureKind, JobLifecycle, JobPhase,
@@ -3271,9 +3271,18 @@ verin::verus! {
             decreases dependencies@.len() - idx,
         {
             let other = dependencies[idx];
-            if *other.0.producer() != *first.0.producer() || *other.0.seq() != *first.0.seq()
-                || other.1.as_u64() != first.1.as_u64()
-            {
+            let p_a = u64::from(*other.0.producer());
+            let p_b = u64::from(*first.0.producer());
+            let s_a = *other.0.seq();
+            let s_b = *first.0.seq();
+            let c_a = other.1.as_u64();
+            let c_b = first.1.as_u64();
+            let diff = (p_a ^ p_b) | (s_a ^ s_b) | (c_a ^ c_b);
+            proof {
+                assert(((p_a ^ p_b) | (s_a ^ s_b) | (c_a ^ c_b)) == 0u64
+                    <==> (p_a == p_b && s_a == s_b && c_a == c_b)) by (bit_vector);
+            }
+            if diff != 0 {
                 proof { assert(!spec_same_source(dependencies@[idx as int], dependencies@[0])); }
                 return DependencySource::Several;
             }
@@ -4055,8 +4064,8 @@ verin::verus! {
     impl JobDoubt {
         /// Spec projection of the active doubt event and its current evidence sequence.
         pub(crate) closed spec fn spec_current(&self) -> Option<(EventId, Seq<EventId>)> {
-            match self.current {
-                Some((event, evidence)) => Some((event, evidence@)),
+            match &self.current {
+                Some((event, evidence)) => Some((*event, evidence@)),
                 None => None,
             }
         }
@@ -4097,13 +4106,21 @@ verin::verus! {
 
         /// Record one retry-evidence `EventId` in the active doubt episode.
         pub(crate) fn record_evidence(&mut self, id: EventId)
+            requires
+                old(self).spec_current() is Some,
             ensures
                 final(self).spec_current()
                     == spec_doubt_step(old(self).spec_current(), DoubtStep::Record(id)),
         {
-            if let Some((_, evidence)) = &mut self.current {
-                evidence.push(id);
-            }
+            let mut owned = Self::none();
+            core::mem::swap(self, &mut owned);
+            #[expect(
+                clippy::unwrap_used,
+                reason = "Verus proves old(self).spec_current() is Some so owned.current is Some"
+            )]
+            let (in_doubt_event, mut evidence) = owned.current.unwrap();
+            evidence.push(id);
+            *self = Self { current: Some((in_doubt_event, evidence)) };
         }
 
         /// Return the evidence `EventId`s recorded in the current doubt episode, oldest first.
@@ -4117,13 +4134,7 @@ verin::verus! {
         {
             match &self.current {
                 Some((_, evidence)) => evidence.as_slice(),
-                None => {
-                    let none: &[EventId] = &[];
-                    proof {
-                        assert(none@ =~= Seq::<EventId>::empty());
-                    }
-                    none
-                }
+                None => &[],
             }
         }
 
@@ -4211,11 +4222,3 @@ impl<T> ContinuationArena<T> {
         self.entries.iter().find_map(|(rev, _, value)| (*rev == revision).then_some(value))
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/proofs.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/proofs.rs"]
-mod proptests;

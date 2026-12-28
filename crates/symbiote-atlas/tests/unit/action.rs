@@ -5,10 +5,14 @@ use core::str::FromStr;
 
 use verin::ClosedSet;
 
-use super::{
+use symbiote_atlas::{
     CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, NativeOperation, NativeTransition,
     ProviderFamily, StepLabel, TokenBudget, WorkflowAction,
 };
+
+#[cfg(feature = "serde")]
+#[path = "../common/compact_codec.rs"]
+mod compact_codec;
 
 mod native_operation {
     use super::*;
@@ -647,7 +651,7 @@ mod workflow_action {
 
         mod serialize {
             use super::*;
-            use crate::compact_codec::{BinToken, encode_tokens};
+            use compact_codec::{BinToken, encode_tokens};
 
             #[test]
             fn serializes_human_readable_json_and_compact_enum_variants() {
@@ -701,9 +705,7 @@ mod workflow_action {
         }
         mod deserialize {
             use super::*;
-            use crate::compact_codec::{
-                BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
-            };
+            use compact_codec::{BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens};
 
             #[test]
             fn deserializes_compact_enum_variants_and_rejects_invalid_discriminators() {
