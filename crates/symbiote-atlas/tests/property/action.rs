@@ -4,10 +4,14 @@ use core::num::NonZeroU32;
 use proptest::prelude::*;
 use verin::ClosedSet;
 
-use super::{
+use symbiote_atlas::{
     CapabilityClass, LlmTransition, MAX_TOKEN_BUDGET, NativeOperation, NativeTransition,
     ProviderFamily, StepLabel, TokenBudget, WorkflowAction,
 };
+
+#[cfg(feature = "serde")]
+#[path = "../common/compact_codec.rs"]
+mod compact_codec;
 
 fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
@@ -483,7 +487,7 @@ mod workflow_action {
 
         mod serialize {
             use super::*;
-            use crate::compact_codec::{BinToken, encode_tokens};
+            use compact_codec::{BinToken, encode_tokens};
 
             proptest! {
                 #[test]
@@ -572,9 +576,7 @@ mod workflow_action {
             use alloc::string::ToString;
 
             use super::*;
-            use crate::compact_codec::{
-                BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
-            };
+            use compact_codec::{BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens};
 
             proptest! {
                 #[test]

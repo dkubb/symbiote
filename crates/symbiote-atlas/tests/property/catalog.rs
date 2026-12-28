@@ -7,10 +7,10 @@ use alloc::vec::Vec;
 
 use proptest::prelude::*;
 
-use super::{CatalogError, InMemoryPatternCatalog, PatternCatalog};
-use crate::combinators::sequence;
-use crate::id::{PatternId, PatternVersion};
-use crate::pattern::Pattern;
+use symbiote_atlas::{
+    CatalogError, InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion,
+    sequence,
+};
 
 mod catalog_error {
     use super::*;

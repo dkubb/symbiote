@@ -10,7 +10,7 @@ use symbiote_petri::{
 };
 use verin::ClosedSet;
 
-use super::{
+use symbiote_atlas::{
     CombinatorError, JoinerMode, MAX_FAN_OUT_BRANCHES, composite_step, fan_out_join,
     fan_out_join_place_count, guarded_branch, guarded_branch_place_count, sequence,
     sequence_place_count, with_terminal_branch,

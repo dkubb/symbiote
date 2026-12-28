@@ -1,4 +1,4 @@
-//! Arity-driven compact binary test codec mirroring `bincode` 1.3.3 for Serde unit and property tests.
+// Arity-driven compact binary test codec mirroring `bincode` 1.3.3 for Serde unit and property tests.
 
 use alloc::format;
 use alloc::string::String;
@@ -77,11 +77,11 @@ pub(crate) fn decode_tokens_with_mode<'de, T: serde::Deserialize<'de>>(
     Ok(value)
 }
 
-struct TokenSerializer<'a> {
-    out: &'a mut Vec<BinToken>,
-    human_readable: bool,
-    fail_at: Option<usize>,
-    step: &'a mut usize,
+pub(super) struct TokenSerializer<'a> {
+    pub(super) out: &'a mut Vec<BinToken>,
+    pub(super) human_readable: bool,
+    pub(super) fail_at: Option<usize>,
+    pub(super) step: &'a mut usize,
 }
 
 impl TokenSerializer<'_> {
@@ -95,7 +95,7 @@ impl TokenSerializer<'_> {
     }
 }
 
-struct TokenCompound<'a, 'b> {
+pub(super) struct TokenCompound<'a, 'b> {
     ser: &'a mut TokenSerializer<'b>,
 }
 
@@ -352,10 +352,10 @@ impl<'a, 'b> Serializer for &'a mut TokenSerializer<'b> {
     }
 }
 
-struct ArityBinaryDeserializer {
-    tokens: Vec<BinToken>,
-    pos: usize,
-    human_readable: bool,
+pub(super) struct ArityBinaryDeserializer {
+    pub(super) tokens: Vec<BinToken>,
+    pub(super) pos: usize,
+    pub(super) human_readable: bool,
 }
 
 impl ArityBinaryDeserializer {
@@ -391,8 +391,8 @@ impl<'de> SeqAccess<'de> for AritySeqAccess<'_> {
     }
 }
 
-struct BinaryEnumAccess<'a> {
-    de: &'a mut ArityBinaryDeserializer,
+pub(super) struct BinaryEnumAccess<'a> {
+    pub(super) de: &'a mut ArityBinaryDeserializer,
 }
 
 impl<'de> EnumAccess<'de> for BinaryEnumAccess<'_> {
@@ -555,7 +555,3 @@ impl<'de> de::Deserializer<'de> for &mut ArityBinaryDeserializer {
         unit_struct tuple_struct map
     }
 }
-
-#[cfg(test)]
-#[path = "compact_codec.rs"]
-mod tests;

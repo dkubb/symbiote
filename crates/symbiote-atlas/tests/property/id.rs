@@ -2,7 +2,7 @@ use alloc::borrow::ToOwned;
 
 use proptest::prelude::*;
 
-use super::{ModelName, PatternId, PatternVersion};
+use symbiote_atlas::{ModelName, PatternId, PatternVersion};
 
 mod pattern_id {
     use super::*;

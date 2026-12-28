@@ -1684,11 +1684,3 @@ impl proptest::arbitrary::Arbitrary for ActionExecutionPlan {
         .boxed()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/routing.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/routing.rs"]
-mod proptests;

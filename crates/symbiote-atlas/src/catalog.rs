@@ -175,11 +175,3 @@ impl<A, G> PatternCatalog<A, G> for InMemoryPatternCatalog<A, G> {
         self.entries.keys().cloned().collect()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/catalog.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../tests/property/catalog.rs"]
-mod proptests;

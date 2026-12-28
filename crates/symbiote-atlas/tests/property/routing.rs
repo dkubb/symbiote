@@ -5,14 +5,19 @@ use alloc::vec::Vec;
 use proptest::prelude::*;
 use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet};
 
-use super::{
-    ActionExecutionPlan, CostSummaryError, ModelRoute, RoutingPolicy, WorkflowCostSummary,
+use symbiote_atlas::{
+    ActionExecutionPlan, CapabilityClass, CostSummaryError, MAX_TOKEN_BUDGET, ModelName,
+    ModelRoute, NativeOperation, ProviderFamily, RoutingPolicy, StepLabel, TokenBudget,
+    WorkflowAction, WorkflowCostSummary, composite_step, sequence,
 };
-use crate::action::{
-    CapabilityClass, MAX_TOKEN_BUDGET, ModelName, NativeOperation, ProviderFamily, StepLabel,
-    TokenBudget, WorkflowAction,
-};
-use crate::combinators::{composite_step, sequence};
+
+#[cfg(feature = "serde")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "blackbox_imports forbids cross-module crate::/super:: imports in tests/property/"
+)]
+#[path = "../common/compact_codec.rs"]
+mod compact_codec;
 
 fn test_policy(budgets: [u32; 5]) -> Option<RoutingPolicy> {
     let make = |provider: ProviderFamily, name: &str, raw_budget: u32| -> Option<ModelRoute> {
@@ -520,7 +525,7 @@ mod action_execution_plan {
 
         mod serialize {
             use super::*;
-            use crate::compact_codec::{BinToken, encode_tokens};
+            use compact_codec::{BinToken, encode_tokens};
 
             proptest! {
                 #[test]
@@ -626,9 +631,7 @@ mod action_execution_plan {
             use alloc::string::ToString;
 
             use super::*;
-            use crate::compact_codec::{
-                BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens,
-            };
+            use compact_codec::{BinToken, decode_tokens, decode_tokens_with_mode, encode_tokens};
 
             proptest! {
                 #[test]
@@ -1306,7 +1309,7 @@ mod workflow_cost_summary {
 #[cfg(feature = "serde")]
 mod compact_model_serde {
     use super::*;
-    use crate::compact_codec::{decode_tokens, encode_tokens};
+    use compact_codec::{decode_tokens, encode_tokens};
 
     proptest! {
         #[test]
