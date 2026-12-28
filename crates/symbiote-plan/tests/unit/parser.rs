@@ -8,8 +8,8 @@ use core::fmt::Write as _;
 use core::str::FromStr;
 
 use crate::domain::{
-    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanFilter, PlanYaml, TaskBranch,
-    TaskDescription, TaskId, TaskStatus, TaskWorktreePath,
+    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanFilter, PlanYaml, TaskAssignee,
+    TaskBranch, TaskDescription, TaskId, TaskStatus, TaskWorktreePath,
 };
 use crate::graph::{TaskGraph, TaskGraphError};
 
@@ -916,7 +916,7 @@ mod invalid_documents {
         ));
         assert!(matches!(
             TaskGraph::from_str(
-                "tasks:\n- id: T-1\n  title: \"bad\\xescape\"\n  status: pending\n"
+                "tasks:\n- id: T-1\n  title: \"bad\\qescape\"\n  status: pending\n"
             ),
             Err(PlanParseError::YamlSyntax { line: 3, .. })
         ));
@@ -1257,7 +1257,17 @@ mod invalid_documents {
 
     #[test]
     fn rejects_invalid_unicode_escapes() {
-        for bad in ["\"\\u12", "\"\\u123G\"", "\"\\uD800\"", "\"\\U00110000\""] {
+        for bad in [
+            "\"\\x\"",
+            "\"\\x1\"",
+            "\"\\x1G\"",
+            "\"\\xG1\"",
+            "\"bad\\xescape\"",
+            "\"\\u12",
+            "\"\\u123G\"",
+            "\"\\uD800\"",
+            "\"\\U00110000\"",
+        ] {
             let doc = format!("tasks:\n- id: T-1\n  title: {bad}\n  status: pending\n");
             assert!(
                 matches!(
@@ -2261,11 +2271,7 @@ tasks:
     ///
     /// The list is what `dag-chart` writes when a person gives it a description or evidence with
     /// such a character, for example the coloured output of a program.
-    ///
-    /// Known flaw: `T-BUG-PLAN-PARSER-REFUSES-DAG-CHART-ESCAPES`. Remove `should_panic` with the
-    /// fix.
     #[test]
-    #[should_panic(expected = "the parser refuses escapes that dag-chart writes")]
     fn reads_each_escape_that_dag_chart_writes() {
         let escapes = [
             ("\\x01", '\u{1}'),
@@ -2298,5 +2304,391 @@ tasks:
             refused.is_empty(),
             "the parser refuses escapes that dag-chart writes: {refused:?}"
         );
+    }
+
+    #[test]
+    fn preserves_exact_yaml_1_2_block_scalar_eof_line_termination() -> TestResult {
+        // EOF without a trailing line break never invents `\n` under Clip or Keep:
+        // non-trimming fields (`status`, `gh_pull_request`) and `id` accept EOF block
+        // scalars across all six headers, and non-trimming `status` rejects Clip/Keep
+        // whenever an explicit `\n`, `\r\n`, or `\r` terminates the content line while
+        // preserving exact trailing blank-line counts under Keep and accepting Strip.
+        for header in ["|", "|-", "|+", ">", ">-", ">+"] {
+            let status_eof =
+                format!("tasks:\n- id: T-1\n  title: Gate\n  status: {header}\n    pending");
+            let graph = parse_str(&status_eof)?;
+            assert_eq!(graph.tasks()[0].status(), TaskStatus::Pending, "header {header} at EOF");
+
+            let pr_eof = format!(
+                "tasks:\n- id: T-1\n  title: Gate\n  status: pending\n  gh_pull_request: {header}\n    dkubb/symbiote#1"
+            );
+            assert_eq!(parse_str(&pr_eof)?.len(), 1, "pr header {header} at EOF");
+
+            let id_eof =
+                format!("tasks:\n- title: Gate\n  status: pending\n  id: {header}\n    T-EOF");
+            assert_eq!(
+                parse_str(&id_eof)?.tasks()[0].id().as_str(),
+                "T-EOF",
+                "id header {header} at EOF"
+            );
+        }
+
+        for eol in ["\n", "\r\n", "\r"] {
+            for header in ["|-", ">-"] {
+                let stripped = format!(
+                    "tasks:{eol}- id: T-1{eol}  title: Gate{eol}  status: {header}{eol}    pending{eol}"
+                );
+                assert_eq!(parse_str(&stripped)?.tasks()[0].status(), TaskStatus::Pending);
+            }
+            for header in ["|", "|+", ">", ">+"] {
+                let terminated = format!(
+                    "tasks:{eol}- id: T-1{eol}  title: Gate{eol}  status: {header}{eol}    pending{eol}"
+                );
+                let expected_single =
+                    TaskStatus::parse("pending\n").err().map(|err| err.to_string());
+                assert!(
+                    matches!(
+                        parse_str(&terminated),
+                        Err(PlanParseError::InvalidFieldValue { field: "status", ref detail, .. })
+                            if Some(detail.as_str()) == expected_single.as_deref()
+                    ),
+                    "expected trailing break rejection for `{header}` with eol `{eol:?}`"
+                );
+                let with_blank = format!(
+                    "tasks:{eol}- id: T-1{eol}  title: Gate{eol}  status: {header}{eol}    pending{eol}{eol}"
+                );
+                let expected_blank = if header.ends_with('+') {
+                    TaskStatus::parse("pending\n\n").err().map(|err| err.to_string())
+                } else {
+                    expected_single.clone()
+                };
+                assert!(
+                    matches!(
+                        parse_str(&with_blank),
+                        Err(PlanParseError::InvalidFieldValue { field: "status", ref detail, .. })
+                            if Some(detail.as_str()) == expected_blank.as_deref()
+                    ),
+                    "expected exact trailing blank-line chomp for `{header}` with eol `{eol:?}`"
+                );
+            }
+        }
+
+        // Multi-line EOF block scalars without a trailing line break fold or preserve internal
+        // line breaks accurately, and trailing blank lines (with or without final breaks) work
+        // cleanly under Strip/Clip/Keep.
+        for (header, expected) in [
+            ("|", "Line1\nLine2"),
+            ("|+", "Line1\nLine2"),
+            ("|-", "Line1\nLine2"),
+            (">", "Line1 Line2"),
+            (">+", "Line1 Line2"),
+            (">-", "Line1 Line2"),
+        ] {
+            let raw = format!(
+                "tasks:\n- id: T-1\n  title: Gate\n  status: pending\n  description: {header}\n    Line1\n    Line2"
+            );
+            assert_eq!(
+                parse_str(&raw)?.tasks()[0].description().map(TaskDescription::as_str),
+                Some(expected),
+                "multiline EOF header {header}"
+            );
+        }
+
+        for body in [
+            "    Gate\n\n",
+            "    Gate\n    ",
+            "    Gate\n\n    ",
+            "    Gate\r\n\r\n",
+            "    Gate\r\r",
+        ] {
+            for header in ["|", "|+", "|-", ">", ">+", ">-"] {
+                let raw = format!(
+                    "tasks:\n- id: T-1\n  title: Gate\n  status: pending\n  description: {header}\n{body}"
+                );
+                assert_eq!(
+                    parse_str(&raw)?.tasks()[0].description().map(TaskDescription::as_str),
+                    Some("Gate"),
+                    "header {header} body {body:?}"
+                );
+            }
+        }
+
+        // Empty block scalar at EOF decodes to `""` and fails `TaskDescription` emptiness check.
+        assert!(matches!(
+            parse_str("tasks:\n- id: T-1\n  title: Gate\n  status: pending\n  description: |\n"),
+            Err(PlanParseError::InvalidFieldValue { field: "description", .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_single_line_field_eof_block_scalars() -> TestResult {
+        // Single-line fields accept EOF-without-newline Clip/Keep block scalars,
+        // accept Strip block scalars with a trailing newline, and reject Clip/Keep
+        // block scalars that actually end with a trailing newline.
+        for (field, value) in [
+            ("title", "Gate"),
+            ("git_branch", "main"),
+            ("assignee", "dkubb"),
+            ("git_worktree_path", "/wt"),
+        ] {
+            let build_doc = |header: &str, suffix: &str| -> String {
+                if field == "title" {
+                    format!(
+                        "tasks:\n- id: T-1\n  status: pending\n  title: {header}\n    {value}{suffix}"
+                    )
+                } else {
+                    format!(
+                        "tasks:\n- id: T-1\n  title: Safe\n  status: pending\n  {field}: {header}\n    {value}{suffix}"
+                    )
+                }
+            };
+            let read_field = |graph: &TaskGraph| -> Option<String> {
+                let task = &graph.tasks()[0];
+                match field {
+                    "title" => Some(task.title().as_str().to_string()),
+                    "git_branch" => task.git_branch().map(|v| v.as_str().to_string()),
+                    "assignee" => task.assignee().map(|v| v.as_str().to_string()),
+                    _ => task.git_worktree_path().map(|v| v.as_str().to_string()),
+                }
+            };
+
+            for header in ["|", "|+", ">", ">+"] {
+                let eof_doc = build_doc(header, "");
+                let graph = parse_str(&eof_doc)?;
+                assert_eq!(
+                    read_field(&graph).as_deref(),
+                    Some(value),
+                    "EOF without newline should pass for `{field}` with `{header}`"
+                );
+
+                let newline_doc = build_doc(header, "\n");
+                assert!(
+                    matches!(
+                        parse_str(&newline_doc),
+                        Err(PlanParseError::InvalidFieldValue { field: actual, .. })
+                            if actual == field
+                    ),
+                    "trailing newline under `{header}` must be rejected for `{field}`"
+                );
+            }
+            for header in ["|-", ">-"] {
+                let stripped_doc = build_doc(header, "\n");
+                let graph = parse_str(&stripped_doc)?;
+                assert_eq!(
+                    read_field(&graph).as_deref(),
+                    Some(value),
+                    "Strip `{header}` with trailing newline should pass for `{field}`"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_single_line_field_guards_before_trimming() -> TestResult {
+        // Single-line domains MUST refuse every decoded control, line-separator, and
+        // bidirectional control scalar at leading, interior, AND trailing positions
+        // (before `trim_ascii()` can strip leading/trailing `\t`, `\n`, `\f`, or `\r`),
+        // as well as literal raw HTAB inside quoted scalars.
+        let disallowed_escapes = [
+            "\\0", "\\a", "\\b", "\\t", "\\\t", "\t", "\\n", "\\v", "\\f", "\\r", "\\e", "\\N",
+            "\\L", "\\P", "\\x00", "\\x01", "\\x09", "\\x0A", "\\x0C", "\\x0D", "\\x1F", "\\x7F",
+            "\\x80", "\\x85", "\\x9F", "\\u202E",
+        ];
+        for field in ["title", "git_branch", "assignee", "git_worktree_path"] {
+            let expected_line = if field == "title" { 3 } else { 4 };
+            for esc in disallowed_escapes {
+                for sample in [
+                    alloc::format!("{esc}Gate"),
+                    alloc::format!("a{esc}b"),
+                    alloc::format!("Gate{esc}"),
+                ] {
+                    let doc = if field == "title" {
+                        alloc::format!(
+                            "tasks:\n- id: T-1\n  title: \"{sample}\"\n  status: pending\n"
+                        )
+                    } else {
+                        alloc::format!(
+                            "tasks:\n- id: T-1\n  title: Safe\n  {field}: \"{sample}\"\n  status: pending\n"
+                        )
+                    };
+                    assert!(
+                        matches!(
+                            parse_str(&doc),
+                            Err(PlanParseError::InvalidFieldValue { line, field: actual, .. })
+                                if line == expected_line && actual == field
+                        ),
+                        "expected InvalidFieldValue on `{field}` line {expected_line} for sample `{sample}`"
+                    );
+                }
+            }
+            // Ordinary leading/trailing spaces (`0x20`) and `\ ` still trim to `"Gate"`,
+            // and safe single-line escapes (`\ `, `\"`, `\/`, `\\`, `\_`, `\x41`) remain valid.
+            for padded in ["  Gate  ", "\\ Gate\\ "] {
+                let padded_doc = if field == "title" {
+                    alloc::format!("tasks:\n- id: T-1\n  title: \"{padded}\"\n  status: pending\n")
+                } else {
+                    alloc::format!(
+                        "tasks:\n- id: T-1\n  title: Safe\n  {field}: \"{padded}\"\n  status: pending\n"
+                    )
+                };
+                let graph = parse_str(&padded_doc)?;
+                let task = &graph.tasks()[0];
+                let actual = match field {
+                    "title" => Some(task.title().as_str()),
+                    "git_branch" => task.git_branch().map(TaskBranch::as_str),
+                    "assignee" => task.assignee().map(TaskAssignee::as_str),
+                    _ => task.git_worktree_path().map(TaskWorktreePath::as_str),
+                };
+                assert_eq!(
+                    actual,
+                    Some("Gate"),
+                    "expected trimmed value on `{field}` for `{padded}`"
+                );
+            }
+            let safe_doc = if field == "title" {
+                String::from(
+                    "tasks:\n- id: T-1\n  title: \"a\\ b\\\"c\\/d\\\\e\\_f\\x41\"\n  status: pending\n",
+                )
+            } else {
+                alloc::format!(
+                    "tasks:\n- id: T-1\n  title: Safe\n  {field}: \"a\\ b\\\"c\\/d\\\\e\\_f\\x41\"\n  status: pending\n"
+                )
+            };
+            assert!(parse_str(&safe_doc).is_ok(), "expected safe escapes to pass on `{field}`");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_full_yaml_1_2_double_quoted_escape_set() -> TestResult {
+        // Every single YAML 1.2 §5.7 escape indicator decodes to its exact scalar in TaskDescription.
+        let single_escapes: [(&str, char); 18] = [
+            ("\\0", '\0'),
+            ("\\a", '\x07'),
+            ("\\b", '\x08'),
+            ("\\t", '\t'),
+            ("\\\t", '\t'),
+            ("\\n", '\n'),
+            ("\\v", '\x0B'),
+            ("\\f", '\x0C'),
+            ("\\r", '\r'),
+            ("\\e", '\x1B'),
+            ("\\ ", ' '),
+            ("\\\"", '"'),
+            ("\\/", '/'),
+            ("\\\\", '\\'),
+            ("\\N", '\u{0085}'),
+            ("\\_", '\u{00A0}'),
+            ("\\L", '\u{2028}'),
+            ("\\P", '\u{2029}'),
+        ];
+        for (esc, expected) in single_escapes {
+            let doc = alloc::format!(
+                "tasks:\n- id: T-1\n  title: Escape test\n  description: \"<{esc}>\"\n  status: pending\n"
+            );
+            let graph = parse_str(&doc)?;
+            assert_eq!(
+                graph.tasks()[0].description().map(TaskDescription::as_str),
+                Some(alloc::format!("<{expected}>").as_str()),
+                "failed for single escape `{esc}`"
+            );
+        }
+
+        // Hex escapes across 2-, 4-, and 8-digit widths covering 0..=9, a..=f, and A..=F boundaries.
+        let hex_escapes: [(&str, char); 11] = [
+            ("\\x00", '\0'),
+            ("\\x09", '\t'),
+            ("\\x1a", '\x1A'),
+            ("\\x1f", '\x1F'),
+            ("\\x41", 'A'),
+            ("\\x7F", '\x7F'),
+            ("\\x80", '\u{0080}'),
+            ("\\x9f", '\u{009F}'),
+            ("\\xA0", '\u{00A0}'),
+            ("\\xFf", '\u{00FF}'),
+            ("\\U0001f680", '\u{1F680}'),
+        ];
+        for (esc, expected) in hex_escapes {
+            let doc = alloc::format!(
+                "tasks:\n- id: T-1\n  title: Hex test\n  description: \"<{esc}>\"\n  status: pending\n"
+            );
+            let graph = parse_str(&doc)?;
+            assert_eq!(
+                graph.tasks()[0].description().map(TaskDescription::as_str),
+                Some(alloc::format!("<{expected}>").as_str()),
+                "failed for hex escape `{esc}`"
+            );
+        }
+
+        // Escaped space and escaped tab survive multiline double-quoted line folding.
+        let folded_ws = parse_str(
+            "tasks:\n- id: T-1\n  title: Fold ws\n  description: \"a\\  \n    b\\\t \n    c\"\n  status: pending\n",
+        )?;
+        assert_eq!(
+            folded_ws.tasks()[0].description().map(TaskDescription::as_str),
+            Some("a  b\t c")
+        );
+
+        // Audit text fields accept ANSI/control/separator YAML 1.2 escapes.
+        let audit_doc = "\
+tasks:
+- id: T-1
+  title: Audit escapes
+  status: completed
+  error: \"\\e[31mfail\\e[0m\\x07\\a\\b\\v\\f\\N\\L\\P\"
+  evidence: \"\\e[32mok\\e[0m\\x01\\x7F\\x80\"
+  evidence_waived: \"waived\\0\\t\\\t\\ \"
+  qualification_evidence: \"qual\\_\\xA0\"
+  decision:
+    answer: \"ans\\e[32m\"
+    decision_maker: \"maker\\N\"
+    evidence: \"ev\\L\\P\"
+";
+        assert_eq!(parse_str(audit_doc)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unknown_or_malformed_double_quoted_escapes_and_nbsp_ids() {
+        // `\_` (U+00A0 NBSP) still fails `TaskId` and `TaskStatus` validation.
+        assert!(matches!(
+            parse_str("tasks:\n- id: \"T-1\\_\"\n  title: Ok\n  status: pending\n"),
+            Err(PlanParseError::InvalidFieldValue { line: 2, field: "id", .. })
+        ));
+        assert!(matches!(
+            parse_str("tasks:\n- id: T-1\n  title: Ok\n  status: \"pending\\_\"\n"),
+            Err(PlanParseError::InvalidFieldValue { line: 4, field: "status", .. })
+        ));
+
+        // Unknown escapes and malformed `\x` escapes (truncated or non-hex around ASCII boundaries) fail closed.
+        for bad in [
+            "\"\\q\"",
+            "\"\\z\"",
+            "\"\\1\"",
+            "\"\\x\"",
+            "\"\\x1\"",
+            "\"\\x1G\"",
+            "\"\\xG1\"",
+            "\"\\x/0\"",
+            "\"\\x:0\"",
+            "\"\\x@0\"",
+            "\"\\x`0\"",
+            "\"\\xg0\"",
+            "\"\\u123/\"",
+            "\"\\u123:\"",
+            "\"\\u123@\"",
+            "\"\\u123`\"",
+            "\"\\u123g\"",
+        ] {
+            let doc = alloc::format!(
+                "tasks:\n- id: T-1\n  title: Bad\n  description: {bad}\n  status: pending\n"
+            );
+            assert!(
+                matches!(parse_str(&doc), Err(PlanParseError::YamlSyntax { line: 4, .. })),
+                "expected YamlSyntax for `{bad}`"
+            );
+        }
     }
 }

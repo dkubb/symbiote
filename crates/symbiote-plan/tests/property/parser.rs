@@ -537,14 +537,37 @@ mod parse_plan_yaml {
                 assert!(matches!(parse_str(bad_sq), Err(PlanParseError::YamlSyntax { .. })));
             }
 
-            // 4) Double-quoted: ALL escapes (\", \\, \/, \n, \r, \t, \uXXXX, \UXXXXXXXX), escaped break + blanks,
+            // 4) Double-quoted: ALL YAML 1.2 escapes, escaped break + blanks,
             //    unescaped multiline with trailing ws, trailing comment, and all syntax errors!
             let dq_yaml = alloc::format!(
-                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: \"a\\\"b\\\\c\\/d\\ne\\rf\\tg\\u0041\\U00000042 \\\n{blanks}    cont  \n{blanks}    end\" # ok\n"
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: \"a\\\"b\\\\c\\/d\\0e\\af\\bg\\th\\\ti\\nj\\vk\\fl\\rm\\en\\ o\\Np\\_q\\Lr\\Ps\\x09t\\x1au\\xAFv\\u0041w\\U00000042 \\\n{blanks}    cont  \n{blanks}    end\" # ok\n"
             );
-            prop_assert!(parse_str(&dq_yaml).is_ok());
+            let dq_parsed = parse_str(&dq_yaml);
+            prop_assert!(dq_parsed.is_ok());
+            if let Ok(g) = dq_parsed {
+                let expected_fold = if blank_count == 0 {
+                    " ".to_owned()
+                } else {
+                    "\n".repeat(blank_count)
+                };
+                let expected = alloc::format!(
+                    "a\"b\\c/d\0e\x07f\x08g\th\ti\nj\x0Bk\x0Cl\rm\x1Bn o\u{0085}p\u{00A0}q\u{2028}r\u{2029}s\tt\x1Au\u{00AF}vAwB {blanks}cont{expected_fold}end"
+                );
+                prop_assert_eq!(
+                    g.tasks()[0].description().map(crate::domain::TaskDescription::as_str),
+                    Some(expected.as_str())
+                );
+            }
             for bad_dq in [
+                "tasks:\n- id: T-1\n  title: \"\\q\"\n  status: pending\n",
                 "tasks:\n- id: T-1\n  title: \"\\x\"\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"\\x1\"\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"\\x1G\"\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"\\x/0\"\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"\\x:0\"\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"\\x@0\"\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"\\x`0\"\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"\\xg0\"\n  status: pending\n",
                 "tasks:\n- id: T-1\n  title: \"\\u12\n  status: pending\n",
                 "tasks:\n- id: T-1\n  title: \"\\u12ZZ\"\n  status: pending\n",
                 "tasks:\n- id: T-1\n  title: \"\\U12ZZ\"\n  status: pending\n",
@@ -555,6 +578,157 @@ mod parse_plan_yaml {
                 "tasks:\n- id: T-1\n  title: \"ok\"extra\n  status: pending\n",
             ] {
                 assert!(matches!(parse_str(bad_dq), Err(PlanParseError::YamlSyntax { .. })));
+            }
+        }
+
+        #[test]
+        fn yaml_1_2_double_quoted_escapes_round_trip_and_single_line_fields_refuse_controls(
+            byte in any::<u8>(),
+            uppercase_hex in any::<bool>(),
+            single_idx in 0usize..18,
+            field_idx in 0usize..4,
+            pos_idx in 0usize..3,
+            unknown_ch in prop::char::range('!', '~'),
+        ) {
+            const SINGLE_ESCAPES: [(&str, char, bool); 18] = [
+                ("\\0", '\0', false),
+                ("\\a", '\x07', false),
+                ("\\b", '\x08', false),
+                ("\\t", '\t', false),
+                ("\\\t", '\t', false),
+                ("\\n", '\n', false),
+                ("\\v", '\x0B', false),
+                ("\\f", '\x0C', false),
+                ("\\r", '\r', false),
+                ("\\e", '\x1B', false),
+                ("\\ ", ' ', true),
+                ("\\\"", '"', true),
+                ("\\/", '/', true),
+                ("\\\\", '\\', true),
+                ("\\N", '\u{0085}', false),
+                ("\\_", '\u{00A0}', true),
+                ("\\L", '\u{2028}', false),
+                ("\\P", '\u{2029}', false),
+            ];
+            const SINGLE_LINE_FIELDS: [&str; 4] = [
+                "title",
+                "git_branch",
+                "assignee",
+                "git_worktree_path",
+            ];
+            let wrap_pos = |esc: &str, pos: usize| match pos {
+                0 => alloc::format!("{esc}Gate"),
+                1 => alloc::format!("a{esc}b"),
+                _ => alloc::format!("Gate{esc}"),
+            };
+
+            // 1) Every `\xNN` (0x00..=0xFF) decodes to the exact Latin-1 Unicode scalar in description.
+            let hex_esc = if uppercase_hex {
+                alloc::format!("\\x{byte:02X}")
+            } else {
+                alloc::format!("\\x{byte:02x}")
+            };
+            let desc_doc = alloc::format!(
+                "tasks:\n- id: T-1\n  title: Hex\n  description: \"<{hex_esc}>\"\n  status: pending\n"
+            );
+            let parsed_desc = parse_str(&desc_doc);
+            prop_assert!(parsed_desc.is_ok());
+            if let Ok(graph) = parsed_desc {
+                let expected = alloc::format!("<{}>", char::from(byte));
+                prop_assert_eq!(
+                    graph.tasks()[0].description().map(crate::domain::TaskDescription::as_str),
+                    Some(expected.as_str())
+                );
+            }
+
+            // 2) Single-line domains enforce the exact safe-scalar partition on decoded `\xNN`
+            //    at leading, interior, AND trailing positions before `trim_ascii()` runs.
+            let field = SINGLE_LINE_FIELDS[field_idx];
+            let expected_line = if field == "title" { 3 } else { 4 };
+            let hex_sample = wrap_pos(&hex_esc, pos_idx);
+            let field_hex_doc = if field == "title" {
+                alloc::format!("tasks:\n- id: T-1\n  title: \"{hex_sample}\"\n  status: pending\n")
+            } else {
+                alloc::format!(
+                    "tasks:\n- id: T-1\n  title: Safe\n  {field}: \"{hex_sample}\"\n  status: pending\n"
+                )
+            };
+            let byte_is_safe = matches!(byte, 0x20..=0x7E | 0xA0..=0xFF);
+            let parsed_field_hex = parse_str(&field_hex_doc);
+            prop_assert_eq!(parsed_field_hex.is_ok(), byte_is_safe);
+            if !byte_is_safe {
+                let is_invalid = matches!(
+                    parsed_field_hex,
+                    Err(PlanParseError::InvalidFieldValue { line, field: actual, .. })
+                        if line == expected_line && actual == field
+                );
+                prop_assert!(is_invalid);
+            }
+
+            // 3) Every single-char YAML 1.2 escape round-trips in description and respects safety
+            //    partition at leading, interior, AND trailing positions on all 4 single-line fields.
+            let (esc, decoded, is_safe) = SINGLE_ESCAPES[single_idx];
+            let single_desc_doc = alloc::format!(
+                "tasks:\n- id: T-1\n  title: Single\n  description: \"<{esc}>\"\n  status: pending\n"
+            );
+            let parsed_single = parse_str(&single_desc_doc);
+            prop_assert!(parsed_single.is_ok());
+            if let Ok(graph) = parsed_single {
+                let expected = alloc::format!("<{decoded}>");
+                prop_assert_eq!(
+                    graph.tasks()[0].description().map(crate::domain::TaskDescription::as_str),
+                    Some(expected.as_str())
+                );
+            }
+
+            let single_sample = wrap_pos(esc, pos_idx);
+            let single_field_doc = if field == "title" {
+                alloc::format!(
+                    "tasks:\n- id: T-1\n  title: \"{single_sample}\"\n  status: pending\n"
+                )
+            } else {
+                alloc::format!(
+                    "tasks:\n- id: T-1\n  title: Safe\n  {field}: \"{single_sample}\"\n  status: pending\n"
+                )
+            };
+            let parsed_single_field = parse_str(&single_field_doc);
+            prop_assert_eq!(parsed_single_field.is_ok(), is_safe);
+            if !is_safe {
+                let is_invalid = matches!(
+                    parsed_single_field,
+                    Err(PlanParseError::InvalidFieldValue { line, field: actual, .. })
+                        if line == expected_line && actual == field
+                );
+                prop_assert!(is_invalid);
+            }
+
+            // 4) Escaped spaces `"\ Gate\ "` trim and succeed on every single-line field.
+            for boundary_field in SINGLE_LINE_FIELDS {
+                let spaced_doc = if boundary_field == "title" {
+                    String::from("tasks:\n- id: T-1\n  title: \"\\ Gate\\ \"\n  status: pending\n")
+                } else {
+                    alloc::format!(
+                        "tasks:\n- id: T-1\n  title: Safe\n  {boundary_field}: \"\\ Gate\\ \"\n  status: pending\n"
+                    )
+                };
+                prop_assert!(parse_str(&spaced_doc).is_ok());
+            }
+
+            // 5) Any printable ASCII character outside the 21 YAML 1.2 escape indicators fails closed.
+            let is_valid_indicator = matches!(
+                unknown_ch,
+                '0' | 'a' | 'b' | 't' | 'n' | 'v' | 'f' | 'r' | 'e' | '"' | '/' | '\\'
+                    | 'N' | '_' | 'L' | 'P' | 'x' | 'u' | 'U'
+            );
+            if !is_valid_indicator {
+                let bad_doc = alloc::format!(
+                    "tasks:\n- id: T-1\n  title: Bad\n  description: \"\\{unknown_ch}\"\n  status: pending\n"
+                );
+                let is_syntax = matches!(
+                    parse_str(&bad_doc),
+                    Err(PlanParseError::YamlSyntax { line: 4, .. })
+                );
+                prop_assert!(is_syntax);
             }
         }
 
@@ -625,6 +799,7 @@ mod parse_plan_yaml {
                 "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [!A]\n",
                 "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [A: B]\n",
                 "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: ['unterminated]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [\"\\q\"]\n",
                 "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [\"\\x\"]\n",
                 "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: ['A' 'B']\n",
             ] {
@@ -876,6 +1051,173 @@ mod parse_plan_yaml {
                 if let Err(e) = err_before {
                     prop_assert!(e.to_string().contains(key));
                 }
+            }
+        }
+
+        #[test]
+        fn block_scalar_eof_line_termination_matches_yaml_1_2_chomping(
+            header_idx in 0usize..6,
+            eol_idx in 0usize..3,
+            trailing_blanks in 0usize..=3,
+            unterminated_eof_blank in any::<bool>(),
+            has_final_newline in any::<bool>(),
+            body in "[A-Za-z0-9]{1,12}",
+        ) {
+            let headers = ["|", "|-", "|+", ">", ">-", ">+"];
+            let eols = ["\n", "\r\n", "\r"];
+            let header = headers[header_idx];
+            let eol = eols[eol_idx];
+            let is_strip = matches!(header, "|-" | ">-");
+            let is_keep = matches!(header, "|+" | ">+");
+            let is_folded = header.starts_with('>');
+
+            let mut suffix = String::new();
+            if has_final_newline {
+                suffix.push_str(eol);
+                for _ in 0..trailing_blanks {
+                    suffix.push_str(eol);
+                }
+                if unterminated_eof_blank {
+                    suffix.push_str("  ");
+                }
+            }
+
+            // Non-trimming `status` observes exact trailing newline counts (0 for Strip/EOF,
+            // 1 for Clip, trailing_blanks + 1 for Keep) across all six chomping headers and all
+            // three YAML 1.2 line breaks (`\n`, `\r\n`, `\r`).
+            let should_accept_no_trailing_nl = !has_final_newline || is_strip;
+            let status_doc = alloc::format!(
+                "tasks:{eol}- id: T-1{eol}  title: Safe{eol}  status: {header}{eol}    pending{suffix}"
+            );
+            let parsed_status = parse_str(&status_doc);
+            prop_assert_eq!(parsed_status.is_ok(), should_accept_no_trailing_nl);
+            if !should_accept_no_trailing_nl {
+                let expected_newlines = if is_keep { trailing_blanks + 1 } else { 1 };
+                let expected_raw = alloc::format!("pending{}", "\n".repeat(expected_newlines));
+                let expected_detail =
+                    TaskStatus::parse(&expected_raw).err().map(|err| err.to_string());
+                let is_invalid = matches!(
+                    parsed_status,
+                    Err(PlanParseError::InvalidFieldValue { field: "status", ref detail, .. })
+                        if Some(detail.as_str()) == expected_detail.as_deref()
+                );
+                prop_assert!(is_invalid);
+            }
+
+            // Single-line and multi-line block scalars on `description` parse cleanly across all
+            // line-break styles and preserve literal newlines vs folded spaces.
+            let desc_doc = alloc::format!(
+                "tasks:{eol}- id: T-1{eol}  title: Safe{eol}  status: pending{eol}  description: {header}{eol}    {body}{eol}    {body}{suffix}"
+            );
+            let parsed_desc = parse_str(&desc_doc);
+            prop_assert!(parsed_desc.is_ok());
+            if let Ok(graph) = parsed_desc {
+                let expected = if is_folded {
+                    alloc::format!("{body} {body}")
+                } else {
+                    alloc::format!("{body}\n{body}")
+                };
+                prop_assert_eq!(
+                    graph.tasks()[0].description().map(crate::domain::TaskDescription::as_str),
+                    Some(expected.as_str())
+                );
+            }
+
+            // End-to-end single-line fields accept EOF-without-newline Clip/Keep and Strip,
+            // and reject Clip/Keep whenever an explicit `\n`, `\r\n`, or `\r` ends the line.
+            for field in ["title", "git_branch", "assignee", "git_worktree_path"] {
+                let doc = if field == "title" {
+                    alloc::format!(
+                        "tasks:{eol}- id: T-1{eol}  status: pending{eol}  title: {header}{eol}    {body}{suffix}"
+                    )
+                } else {
+                    alloc::format!(
+                        "tasks:{eol}- id: T-1{eol}  title: Safe{eol}  status: pending{eol}  {field}: {header}{eol}    {body}{suffix}"
+                    )
+                };
+                let parsed = parse_str(&doc);
+                prop_assert_eq!(parsed.is_ok(), should_accept_no_trailing_nl);
+                if !should_accept_no_trailing_nl {
+                    let is_invalid = matches!(
+                        parsed,
+                        Err(PlanParseError::InvalidFieldValue { field: actual, .. })
+                            if actual == field
+                    );
+                    prop_assert!(is_invalid);
+                }
+            }
+        }
+
+        #[test]
+        fn single_line_fields_refuse_decoded_controls_and_line_separators_at_every_position(
+            byte in any::<u8>(),
+            field_idx in 0usize..4,
+            pos_idx in 0usize..3,
+        ) {
+            const SINGLE_LINE_FIELDS: [&str; 4] = [
+                "title",
+                "git_branch",
+                "assignee",
+                "git_worktree_path",
+            ];
+            let field = SINGLE_LINE_FIELDS[field_idx];
+            let expected_line = if field == "title" { 3 } else { 4 };
+            let hex_esc = alloc::format!("\\u00{byte:02X}");
+            let sample = match pos_idx {
+                0 => alloc::format!("{hex_esc}Gate"),
+                1 => alloc::format!("a{hex_esc}b"),
+                _ => alloc::format!("Gate{hex_esc}"),
+            };
+            let doc = if field == "title" {
+                alloc::format!("tasks:\n- id: T-1\n  title: \"{sample}\"\n  status: pending\n")
+            } else {
+                alloc::format!(
+                    "tasks:\n- id: T-1\n  title: Safe\n  {field}: \"{sample}\"\n  status: pending\n"
+                )
+            };
+            let byte_is_safe = matches!(byte, 0x20..=0x7E | 0xA0..=0xFF);
+            let parsed = parse_str(&doc);
+            prop_assert_eq!(parsed.is_ok(), byte_is_safe);
+            if !byte_is_safe {
+                let is_invalid = matches!(
+                    parsed,
+                    Err(PlanParseError::InvalidFieldValue { line, field: actual, .. })
+                        if line == expected_line && actual == field
+                );
+                prop_assert!(is_invalid);
+            }
+
+            // Leading/trailing `\t`, `\n`, `\r`, `\u2028`, `\u2029`, `\u202E` fail closed on every
+            // single-line field while ordinary spaces `"  Gate  "` still trim and succeed.
+            for boundary_field in SINGLE_LINE_FIELDS {
+                let b_line = if boundary_field == "title" { 3 } else { 4 };
+                for ctrl in ["\\t", "\\n", "\\r", "\\u000C", "\\u2028", "\\u2029", "\\u202E"] {
+                    for edge_sample in [alloc::format!("{ctrl}Gate"), alloc::format!("Gate{ctrl}")] {
+                        let edge_doc = if boundary_field == "title" {
+                            alloc::format!(
+                                "tasks:\n- id: T-1\n  title: \"{edge_sample}\"\n  status: pending\n"
+                            )
+                        } else {
+                            alloc::format!(
+                                "tasks:\n- id: T-1\n  title: Safe\n  {boundary_field}: \"{edge_sample}\"\n  status: pending\n"
+                            )
+                        };
+                        let rejected = matches!(
+                            parse_str(&edge_doc),
+                            Err(PlanParseError::InvalidFieldValue { line, field: actual, .. })
+                                if line == b_line && actual == boundary_field
+                        );
+                        prop_assert!(rejected);
+                    }
+                }
+                let spaced_doc = if boundary_field == "title" {
+                    String::from("tasks:\n- id: T-1\n  title: \"  Gate  \"\n  status: pending\n")
+                } else {
+                    alloc::format!(
+                        "tasks:\n- id: T-1\n  title: Safe\n  {boundary_field}: \"  Gate  \"\n  status: pending\n"
+                    )
+                };
+                prop_assert!(parse_str(&spaced_doc).is_ok());
             }
         }
     }

@@ -6,12 +6,18 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::str::FromStr;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, SpecBitOr, SpecShl, int, nat};
+
 use crate::domain::{
-    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanTask, PlanYaml, TaskAssignee,
-    TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanTask, PlanYaml,
+    SafeUnicodeLineError, TaskAssignee, TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle,
+    TaskWorktreePath,
 };
 use crate::graph::{TaskGraph, TaskGraphError};
-use crate::proofs::is_valid_gh_pull_request_bytes;
+use crate::proofs::{is_safe_unicode_line, is_valid_gh_pull_request_bytes};
+#[cfg(verus_keep_ghost)]
+use crate::proofs::{spec_chars_safe_unicode_line, spec_is_safe_unicode_scalar};
 
 /// Rejection returned when parsing a `dag-chart` [`PlanYaml`] fails syntax, schema, or DAG checks.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -139,8 +145,8 @@ impl FromStr for TaskGraph {
 /// Parse a bounded `dag-chart` [`PlanYaml`] document into a validated [`TaskGraph`].
 ///
 /// Enforces strict fail-closed parsing over the `dag-chart` `tasks:` schema:
-/// supports plain, single-quoted (`''`), double-quoted, and block (`|` / `>`)
-/// scalars, inline and block `depends_on` sequences, and auxiliary `dag-chart`
+/// supports plain, single-quoted (`''`), double-quoted (full YAML 1.2 escape
+/// set), and block (`|` / `>`) scalars, inline and block `depends_on` sequences, and auxiliary `dag-chart`
 /// metadata (`decision`, `error`, `evidence`, `evidence_waived`,
 /// `qualification_evidence`, `gh_pull_request`, `git_base_revision`,
 /// `git_head_revision`, and `git_prerequisites`) while rejecting known
@@ -188,7 +194,355 @@ fn is_doc_marker(line: &str, marker: &str) -> bool {
             && strip_inline_comment(rest).is_empty())
 }
 
-fn split_yaml_lines(raw: &str) -> Result<Vec<&str>, PlanParseError> {
+verin::verus! {
+    /// Whether a scanned YAML input line ended with a line break or reached EOF
+    /// without a trailing line break.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LineTermination {
+        /// Line ended with a YAML 1.2 line break (`\n`, `\r\n`, or `\r`).
+        LineBreak,
+        /// Final line reached end of input without a trailing line break.
+        EndOfInput,
+    }
+
+    /// YAML 1.2 §8.1.1.2 block scalar chomping indicator.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BlockChomp {
+        /// Strip (`-`): remove the final line break and trailing empty lines.
+        Strip,
+        /// Clip (default): keep the final line break when present and drop trailing empty lines.
+        Clip,
+        /// Keep (`+`): keep the final line break when present and every trailing empty-line break.
+        Keep,
+    }
+
+    /// Specification count of trailing `\n` breaks emitted after non-empty block
+    /// scalar content under YAML 1.2 §8.1.1.2, never inventing a line break when
+    /// the final content line reached EOF without one.
+    spec fn spec_block_scalar_trailing_newlines(
+        chomp: BlockChomp,
+        last_content: LineTermination,
+        trailing_blank_breaks: usize,
+    ) -> nat {
+        match (chomp, last_content) {
+            (BlockChomp::Strip, _) | (_, LineTermination::EndOfInput) => 0,
+            (BlockChomp::Clip, LineTermination::LineBreak) => 1,
+            (BlockChomp::Keep, LineTermination::LineBreak) => (trailing_blank_breaks as nat) + 1,
+        }
+    }
+
+    /// Compute the exact number of trailing `\n` breaks to append after non-empty
+    /// block scalar content under YAML 1.2 §8.1.1.2.
+    #[inline]
+    #[must_use]
+    const fn block_scalar_trailing_newlines(
+        chomp: BlockChomp,
+        last_content: LineTermination,
+        trailing_blank_breaks: usize,
+    ) -> (out: usize)
+        requires
+            trailing_blank_breaks < usize::MAX,
+        ensures
+            out as nat == spec_block_scalar_trailing_newlines(
+                chomp,
+                last_content,
+                trailing_blank_breaks,
+            ),
+            matches!(last_content, LineTermination::EndOfInput) ==> out == 0,
+            matches!(chomp, BlockChomp::Strip) ==> out == 0,
+    {
+        match (chomp, last_content) {
+            (BlockChomp::Strip, _) | (_, LineTermination::EndOfInput) => 0,
+            (BlockChomp::Clip, LineTermination::LineBreak) => 1,
+            (BlockChomp::Keep, LineTermination::LineBreak) => trailing_blank_breaks + 1,
+        }
+    }
+
+    /// Proof that YAML 1.2 §8.1.1.2 chomping never fabricates a trailing line
+    /// break at EOF (`LineTermination::EndOfInput`) and partitions all six
+    /// `(BlockChomp, LineTermination)` pairs into exact newline counts.
+    proof fn lemma_block_scalar_chomp_partition(
+        chomp: BlockChomp,
+        last_content: LineTermination,
+        trailing_blank_breaks: usize,
+    )
+        ensures
+            spec_block_scalar_trailing_newlines(chomp, last_content, trailing_blank_breaks) == 0
+                <==> (matches!(chomp, BlockChomp::Strip)
+                    || matches!(last_content, LineTermination::EndOfInput)),
+            matches!((chomp, last_content), (BlockChomp::Clip, LineTermination::LineBreak))
+                ==> spec_block_scalar_trailing_newlines(
+                    chomp,
+                    last_content,
+                    trailing_blank_breaks,
+                ) == 1,
+            matches!((chomp, last_content), (BlockChomp::Keep, LineTermination::LineBreak))
+                ==> spec_block_scalar_trailing_newlines(
+                    chomp,
+                    last_content,
+                    trailing_blank_breaks,
+                ) == (trailing_blank_breaks as nat) + 1,
+    {
+    }
+
+    /// Closed classification of a YAML 1.2 §5.7 fixed-width hexadecimal Unicode
+    /// scalar escape (`\xNN`, `\uNNNN`, or `\UNNNNNNNN`).
+    enum YamlHexEscapeWidth {
+        /// `\xNN`: 2 hexadecimal digits (`U+0000..=U+00FF`).
+        Two,
+        /// `\uNNNN`: 4 hexadecimal digits (`U+0000..=U+FFFF`, excluding surrogates).
+        Four,
+        /// `\UNNNNNNNN`: 8 hexadecimal digits (`U+0000..=U+10FFFF`, excluding surrogates).
+        Eight,
+    }
+
+    impl YamlHexEscapeWidth {
+        /// Exact hexadecimal digit count required by this YAML 1.2 hex escape width.
+        #[inline]
+        #[must_use]
+        const fn hex_digits(self) -> (out: usize)
+            ensures
+                out == match self {
+                    Self::Two => 2usize,
+                    Self::Four => 4usize,
+                    Self::Eight => 8usize,
+                },
+                out == 2 || out == 4 || out == 8,
+        {
+            match self {
+                Self::Two => 2,
+                Self::Four => 4,
+                Self::Eight => 8,
+            }
+        }
+    }
+
+    /// Closed classification of a YAML 1.2 §5.7 (`c-ns-esc-char`) escape
+    /// indicator following `\` inside a double-quoted scalar.
+    enum YamlDoubleQuotedEscape {
+        /// Fixed single-character escape decoding directly to a Unicode scalar.
+        Single(char),
+        /// Fixed-width hexadecimal Unicode scalar escape (`\xNN`, `\uNNNN`, `\UNNNNNNNN`).
+        Hex(YamlHexEscapeWidth),
+    }
+
+    /// Specification classifier for YAML 1.2 §5.7 (`c-ns-esc-char`) double-quoted
+    /// escape indicators: maps all 21 valid indicators (`0`, `a`, `b`, `t`,
+    /// literal HTAB, `n`, `v`, `f`, `r`, `e`, literal space, `"`, `/`, `\`, `N`,
+    /// `_`, `L`, `P`, `x`, `u`, `U`) to their exact decoded scalar or hex width,
+    /// and fails closed (`None`) on every other character.
+    spec fn spec_classify_yaml_double_quoted_escape(
+        indicator: char,
+    ) -> Option<YamlDoubleQuotedEscape> {
+        match indicator {
+            '0' => Some(YamlDoubleQuotedEscape::Single('\0')),
+            'a' => Some(YamlDoubleQuotedEscape::Single('\x07')),
+            'b' => Some(YamlDoubleQuotedEscape::Single('\x08')),
+            't' | '\t' => Some(YamlDoubleQuotedEscape::Single('\t')),
+            'n' => Some(YamlDoubleQuotedEscape::Single('\n')),
+            'v' => Some(YamlDoubleQuotedEscape::Single('\x0B')),
+            'f' => Some(YamlDoubleQuotedEscape::Single('\x0C')),
+            'r' => Some(YamlDoubleQuotedEscape::Single('\r')),
+            'e' => Some(YamlDoubleQuotedEscape::Single('\x1B')),
+            ' ' => Some(YamlDoubleQuotedEscape::Single(' ')),
+            '"' => Some(YamlDoubleQuotedEscape::Single('"')),
+            '/' => Some(YamlDoubleQuotedEscape::Single('/')),
+            '\\' => Some(YamlDoubleQuotedEscape::Single('\\')),
+            'N' => Some(YamlDoubleQuotedEscape::Single('\u{0085}')),
+            '_' => Some(YamlDoubleQuotedEscape::Single('\u{00A0}')),
+            'L' => Some(YamlDoubleQuotedEscape::Single('\u{2028}')),
+            'P' => Some(YamlDoubleQuotedEscape::Single('\u{2029}')),
+            'x' => Some(YamlDoubleQuotedEscape::Hex(YamlHexEscapeWidth::Two)),
+            'u' => Some(YamlDoubleQuotedEscape::Hex(YamlHexEscapeWidth::Four)),
+            'U' => Some(YamlDoubleQuotedEscape::Hex(YamlHexEscapeWidth::Eight)),
+            _ => None,
+        }
+    }
+
+    /// Classify one YAML 1.2 §5.7 (`c-ns-esc-char`) escape indicator inside a
+    /// double-quoted scalar, failing closed (`None`) on unrecognized escapes.
+    #[inline]
+    #[must_use]
+    const fn classify_yaml_double_quoted_escape(
+        indicator: char,
+    ) -> (out: Option<YamlDoubleQuotedEscape>)
+        ensures
+            out == spec_classify_yaml_double_quoted_escape(indicator),
+    {
+        match indicator {
+            '0' => Some(YamlDoubleQuotedEscape::Single('\0')),
+            'a' => Some(YamlDoubleQuotedEscape::Single('\x07')),
+            'b' => Some(YamlDoubleQuotedEscape::Single('\x08')),
+            't' | '\t' => Some(YamlDoubleQuotedEscape::Single('\t')),
+            'n' => Some(YamlDoubleQuotedEscape::Single('\n')),
+            'v' => Some(YamlDoubleQuotedEscape::Single('\x0B')),
+            'f' => Some(YamlDoubleQuotedEscape::Single('\x0C')),
+            'r' => Some(YamlDoubleQuotedEscape::Single('\r')),
+            'e' => Some(YamlDoubleQuotedEscape::Single('\x1B')),
+            ' ' => Some(YamlDoubleQuotedEscape::Single(' ')),
+            '"' => Some(YamlDoubleQuotedEscape::Single('"')),
+            '/' => Some(YamlDoubleQuotedEscape::Single('/')),
+            '\\' => Some(YamlDoubleQuotedEscape::Single('\\')),
+            'N' => Some(YamlDoubleQuotedEscape::Single('\u{0085}')),
+            '_' => Some(YamlDoubleQuotedEscape::Single('\u{00A0}')),
+            'L' => Some(YamlDoubleQuotedEscape::Single('\u{2028}')),
+            'P' => Some(YamlDoubleQuotedEscape::Single('\u{2029}')),
+            'x' => Some(YamlDoubleQuotedEscape::Hex(YamlHexEscapeWidth::Two)),
+            'u' => Some(YamlDoubleQuotedEscape::Hex(YamlHexEscapeWidth::Four)),
+            'U' => Some(YamlDoubleQuotedEscape::Hex(YamlHexEscapeWidth::Eight)),
+            _ => None,
+        }
+    }
+
+    /// Specification helper: decode one ASCII hexadecimal digit `ch` (`0-9`,
+    /// `a-f`, `A-F`) to its numeric nibble (`0..=15`), or `None` otherwise.
+    spec fn spec_yaml_hex_nibble(ch: char) -> Option<u32> {
+        let cp = ch as u32;
+        if 0x30 <= cp && cp <= 0x39 {
+            Some((cp - 0x30) as u32)
+        } else if 0x61 <= cp && cp <= 0x66 {
+            Some((cp - 0x61 + 10) as u32)
+        } else if 0x41 <= cp && cp <= 0x46 {
+            Some((cp - 0x41 + 10) as u32)
+        } else {
+            None
+        }
+    }
+
+    /// Decode one ASCII hexadecimal digit `ch` (`0-9`, `a-f`, `A-F`) to its
+    /// numeric nibble (`0..=15`), failing closed (`None`) on any other scalar.
+    #[inline]
+    #[must_use]
+    const fn yaml_hex_nibble(ch: char) -> (out: Option<u32>)
+        ensures
+            out == spec_yaml_hex_nibble(ch),
+            out matches Some(n) ==> n < 16,
+    {
+        let cp = ch as u32;
+        match cp {
+            0x30..=0x39 => Some(cp - 0x30),
+            0x61..=0x66 => Some(cp - 0x61 + 10),
+            0x41..=0x46 => Some(cp - 0x41 + 10),
+            _ => None,
+        }
+    }
+
+    /// Proof that any valid two-digit `\xNN` hexadecimal escape decodes to a
+    /// valid Unicode scalar value in `U+0000..=U+00FF` (never a surrogate or
+    /// out-of-range codepoint).
+    proof fn lemma_yaml_eight_bit_hex_always_valid_scalar(hi: char, lo: char)
+        ensures
+            match (spec_yaml_hex_nibble(hi), spec_yaml_hex_nibble(lo)) {
+                (Some(h), Some(l)) => {
+                    ((h << 4) | l) <= 0xFFu32 && vstd::utf8::is_scalar((h << 4) | l)
+                }
+                _ => true,
+            },
+    {
+        if let (Some(h), Some(l)) = (spec_yaml_hex_nibble(hi), spec_yaml_hex_nibble(lo)) {
+            assert(((h << 4) | l) <= 0xFFu32) by (bit_vector)
+                requires
+                    h < 16u32,
+                    l < 16u32;
+        }
+    }
+
+    /// Proof that every single-character YAML 1.2 escape partitions cleanly
+    /// against [`spec_is_safe_unicode_scalar`]: control and line-separator
+    /// escapes (`\0`, `\a`, `\b`, `\t`, `\<TAB>`, `\n`, `\v`, `\f`, `\r`, `\e`,
+    /// `\N`, `\L`, `\P`) always decode to unsafe scalars rejected at every
+    /// position (leading, interior, and trailing) by the parser's pre-trim
+    /// [`is_safe_unicode_line`] admission check before single-line plan domain
+    /// normalization (`TaskTitle`, `TaskBranch`, `TaskAssignee`,
+    /// `TaskWorktreePath`), whereas `\ `, `\"`, `\/`, `\\`, and `\_` decode to
+    /// safe scalars.
+    proof fn lemma_yaml_single_escape_safety_partition(indicator: char)
+        ensures
+            spec_classify_yaml_double_quoted_escape(indicator)
+                matches Some(YamlDoubleQuotedEscape::Single(decoded)) ==> (
+                spec_is_safe_unicode_scalar(decoded as u32)
+                    <==> matches!(indicator, ' ' | '"' | '/' | '\\' | '_')
+            ),
+    {
+    }
+
+    /// Proof that any decoded scalar containing an unsafe single-character YAML
+    /// 1.2 escape at any position `idx` (leading, interior, or trailing) fails
+    /// [`spec_chars_safe_unicode_line`] — and therefore fails the parser's
+    /// pre-trim [`is_safe_unicode_line`] admission check before `trim_ascii()`
+    /// runs inside single-line domain constructors.
+    proof fn lemma_yaml_unsafe_escape_rejected_at_any_position(
+        chars: Seq<char>,
+        idx: int,
+        indicator: char,
+    )
+        requires
+            0 <= idx < chars.len(),
+            spec_classify_yaml_double_quoted_escape(indicator)
+                == Some(YamlDoubleQuotedEscape::Single(chars[idx])),
+            !matches!(indicator, ' ' | '"' | '/' | '\\' | '_'),
+        ensures
+            !spec_chars_safe_unicode_line(chars),
+    {
+        lemma_yaml_single_escape_safety_partition(indicator);
+        assert(!spec_is_safe_unicode_scalar(chars[idx] as u32));
+    }
+
+    /// Proof that for any 8-bit `\xNN` codepoint (`cp <= 0xFF`),
+    /// [`spec_is_safe_unicode_scalar`] rejects every C0 control (`0x00..=0x1F`),
+    /// DEL (`0x7F`), and C1 control (`0x80..=0x9F`, including `U+0085`),
+    /// accepting strictly printable ASCII (`0x20..=0x7E`) and Latin-1
+    /// non-control scalars (`0xA0..=0xFF`).
+    proof fn lemma_yaml_eight_bit_hex_control_rejection(cp: u32)
+        requires
+            cp <= 0xFF,
+        ensures
+            spec_is_safe_unicode_scalar(cp)
+                <==> ((0x20 <= cp && cp <= 0x7E) || (0xA0 <= cp && cp <= 0xFF)),
+    {
+    }
+
+    /// Proof that [`spec_classify_yaml_double_quoted_escape`] accepts strictly
+    /// the 21 YAML 1.2 §5.7 (`c-ns-esc-char`) escape indicators and fails
+    /// closed (`None`) on every other Unicode scalar.
+    proof fn lemma_yaml_double_quoted_escape_domain(indicator: char)
+        ensures
+            spec_classify_yaml_double_quoted_escape(indicator).is_some()
+                <==> matches!(
+                    indicator,
+                    '0'
+                        | 'a'
+                        | 'b'
+                        | 't'
+                        | '\t'
+                        | 'n'
+                        | 'v'
+                        | 'f'
+                        | 'r'
+                        | 'e'
+                        | ' '
+                        | '"'
+                        | '/'
+                        | '\\'
+                        | 'N'
+                        | '_'
+                        | 'L'
+                        | 'P'
+                        | 'x'
+                        | 'u'
+                        | 'U'
+                ),
+    {
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct YamlLine<'a> {
+    text: &'a str,
+    termination: LineTermination,
+}
+
+fn split_yaml_lines(raw: &str) -> Result<Vec<YamlLine<'_>>, PlanParseError> {
     let mut lines = Vec::new();
     let bytes = raw.as_bytes();
     let mut start = 0usize;
@@ -196,12 +550,18 @@ fn split_yaml_lines(raw: &str) -> Result<Vec<&str>, PlanParseError> {
     while i < bytes.len() {
         match bytes[i] {
             b'\n' => {
-                lines.push(&raw[start..i]);
+                lines.push(YamlLine {
+                    text: &raw[start..i],
+                    termination: LineTermination::LineBreak,
+                });
                 i += 1;
                 start = i;
             }
             b'\r' => {
-                lines.push(&raw[start..i]);
+                lines.push(YamlLine {
+                    text: &raw[start..i],
+                    termination: LineTermination::LineBreak,
+                });
                 if bytes.get(i + 1) == Some(&b'\n') {
                     i += 2;
                 } else {
@@ -250,7 +610,7 @@ fn split_yaml_lines(raw: &str) -> Result<Vec<&str>, PlanParseError> {
         }
     }
     if start < bytes.len() {
-        lines.push(&raw[start..]);
+        lines.push(YamlLine { text: &raw[start..], termination: LineTermination::EndOfInput });
     }
     Ok(lines)
 }
@@ -367,13 +727,17 @@ fn parse_plan_yaml_str(raw: &str) -> Result<TaskGraph, PlanParseError> {
 }
 
 struct LineCursor<'a> {
-    lines: Vec<&'a str>,
+    lines: Vec<YamlLine<'a>>,
     pos: usize,
 }
 
 impl<'a> LineCursor<'a> {
-    fn peek(&self) -> Option<(usize, &'a str)> {
+    fn peek_line(&self) -> Option<(usize, YamlLine<'a>)> {
         self.lines.get(self.pos).map(|&line| (self.pos + 1, line))
+    }
+
+    fn peek(&self) -> Option<(usize, &'a str)> {
+        self.peek_line().map(|(line_no, line)| (line_no, line.text))
     }
 
     fn advance(&mut self) {
@@ -733,6 +1097,21 @@ fn classify_task_key(key: &str) -> TaskKeyClass {
     }
 }
 
+fn ensure_safe_single_line_yaml_scalar(
+    value: &str,
+    line_no: usize,
+    field: &'static str,
+) -> Result<(), PlanParseError> {
+    if !is_safe_unicode_line(value) {
+        return Err(PlanParseError::InvalidFieldValue {
+            line: line_no,
+            field,
+            detail: SafeUnicodeLineError::UnsafeCharacter.to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn parse_optional_scalar_field(
     cursor: &mut LineCursor<'_>,
     line_no: usize,
@@ -756,14 +1135,17 @@ fn parse_optional_scalar_field(
                 Some(TaskDescription::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
         OptionalScalarField::GitBranch => {
+            ensure_safe_single_line_yaml_scalar(&val, line_no, field_name)?;
             builder.git_branch =
                 Some(TaskBranch::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
         OptionalScalarField::GitWorktreePath => {
+            ensure_safe_single_line_yaml_scalar(&val, line_no, field_name)?;
             builder.git_worktree_path =
                 Some(TaskWorktreePath::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
         OptionalScalarField::Assignee => {
+            ensure_safe_single_line_yaml_scalar(&val, line_no, field_name)?;
             builder.assignee =
                 Some(TaskAssignee::try_new(val).map_err(|e| map_err(e.to_string()))?);
         }
@@ -823,6 +1205,7 @@ fn parse_task_field(
         }
         SupportedTaskField::Title => {
             let val = parse_required_scalar(cursor, line_no, raw_val, field_indent, "title")?;
+            ensure_safe_single_line_yaml_scalar(&val, line_no, "title")?;
             builder.title =
                 Some(TaskTitle::try_new(val).map_err(|err| PlanParseError::InvalidFieldValue {
                     line: line_no,
@@ -1159,13 +1542,6 @@ enum BlockFold {
 }
 
 #[derive(Clone, Copy)]
-enum BlockChomp {
-    Strip,
-    Clip,
-    Keep,
-}
-
-#[derive(Clone, Copy)]
 struct BlockScalarStyle {
     fold: BlockFold,
     chomp: BlockChomp,
@@ -1234,12 +1610,12 @@ fn is_more_indented(line: &str) -> bool {
     line.starts_with(' ') || line.starts_with('\t')
 }
 
-fn fold_block_lines(raw_lines: &[String]) -> String {
+fn fold_block_lines(raw_lines: &[&str]) -> String {
     let mut folded = String::new();
     let mut prev_more_indented: Option<bool> = None;
     let mut pending_blanks = 0usize;
 
-    for line in raw_lines {
+    for &line in raw_lines {
         if line.is_empty() {
             pending_blanks += 1;
             continue;
@@ -1270,28 +1646,32 @@ fn fold_block_lines(raw_lines: &[String]) -> String {
     folded
 }
 
+struct BlockContentLine {
+    text: String,
+    termination: LineTermination,
+}
+
 fn parse_block_scalar(
     cursor: &mut LineCursor<'_>,
     field_indent: usize,
     style: BlockScalarStyle,
 ) -> Result<String, PlanParseError> {
-    let mut raw_lines: Vec<String> = Vec::new();
+    let mut raw_lines: Vec<BlockContentLine> = Vec::new();
     let mut content_indent: Option<usize> =
         style.explicit_indent.map(|offset| field_indent + offset);
     let mut max_leading_blank_spaces = 0usize;
 
-    while let Some((line_no, line_text)) = cursor.peek() {
+    while let Some((line_no, line)) = cursor.peek_line() {
+        let line_text = line.text;
+        let termination = line.termination;
         if line_text.bytes().all(|b| b == b' ') {
-            if let Some(ci) = content_indent {
-                if line_text.len() > ci {
-                    raw_lines.push(line_text[ci..].to_owned());
-                } else {
-                    raw_lines.push(String::new());
-                }
+            let text = if let Some(ci) = content_indent {
+                if line_text.len() > ci { line_text[ci..].to_owned() } else { String::new() }
             } else {
                 max_leading_blank_spaces = max_leading_blank_spaces.max(line_text.len());
-                raw_lines.push(String::new());
-            }
+                String::new()
+            };
+            raw_lines.push(BlockContentLine { text, termination });
             cursor.advance();
             continue;
         }
@@ -1324,30 +1704,29 @@ fn parse_block_scalar(
             content_indent = Some(indent);
             indent
         };
-        raw_lines.push(line_text[base_indent..].to_owned());
+        raw_lines.push(BlockContentLine { text: line_text[base_indent..].to_owned(), termination });
         cursor.advance();
     }
 
-    let mut trailing_blanks = 0usize;
-    while raw_lines.last().is_some_and(String::is_empty) {
-        drop(raw_lines.pop());
-        trailing_blanks += 1;
+    let mut trailing_blank_breaks = 0usize;
+    while let Some(blank) = raw_lines.pop_if(|line| line.text.is_empty()) {
+        if matches!(blank.termination, LineTermination::LineBreak) {
+            trailing_blank_breaks += 1;
+        }
     }
 
+    let last_content_termination = raw_lines.last().map(|line| line.termination);
+    let content_lines: Vec<&str> = raw_lines.iter().map(|line| line.text.as_str()).collect();
     let mut out = match style.fold {
-        BlockFold::Literal => raw_lines.join("\n"),
-        BlockFold::Folded => fold_block_lines(&raw_lines),
+        BlockFold::Literal => content_lines.join("\n"),
+        BlockFold::Folded => fold_block_lines(&content_lines),
     };
 
-    if !out.is_empty() {
-        match style.chomp {
-            BlockChomp::Strip => {}
-            BlockChomp::Clip => out.push('\n'),
-            BlockChomp::Keep => {
-                for _ in 0..=trailing_blanks {
-                    out.push('\n');
-                }
-            }
+    if let Some(last_term) = last_content_termination {
+        let trailing_newlines =
+            block_scalar_trailing_newlines(style.chomp, last_term, trailing_blank_breaks);
+        for _ in 0..trailing_newlines {
+            out.push('\n');
         }
     }
 
@@ -1463,18 +1842,18 @@ fn parse_single_quoted(
 
 fn decode_hex_unicode(
     chars: &mut core::str::CharIndices<'_>,
-    digits: usize,
+    width: YamlHexEscapeWidth,
     line_no: usize,
 ) -> Result<char, PlanParseError> {
     let mut value = 0u32;
-    for _ in 0..digits {
+    for _ in 0..width.hex_digits() {
         let Some((_, hex_ch)) = chars.next() else {
             return Err(PlanParseError::YamlSyntax {
                 line: line_no,
                 detail: "truncated Unicode escape in double-quoted scalar".to_owned(),
             });
         };
-        let Some(nibble) = hex_ch.to_digit(16) else {
+        let Some(nibble) = yaml_hex_nibble(hex_ch) else {
             return Err(PlanParseError::YamlSyntax {
                 line: line_no,
                 detail: "invalid hex digit in Unicode escape".to_owned(),
@@ -1514,16 +1893,12 @@ fn scan_double_quoted<'a: 'b, 'b>(
                         escaped_break = true;
                         break;
                     };
-                    match escaped {
-                        '"' => out.push('"'),
-                        '\\' => out.push('\\'),
-                        '/' => out.push('/'),
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        'u' => out.push(decode_hex_unicode(&mut chars, 4, current_line)?),
-                        'U' => out.push(decode_hex_unicode(&mut chars, 8, current_line)?),
-                        _ => {
+                    match classify_yaml_double_quoted_escape(escaped) {
+                        Some(YamlDoubleQuotedEscape::Single(decoded)) => out.push(decoded),
+                        Some(YamlDoubleQuotedEscape::Hex(width)) => {
+                            out.push(decode_hex_unicode(&mut chars, width, current_line)?);
+                        }
+                        None => {
                             return Err(PlanParseError::YamlSyntax {
                                 line: current_line,
                                 detail: alloc::format!(

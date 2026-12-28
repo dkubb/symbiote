@@ -31,13 +31,25 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
   Rule: Pure-Rust YAML parsing enforces the strict dag-chart plan schema
 
     @PLAN-04
-    Scenario: Plan YAML parsing parses valid dag-chart YAML and fails closed on invalid input
-      Given valid YAML parsed from PlanYaml or string input containing an optional single leading UTF-8 BOM, plain, single-quoted, double-quoted (including escaped C0, DEL, C1, and Unicode line separators in TaskDescription), next-line indented scalars and flow sequences, literal and folded block scalars with explicit indentation indicators, optional null tokens, trailing-comma and multi-line inline "depends_on", "decision", "error", "evidence", "evidence_waived", "qualification_evidence", "gh_pull_request" (bounded "owner/repository#number" with a positive decimal number), 40-hex SHA-1 and 64-hex SHA-256 Git revisions, and "git_prerequisites"
-      And invalid YAML missing "tasks" or containing duplicate top-level "tasks" keys, known unsupported dag-chart top-level keys (such as "baseline", "scope", "instructions", "working_rules", "evidence_policy", "title", "status", "status_vocabulary", "pull_requests", "conditional_scenarios", "open_dependency_questions", "resolved_dependency_questions", "presentation_links", or "baseline_links"), known unsupported dag-chart task fields (such as "baseline_gates", "functional_checkpoint", "edge_decision", or "provisional_prerequisite"), raw Unicode line separators, null required fields, invalid "gh_pull_request" references, unknown keys or fields, duplicate fields, malformed nested decision or prerequisite blocks, or syntax errors
+    Scenario: Plan YAML parsing accepts valid dag-chart plans and rejects invalid input
+      Given valid PlanYaml documents with an optional UTF-8 BOM, plain scalars, single-quoted scalars, block scalars, and next-line indented scalars or sequences
+      And valid PlanYaml documents with literal horizontal tab whitespace, LF or CR line breaks, and EOF block scalars without a trailing line break
+      And valid PlanYaml documents with double-quoted escapes (quote, backslash, slash, "\0", "\a", "\b", "\t", escaped tab, "\n", "\v", "\f", "\r", "\e", escaped space)
+      And valid PlanYaml documents with double-quoted Unicode and hex escapes ("\N", "\_", "\L", "\P", "\xNN", "\uNNNN", and "\UNNNNNNNN")
+      And valid PlanYaml documents with optional null tokens, block or trailing-comma multi-line flow "depends_on" sequences, 40-hex or 64-hex Git revisions, and "git_prerequisites"
+      And valid PlanYaml documents with "decision", "error", "evidence", "evidence_waived", "qualification_evidence", and bounded "gh_pull_request" references ("owner/repository#number" with a positive decimal number)
+      And invalid PlanYaml documents with missing or duplicate "tasks" keys, or unsupported task fields ("baseline_gates", "functional_checkpoint", "edge_decision", or "provisional_prerequisite")
+      And invalid PlanYaml documents with unsupported top-level keys ("baseline", "scope", "instructions", "working_rules", "evidence_policy", "title", "status", "status_vocabulary", "pull_requests", "conditional_scenarios", "open_dependency_questions", "resolved_dependency_questions", "presentation_links", or "baseline_links")
+      And invalid PlanYaml documents with prohibited raw C0 controls outside HT, LF, and CR, raw DEL, raw C1 controls, or raw U+2028 and U+2029
+      And invalid PlanYaml documents with unknown or malformed double-quoted escapes ("\q", or truncated or non-hex "\x", "\u", or "\U")
+      And invalid PlanYaml documents with null required fields, invalid "gh_pull_request" values, unknown keys or fields, duplicate fields, malformed nested blocks, or syntax errors
       When plan YAML parsing runs on each document
-      Then valid YAML produces a topologically ordered TaskGraph preserving all PlanTask execution fields while mapping optional YAML null tokens to absence and validating auxiliary dag-chart metadata
-      And every known unsupported dag-chart key or task field fails closed with an explicit unsupported-field plan parse error naming the key or field
-      And every malformed, invalid-value, or unknown-field YAML document fails closed with a plan parse error
+      Then the parser accepts valid PlanYaml documents and returns a topologically ordered TaskGraph
+      And the parser preserves all PlanTask execution fields and maps optional null tokens to absence
+      And the parser accepts escaped C0, DEL, C1, and Unicode line separators in "description", "error", "evidence", "evidence_waived", "qualification_evidence", and "decision" fields
+      And the parser rejects decoded controls, line separators, and bidirectional controls at leading, interior, or trailing positions in "title", "git_branch", "assignee", and "git_worktree_path"
+      And the parser rejects every known unsupported dag-chart key or task field with an unsupported-field error naming that key or field
+      And the parser rejects every malformed, invalid-value, or unknown-field document with a parse error
 
   Rule: CompiledPlan produces a conflict-resolved WorkflowNet and complete TaskBinding catalog
 
