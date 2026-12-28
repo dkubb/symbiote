@@ -2766,6 +2766,28 @@ mod parse_diff_patch {
             );
         }
     }
+
+    /// A rename out of a folder that is named space and `b` is read like each other rename.
+    ///
+    /// Known flaw: `T-BUG-REVIEW-REFUSES-RENAME-FROM-SPACE-B`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "the rename out of the folder is refused")]
+    fn reads_a_rename_out_of_a_folder_named_space_b() {
+        let renamed = |from: &str| {
+            format!(
+                "diff --git a/{from} b/g\nsimilarity index 100%\nrename from {from}\nrename to g\n"
+            )
+        };
+        let wanted: BTreeSet<String> = ["g".to_owned()].into();
+        let plain = parse_diff_patch(&renamed("c/f"));
+        assert_eq!(plain.map(|patch| patch.seen_files), Ok(wanted.clone()), "the setup is wrong");
+        let read = parse_diff_patch(&renamed(" b/f"));
+        assert_eq!(
+            read.map(|patch| patch.seen_files),
+            Ok(wanted),
+            "the rename out of the folder is refused"
+        );
+    }
 }
 
 mod parse_diff_added_lines {
