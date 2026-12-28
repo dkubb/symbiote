@@ -182,20 +182,6 @@ pub(crate) fn sha256_hex_bytes(bytes: &[u8]) -> [u8; 64] {
     out
 }
 
-/// Constant-time equality comparison over byte slices.
-#[inline]
-#[must_use]
-pub(crate) fn constant_time_eq_bytes(lhs: &[u8], rhs: &[u8]) -> bool {
-    if lhs.len() != rhs.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&left, &right) in lhs.iter().zip(rhs.iter()) {
-        diff |= left ^ right;
-    }
-    diff == 0
-}
-
 #[cfg(test)]
 #[path = "../tests/unit/sha256.rs"]
 mod tests;

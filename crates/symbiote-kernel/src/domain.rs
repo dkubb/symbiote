@@ -113,6 +113,17 @@ pub fn fnv1a_128_hex(bytes: &[u8]) -> String {
     hex
 }
 
+/// Constant-time equality comparison over fixed 64-byte hexadecimal SHA-256 digests.
+#[inline]
+#[must_use]
+fn constant_time_eq_64(lhs: &[u8; 64], rhs: &[u8; 64]) -> bool {
+    let mut diff = 0u8;
+    for (&left, &right) in lhs.iter().zip(rhs.iter()) {
+        diff |= core::hint::black_box(left ^ right);
+    }
+    core::hint::black_box(diff) == 0
+}
+
 impl ArtifactDigest {
     /// Compute the legacy unlabeled 128-bit FNV-1a [`ArtifactDigest`] of `bytes`.
     ///
@@ -195,11 +206,10 @@ impl ArtifactDigest {
     pub fn verify_bytes(&self, bytes: &[u8]) -> bool {
         match self.algorithm() {
             DigestAlgorithm::Sha256 => {
-                let computed = crate::sha256::sha256_hex(bytes);
-                crate::sha256::constant_time_eq_bytes(
-                    self.hex_str().as_bytes(),
-                    computed.as_bytes(),
-                )
+                let computed = crate::sha256::sha256_hex_bytes(bytes);
+                let mut expected = [0u8; 64];
+                expected.copy_from_slice(self.hex_str().as_bytes());
+                constant_time_eq_64(&expected, &computed)
             }
             DigestAlgorithm::Fnv1a128 => self.hex_str() == fnv1a_128_hex(bytes),
         }

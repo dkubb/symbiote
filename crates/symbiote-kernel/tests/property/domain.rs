@@ -549,6 +549,64 @@ mod artifact_digest {
         }
     }
 
+    mod verify_bytes {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_matching_payload_and_rejects_bit_flip_for_both_algorithms(
+                bytes in prop::collection::vec(any::<u8>(), 1..=256),
+                flip_pos in any::<usize>(),
+                flip_mask in 1u8..=u8::MAX,
+            ) {
+                let mut tampered = bytes.clone();
+                let idx = flip_pos % tampered.len();
+                tampered[idx] ^= flip_mask;
+
+                let fnv_legacy = ArtifactDigest::from_bytes(&bytes);
+                let fnv_labeled = ArtifactDigest::fnv1a128_from_bytes(&bytes);
+                let sha_labeled = ArtifactDigest::sha256_from_bytes(&bytes);
+                prop_assert!(fnv_legacy.is_ok());
+                prop_assert!(fnv_labeled.is_ok());
+                prop_assert!(sha_labeled.is_ok());
+                if let (Ok(legacy), Ok(fnv), Ok(sha)) = (fnv_legacy, fnv_labeled, sha_labeled) {
+                    prop_assert!(legacy.verify_bytes(&bytes));
+                    prop_assert!(!legacy.verify_bytes(&tampered));
+                    prop_assert!(fnv.verify_bytes(&bytes));
+                    prop_assert!(!fnv.verify_bytes(&tampered));
+                    prop_assert!(sha.verify_bytes(&bytes));
+                    prop_assert!(!sha.verify_bytes(&tampered));
+                }
+            }
+
+            #[test]
+            fn rejects_single_position_sha256_hex_mutation_and_matches_payload_equality(
+                lhs in prop::collection::vec(any::<u8>(), 0..=64),
+                rhs in prop::collection::vec(any::<u8>(), 0..=64),
+                hex_pos in 0usize..64,
+            ) {
+                let digest = ArtifactDigest::sha256_from_bytes(&lhs);
+                prop_assert!(digest.is_ok());
+                if let Ok(digest) = digest {
+                    prop_assert!(digest.verify_bytes(&lhs));
+                    prop_assert_eq!(digest.verify_bytes(&rhs), lhs == rhs);
+
+                    let mut hex_bytes = digest.hex_str().as_bytes().to_vec();
+                    hex_bytes[hex_pos] = if hex_bytes[hex_pos] == b'0' { b'1' } else { b'0' };
+                    let mutated_hex = String::from_utf8(hex_bytes);
+                    prop_assert!(mutated_hex.is_ok());
+                    if let Ok(mutated_hex) = mutated_hex {
+                        let altered = ArtifactDigest::try_new(format!("sha256:{mutated_hex}"));
+                        prop_assert!(altered.is_ok());
+                        if let Ok(altered) = altered {
+                            prop_assert!(!altered.verify_bytes(&lhs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod storage_file_name {
         use super::*;
 

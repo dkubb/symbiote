@@ -1238,6 +1238,32 @@ mod artifact_digest {
             assert_eq!(labeled_sha.as_ref().map(|d| d.verify_bytes(payload)), Ok(true));
             assert_eq!(labeled_sha.as_ref().map(|d| d.verify_bytes(tampered)), Ok(false));
         }
+
+        #[test]
+        fn rejects_every_single_position_sha256_hex_mismatch_and_length_drift() {
+            let empty = ArtifactDigest::sha256_from_bytes(b"");
+            assert_eq!(empty.as_ref().map(|d| d.verify_bytes(b"")), Ok(true));
+            assert_eq!(empty.as_ref().map(|d| d.verify_bytes(b"x")), Ok(false));
+
+            let payload = b"sha256";
+            let digest = ArtifactDigest::sha256_from_bytes(payload);
+            assert_eq!(digest.as_ref().map(|d| d.verify_bytes(payload)), Ok(true));
+            assert_eq!(digest.as_ref().map(|d| d.verify_bytes(b"sha257")), Ok(false));
+            assert_eq!(digest.as_ref().map(|d| d.verify_bytes(b"sha25")), Ok(false));
+
+            if let Ok(valid) = digest {
+                let original = valid.hex_str().as_bytes();
+                assert_eq!(original.len(), 64);
+                for pos in 0..64 {
+                    let mut bytes = original.to_vec();
+                    bytes[pos] = if bytes[pos] == b'0' { b'1' } else { b'0' };
+                    let altered_hex = String::from_utf8(bytes).ok();
+                    let altered = altered_hex
+                        .and_then(|hex| ArtifactDigest::try_new(format!("sha256:{hex}")).ok());
+                    assert_eq!(altered.as_ref().map(|d| d.verify_bytes(payload)), Some(false));
+                }
+            }
+        }
     }
 
     mod storage_file_name {
