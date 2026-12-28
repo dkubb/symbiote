@@ -1390,3 +1390,34 @@ fn text_fields_accept_letters_of_every_language() -> TestResult {
     }
     Ok(())
 }
+
+/// Known flaw: `T-BUG-PLAN-CYCLE-NAMES-BLOCKED-TASKS`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "cycle diagnostic names a task that only waits for the cycle")]
+fn excludes_blocked_dependents_from_the_reported_cycle() {
+    let yaml = "tasks:
+- id: Publish
+  title: Publish the build
+  status: pending
+  depends_on: [Build]
+- id: Build
+  title: Build the package
+  status: pending
+  depends_on: [Test]
+- id: Test
+  title: Test the package
+  status: pending
+  depends_on: [Build]
+";
+    let result = TaskGraph::from_str(yaml);
+    assert!(matches!(
+        result,
+        Err(PlanParseError::InvalidGraph(TaskGraphError::CycleDetected { .. }))
+    ));
+    let message = result.err().map_or_default(|error| error.to_string());
+    assert!(message.contains("Build") && message.contains("Test"));
+    assert!(
+        !message.contains("Publish"),
+        "cycle diagnostic names a task that only waits for the cycle: {message}"
+    );
+}
