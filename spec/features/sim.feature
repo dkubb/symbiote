@@ -558,3 +558,12 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When sym babl-f reports, proposes and decides on both, after writers that died, syncs that failed and choices that must be refused
       Then each command gives the same answer or is refused on both, and both logs have the same signals
       And a refused command or a damaged preferences file changes nothing in the log
+
+  Rule: A signal that was written stays when the power is lost
+
+    @SIM-55 @DST
+    Scenario: The commands that share a signal log run on a disk that loses its power again and again
+      Given one signal log on a disk that keeps what was synced, and maybe a part of the rest
+      When sym watch, reviews, proposals and rulings write to it and the power is lost at any sync, over several lives of the disk
+      Then each disk has all signals of the commands that had ended, and only whole lines of the log besides a cut last one
+      And the commands of the next life read that log and add to it
