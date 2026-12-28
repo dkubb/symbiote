@@ -53,6 +53,8 @@ mod interrupt;
 mod long_history;
 #[path = "app_dst/long_plan.rs"]
 mod long_plan;
+#[path = "app_dst/long_task.rs"]
+mod long_task;
 #[path = "app_dst/provider_failure.rs"]
 mod provider_failure;
 #[path = "app_dst/reconcile_kill.rs"]
