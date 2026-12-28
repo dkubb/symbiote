@@ -47,6 +47,8 @@ use symbiote_sim::{
 #[cfg(unix)]
 #[path = "app_dst/long_history.rs"]
 mod long_history;
+#[path = "app_dst/reconcile_kill.rs"]
+mod reconcile_kill;
 #[path = "app_dst/resume_settings.rs"]
 mod resume_settings;
 #[path = "app_dst/state_damage.rs"]

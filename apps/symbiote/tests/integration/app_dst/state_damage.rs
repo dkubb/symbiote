@@ -213,7 +213,7 @@ fn first_change(whole: &Image, damaged: &Image) -> String {
     "nowhere".to_owned()
 }
 
-fn copy_of(from: &Path, to: &Path) -> Result<(), String> {
+pub(super) fn copy_of(from: &Path, to: &Path) -> Result<(), String> {
     fs::create_dir(to).map_err(|e| format!("copy state: {e}"))?;
     // A directory comes before what is in it, because the image is sorted by path.
     for (path, bytes) in image_of(from)? {
@@ -227,7 +227,7 @@ fn copy_of(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn new_session(scratch: &ScratchDir, model: PlanModel) -> Result<Session, String> {
+pub(super) fn new_session(scratch: &ScratchDir, model: PlanModel) -> Result<Session, String> {
     let session = Session {
         plan_path: scratch.path().join("plan.yaml"),
         state_dir: scratch.path().join("state"),
@@ -264,7 +264,7 @@ fn resume(session: &mut Session, settings: &Settings) -> Result<Resume, String> 
     }
 }
 
-fn reconcile(session: &Session, state_dir: &Path) -> Result<bool, String> {
+pub(super) fn reconcile(session: &Session, state_dir: &Path) -> Result<bool, String> {
     let ports = &session.ports;
     let state = state_dir.to_str().ok_or("non-utf8 state")?;
     let done =
