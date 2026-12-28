@@ -160,15 +160,26 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// Compute the 64-character lowercase hexadecimal FIPS 180-4 SHA-256 digest of `bytes`.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
+    let hex_bytes = sha256_hex_bytes(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in hex_bytes {
+        hex.push(char::from(byte));
+    }
+    hex
+}
+
+/// Compute the 64-byte lowercase hexadecimal ASCII FIPS 180-4 SHA-256 digest of `bytes`.
+#[must_use]
+pub(crate) fn sha256_hex_bytes(bytes: &[u8]) -> [u8; 64] {
     const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 
     let digest = sha256(bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        hex.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        hex.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+    let mut out = [0u8; 64];
+    for (idx, byte) in digest.into_iter().enumerate() {
+        out[idx * 2] = HEX_DIGITS[usize::from(byte >> 4)];
+        out[idx * 2 + 1] = HEX_DIGITS[usize::from(byte & 0x0f)];
     }
-    hex
+    out
 }
 
 /// Constant-time equality comparison over byte slices.
