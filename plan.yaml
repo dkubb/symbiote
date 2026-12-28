@@ -1079,6 +1079,13 @@ tasks:
   depends_on:
   - T-SDLC-DST-HUNT-OPERATING-LOOP
   - T-VERIFY-DST-HUNTER-CANARY
+- id: T-ADD-PASSIVE-MULTI-DST-AND-PROPTEST-FLEET
+  title: Add prebuilt passive multi-DST, randomized proptest, and CI-signal runner
+  description: 'Maturity: publishable. Scale zero-token passive hunting cleanly across hardware without disk or CPU self-sabotage (audits observed load 47-79 and 35-92 GiB duplicate target/ dirs per hunter): (1) pre-compile test binaries once per main SHA (--no-run into one shared read-only artifact directory) so multiple passive workers fan out across compiled binaries without rebuilding Cargo; (2) separate fast CPU-only zero-disk in-memory DST + high-case randomized property-test sweeps (PROPTEST_CASES with random seeds, complementary to PR CI''s fixed seed-0 coverage check) from throttled real-disk/process OS-conformance and diff-scoped dst-mutants lanes with explicit CPU/nice/disk caps; (3) ingest GitHub CI failures and flakes into the babl-f signal log alongside verified passive-hunter repros so zero-token CPU sweeps and CI anomalies feed one deduplicated counterexample stream into the Active LLM loop. Update skills/symbiote-sdlc/references/dst-hunt-loop.md in a separate SDLC commit. Acceptance: cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-HARDEN-WATCH-EXECUTION-RECEIPTS-AND-CANARY
 - id: T-SDLC-CURRENT-STATE-DOCS
   title: Bind current-state documentation rule in symbiote-sdlc and PREFERENCES.md
   description: 'Maturity: publishable. SDLC-only change. Bind Dan''s newly ratified current-state documentation rule (portable sdlc section 7: active prose docs describe only current main; planned state lives only in plan.yaml; Git holds history with no ADRs or dated historical snapshots on main; docs/plan-archive.yaml stays strictly a machine-validated commit-msg and plan_provenance task-ID manifest, not narrative prose) as a thin Symbiote-local overlay in skills/symbiote-sdlc/SKILL.md (bump metadata.version to 2026-12-v7), skills/symbiote-sdlc/references/recursive-ratchet.md, and spec/PREFERENCES.md with full constraint provenance. Validate with read-back, dag-chart validate, cargo xtask fmt-check, cargo xtask docs, cargo xtask verify, cargo xtask commit-msg, and xtask tests.'
