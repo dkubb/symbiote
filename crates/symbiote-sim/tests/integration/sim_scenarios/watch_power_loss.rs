@@ -16,7 +16,12 @@ use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandSpec, ProcessError, ProcessExit, ProcessFailure,
     ProcessOutput, ProcessRunner,
 };
-use symbiote_babl::{ReproWitness, SignalBody};
+use symbiote_babl::{
+    AffectedCrates, CausalParents, ClaimStatus, FormatVersion, GitOid, LinkedTags,
+    ObservationPayload, ReproWitness, SignalBody, SignalEvent, SignalEventParams, SignalSource,
+    SignalSummary, WorkStratum,
+};
+use symbiote_babl_runner::review::append_signals_jsonl;
 use symbiote_babl_runner::types::{OutputFormat, PollIntervalMs, SeedCount};
 use symbiote_babl_runner::watch::{
     GitRefName, SignalLogPath, WatchCycleLimit, WatchExplorationMode, WatchMaxCycles,
@@ -225,4 +230,56 @@ fn an_artifact_stays_when_the_power_is_lost() {
         let artifacts = lost.map_or(0, |lost| lost.artifacts);
         assert_eq!(artifacts, 0, "a signal names an artifact that is gone after a loss of power");
     }
+}
+
+/// Append one review to a new log in a directory that is on the disk already. Returns how many
+/// disks have no signal after the review had ended.
+fn review_then_lose_power(seed: u64, order: DirOrder) -> Result<usize, SimError> {
+    let dir = Scratch::new().ok_or_else(|| fail("power_fixture"))?;
+    let root = dir.path().join("disk");
+    fs::create_dir_all(root.join("log")).map_err(|_| fail("power_fixture"))?;
+    let log = root.join("log/signals.jsonl");
+    let summary =
+        SignalSummary::try_new("review point".to_owned()).map_err(|_| fail("power_fixture"))?;
+    let event = SignalEvent::try_new(SignalEventParams {
+        format_version: FormatVersion::V1,
+        source: SignalSource::CrossReview,
+        stratum: WorkStratum::L2,
+        status: ClaimStatus::Observed,
+        commit_oid: GitOid::try_new(COMMIT).map_err(|_| fail("power_fixture"))?,
+        affected_crates: AffectedCrates::empty(),
+        linked_tags: LinkedTags::empty(),
+        causal_parents: CausalParents::empty(),
+        body: SignalBody::Observation(ObservationPayload {
+            summary,
+            target_layer: None,
+            witness: None,
+        }),
+    })
+    .map_err(|_| fail("power_fixture"))?;
+    let disk =
+        PowerRecorder::with_order(&root, order, seed, DISKS).map_err(|_| fail("power_fixture"))?;
+    let added = disk.run(|| append_signals_jsonl(&log, &[event]));
+    check(added.is_ok(), "power_review_failed")?;
+    disk.acknowledge(1);
+    let crashes = disk.crashes().map_err(|_| fail("power_fixture"))?;
+    let mut lost = 0;
+    for (number, crash) in crashes.iter().enumerate() {
+        lost += read_disk(crash, &dir.path().join(format!("after-{number}")))?.signals;
+    }
+    Ok(lost)
+}
+
+fn review_and_lose_power_often(order: DirOrder) -> Result<usize, SimError> {
+    (0..20).try_fold(0, |sum, seed| Ok(sum + review_then_lose_power(seed, order)?))
+}
+
+/// Known flaw: `T-BUG-WATCH-DOES-NOT-SYNC-DIRECTORIES`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the log of a review is gone after a loss of power")]
+fn a_new_log_of_a_review_stays_when_the_power_is_lost() {
+    assert_eq!(review_and_lose_power_often(DirOrder::Journaled), Ok(0), "the review does not run");
+    let lost = review_and_lose_power_often(DirOrder::Posix);
+    assert!(lost.is_ok(), "the review does not run: {lost:?}");
+    assert_eq!(lost, Ok(0), "the log of a review is gone after a loss of power");
 }
