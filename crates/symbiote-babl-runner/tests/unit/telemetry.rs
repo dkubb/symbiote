@@ -17,15 +17,52 @@ use symbiote_runtime::{
 };
 
 use symbiote_babl_runner::{
-    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_DEFERRED_SIGNALS,
-    DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS, DeferredSignalLimit, JobTelemetrySample,
-    LatencyBudgetMs, OperationalSignalKind, RunPlanTelemetryEmitter, SignalLogOpenFailureKind,
-    SignalSinkMode, TelemetryBudget, TokenBudgetLimit, build_operational_signal_event,
-    classify_open_failure, is_provider_parse_rejection, operational_signal_stratum,
-    operational_signal_subgraph, operational_signal_subgraph_spec, operational_signal_target_layer,
+    ActiveBreachDecision, CompletionBreachDecision, CostBudgetMicros, DEFAULT_MAX_COST_MICROS,
+    DEFAULT_MAX_DEFERRED_SIGNALS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_MAX_TRACKED_BREACH_JOBS, DeferredSignalLimit, JobTelemetrySample, LatencyBudgetMs,
+    OperationalSignalKind, RunPlanTelemetryEmitter, SignalLogOpenFailureKind, SignalSinkMode,
+    TelemetryBudget, TokenBudgetLimit, TrackedBreachCapacity, build_operational_signal_event,
+    classify_open_failure, decide_active_breach, decide_completion_breach,
+    is_provider_parse_rejection, operational_signal_stratum, operational_signal_subgraph,
+    operational_signal_subgraph_spec, operational_signal_target_layer,
     persist_soft_limit_crossings_with_store, sanitize_signal_summary, write_soft_limit_warnings,
     write_unsaved_signals_warning,
 };
+
+fn test_oid() -> Option<symbiote_babl::GitOid> {
+    resolve_commit_oid(Some("0123456789abcdef0123456789abcdef01234567"))
+}
+
+fn observation_summaries(em: &RunPlanTelemetryEmitter) -> Vec<String> {
+    em.signal_log()
+        .accepted()
+        .iter()
+        .filter_map(|accepted| match accepted.payload().body() {
+            symbiote_babl::SignalBody::Observation(obs) => Some(obs.summary.as_str().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn job_submitted_fact(job: JobId) -> Fact {
+    Fact::JobSubmitted {
+        job,
+        causes: vec![],
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+        consumed_guidance_count: None,
+    }
+}
+
+fn job_succeeded_fact(job: JobId) -> Fact {
+    Fact::JobSucceeded {
+        job,
+        output_context_id: symbiote_context::ContextId::const_new::<1>(),
+        outcome: symbiote_petri::GuardTag::const_new::<1>(),
+        proposed_expansion: None,
+        causes: vec![],
+    }
+}
 
 fn tight_budget() -> TelemetryBudget {
     TelemetryBudget {
@@ -116,6 +153,16 @@ fn validates_budget_domains_subgraphs_and_sanitization() {
     );
     let long = "a".repeat(600);
     assert_eq!(sanitize_signal_summary(&long, "fb").map(|s| s.as_str().len()), Some(512));
+
+    assert!(NonZeroU32::new(65_537).is_some_and(|n| TrackedBreachCapacity::try_new(n).is_err()));
+    assert!(TrackedBreachCapacity::from_str("2048").is_ok());
+    assert!(TrackedBreachCapacity::from_str("0").is_err());
+    for &decision in ActiveBreachDecision::members() {
+        assert_eq!(ActiveBreachDecision::from_str(decision.as_str()), Ok(decision));
+    }
+    for &decision in CompletionBreachDecision::members() {
+        assert_eq!(CompletionBreachDecision::from_str(decision.as_str()), Ok(decision));
+    }
 }
 
 #[test]
@@ -683,6 +730,38 @@ mod classify_open_failure {
     }
 }
 
+mod tracked_breach_capacity {
+    use super::*;
+
+    mod as_u32 {
+        use super::*;
+
+        #[test]
+        fn returns_exact_bounded_capacity_value() {
+            assert_eq!(TrackedBreachCapacity::const_new::<1>().as_u32(), 1);
+            assert_eq!(
+                TrackedBreachCapacity::const_new::<DEFAULT_MAX_TRACKED_BREACH_JOBS>().as_u32(),
+                DEFAULT_MAX_TRACKED_BREACH_JOBS
+            );
+            assert_eq!(TrackedBreachCapacity::const_new::<65_536>().as_u32(), 65_536);
+        }
+    }
+
+    mod as_usize {
+        use super::*;
+
+        #[test]
+        fn returns_exact_widened_capacity_value() {
+            assert_eq!(TrackedBreachCapacity::const_new::<1>().as_usize(), 1);
+            assert_eq!(
+                TrackedBreachCapacity::const_new::<DEFAULT_MAX_TRACKED_BREACH_JOBS>().as_usize(),
+                DEFAULT_MAX_TRACKED_BREACH_JOBS as usize
+            );
+            assert_eq!(TrackedBreachCapacity::const_new::<65_536>().as_usize(), 65_536);
+        }
+    }
+}
+
 mod write_unsaved_signals_warning {
     use super::*;
 
@@ -707,5 +786,651 @@ mod write_unsaved_signals_warning {
             many_text,
             "symbiote: warning: 3 signals not saved to signal log: babl signal log store is poisoned after failed write rollback\n"
         );
+    }
+}
+
+mod active_breach_decision {
+    use super::*;
+
+    mod should_emit {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_emit_and_track() {
+            assert!(!ActiveBreachDecision::WithinBudget.should_emit());
+            assert!(!ActiveBreachDecision::AlreadyReported.should_emit());
+            assert!(ActiveBreachDecision::EmitAndTrack.should_emit());
+            assert!(!ActiveBreachDecision::SuppressedAtCapacity.should_emit());
+        }
+    }
+}
+
+mod completion_breach_decision {
+    use super::*;
+
+    mod should_emit {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_emit_on_completion() {
+            assert!(!CompletionBreachDecision::WithinBudget.should_emit());
+            assert!(!CompletionBreachDecision::AlreadyReportedClear.should_emit());
+            assert!(CompletionBreachDecision::EmitOnCompletion.should_emit());
+        }
+    }
+}
+
+mod decide_active_breach {
+    use super::*;
+
+    #[test]
+    fn classifies_within_budget_already_reported_emit_and_capacity_saturation() {
+        let cap = TrackedBreachCapacity::const_new::<2>();
+        assert_eq!(decide_active_breach(false, false, 0, cap), ActiveBreachDecision::WithinBudget);
+        assert_eq!(decide_active_breach(false, true, 2, cap), ActiveBreachDecision::WithinBudget);
+        assert_eq!(decide_active_breach(true, true, 1, cap), ActiveBreachDecision::AlreadyReported);
+        assert_eq!(decide_active_breach(true, true, 2, cap), ActiveBreachDecision::AlreadyReported);
+        assert_eq!(decide_active_breach(true, false, 0, cap), ActiveBreachDecision::EmitAndTrack);
+        assert_eq!(decide_active_breach(true, false, 1, cap), ActiveBreachDecision::EmitAndTrack);
+        assert_eq!(
+            decide_active_breach(true, false, 2, cap),
+            ActiveBreachDecision::SuppressedAtCapacity
+        );
+        assert_eq!(
+            decide_active_breach(true, false, 3, cap),
+            ActiveBreachDecision::SuppressedAtCapacity
+        );
+    }
+}
+
+mod decide_completion_breach {
+    use super::*;
+
+    #[test]
+    fn suppresses_when_already_reported_and_emits_only_unreported_breaches() {
+        assert_eq!(decide_completion_breach(false, false), CompletionBreachDecision::WithinBudget);
+        assert_eq!(
+            decide_completion_breach(true, false),
+            CompletionBreachDecision::EmitOnCompletion
+        );
+        assert_eq!(
+            decide_completion_breach(false, true),
+            CompletionBreachDecision::AlreadyReportedClear
+        );
+        assert_eq!(
+            decide_completion_breach(true, true),
+            CompletionBreachDecision::AlreadyReportedClear
+        );
+    }
+}
+
+mod run_plan_telemetry_emitter {
+    use super::*;
+
+    mod from_store {
+        use super::*;
+
+        #[test]
+        fn initializes_default_tracking_capacity_and_empty_sets() {
+            let Some(oid) = test_oid() else {
+                assert!(test_oid().is_some());
+                return;
+            };
+            let em = RunPlanTelemetryEmitter::from_store(
+                Box::new(InMemorySignalLogStore::new()),
+                oid,
+                tight_budget(),
+            );
+            assert_eq!(em.budget(), tight_budget());
+            assert_eq!(
+                em.tracked_breach_capacity(),
+                TrackedBreachCapacity::const_new::<DEFAULT_MAX_TRACKED_BREACH_JOBS>()
+            );
+            assert_eq!(em.tracked_latency_breach_count(), 0);
+            assert_eq!(em.tracked_token_cost_breach_count(), 0);
+            assert_eq!(em.last_persist_error(), None);
+            assert!(em.signal_log().is_empty());
+        }
+    }
+
+    mod lazy_with_opener {
+        use super::*;
+
+        #[test]
+        fn initializes_default_tracking_capacity_and_empty_sets_before_open() {
+            let Some(oid) = test_oid() else {
+                assert!(test_oid().is_some());
+                return;
+            };
+            let em = RunPlanTelemetryEmitter::lazy_with_opener(
+                Box::new(|| Ok(Box::new(InMemorySignalLogStore::new()))),
+                oid,
+                tight_budget(),
+            );
+            assert_eq!(em.budget(), tight_budget());
+            assert_eq!(
+                em.tracked_breach_capacity(),
+                TrackedBreachCapacity::const_new::<DEFAULT_MAX_TRACKED_BREACH_JOBS>()
+            );
+            assert_eq!(em.tracked_latency_breach_count(), 0);
+            assert_eq!(em.tracked_token_cost_breach_count(), 0);
+            assert_eq!(em.last_persist_error(), None);
+            assert!(em.signal_log().is_empty());
+        }
+    }
+
+    mod with_tracked_breach_capacity {
+        use super::*;
+
+        #[test]
+        fn overrides_capacity_and_enforces_it_during_observations() {
+            let Some(oid) = test_oid() else {
+                assert!(test_oid().is_some());
+                return;
+            };
+            let cap = TrackedBreachCapacity::const_new::<1>();
+            let mut em = RunPlanTelemetryEmitter::in_memory(oid, tight_budget())
+                .with_tracked_breach_capacity(cap);
+            assert_eq!(em.tracked_breach_capacity(), cap);
+
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: JobId::const_new::<1>(),
+                elapsed_ms: 101,
+                total_tokens: 0,
+                cost_micros: 0,
+            });
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: JobId::const_new::<2>(),
+                elapsed_ms: 101,
+                total_tokens: 0,
+                cost_micros: 0,
+            });
+            assert_eq!(em.tracked_latency_breach_count(), 1);
+            assert_eq!(em.signal_log().len(), 1);
+        }
+    }
+
+    mod tracked_breach_capacity {
+        use super::*;
+
+        #[test]
+        fn reports_default_and_overridden_capacity() {
+            let Some(oid) = test_oid() else {
+                assert!(test_oid().is_some());
+                return;
+            };
+            let em = RunPlanTelemetryEmitter::in_memory(oid, tight_budget());
+            assert_eq!(
+                em.tracked_breach_capacity(),
+                TrackedBreachCapacity::const_new::<DEFAULT_MAX_TRACKED_BREACH_JOBS>()
+            );
+            let updated = em.with_tracked_breach_capacity(TrackedBreachCapacity::const_new::<7>());
+            assert_eq!(updated.tracked_breach_capacity(), TrackedBreachCapacity::const_new::<7>());
+        }
+    }
+
+    mod tracked_latency_breach_count {
+        use super::*;
+
+        #[test]
+        fn tracks_active_latency_breaches_and_clears_on_job_end() {
+            let Some(oid) = test_oid() else {
+                assert!(test_oid().is_some());
+                return;
+            };
+            let mut em = RunPlanTelemetryEmitter::in_memory(oid, tight_budget());
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            assert_eq!(em.tracked_latency_breach_count(), 0);
+
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j1,
+                elapsed_ms: 101,
+                total_tokens: 0,
+                cost_micros: 0,
+            });
+            assert_eq!(em.tracked_latency_breach_count(), 1);
+
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j1,
+                elapsed_ms: 500,
+                total_tokens: 0,
+                cost_micros: 0,
+            });
+            assert_eq!(em.tracked_latency_breach_count(), 1);
+
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j2,
+                elapsed_ms: 150,
+                total_tokens: 0,
+                cost_micros: 0,
+            });
+            assert_eq!(em.tracked_latency_breach_count(), 2);
+
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(500),
+                &Fact::JobCancelled { job: j1, causes: vec![] },
+                None,
+                None,
+            );
+            assert_eq!(em.tracked_latency_breach_count(), 1);
+        }
+    }
+
+    mod tracked_token_cost_breach_count {
+        use super::*;
+
+        #[test]
+        fn tracks_active_token_cost_breaches_and_clears_on_job_end() {
+            let Some(oid) = test_oid() else {
+                assert!(test_oid().is_some());
+                return;
+            };
+            let mut em = RunPlanTelemetryEmitter::in_memory(oid, tight_budget());
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            assert_eq!(em.tracked_token_cost_breach_count(), 0);
+
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j1,
+                elapsed_ms: 0,
+                total_tokens: 501,
+                cost_micros: 0,
+            });
+            assert_eq!(em.tracked_token_cost_breach_count(), 1);
+
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j1,
+                elapsed_ms: 0,
+                total_tokens: 900,
+                cost_micros: 900,
+            });
+            assert_eq!(em.tracked_token_cost_breach_count(), 1);
+
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j2,
+                elapsed_ms: 0,
+                total_tokens: 0,
+                cost_micros: 251,
+            });
+            assert_eq!(em.tracked_token_cost_breach_count(), 2);
+
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(50),
+                &Fact::JobCancelled { job: j1, causes: vec![] },
+                None,
+                None,
+            );
+            assert_eq!(em.tracked_token_cost_breach_count(), 1);
+        }
+    }
+
+    mod observe_job_telemetry {
+        use super::*;
+
+        #[test]
+        fn emits_once_per_job_and_kind_and_respects_boundaries_and_capacity() {
+            let Some(oid) = test_oid() else {
+                assert!(test_oid().is_some());
+                return;
+            };
+            let mut em = RunPlanTelemetryEmitter::in_memory(oid, tight_budget())
+                .with_tracked_breach_capacity(TrackedBreachCapacity::const_new::<2>());
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+
+            // Exact threshold values do not breach (`>` is strict).
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j1,
+                elapsed_ms: 100,
+                total_tokens: 500,
+                cost_micros: 250,
+            });
+            assert_eq!(em.signal_log().len(), 0);
+            assert_eq!(em.tracked_latency_breach_count(), 0);
+            assert_eq!(em.tracked_token_cost_breach_count(), 0);
+
+            // First latency breach and first token breach emit once each.
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j1,
+                elapsed_ms: 101,
+                total_tokens: 501,
+                cost_micros: 10,
+            });
+            assert_eq!(em.signal_log().len(), 2);
+            assert_eq!(em.tracked_latency_breach_count(), 1);
+            assert_eq!(em.tracked_token_cost_breach_count(), 1);
+
+            // Repeated latency + subsequent cost breach for j1 emit zero duplicates.
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j1,
+                elapsed_ms: 999,
+                total_tokens: 999,
+                cost_micros: 999,
+            });
+            assert_eq!(em.signal_log().len(), 2);
+
+            // Second job breaches latency and cost only -> fills capacity 2 for both kinds.
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j2,
+                elapsed_ms: 200,
+                total_tokens: 10,
+                cost_micros: 251,
+            });
+            assert_eq!(em.signal_log().len(), 4);
+            assert_eq!(em.tracked_latency_breach_count(), 2);
+            assert_eq!(em.tracked_token_cost_breach_count(), 2);
+
+            // Third active job is suppressed fail-closed at capacity without evicting j1 or j2.
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j3,
+                elapsed_ms: 300,
+                total_tokens: 600,
+                cost_micros: 600,
+            });
+            assert_eq!(em.signal_log().len(), 4);
+            assert_eq!(em.tracked_latency_breach_count(), 2);
+            assert_eq!(em.tracked_token_cost_breach_count(), 2);
+
+            // Re-polling j1 still does not duplicate (proving j1 was not evicted).
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j1,
+                elapsed_ms: 1_200,
+                total_tokens: 1_200,
+                cost_micros: 1_200,
+            });
+            assert_eq!(em.signal_log().len(), 4);
+
+            let summaries = observation_summaries(&em);
+            assert_eq!(
+                summaries[0],
+                "run-plan latency excursion on job 1: elapsed 101 ms exceeds budget 100 ms"
+            );
+            assert_eq!(
+                summaries[1],
+                "run-plan token/cost excursion on job 1: total_tokens 501 (budget 500), cost_micros 10 (budget 250)"
+            );
+            assert_eq!(
+                summaries[2],
+                "run-plan latency excursion on job 2: elapsed 200 ms exceeds budget 100 ms"
+            );
+            assert_eq!(
+                summaries[3],
+                "run-plan token/cost excursion on job 2: total_tokens 10 (budget 500), cost_micros 251 (budget 250)"
+            );
+        }
+    }
+
+    mod observe_fact_at {
+        use super::*;
+
+        #[test]
+        fn bounds_job_starts_and_updates_existing_submission_timestamp() {
+            let Some(oid) = test_oid() else {
+                assert!(test_oid().is_some());
+                return;
+            };
+            let mut em = RunPlanTelemetryEmitter::in_memory(oid, tight_budget())
+                .with_tracked_breach_capacity(TrackedBreachCapacity::const_new::<2>());
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+
+            // Submit j1 twice (exercises contains_key == true update) and j2 (fills cap = 2).
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(0),
+                &job_submitted_fact(j1),
+                None,
+                None,
+            );
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(200),
+                &job_submitted_fact(j1),
+                None,
+                None,
+            );
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(0),
+                &job_submitted_fact(j2),
+                None,
+                None,
+            );
+            // Submit j3 when job_started_at is at capacity (2): ignored without evicting j1/j2.
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(0),
+                &job_submitted_fact(j3),
+                None,
+                None,
+            );
+
+            // Completing j3 at t=500ms without worker telemetry sees clock_elapsed=0 (not tracked).
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(500),
+                &Fact::JobCancelled { job: j3, causes: vec![] },
+                None,
+                None,
+            );
+            assert_eq!(em.signal_log().len(), 0);
+
+            // Completing j1 at t=300ms sees elapsed = 300 - 200 = 100ms (exact budget, no breach),
+            // proving the second JobSubmitted updated j1's start timestamp.
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(300),
+                &job_succeeded_fact(j1),
+                None,
+                Some(WorkerProgressTelemetry {
+                    job_id: j1,
+                    elapsed_ms: 50,
+                    idle_ms: 0,
+                    bytes_observed: 4,
+                }),
+            );
+            assert_eq!(em.signal_log().len(), 0);
+        }
+
+        #[test]
+        fn deduplicates_completion_and_clears_active_breach_tracking() {
+            let Some(oid) = test_oid() else {
+                assert!(test_oid().is_some());
+                return;
+            };
+            let mut em = RunPlanTelemetryEmitter::in_memory(oid, tight_budget())
+                .with_tracked_breach_capacity(TrackedBreachCapacity::const_new::<2>());
+            let j2 = JobId::const_new::<2>();
+            let j4 = JobId::const_new::<4>();
+
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(0),
+                &job_submitted_fact(j2),
+                None,
+                None,
+            );
+            // Active breach for j2 (both latency and token/cost), then completion emits 0 duplicates
+            // and clears BOTH tracking sets.
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j2,
+                elapsed_ms: 150,
+                total_tokens: 600,
+                cost_micros: 0,
+            });
+            assert_eq!(em.signal_log().len(), 2);
+            assert_eq!(em.tracked_latency_breach_count(), 1);
+            assert_eq!(em.tracked_token_cost_breach_count(), 1);
+
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(500),
+                &job_succeeded_fact(j2),
+                None,
+                Some(WorkerProgressTelemetry {
+                    job_id: j2,
+                    elapsed_ms: 600,
+                    idle_ms: 0,
+                    bytes_observed: 8,
+                }),
+            );
+            assert_eq!(em.signal_log().len(), 2);
+            assert_eq!(em.tracked_latency_breach_count(), 0);
+            assert_eq!(em.tracked_token_cost_breach_count(), 0);
+
+            // Completion-only slow job (j4) emits once on completion and leaves sets empty.
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(100),
+                &job_submitted_fact(j4),
+                None,
+                None,
+            );
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(250),
+                &job_succeeded_fact(j4),
+                None,
+                None,
+            );
+            assert_eq!(em.signal_log().len(), 3);
+            assert_eq!(em.tracked_latency_breach_count(), 0);
+            assert_eq!(
+                observation_summaries(&em)[2],
+                "run-plan latency excursion on job 4: elapsed 150 ms exceeds budget 100 ms"
+            );
+        }
+
+        #[test]
+        fn clears_superseded_job_tracking_on_retry() {
+            let Some(oid) = test_oid() else {
+                assert!(test_oid().is_some());
+                return;
+            };
+            let mut em = RunPlanTelemetryEmitter::in_memory(oid, tight_budget())
+                .with_tracked_breach_capacity(TrackedBreachCapacity::const_new::<2>());
+            let j5 = JobId::const_new::<5>();
+            let j6 = JobId::const_new::<6>();
+            let j7 = JobId::const_new::<7>();
+
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(0),
+                &job_submitted_fact(j5),
+                None,
+                None,
+            );
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(0),
+                &job_submitted_fact(j6),
+                None,
+                None,
+            );
+            em.observe_job_telemetry(JobTelemetrySample {
+                job_id: j5,
+                elapsed_ms: 200,
+                total_tokens: 700,
+                cost_micros: 0,
+            });
+            assert_eq!(em.tracked_latency_breach_count(), 1);
+            assert_eq!(em.tracked_token_cost_breach_count(), 1);
+            if let Ok(ev_id) = EventId::try_new(1, 1) {
+                em.observe_fact_at(
+                    MonotonicInstant::from_millis(200),
+                    &Fact::JobRetried {
+                        superseded: j5,
+                        replacement: j7,
+                        evidence_event: ev_id,
+                        causes: vec![],
+                    },
+                    None,
+                    None,
+                );
+            }
+            assert_eq!(em.tracked_latency_breach_count(), 0);
+            assert_eq!(em.tracked_token_cost_breach_count(), 0);
+
+            // Because j5 was removed from job_started_at, j7 now fits within capacity 2.
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(100),
+                &job_submitted_fact(j7),
+                None,
+                None,
+            );
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(300),
+                &Fact::JobCancelled { job: j7, causes: vec![] },
+                None,
+                None,
+            );
+            let summaries = observation_summaries(&em);
+            assert!(summaries.iter().any(|s| s.contains("job 5 retried as replacement job 7")));
+            assert!(summaries.iter().any(|s| {
+                s == "run-plan latency excursion on job 7: elapsed 200 ms exceeds budget 100 ms"
+            }));
+        }
+
+        #[test]
+        fn records_failure_diagnostics_in_doubt_and_ignores_unrelated_facts() {
+            let Some(oid) = test_oid() else {
+                assert!(test_oid().is_some());
+                return;
+            };
+            let mut em = RunPlanTelemetryEmitter::in_memory(oid, tight_budget());
+            let j6 = JobId::const_new::<6>();
+            em.observe_fact_at(
+                MonotonicInstant::from_millis(0),
+                &job_submitted_fact(j6),
+                None,
+                None,
+            );
+            let t = MonotonicInstant::from_millis(300);
+            if let (Ok(parse_diag), Ok(non_parse_diag)) = (
+                CliFailureDiagnostic::try_new(CliFailureClass::MalformedOutput, None, None),
+                CliFailureDiagnostic::try_new(CliFailureClass::TimedOut, None, None),
+            ) {
+                let f_val = Fact::JobFailed {
+                    job: j6,
+                    reason: FailureKind::ValidationRejected,
+                    causes: vec![],
+                };
+                let f_cap = Fact::JobFailed {
+                    job: j6,
+                    reason: FailureKind::CapabilityError,
+                    causes: vec![],
+                };
+                let before_fail = em.signal_log().len();
+                em.observe_fact_at(t, &f_val, Some(&parse_diag), None);
+                assert_eq!(em.signal_log().len(), before_fail + 2);
+                em.observe_fact_at(t, &f_cap, Some(&non_parse_diag), None);
+                assert_eq!(em.signal_log().len(), before_fail + 2);
+                em.observe_fact_at(t, &f_val, None, None);
+                assert_eq!(em.signal_log().len(), before_fail + 3);
+                em.observe_fact_at(t, &f_cap, None, None);
+                assert_eq!(em.signal_log().len(), before_fail + 3);
+            }
+            em.observe_fact_at(t, &Fact::JobInDoubt { job: j6, causes: vec![] }, None, None);
+            em.observe_fact_at(
+                t,
+                &Fact::RetryEvidenceRecorded {
+                    job: j6,
+                    evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
+                    causes: vec![],
+                },
+                None,
+                None,
+            );
+            em.observe_fact_at(
+                t,
+                &Fact::AdmissionsPaused { session: None, causes: vec![] },
+                None,
+                None,
+            );
+            let summaries = observation_summaries(&em);
+            assert!(
+                summaries
+                    .iter()
+                    .any(|s| s.contains("provider parse rejection on job 6 (malformed_output)"))
+            );
+            assert!(
+                summaries
+                    .iter()
+                    .any(|s| s.contains("provider parse rejection on job 6 (validation_rejected)"))
+            );
+            assert!(summaries.iter().any(|s| s.contains("job entered in_doubt")));
+            assert!(summaries.iter().any(|s| s.contains("retry safety evidence recorded")));
+        }
     }
 }

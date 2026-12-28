@@ -65,11 +65,13 @@ pub use crate::review::{
     resolve_pack_paths, resolve_pinned_range,
 };
 pub use crate::telemetry::{
-    CostBudgetMicros, DEFAULT_MAX_COST_MICROS, DEFAULT_MAX_DEFERRED_SIGNALS,
-    DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS, DeferredSignalLimit, JobTelemetrySample,
-    LatencyBudgetMs, LazySignalStoreOpener, OperationalSignalKind, RunPlanTelemetryEmitter,
+    ActiveBreachDecision, CompletionBreachDecision, CostBudgetMicros, DEFAULT_MAX_COST_MICROS,
+    DEFAULT_MAX_DEFERRED_SIGNALS, DEFAULT_MAX_LATENCY_MS, DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_MAX_TRACKED_BREACH_JOBS, DeferredSignalLimit, JobTelemetrySample, LatencyBudgetMs,
+    LazySignalStoreOpener, OperationalSignalKind, RunPlanTelemetryEmitter,
     SignalLogOpenFailureKind, SignalSinkMode, TelemetryBudget, TokenBudgetLimit,
-    build_operational_signal_event, classify_open_failure, is_provider_parse_rejection,
+    TrackedBreachCapacity, build_operational_signal_event, classify_open_failure,
+    decide_active_breach, decide_completion_breach, is_provider_parse_rejection,
     operational_signal_stratum, operational_signal_subgraph, operational_signal_subgraph_spec,
     operational_signal_target_layer, persist_soft_limit_crossings_with_store,
     sanitize_signal_summary, write_soft_limit_warnings, write_unsaved_signals_warning,

@@ -810,11 +810,6 @@ impl TelemetryEmissionTracker {
             let current = (snapshot.elapsed_ms, snapshot.bytes_observed);
             if (snapshot.elapsed_ms > 0 || prior.is_some()) && prior != Some(current) {
                 let event = WorkerTelemetryEvent::from_worker_progress(snapshot);
-                let _ = self.signal_emitter.as_mut().map(|emitter| {
-                    emitter.observe_job_telemetry(crate::telemetry::worker_telemetry_to_sample(
-                        &event,
-                    ));
-                });
                 progress(&format_worker_telemetry_ndjson(&event));
             }
         }

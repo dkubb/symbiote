@@ -10744,7 +10744,7 @@ mod execute_plan_with_ports_tests {
             assert!(saw_completed_event, "expected completed NDJSON event during finalization");
             assert_eq!(
                 reopen_during_finalize,
-                Some(Ok(3)),
+                Some(Ok(1)),
                 "finish_budget_stop_dyn must release FileSignalLogStore exclusive lock before finalize_plan_summary_dyn"
             );
             Some(())

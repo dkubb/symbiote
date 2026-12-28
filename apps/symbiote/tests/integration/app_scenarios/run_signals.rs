@@ -106,9 +106,8 @@ fn signals_of_a_slow_run(label: &str, mut log_in_use: bool) -> Result<Vec<String
     Ok(texts.collect())
 }
 
-/// Known flaw: `T-BUG-RUN-PLAN-REPEATS-SLOW-JOB-SIGNAL`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/babl.feature` (`@BABL-10`).
 #[test]
-#[should_panic(expected = "each slow job is one signal")]
 fn a_slow_job_is_one_signal() {
     let signals = signals_of_a_slow_run("slow-job-signal", false);
 
