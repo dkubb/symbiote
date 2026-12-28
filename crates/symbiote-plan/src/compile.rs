@@ -1218,35 +1218,35 @@ fn assemble_compiled_plan(
     bodies: Vec<TaskBindingBody>,
 ) -> Result<CompiledPlan, CompileError> {
     let (entry, exit) = (wired.places.entry(), wired.places.exit());
-    let mut transitions = Vec::with_capacity(bodies.len());
     let mut bindings = BTreeMap::new();
     let ids = dense_transition_ids(bodies.len());
-    for (((transition_id, body), inputs), outputs) in
-        ids.into_iter().zip(bodies).zip(wired.inputs).zip(wired.outputs)
-    {
-        let binding = TaskBinding { transition_id, body };
-        let cap_id = binding.capability_id();
-        transitions.push(
+    ids.into_iter()
+        .zip(bodies)
+        .zip(wired.inputs)
+        .zip(wired.outputs)
+        .map(|(((transition_id, body), inputs), outputs)| {
+            let binding = TaskBinding { transition_id, body };
+            let cap_id = binding.capability_id();
+            let _prev = bindings.insert(cap_id, binding);
             Transition::try_atomic(transition_id, inputs, outputs, cap_id)
-                .map_err(CompileError::Transition)?,
-        );
-        let _prev = bindings.insert(cap_id, binding);
-    }
-
-    let net =
-        PetriNet::try_new(wired.places.into_vec(), transitions).map_err(CompileError::PetriNet)?;
-    let workflow =
-        WorkflowNet::try_new(net, entry, exit, Vec::new()).map_err(CompileError::WorkflowNet)?;
-
-    Ok(CompiledPlan {
-        filter,
-        workflow,
-        bindings,
-        task_order: sub.tasks().iter().map(|task| task.id().clone()).collect(),
-        has_plan_fork,
-        has_plan_join,
-        gate_loop_max_tries,
-    })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(CompileError::Transition)
+        .and_then(|transitions| {
+            PetriNet::try_new(wired.places.into_vec(), transitions).map_err(CompileError::PetriNet)
+        })
+        .and_then(|net| {
+            WorkflowNet::try_new(net, entry, exit, Vec::new()).map_err(CompileError::WorkflowNet)
+        })
+        .map(|workflow| CompiledPlan {
+            filter,
+            workflow,
+            bindings,
+            task_order: sub.tasks().iter().map(|task| task.id().clone()).collect(),
+            has_plan_fork,
+            has_plan_join,
+            gate_loop_max_tries,
+        })
 }
 
 fn size_gate_loop_subgraph(
