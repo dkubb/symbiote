@@ -342,3 +342,61 @@ tasks:
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Known flaw: `T-BUG-WRITERS-SHARE-NESTED-DIRECTORIES`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "parallel writers can edit the same file from nested directories")]
+fn rejects_concurrent_writers_at_the_plan_root_and_in_a_subdirectory() {
+    let _guard = CWD_LOCK.lock().ok();
+    let checked = (|| -> Option<()> {
+        let root = OwnedTempDir::new("nested-writers").ok()?;
+        let src = root.path.join("src");
+        fs::create_dir(&src).ok()?;
+        fs::write(src.join("lib.rs"), "// original\n").ok()?;
+        let plan = root.path.join("tasks.yaml");
+        fs::write(
+            &plan,
+            "tasks:
+- id: T-ROOT
+  title: Format src/lib.rs
+  status: pending
+- id: T-SRC
+  title: Edit lib.rs
+  status: pending
+  git_worktree_path: src
+",
+        )
+        .ok()?;
+        let opts = parse_run_plan_opts(&[
+            "run-plan",
+            plan.to_str()?,
+            "--worker-mode",
+            "workspace-write",
+            "--capacity",
+            "2",
+        ])?;
+        let mut dirs = Vec::new();
+        let result = execute_plan_with_spawner(
+            &opts,
+            RecordingSpawner { recorded_dirs: &mut dirs, expansion_on_first: None },
+            |_| {},
+            |_| {},
+        );
+        if result.is_ok() {
+            let root_dir = fs::canonicalize(&root.path).ok()?;
+            let src_dir = fs::canonicalize(src).ok()?;
+            assert_eq!(dirs.len(), 2);
+            assert!(dirs.contains(&Some(root_dir)));
+            assert!(dirs.contains(&Some(src_dir)));
+        }
+        assert!(result.is_err(), "parallel writers can edit the same file from nested directories");
+        assert!(matches!(
+            result,
+            Err(AppError::InvalidConfig { field: "working_dir", detail })
+                if detail.contains("T-ROOT") && detail.contains("T-SRC")
+        ));
+        assert_eq!(dirs, Vec::<Option<PathBuf>>::new());
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
