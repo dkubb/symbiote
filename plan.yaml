@@ -1071,6 +1071,14 @@ tasks:
   git_base_revision: 30b11520ac34ebec30a7b5b138f3fd660d7a4d47
   git_head_revision: 82468c1794fc9b1cff2f7e0bb65380d5af724ed0
   evidence: Added SDLC-only skills/symbiote-sdlc/references/dst-hunt-loop.md (explicit Dan start/restart authority gate, pre-flight cargo xtask dst-canary check, starting/observing/stopping sym watch, 4-step triage-and-bug-to-class pipeline, dst-cov + independent 4-axis fixed/property round coverage readings, and CPU/memory/disk bounds), wired into SKILL.md (2026-12-v6), gates.md (also fixing stale --confluence flag), and babl-f-pack-schema.md. Validated with lower-power read-back probe (6 clarity/stratum findings resolved before commit), cargo xtask docs, cargo xtask verify, cargo xtask fmt-check, cargo xtask commit-msg, and zero-clue audit PASS.
+- id: T-HARDEN-WATCH-EXECUTION-RECEIPTS-AND-CANARY
+  title: Require versioned execution receipts in sym watch and verify canary digests
+  description: 'Maturity: publishable. Priority: Tier-2 feedback-loop top wave (passive DST integrity). Currently crates/symbiote-babl-runner/src/watch.rs:3816,4289 accepts bare exit code 0 from a watched revision''s xtask dst as Passed and advances the seed cursor without checking an execution receipt, risking false-green credit over 200,000-seed sweeps; and xtask/src/dst_canary.rs:432 checks only that the digest-shaped artifact path exists without verifying its SHA-256 digest against the file''s bytes. Require a versioned execution receipt on both Passed and Failed DST runs before watch advances any cursor, add a canary negative control where a zero-exit child omits its receipt, and verify canary artifact digests against bytes. Acceptance: cargo xtask ci, cargo xtask coverage (100.00% 4-axis), cargo xtask verify, cargo xtask dst-canary, cargo xtask commit-msg, and diff-scoped cargo xtask rti pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-SDLC-DST-HUNT-OPERATING-LOOP
+  - T-VERIFY-DST-HUNTER-CANARY
 - id: T-SDLC-CURRENT-STATE-DOCS
   title: Bind current-state documentation rule in symbiote-sdlc and PREFERENCES.md
   description: 'Maturity: publishable. SDLC-only change. Bind Dan''s newly ratified current-state documentation rule (portable sdlc section 7: active prose docs describe only current main; planned state lives only in plan.yaml; Git holds history with no ADRs or dated historical snapshots on main; docs/plan-archive.yaml stays strictly a machine-validated commit-msg and plan_provenance task-ID manifest, not narrative prose) as a thin Symbiote-local overlay in skills/symbiote-sdlc/SKILL.md (bump metadata.version to 2026-12-v7), skills/symbiote-sdlc/references/recursive-ratchet.md, and spec/PREFERENCES.md with full constraint provenance. Validate with read-back, dag-chart validate, cargo xtask fmt-check, cargo xtask docs, cargo xtask verify, cargo xtask commit-msg, and xtask tests.'
