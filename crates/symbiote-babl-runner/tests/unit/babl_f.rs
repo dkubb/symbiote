@@ -2705,3 +2705,58 @@ mod decode_babl_f_signal_log_str {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod parse_babl_f_preferences_markdown {
+    use symbiote_babl::PreferenceRule;
+    use symbiote_babl_runner::RunnerError;
+
+    use super::parse_babl_f_preferences_markdown;
+
+    fn read(entry: &str) -> Result<Vec<PreferenceRule>, RunnerError> {
+        parse_babl_f_preferences_markdown(&format!("## Rules\n\n{entry}"))
+    }
+
+    /// Known flaw: `T-BUG-BABL-F-MISREADS-WRAPPED-PREFERENCES`. Remove `should_panic` with the
+    /// fix.
+    #[test]
+    #[should_panic(expected = "a line break in the title changes the rule")]
+    fn reads_a_title_on_two_lines_as_one_title() {
+        let titled = |gap: &str| {
+            read(&format!("- **Prefer strict{gap}types:** Use them.\n    - `stratum`: `L2`.\n"))
+        };
+        let on_one_line = titled(" ");
+        assert_eq!(on_one_line.as_ref().map(Vec::len), Ok(1), "the setup is wrong");
+        assert_eq!(titled("\n    "), on_one_line, "a line break in the title changes the rule");
+    }
+
+    /// Known flaw: `T-BUG-BABL-F-MISREADS-WRAPPED-PREFERENCES`. Remove `should_panic` with the
+    /// fix.
+    #[test]
+    #[should_panic(expected = "a line break in the owner changes the layer")]
+    fn reads_an_owner_on_two_lines_as_one_owner() {
+        let owned = |gap: &str| {
+            read(&format!(
+                "- **Docs:** Keep them.\n    - `stratum`: `L4`.\n    \
+                 - `enforcement_owner`: `prose/rubric` and{gap}`xtask verify` (`active`).\n"
+            ))
+        };
+        let on_one_line = owned(" ");
+        assert_eq!(on_one_line.as_ref().map(Vec::len), Ok(1), "the setup is wrong");
+        assert_eq!(owned("\n      "), on_one_line, "a line break in the owner changes the layer");
+    }
+
+    /// Known flaw: `T-BUG-BABL-F-MISREADS-WRAPPED-PREFERENCES`. Remove `should_panic` with the
+    /// fix.
+    #[test]
+    #[should_panic(expected = "the kind of fence changes the preferences")]
+    fn reads_no_preference_from_a_code_block() {
+        let fenced = |fence: &str| {
+            read(&format!(
+                "- **One:** Use it.\n    - `stratum`: `L1`.\n\n{fence}\n- an example\n{fence}\n"
+            ))
+        };
+        let plain = fenced("```");
+        assert_eq!(plain.as_ref().map(Vec::len), Ok(1), "the setup is wrong");
+        assert_eq!(fenced("~~~"), plain, "the kind of fence changes the preferences");
+    }
+}
