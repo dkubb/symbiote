@@ -3925,3 +3925,48 @@ mod extract_policy_stances {
         assert_eq!((found, is_made_up), ([true; 3], false), "a mark in the code changes the rules");
     }
 }
+
+mod parse_preferences_markdown {
+    use super::parse_preferences_markdown;
+
+    /// The second line of an owner, a task or a time to look again is not a part of the rule.
+    ///
+    /// Known flaw: `T-BUG-REVIEW-READS-PREFERENCES-UNLIKE-XTASK`. Remove `should_panic` with the
+    /// fix.
+    #[test]
+    #[should_panic(expected = "a line break in the metadata changes the rule")]
+    fn keeps_wrapped_metadata_out_of_the_rule() {
+        let read = |gap: &str| {
+            parse_preferences_markdown(&format!(
+                "## Rules\n\n- **One:** Use `serde`.\n  - `stratum`: L1\n  \
+                 - `enforcement_owner`: a review that must{gap}ban `clippy`\n  \
+                 - `Revisit when:` the team wants to{gap}avoid `tokio`\n"
+            ))
+        };
+        let on_one_line = read(" ");
+        assert_eq!(on_one_line.as_ref().map(Vec::len), Ok(1), "the setup is wrong");
+        assert_eq!(read("\n    "), on_one_line, "a line break in the metadata changes the rule");
+    }
+
+    /// A code block ends only at a fence of its own kind that is not shorter.
+    ///
+    /// Known flaw: `T-BUG-REVIEW-READS-PREFERENCES-UNLIKE-XTASK`. Remove `should_panic` with the
+    /// fix.
+    #[test]
+    #[should_panic(expected = "a fence in a code block changes the preferences")]
+    fn reads_a_fence_in_a_code_block_as_code() {
+        let read = |fence: &str, code: &str| {
+            parse_preferences_markdown(&format!(
+                "## Rules\n\n- **One:** Use `serde`.\n  - `stratum`: L1\n\n\
+                 {fence}\n{code}\n{fence}\n\n- **Two:** Avoid `tokio`.\n  - `stratum`: L2\n"
+            ))
+        };
+        let plain = read("```", "code");
+        assert_eq!(plain.as_ref().map(Vec::len), Ok(2), "the setup is wrong");
+        assert_eq!(
+            [read("```", "~~~"), read("````", "```\n- **Three**")],
+            [plain.clone(), plain],
+            "a fence in a code block changes the preferences"
+        );
+    }
+}
