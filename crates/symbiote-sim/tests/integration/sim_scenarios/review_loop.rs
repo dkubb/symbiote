@@ -158,7 +158,7 @@ const LINES: [(&str, Kind); 24] = [
     ("mail@example-1 and @sim-1", Kind::Plain),
 ];
 
-const PATHS: [&str; 18] = [
+const PATHS: [&str; 19] = [
     "crates/one/src/lib.rs",
     "crates/one/src/two words.rs",
     "crates/two/src/\u{e9}t\u{e9}.rs",
@@ -175,6 +175,7 @@ const PATHS: [&str; 18] = [
     "docs/architecture.md",
     "docs/notes.md",
     "docs/b/ b/odd.md",
+    " b/odd.md",
     "tools/run.py",
     "tools/OLD.PY",
 ];

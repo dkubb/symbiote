@@ -84,3 +84,13 @@ Feature: Read-Only Foreign Cross-Review Runner
       And each file-specific finding carries only bounded linked tags from its own file while range-level findings carry bounded range tags
       And the review summary reports exact omitted affected crate and omitted linked tag counts in both text and JSON output
       And when git diff exceeds the 4 MiB output limit review returns a clear error naming the option to review smaller revision ranges
+
+  Rule: Review resolves diff headers for folders whose names start with a space and b and rejects unresolved ambiguous headers
+
+    @REVIEW-10
+    Scenario: Review reads renames, copies, edits, and deletions for a folder named space and b and rejects unresolved ambiguous headers
+      Given a pinned revision range that moves, copies, edits, or deletes files in a folder named space and b
+      When review reads each diff file block from authoritative rename, copy, or target headers and fallback header splits
+      Then review accepts each valid rename, copy, edit, and deletion for that folder
+      And review assigns each added line to the correct target file path
+      And review rejects an ambiguous diff file header when no authoritative target path arrives before the block ends

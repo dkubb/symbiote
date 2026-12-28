@@ -1004,6 +1004,253 @@ verin::verus! {
     {
     }
 
+    /// Closed classification of valid non-empty `" b/"` boundaries inside the
+    /// slice following `"a/"` in an unquoted `diff --git a/<A> b/<B>` header.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UnquotedDiffGitSplit {
+        /// No `" b/"` boundary leaves both `<A>` and `<B>` non-empty.
+        NoValidSplit,
+        /// Exactly one `" b/"` boundary at `sep_idx` leaves both `<A>` and `<B>` non-empty.
+        Unique {
+            /// Byte offset of `' '` in `" b/"` within `after_a`.
+            sep_idx: usize,
+        },
+        /// Two or more `" b/"` boundaries leave both `<A>` and `<B>` non-empty.
+        Ambiguous,
+    }
+
+    /// Spec predicate: byte index `sep_idx` inside `after_a` is a valid `" b/"`
+    /// boundary separating a non-empty source path (`after_a[..sep_idx]`, not
+    /// ending with `'/'`) from a non-empty destination path
+    /// (`after_a[sep_idx + 3..]`).
+    pub(crate) open spec fn spec_is_valid_b_sep(after_a: Seq<u8>, sep_idx: int) -> bool {
+        1 <= sep_idx
+            && sep_idx + 3 < after_a.len()
+            && after_a[sep_idx - 1] != b'/'
+            && after_a[sep_idx] == b' '
+            && after_a[sep_idx + 1] == b'b'
+            && after_a[sep_idx + 2] == b'/'
+    }
+
+    /// Scan `after_a` (the bytes following `"a/"` in an unquoted `diff --git`
+    /// header) for valid non-empty `" b/"` split boundaries.
+    fn find_unquoted_diff_git_split(after_a: &[u8]) -> (out: UnquotedDiffGitSplit)
+        ensures
+            match out {
+                UnquotedDiffGitSplit::NoValidSplit => {
+                    forall|i: int| !#[trigger] spec_is_valid_b_sep(after_a@, i)
+                }
+                UnquotedDiffGitSplit::Unique { sep_idx } => {
+                    spec_is_valid_b_sep(after_a@, sep_idx as int)
+                        && forall|i: int|
+                            #[trigger] spec_is_valid_b_sep(after_a@, i) ==> i == sep_idx as int
+                }
+                UnquotedDiffGitSplit::Ambiguous => {
+                    exists|i: int, j: int|
+                        #![trigger spec_is_valid_b_sep(after_a@, i), spec_is_valid_b_sep(after_a@, j)]
+                        i < j
+                            && spec_is_valid_b_sep(after_a@, i)
+                            && spec_is_valid_b_sep(after_a@, j)
+                }
+            },
+    {
+        if after_a.len() < 5 {
+            return UnquotedDiffGitSplit::NoValidSplit;
+        }
+        let limit = after_a.len() - 4;
+        let mut idx: usize = 1;
+        let mut found: Option<usize> = None;
+        while idx <= limit
+            invariant
+                limit == after_a@.len() - 4,
+                1 <= idx <= limit + 1,
+                match found {
+                    None => {
+                        forall|k: int|
+                            0 <= k < idx ==> !#[trigger] spec_is_valid_b_sep(after_a@, k)
+                    }
+                    Some(first) => {
+                        1 <= first < idx
+                            && spec_is_valid_b_sep(after_a@, first as int)
+                            && forall|k: int|
+                                0 <= k < idx && #[trigger] spec_is_valid_b_sep(after_a@, k)
+                                    ==> k == first as int
+                    }
+                },
+            decreases (limit as int) + 1 - (idx as int),
+        {
+            if after_a[idx] == b' '
+                && after_a[idx + 1] == b'b'
+                && after_a[idx + 2] == b'/'
+                && after_a[idx - 1] != b'/'
+            {
+                match found {
+                    None => {
+                        found = Some(idx);
+                    }
+                    Some(_first) => {
+                        proof {
+                            assert(_first < idx);
+                            assert(spec_is_valid_b_sep(after_a@, _first as int));
+                            assert(spec_is_valid_b_sep(after_a@, idx as int));
+                        }
+                        return UnquotedDiffGitSplit::Ambiguous;
+                    }
+                }
+            }
+            idx += 1;
+        }
+        match found {
+            None => UnquotedDiffGitSplit::NoValidSplit,
+            Some(sep_idx) => UnquotedDiffGitSplit::Unique { sep_idx },
+        }
+    }
+
+    /// Formal proof that a leading `" b/"` at byte index `0` (such as a folder
+    /// named `" b"` at the repository root in `diff --git a/ b/f b/g`) is never
+    /// a valid separator between non-empty source and destination paths.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_space_b_folder_prefix_not_valid_sep(after_a: Seq<u8>)
+        ensures
+            !spec_is_valid_b_sep(after_a, 0),
+    {
+    }
+
+    /// Closed state of destination-path resolution for the active `diff --git`
+    /// file block.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum DiffBlockPathPhase {
+        /// Outside a file block or already resolved by `rename to`, `copy to`,
+        /// or `+++ b/`.
+        Resolved,
+        /// Current `diff --git` header yielded an unambiguous fallback path.
+        PendingFallback,
+        /// Current unquoted `diff --git` header had multiple valid `" b/"`
+        /// boundaries and must be resolved by an authoritative header before
+        /// block end.
+        PendingAmbiguous,
+    }
+
+    /// Closed action taken when closing a `diff --git` block at the next
+    /// `diff --git` header or at EOF.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum DiffBlockCloseAction {
+        /// Block was already resolved (or no block was open); nothing to record.
+        AlreadyResolved,
+        /// Block ended without an authoritative override; record the fallback path.
+        RecordFallback,
+        /// Block ended without resolving an ambiguous header; fail closed.
+        FailUnresolvedAmbiguous,
+    }
+
+    /// Closed header event that updates [`DiffBlockPathPhase`] within an active
+    /// `diff --git` file block.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum DiffBlockPathEvent {
+        /// Authoritative destination path arrived (`rename to`, `copy to`, or `+++ b/`).
+        AuthoritativePath,
+        /// Deletion target marker (`+++ /dev/null`) arrived.
+        DevNullPlus,
+    }
+
+    impl DiffBlockPathPhase {
+        /// Spec state transition for one header event inside an active `diff --git` block.
+        pub(crate) open spec fn spec_step(self, event: DiffBlockPathEvent) -> Self {
+            match event {
+                DiffBlockPathEvent::AuthoritativePath => Self::Resolved,
+                DiffBlockPathEvent::DevNullPlus => self,
+            }
+        }
+
+        /// Spec block-end close decision for this phase.
+        pub(crate) open spec fn spec_close(self) -> DiffBlockCloseAction {
+            match self {
+                Self::Resolved => DiffBlockCloseAction::AlreadyResolved,
+                Self::PendingFallback => DiffBlockCloseAction::RecordFallback,
+                Self::PendingAmbiguous => DiffBlockCloseAction::FailUnresolvedAmbiguous,
+            }
+        }
+
+        /// Advance this block path phase on an authoritative header (`rename to`,
+        /// `copy to`, or `+++ b/`) or deletion marker (`+++ /dev/null`).
+        #[inline]
+        const fn step(self, event: DiffBlockPathEvent) -> (out: Self)
+            ensures
+                out == self.spec_step(event),
+                (event == DiffBlockPathEvent::AuthoritativePath) ==> (out == Self::Resolved),
+                (event == DiffBlockPathEvent::DevNullPlus) ==> (out == self),
+        {
+            match event {
+                DiffBlockPathEvent::AuthoritativePath => Self::Resolved,
+                DiffBlockPathEvent::DevNullPlus => self,
+            }
+        }
+
+        /// Decide the block-end action when the next `diff --git` header or EOF
+        /// terminates the active block.
+        #[inline]
+        const fn close(self) -> (out: DiffBlockCloseAction)
+            ensures
+                out == self.spec_close(),
+                (self == Self::Resolved) <==> (out == DiffBlockCloseAction::AlreadyResolved),
+                (self == Self::PendingFallback) <==> (out == DiffBlockCloseAction::RecordFallback),
+                (self == Self::PendingAmbiguous) <==> (
+                    out == DiffBlockCloseAction::FailUnresolvedAmbiguous
+                ),
+        {
+            match self {
+                Self::Resolved => DiffBlockCloseAction::AlreadyResolved,
+                Self::PendingFallback => DiffBlockCloseAction::RecordFallback,
+                Self::PendingAmbiguous => DiffBlockCloseAction::FailUnresolvedAmbiguous,
+            }
+        }
+    }
+
+    /// Formal proof that any authoritative destination header (`rename to`,
+    /// `copy to`, or `+++ b/`) resolves any block phase (including an ambiguous
+    /// unquoted `diff --git` header) so block close never fails or emits a stale
+    /// fallback.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_authoritative_header_clears_ambiguous_block(
+        phase: DiffBlockPathPhase,
+    )
+        ensures
+            phase.spec_step(DiffBlockPathEvent::AuthoritativePath) == DiffBlockPathPhase::Resolved,
+            phase.spec_step(DiffBlockPathEvent::AuthoritativePath).spec_close()
+                == DiffBlockCloseAction::AlreadyResolved,
+    {
+    }
+
+    /// Formal proof that an ambiguous `diff --git` header without an
+    /// authoritative path always fails closed at block end, even if `+++ /dev/null`
+    /// appears inside the block.
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_unresolved_ambiguous_block_fails_closed()
+        ensures
+            DiffBlockPathPhase::PendingAmbiguous.spec_close()
+                == DiffBlockCloseAction::FailUnresolvedAmbiguous,
+            DiffBlockPathPhase::PendingAmbiguous
+                .spec_step(DiffBlockPathEvent::DevNullPlus)
+                .spec_close()
+                == DiffBlockCloseAction::FailUnresolvedAmbiguous,
+    {
+    }
+
+    /// Formal proof that the `DiffBlockPathPhase` state machine selects
+    /// `DiffBlockCloseAction::RecordFallback` at block end after
+    /// `DiffBlockPathEvent::DevNullPlus` in `DiffBlockPathPhase::PendingFallback`
+    /// (payload preservation and `seen_files` insertion live in
+    /// `DiffBlockPathState::finalize` and `parse_diff_patch`).
+    #[cfg(verus_keep_ghost)]
+    pub(crate) proof fn lemma_fallback_survives_dev_null_deletion()
+        ensures
+            DiffBlockPathPhase::PendingFallback
+                .spec_step(DiffBlockPathEvent::DevNullPlus)
+                .spec_close()
+                == DiffBlockCloseAction::RecordFallback,
+    {
+    }
+
     /// Spec predicate: `true` iff `byte` is an ASCII Rust identifier character (`[A-Za-z0-9_]`).
     pub(crate) open spec fn spec_is_ascii_ident_byte(byte: u8) -> bool {
         (b'a' <= byte && byte <= b'z')
@@ -2884,7 +3131,51 @@ fn find_closing_git_quote(raw: &str) -> Option<usize> {
     None
 }
 
-fn parse_diff_git_b_path(rest: &str) -> Result<String, RunnerError> {
+struct DiffBlockPathState {
+    phase: DiffBlockPathPhase,
+    payload: String,
+}
+
+impl DiffBlockPathState {
+    const fn resolved() -> Self {
+        Self { phase: DiffBlockPathPhase::Resolved, payload: String::new() }
+    }
+
+    const fn fallback(path: String) -> Self {
+        Self { phase: DiffBlockPathPhase::PendingFallback, payload: path }
+    }
+
+    const fn ambiguous(header_rest: String) -> Self {
+        Self { phase: DiffBlockPathPhase::PendingAmbiguous, payload: header_rest }
+    }
+
+    fn mark_resolved(&mut self) {
+        self.phase = self.phase.step(DiffBlockPathEvent::AuthoritativePath);
+        self.payload.clear();
+    }
+
+    fn note_dev_null(&mut self) {
+        self.phase = self.phase.step(DiffBlockPathEvent::DevNullPlus);
+    }
+
+    fn finalize(&mut self, seen_files: &mut BTreeSet<String>) -> Result<(), RunnerError> {
+        let action = self.phase.close();
+        self.phase = DiffBlockPathPhase::Resolved;
+        let payload = core::mem::take(&mut self.payload);
+        match action {
+            DiffBlockCloseAction::AlreadyResolved => Ok(()),
+            DiffBlockCloseAction::RecordFallback => {
+                let _ = seen_files.insert(payload);
+                Ok(())
+            }
+            DiffBlockCloseAction::FailUnresolvedAmbiguous => Err(diff_parse_err(format!(
+                "ambiguous unquoted `diff --git {payload}` header without authoritative `rename to`, `copy to`, or `+++ b/` path"
+            ))),
+        }
+    }
+}
+
+fn parse_diff_git_header(rest: &str) -> Result<DiffBlockPathState, RunnerError> {
     if rest.starts_with('"') {
         let end_a = find_closing_git_quote(rest).ok_or_else(|| {
             diff_parse_err(format!("unterminated quoted source path in `diff --git {rest}`"))
@@ -2894,35 +3185,37 @@ fn parse_diff_git_b_path(rest: &str) -> Result<String, RunnerError> {
             diff_parse_err(format!("missing space separator in `diff --git {rest}`"))
         })?;
         drop(parse_prefixed_git_path(raw_a, "a/")?);
-        return parse_prefixed_git_path(after_a, "b/");
+        return parse_prefixed_git_path(after_a, "b/").map(DiffBlockPathState::fallback);
     }
     if let Some(quote_idx) = rest.find('"') {
         let raw_a = rest[..quote_idx].strip_suffix(' ').ok_or_else(|| {
             diff_parse_err(format!("malformed destination quote in `diff --git {rest}`"))
         })?;
         drop(parse_prefixed_git_path(raw_a, "a/")?);
-        return parse_prefixed_git_path(&rest[quote_idx..], "b/");
+        return parse_prefixed_git_path(&rest[quote_idx..], "b/").map(DiffBlockPathState::fallback);
     }
-    if rest.len() >= 7 && (rest.len() - 1).is_multiple_of(2) {
-        let mid = (rest.len() - 1) / 2;
+    if rest.len() >= 7 && !rest.len().is_multiple_of(2) {
+        let mid = rest.len() / 2;
         if rest.as_bytes()[mid] == b' '
             && let (Some(a_rel), Some(b_rel)) =
                 (rest[..mid].strip_prefix("a/"), rest[mid + 1..].strip_prefix("b/"))
             && a_rel == b_rel
         {
-            return Ok(b_rel.to_owned());
+            return Ok(DiffBlockPathState::fallback(b_rel.to_owned()));
         }
     }
     let after_a = rest
         .strip_prefix("a/")
         .ok_or_else(|| diff_parse_err(format!("missing `a/` prefix in `diff --git {rest}`")))?;
-    let (a_rel, b_rel) = after_a
-        .split_once(" b/")
-        .ok_or_else(|| diff_parse_err(format!("missing ` b/` separator in `diff --git {rest}`")))?;
-    if a_rel.is_empty() || b_rel.is_empty() {
-        return Err(diff_parse_err(format!("empty path in `diff --git {rest}`")));
+    match find_unquoted_diff_git_split(after_a.as_bytes()) {
+        UnquotedDiffGitSplit::Unique { sep_idx } => {
+            Ok(DiffBlockPathState::fallback(after_a[sep_idx + 3..].to_owned()))
+        }
+        UnquotedDiffGitSplit::Ambiguous => Ok(DiffBlockPathState::ambiguous(rest.to_owned())),
+        UnquotedDiffGitSplit::NoValidSplit => {
+            Err(diff_parse_err(format!("missing non-empty ` b/` separator in `diff --git {rest}`")))
+        }
     }
-    Ok(b_rel.to_owned())
 }
 
 fn parse_ascii_usize(raw: &str, label: &str) -> Result<usize, RunnerError> {
@@ -3017,19 +3310,23 @@ pub fn parse_diff_name_status(stdout: &str) -> Result<Vec<DiffFileChange>, Runne
 /// Git C-quoted path decoding.
 ///
 /// Tracks every destination path accounted for in `diff --git`, `rename to`,
-/// `copy to`, and `+++ b/` headers, and consumes exact hunk-body line counts via
-/// Verus-verified [`HunkRemaining::step`] so added lines starting with `++ b/`,
-/// `+++ b/`, or `diff --git` never hijack file attribution.
+/// `copy to`, and `+++ b/` headers via the Verus-verified `DiffBlockPathPhase`
+/// state machine (resolving equal-path headers and unique non-empty splits as
+/// fallbacks, deferring genuinely ambiguous unquoted rename/copy headers until
+/// an authoritative `rename to`, `copy to`, or `+++ b/` arrives, and failing
+/// closed at block end if still ambiguous), and consumes exact hunk-body line
+/// counts via Verus-verified [`HunkRemaining::step`] so added lines starting
+/// with `++ b/`, `+++ b/`, or `diff --git` never hijack file attribution.
 ///
 /// # Errors
 ///
-/// Returns [`RunnerError::InvalidConfig`] on malformed headers, invalid
-/// Git-quoted paths, malformed or truncated `@@` hunks, or hunk line-count
-/// underflow.
+/// Returns [`RunnerError::InvalidConfig`] on malformed or unresolved ambiguous
+/// headers, invalid Git-quoted paths, malformed or truncated `@@` hunks, or
+/// hunk line-count underflow.
 pub fn parse_diff_patch(stdout: &str) -> Result<ParsedDiffPatch, RunnerError> {
     let mut seen_files = BTreeSet::new();
     let mut added_lines = Vec::new();
-    let mut pending_diff_git_path: Option<String> = None;
+    let mut block_path = DiffBlockPathState::resolved();
     let mut current_target_file = String::new();
     let mut current_hunk = HunkRemaining { old_remaining: 0, new_remaining: 0 };
 
@@ -3065,10 +3362,8 @@ pub fn parse_diff_patch(stdout: &str) -> Result<ParsedDiffPatch, RunnerError> {
         }
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            if let Some(fallback) = pending_diff_git_path.take() {
-                let _ = seen_files.insert(fallback);
-            }
-            pending_diff_git_path = Some(parse_diff_git_b_path(rest)?);
+            block_path.finalize(&mut seen_files)?;
+            block_path = parse_diff_git_header(rest)?;
             current_target_file.clear();
         } else if let Some(raw_to) =
             line.strip_prefix("rename to ").or_else(|| line.strip_prefix("copy to "))
@@ -3077,15 +3372,16 @@ pub fn parse_diff_patch(stdout: &str) -> Result<ParsedDiffPatch, RunnerError> {
             if path.is_empty() {
                 return Err(diff_parse_err("empty destination path in rename/copy header"));
             }
-            pending_diff_git_path = None;
+            block_path.mark_resolved();
             let _ = seen_files.insert(path);
         } else if let Some(raw_plus) = line.strip_prefix("+++ ") {
             let token = raw_plus.split_once('\t').map_or(raw_plus, |(head, _)| head);
             if token == "/dev/null" {
+                block_path.note_dev_null();
                 current_target_file.clear();
             } else {
                 let path = parse_prefixed_git_path(token, "b/")?;
-                pending_diff_git_path = None;
+                block_path.mark_resolved();
                 let _ = seen_files.insert(path.clone());
                 current_target_file = path;
             }
@@ -3106,9 +3402,7 @@ pub fn parse_diff_patch(stdout: &str) -> Result<ParsedDiffPatch, RunnerError> {
         ));
     }
 
-    if let Some(fallback) = pending_diff_git_path.take() {
-        let _ = seen_files.insert(fallback);
-    }
+    block_path.finalize(&mut seen_files)?;
 
     Ok(ParsedDiffPatch { seen_files, added_lines })
 }
