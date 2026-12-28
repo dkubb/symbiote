@@ -641,6 +641,13 @@ tasks:
     revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
     first_consumer: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
   evidence: 'HEAD 78596b6 (rebased onto 80bb2dc): 7 atomic commits adding deep_hierarchy, guarded_branching, scheduler_stress, adapter_chaos, sweep.rs, @SIM-08..@SIM-13; 500-seed sweep (6000 sessions, 320771 ticks, 61133 crashes, 30000 confluence trials, 0 failures); uncovered T-BUG-CANCEL-CONFLUENCE and T-BUG-CONTEXT-VERUS-SERDE.'
+- id: T-EFF-CI-XTASK-FAST-GATES
+  title: Speed up xtask verify test, coverage reuse, and CI gate ordering
+  description: 'Maturity: publishable. Priority: Tier-2 feedback-loop top wave (P0). Eliminate the three largest immediate CI latency wastes with zero gate weakening: (1) in xtask/tests/property/verify_checks/mod.rs:73-77, switch run_all_succeeds_on_workspace_root_and_fails_closed_on_empty_root (currently 231s in CI Gate + 220-288s in Coverage Gate, running live verify repeatedly inside with_cases(1)) to use the synthetic repository fixture from xtask/tests/unit/verify_checks/mod.rs:415 while preserving 100.00% 4-axis --property coverage; (2) in xtask/src/coverage.rs:178,219, add a single-invocation --suite both mode that builds workspace and xtask once and clears only profraw files (cargo llvm-cov clean --profraw-only) between --fixed and --property instead of wiping all 15 workspace crates and all 42 third-party xtask deps twice (~156-225s saved per PR), and update .github/workflows/ci.yml to call --suite both; (3) in xtask/src/main.rs:348, reorder cargo xtask ci so cheap gates (fmt-check, commit-msg, docs, verify) run before slow lint/test/verus steps for ~15s fail-fast. Acceptance: cargo xtask ci, cargo xtask coverage --suite both (100.00% 4-axis --fixed and seed-0 --property), cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-APP
 - id: T-HARDEN-PRIMITIVES
   title: Remediate top primitive obsession findings using verin and Verus
   description: 'Maturity: publishable. Replace the highest-priority primitive obsession and surface-hardening findings documented by T-AUDIT-VERIN with verin refined types, closed sets, and Verus type invariants, ratcheting cargo xtask primitive-audit.'
