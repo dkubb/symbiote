@@ -1,7 +1,7 @@
 # Repository Baseline (`vs-next` Reference)
 
-Use `/Users/dkubb/workspace/dkubb/vs-next/` (`verin`) as the canonical
-structural, tooling, and verification reference for `symbiote-2026-dec`.
+Use `vs-next` (`verin`) as the canonical structural, tooling, and verification
+reference for `symbiote-2026-dec`.
 
 ## 1. Command router and no-Python rule `[L3]`
 
