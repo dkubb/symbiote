@@ -1599,3 +1599,11 @@ tasks:
   - T-HARDEN-PRIMITIVES-WAVE2
   - T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS
   - T-VERIFY-TEST-LAYOUT-MODULE-GRAPH
+- id: T-AUDIT-DATA-MODEL-GLUE
+  title: Audit cross-crate glue, composition seams, and wire boundaries
+  description: 'Maturity: publishable. Scope: cross-crate glue across all workspace crates, apps/symbiote, and xtask — specifically port adapters, DTO-to-domain anti-corruption layers, CLI/JSON/JSONL serialization boundaries, cross-crate conversions (From/TryFrom), duplicated or drifted domain concepts across crate boundaries, and proof-carrying handoffs across crate seams. Verify that no invariant is dropped, re-parsed loosely, or duplicated inconsistently at crate boundaries, applying data-modelling, state-space-minimization, state-space-minimization-formal, and surface-hardening shift-left priority (types -> Verus proofs -> tests -> lints). Fix confirmed seam gaps in atomic commits or register tracked follow-up tasks. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask verus, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-AUDIT-DATA-MODEL-APP
+  - T-AUDIT-DATA-MODEL-XTASK
