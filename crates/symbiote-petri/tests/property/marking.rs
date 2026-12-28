@@ -55,7 +55,9 @@ proptest! {
 
         #[cfg(feature = "serde")]
         {
-            if let Ok(wire) = serde_json::to_string(&forward) {
+            let wire = serde_json::to_string(&forward);
+            prop_assert!(wire.is_ok());
+            if let Ok(wire) = wire {
                 prop_assert_eq!(serde_json::from_str::<Marking<u16>>(&wire).ok(), Some(forward));
             }
             let non_map = r#"{"places": []}"#;
@@ -74,14 +76,20 @@ proptest! {
         tokens in prop::collection::vec((1u16..=3, 0u16..=8), 0..=24),
         picks in prop::collection::btree_set((1u16..=3, 0usize..24), 0..=12),
     ) {
-        let place = |raw: u16| {
-            PlaceId::try_new(core::num::NonZeroU16::new(raw).expect("raw")).expect("place")
-        };
         let mut marking = Marking::empty();
         for &(raw, token) in &tokens {
-            marking.push(place(raw), token);
+            let Some(place) = PlaceId::try_from_u16(raw) else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid place id"));
+            };
+            marking.push(place, token);
         }
-        let selected: BTreeSet<_> = picks.iter().map(|&(raw, index)| (place(raw), index)).collect();
+        let mut selected = BTreeSet::new();
+        for &(raw, index) in &picks {
+            let Some(place) = PlaceId::try_from_u16(raw) else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid place id"));
+            };
+            let _ = selected.insert((place, index));
+        }
 
         let rest = marking.without(&selected);
 
