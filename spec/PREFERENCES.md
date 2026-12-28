@@ -92,7 +92,8 @@ stratum rubric plus compact hard constraints:
       hardened in `T-VERIFY-GATE-AND-DOC-HONESTY` and
       `T-REFACTOR-GHERKIN-CONTRACT-DECOUPLING`).
     - `enforcement_owner`: `xtask verify` (`check_gherkin_scenario_tag_parity`,
-      `check_gherkin_no_implementation_leakage`) (`active`).
+      `check_gherkin_no_implementation_leakage`) and `prose/rubric` (write
+      `.feature` before code) (`active`).
     - `Revisit when:` behavioral contracts migrate to another executable
       specification format that preserves 100% scenario-to-test binding.
 - **Exhaustive enum matching in `symbiote-sim`:** Enforce
