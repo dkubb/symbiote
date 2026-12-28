@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 
 use crate::domain::{
-    FullGitSha, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
+    FullGitSha, GateKind, GitBranchName, GitRemoteName, ReparentTargetKind, TaskId, WhatIfCiState,
 };
 use crate::merge_pr::{
     CommandRunner, SystemCommandRunner, encode_branch_path_segment, parse_commit_sha_lines,
@@ -99,7 +99,7 @@ struct ReplayContext<'a> {
 
 /// Entrypoint for `cargo xtask try-reparent`.
 pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
-    let mut runner = SystemCommandRunner;
+    let mut runner = SystemCommandRunner::new(GateKind::Mutation);
     let worktree_dir = next_temp_worktree_path();
     let env_bin = env::var("DAG_CHART_BIN").ok();
     let dag_chart_bin = resolve_dag_chart_bin(env_bin.as_deref());

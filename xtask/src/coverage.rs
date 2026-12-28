@@ -4,14 +4,15 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
+use crate::domain::GateKind;
 pub use crate::domain::{
     AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSlackCap, CoverageSuite,
     CoverageToolchain, CoverageTotals,
 };
+use crate::runner::NullStdinCommand;
 
 /// Default pinned nightly toolchain supporting `cargo llvm-cov --branch`.
 pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
@@ -262,14 +263,14 @@ fn format_command_spec(spec: &CommandSpec) -> String {
 }
 
 fn run_command_spec(repo_root: &Path, spec: &CommandSpec) -> Result<(), String> {
-    let mut command = Command::new(&spec.program);
-    command.current_dir(repo_root).args(&spec.args).stdin(Stdio::inherit());
+    let mut command = NullStdinCommand::new(&spec.program, GateKind::Coverage)
+        .current_dir(repo_root)
+        .args(&spec.args);
     for (k, v) in &spec.envs {
-        command.env(k, v);
+        command = command.env(k, v);
     }
-    let status = command
-        .status()
-        .map_err(|err| format!("failed to spawn `{}`: {err}", spec.program.to_string_lossy()))?;
+    let status =
+        command.run_status(&format!("failed to spawn `{}`", spec.program.to_string_lossy()))?;
     if !status.success() {
         return Err(format!("`{}` exited with {status}", format_command_spec(spec)));
     }
@@ -282,14 +283,14 @@ fn decode_report_stdout(stdout: Vec<u8>) -> Result<String, String> {
 }
 
 fn run_command_stdout(repo_root: &Path, spec: &CommandSpec) -> Result<String, String> {
-    let mut command = Command::new(&spec.program);
-    command.current_dir(repo_root).args(&spec.args).stdin(Stdio::inherit());
+    let mut command = NullStdinCommand::new(&spec.program, GateKind::Coverage)
+        .current_dir(repo_root)
+        .args(&spec.args);
     for (k, v) in &spec.envs {
-        command.env(k, v);
+        command = command.env(k, v);
     }
-    let output = command
-        .output()
-        .map_err(|err| format!("failed to spawn `{}`: {err}", spec.program.to_string_lossy()))?;
+    let output =
+        command.run_output(&format!("failed to spawn `{}`", spec.program.to_string_lossy()))?;
     if !output.stderr.is_empty() {
         eprint!("{}", String::from_utf8_lossy(&output.stderr));
     }
@@ -863,6 +864,10 @@ mod test_support {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests spawn local /bin/sh helper scripts to write executable fixtures"
+)]
 #[path = "../tests/unit/coverage.rs"]
 mod tests;
 

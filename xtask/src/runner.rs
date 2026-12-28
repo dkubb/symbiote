@@ -1,14 +1,238 @@
 //! Subprocess runner and workspace Cargo / docs / deny / RTI command drivers.
 
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::coverage;
+use crate::domain::GateKind;
 
 type StatusRunner<'a> =
-    &'a mut dyn FnMut(&Path, &str, &[&str], &[(&str, String)]) -> Result<(), String>;
+    &'a mut dyn FnMut(&Path, GateKind, &str, &[&str], &[(&str, String)]) -> Result<(), String>;
+
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+trait ChildProcess {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+    fn kill_and_reap(&mut self);
+}
+
+impl ChildProcess for Child {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Self::try_wait(self)
+    }
+
+    fn kill_and_reap(&mut self) {
+        drop(self.kill());
+        drop(self.wait());
+    }
+}
+
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "centralized xtask subprocess timeout waiter uses wall-clock Instant and short poll sleep"
+)]
+fn wait_child_with_timeout_inner(
+    child: &mut dyn ChildProcess,
+    program_label: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    child.kill_and_reap();
+                    return Err(format!(
+                        "`{program_label}` did not end within {} and was terminated",
+                        format_timeout(timeout)
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(poll_interval));
+            }
+            Err(err) => {
+                child.kill_and_reap();
+                return Err(format!("failed while waiting for `{program_label}`: {err}"));
+            }
+        }
+    }
+}
+
+fn drain_optional_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = pipe {
+            drop(reader.read_to_end(&mut buf));
+        }
+        buf
+    })
+}
+
+fn join_or_empty(result: thread::Result<Vec<u8>>) -> Vec<u8> {
+    result.unwrap_or_default()
+}
+
+/// Centralized subprocess builder that unconditionally gives no input
+/// (`Stdio::null()`) and enforces a bounded [`GateKind`] wall-clock timeout.
+pub(crate) struct NullStdinCommand {
+    program: OsString,
+    args: Vec<OsString>,
+    cwd: Option<PathBuf>,
+    envs: Vec<(OsString, OsString)>,
+    gate: GateKind,
+    suppress_stdio: bool,
+}
+
+impl NullStdinCommand {
+    /// Start a new subprocess command bound to `gate`'s timeout policy.
+    #[must_use]
+    pub(crate) fn new(program: impl AsRef<OsStr>, gate: GateKind) -> Self {
+        Self {
+            program: program.as_ref().to_os_string(),
+            args: Vec::new(),
+            cwd: None,
+            envs: Vec::new(),
+            gate,
+            suppress_stdio: false,
+        }
+    }
+
+    /// Set the working directory for the subprocess.
+    #[must_use]
+    pub(crate) fn current_dir(mut self, dir: &Path) -> Self {
+        self.cwd = Some(dir.to_path_buf());
+        self
+    }
+
+    /// Append a single command-line argument.
+    #[must_use]
+    pub(crate) fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.args.push(arg.as_ref().to_os_string());
+        self
+    }
+
+    /// Append multiple command-line arguments.
+    #[must_use]
+    pub(crate) fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        for arg in args {
+            self.args.push(arg.as_ref().to_os_string());
+        }
+        self
+    }
+
+    /// Set an environment variable for the subprocess.
+    #[must_use]
+    pub(crate) fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
+        self.envs.push((key.as_ref().to_os_string(), value.as_ref().to_os_string()));
+        self
+    }
+
+    /// Redirect stdout and stderr to [`Stdio::null`] instead of inheriting them.
+    #[must_use]
+    pub(crate) fn suppress_stdio(mut self) -> Self {
+        self.suppress_stdio = true;
+        self
+    }
+
+    #[must_use]
+    fn display_label(&self) -> String {
+        let program = self.program.to_string_lossy();
+        if self.args.is_empty() {
+            program.into_owned()
+        } else {
+            let args: Vec<String> =
+                self.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            format!("{program} {}", args.join(" "))
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "centralized xtask subprocess boundary forcing Stdio::null() stdin and bounded timeouts"
+    )]
+    fn build_command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args).stdin(Stdio::null());
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
+        for (key, value) in &self.envs {
+            command.env(key, value);
+        }
+        command
+    }
+
+    /// Spawn the command with `Stdio::null()` stdin, wait up to `gate.timeout()`,
+    /// and return its [`ExitStatus`].
+    pub(crate) fn run_status(self, spawn_context: &str) -> Result<ExitStatus, String> {
+        let timeout = self.gate.timeout().as_duration();
+        self.run_status_with_timeout(spawn_context, timeout)
+    }
+
+    /// Spawn the command with `Stdio::null()` stdin, wait up to `timeout`,
+    /// killing and reaping the child if it exceeds `timeout`.
+    pub(crate) fn run_status_with_timeout(
+        self,
+        spawn_context: &str,
+        timeout: Duration,
+    ) -> Result<ExitStatus, String> {
+        let label = self.display_label();
+        let mut command = self.build_command();
+        if self.suppress_stdio {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        let mut child = command.spawn().map_err(|err| format!("{spawn_context}: {err}"))?;
+        wait_child_with_timeout_inner(&mut child, &label, timeout, DEFAULT_POLL_INTERVAL)
+    }
+
+    /// Spawn the command with `Stdio::null()` stdin and piped stdout/stderr,
+    /// wait up to `gate.timeout()`, and return its captured [`Output`].
+    pub(crate) fn run_output(self, spawn_context: &str) -> Result<Output, String> {
+        let timeout = self.gate.timeout().as_duration();
+        self.run_output_with_timeout(spawn_context, timeout)
+    }
+
+    /// Spawn the command with `Stdio::null()` stdin and piped stdout/stderr,
+    /// wait up to `timeout`, killing and reaping the child if it exceeds `timeout`.
+    pub(crate) fn run_output_with_timeout(
+        self,
+        spawn_context: &str,
+        timeout: Duration,
+    ) -> Result<Output, String> {
+        let label = self.display_label();
+        let mut command = self.build_command();
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|err| format!("{spawn_context}: {err}"))?;
+        let stdout_handle = drain_optional_pipe(child.stdout.take());
+        let stderr_handle = drain_optional_pipe(child.stderr.take());
+        let status =
+            wait_child_with_timeout_inner(&mut child, &label, timeout, DEFAULT_POLL_INTERVAL)?;
+        let stdout = join_or_empty(stdout_handle.join());
+        let stderr = join_or_empty(stderr_handle.join());
+        Ok(Output { status, stdout, stderr })
+    }
+}
 
 fn resolve_rti_mutants_bin(repo_root: &Path, override_value: Option<String>) -> Option<String> {
     if let Some(value) = override_value.filter(|value| !value.trim().is_empty()) {
@@ -81,21 +305,33 @@ fn run_rti_with(
     }
     owned_args.extend(extra_args.iter().cloned());
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-    runner(repo_root, rti_bin, &arg_refs, envs)
+    runner(repo_root, GateKind::Mutation, rti_bin, &arg_refs, envs)
 }
 
 pub(crate) fn run_status(
     repo_root: &Path,
+    gate: GateKind,
     program: &str,
     args: &[&str],
     envs: &[(&str, String)],
 ) -> Result<(), String> {
-    let mut command = Command::new(program);
-    command.current_dir(repo_root).args(args).stdin(Stdio::inherit());
+    run_status_with_timeout(repo_root, program, args, envs, gate.timeout().as_duration())
+}
+
+pub(crate) fn run_status_with_timeout(
+    repo_root: &Path,
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, String)],
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut command =
+        NullStdinCommand::new(program, GateKind::LocalHelper).current_dir(repo_root).args(args);
     for (k, v) in envs {
-        command.env(k, v);
+        command = command.env(k, v);
     }
-    let status = command.status().map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
+    let status =
+        command.run_status_with_timeout(&format!("failed to spawn `{program}`"), timeout)?;
     if !status.success() {
         return Err(format!("`{program} {}` exited with {status}", args.join(" ")));
     }
@@ -110,12 +346,13 @@ pub(crate) fn run_check(repo_root: &Path) -> Result<(), String> {
 }
 
 fn run_check_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), String> {
-    runner(repo_root, "cargo", &["check", "--workspace", "--all-targets"], &[])?;
+    runner(repo_root, GateKind::Check, "cargo", &["check", "--workspace", "--all-targets"], &[])?;
     let unified_features = discover_unified_check_features(repo_root)?;
     if !unified_features.is_empty() {
         let joined = unified_features.join(",");
         runner(
             repo_root,
+            GateKind::Check,
             "cargo",
             &["check", "--workspace", "--all-targets", "--features", &joined],
             &[],
@@ -124,6 +361,7 @@ fn run_check_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), Stri
     run_isolated_check_with(repo_root, runner)?;
     runner(
         repo_root,
+        GateKind::Check,
         "cargo",
         &["check", "--manifest-path", "xtask/Cargo.toml", "--all-targets"],
         &[],
@@ -143,6 +381,7 @@ fn run_isolated_check_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result
     for (package, feature) in discover_isolated_lib_feature_checks(repo_root)? {
         runner(
             repo_root,
+            GateKind::Check,
             "cargo",
             &["check", "-p", &package, "--lib", "--no-default-features", "--features", feature],
             &[],
@@ -265,9 +504,10 @@ pub(crate) fn run_fmt_check(repo_root: &Path) -> Result<(), String> {
 }
 
 fn run_fmt_check_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), String> {
-    runner(repo_root, "cargo", &["fmt", "--all", "--", "--check"], &[])?;
+    runner(repo_root, GateKind::FmtCheck, "cargo", &["fmt", "--all", "--", "--check"], &[])?;
     runner(
         repo_root,
+        GateKind::FmtCheck,
         "cargo",
         &["fmt", "--manifest-path", "xtask/Cargo.toml", "--", "--check"],
         &[],
@@ -316,7 +556,7 @@ fn run_lint_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), Strin
     let unified_features = discover_unified_check_features(repo_root)?;
     for args in plan_lint_invocations(&unified_features) {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        runner(repo_root, "cargo", &arg_refs, &[])?;
+        runner(repo_root, GateKind::Lint, "cargo", &arg_refs, &[])?;
     }
     Ok(())
 }
@@ -391,18 +631,19 @@ fn run_test_with(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), Strin
     let has_libs = has_library_crates(repo_root);
     for args in plan_test_invocations(&unified_features, &isolated_schemars, has_libs) {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        runner(repo_root, "cargo", &arg_refs, &[])?;
+        runner(repo_root, GateKind::Test, "cargo", &arg_refs, &[])?;
     }
     Ok(())
 }
 
 pub(crate) fn run_docs(repo_root: &Path) -> Result<(), String> {
-    run_status(repo_root, "mado", &["check", "."], &[])
+    run_status(repo_root, GateKind::Docs, "mado", &["check", "."], &[])
 }
 
 pub(crate) fn run_doc_build(repo_root: &Path) -> Result<(), String> {
     run_status(
         repo_root,
+        GateKind::DocBuild,
         "cargo",
         &["doc", "--no-deps", "--workspace"],
         &[("RUSTDOCFLAGS", "-D warnings".to_owned())],
@@ -421,14 +662,14 @@ pub(crate) fn run_deny(repo_root: &Path) -> Result<(), String> {
 #[cfg(test)]
 pub(crate) fn run_deny_with<F>(repo_root: &Path, mut runner: F) -> Result<(), String>
 where
-    F: FnMut(&Path, &str, &[&str], &[(&str, String)]) -> Result<(), String>,
+    F: FnMut(&Path, GateKind, &str, &[&str], &[(&str, String)]) -> Result<(), String>,
 {
     run_deny_with_dyn(repo_root, &mut runner)
 }
 
 fn run_deny_with_dyn(repo_root: &Path, runner: StatusRunner<'_>) -> Result<(), String> {
     for args in DENY_INVOCATIONS {
-        runner(repo_root, "cargo", args, &[])?;
+        runner(repo_root, GateKind::Deny, "cargo", args, &[])?;
     }
     Ok(())
 }

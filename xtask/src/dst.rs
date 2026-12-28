@@ -23,13 +23,13 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::process::Command;
 use std::{fs, io, process};
 
 use crate::domain::{
-    DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile, DstTrackSelection,
+    DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile, DstTrackSelection, GateKind,
     MAX_DST_CONFLUENCE_TRIALS, MAX_DST_SEED_COUNT, MIN_DST_CONFLUENCE_TRIALS, MIN_DST_SEED_COUNT,
 };
+use crate::runner::NullStdinCommand;
 
 /// Subdirectory under `<repo_root>/target/` isolating `dst` sweep artifacts
 /// from the main workspace Cargo build cache.
@@ -524,14 +524,12 @@ fn format_command_spec(spec: &CommandSpec) -> String {
 }
 
 fn run_command_spec(repo_root: &Path, spec: &CommandSpec) -> Result<(), String> {
-    let mut cmd = Command::new(&spec.program);
-    cmd.current_dir(repo_root).args(&spec.args);
+    let mut cmd =
+        NullStdinCommand::new(&spec.program, GateKind::Dst).current_dir(repo_root).args(&spec.args);
     for (key, value) in &spec.envs {
-        cmd.env(key, value);
+        cmd = cmd.env(key, value);
     }
-    let status = cmd
-        .status()
-        .map_err(|err| format!("failed to spawn `{}`: {err}", format_command_spec(spec)))?;
+    let status = cmd.run_status(&format!("failed to spawn `{}`", format_command_spec(spec)))?;
     if status.success() {
         Ok(())
     } else {

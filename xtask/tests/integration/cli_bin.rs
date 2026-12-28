@@ -88,37 +88,110 @@ mod proptests {
     }
 }
 
-/// `mado check` reads its input when that is not a terminal. So it waits forever when `xtask` has
-/// an input that nobody closes, as it does when an agent or a service starts it.
-///
-/// Known flaw: `T-BUG-XTASK-DOCS-WAITS-FOR-INPUT`. Remove `should_panic` with the fix.
+/// `mado check` reads its input when that is not a terminal. So it must get empty input
+/// (`Stdio::null()`) rather than the input of `xtask`, which may stay open when an agent or
+/// service starts it.
 #[cfg(unix)]
 #[test]
-#[should_panic(expected = "the linter got the input of xtask")]
-fn docs_does_not_give_its_input_to_the_linter() {
+fn docs_does_not_give_its_input_to_the_linter() -> Result<(), String> {
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
 
     let dir = std::env::temp_dir().join(format!("xtask-docs-input-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("a directory");
+    std::fs::create_dir_all(&dir).map_err(|err| format!("failed to create temp dir: {err}"))?;
     let linter = dir.join("mado");
     let script =
         "#!/bin/sh\nif read -r line; then echo \"got $line\"; else echo 'got nothing'; fi\n";
-    std::fs::write(&linter, script).expect("a linter");
-    std::fs::set_permissions(&linter, std::fs::Permissions::from_mode(0o755)).expect("a mode");
-    let path = std::env::var("PATH").expect("a path");
+    std::fs::write(&linter, script).map_err(|err| format!("failed to write fake mado: {err}"))?;
+    std::fs::set_permissions(&linter, std::fs::Permissions::from_mode(0o755))
+        .map_err(|err| format!("failed to chmod fake mado: {err}"))?;
+    let path = std::env::var("PATH").map_err(|err| format!("missing PATH: {err}"))?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .arg("docs")
         .env("PATH", format!("{}:{path}", dir.display()))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
-        .expect("xtask starts");
-    // With the fix nobody reads this, so that the write can fail.
+        .map_err(|err| format!("failed to spawn xtask docs: {err}"))?;
+    // With `Stdio::null()`, nobody reads this pipe so writing can fail with EPIPE.
     drop(child.stdin.take().map(|mut input| input.write_all(b"input\n")));
-    let output = child.wait_with_output().expect("xtask ends");
+    let output = child.wait_with_output().map_err(|err| format!("xtask docs failed: {err}"))?;
     drop(std::fs::remove_dir_all(&dir));
     let told = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && told.contains("got "), "the linter did not run: {told}");
     assert!(told.contains("got nothing"), "the linter got the input of xtask");
+    Ok(())
+}
+
+/// Real `mado check` still checks files and fails `cargo xtask docs` on a Markdown lint error
+/// both when `xtask` receives empty input (`/dev/null`) and when `xtask` receives an open pipe
+/// that nobody closes.
+#[cfg(unix)]
+#[test]
+fn docs_fails_on_real_markdown_lint_error_with_empty_and_open_input() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = std::env::var("PATH").map_err(|err| format!("missing PATH: {err}"))?;
+    let real_mado = std::env::split_paths(&path)
+        .map(|entry| entry.join("mado"))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| format!("real `mado` binary not found on PATH (`{path}`)"))?;
+
+    let dir = std::env::temp_dir().join(format!("xtask-docs-real-mado-{}", std::process::id()));
+    let bad_docs_dir = dir.join("bad_docs");
+    std::fs::create_dir_all(&bad_docs_dir)
+        .map_err(|err| format!("failed to create temp docs dir: {err}"))?;
+    std::fs::write(bad_docs_dir.join("broken.md"), "# Heading\n\n### Skipped level\n")
+        .map_err(|err| format!("failed to write broken markdown: {err}"))?;
+
+    let shim = dir.join("mado");
+    let script =
+        format!("#!/bin/sh\nexec '{}' check '{}'\n", real_mado.display(), bad_docs_dir.display());
+    std::fs::write(&shim, script).map_err(|err| format!("failed to write mado shim: {err}"))?;
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
+        .map_err(|err| format!("failed to chmod mado shim: {err}"))?;
+    let shim_path = format!("{}:{path}", dir.display());
+
+    // 1. Empty stdin (`/dev/null` via `Stdio::null()`).
+    let null_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("docs")
+        .env("PATH", &shim_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("failed to run xtask docs with null stdin: {err}"))?;
+    assert!(!null_out.status.success(), "expected real mado lint error to fail xtask docs");
+    let null_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&null_out.stdout),
+        String::from_utf8_lossy(&null_out.stderr)
+    );
+    assert!(null_combined.contains("MD001"), "expected MD001 lint error, got: {null_combined}");
+
+    // 2. Open piped stdin kept open until after `xtask docs` exits.
+    let mut piped_child = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("docs")
+        .env("PATH", &shim_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn xtask docs with open pipe: {err}"))?;
+    let keep_stdin_open = piped_child.stdin.take();
+    let piped_out = piped_child
+        .wait_with_output()
+        .map_err(|err| format!("xtask docs with open pipe failed: {err}"))?;
+    drop(keep_stdin_open);
+    drop(std::fs::remove_dir_all(&dir));
+
+    assert!(
+        !piped_out.status.success(),
+        "expected real mado lint error to fail xtask docs even with open stdin pipe"
+    );
+    let piped_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&piped_out.stdout),
+        String::from_utf8_lossy(&piped_out.stderr)
+    );
+    assert!(piped_combined.contains("MD001"), "expected MD001 lint error, got: {piped_combined}");
+    Ok(())
 }

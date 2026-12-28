@@ -24,17 +24,17 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
 use crate::domain::{
-    CanaryPassBudgetSecs, CanaryWindowSize, DstCanarySelection, DstCanaryTarget,
+    CanaryPassBudgetSecs, CanaryWindowSize, DstCanarySelection, DstCanaryTarget, GateKind,
     MAX_CANARY_PASS_BUDGET_SECS, MAX_CANARY_WINDOW_SIZE, MIN_CANARY_PASS_BUDGET_SECS,
     MIN_CANARY_WINDOW_SIZE,
 };
 use crate::merge_pr::CommandOutput;
+use crate::runner::NullStdinCommand;
 
 /// Subdirectory under `<repo_root>/target/` isolating `sym` binary builds for
 /// `dst-canary` from the main workspace Cargo build cache.
@@ -101,13 +101,11 @@ impl CanaryCommandRunner for SystemCanaryRunner {
         cwd: &Path,
         envs: &[(&str, &str)],
     ) -> Result<CommandOutput, String> {
-        let mut command = Command::new(program);
-        command.args(args).current_dir(cwd);
+        let mut command = NullStdinCommand::new(program, GateKind::Dst).args(args).current_dir(cwd);
         for &(key, val) in envs {
-            command.env(key, val);
+            command = command.env(key, val);
         }
-        let output =
-            command.output().map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
+        let output = command.run_output(&format!("failed to spawn `{program}`"))?;
         Ok(CommandOutput {
             status_code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

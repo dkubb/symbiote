@@ -4,15 +4,14 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
-use std::process::Command;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use serde::Deserialize;
 
 use crate::coverage::{LlvmCovAxisDto, parse_axis_dto};
-use crate::domain;
-use crate::runner::run_status;
+use crate::domain::{self, GateKind};
+use crate::runner::{NullStdinCommand, run_status};
 
 static NEGATIVE_NUMERIC_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
@@ -477,6 +476,7 @@ fn run_dst_coverage_with(
     let run_arg_refs: Vec<&str> = run_args.iter().map(String::as_str).collect();
     run_status(
         repo_root,
+        GateKind::Dst,
         cargo_program,
         &run_arg_refs,
         &[("CARGO_TARGET_DIR", target_env.clone())],
@@ -490,12 +490,11 @@ fn run_dst_coverage_with(
         "--ignore-filename-regex",
         r"(crates/symbiote-sim/|apps/|tests/|\.tools/)",
     ];
-    let output = Command::new(cargo_program)
+    let output = NullStdinCommand::new(cargo_program, GateKind::Coverage)
         .current_dir(repo_root)
         .env("CARGO_TARGET_DIR", &target_env)
         .args(report_args)
-        .output()
-        .map_err(|err| format!("failed to spawn `cargo llvm-cov report`: {err}"))?;
+        .run_output("failed to spawn `cargo llvm-cov report`")?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         eprint!("{stderr}");
@@ -513,6 +512,10 @@ fn run_dst_coverage_with(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests spawn local /bin/sh helper scripts to write executable fixtures"
+)]
 #[path = "../tests/unit/dst_cov.rs"]
 mod tests;
 

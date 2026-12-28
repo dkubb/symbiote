@@ -1215,6 +1215,197 @@ pub enum VerifyCheck {
     VerinDomainBacking,
 }
 
+mod gate_timeout {
+    use std::num::NonZeroU16;
+
+    /// Bounded wall-clock timeout in seconds (`1..=14_400`) for subprocess gates
+    /// spawned by `xtask`.
+    ///
+    /// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+    /// `Option<GateTimeoutSecs>` carries zero size overhead.
+    #[verin::domain(1..=14_400)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct GateTimeoutSecs(NonZeroU16);
+
+    const _: () =
+        assert!(std::mem::size_of::<Option<GateTimeoutSecs>>() == std::mem::size_of::<u16>());
+
+    impl GateTimeoutSecs {
+        /// Convert this timeout to a [`std::time::Duration`].
+        #[inline]
+        #[must_use]
+        pub const fn as_duration(self) -> std::time::Duration {
+            std::time::Duration::from_millis(self.as_millis())
+        }
+    }
+
+    /// Closed set of `xtask` subprocess gate classes, each bound to an explicit
+    /// wall-clock timeout (about twice its worst case).
+    #[verin::closed_set]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum GateKind {
+        /// Formatting check (`cargo fmt --check`, 60s).
+        #[verin(wire = "fmt-check")]
+        FmtCheck,
+        /// Markdown lint (`mado check .`, 60s).
+        #[verin(wire = "docs")]
+        Docs,
+        /// Fast local repository helpers (`git`, `cargo metadata`, `cargo clean -p`, `verus --version`, `ast-grep`, 120s).
+        #[verin(wire = "local-helper")]
+        LocalHelper,
+        /// Supply-chain audit (`cargo deny check`, 180s).
+        #[verin(wire = "deny")]
+        Deny,
+        /// Network-facing Git/GitHub CLI helpers (`merge-pr`, 300s).
+        #[verin(wire = "network-helper")]
+        NetworkHelper,
+        /// Rustdoc build (`cargo doc --no-deps --workspace`, 600s).
+        #[verin(wire = "doc-build")]
+        DocBuild,
+        /// Workspace and feature-isolated `cargo check` (900s).
+        #[verin(wire = "check")]
+        Check,
+        /// Workspace and `xtask` Clippy lints (900s).
+        #[verin(wire = "lint")]
+        Lint,
+        /// Workspace, doctest, and `xtask` test suites (900s).
+        #[verin(wire = "test")]
+        Test,
+        /// Instrumented `cargo llvm-cov` clean, test, and report steps (`1_800s`).
+        #[verin(wire = "coverage")]
+        Coverage,
+        /// Formal verification via `cargo-verus` (`1_800s`).
+        #[verin(wire = "verus")]
+        Verus,
+        /// Opt-in DST deep-sweep, DST coverage, and DST canary runs (`3_600s`).
+        #[verin(wire = "dst")]
+        Dst,
+        /// Opt-in diff-scoped or workspace mutation testing (`rti`, `cargo mutants`, `try-reparent --collapse`, `14_400s`).
+        #[verin(wire = "mutation")]
+        Mutation,
+    }
+
+    verin::verus! {
+        /// Minimum permitted subprocess gate timeout in seconds (`1`).
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain bound exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
+        pub const MIN_GATE_TIMEOUT_SECS: u16 = 1;
+
+        /// Maximum permitted subprocess gate timeout in seconds (`14_400`, 4 hours).
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "Verus-verified domain bound exercised by xtask unit/property tests and Verus proofs"
+            )
+        )]
+        pub const MAX_GATE_TIMEOUT_SECS: u16 = 14_400;
+
+        impl GateTimeoutSecs {
+            /// Return the underlying timeout in seconds (`1..=14_400`).
+            #[inline]
+            #[must_use]
+            pub const fn as_u16(self) -> (out: u16)
+                ensures
+                    out == self@,
+                    MIN_GATE_TIMEOUT_SECS <= out && out <= MAX_GATE_TIMEOUT_SECS,
+            {
+                self.as_inner().get()
+            }
+
+            /// Construct a [`GateTimeoutSecs`] from a raw `u16` in `1..=14_400`.
+            #[inline]
+            #[must_use]
+            #[cfg_attr(
+                not(test),
+                expect(
+                    dead_code,
+                    reason = "Verus-verified domain helper exercised by xtask unit/property tests and Verus proofs"
+                )
+            )]
+            pub fn from_u16(raw: u16) -> (out: Option<Self>)
+                ensures
+                    (MIN_GATE_TIMEOUT_SECS <= raw && raw <= MAX_GATE_TIMEOUT_SECS) <==> out is Some,
+                    out matches Some(val) ==> val@ == raw,
+            {
+                let nz = NonZeroU16::new(raw)?;
+                Self::try_new(nz).ok()
+            }
+
+            /// Return the timeout in milliseconds (`1_000..=14_400_000`).
+            #[inline]
+            #[must_use]
+            pub const fn as_millis(self) -> (out: u64)
+                ensures
+                    out == (self@ as u64) * 1_000,
+                    out >= 1_000,
+                    out <= (MAX_GATE_TIMEOUT_SECS as u64) * 1_000,
+            {
+                (self.as_u16() as u64) * 1_000
+            }
+        }
+
+        impl GateKind {
+            /// Specification timeout in seconds for each subprocess gate class (about twice its worst case).
+            pub open spec fn spec_timeout_secs(self) -> u16 {
+                match self {
+                    GateKind::FmtCheck => 60,
+                    GateKind::Docs => 60,
+                    GateKind::LocalHelper => 120,
+                    GateKind::Deny => 180,
+                    GateKind::NetworkHelper => 300,
+                    GateKind::DocBuild => 600,
+                    GateKind::Check => 900,
+                    GateKind::Lint => 900,
+                    GateKind::Test => 900,
+                    GateKind::Coverage => 1_800,
+                    GateKind::Verus => 1_800,
+                    GateKind::Dst => 3_600,
+                    GateKind::Mutation => 14_400,
+                }
+            }
+
+            /// Return the bounded [`GateTimeoutSecs`] for this gate class.
+            #[inline]
+            #[must_use]
+            pub const fn timeout(self) -> (out: GateTimeoutSecs)
+                ensures
+                    out@ == self.spec_timeout_secs(),
+                    MIN_GATE_TIMEOUT_SECS <= out@ && out@ <= MAX_GATE_TIMEOUT_SECS,
+            {
+                match self {
+                    Self::FmtCheck | Self::Docs => GateTimeoutSecs::const_new::<60>(),
+                    Self::LocalHelper => GateTimeoutSecs::const_new::<120>(),
+                    Self::Deny => GateTimeoutSecs::const_new::<180>(),
+                    Self::NetworkHelper => GateTimeoutSecs::const_new::<300>(),
+                    Self::DocBuild => GateTimeoutSecs::const_new::<600>(),
+                    Self::Check | Self::Lint | Self::Test => GateTimeoutSecs::const_new::<900>(),
+                    Self::Coverage | Self::Verus => GateTimeoutSecs::const_new::<1_800>(),
+                    Self::Dst => GateTimeoutSecs::const_new::<3_600>(),
+                    Self::Mutation => GateTimeoutSecs::const_new::<14_400>(),
+                }
+            }
+        }
+
+        /// Prove that every [`GateKind`] timeout lies strictly within [`GateTimeoutSecs`] bounds.
+        pub proof fn lemma_all_gate_timeouts_bounded(kind: GateKind)
+            ensures
+                MIN_GATE_TIMEOUT_SECS <= kind.spec_timeout_secs(),
+                kind.spec_timeout_secs() <= MAX_GATE_TIMEOUT_SECS,
+        {
+        }
+    }
+}
+
+pub use gate_timeout::GateKind;
+#[cfg(test)]
+pub use gate_timeout::{GateTimeoutSecs, MAX_GATE_TIMEOUT_SECS, MIN_GATE_TIMEOUT_SECS};
+
 verin::verus! {
     impl AxisCounts {
         /// Specification predicate enforcing exact axis accounting (`covered + notcovered == count`).

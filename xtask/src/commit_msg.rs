@@ -5,13 +5,13 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use yaml_rust2::{Yaml, YamlLoader};
 
-use crate::domain::{AtomicCommitVerb, TaskId};
+use crate::domain::{AtomicCommitVerb, GateKind, TaskId};
+use crate::runner::NullStdinCommand;
 
 /// Pinned baseline commit SHA (`d766ad76`) after which every non-merge commit
 /// on `HEAD` must carry a valid `Task: <ID>` trailer resolving to `plan.yaml`.
@@ -164,12 +164,11 @@ fn ensure_baseline_is_ancestor_with(
     baseline_sha: &str,
     git_program: &OsStr,
 ) -> Result<(), String> {
-    let status = Command::new(git_program)
+    let status = NullStdinCommand::new(git_program, GateKind::LocalHelper)
         .arg("-C")
         .arg(repo_root)
         .args(["merge-base", "--is-ancestor", baseline_sha, "HEAD"])
-        .status()
-        .map_err(|err| format!("failed to run `git merge-base --is-ancestor`: {err}"))?;
+        .run_status("failed to run `git merge-base --is-ancestor`")?;
     if !status.success() {
         return Err(format!(
             "baseline commit `{baseline_sha}` is not an ancestor of `HEAD` in `{}`; fetch full history (`fetch-depth: 0`) or pass an explicit revision `<RANGE>`",
@@ -205,12 +204,11 @@ fn read_non_merge_commits_with(
     rev_range: &str,
     git_program: &OsStr,
 ) -> Result<Vec<(String, String)>, String> {
-    let output = Command::new(git_program)
+    let output = NullStdinCommand::new(git_program, GateKind::LocalHelper)
         .arg("-C")
         .arg(repo_root)
         .args(["log", "--no-merges", "--format=%H%x1f%B%x1e", rev_range])
-        .output()
-        .map_err(|err| format!("failed to run `git log` for `{rev_range}`: {err}"))?;
+        .run_output(&format!("failed to run `git log` for `{rev_range}`"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("`git log` failed for `{rev_range}`: {}", stderr.trim()));
@@ -321,9 +319,17 @@ fn validate_commit_message(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests initialize disposable local git repositories"
+)]
 #[path = "../tests/unit/commit_msg.rs"]
 mod tests;
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "property tests initialize disposable local git repositories"
+)]
 #[path = "../tests/property/commit_msg.rs"]
 mod proptests;

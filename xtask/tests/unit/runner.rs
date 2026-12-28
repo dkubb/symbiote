@@ -1,16 +1,22 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use super::{
-    ISOLATED_LIB_CHECK_FEATURES, UNIFIED_CHECK_FEATURES, collect_isolated_manifest_features,
-    collect_manifest_feature_flags, discover_isolated_lib_feature_checks,
-    discover_isolated_schemars_test_packages, discover_unified_check_features, has_library_crates,
-    plan_test_invocations, read_manifest_file, resolve_rti_mutants_bin, rti_env_vars, run_check,
-    run_check_with, run_deny, run_doc_build, run_docs, run_fmt_check, run_fmt_check_with,
-    run_isolated_check, run_isolated_check_with, run_lint, run_lint_with, run_rti, run_rti_with,
-    run_status, run_test, run_test_with,
+    ChildProcess, ISOLATED_LIB_CHECK_FEATURES, NullStdinCommand, UNIFIED_CHECK_FEATURES,
+    collect_isolated_manifest_features, collect_manifest_feature_flags,
+    discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
+    discover_unified_check_features, drain_optional_pipe, format_timeout, has_library_crates,
+    join_or_empty, plan_test_invocations, read_manifest_file, resolve_rti_mutants_bin,
+    rti_env_vars, run_check, run_check_with, run_deny, run_doc_build, run_docs, run_fmt_check,
+    run_fmt_check_with, run_isolated_check, run_isolated_check_with, run_lint, run_lint_with,
+    run_rti, run_rti_with, run_status, run_status_with_timeout, run_test, run_test_with,
+    wait_child_with_timeout_inner,
 };
+use crate::domain::GateKind;
 
 static RUNNER_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -47,9 +53,9 @@ type EnvPair<'a> = (&'a str, String);
 
 fn fail_on_call_runner(
     fail_on_call: Option<usize>,
-) -> impl FnMut(&Path, &str, &[&str], &[EnvPair<'_>]) -> Result<(), String> {
+) -> impl FnMut(&Path, GateKind, &str, &[&str], &[EnvPair<'_>]) -> Result<(), String> {
     let mut count = 0usize;
-    move |_root: &Path, prog: &str, args: &[&str], envs: &[(&str, String)]| {
+    move |_root: &Path, _gate: GateKind, prog: &str, args: &[&str], envs: &[(&str, String)]| {
         count += 1;
         if fail_on_call == Some(count) {
             return Err(format!("injected failure on call #{count} (`{prog}`)"));
@@ -103,6 +109,7 @@ fn run_status_and_public_wrappers_handle_spawn_and_exit_errors() -> Result<(), S
     let dir = RunnerTempDir::new("status")?;
     let spawn_err = run_status(
         &dir.path,
+        GateKind::LocalHelper,
         "/nonexistent/symbiote-missing-program",
         &["--help"],
         &[("TEST_ENV", "1".to_owned())],
@@ -142,14 +149,16 @@ fn run_rti_fmt_check_lint_and_test_with_record_and_propagate_failures() -> Resul
         &["--extra".to_owned()],
         "rti-bin",
         &[("K", "V".to_owned())],
-        &mut |_, prog, args, envs| {
+        &mut |_, gate, prog, args, envs| {
+            assert_eq!(gate, GateKind::Mutation);
             assert_eq!(prog, "rti-bin");
             assert_eq!(envs, &[("K", "V".to_owned())]);
             rti_seen.push(args.iter().map(|s| (*s).to_owned()).collect());
             Ok(())
         },
     )?;
-    run_rti_with(&dir.path, true, &[], "rti-bin", &[], &mut |_, _, args, _| {
+    run_rti_with(&dir.path, true, &[], "rti-bin", &[], &mut |_, gate, _, args, _| {
+        assert_eq!(gate, GateKind::Mutation);
         rti_seen.push(args.iter().map(|s| (*s).to_owned()).collect());
         Ok(())
     })?;
@@ -177,7 +186,8 @@ fn run_rti_fmt_check_lint_and_test_with_record_and_propagate_failures() -> Resul
     // `run_isolated_check_with` type-checks one feature at a time and nothing else.
     let mut isolated = Vec::new();
     assert_eq!(
-        run_isolated_check_with(&dir.path, &mut |_, _, args, _| {
+        run_isolated_check_with(&dir.path, &mut |_, gate, _, args, _| {
+            assert_eq!(gate, GateKind::Check);
             isolated.push(args.join(" "));
             Ok(())
         }),
@@ -271,7 +281,8 @@ fn discovery_helpers_cover_skip_parse_missing_name_and_io_error_paths() -> Resul
     )?;
     race_check.write("crates/alpha/src/lib.rs", "")?;
     let mut step_count = 0usize;
-    let iso_err = run_check_with(&race_check.path, &mut |root, _, _, _| {
+    let iso_err = run_check_with(&race_check.path, &mut |root, gate, _, _, _| {
+        assert_eq!(gate, GateKind::Check);
         step_count += 1;
         if step_count == 2 {
             fs::write(root.join("crates/alpha/Cargo.toml"), "[bad").map_err(|e| e.to_string())?;
@@ -390,5 +401,117 @@ fn no_code_or_test_depends_on_a_unified_feature_being_off() -> Result<(), String
             path.display()
         );
     }
+    Ok(())
+}
+
+struct FailingChildProcess {
+    killed: bool,
+}
+
+impl ChildProcess for FailingChildProcess {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Err(io::Error::other("simulated try_wait failure"))
+    }
+
+    fn kill_and_reap(&mut self) {
+        self.killed = true;
+    }
+}
+
+#[test]
+fn timeout_and_null_stdin_command_kill_hanging_subprocesses_and_handle_errors() -> Result<(), String>
+{
+    assert_eq!(format_timeout(Duration::from_secs(60)), "60s");
+    assert_eq!(format_timeout(Duration::from_millis(50)), "50ms");
+
+    let empty_handle = drain_optional_pipe::<io::Empty>(None);
+    assert_eq!(join_or_empty(empty_handle.join()), Vec::<u8>::new());
+    let some_empty_handle = drain_optional_pipe(Some(io::empty()));
+    assert_eq!(join_or_empty(some_empty_handle.join()), Vec::<u8>::new());
+    assert_eq!(join_or_empty(Ok(b"ok".to_vec())), b"ok".to_vec());
+    assert_eq!(join_or_empty(Err(Box::new("thread panicked"))), Vec::<u8>::new());
+
+    let mut failing_child = FailingChildProcess { killed: false };
+    let wait_err = wait_child_with_timeout_inner(
+        &mut failing_child,
+        "fake-gate",
+        Duration::from_secs(1),
+        Duration::from_millis(5),
+    );
+    assert!(failing_child.killed, "wait error must kill and reap child");
+    assert!(wait_err.as_ref().is_err_and(|m| m.contains("failed while waiting for `fake-gate`")
+        && m.contains("simulated try_wait failure")));
+
+    let dir = RunnerTempDir::new("timeout-and-stdin")?;
+
+    // Fast status and output invocations succeed with Stdio::null() stdin.
+    let status = NullStdinCommand::new("true", GateKind::LocalHelper)
+        .current_dir(&dir.path)
+        .suppress_stdio()
+        .run_status("failed to spawn `true`")?;
+    assert!(status.success());
+
+    let out = NullStdinCommand::new("sh", GateKind::LocalHelper)
+        .current_dir(&dir.path)
+        .args(["-c", "if read -r line; then echo \"got:$line\"; else echo 'eof'; fi"])
+        .run_output("failed to spawn `sh`")?;
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "eof");
+
+    // Hanging status subprocess is killed & reaped and error names the program.
+    #[cfg(unix)]
+    {
+        let pid_file = dir.path.join("hanging-child.pid");
+        let status_timeout_err = run_status_with_timeout(
+            &dir.path,
+            "sh",
+            &["-c", "printf '%s' \"$$\" > \"$1\"; exec sleep 10", "_", &pid_file.to_string_lossy()],
+            &[],
+            Duration::from_millis(250),
+        );
+        assert!(
+            status_timeout_err.as_ref().is_err_and(
+                |m| m.contains("exec sleep 10") && m.contains("did not end within 250ms")
+            ),
+            "unexpected status timeout error: {status_timeout_err:?}"
+        );
+        let pid = fs::read_to_string(&pid_file).map_err(|e| e.to_string())?;
+        let pid_trimmed = pid.trim();
+        assert!(!pid_trimmed.is_empty(), "expected hanging child to record its PID before timeout");
+        let still_alive = NullStdinCommand::new("kill", GateKind::LocalHelper)
+            .args(["-0", pid_trimmed])
+            .suppress_stdio()
+            .run_status("failed to probe timed-out child PID")?;
+        assert!(
+            !still_alive.success(),
+            "timed-out child process {pid_trimmed} must be killed and reaped"
+        );
+    }
+
+    // Hanging captured-output subprocess is killed & reaped and error names the program.
+    let output_timeout_err = NullStdinCommand::new("sh", GateKind::LocalHelper)
+        .current_dir(&dir.path)
+        .args(["-c", "exec sleep 10"])
+        .run_output_with_timeout("failed to spawn `sh`", Duration::from_millis(40));
+    assert!(
+        output_timeout_err.as_ref().is_err_and(
+            |m| m.contains("sh -c exec sleep 10") && m.contains("did not end within 40ms")
+        ),
+        "unexpected output timeout error: {output_timeout_err:?}"
+    );
+
+    // Real `mado` via `run_docs` still catches Markdown lint errors with empty stdin,
+    // and passes on clean Markdown files.
+    let bad_md_dir = RunnerTempDir::new("mado-bad-md")?;
+    bad_md_dir.write("bad.md", "# Heading\n\n### Skipped level\n")?;
+    let bad_docs = run_docs(&bad_md_dir.path);
+    assert!(
+        bad_docs.as_ref().is_err_and(|m| m.contains("mado check .")),
+        "expected real mado check to fail on MD001 with empty stdin, got: {bad_docs:?}"
+    );
+
+    let ok_md_dir = RunnerTempDir::new("mado-ok-md")?;
+    ok_md_dir.write("good.md", "# Heading\n\nClean paragraph.\n")?;
+    assert_eq!(run_docs(&ok_md_dir.path), Ok(()));
     Ok(())
 }

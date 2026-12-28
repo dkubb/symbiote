@@ -6,16 +6,16 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::LazyLock;
 
 use proc_macro2::{Delimiter, Spacing, TokenTree};
 use regex_lite::Regex;
 use yaml_rust2::YamlLoader;
 
+use crate::domain::GateKind;
 use crate::runner::{
-    discover_package_dirs, parse_manifest_table, table_has_feature, table_has_verus_verify,
-    table_package_name,
+    NullStdinCommand, discover_package_dirs, parse_manifest_table, table_has_feature,
+    table_has_verus_verify, table_package_name,
 };
 
 // Intentionally unanchored extractor for the pinned Verus release download URL
@@ -138,7 +138,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
         routing_min_verified: None,
     },
     VerusObligationFloor { package: "symbiote-sim", min_verified: 14, routing_min_verified: None },
-    VerusObligationFloor { package: "xtask", min_verified: 798, routing_min_verified: None },
+    VerusObligationFloor { package: "xtask", min_verified: 832, routing_min_verified: None },
 ];
 
 /// Reviewed snapshot entry for an exported verified helper's `ensures` clause.
@@ -435,10 +435,9 @@ fn read_local_verus_version(dir: &Path) -> Result<String, String> {
 
     let verus_bin = dir.join("verus");
     if verus_bin.is_file() {
-        let output = Command::new(&verus_bin)
+        let output = NullStdinCommand::new(&verus_bin, GateKind::LocalHelper)
             .arg("--version")
-            .output()
-            .map_err(|err| format!("failed to run `{} --version`: {err}", verus_bin.display()))?;
+            .run_output(&format!("failed to run `{} --version`", verus_bin.display()))?;
         if !output.status.success() {
             return Err(format!(
                 "`{} --version` exited with {}",
@@ -613,15 +612,17 @@ fn clean_verus_partial_package_with(
     if !target_dir.is_dir() {
         return Ok(());
     }
-    let mut cmd = Command::new(cargo_program);
-    cmd.current_dir(repo_root).arg("clean");
+    let mut cmd = NullStdinCommand::new(cargo_program, GateKind::LocalHelper)
+        .current_dir(repo_root)
+        .arg("clean");
     if let Some(mp) = manifest_path {
-        cmd.args(["--manifest-path", mp]);
+        cmd = cmd.args(["--manifest-path", mp]);
     }
-    cmd.arg("--target-dir").arg(&target_dir).args(["-p", pkg]);
     let output = cmd
-        .output()
-        .map_err(|err| format!("failed to run `cargo clean -p {pkg}` for verus-partial: {err}"))?;
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .args(["-p", pkg])
+        .run_output(&format!("failed to run `cargo clean -p {pkg}` for verus-partial"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -894,14 +895,13 @@ fn run_verus_command(
     pkg: &str,
     features: &str,
 ) -> Result<(), String> {
-    let mut command = Command::new(program);
-    command.current_dir(repo_root).args(args);
+    let mut command =
+        NullStdinCommand::new(program, GateKind::Verus).current_dir(repo_root).args(args);
     for (k, v) in envs {
-        command.env(k, v);
+        command = command.env(k, v);
     }
-    let output = command
-        .output()
-        .map_err(|err| format!("failed to run `{program}` for `{pkg}` ({features}): {err}"))?;
+    let output =
+        command.run_output(&format!("failed to run `{program}` for `{pkg}` ({features})"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     print!("{stdout}");
@@ -922,6 +922,10 @@ fn run_verus_command(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests spawn local /bin/sh helper scripts to write executable fixtures"
+)]
 #[path = "../tests/unit/verus_runner.rs"]
 mod tests;
 

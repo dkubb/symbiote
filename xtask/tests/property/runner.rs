@@ -1,20 +1,40 @@
 use std::fs;
+use std::io;
 use std::path::Path;
+use std::process::ExitStatus;
+use std::time::Duration;
 
 use proptest::prelude::*;
 
 use super::{
-    ISOLATED_LIB_CHECK_FEATURES, UNIFIED_CHECK_FEATURES, collect_isolated_manifest_features,
-    collect_manifest_feature_flags, discover_isolated_lib_feature_checks,
-    discover_isolated_schemars_test_packages, discover_package_dirs,
-    discover_unified_check_features, has_library_crates, has_manifest_feature,
-    parse_manifest_table, parse_package_name, plan_lint_invocations, plan_test_invocations,
-    resolve_rti_mutants_bin, rti_env_vars, rti_env_vars_with, run_check, run_check_with, run_deny,
-    run_deny_with, run_doc_build, run_docs, run_fmt_check, run_fmt_check_with, run_isolated_check,
-    run_isolated_check_with, run_lint, run_lint_with, run_rti, run_rti_with, run_status, run_test,
-    run_test_with, table_has_verus_verify,
+    ChildProcess, ISOLATED_LIB_CHECK_FEATURES, NullStdinCommand, UNIFIED_CHECK_FEATURES,
+    collect_isolated_manifest_features, collect_manifest_feature_flags,
+    discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
+    discover_package_dirs, discover_unified_check_features, drain_optional_pipe, format_timeout,
+    has_library_crates, has_manifest_feature, join_or_empty, parse_manifest_table,
+    parse_package_name, plan_lint_invocations, plan_test_invocations, resolve_rti_mutants_bin,
+    rti_env_vars, rti_env_vars_with, run_check, run_check_with, run_deny, run_deny_with,
+    run_doc_build, run_docs, run_fmt_check, run_fmt_check_with, run_isolated_check,
+    run_isolated_check_with, run_lint, run_lint_with, run_rti, run_rti_with, run_status,
+    run_status_with_timeout, run_test, run_test_with, table_has_verus_verify,
+    wait_child_with_timeout_inner,
 };
 use crate::coverage::DEFAULT_COVERAGE_TOOLCHAIN;
+use crate::domain::GateKind;
+
+struct PropFailingChild {
+    killed: bool,
+}
+
+impl ChildProcess for PropFailingChild {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Err(io::Error::other("prop try_wait error"))
+    }
+
+    fn kill_and_reap(&mut self) {
+        self.killed = true;
+    }
+}
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(6))]
@@ -77,18 +97,55 @@ proptest! {
             &["--extra".to_owned()],
             "rti",
             &custom_envs,
-            &mut |_r, prog, args, _e| {
-                rti_seen.push((prog.to_owned(), args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()));
+            &mut |_r, gate, prog, args, _e| {
+                rti_seen.push((gate, prog.to_owned(), args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()));
                 Ok(())
             },
         );
         prop_assert!(rti_res.is_ok());
-        prop_assert_eq!(rti_seen[0].1.iter().any(|a| a == "--all-functions"), all_funcs);
+        prop_assert_eq!(rti_seen[0].0, GateKind::Mutation);
+        prop_assert_eq!(rti_seen[0].2.iter().any(|a| a == "--all-functions"), all_funcs);
 
-        // run_status: Ok, non-zero exit, spawn failure
-        prop_assert!(run_status(&repo, "true", &[], &[("K", "V".to_owned())]).is_ok());
-        prop_assert!(run_status(&repo, "false", &["arg"], &[]).is_err());
-        prop_assert!(run_status(&repo, "/nonexistent/symbiote-missing-bin", &[], &[]).is_err());
+        // run_status: Ok, non-zero exit, spawn failure, timeout kill/reap, and NullStdinCommand paths
+        prop_assert!(run_status(&repo, GateKind::LocalHelper, "true", &[], &[("K", "V".to_owned())]).is_ok());
+        prop_assert!(run_status(&repo, GateKind::LocalHelper, "false", &["arg"], &[]).is_err());
+        prop_assert!(run_status(&repo, GateKind::LocalHelper, "/nonexistent/symbiote-missing-bin", &[], &[]).is_err());
+        prop_assert_eq!(format_timeout(Duration::from_secs(3)), "3s");
+        prop_assert_eq!(format_timeout(Duration::from_millis(25)), "25ms");
+        let empty_pipe = drain_optional_pipe::<io::Empty>(None);
+        prop_assert_eq!(join_or_empty(empty_pipe.join()), Vec::<u8>::new());
+        let some_empty_pipe = drain_optional_pipe(Some(io::empty()));
+        prop_assert_eq!(join_or_empty(some_empty_pipe.join()), Vec::<u8>::new());
+        prop_assert_eq!(join_or_empty(Ok(vec![1u8])), vec![1u8]);
+        prop_assert_eq!(join_or_empty(Err(Box::new("err"))), Vec::<u8>::new());
+        let mut failing_child = PropFailingChild { killed: false };
+        prop_assert!(
+            wait_child_with_timeout_inner(
+                &mut failing_child,
+                &pkg_slug,
+                Duration::from_secs(1),
+                Duration::from_millis(5),
+            )
+            .is_err()
+        );
+        prop_assert!(failing_child.killed);
+        let null_status = NullStdinCommand::new("true", GateKind::LocalHelper)
+            .current_dir(&repo)
+            .suppress_stdio()
+            .run_status("failed to spawn `true`");
+        prop_assert!(null_status.is_ok_and(|s| s.success()));
+        let null_out = NullStdinCommand::new("sh", GateKind::LocalHelper)
+            .current_dir(&repo)
+            .args(["-c", "if read -r line; then echo got; else echo eof; fi"])
+            .run_output("failed to spawn `sh`");
+        prop_assert!(null_out.as_ref().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "eof"));
+        let status_to = run_status_with_timeout(&repo, "sh", &["-c", "exec sleep 10"], &[], Duration::from_millis(30));
+        prop_assert!(status_to.as_ref().is_err_and(|m| m.contains("did not end within")));
+        let output_to = NullStdinCommand::new("sh", GateKind::LocalHelper)
+            .current_dir(&repo)
+            .args(["-c", "exec sleep 10"])
+            .run_output_with_timeout("failed to spawn `sh`", Duration::from_millis(30));
+        prop_assert!(output_to.as_ref().is_err_and(|m| m.contains("did not end within")));
 
         // Empty repo (no crates/, no apps/)
         prop_assert_eq!(discover_package_dirs(&repo), Ok(Vec::new()));
@@ -153,51 +210,51 @@ proptest! {
         prop_assert_eq!(t_full.len(), if has_libs { 4 } else { 3 });
 
         // Driver *_with functions: Ok + every step failure branch
-        prop_assert!(run_check_with(&repo, &mut |_, _, _, _| Ok(())).is_ok());
-        prop_assert!(run_isolated_check_with(&repo, &mut |_, _, _, _| Ok(())).is_ok());
-        prop_assert!(run_fmt_check_with(&repo, &mut |_, _, _, _| Ok(())).is_ok());
-        prop_assert!(run_lint_with(&repo, &mut |_, _, _, _| Ok(())).is_ok());
-        prop_assert!(run_test_with(&repo, &mut |_, _, _, _| Ok(())).is_ok());
-        prop_assert!(run_deny_with(&repo, |_, _, _, _| Ok(())).is_ok());
+        prop_assert!(run_check_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
+        prop_assert!(run_isolated_check_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
+        prop_assert!(run_fmt_check_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
+        prop_assert!(run_lint_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
+        prop_assert!(run_test_with(&repo, &mut |_, _, _, _, _| Ok(())).is_ok());
+        prop_assert!(run_deny_with(&repo, |_, _, _, _, _| Ok(())).is_ok());
 
         for stop in 0..=4 {
             let mut n = 0usize;
-            drop(run_check_with(&repo, &mut |_, _, _, _| {
+            drop(run_check_with(&repo, &mut |_, _, _, _, _| {
                 let cur = n;
                 n += 1;
                 if cur == stop { Err("fail".to_owned()) } else { Ok(()) }
             }));
             let mut n2 = 0usize;
-            drop(run_fmt_check_with(&repo, &mut |_, _, _, _| {
+            drop(run_fmt_check_with(&repo, &mut |_, _, _, _, _| {
                 let cur = n2;
                 n2 += 1;
                 if cur == stop { Err("fail".to_owned()) } else { Ok(()) }
             }));
             let mut n3 = 0usize;
-            drop(run_lint_with(&repo, &mut |_, _, _, _| {
+            drop(run_lint_with(&repo, &mut |_, _, _, _, _| {
                 let cur = n3;
                 n3 += 1;
                 if cur == stop { Err("fail".to_owned()) } else { Ok(()) }
             }));
             let mut n4 = 0usize;
-            drop(run_test_with(&repo, &mut |_, _, _, _| {
+            drop(run_test_with(&repo, &mut |_, _, _, _, _| {
                 let cur = n4;
                 n4 += 1;
                 if cur == stop { Err("fail".to_owned()) } else { Ok(()) }
             }));
             let mut n5 = 0usize;
-            drop(run_deny_with(&repo, |_, _, _, _| {
+            drop(run_deny_with(&repo, |_, _, _, _, _| {
                 let cur = n5;
                 n5 += 1;
                 if cur == stop { Err("fail".to_owned()) } else { Ok(()) }
             }));
         }
-        prop_assert!(run_isolated_check_with(&repo, &mut |_, _, _, _| Err("iso".to_owned())).is_err());
+        prop_assert!(run_isolated_check_with(&repo, &mut |_, _, _, _, _| Err("iso".to_owned())).is_err());
 
         // run_check_with on empty repo (unified_features.is_empty() branch!)
         let empty_repo = tmp.join("empty_repo");
         prop_assert!(fs::create_dir_all(&empty_repo).is_ok());
-        prop_assert!(run_check_with(&empty_repo, &mut |_, _, _, _| Ok(())).is_ok());
+        prop_assert!(run_check_with(&empty_repo, &mut |_, _, _, _, _| Ok(())).is_ok());
 
         // Discovery error branches: corrupt Cargo.toml in isolated/schemars/unified & unreadable dir
         let bad_repo = tmp.join("bad_repo");
@@ -209,10 +266,10 @@ proptest! {
         prop_assert!(discover_isolated_lib_feature_checks(&bad_repo).is_err());
         prop_assert!(discover_isolated_schemars_test_packages(&bad_repo).is_err());
         prop_assert!(discover_unified_check_features(&bad_repo).is_err());
-        prop_assert!(run_check_with(&bad_repo, &mut |_, _, _, _| Ok(())).is_err());
-        prop_assert!(run_isolated_check_with(&bad_repo, &mut |_, _, _, _| Ok(())).is_err());
-        prop_assert!(run_lint_with(&bad_repo, &mut |_, _, _, _| Ok(())).is_err());
-        prop_assert!(run_test_with(&bad_repo, &mut |_, _, _, _| Ok(())).is_err());
+        prop_assert!(run_check_with(&bad_repo, &mut |_, _, _, _, _| Ok(())).is_err());
+        prop_assert!(run_isolated_check_with(&bad_repo, &mut |_, _, _, _, _| Ok(())).is_err());
+        prop_assert!(run_lint_with(&bad_repo, &mut |_, _, _, _, _| Ok(())).is_err());
+        prop_assert!(run_test_with(&bad_repo, &mut |_, _, _, _, _| Ok(())).is_err());
         // Valid TOML with schemars feature but missing package name -> error in discover_isolated_schemars_test_packages
         prop_assert!(fs::write(bad_repo.join("crates/bad/Cargo.toml"), "[features]\nschemars = []\n").is_ok());
         prop_assert!(discover_isolated_schemars_test_packages(&bad_repo).is_err());
@@ -220,7 +277,7 @@ proptest! {
         prop_assert!(fs::write(bad_repo.join("crates/bad/Cargo.toml"), "[package]\nname = \"b\"\n").is_ok());
         prop_assert!(fs::create_dir_all(bad_repo.join("apps/bad2")).is_ok());
         prop_assert!(fs::write(bad_repo.join("apps/bad2/Cargo.toml"), "bad = [").is_ok());
-        prop_assert!(run_test_with(&bad_repo, &mut |_, _, _, _| Ok(())).is_err());
+        prop_assert!(run_test_with(&bad_repo, &mut |_, _, _, _, _| Ok(())).is_err());
         // Unreadable Cargo.toml -> read_manifest_file error + unreadable crates/ dir -> discover_package_dirs error
         #[cfg(unix)]
         {

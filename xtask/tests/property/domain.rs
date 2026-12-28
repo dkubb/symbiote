@@ -556,5 +556,27 @@ proptest! {
             }
         }
         prop_assert!(super::VerifyCheck::parse(&bad_stratum).is_err());
+
+        // GateTimeoutSecs & GateKind
+        prop_assert_eq!(super::GateTimeoutSecs::from_u16(0), None);
+        prop_assert_eq!(super::GateTimeoutSecs::from_u16(super::MAX_GATE_TIMEOUT_SECS + 1), None);
+        prop_assert!("0".parse::<super::GateTimeoutSecs>().is_err());
+        prop_assert!("14401".parse::<super::GateTimeoutSecs>().is_err());
+        for &kind in super::GateKind::members() {
+            prop_assert_eq!(super::GateKind::parse(kind.as_str()), Ok(kind));
+            let timeout = kind.timeout();
+            let raw = timeout.as_u16();
+            prop_assert!(raw >= super::MIN_GATE_TIMEOUT_SECS);
+            prop_assert!(raw <= super::MAX_GATE_TIMEOUT_SECS);
+            prop_assert_eq!(super::GateTimeoutSecs::from_u16(raw), Some(timeout));
+            prop_assert_eq!(timeout.as_inner().get(), raw);
+            prop_assert_eq!(timeout.into_inner().get(), raw);
+            prop_assert_eq!(super::GateTimeoutSecs::try_from(timeout.into_inner()), Ok(timeout));
+            prop_assert_eq!(format!("{timeout}"), raw.to_string());
+            prop_assert_eq!(raw.to_string().parse::<super::GateTimeoutSecs>(), Ok(timeout));
+            prop_assert_eq!(timeout.as_millis(), u64::from(raw) * 1_000);
+            prop_assert_eq!(timeout.as_duration(), std::time::Duration::from_secs(u64::from(raw)));
+        }
+        prop_assert!(super::GateKind::parse(&bad_stratum).is_err());
     }
 }

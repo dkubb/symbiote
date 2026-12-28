@@ -13,13 +13,13 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::domain::{
-    DstMutantsMode, GitBaseRef, MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS,
+    DstMutantsMode, GateKind, GitBaseRef, MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS,
     MutantTimeoutSecs, MutantsPathFilter,
 };
+use crate::runner::NullStdinCommand;
 
 /// Subdirectory under `<repo_root>/target/` isolating `dst-mutants` build
 /// artifacts, temporary diff files, and `mutants.out/` logs from the main
@@ -242,21 +242,17 @@ fn resolve_diff_base(
     }
 
     for &candidate in DEFAULT_DIFF_BASE_CANDIDATES {
-        let mut command = Command::new(git_program);
-        command
+        let mut command = NullStdinCommand::new(git_program, GateKind::LocalHelper)
             .current_dir(repo_root)
             .args(["rev-parse", "--verify", "--quiet", candidate])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .suppress_stdio();
         for (k, v) in extra_envs {
-            command.env(k, v);
+            command = command.env(k, v);
         }
-        let status = command.status().map_err(|err| {
-            format!(
-                "failed to spawn `{}` while resolving default diff base `{candidate}`: {err}",
-                git_program.to_string_lossy()
-            )
-        })?;
+        let status = command.run_status(&format!(
+            "failed to spawn `{}` while resolving default diff base `{candidate}`",
+            git_program.to_string_lossy()
+        ))?;
         if status.success() {
             return parse_base_ref(candidate);
         }
@@ -274,24 +270,17 @@ fn capture_git_diff(
     base_ref: &GitBaseRef,
     extra_envs: &[(OsString, OsString)],
 ) -> Result<Vec<u8>, String> {
-    let mut command = Command::new(git_program);
-    command.current_dir(repo_root).args([
-        "diff",
-        "--no-ext-diff",
-        "--no-color",
-        "--unified=3",
-        base_ref.as_str(),
-    ]);
+    let mut command = NullStdinCommand::new(git_program, GateKind::LocalHelper)
+        .current_dir(repo_root)
+        .args(["diff", "--no-ext-diff", "--no-color", "--unified=3", base_ref.as_str()]);
     for (k, v) in extra_envs {
-        command.env(k, v);
+        command = command.env(k, v);
     }
-    let output = command.output().map_err(|err| {
-        format!(
-            "failed to spawn `{}` for `git diff {}`: {err}",
-            git_program.to_string_lossy(),
-            base_ref.as_str()
-        )
-    })?;
+    let output = command.run_output(&format!(
+        "failed to spawn `{}` for `git diff {}`",
+        git_program.to_string_lossy(),
+        base_ref.as_str()
+    ))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -414,14 +403,14 @@ fn run_mutants_command_spec(
     spec: &CommandSpec,
     isolated_dir: &Path,
 ) -> Result<(), String> {
-    let mut command = Command::new(&spec.program);
-    command.current_dir(repo_root).args(&spec.args).stdin(Stdio::inherit());
+    let mut command = NullStdinCommand::new(&spec.program, GateKind::Mutation)
+        .current_dir(repo_root)
+        .args(&spec.args);
     for (k, v) in &spec.envs {
-        command.env(k, v);
+        command = command.env(k, v);
     }
-    let status = command
-        .status()
-        .map_err(|err| format!("failed to spawn `{}`: {err}", spec.program.to_string_lossy()))?;
+    let status =
+        command.run_status(&format!("failed to spawn `{}`", spec.program.to_string_lossy()))?;
     if status.success() {
         return Ok(());
     }
@@ -440,9 +429,17 @@ fn run_mutants_command_spec(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests spawn local /bin/sh helper scripts to write executable fixtures"
+)]
 #[path = "../tests/unit/dst_mutants.rs"]
 mod tests;
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "property tests initialize disposable local git repositories"
+)]
 #[path = "../tests/property/dst_mutants.rs"]
 mod proptests;

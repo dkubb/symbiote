@@ -1873,8 +1873,9 @@ ctx = { package = "symbiote-context", path = "crates/symbiote-context" }
 fn run_deny_audits_workspace_and_xtask_manifests() -> Result<(), String> {
     let root = Path::new("/tmp/symbiote-deny-test");
     let mut seen: Vec<(String, Vec<String>)> = Vec::new();
-    super::run_deny_with(root, |dir, prog, args, envs| {
+    super::run_deny_with(root, |dir, gate, prog, args, envs| {
         assert_eq!(dir, root);
+        assert_eq!(gate, super::domain::GateKind::Deny);
         assert_eq!(envs, []);
         seen.push((prog.to_owned(), args.iter().map(|s| (*s).to_owned()).collect()));
         Ok(())
@@ -1898,7 +1899,7 @@ fn run_deny_audits_workspace_and_xtask_manifests() -> Result<(), String> {
     );
 
     let mut fail_root_calls = 0usize;
-    let root_err = super::run_deny_with(root, |_dir, _prog, _args, _envs| {
+    let root_err = super::run_deny_with(root, |_dir, _gate, _prog, _args, _envs| {
         fail_root_calls += 1;
         Err("root deny failed".to_owned())
     });
@@ -1906,7 +1907,7 @@ fn run_deny_audits_workspace_and_xtask_manifests() -> Result<(), String> {
     assert_eq!(fail_root_calls, 1);
 
     let mut fail_xtask_calls = 0usize;
-    let xtask_err = super::run_deny_with(root, |_dir, _prog, _args, _envs| {
+    let xtask_err = super::run_deny_with(root, |_dir, _gate, _prog, _args, _envs| {
         fail_xtask_calls += 1;
         if fail_xtask_calls == 2 { Err("xtask deny failed".to_owned()) } else { Ok(()) }
     });

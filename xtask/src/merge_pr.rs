@@ -7,14 +7,14 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
 
 use serde::Deserialize;
 
 use crate::domain::{
-    FullGitSha, GitBranchName, GitRemoteName, PrMergeStateStatus, PrMergeableState,
+    FullGitSha, GateKind, GitBranchName, GitRemoteName, PrMergeStateStatus, PrMergeableState,
     PrReviewDecision, PrState, PullRequestNumber,
 };
+use crate::runner::NullStdinCommand;
 
 const DEFAULT_REMOTE: &str = "origin";
 
@@ -52,15 +52,23 @@ pub(crate) trait CommandRunner {
     fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String>;
 }
 
-pub(crate) struct SystemCommandRunner;
+pub(crate) struct SystemCommandRunner {
+    gate: GateKind,
+}
+
+impl SystemCommandRunner {
+    #[must_use]
+    pub(crate) const fn new(gate: GateKind) -> Self {
+        Self { gate }
+    }
+}
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String> {
-        let output = Command::new(program)
+        let output = NullStdinCommand::new(program, self.gate)
             .args(args)
             .current_dir(cwd)
-            .output()
-            .map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
+            .run_output(&format!("failed to spawn `{program}`"))?;
         Ok(CommandOutput {
             status_code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -193,7 +201,7 @@ struct RawCommitStatus {
 
 /// Entrypoint for `cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]`.
 pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
-    let mut runner = SystemCommandRunner;
+    let mut runner = SystemCommandRunner::new(GateKind::NetworkHelper);
     run_and_print(repo_root, extra_args, &mut runner)
 }
 

@@ -704,4 +704,29 @@ exit 0
         assert!(temp_err.as_ref().is_err_and(|msg| msg.contains("failed to create isolated")));
         Ok(())
     }
+
+    #[test]
+    fn dst_mutants_subprocesses_receive_null_stdin() -> Result<(), String> {
+        let dir = TestTempDir::new("null-stdin")?;
+        let repo_dir = dir.path.join("repo");
+        fs::create_dir_all(&repo_dir).map_err(|err| err.to_string())?;
+        let check_stdin_git = dir.write_executable_script(
+            "bin/check-stdin-git",
+            "#!/bin/sh\nif read -r line; then exit 1; fi\nif [ \"$1\" = \"rev-parse\" ]; then exit 0; fi\nprintf 'diff --git a/a.rs b/a.rs\\n'\n",
+        )?;
+        let check_stdin_cargo = dir.write_executable_script(
+            "bin/check-stdin-cargo",
+            "#!/bin/sh\nif read -r line; then exit 1; fi\nexit 0\n",
+        )?;
+        let mut out = Vec::new();
+        run_with_programs(
+            &repo_dir,
+            &[],
+            check_stdin_git.as_os_str(),
+            check_stdin_cargo.as_os_str(),
+            &[],
+            &mut out,
+        )?;
+        Ok(())
+    }
 }

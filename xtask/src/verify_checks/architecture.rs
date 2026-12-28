@@ -3,15 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use serde::Deserialize;
 
 use crate::domain::{
-    CrateEdge, CrateTier, PackageName, PublicTraitKind, StaticCrateEdge, TierDependencyKind,
+    CrateEdge, CrateTier, GateKind, PackageName, PublicTraitKind, StaticCrateEdge,
+    TierDependencyKind,
 };
+use crate::runner::NullStdinCommand;
 
 use super::glossary::extract_backtick_tokens;
 use super::port_parity::{PUBLIC_TRAIT_MANIFEST, PublicTraitManifestEntry};
@@ -152,16 +153,13 @@ fn load_workspace_normal_edges_from_cargo_metadata(
     cargo_bin: &str,
 ) -> Result<DependencyGraph, String> {
     let root_manifest = repo_root.join("Cargo.toml");
-    let output = Command::new(cargo_bin)
+    let output = NullStdinCommand::new(cargo_bin, GateKind::LocalHelper)
         .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
         .arg(&root_manifest)
-        .output()
-        .map_err(|err| {
-            format!(
-                "failed to execute `cargo metadata --no-deps --format-version 1` for `{}`: {err}",
-                root_manifest.display()
-            )
-        })?;
+        .run_output(&format!(
+            "failed to execute `cargo metadata --no-deps --format-version 1` for `{}`",
+            root_manifest.display()
+        ))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(

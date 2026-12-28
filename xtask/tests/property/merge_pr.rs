@@ -408,7 +408,7 @@ proptest! {
         prop_assert!(run(cwd, &[]).is_err());
         let mut empty_runner = ScriptedRunner::from_results(Vec::new());
         prop_assert!(run_and_print(cwd, &[], &mut empty_runner).is_err());
-        let mut sys = SystemCommandRunner;
+        let mut sys = SystemCommandRunner::new(crate::domain::GateKind::NetworkHelper);
         let git_ver = sys.run("git", &["--version"], cwd);
         prop_assert!(git_ver.is_ok_and(|o| o.success()));
         prop_assert!(sys.run("/nonexistent/binary-for-merge-pr", &[], cwd).is_err());

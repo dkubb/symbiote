@@ -523,6 +523,10 @@ pub(crate) fn run_all(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests initialize disposable local git repositories"
+)]
 #[path = "../../tests/unit/verify_checks/mod.rs"]
 mod tests;
 

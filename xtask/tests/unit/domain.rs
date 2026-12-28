@@ -763,3 +763,39 @@ fn verify_check_closed_sets_round_trip_and_classify_bijectively() -> Result<(), 
     assert!(super::VerifyCheck::parse("no-such-check").is_err());
     Ok(())
 }
+
+#[test]
+fn gate_timeout_secs_and_gate_kind_enforce_bounds_and_round_trip() -> Result<(), String> {
+    use std::time::Duration;
+
+    use super::{GateKind, GateTimeoutSecs, MAX_GATE_TIMEOUT_SECS, MIN_GATE_TIMEOUT_SECS};
+
+    assert_eq!(GateTimeoutSecs::from_u16(0), None);
+    assert_eq!(GateTimeoutSecs::from_u16(MAX_GATE_TIMEOUT_SECS + 1), None);
+    let min_t = GateTimeoutSecs::from_u16(MIN_GATE_TIMEOUT_SECS).ok_or("min gate timeout")?;
+    let max_t = GateTimeoutSecs::from_u16(MAX_GATE_TIMEOUT_SECS).ok_or("max gate timeout")?;
+    assert_eq!(min_t.as_u16(), MIN_GATE_TIMEOUT_SECS);
+    assert_eq!(min_t.as_millis(), 1_000);
+    assert_eq!(min_t.as_duration(), Duration::from_secs(1));
+    assert_eq!(min_t.as_inner().get(), MIN_GATE_TIMEOUT_SECS);
+    assert_eq!(min_t.into_inner().get(), MIN_GATE_TIMEOUT_SECS);
+    assert_eq!(GateTimeoutSecs::try_from(std::num::NonZeroU16::MIN), Ok(min_t));
+    assert_eq!(format!("{min_t}"), "1");
+    assert_eq!("60".parse::<GateTimeoutSecs>(), Ok(GateKind::Docs.timeout()));
+    assert!("0".parse::<GateTimeoutSecs>().is_err());
+    assert!("14401".parse::<GateTimeoutSecs>().is_err());
+    assert_eq!(max_t.as_u16(), MAX_GATE_TIMEOUT_SECS);
+    assert_eq!(max_t.as_millis(), u64::from(MAX_GATE_TIMEOUT_SECS) * 1_000);
+    assert_eq!(max_t.as_duration(), Duration::from_secs(u64::from(MAX_GATE_TIMEOUT_SECS)));
+
+    for &kind in GateKind::members() {
+        assert_eq!(GateKind::parse(kind.as_str()), Ok(kind));
+        let timeout = kind.timeout();
+        assert!(timeout.as_u16() >= MIN_GATE_TIMEOUT_SECS);
+        assert!(timeout.as_u16() <= MAX_GATE_TIMEOUT_SECS);
+        assert_eq!(timeout.as_millis(), u64::from(timeout.as_u16()) * 1_000);
+        assert_eq!(timeout.as_duration(), Duration::from_secs(u64::from(timeout.as_u16())));
+    }
+    assert!(GateKind::parse("no-such-gate").is_err());
+    Ok(())
+}

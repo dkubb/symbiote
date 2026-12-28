@@ -1448,6 +1448,23 @@ esac
         }
         Ok(())
     }
+
+    #[test]
+    fn coverage_subprocesses_receive_null_stdin_in_status_and_output_modes() -> Result<(), String> {
+        let dir = TestTempDir::new("null-stdin")?;
+        let script = dir.write_executable_script(
+            "bin/check-stdin",
+            "#!/bin/sh\nif read -r line; then printf 'got:%s\\n' \"$line\"; exit 1; else printf 'eof\\n'; fi\n",
+        )?;
+        let spec = super::super::CommandSpec {
+            program: script.as_os_str().to_os_string(),
+            args: Vec::new(),
+            envs: Vec::new(),
+        };
+        assert_eq!(run_command_spec(&dir.path, &spec), Ok(()));
+        assert_eq!(run_command_stdout(&dir.path, &spec)?, "eof\n");
+        Ok(())
+    }
 }
 
 #[test]

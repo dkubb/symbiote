@@ -684,7 +684,7 @@ fn run_with_runner_rejects_sha_drift_noop_and_non_ff() -> Result<(), String> {
 
 #[test]
 fn system_command_runner_executes_real_command_and_reports_spawn_errors() -> Result<(), String> {
-    let mut runner = SystemCommandRunner;
+    let mut runner = SystemCommandRunner::new(crate::domain::GateKind::NetworkHelper);
     let out = runner.run("git", &["--version"], Path::new("."))?;
     assert!(out.success());
     assert!(out.stdout.contains("git version"));

@@ -7,12 +7,12 @@ use std::fmt::Write as _;
 use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
 
-use crate::domain::{AuditRuleId, SourceColumnNumber, SourceLineNumber};
+use crate::domain::{AuditRuleId, GateKind, SourceColumnNumber, SourceLineNumber};
+use crate::runner::NullStdinCommand;
 
 static SHORT_DIAGNOSTIC_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(
@@ -149,19 +149,11 @@ fn run_with(
 
     let scan_targets = discover_scan_targets(repo_root)?;
 
-    let mut command = Command::new(&binary);
-    command.current_dir(repo_root).args([
-        "scan",
-        "--color=never",
-        "--report-style=short",
-        "--config",
-        "sgconfig.yml",
-    ]);
-    command.args(&scan_targets);
-
-    let output = command
-        .output()
-        .map_err(|err| format!("failed to execute `{}`: {err}", binary.display()))?;
+    let output = NullStdinCommand::new(&binary, GateKind::LocalHelper)
+        .current_dir(repo_root)
+        .args(["scan", "--color=never", "--report-style=short", "--config", "sgconfig.yml"])
+        .args(&scan_targets)
+        .run_output(&format!("failed to execute `{}`", binary.display()))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -378,6 +370,10 @@ fn evaluate_gate(summary: &AuditSummary, mode: AuditMode) -> Result<(), String> 
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests spawn local /bin/sh helper scripts to write executable fixtures"
+)]
 #[path = "../tests/unit/primitive_audit.rs"]
 mod tests;
 

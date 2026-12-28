@@ -5,11 +5,11 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use yaml_rust2::{Yaml, YamlLoader};
 
-use crate::domain::{GitOid, TaskId};
+use crate::domain::{GateKind, GitOid, TaskId};
+use crate::runner::NullStdinCommand;
 
 /// Repository-relative path to the optional archived completed-task manifest.
 pub(crate) const PLAN_ARCHIVE_REL_PATH: &str = "docs/plan-archive.yaml";
@@ -252,12 +252,11 @@ fn run_git_output(
     args: &[&str],
     label: &str,
 ) -> Result<std::process::Output, String> {
-    Command::new(git_bin)
+    NullStdinCommand::new(git_bin, GateKind::LocalHelper)
         .arg("-C")
         .arg(repo_root)
         .args(args)
-        .output()
-        .map_err(|err| format!("failed to run `{label}`: {err}"))
+        .run_output(&format!("failed to run `{label}`"))
 }
 
 fn is_git_shallow_repository(git_bin: &str, repo_root: &Path) -> Result<bool, String> {
@@ -334,5 +333,9 @@ pub(super) fn resolve_head_ancestor_oids_batch(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "property tests initialize disposable local git repositories"
+)]
 #[path = "../../tests/property/verify_checks/plan_provenance.rs"]
 mod proptests;

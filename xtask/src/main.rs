@@ -1,10 +1,6 @@
 //! Self-hosted repository automation for `symbiote`.
 
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "xtask is host-side developer automation that legitimately invokes cargo/git/verus/mado subprocesses"
-)]
 
 mod commit_msg;
 mod coverage;
