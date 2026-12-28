@@ -44,6 +44,8 @@ use symbiote_sim::{
     simulate_crash,
 };
 
+#[path = "app_dst/changed_setting.rs"]
+mod changed_setting;
 #[path = "app_dst/interrupt.rs"]
 mod interrupt;
 #[cfg(unix)]
