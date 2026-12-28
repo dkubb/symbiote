@@ -209,7 +209,7 @@ Process every DST failure in this exact four-step order, keeping triage and
     - Add a tracked `Fix` task to `plan.yaml` exclusively via `dag-chart` CLI
         commands (never hand-editing `plan.yaml` directly).
     - Commit external `plan.yaml` additions in a dedicated atomic commit
-        ([`recursive-ratchet.md`](recursive-ratchet.md) § 4); never piggyback
+        ([`recursive-ratchet.md`](recursive-ratchet.md) § 3). Never piggyback
         `plan.yaml` edits onto code commits and never commit an expected-fail
         repro test directly onto `main`.
     - Record the track name, failing seed, trial count, exact replay command,
@@ -217,42 +217,24 @@ Process every DST failure in this exact four-step order, keeping triage and
         scratch/worktree paths or ephemeral hunter commit SHAs into `plan.yaml`
         or commit messages.
 1. **Claim the task in its dedicated `dag-chart` worktree and fix it with
-    `symbiote-sdlc` bug-to-class rules:** follow `surface-hardening`
-    (`references/failure-to-rule.md`), [`../SKILL.md`](../SKILL.md) Process
-    § 3, and [`gates.md`](gates.md) § 6:
+    `symbiote-sdlc` bug-to-class rules:** follow `surface-hardening`,
+    [`../SKILL.md`](../SKILL.md) Process § 3, [`gates.md`](gates.md) § 6, and
+    [`recursive-ratchet.md`](recursive-ratchet.md) § 6:
     - Begin in the task worktree with the smallest failing reproduction (such
-        as a `#[should_panic]` expected-fail TDD Red contract test or minimal
-        failing regression test) before editing production code.
-    - Answer the **bug-fix shift-left gate and twins check** before patching
-        (`spec/PREFERENCES.md` Section 1:
-        `Types -> Proofs -> Lints -> Tests -> Prose`): *"Which leftmost
-        practical rung makes this bug unrepresentable (Types), proves its
-        invariant (Proofs), blocks it statically (Lints), or verifies the
-        remaining runtime behavior with regression tests (Tests), capturing
-        residual judgment in Prose only when mechanization is not yet
-        practical?"* and *"What twin stores, readers, or callers share the same
-        invariant?"*
-    - Land the strongest practical fix (preferring tighter types, proofs, or a
-        clean structural lint over ad-hoc runtime checks, updating
-        compiler-enforced callers and obvious same-module twins synchronously)
-        and remove `#[should_panic]` (converting the expected-fail repro into a
-        passing regression test) in the atomic fix commit.
-    - Keep Gherkin `.feature` specs (100% `@TAG` executable bindings),
-        `verin`/Verus proofs (zero escapes, zero auto-chosen triggers), and
-        Rust implementation in lockstep.
-    - Verify independent 100.00% 4-axis coverage
-        (`cargo xtask coverage --fixed` and
-        `cargo xtask coverage --property`) and diff-scoped RTI
-        (`cargo xtask rti`: 100.00% 4-axis per suite and 0 mutation survivors).
-    - Queue an async `T-SWEEP-*` sibling-sweep task in `plan.yaml` via
-        `dag-chart` using a disposable `ast-grep` probe backtested at
-        `<fix-commit>~1` (`<5 min` fast-disprove exit if zero siblings match).
-        If the bug class hits the `>= 2` cluster circuit breaker (`>= 2`
-        confirmed siblings, review-round recurrences in the same class, or
-        ad-hoc lint exclusions), spawn a `T-ARCH-*` or `T-RATCHET-*` escalation
-        task and backtest candidate earlier-detection techniques in a temporary
-        detached worktree at `<fix-commit>~1`
-        ([`recursive-ratchet.md`](recursive-ratchet.md) § 9).
+        as a `#[should_panic]` expected-fail TDD Red contract test) before
+        editing production code.
+    - Answer the **bug-fix shift-left gate and twins check**
+        (`spec/PREFERENCES.md` § 1:
+        `Types -> Proofs -> Lints -> Tests -> Prose`), land the strongest
+        practical fix alongside compiler-enforced callers and same-module
+        twins, and remove `#[should_panic]` in the atomic fix commit.
+    - Keep Gherkin `.feature` specs (100% `@TAG` bindings), `verin`/Verus
+        proofs (zero escapes, zero auto-chosen triggers), and Rust in lockstep,
+        verifying 100.00% 4-axis coverage (`cargo xtask coverage --fixed` and
+        `--property`) and diff-scoped `cargo xtask rti` (0 survivors).
+    - Queue an async `T-SWEEP-*` task via `dag-chart` (`<5 min` fast-disprove
+        `ast-grep` probe at `<fix-commit>~1`) and escalate `>= 2` clusters to
+        `T-ARCH-*` or `T-RATCHET-*` with `<fix-commit>~1` backtests.
 
 ## 5. Coverage Readings to Compare Each Round `[L2]`
 
@@ -269,12 +251,12 @@ Capture and compare two distinct coverage readings between hunt rounds:
     are no longer reaching new production code and DST-uncovered lines and
     branches should drive new tracks, generators, or fault profiles.
 1. **Independent 4-axis workspace and `xtask` coverage suites:** run
-    `cargo xtask coverage --fixed` (or `--suite fixed`, excluding
-    `proptests::`) and `cargo xtask coverage --property` (or
-    `--suite property`, running only `proptests::` with `PROPTEST_RNG_SEED=0`).
-    Both run in strict 100.00% 4-axis zero-miss mode by default (0 missed
-    regions, functions, lines, and branches across the workspace and standalone
-    `xtask`; no `--strict` flag exists).
+    `cargo xtask coverage --fixed` (excluding external `binary(=property)`
+    targets and transitional `proptests::`) and
+    `cargo xtask coverage --property` (running only external
+    `binary(=property)` targets and transitional `proptests::` with
+    `PROPTEST_RNG_SEED=0`). Both run in strict 100.00% 4-axis zero-miss mode
+    by default across the workspace and standalone `xtask`.
 
 **Coverage honesty rule:** 100.00% 4-axis unit and property coverage does
 **not** prove the absence of bugs. Multi-step interleavings, crash and

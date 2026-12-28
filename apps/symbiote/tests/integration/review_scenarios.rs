@@ -526,9 +526,26 @@ fn seeded_reference_pack_schema_parses_and_has_zero_false_tensions_against_local
     let schema_doc =
         fs::read_to_string(repo_root.join("skills/symbiote-sdlc/references/babl-f-pack-schema.md"));
     assert!(schema_doc.is_ok());
+    let skill_doc = fs::read_to_string(repo_root.join("skills/symbiote-sdlc/SKILL.md"));
+    assert!(skill_doc.is_ok());
     let prefs_doc = fs::read_to_string(repo_root.join("spec/PREFERENCES.md"));
     assert!(prefs_doc.is_ok());
-    if let (Ok(schema_md), Ok(prefs_md)) = (schema_doc, prefs_doc) {
+    if let (Ok(schema_md), Ok(skill_md), Ok(prefs_md)) = (schema_doc, skill_doc, prefs_doc) {
+        let skill_frontmatter = skill_md
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .map(|(frontmatter, _)| frontmatter);
+        assert!(skill_frontmatter.is_some());
+        let skill_docs = skill_frontmatter.map(yaml_rust2::YamlLoader::load_from_str).transpose();
+        assert!(skill_docs.is_ok(), "{skill_docs:?}");
+        let skill_version = match skill_docs {
+            Ok(Some(docs)) => docs
+                .into_iter()
+                .next()
+                .and_then(|doc| doc["metadata"]["version"].as_str().map(str::to_owned)),
+            _ => None,
+        };
+        assert!(skill_version.is_some());
         let yaml_block = schema_md
             .split_once("```yaml\n")
             .and_then(|(_, rest)| rest.split_once("\n```"))
@@ -541,7 +558,7 @@ fn seeded_reference_pack_schema_parses_and_has_zero_false_tensions_against_local
             assert!(prefs.is_ok(), "{prefs:?}");
             if let Ok(manifest) = parsed {
                 assert_eq!(manifest.pack_id.as_str(), "symbiote-sdlc");
-                assert_eq!(manifest.pack_version.as_str(), "2026-12-v4");
+                assert_eq!(Some(manifest.pack_version.as_str()), skill_version.as_deref());
                 for &stratum in
                     &[WorkStratum::L4, WorkStratum::L3, WorkStratum::L2, WorkStratum::L1]
                 {

@@ -1,7 +1,7 @@
 # Repository Baseline (`vs-next` Reference)
 
-Use `/Users/dkubb/workspace/dkubb/vs-next/` (`verin`) as the canonical
-structural, tooling, and verification reference for `symbiote-2026-dec`.
+Use `vs-next` (`verin`) as the canonical structural, tooling, and verification
+reference for `symbiote-2026-dec`.
 
 ## 1. Command router and no-Python rule `[L3]`
 
@@ -29,8 +29,7 @@ Match `vs-next` from the first workspace commit and ratchet upward:
 - **Workspace Clippy lints**: `all = "deny"`, `pedantic = "deny"`,
   `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`,
   `todo = "deny"`, `unimplemented = "deny"`, `unreachable = "deny"`, plus
-  ratcheted `restriction` lints, `cargo xtask verify` checks, and `ast-grep`
-  rules.
+  ratcheted `restriction` lints and native `cargo xtask verify` checks.
 - **Domain refinement types**: prefer `verin` (from `vs-next`) for
   parse-don't-validate refinement types, closed sets, and cross-field domain
   models.
