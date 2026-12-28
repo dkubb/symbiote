@@ -502,14 +502,13 @@ fn build_proptest_task_graph(
 
     let n = statuses.len();
     let mut tasks = Vec::with_capacity(n);
-    let mut bit_idx = 0usize;
+    let mut edges = edge_mask.iter().copied();
     for i in 0..n {
         let mut deps = Vec::new();
         for j in 0..i {
-            if bit_idx < edge_mask.len() && edge_mask[bit_idx] {
+            if edges.next() == Some(true) {
                 deps.extend(TaskId::from_str(&format!("T-{j:02}")));
             }
-            bit_idx += 1;
         }
         let pair = TaskId::from_str(&format!("T-{i:02}"))
             .ok()
