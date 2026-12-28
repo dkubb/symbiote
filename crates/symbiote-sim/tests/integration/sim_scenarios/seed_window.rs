@@ -34,6 +34,7 @@ use crate::review_loop::run_review_loop_chaos;
 use crate::review_pack::run_review_pack_chaos;
 use crate::run_signals::run_run_signals_chaos;
 use crate::shared_log::run_shared_log_chaos;
+use crate::sweep_output::run_sweep_output_chaos;
 use crate::unconfirmed_stop::run_unconfirmed_stop_chaos;
 use crate::watch_loop::run_watch_loop_chaos;
 
@@ -173,6 +174,7 @@ seed_tracks! {
     };
     unconfirmed_stop => |seed, _| check(run_unconfirmed_stop_chaos(seed));
     shared_log => |seed, _| check(run_shared_log_chaos(seed));
+    sweep_output => |seed, _| check(run_sweep_output_chaos(seed));
     backtest_loop => |seed, _| check(run_backtest_loop_chaos(seed));
     review_diff => |seed, _| check(run_review_diff_chaos(seed));
     review_pack => |seed, _| check(run_review_pack_chaos(seed));

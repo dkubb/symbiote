@@ -539,3 +539,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When each manifest is written with block and flow lists, quotes, comments and fields in any order, and is read
       Then each field is read as it was written, in order
       And a manifest with one missing, wrong, repeated or extra thing, or with a path out of the pack, is refused for that thing
+
+  Rule: A printed failure of a DST sweep is not lost
+
+    @SIM-53 @DST
+    Scenario: The output of a failed sweep has failures of many tracks between other lines
+      Given tracks of which some seeds or the whole window fail, with texts that look like parts of the line itself
+      When sym watch reads the output that the tracks, cargo nextest and cargo xtask dst make together
+      Then each printed failure has a signal with its seed and the command to run it again, or is counted as left out with its track
+      And a line that is cut or has a wrong field is not read as a failure
+      And the seed position moves only when each track finished the window of this sweep

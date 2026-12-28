@@ -82,6 +82,9 @@ mod runner_contract;
 mod seed_window;
 #[path = "sim_scenarios/shared_log.rs"]
 mod shared_log;
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+#[path = "sim_scenarios/sweep_output.rs"]
+mod sweep_output;
 #[cfg(feature = "file-store")]
 #[path = "sim_scenarios/tier0_reference_models.rs"]
 mod tier0_reference_models;
