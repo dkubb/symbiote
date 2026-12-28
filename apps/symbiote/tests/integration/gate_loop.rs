@@ -895,3 +895,65 @@ fn the_user_sees_why_a_gate_refused_the_last_try() {
     let seen = shown.is_ok_and(|text| text.contains(reason));
     assert!(seen, "the user does not see why the gate refused the last try");
 }
+
+fn resume_with_restored_contexts() -> Result<Vec<String>, Box<dyn Error>> {
+    let root = OwnedTempDir::new("restore")?;
+    let plan = root.path().join("plan.yaml");
+    fs::write(&plan, CHAIN_PLAN)?;
+    let plan = plan.to_str().ok_or("utf8")?;
+    let backup = root.path().join("backup");
+    let current = root.path().join("current");
+    for (dir, result) in [(&backup, "old build"), (&current, "new build")] {
+        let opts = parse_run_plan(&[
+            "run-plan",
+            plan,
+            "--state-dir",
+            dir.to_str().ok_or("utf8")?,
+            "--max-ticks",
+            "4",
+        ])?;
+        let mut prompts = Vec::new();
+        let spawner = ScriptedGateAndProvider {
+            work_outcomes: VecDeque::from([(1, result.to_owned())]),
+            gate_results: VecDeque::new(),
+            work_prompts: &mut prompts,
+            gate_invocations: &mut Vec::new(),
+        };
+        let run = execute_plan_with_spawner(&opts, spawner, |_| {}, |_| {});
+        assert!(matches!(run, Err(AppError::TickBudgetExceeded { .. })), "setup: {run:?}");
+        assert_eq!(prompts.len(), 1);
+        assert!(fs::read_to_string(dir.join("contexts.jsonl"))?.contains(result));
+    }
+
+    fs::copy(backup.join("contexts.jsonl"), current.join("contexts.jsonl"))?;
+    let opts = parse_run_plan(&[
+        "run-plan",
+        plan,
+        "--state-dir",
+        current.to_str().ok_or("utf8")?,
+        "--resume",
+    ])?;
+    let mut prompts = Vec::new();
+    let spawner = ScriptedGateAndProvider {
+        work_outcomes: VecDeque::from([(1, "integrated".to_owned())]),
+        gate_results: VecDeque::new(),
+        work_prompts: &mut prompts,
+        gate_invocations: &mut Vec::new(),
+    };
+    let _resume = execute_plan_with_spawner(&opts, spawner, |_| {}, |_| {});
+    Ok(prompts)
+}
+
+/// Known flaw: `T-BUG-RESUME-USES-RESULT-OF-OTHER-RUN`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the dependent task received another run's result")]
+fn resume_rejects_contexts_restored_from_another_run() {
+    let prompts = resume_with_restored_contexts();
+    assert!(prompts.is_ok(), "setup: {prompts:?}");
+    assert!(
+        prompts.is_ok_and(|items| !items
+            .iter()
+            .any(|prompt| prompt.contains("plan task `T-B`") && prompt.contains("old build"))),
+        "the dependent task received another run's result"
+    );
+}
