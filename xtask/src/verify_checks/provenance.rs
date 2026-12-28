@@ -92,7 +92,7 @@ static REVISIT_TASK_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Enforce structured constraint provenance across `spec/PREFERENCES.md`,
-/// `cargo xtask verify` checks, and `xtask` allowlists (`recursive-ratchet.md` §6–7):
+/// `cargo xtask verify` checks, and `xtask` allowlists (`recursive-ratchet.md` §5–6):
 /// 1. Every ratified rule entry in `spec/PREFERENCES.md` must declare non-empty
 ///    `origin_task`, `enforcement_owner` (with explicit `active` or
 ///    `planned (<TASK-ID>)` status), and `Revisit when:` metadata.
