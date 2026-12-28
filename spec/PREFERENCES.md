@@ -156,15 +156,21 @@ stratum rubric plus compact hard constraints:
     boundary, or graduate a recurring preference, first apply
     `surface-hardening`, then move guarantees as far left as practical along
     one unified five-rung shift-left ladder
-    (`Types -> Proofs -> Lints -> Tests -> Prose`, composing portable `sdlc`
+    (`Types -> Proofs -> Lints -> Tests -> Prose`, adopted from portable `sdlc`
     `2026-12-v6`):
     1. **Types:** Make impossible states unrepresentable via tighter
        `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`, sealed
-       visibility, and typestates.
+       visibility, and typestates. Prefer fixing a bug by tightening the type,
+       closed enum, or typestate so the buggy state fails to compile rather
+       than layering a runtime guard onto a loose representation. When a
+       tighter representation causes an existing bug to fail compilation, land
+       the representation change and the fix together in one atomic commit.
     1. **Proofs:** Encode universal semantic invariants over values,
        arithmetic, and state transitions in Verus `requires`, `ensures`,
        `#[verifier::type_invariant]`, and lemmas (plus sparing Lean at
-       cross-cutting edges).
+       cross-cutting edges). Prefer encoding buggy state invariants in Verus so
+       invalid transitions fail verification rather than relying only on
+       runtime guards.
     1. **Lints:** Block clean structural, architectural, and API-misuse
        patterns statically across all current and future code using Clippy
        (`disallowed-methods`, workspace lints) and native `syn`
@@ -184,7 +190,8 @@ stratum rubric plus compact hard constraints:
        direction while marking rules that have not yet graduated leftward.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER` (refining
-      `T-SDLC-BUG-SHIFT-LEFT-LADDER`).
+      `T-SDLC-BUG-SHIFT-LEFT-LADDER` and folding
+      `T-BUG-BUDGET-STATUS-AND-FLOOD`).
     - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
       pre-context and post-context review) (`active`).
     - `Revisit when:` domain types, Verus proofs, and deterministic lints
@@ -464,21 +471,6 @@ stratum rubric plus compact hard constraints:
       `skills/symbiote-sdlc/references/gates.md`) (`active`).
     - `Revisit when:` `dag-chart` integration tooling enforces minimal-DAG
       merge ancestry and ancestor-gated CI across all branches natively.
-- **Preferred bug-fix shape (tighter type over runtime check):** Follow the
-    Section 1 five-rung shift-left ladder
-    (`Types -> Proofs -> Lints -> Tests -> Prose`): prefer fixing a bug by
-    tightening the type, closed enum, typestate, or Verus invariant so the
-    buggy state fails to compile rather than layering a runtime guard onto a
-    loose representation. When a tighter representation causes an existing bug
-    to fail compilation, land the representation change and the fix together in
-    one atomic commit.
-    - `stratum`: `L2 Contracts and Data Models`.
-    - `origin_task`: `T-BUG-BUDGET-STATUS-AND-FLOOD` (ratified in `ba457165`,
-      `b5c86507`).
-    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
-      pre-context and post-context review) (`active`).
-    - `Revisit when:` core domain transitions are exhaustively encoded in types
-      and remaining defects are strictly external I/O failures.
 - **DST-to-invariant graduation loop:** Use the DST as an invariant discovery
     engine, not only as a gate. When a DST oracle holds across thousands of
     seeds and captures a durable system law, promote that invariant upward into
