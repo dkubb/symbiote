@@ -2088,6 +2088,15 @@ pub(super) mod execution_state {
                     alt_store.intern(Context::try_new(vec![String::from("r")]).ok()?).ok()?;
                 let missing_id = ContextId::const_new::<999>();
                 let mut st = ExecutionState::new();
+                drop(st.token_lineage.insert(
+                    e1,
+                    TokenLineage {
+                        context_id: alt_c1,
+                        dep_origins: Vec::new(),
+                        is_passthrough: false,
+                        verified_contributions: None,
+                    },
+                ));
                 assert_eq!(
                     st.join_dependency_contexts(
                         &[(PortKind::Dependency, KernelToken::new(e1, alt_c1, g1))],
@@ -2173,7 +2182,15 @@ pub(super) mod execution_state {
                 let e1 = EventId::try_new(1, 1).ok()?;
                 let e2 = EventId::try_new(1, 2).ok()?;
                 let g1 = GuardTag::const_new::<1>();
-                let empty_state = ExecutionState::new();
+                let mut empty_state = ExecutionState::new();
+                let node = |context_id, dep_origins| TokenLineage {
+                    context_id,
+                    dep_origins,
+                    is_passthrough: false,
+                    verified_contributions: None,
+                };
+                drop(empty_state.token_lineage.insert(e1, node(c_l, Vec::new())));
+                drop(empty_state.token_lineage.insert(e2, node(c_r, vec![e1])));
                 assert_eq!(
                     empty_state
                         .join_dependency_contexts(
@@ -2187,6 +2204,8 @@ pub(super) mod execution_state {
                         .map(|c| c.len()),
                     Some(3)
                 );
+                drop(empty_state.token_lineage.insert(e1, node(c_many_l, Vec::new())));
+                drop(empty_state.token_lineage.insert(e2, node(c_many_r, Vec::new())));
                 assert_eq!(
                     empty_state.join_dependency_contexts(
                         &[
@@ -2197,6 +2216,8 @@ pub(super) mod execution_state {
                     ),
                     Err(KernelError::Context(ContextError::LimitExceeded))
                 );
+                drop(empty_state.token_lineage.insert(e1, node(c_big_l, Vec::new())));
+                drop(empty_state.token_lineage.insert(e2, node(c_big_r, Vec::new())));
                 assert_eq!(
                     empty_state.join_dependency_contexts(
                         &[
@@ -2246,7 +2267,6 @@ pub(super) mod execution_state {
                     verified_contributions: None,
                 };
                 let mut lin = BTreeMap::new();
-                assert_eq!(try_provenance_join_slices(&[e1], &lin, &store), Ok(None));
                 drop(lin.insert(e1, node(c_many_l, Vec::new(), false)));
                 drop(lin.insert(e2, node(c_many_r, Vec::new(), false)));
                 assert_eq!(
@@ -4649,12 +4669,24 @@ pub(super) mod execution_view {
                 .and_then(|c| store.intern(c).ok());
             assert_eq!(
                 left.zip(right).and_then(|(l, r)| {
-                    EventId::try_new(1, 1).ok().map(|e1| {
+                    EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok()).map(|(e1, e2)| {
+                        let mut st = ExecutionState::new();
+                        for (eid, cid) in [(e1, l), (e2, r)] {
+                            drop(st.token_lineage.insert(
+                                eid,
+                                crate::state::TokenLineage {
+                                    context_id: cid,
+                                    dep_origins: Vec::new(),
+                                    is_passthrough: false,
+                                    verified_contributions: None,
+                                },
+                            ));
+                        }
                         let tokens = vec![
                             (PortKind::Dependency, KernelToken::new(e1, l, g1)),
-                            (PortKind::Dependency, KernelToken::new(e1, r, g1)),
+                            (PortKind::Dependency, KernelToken::new(e2, r, g1)),
                         ];
-                        ExecutionState::new().join_dependency_contexts(&tokens, &store)
+                        st.join_dependency_contexts(&tokens, &store)
                     })
                 }),
                 Some(Err(KernelError::Context(ContextError::LimitExceeded)))

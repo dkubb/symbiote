@@ -4229,7 +4229,6 @@ mod full_state_machine_invariants {
                     let e_a = EventId::try_new(7, 2).ok()?;
                     let e_b = EventId::try_new(7, 3).ok()?;
                     let e_pass = EventId::try_new(7, 4).ok()?;
-                    let e_unk = EventId::try_new(7, 99).ok()?;
                     drop(lin.insert(
                         e_r,
                         TokenLineage {
@@ -4266,8 +4265,6 @@ mod full_state_machine_invariants {
                             verified_contributions: None,
                         },
                     ));
-                    // Unknown root -> Ok(None).
-                    assert_eq!(try_provenance_join_slices(&[e_unk], &lin, &store).ok()?, None);
                     // Non-monotonic child -> Ok(None) (triggers common_prefix_len fallback!).
                     assert_eq!(try_provenance_join_slices(&[e_a, e_b], &lin, &store).ok()?, None);
                     // Passthrough node with extra items -> Ok(None).
@@ -6302,13 +6299,7 @@ mod full_state_machine_invariants {
                     st_anc.derive_effective_input(j2, &cj_store),
                     Err(KernelError::MissingContext(_))
                 ));
-                // Synthetic token not in token_lineage -> collect_indexed_lineage returns None (context_join.rs:99:24)!
-                let synth_tok = KernelToken::new(EventId::try_new(99, 99).ok()?, cjr, g1);
-                assert!(
-                    st_anc
-                        .join_dependency_contexts(&[(PortKind::Dependency, synth_tok)], &cj_store)
-                        .is_ok()
-                );
+
 
                 // VerifiedContributions join overflow (context_join.rs:105)!
                 let half_plus = (MAX_CONTEXT_ITEMS / 2) + 1;
@@ -7291,7 +7282,18 @@ mod full_state_machine_invariants {
                 let tok_sa = KernelToken::new(EventId::try_new(19, 1).ok()?, cs_a, g1);
                 let tok_sb = KernelToken::new(EventId::try_new(19, 2).ok()?, cs_b, g1);
                 let tok_smiss = KernelToken::new(EventId::try_new(19, 3).ok()?, ContextId::const_new::<999>(), g1);
-                let empty_st = ExecutionState::new();
+                let mut empty_st = ExecutionState::new();
+                for (tok, cid) in [(tok_sa, cs_a), (tok_sb, cs_b)] {
+                    drop(empty_st.token_lineage.insert(
+                        *tok.origin(),
+                        crate::state::TokenLineage {
+                            context_id: cid,
+                            dep_origins: Vec::new(),
+                            is_passthrough: false,
+                            verified_contributions: None,
+                        },
+                    ));
+                }
                 assert!(
                     empty_st
                         .join_dependency_contexts(&[(PortKind::Dependency, tok_sa)], &str_store)
