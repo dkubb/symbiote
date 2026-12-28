@@ -53,14 +53,17 @@ mod pattern {
             );
             let id = PatternId::try_new(raw_id);
             let ver = PatternVersion::try_from_u16(raw_ver);
-            if let (Ok(tr), Ok(id), Some(ver)) = (tr, id, ver)
-                && let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![tr])
-                && let Ok(wf) = WorkflowNet::try_new(net, p1, p2, vec![])
-            {
-                let pattern = Pattern::new(id.clone(), ver, wf.clone());
-                prop_assert_eq!(pattern.clone().into_workflow(), wf.clone());
-                prop_assert_eq!(pattern.into_parts(), (id, ver, wf));
-            }
+            let built = tr.ok().zip(id.ok()).zip(ver).and_then(|((tr, id), ver)| {
+                let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+                let wf = WorkflowNet::try_new(net, p1, p2, vec![]).ok()?;
+                Some((id, ver, wf))
+            });
+            let Some((id, ver, wf)) = built else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid pattern fixture"));
+            };
+            let pattern = Pattern::new(id.clone(), ver, wf.clone());
+            prop_assert_eq!(pattern.clone().into_workflow(), wf.clone());
+            prop_assert_eq!(pattern.into_parts(), (id, ver, wf));
         }
     }
 
@@ -101,17 +104,19 @@ mod pattern {
             );
             let id = PatternId::try_new(raw_id);
             let ver = PatternVersion::try_from_u16(raw_ver);
-            if let (Ok(tr), Ok(id), Some(ver)) = (tr, id, ver)
-                && let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![tr])
-                && let Ok(wf) = WorkflowNet::try_new(net, p1, p2, vec![])
-            {
-                let pattern = Pattern::new(id, ver, wf);
-                let encoded = pattern.to_json();
-                prop_assert!(encoded.is_ok());
-                if let Ok(pj) = encoded {
-                    let decoded = Pattern::<String>::from_json(&pj);
-                    prop_assert_eq!(decoded.ok(), Some(pattern));
-                }
+            let built = tr.ok().zip(id.ok()).zip(ver).and_then(|((tr, id), ver)| {
+                let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+                let wf = WorkflowNet::try_new(net, p1, p2, vec![]).ok()?;
+                Some(Pattern::new(id, ver, wf))
+            });
+            let Some(pattern) = built else {
+                return Err(proptest::test_runner::TestCaseError::fail("valid pattern fixture"));
+            };
+            let encoded = pattern.to_json();
+            prop_assert!(encoded.is_ok());
+            if let Ok(pj) = encoded {
+                let decoded = Pattern::<String>::from_json(&pj);
+                prop_assert_eq!(decoded.ok(), Some(pattern));
             }
         }
 

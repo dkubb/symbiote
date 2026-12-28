@@ -194,9 +194,9 @@ mod pattern {
             // Astra's 96-composite x 100-atomic witness must stay under 1 MiB and round-trip.
             let child_wf = crate::sequence(vec![1001u16; 100]).ok()?;
             let n = 96u16;
-            let ps: Vec<PlaceId> = (1..=n + 1).filter_map(PlaceId::try_from_u16).collect();
+            let ps: Vec<PlaceId> = (1..=n + 1).map(PlaceId::try_from_u16).collect::<Option<_>>()?;
             let steps: Vec<Transition<u16>> = (1..=n)
-                .filter_map(|i| {
+                .map(|i| {
                     Transition::try_composite(
                         TransitionId::try_from_u16(i)?,
                         vec![InputPort::dependency(ps[usize::from(i - 1)], None)],
@@ -205,7 +205,7 @@ mod pattern {
                     )
                     .ok()
                 })
-                .collect();
+                .collect::<Option<_>>()?;
             let wf = WorkflowNet::try_new(
                 PetriNet::try_new(ps.clone(), steps).ok()?,
                 ps[0],
