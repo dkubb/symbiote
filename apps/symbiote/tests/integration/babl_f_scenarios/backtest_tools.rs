@@ -217,7 +217,9 @@ impl Workshop {
                 Self::end(0, "")
             }
             ["worktree", "prune"] | ["add", ..] => Self::end(0, ""),
-            ["status", ..] => Self::end(0, if self.has_changes { " M src/lib.rs\n" } else { "" }),
+            ["status", "--porcelain", "-z", "--untracked-files=all"] => {
+                Self::end(0, if self.has_changes { " M src/lib.rs\0" } else { "" })
+            }
             ["commit", ..] => {
                 let had_changes = core::mem::take(&mut self.has_changes);
                 Self::end(u8::from(!had_changes), "")

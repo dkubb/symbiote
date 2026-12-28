@@ -667,6 +667,7 @@ struct RealGitInspectingRunner {
     dag_chart_calls: Vec<Vec<String>>,
     fail_detector_io: bool,
     apply_autofix_edit: bool,
+    apply_special_path_edits: bool,
     autofix_exit_code: u8,
     create_branch_during_autofix: Option<(PathBuf, String, String)>,
 }
@@ -681,8 +682,31 @@ impl RealGitInspectingRunner {
             dag_chart_calls: Vec::new(),
             fail_detector_io: false,
             apply_autofix_edit: false,
+            apply_special_path_edits: false,
             autofix_exit_code: 0,
             create_branch_during_autofix: None,
+        }
+    }
+    fn apply_autofix_worktree_edits(&self, spec: &CommandSpec) {
+        let Some(wd) = &spec.working_dir else {
+            return;
+        };
+        let root = Path::new(wd.as_str());
+        if self.apply_autofix_edit {
+            drop(fs::write(
+                root.join("src/lib.rs"),
+                "// autofixed\npub fn good() -> Option<i32> { Some(1) }\n",
+            ));
+        }
+        if self.apply_special_path_edits {
+            drop(fs::write(root.join(" b/f"), "edited leading space\n"));
+            drop(fs::write(root.join("trail "), "edited trailing space\n"));
+            drop(fs::write(root.join(" "), "edited space only\n"));
+            drop(fs::write(root.join("has\"quote.rs"), "// edited quote\n"));
+            drop(fs::write(root.join("caf\u{00e9}.rs"), "// edited utf8\n"));
+            drop(run_real_git(root, &["mv", "old_name.rs", " b/renamed.rs"]));
+            drop(fs::create_dir_all(root.join("new dir")));
+            drop(fs::write(root.join("new dir/untracked.rs"), "// new untracked\n"));
         }
     }
 }
@@ -749,12 +773,7 @@ impl ProcessRunner for RealGitInspectingRunner {
                     "autofix failed\n",
                 )));
             }
-            if self.apply_autofix_edit
-                && let Some(wd) = &spec.working_dir
-            {
-                let lib_rs = Path::new(wd.as_str()).join("src/lib.rs");
-                drop(fs::write(lib_rs, "// autofixed\npub fn good() -> Option<i32> { Some(1) }\n"));
-            }
+            self.apply_autofix_worktree_edits(spec);
             return Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "autofix ok\n", "")));
         }
 
@@ -1556,6 +1575,84 @@ fn babl_22_draft_branch_preserves_preexisting_and_raced_branch_in_real_git() -> 
     assert_eq!(run_real_git(&repo_dir, &["rev-parse", "draft/raced"])?, parent_oid.as_str());
     assert_eq!(fs::read_dir(&scratch_dir).map_err(|e| e.to_string())?.flatten().count(), 0);
     assert_eq!(run_real_git(&repo_dir, &["rev-parse", "main"])?, fix_oid.as_str());
+
+    drop(fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+/// `@BABL-22`: Draft-branch burn-down parses real
+/// `git status --porcelain -z --untracked-files=all` output, preserving
+/// leading/trailing spaces, space-only filenames, quotes, non-ASCII UTF-8,
+/// renamed destination paths, and nested untracked files even when repo config
+/// sets `status.showUntrackedFiles=no`.
+#[test]
+fn babl_22_draft_branch_preserves_space_quoted_utf8_and_renamed_paths_in_real_git()
+-> Result<(), String> {
+    let dir = fresh_scenario_dir("babl-22-porcelain-z");
+    let repo_dir = dir.join("repo");
+    let scratch_dir = dir.join("scratch");
+    let log_file = dir.join("signals.jsonl");
+    drop(init_bug_and_fix_git_repo(&repo_dir)?);
+    // Pin rename detection on and disable default untracked reporting to verify
+    // `--untracked-files=all` overrides repo/user `status.showUntrackedFiles=no`.
+    drop(run_real_git(&repo_dir, &["config", "status.renames", "true"])?);
+    drop(run_real_git(&repo_dir, &["config", "status.showUntrackedFiles", "no"])?);
+
+    // Add tracked files with leading-space folder, trailing space, space-only name,
+    // double quote, non-ASCII UTF-8, and a file to be renamed into `" b/"`.
+    fs::create_dir_all(repo_dir.join(" b")).map_err(|e| e.to_string())?;
+    fs::write(repo_dir.join(" b/f"), "orig\n").map_err(|e| e.to_string())?;
+    fs::write(repo_dir.join("trail "), "orig\n").map_err(|e| e.to_string())?;
+    fs::write(repo_dir.join(" "), "orig\n").map_err(|e| e.to_string())?;
+    fs::write(repo_dir.join("has\"quote.rs"), "// orig\n").map_err(|e| e.to_string())?;
+    fs::write(repo_dir.join("caf\u{00e9}.rs"), "// orig\n").map_err(|e| e.to_string())?;
+    fs::write(repo_dir.join("old_name.rs"), "// orig\n").map_err(|e| e.to_string())?;
+    // Re-introduce buggy src/lib.rs on parent then fix it so backtest sees a clean catch.
+    fs::write(repo_dir.join("src/lib.rs"), "pub fn bad(v: Option<i32>) -> i32 { v.unwrap() }\n")
+        .map_err(|e| e.to_string())?;
+    drop(run_real_git(&repo_dir, &["add", "-A"])?);
+    drop(run_real_git(&repo_dir, &["commit", "-m", "bug with special paths"])?);
+    fs::write(repo_dir.join("src/lib.rs"), "pub fn good() -> Option<i32> { Some(1) }\n")
+        .map_err(|e| e.to_string())?;
+    drop(run_real_git(&repo_dir, &["add", "-A"])?);
+    drop(run_real_git(&repo_dir, &["commit", "-m", "fix with special paths"])?);
+    let fix_oid = GitOid::try_new(run_real_git(&repo_dir, &["rev-parse", "HEAD"])?)
+        .map_err(|e| e.to_string())?;
+    write_proposed_and_ratified_log(&log_file, &fix_oid)?;
+
+    let clock = Arc::new(ManualClock::new());
+    let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(25).ok_or("nz")?);
+    let drain = ManualDrainWait::new(Arc::clone(&clock));
+    let paths = BacktestFixturePaths {
+        repo_dir: &repo_dir,
+        scratch_dir: &scratch_dir,
+        log_file: &log_file,
+    };
+    let cmd = parse_draft_branch_backtest_cmd(&paths, &fix_oid, "draft/special-paths")?;
+    let mut runner = RealGitInspectingRunner::new(Arc::clone(&clock));
+    runner.apply_special_path_edits = true;
+    let out_json =
+        execute_command_with_ports(&cmd, runner, |_| None, clock.as_ref(), &temp_id, &drain)
+            .map_err(|e| e.to_string())?;
+    let parsed: GoldenBacktestV1 =
+        serde_json::from_str(&out_json).map_err(|e| format!("decode special paths: {e}"))?;
+    assert_eq!(parsed.burndown.draft_branch.as_deref(), Some("draft/special-paths"));
+
+    let mut actual = parsed.burndown.changed_files;
+    actual.sort();
+    let mut expected = vec![
+        " ".to_owned(),
+        " b/f".to_owned(),
+        " b/renamed.rs".to_owned(),
+        "caf\u{00e9}.rs".to_owned(),
+        "has\"quote.rs".to_owned(),
+        "new dir/untracked.rs".to_owned(),
+        "trail ".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(actual, expected);
+    assert_eq!(run_real_git(&repo_dir, &["rev-parse", "main"])?, fix_oid.as_str());
+    assert_ne!(run_real_git(&repo_dir, &["rev-parse", "draft/special-paths"])?, fix_oid.as_str());
 
     drop(fs::remove_dir_all(&dir));
     Ok(())
