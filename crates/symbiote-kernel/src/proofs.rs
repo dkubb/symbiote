@@ -4,7 +4,7 @@ use symbiote_context::{ContextId, MAX_CONTEXT_ITEMS};
 use symbiote_event_log::{CausalDepth, EventCapacity, EventId};
 use symbiote_petri::{ExitOutputFanout, GuardTag, PlaceId, PortKind};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Map, Seq, SpecNeg, int, nat, old, seq};
+use vstd::prelude::{Map, Seq, SpecBitOr, SpecBitXor, SpecNeg, int, nat, old, seq};
 
 use crate::domain::{
     CoordinatorSteeringState, EpochMillis, ExpansionState, FailureKind, JobLifecycle, JobPhase,
@@ -3271,9 +3271,18 @@ verin::verus! {
             decreases dependencies@.len() - idx,
         {
             let other = dependencies[idx];
-            if *other.0.producer() != *first.0.producer() || *other.0.seq() != *first.0.seq()
-                || other.1.as_u64() != first.1.as_u64()
-            {
+            let p_a = u64::from(*other.0.producer());
+            let p_b = u64::from(*first.0.producer());
+            let s_a = *other.0.seq();
+            let s_b = *first.0.seq();
+            let c_a = other.1.as_u64();
+            let c_b = first.1.as_u64();
+            let diff = (p_a ^ p_b) | (s_a ^ s_b) | (c_a ^ c_b);
+            proof {
+                assert(((p_a ^ p_b) | (s_a ^ s_b) | (c_a ^ c_b)) == 0u64
+                    <==> (p_a == p_b && s_a == s_b && c_a == c_b)) by (bit_vector);
+            }
+            if diff != 0 {
                 proof { assert(!spec_same_source(dependencies@[idx as int], dependencies@[0])); }
                 return DependencySource::Several;
             }
