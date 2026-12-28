@@ -142,11 +142,12 @@ Rules:
   `xtask/src/verify_checks/glossary.rs` (`core` covers `symbiote-petri`,
   `symbiote-event-log`, `symbiote-context`, `symbiote-kernel`,
   `symbiote-scheduler`, and their `.feature` specs; `atlas` covers
-  `symbiote-atlas`; `babl` covers `symbiote-babl`, `symbiote-runtime`,
+  `symbiote-atlas`; `babl` covers `symbiote-babl`, `symbiote-babl-runner`, `symbiote-runtime`,
   `symbiote-sim`, and `apps/symbiote`; `plan` covers `symbiote-plan` and
   `apps/symbiote`; `runtime` covers `symbiote-runtime`,
   `symbiote-provider-contract`, `symbiote-adapter-cli`,
-  `symbiote-adapter-llm`, `symbiote-sim`, and `apps/symbiote`; `adapter-cli`
+  `symbiote-adapter-llm`, `symbiote-babl-runner`, `symbiote-sim`, and
+  `apps/symbiote`; `adapter-cli`
   additionally covers `symbiote-adapter-cli`) so `cargo xtask verify` enforces
   forbidden synonyms cleanly per crate path without broad global exemptions or
   false positives on external protocol names.
