@@ -413,9 +413,12 @@ mod workflow_endpoints {
 
             #[test]
             fn serializes_as_compact_struct_and_propagates_errors() {
-                if let Ok(endpoints) =
-                    WorkflowEndpoints::try_new(PlaceId::const_new::<1>(), PlaceId::const_new::<2>())
-                {
+                let endpoints = WorkflowEndpoints::try_new(
+                    PlaceId::const_new::<1>(),
+                    PlaceId::const_new::<2>(),
+                );
+                assert!(endpoints.is_ok());
+                if let Ok(endpoints) = endpoints {
                     assert_eq!(
                         serde::Serialize::serialize(
                             &endpoints,
