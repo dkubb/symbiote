@@ -283,14 +283,13 @@ integration suite (`crates/symbiote-plan/tests/integration/plan_scenarios.rs`).
     `TaskDescription` plus spaces in `TaskBranch`, and next-line indented
     scalars, next-line flow sequences, folded block paragraphs, and explicit
     block-scalar indentation indicators (`|2`).
-- **White-box unit-test coupling and glossary scope drift:** Auditing
-    `crates/symbiote-plan/tests/unit/` confirmed private-module coupling into
-    non-exported `crate::net_size` (`NetSize`, `NetSizeError`,
-    `GateLoopNetSize`) and internal `proofs` helpers (`PlanTopology`,
-    `CompactSerializer`), retained for RTI defense in depth alongside the
-    strengthened black-box integration boundary. `spec/GLOSSARY.md` also
-    listed `GateCommandSpec` under `plan` without noting its Tier 5
-    `apps/symbiote` (`plan_runner`) ownership.
+- **Black-box test isolation and crate ownership:** `crates/symbiote-plan`
+    verifies its unit and property suites through standalone external
+    `[[test]]` binaries (`tests/unit/main.rs` and `tests/property/main.rs`)
+    against the public API alone, keeping `crate::net_size` (`NetSize`,
+    `NetSizeError`, `GateLoopNetSize`) and `PlanTopology` crate-internal.
+    `GateCommandSpec` lives in Tier 5 `apps/symbiote` (`plan_runner`),
+    reflecting its ownership in `spec/GLOSSARY.md`.
 - **Gaps closed in Wave 2:** `spec/GLOSSARY.md`, `spec/features/plan.feature`,
     and `crates/symbiote-plan/tests/integration/plan_scenarios.rs` were
     updated in lockstep to document and black-box-assert every Phase A and
