@@ -1231,3 +1231,32 @@ fn non_clean_latest_backtest_emits_no_rule_proposal() {
 
     drop(fs::remove_dir_all(&dir));
 }
+
+/// Known flaw: `T-BUG-BACKTEST-ACCEPTS-UNKNOWN-LINT`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "backtest recorded a verdict for an unknown Clippy lint")]
+fn rejects_unknown_clippy_lint_without_recording_a_verdict() {
+    let dir = fresh_dir("unknown-lint");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let mut opts = base_opts(&dir).expect("valid backtest options");
+    opts.candidate =
+        CandidateSpec::try_new("clippy::unwarp_used".to_owned()).expect("valid candidate syntax");
+
+    // Cargo exits successfully even though Clippy cannot run this check.
+    let warning = r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"E0602"},"message":"unknown lint: `clippy::unwarp_used`"}}"#;
+    let mut tools = symbiote_adapter_cli::FakeProcessRunner::new();
+    tools.push_stdout(PARENT_OID);
+    for _ in 0..2 {
+        tools.push_stdout("");
+        tools.push_stdout(warning);
+        tools.push_stdout("");
+        tools.push_stdout("");
+    }
+
+    let result = execute_babl_f_backtest_with_ports(&opts, &mut tools, &ManualClock::new(), &ids);
+    let recorded = fs::read_to_string(dir.join("signals.jsonl"))
+        .is_ok_and(|log| log.contains("missed_pre_fix"));
+    drop(fs::remove_dir_all(dir));
+    assert!(!recorded, "backtest recorded a verdict for an unknown Clippy lint");
+    assert!(result.is_err(), "unknown lint must fail closed");
+}
