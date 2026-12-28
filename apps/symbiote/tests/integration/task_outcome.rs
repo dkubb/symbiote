@@ -256,3 +256,87 @@ fn passes_an_escaped_nul_in_a_description_to_agy() {
         );
     }
 }
+
+/// Known flaw: `T-BUG-FORK-RUNS-NEXT-TASK-TWICE`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "both exits dispatched the same dependent plan task")]
+fn inline_fork_dispatches_the_dependent_at_most_once() {
+    let checked = run_inline_fork();
+    assert!(checked.is_ok(), "inline fork setup failed: {checked:?}");
+}
+
+fn run_inline_fork() -> Result<(), Box<dyn Error>> {
+    struct ForkProvider<'a>(&'a mut Vec<String>);
+
+    impl ProcessSpawner for ForkProvider<'_> {
+        type Handle = ReadyHandle;
+
+        fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            let prompt = spec.args.as_slice().join(" ");
+            let mut answer =
+                json!({"outcome": 1, "context_delta": [format!("result-{}", self.0.len())]});
+            if prompt.contains("plan task `T-A`") {
+                // The same fork as APP-10, here followed by a dependent task.
+                answer["expansion"] = json!({"InlineWorkflow": {
+                    "entry": 1, "exit": 4, "terminals": [],
+                    "net": {"places": [1, 2, 3, 4], "transitions": [
+                        {"id": 1, "inputs": [{"place": 1, "kind": "dependency"}],
+                         "outputs": [2, 3], "body": {"Atomic": 20}},
+                        {"id": 2, "inputs": [{"place": 2, "kind": "dependency"}],
+                         "outputs": [4], "body": {"Atomic": 21}},
+                        {"id": 3, "inputs": [{"place": 3, "kind": "dependency"}],
+                         "outputs": [4], "body": {"Atomic": 22}}
+                    ]}
+                }});
+            }
+            self.0.push(prompt);
+            let body = json!({"status": "SUCCESS", "structured_output": answer});
+            Ok(ReadyHandle(Some(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                body.to_string(),
+                String::new(),
+            ))))
+        }
+    }
+
+    let root =
+        OwnedTempDir(std::env::temp_dir().join(format!("symbiote-fork-{}", std::process::id())));
+    fs::create_dir(&root.0)?;
+    let plan = root.0.join("plan.yaml");
+    fs::write(&plan, PLAN)?;
+    let state = root.0.join("state");
+    let args = [
+        "run-plan",
+        plan.to_str().ok_or("UTF-8")?,
+        "--catalog",
+        "starter",
+        "--capacity",
+        "1",
+        "--state-dir",
+        state.to_str().ok_or("UTF-8")?,
+    ];
+    let mut prompts = Vec::new();
+    for flags in [&["--max-ticks", "1"][..], &["--resume"][..]] {
+        let command = parse_cli_args(args.into_iter().chain(flags.iter().copied()))?;
+        let CliCommand::RunPlan(options) = command else {
+            return Err("not run-plan".into());
+        };
+        let result =
+            execute_plan_with_spawner(&options, ForkProvider(&mut prompts), |_| {}, |_| {});
+        if flags == ["--max-ticks", "1"] {
+            assert!(matches!(result, Err(AppError::TickBudgetExceeded { .. })), "{result:?}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Ok(PlanExecutionOutput::Executed(_)) | Err(AppError::SessionHalted(_))
+                ),
+                "{result:?}"
+            );
+        }
+    }
+    assert!(prompts.first().is_some_and(|p| p.contains("plan task `T-A`")));
+    let requests = prompts.iter().filter(|p| p.contains("plan task `T-B`")).count();
+    assert!(requests <= 1, "both exits dispatched the same dependent plan task: {requests}");
+    Ok(())
+}
