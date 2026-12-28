@@ -20,9 +20,9 @@ use super::workspace::discover_package_dirs;
 /// `#[path]` test mounting.
 ///
 /// `origin_task`: `T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS`.
-/// `Revisit when:` `rust-test-isolator` supports external `[[test]]` unit and
-/// property binaries for `TargetKind::Library` and
-/// `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` migrates the workspace off `#[path]`.
+/// `Revisit when:` `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS` migrates the
+/// remaining legacy workspace packages off `#[path]` mounts to standalone
+/// external `[[test]]` binaries.
 pub(super) const BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST: &[&str] = &[
     "apps/symbiote/tests/property/cli.rs",
     "apps/symbiote/tests/property/entry.rs",
