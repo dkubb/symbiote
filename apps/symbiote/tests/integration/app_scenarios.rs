@@ -7438,3 +7438,37 @@ fn app_46_status_reports_legacy_pre_v3_unchecked_digests_and_rejects_v3_tamperin
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// The arguments of each `sym` command in a shell text with continued lines and double quotes.
+fn sym_examples(text: &str) -> Vec<Vec<String>> {
+    let joined = text.replace("\\\n", " ");
+    joined
+        .lines()
+        .filter_map(|line| line.strip_prefix("cargo run -p symbiote --bin sym -- "))
+        .map(|line| {
+            line.split('"')
+                .enumerate()
+                .flat_map(|(part, piece)| {
+                    if part % 2 == 1 {
+                        vec![piece.to_owned()]
+                    } else {
+                        piece.split_whitespace().map(str::to_owned).collect()
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Known flaw: `T-BUG-README-PLAN-EXAMPLE-IS-REFUSED`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "sym refuses an example of the README")]
+fn sym_accepts_each_example_of_the_readme() {
+    let examples = sym_examples(include_str!("../../../../README.md"));
+    assert!(examples.len() >= 5, "the README has too few examples: {examples:?}");
+    let refused: Vec<_> = examples
+        .iter()
+        .filter_map(|args| parse_cli_args(args).err().map(|error| (args.join(" "), error)))
+        .collect();
+    assert!(refused.is_empty(), "sym refuses an example of the README: {refused:?}");
+}
