@@ -1024,11 +1024,14 @@ pub fn execute_babl_f_report(
 }
 
 fn proposal_already_recorded(log: &SignalLog, proposal: &PromotionProposal) -> bool {
-    log.accepted().iter().any(|acc| {
-        matches!(
-            acc.payload().body(),
-            SignalBody::Proposal(existing) if existing.rule_id() == proposal.proposal.rule_id()
-        )
+    if proposal.cluster_id.as_str() == proposal.proposal.rule_id().as_str() {
+        // Backtest promotion proposals are already gated by `plan_promotions`
+        // via `check_backtest_proposal_eligibility`.
+        return false;
+    }
+    log.accepted().iter().any(|accepted| match accepted.payload().body() {
+        SignalBody::Proposal(existing) => existing.rule_id() == proposal.proposal.rule_id(),
+        _ => false,
     })
 }
 

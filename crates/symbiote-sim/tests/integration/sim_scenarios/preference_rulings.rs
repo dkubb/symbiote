@@ -731,49 +731,144 @@ impl World {
         Ok(())
     }
 
+    fn expected_backtest_proposal_rules(&self) -> BTreeSet<RuleId> {
+        let mut latest_prop: BTreeMap<RuleId, (EventId, usize)> = BTreeMap::new();
+        let mut latest_bt: BTreeMap<RuleId, (usize, bool)> = BTreeMap::new();
+        for (idx, acc) in self.log.accepted().iter().enumerate() {
+            match acc.payload().body() {
+                SignalBody::Proposal(prop) => {
+                    let _ = latest_prop.insert(prop.rule_id().clone(), (acc.id(), idx));
+                }
+                SignalBody::HumanRuling(ruling) => {
+                    for (prop_id, dec_idx) in latest_prop.values_mut() {
+                        if *prop_id == ruling.target_event {
+                            *dec_idx = idx;
+                        }
+                    }
+                }
+                SignalBody::Observation(obs) => {
+                    if let Some(ReproWitness::HistoricalBacktest {
+                        pre_fix_caught,
+                        post_fix_false_positives,
+                        detector_rule,
+                        ..
+                    }) = &obs.witness
+                    {
+                        let status = self
+                            .claims
+                            .get(&acc.id())
+                            .copied()
+                            .unwrap_or_else(|| acc.payload().status());
+                        if !status.is_terminal() {
+                            let clean = *pre_fix_caught && *post_fix_false_positives == 0;
+                            let _ = latest_bt.insert(detector_rule.clone(), (idx, clean));
+                        }
+                    }
+                }
+                SignalBody::PreferenceTension(_) => {}
+            }
+        }
+        latest_bt
+            .into_iter()
+            .filter_map(|(rule, (bt_idx, is_clean))| {
+                if !is_clean {
+                    return None;
+                }
+                let allowed = match latest_prop.get(&rule) {
+                    None => true,
+                    Some(&(prop_id, dec_idx)) => {
+                        let st = self.claims.get(&prop_id).copied();
+                        st.is_some_and(ClaimStatus::is_terminal) && bt_idx > dec_idx
+                    }
+                };
+                allowed.then_some(rule)
+            })
+            .collect()
+    }
+
+    fn matched_active_preferences(
+        &self,
+        failure_class: FailureClass,
+        stratum: WorkStratum,
+        crates: &AffectedCrates,
+        tags: &LinkedTags,
+    ) -> Vec<RuleId> {
+        let mut matched = Vec::new();
+        for (rule, status) in self.initial.iter().zip(&self.rules) {
+            let is_by_crate = rule.affected_crates.as_slice().iter().any(|c| crates.contains(c));
+            let is_by_tag = rule.linked_tags.as_slice().iter().any(|t| tags.contains(t));
+            let everywhere = rule.affected_crates.is_empty() && rule.stratum == stratum;
+            let same_class = rule.topic.as_str() == class_name(failure_class);
+            if *status == PreferenceStatus::Active
+                && (is_by_crate || is_by_tag || same_class || everywhere)
+            {
+                matched.push(rule.rule_id.clone());
+            }
+        }
+        matched
+    }
+
     fn check_plan(&self, report: &PromotionReport, plan: &PromotionPlan) -> Result<(), SimError> {
-        check(plan.proposals.len() == report.clusters.len(), "preference_rulings_proposals")?;
+        let expected_bt_rules = self.expected_backtest_proposal_rules();
+        check(
+            plan.proposals.len() == report.clusters.len() + expected_bt_rules.len(),
+            "preference_rulings_proposals",
+        )?;
         check(
             plan.orthogonal_challenges == report.orthogonal_challenges
                 && plan.preferences == report.preferences,
             "preference_rulings_plan_differs",
         )?;
         let mut last = u32::MAX;
+        let mut seen_bt_rules: BTreeSet<RuleId> = BTreeSet::new();
         for proposal in &plan.proposals {
             let evidence = &proposal.evidence;
-            let cluster = report.clusters.iter().find(|c| c.cluster_id == proposal.cluster_id);
-            let cluster = cluster.ok_or_else(|| fail("preference_rulings_proposals"))?;
-            let is_by_crate = |rule: &PreferenceRule| {
-                rule.affected_crates.as_slice().iter().any(|c| cluster.affected_crates.contains(c))
+            let (matched, score) = if proposal.cluster_id == *proposal.proposal.rule_id() {
+                check(
+                    expected_bt_rules.contains(&proposal.cluster_id),
+                    "preference_rulings_unexpected_backtest_proposal",
+                )?;
+                let _ = seen_bt_rules.insert(proposal.cluster_id.clone());
+                check(evidence.has_clean_backtest, "preference_rulings_backtest_clean")?;
+                let matched = self.matched_active_preferences(
+                    proposal.failure_class,
+                    proposal.stratum,
+                    &proposal.affected_crates,
+                    &proposal.linked_tags,
+                );
+                let score = u32::from(evidence.recurrence_count) * 10
+                    + u32::try_from(matched.len()).unwrap_or(u32::MAX) * 25
+                    + u32::from(evidence.layer_gain) * 40
+                    + rank(proposal.stratum) * 15
+                    + 50;
+                (matched, score)
+            } else {
+                let cluster = report.clusters.iter().find(|c| c.cluster_id == proposal.cluster_id);
+                let cluster = cluster.ok_or_else(|| fail("preference_rulings_proposals"))?;
+                let matched = self.matched_active_preferences(
+                    cluster.failure_class,
+                    cluster.stratum,
+                    &cluster.affected_crates,
+                    &cluster.linked_tags,
+                );
+                let gain = strength(cluster.recommended_layer) - strength(cluster.current_layer);
+                let clean = cluster
+                    .representative_witness
+                    .as_ref()
+                    .is_some_and(ReproWitness::is_clean_backtest_catch);
+                let score = u32::from(cluster.recurrence_count) * 10
+                    + u32::try_from(matched.len()).unwrap_or(u32::MAX) * 25
+                    + u32::from(gain) * 40
+                    + rank(cluster.stratum) * 15
+                    + if clean { 50 } else { 0 };
+                (matched, score)
             };
-            let is_by_tag = |rule: &PreferenceRule| {
-                rule.linked_tags.as_slice().iter().any(|t| cluster.linked_tags.contains(t))
-            };
-            let mut matched = Vec::new();
-            for (rule, status) in self.initial.iter().zip(&self.rules) {
-                let everywhere = rule.affected_crates.is_empty() && rule.stratum == cluster.stratum;
-                let same_class = rule.topic.as_str() == class_name(cluster.failure_class);
-                if *status == PreferenceStatus::Active
-                    && (is_by_crate(rule) || is_by_tag(rule) || same_class || everywhere)
-                {
-                    matched.push(rule.rule_id.clone());
-                }
-            }
             check(evidence.matched_preference_rules == matched, "preference_rulings_matches")?;
-            let gain = strength(cluster.recommended_layer) - strength(cluster.current_layer);
-            let clean = cluster
-                .representative_witness
-                .as_ref()
-                .is_some_and(ReproWitness::is_clean_backtest_catch);
-            let score = u32::from(cluster.recurrence_count) * 10
-                + u32::try_from(matched.len()).unwrap_or(u32::MAX) * 25
-                + u32::from(gain) * 40
-                + rank(cluster.stratum) * 15
-                + if clean { 50 } else { 0 };
             check(evidence.score == score && score <= last, "preference_rulings_score")?;
             check(proposal.lane == SignalLane::AlignmentRanked, "preference_rulings_lane")?;
             last = score;
         }
+        check(seen_bt_rules == expected_bt_rules, "preference_rulings_missing_backtest_proposal")?;
         Ok(())
     }
 }

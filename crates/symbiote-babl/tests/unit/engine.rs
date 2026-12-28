@@ -1437,3 +1437,370 @@ mod preference_changes {
         );
     }
 }
+
+mod plan_promotions {
+    use super::*;
+
+    #[test]
+    fn ranks_cluster_proposals_with_preferences_and_deterministic_ordering() -> Result<(), String> {
+        let (log, prefs) = seed_engine_fixture()?;
+        let plan = plan_promotions(&log, &prefs);
+        assert_ne!(plan.proposals.len(), 0);
+        for pair in plan.proposals.windows(2) {
+            assert!(
+                pair[0].evidence.score >= pair[1].evidence.score,
+                "proposals must be ordered descending by score"
+            );
+        }
+        assert!(
+            plan.proposals.iter().any(|p| p
+                .proposal
+                .rule_id()
+                .as_str()
+                .starts_with("promote:cluster:"))
+        );
+        Ok(())
+    }
+
+    struct BtObs<'a> {
+        source: SignalSource,
+        stratum: WorkStratum,
+        crates: &'a [&'a str],
+        tags: &'a [&'a str],
+        summary: &'a str,
+        target_layer: Option<PreventionLayer>,
+        rule: &'a str,
+        caught: bool,
+        fp: u32,
+    }
+
+    fn admit_bt(log: &mut SignalLog, seq: u64, spec: &BtObs<'_>) -> Result<EventId, String> {
+        let ev = obs_event(
+            spec.source,
+            spec.stratum,
+            spec.crates,
+            spec.tags,
+            spec.summary,
+            spec.target_layer,
+            Some(ReproWitness::HistoricalBacktest {
+                fix_commit: oid()?,
+                pre_fix_caught: spec.caught,
+                post_fix_false_positives: spec.fp,
+                detector_rule: rule_id(spec.rule)?,
+            }),
+        )?;
+        let id = ev_id(15, seq)?;
+        assert!(log.admit(id, ev).is_ok());
+        Ok(id)
+    }
+
+    #[test]
+    fn emits_separate_proposals_per_clean_detector_rule_beside_cluster_proposals()
+    -> Result<(), String> {
+        let mut log = SignalLog::with_defaults();
+        let r_a = "backtest:ast_grep_rule:x-unwrap-1111111111111111";
+        let r_b = "backtest:ast_grep_rule:x-expect-2222222222222222";
+        let dt = Some(PreventionLayer::DeterministicTool);
+
+        let id1 = admit_bt(
+            &mut log,
+            1,
+            &BtObs {
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L1,
+                crates: &["symbiote-babl"],
+                tags: &["@BABL-22"],
+                summary: "ToolCandidateBacktested: kind=ast_grep_rule verdict=clean_catch candidate_digest=1111111111111111",
+                target_layer: dt,
+                rule: r_a,
+                caught: true,
+                fp: 0,
+            },
+        )?;
+        let id2 = admit_bt(
+            &mut log,
+            2,
+            &BtObs {
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L3,
+                crates: &["symbiote-kernel"],
+                tags: &["@BABL-21"],
+                summary: "ToolCandidateBacktested: kind=ast_grep_rule verdict=clean_catch candidate_digest=1111111111111111",
+                target_layer: dt,
+                rule: r_a,
+                caught: true,
+                fp: 0,
+            },
+        )?;
+        let _ = admit_bt(
+            &mut log,
+            3,
+            &BtObs {
+                source: SignalSource::CrossReview,
+                stratum: WorkStratum::L2,
+                crates: &["symbiote-babl"],
+                tags: &["@BABL-22"],
+                summary: "plain backtest without tokens",
+                target_layer: None,
+                rule: r_b,
+                caught: true,
+                fp: 0,
+            },
+        )?;
+
+        let plan = plan_promotions(&log, &[]);
+        let prop_a = plan
+            .proposals
+            .iter()
+            .find(|p| p.proposal.rule_id().as_str() == r_a)
+            .ok_or_else(|| String::from("missing proposal for r_a"))?;
+        assert!(prop_a.proposal.summary().as_str().contains("kind=ast_grep_rule"));
+        assert!(prop_a.proposal.summary().as_str().contains("candidate_digest=1111111111111111"));
+        assert_eq!(prop_a.evidence.recurrence_count, 2);
+        assert_eq!(prop_a.stratum, WorkStratum::L3);
+        assert!(prop_a.evidence.has_clean_backtest);
+        assert!(prop_a.evidence.causal_parents.contains(&id1));
+        assert!(prop_a.evidence.causal_parents.contains(&id2));
+
+        let prop_b = plan
+            .proposals
+            .iter()
+            .find(|p| p.proposal.rule_id().as_str() == r_b)
+            .ok_or_else(|| String::from("missing proposal for r_b"))?;
+        assert!(!prop_b.proposal.summary().as_str().contains("kind="));
+        assert!(!prop_b.proposal.summary().as_str().contains("candidate_digest="));
+        assert_eq!(prop_b.proposal.supersedes_layer(), None);
+        assert!(
+            plan.proposals.iter().any(|p| p.proposal.rule_id().as_str().starts_with("promote:"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn suppresses_missed_false_positive_regressed_and_rejected_backtest_observations()
+    -> Result<(), String> {
+        let mut log = SignalLog::with_defaults();
+        let dt = Some(PreventionLayer::DeterministicTool);
+        let r_miss = "backtest:ast_grep_rule:missed-3333333333333333";
+        let r_fp = "backtest:ast_grep_rule:fp-4444444444444444";
+        let r_regressed = "backtest:ast_grep_rule:regressed-5555555555555555";
+        let r_rej_obs = "backtest:ast_grep_rule:rej-obs-6666666666666666";
+
+        for (seq, rule, caught, fp) in [
+            (1, r_miss, false, 0),
+            (2, r_fp, true, 2),
+            (3, r_regressed, true, 0),
+            (4, r_regressed, true, 1),
+        ] {
+            let _ = admit_bt(
+                &mut log,
+                seq,
+                &BtObs {
+                    source: SignalSource::StaticVerify,
+                    stratum: WorkStratum::L2,
+                    crates: &[],
+                    tags: &["@BABL-22"],
+                    summary: "ToolCandidateBacktested: kind=ast_grep_rule candidate_digest=3333333333333333",
+                    target_layer: dt,
+                    rule,
+                    caught,
+                    fp,
+                },
+            )?;
+        }
+        let rej_id = admit_bt(
+            &mut log,
+            5,
+            &BtObs {
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L2,
+                crates: &[],
+                tags: &["@BABL-22"],
+                summary: "ToolCandidateBacktested: kind=ast_grep_rule candidate_digest=6666666666666666",
+                target_layer: dt,
+                rule: r_rej_obs,
+                caught: true,
+                fp: 0,
+            },
+        )?;
+        let mut no_prefs = Vec::new();
+        assert!(
+            apply_human_ruling(
+                &mut log,
+                &mut no_prefs,
+                RulingRequest {
+                    event_id: ev_id(14, 1)?,
+                    target_event: rej_id,
+                    verdict: HumanVerdict::Rejected,
+                    commit_oid: oid()?,
+                    rationale: rationale("bad observation")?,
+                    trade_off: None,
+                    supersedes_rule: None,
+                    retirement_gate: None,
+                },
+            )
+            .is_ok()
+        );
+
+        let plan = plan_promotions(&log, &[]);
+        for suppressed in [r_miss, r_fp, r_regressed, r_rej_obs] {
+            assert!(
+                !plan.proposals.iter().any(|p| p.proposal.rule_id().as_str() == suppressed),
+                "unexpected proposal for `{suppressed}`"
+            );
+        }
+        Ok(())
+    }
+
+    fn rule_on(
+        log: &mut SignalLog,
+        seq: u64,
+        target_event: EventId,
+        verdict: HumanVerdict,
+        why: &str,
+    ) -> Result<(), String> {
+        let mut prefs = Vec::new();
+        assert!(
+            apply_human_ruling(
+                log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: ev_id(14, seq)?,
+                    target_event,
+                    verdict,
+                    commit_oid: oid()?,
+                    rationale: rationale(why)?,
+                    trade_off: None,
+                    supersedes_rule: None,
+                    retirement_gate: None,
+                },
+            )
+            .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn suppresses_active_or_decided_proposals_and_reproposes_after_new_clean_backtest()
+    -> Result<(), String> {
+        let mut log = SignalLog::with_defaults();
+        let rule_a = "team:ban-unwrap";
+        let has_rule = |l: &SignalLog| {
+            plan_promotions(l, &[])
+                .proposals
+                .iter()
+                .any(|p| p.proposal.rule_id().as_str() == rule_a)
+        };
+
+        let _ = admit_bt(
+            &mut log,
+            1,
+            &BtObs {
+                source: SignalSource::CrossReview,
+                stratum: WorkStratum::L2,
+                crates: &[],
+                tags: &[],
+                summary: "ToolCandidateBacktested: kind=clippy_config candidate_digest=aaaaaaaaaaaaaaaa",
+                target_layer: Some(PreventionLayer::TypeShape),
+                rule: rule_a,
+                caught: true,
+                fp: 0,
+            },
+        )?;
+        let plan1 = plan_promotions(&log, &[]);
+        let p_a = plan1
+            .proposals
+            .iter()
+            .find(|p| p.proposal.rule_id().as_str() == rule_a)
+            .ok_or_else(|| String::from("missing initial proposal for rule_a"))?;
+        assert_eq!(p_a.proposal.supersedes_layer(), Some(PreventionLayer::Guidance));
+
+        let prop1_id = ev_id(13, 1)?;
+        assert!(
+            log.admit(prop1_id, p_a.to_signal_event(oid()?).map_err(|e| format!("{e:?}"))?).is_ok()
+        );
+        assert!(!has_rule(&log));
+
+        rule_on(&mut log, 1, prop1_id, HumanVerdict::Rejected, "needs narrower rule")?;
+        assert!(!has_rule(&log));
+
+        let _ = admit_bt(
+            &mut log,
+            2,
+            &BtObs {
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L2,
+                crates: &[],
+                tags: &[],
+                summary: "ToolCandidateBacktested: kind=clippy_config candidate_digest=bbbbbbbbbbbbbbbb",
+                target_layer: Some(PreventionLayer::DeterministicTool),
+                rule: rule_a,
+                caught: true,
+                fp: 0,
+            },
+        )?;
+        let plan4 = plan_promotions(&log, &[]);
+        let p_a2 = plan4
+            .proposals
+            .iter()
+            .find(|p| p.proposal.rule_id().as_str() == rule_a)
+            .ok_or_else(|| String::from("missing re-proposal for rule_a"))?;
+        assert!(p_a2.proposal.summary().as_str().contains("candidate_digest=bbbbbbbbbbbbbbbb"));
+
+        let prop2_id = ev_id(13, 2)?;
+        assert!(
+            log.admit(prop2_id, p_a2.to_signal_event(oid()?).map_err(|e| format!("{e:?}"))?)
+                .is_ok()
+        );
+        rule_on(&mut log, 2, prop2_id, HumanVerdict::Accepted, "accepted")?;
+        let _ = admit_bt(
+            &mut log,
+            3,
+            &BtObs {
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L2,
+                crates: &[],
+                tags: &[],
+                summary: "ToolCandidateBacktested: kind=clippy_config candidate_digest=bbbbbbbbbbbbbbbb",
+                target_layer: Some(PreventionLayer::DeterministicTool),
+                rule: rule_a,
+                caught: true,
+                fp: 0,
+            },
+        )?;
+        assert!(!has_rule(&log));
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicates_backtest_rule_colliding_with_cluster_proposal_rule_id() -> Result<(), String> {
+        let mut collision_log = SignalLog::with_defaults();
+        let rule_b = "promote:cluster:static_policy_violation:workspace";
+        let _ = admit_bt(
+            &mut collision_log,
+            1,
+            &BtObs {
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L2,
+                crates: &[],
+                tags: &[],
+                summary: "ToolCandidateBacktested: kind=ast_grep_rule candidate_digest=cccccccccccccccc",
+                target_layer: Some(PreventionLayer::DeterministicTool),
+                rule: rule_b,
+                caught: true,
+                fp: 0,
+            },
+        )?;
+        let collision_plan = plan_promotions(&collision_log, &[]);
+        let matching: Vec<_> = collision_plan
+            .proposals
+            .iter()
+            .filter(|p| p.proposal.rule_id().as_str() == rule_b)
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert!(
+            matching[0].proposal.summary().as_str().contains("candidate_digest=cccccccccccccccc")
+        );
+        Ok(())
+    }
+}

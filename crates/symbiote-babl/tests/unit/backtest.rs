@@ -15,6 +15,7 @@ use symbiote_babl::{
     RequirementTag, RuleId, SignalBody, SignalEvent, SignalEventParams, SignalLog, SignalSource,
     SignalSummary, WorkStratum, build_backtest_signal_event, classify_draft_branch_name,
     effective_rule_status, evaluate_burndown_gate, format_backtest_summary_text,
+    latest_rule_proposal,
 };
 
 fn oid(hex: char) -> Result<GitOid, String> {
@@ -318,6 +319,7 @@ fn effective_rule_status_and_burndown_gate_require_ratified_proposal() -> Result
     .map_err(|e| format!("{e:?}"))?;
     assert!(log.admit(ev_id(1, 1)?, obs).is_ok());
 
+    assert_eq!(latest_rule_proposal(&log, &r_target), None);
     assert_eq!(effective_rule_status(&log, &r_target), None);
     assert_eq!(
         evaluate_burndown_gate(&log, &r_target, BurndownMode::Disabled, None),
@@ -332,6 +334,7 @@ fn effective_rule_status_and_burndown_gate_require_ratified_proposal() -> Result
     let prop_id = ev_id(1, 3)?;
     admit_proposal(&mut log, prop_id, &commit, r_target.clone(), "ban unwrap")?;
 
+    assert_eq!(latest_rule_proposal(&log, &r_target), Some((prop_id, ClaimStatus::Proposed)));
     assert_eq!(effective_rule_status(&log, &r_target), Some(ClaimStatus::Proposed));
     assert_eq!(
         evaluate_burndown_gate(&log, &r_target, BurndownMode::DraftBranch, Some("draft/fix")),
@@ -358,6 +361,7 @@ fn effective_rule_status_and_burndown_gate_require_ratified_proposal() -> Result
     .map_err(|e| format!("{e:?}"))?;
     assert!(log.admit(ev_id(2, 1)?, ruling).is_ok());
 
+    assert_eq!(latest_rule_proposal(&log, &r_target), Some((prop_id, ClaimStatus::Accepted)));
     assert_eq!(effective_rule_status(&log, &r_target), Some(ClaimStatus::Accepted));
     assert_eq!(
         evaluate_burndown_gate(&log, &r_target, BurndownMode::Disabled, None),
@@ -429,4 +433,105 @@ fn build_backtest_signal_event_produces_valid_admissible_observation() -> Result
     let mut log = SignalLog::with_defaults();
     assert!(log.admit(ev_id(15, 1)?, event).is_ok());
     Ok(())
+}
+
+mod latest_rule_proposal {
+    use super::*;
+
+    #[test]
+    fn returns_latest_matching_proposal_id_and_effective_status() -> Result<(), String> {
+        let mut log = SignalLog::with_defaults();
+        let commit = oid('c')?;
+        let target = rule("rule:latest")?;
+        let other = rule("rule:other")?;
+
+        assert_eq!(latest_rule_proposal(&log, &target), None);
+        let obs = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Observed,
+            commit_oid: commit.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Observation(ObservationPayload {
+                summary: summary("obs")?,
+                target_layer: None,
+                witness: None,
+            }),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(log.admit(ev_id(1, 1)?, obs).is_ok());
+        admit_proposal(&mut log, ev_id(1, 2)?, &commit, other, "other")?;
+        assert_eq!(latest_rule_proposal(&log, &target), None);
+
+        let p1 = ev_id(1, 3)?;
+        admit_proposal(&mut log, p1, &commit, target.clone(), "first")?;
+        assert_eq!(latest_rule_proposal(&log, &target), Some((p1, ClaimStatus::Proposed)));
+
+        let r1 = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Rejected,
+            commit_oid: commit.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![p1]).map_err(|e| format!("{e:?}"))?,
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: p1,
+                verdict: HumanVerdict::Rejected,
+                rationale: rationale("reject first")?,
+                trade_off: None,
+                rule_transitions: None,
+            }),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(log.admit(ev_id(2, 1)?, r1).is_ok());
+        assert_eq!(latest_rule_proposal(&log, &target), Some((p1, ClaimStatus::Rejected)));
+
+        let p2 = ev_id(1, 4)?;
+        admit_proposal(&mut log, p2, &commit, target.clone(), "second")?;
+        assert_eq!(latest_rule_proposal(&log, &target), Some((p2, ClaimStatus::Proposed)));
+        Ok(())
+    }
+}
+
+mod effective_rule_status {
+    use super::*;
+
+    #[test]
+    fn tracks_latest_proposal_status_for_rule() -> Result<(), String> {
+        let mut log = SignalLog::with_defaults();
+        let commit = oid('d')?;
+        let target = rule("rule:status")?;
+        assert_eq!(effective_rule_status(&log, &target), None);
+
+        let p1 = ev_id(1, 1)?;
+        admit_proposal(&mut log, p1, &commit, target.clone(), "ban unwrap")?;
+        assert_eq!(effective_rule_status(&log, &target), Some(ClaimStatus::Proposed));
+
+        let accept = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Accepted,
+            commit_oid: commit,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![p1]).map_err(|e| format!("{e:?}"))?,
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: p1,
+                verdict: HumanVerdict::Accepted,
+                rationale: rationale("accepted")?,
+                trade_off: None,
+                rule_transitions: None,
+            }),
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(log.admit(ev_id(2, 1)?, accept).is_ok());
+        assert_eq!(effective_rule_status(&log, &target), Some(ClaimStatus::Accepted));
+        Ok(())
+    }
 }

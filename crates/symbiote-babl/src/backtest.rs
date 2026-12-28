@@ -454,12 +454,12 @@ pub fn classify_draft_branch_name(raw: &str) -> DraftBranchSafety {
     }
 }
 
-/// Resolve the current effective [`ClaimStatus`] for `rule_id` from the latest
-/// admitted [`SignalBody::Proposal`] matching `rule_id` in `log`.
+/// Resolve the latest admitted [`SignalBody::Proposal`] matching `rule_id` in `log`
+/// together with its current effective [`ClaimStatus`].
 ///
 /// Returns `None` if no proposal for `rule_id` exists in `log`.
 #[must_use]
-pub fn effective_rule_status(log: &SignalLog, rule_id: &RuleId) -> Option<ClaimStatus> {
+pub fn latest_rule_proposal(log: &SignalLog, rule_id: &RuleId) -> Option<(EventId, ClaimStatus)> {
     let mut latest_proposal_id: Option<EventId> = None;
     for accepted in log.accepted() {
         if let SignalBody::Proposal(prop) = accepted.payload().body()
@@ -468,7 +468,16 @@ pub fn effective_rule_status(log: &SignalLog, rule_id: &RuleId) -> Option<ClaimS
             latest_proposal_id = Some(accepted.id());
         }
     }
-    latest_proposal_id.and_then(|id| effective_claim_status(log, id))
+    latest_proposal_id.and_then(|id| effective_claim_status(log, id).map(|status| (id, status)))
+}
+
+/// Resolve the current effective [`ClaimStatus`] for `rule_id` from the latest
+/// admitted [`SignalBody::Proposal`] matching `rule_id` in `log`.
+///
+/// Returns `None` if no proposal for `rule_id` exists in `log`.
+#[must_use]
+pub fn effective_rule_status(log: &SignalLog, rule_id: &RuleId) -> Option<ClaimStatus> {
+    latest_rule_proposal(log, rule_id).map(|(_, status)| status)
 }
 
 /// Evaluate the Verus-verified sandboxed burn-down authorization gate for `rule_id`

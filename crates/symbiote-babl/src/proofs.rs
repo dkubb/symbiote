@@ -1328,6 +1328,246 @@ verin::verus! {
             !kind.spec_target_status().spec_is_active(),
     {}
 
+    /// Closed four-state classification of existing proposals for one rule
+    /// relative to its latest supporting observation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum BacktestProposalPresence {
+        /// No proposal for this rule exists in the causal signal log.
+        None,
+        /// A non-terminal proposal (`Proposed`, `Accepted`, or `Contested`) is already active.
+        Active,
+        /// The latest proposal reached a terminal status (`Rejected` or `Superseded`) at or after
+        /// the latest supporting observation, so no newer evidence supersedes that decision.
+        DecidedForLatestBacktest,
+        /// The latest proposal reached a terminal status (`Rejected` or `Superseded`) strictly
+        /// before a newer supporting observation was recorded.
+        TerminalBeforeNewBacktest,
+    }
+
+    impl BacktestProposalPresence {
+        /// Spec predicate identifying proposal states that permit emitting or recording a
+        /// new proposal without duplicating an active or already-decided claim.
+        pub open spec fn spec_allows_new_proposal(self) -> bool {
+            matches!(self, Self::None | Self::TerminalBeforeNewBacktest)
+        }
+
+        /// Return `true` iff a new proposal may be emitted or recorded for this rule.
+        #[must_use]
+        pub const fn allows_new_proposal(self) -> (res: bool)
+            ensures
+                res == self.spec_allows_new_proposal(),
+                (self == Self::Active || self == Self::DecidedForLatestBacktest) ==> !res,
+        {
+            matches!(self, Self::None | Self::TerminalBeforeNewBacktest)
+        }
+    }
+
+    /// Closed four-state eligibility verdict deciding whether `plan_promotions` emits a
+    /// backtest-rule proposal for a `detector_rule`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum BacktestProposalEligibility {
+        /// Emit a backtest-rule proposal targeting `detector_rule`.
+        Eligible,
+        /// Suppress: latest backtest missed the pre-fix defect (`BacktestVerdict::MissedPreFix`).
+        SuppressedMissedPreFix,
+        /// Suppress: latest backtest had post-fix false positives (`BacktestVerdict::PostFixFalsePositive`).
+        SuppressedPostFixFalsePositive,
+        /// Suppress: an active proposal or already-decided proposal for the latest backtest exists.
+        SuppressedAlreadyRecorded,
+    }
+
+    impl BacktestProposalEligibility {
+        /// Spec predicate identifying an eligible backtest promotion proposal.
+        pub open spec fn spec_is_eligible(self) -> bool {
+            matches!(self, Self::Eligible)
+        }
+
+        /// Return `true` iff `plan_promotions` should emit a proposal for this backtested rule.
+        #[must_use]
+        pub const fn is_eligible(self) -> (res: bool)
+            ensures
+                res == self.spec_is_eligible(),
+                res <==> (self == Self::Eligible),
+        {
+            matches!(self, Self::Eligible)
+        }
+    }
+
+    /// Spec classification of existing proposal presence for a rule given the latest
+    /// proposal's effective [`ClaimStatus`] and whether a newer observation arrived after
+    /// that proposal's latest ruling.
+    pub open spec fn spec_classify_backtest_proposal_presence(
+        latest_proposal_status: Option<ClaimStatus>,
+        observation_newer_than_decision: bool,
+    ) -> BacktestProposalPresence {
+        match latest_proposal_status {
+            None => BacktestProposalPresence::None,
+            Some(status) => {
+                if !status.spec_is_terminal() {
+                    BacktestProposalPresence::Active
+                } else if observation_newer_than_decision {
+                    BacktestProposalPresence::TerminalBeforeNewBacktest
+                } else {
+                    BacktestProposalPresence::DecidedForLatestBacktest
+                }
+            }
+        }
+    }
+
+    /// Spec eligibility decision combining the latest backtest [`BacktestVerdict`] with
+    /// [`BacktestProposalPresence`].
+    pub open spec fn spec_backtest_proposal_eligibility(
+        latest_verdict: BacktestVerdict,
+        presence: BacktestProposalPresence,
+    ) -> BacktestProposalEligibility {
+        match latest_verdict {
+            BacktestVerdict::MissedPreFix => BacktestProposalEligibility::SuppressedMissedPreFix,
+            BacktestVerdict::PostFixFalsePositive => {
+                BacktestProposalEligibility::SuppressedPostFixFalsePositive
+            }
+            BacktestVerdict::CleanCatch => match presence {
+                BacktestProposalPresence::None
+                | BacktestProposalPresence::TerminalBeforeNewBacktest => {
+                    BacktestProposalEligibility::Eligible
+                }
+                BacktestProposalPresence::Active
+                | BacktestProposalPresence::DecidedForLatestBacktest => {
+                    BacktestProposalEligibility::SuppressedAlreadyRecorded
+                }
+            },
+        }
+    }
+
+    /// Verus-verified implementation of [`check_backtest_proposal_presence`].
+    #[must_use]
+    pub(crate) const fn verified_classify_backtest_proposal_presence(
+        latest_proposal_status: Option<ClaimStatus>,
+        observation_newer_than_decision: bool,
+    ) -> (res: BacktestProposalPresence)
+        ensures
+            res == spec_classify_backtest_proposal_presence(
+                latest_proposal_status,
+                observation_newer_than_decision,
+            ),
+            (latest_proposal_status is None) <==> (res == BacktestProposalPresence::None),
+            (latest_proposal_status matches Some(s) && !s.spec_is_terminal())
+                <==> (res == BacktestProposalPresence::Active),
+            (latest_proposal_status matches Some(s)
+                && s.spec_is_terminal()
+                && observation_newer_than_decision)
+                <==> (res == BacktestProposalPresence::TerminalBeforeNewBacktest),
+            (latest_proposal_status matches Some(s)
+                && s.spec_is_terminal()
+                && !observation_newer_than_decision)
+                <==> (res == BacktestProposalPresence::DecidedForLatestBacktest),
+    {
+        match latest_proposal_status {
+            None => BacktestProposalPresence::None,
+            Some(status) => {
+                if !status.is_terminal() {
+                    BacktestProposalPresence::Active
+                } else if observation_newer_than_decision {
+                    BacktestProposalPresence::TerminalBeforeNewBacktest
+                } else {
+                    BacktestProposalPresence::DecidedForLatestBacktest
+                }
+            }
+        }
+    }
+
+    /// Verus-verified implementation of [`check_backtest_proposal_eligibility`].
+    #[must_use]
+    pub(crate) const fn verified_backtest_proposal_eligibility(
+        latest_verdict: BacktestVerdict,
+        presence: BacktestProposalPresence,
+    ) -> (res: BacktestProposalEligibility)
+        ensures
+            res == spec_backtest_proposal_eligibility(latest_verdict, presence),
+            res.spec_is_eligible()
+                <==> (latest_verdict.spec_is_clean_catch() && presence.spec_allows_new_proposal()),
+            !latest_verdict.spec_is_clean_catch() ==> !res.spec_is_eligible(),
+            !presence.spec_allows_new_proposal() ==> !res.spec_is_eligible(),
+    {
+        match latest_verdict {
+            BacktestVerdict::MissedPreFix => BacktestProposalEligibility::SuppressedMissedPreFix,
+            BacktestVerdict::PostFixFalsePositive => {
+                BacktestProposalEligibility::SuppressedPostFixFalsePositive
+            }
+            BacktestVerdict::CleanCatch => {
+                if presence.allows_new_proposal() {
+                    BacktestProposalEligibility::Eligible
+                } else {
+                    BacktestProposalEligibility::SuppressedAlreadyRecorded
+                }
+            }
+        }
+    }
+
+    /// Proof that non-clean backtest verdicts (`MissedPreFix` and `PostFixFalsePositive`)
+    /// are never eligible for backtest promotion proposals under any proposal presence.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_non_clean_backtest_never_eligible(
+        verdict: BacktestVerdict,
+        presence: BacktestProposalPresence,
+    )
+        requires
+            !verdict.spec_is_clean_catch(),
+        ensures
+            !spec_backtest_proposal_eligibility(verdict, presence).spec_is_eligible(),
+    {}
+
+    /// Proof that an active (non-terminal) proposal — including any ratified `Accepted`
+    /// rule — is never re-proposed, even when a newer clean backtest is recorded afterward
+    /// (for example during burn-down execution).
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_active_proposal_never_reproposed(
+        verdict: BacktestVerdict,
+        status: ClaimStatus,
+        observation_newer_than_decision: bool,
+    )
+        requires
+            !status.spec_is_terminal(),
+        ensures
+            spec_classify_backtest_proposal_presence(
+                Some(status),
+                observation_newer_than_decision,
+            ) == BacktestProposalPresence::Active,
+            !spec_backtest_proposal_eligibility(
+                verdict,
+                spec_classify_backtest_proposal_presence(
+                    Some(status),
+                    observation_newer_than_decision,
+                ),
+            )
+            .spec_is_eligible(),
+    {}
+
+    /// Proof characterizing exact soundness of backtest promotion proposal eligibility:
+    /// a proposal is eligible iff the latest backtest is `CleanCatch` and either no
+    /// proposal exists or the latest proposal reached a terminal status strictly before
+    /// a newer backtest observation.
+    #[cfg(verus_keep_ghost)]
+    pub proof fn lemma_backtest_proposal_eligibility_sound(
+        verdict: BacktestVerdict,
+        latest_proposal_status: Option<ClaimStatus>,
+        observation_newer_than_decision: bool,
+    )
+        ensures
+            spec_backtest_proposal_eligibility(
+                verdict,
+                spec_classify_backtest_proposal_presence(
+                    latest_proposal_status,
+                    observation_newer_than_decision,
+                ),
+            )
+            .spec_is_eligible()
+                <==> (verdict == BacktestVerdict::CleanCatch
+                    && match latest_proposal_status {
+                        None => true,
+                        Some(status) => status.spec_is_terminal() && observation_newer_than_decision,
+                    }),
+    {}
+
     /// Proof that sandboxed burn-down never executes when `Disabled`, never executes
     /// on unratified rules, and never executes `DraftBranch` on protected or invalid
     /// Git branch names.
@@ -1386,6 +1626,29 @@ pub const fn check_burndown_gate(
     branch_safety: DraftBranchSafety,
 ) -> BurndownGateStatus {
     verified_burndown_gate(mode, rule_status, branch_safety)
+}
+
+/// Classify whether an existing proposal for a rule blocks emitting or recording a new
+/// proposal relative to the latest supporting observation.
+#[must_use]
+pub const fn check_backtest_proposal_presence(
+    latest_proposal_status: Option<ClaimStatus>,
+    observation_newer_than_decision: bool,
+) -> BacktestProposalPresence {
+    verified_classify_backtest_proposal_presence(
+        latest_proposal_status,
+        observation_newer_than_decision,
+    )
+}
+
+/// Evaluate whether `plan_promotions` should emit a backtest-rule promotion proposal
+/// given the latest backtest [`BacktestVerdict`] and [`BacktestProposalPresence`].
+#[must_use]
+pub const fn check_backtest_proposal_eligibility(
+    latest_verdict: BacktestVerdict,
+    presence: BacktestProposalPresence,
+) -> BacktestProposalEligibility {
+    verified_backtest_proposal_eligibility(latest_verdict, presence)
 }
 
 /// Map a root [`FailureClass`] to its target [`PreventionLayer`].

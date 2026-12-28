@@ -11,6 +11,7 @@ use core::cmp::Reverse;
 use symbiote_event_log::{Accepted, EventId, Refusal};
 use thiserror::Error;
 
+use crate::backtest::BacktestVerdict;
 use crate::domain::{
     ClaimStatus, CrateName, FormatVersion, GitOid, HumanVerdict, MAX_AFFECTED_CRATES,
     MAX_CAUSAL_PARENTS, MAX_LINKED_TAGS, PreventionLayer, RationaleText, RequirementTag, RuleId,
@@ -28,7 +29,8 @@ use crate::preference::{
     check_cross_preference_alignment, resolve_preference_states,
 };
 use crate::proofs::{
-    check_alignment_score, check_challenge_lane, check_claim_transition,
+    check_alignment_score, check_backtest_proposal_eligibility, check_backtest_proposal_presence,
+    check_backtest_verdict, check_challenge_lane, check_claim_transition,
     check_failure_class_target_layer, check_human_verdict_status, check_layer_gain,
     check_orthogonal_challenge_kind, check_preference_transition, check_promote_one_layer,
     check_route_prevention_layer, check_ruling_contradicts_trade_off_winner,
@@ -668,8 +670,11 @@ pub fn analyze_signal_log(log: &SignalLog, preferences: &[PreferenceRule]) -> Pr
     }
 }
 
-fn matching_active_preferences(
-    cluster: &WeaknessCluster,
+fn matching_active_preferences_for(
+    failure_class: FailureClass,
+    stratum: WorkStratum,
+    affected_crates: &AffectedCrates,
+    linked_tags: &LinkedTags,
     preferences: &[PreferenceRule],
 ) -> Vec<RuleId> {
     let mut matched = BTreeSet::new();
@@ -678,16 +683,29 @@ fn matching_active_preferences(
             continue;
         }
         let crate_match = !rule.affected_crates.is_empty()
-            && rule.affected_crates.as_slice().iter().any(|c| cluster.affected_crates.contains(c));
+            && rule.affected_crates.as_slice().iter().any(|c| affected_crates.contains(c));
         let tag_match = !rule.linked_tags.is_empty()
-            && rule.linked_tags.as_slice().iter().any(|t| cluster.linked_tags.contains(t));
-        let topic_match = rule.topic.as_str() == cluster.failure_class.as_str();
-        let stratum_match = rule.stratum == cluster.stratum && rule.affected_crates.is_empty();
+            && rule.linked_tags.as_slice().iter().any(|t| linked_tags.contains(t));
+        let topic_match = rule.topic.as_str() == failure_class.as_str();
+        let stratum_match = rule.stratum == stratum && rule.affected_crates.is_empty();
         if crate_match || tag_match || topic_match || stratum_match {
             let _ = matched.insert(rule.rule_id.clone());
         }
     }
     matched.into_iter().collect()
+}
+
+fn matching_active_preferences(
+    cluster: &WeaknessCluster,
+    preferences: &[PreferenceRule],
+) -> Vec<RuleId> {
+    matching_active_preferences_for(
+        cluster.failure_class,
+        cluster.stratum,
+        &cluster.affected_crates,
+        &cluster.linked_tags,
+        preferences,
+    )
 }
 
 fn find_paired_compaction(
@@ -839,22 +857,269 @@ fn build_promotion_proposal(
     })
 }
 
+struct BacktestCandidateAccumulator {
+    latest_idx: usize,
+    latest_verdict: BacktestVerdict,
+    latest_fix_commit: GitOid,
+    latest_witness: ReproWitness,
+    latest_summary: SignalSummary,
+    latest_source: SignalSource,
+    latest_target_layer: Option<PreventionLayer>,
+    latest_failure_class: FailureClass,
+    stratum: WorkStratum,
+    clean_count: u16,
+    crates: BTreeSet<CrateName>,
+    tags: BTreeSet<RequirementTag>,
+    parents: Vec<EventId>,
+}
+
+fn extract_summary_token<'a>(summary: &'a str, key: &str) -> Option<&'a str> {
+    summary.split_ascii_whitespace().find_map(|word| {
+        word.strip_prefix(key)
+            .map(|val| val.trim_end_matches(['.', ',', ';', ')']))
+            .filter(|val| !val.is_empty())
+    })
+}
+
+fn format_backtest_proposal_summary(
+    detector_rule: &RuleId,
+    target_layer: PreventionLayer,
+    fix_commit: &GitOid,
+    kind: Option<&str>,
+    candidate_digest: Option<&str>,
+) -> String {
+    let short_oid = &fix_commit.as_str()[..12];
+    let mut text = format!("Promote backtested rule {}", detector_rule.as_str());
+    if let Some(kind_val) = kind {
+        text.push_str(" kind=");
+        text.push_str(kind_val);
+    }
+    if let Some(digest_val) = candidate_digest {
+        text.push_str(" candidate_digest=");
+        text.push_str(digest_val);
+    }
+    text.push_str(" at ");
+    text.push_str(target_layer.as_str());
+    text.push_str(" (fix=");
+    text.push_str(short_oid);
+    text.push(')');
+    text
+}
+
+fn build_backtest_promotion_proposal(
+    detector_rule: &RuleId,
+    acc: BacktestCandidateAccumulator,
+    report: &PromotionReport,
+) -> Option<PromotionProposal> {
+    let current_layer = source_detection_layer(acc.latest_source);
+    let target_hint = acc
+        .latest_target_layer
+        .unwrap_or_else(|| check_failure_class_target_layer(acc.latest_failure_class));
+    let target_layer = check_route_prevention_layer(current_layer, target_hint);
+    let supersedes_layer = target_layer.is_stronger_than(current_layer).then_some(current_layer);
+    let layer_gain = check_layer_gain(current_layer, target_layer);
+
+    let crate_vec: Vec<CrateName> = acc.crates.into_iter().take(MAX_AFFECTED_CRATES).collect();
+    let tag_vec: Vec<RequirementTag> = acc.tags.into_iter().take(MAX_LINKED_TAGS).collect();
+    let parent_start = acc.parents.len().saturating_sub(MAX_CAUSAL_PARENTS);
+    let parent_vec: Vec<EventId> = acc.parents[parent_start..].to_vec();
+    let affected_crates = AffectedCrates::try_new(crate_vec).unwrap_or_default();
+    let linked_tags = LinkedTags::try_new(tag_vec).unwrap_or_default();
+    let causal_parents = CausalParents::try_new(parent_vec).unwrap_or_default();
+
+    let matched = matching_active_preferences_for(
+        acc.latest_failure_class,
+        acc.stratum,
+        &affected_crates,
+        &linked_tags,
+        &report.preferences,
+    );
+    let matched_count = u16::try_from(matched.len()).unwrap_or(u16::MAX);
+    let score =
+        check_alignment_score(acc.clean_count, matched_count, layer_gain, acc.stratum, true);
+
+    let kind = extract_summary_token(acc.latest_summary.as_str(), "kind=");
+    let candidate_digest = extract_summary_token(acc.latest_summary.as_str(), "candidate_digest=");
+    let summary_raw = format_backtest_proposal_summary(
+        detector_rule,
+        target_layer,
+        &acc.latest_fix_commit,
+        kind,
+        candidate_digest,
+    );
+    let summary = bounded_summary(&summary_raw);
+    let rationale = RationaleText::try_new(format!(
+        "Backtested rule `{}` achieved a clean catch on fix commit `{}` ({} clean backtest(s), {} active preference match(es), score={score}); decide to ratify for `{}`.",
+        detector_rule.as_str(),
+        acc.latest_fix_commit.as_str(),
+        acc.clean_count,
+        matched_count,
+        target_layer.as_str(),
+    ))
+    .ok();
+
+    let payload = summary.zip(rationale).and_then(|(summary, rationale)| {
+        ProposalPayload::try_new(
+            detector_rule.clone(),
+            target_layer,
+            supersedes_layer,
+            summary,
+            rationale,
+            Some(acc.latest_witness),
+        )
+        .ok()
+    });
+    payload.map(|payload| {
+        let evidence = AlignmentEvidence {
+            matched_preference_rules: matched,
+            recurrence_count: acc.clean_count,
+            current_layer,
+            target_layer,
+            layer_gain,
+            stratum: acc.stratum,
+            has_clean_backtest: true,
+            causal_parents,
+            score,
+        };
+        PromotionProposal {
+            cluster_id: detector_rule.clone(),
+            failure_class: acc.latest_failure_class,
+            source: acc.latest_source,
+            lane: check_challenge_lane(None, score),
+            proposal: payload,
+            stratum: acc.stratum,
+            affected_crates,
+            linked_tags,
+            evidence,
+            paired_compaction: None,
+        }
+    })
+}
+
+fn build_backtest_proposals(log: &SignalLog, report: &PromotionReport) -> Vec<PromotionProposal> {
+    let mut latest_proposal_by_rule: BTreeMap<RuleId, EventId> = BTreeMap::new();
+    let mut decision_idx_by_event: BTreeMap<EventId, usize> = BTreeMap::new();
+    let mut backtests: BTreeMap<RuleId, BacktestCandidateAccumulator> = BTreeMap::new();
+
+    for (idx, accepted) in log.accepted().iter().enumerate() {
+        let event = accepted.payload();
+        match event.body() {
+            SignalBody::Proposal(prop) => {
+                let _ = latest_proposal_by_rule.insert(prop.rule_id().clone(), accepted.id());
+                let _ = decision_idx_by_event.insert(accepted.id(), idx);
+            }
+            SignalBody::HumanRuling(ruling) => {
+                if let Some(slot) = decision_idx_by_event.get_mut(&ruling.target_event) {
+                    *slot = idx;
+                }
+            }
+            SignalBody::Observation(obs) => {
+                let Some(
+                    witness @ ReproWitness::HistoricalBacktest {
+                        fix_commit,
+                        pre_fix_caught,
+                        post_fix_false_positives,
+                        detector_rule,
+                    },
+                ) = &obs.witness
+                else {
+                    continue;
+                };
+                let effective =
+                    effective_claim_status(log, accepted.id()).unwrap_or(event.status());
+                if effective.is_terminal() {
+                    continue;
+                }
+                let verdict = check_backtest_verdict(*pre_fix_caught, *post_fix_false_positives);
+                let failure_class = classify_observation_failure_class(event);
+                let entry = backtests.entry(detector_rule.clone()).or_insert_with(|| {
+                    BacktestCandidateAccumulator {
+                        latest_idx: idx,
+                        latest_verdict: verdict,
+                        latest_fix_commit: fix_commit.clone(),
+                        latest_witness: witness.clone(),
+                        latest_summary: obs.summary.clone(),
+                        latest_source: event.source(),
+                        latest_target_layer: obs.target_layer,
+                        latest_failure_class: failure_class,
+                        stratum: event.stratum(),
+                        clean_count: 0,
+                        crates: BTreeSet::new(),
+                        tags: BTreeSet::new(),
+                        parents: Vec::new(),
+                    }
+                });
+                entry.latest_idx = idx;
+                entry.latest_verdict = verdict;
+                entry.latest_fix_commit = fix_commit.clone();
+                entry.latest_witness = witness.clone();
+                entry.latest_summary = obs.summary.clone();
+                entry.latest_source = event.source();
+                entry.latest_target_layer = obs.target_layer;
+                entry.latest_failure_class = failure_class;
+                if verdict.is_clean_catch() {
+                    entry.clean_count = entry.clean_count.saturating_add(1);
+                }
+                if event.stratum().rank() > entry.stratum.rank() {
+                    entry.stratum = event.stratum();
+                }
+                for krate in event.affected_crates().as_slice() {
+                    let _ = entry.crates.insert(krate.clone());
+                }
+                for tag in event.linked_tags().as_slice() {
+                    let _ = entry.tags.insert(tag.clone());
+                }
+                entry.parents.push(accepted.id());
+            }
+            SignalBody::PreferenceTension(_) => {}
+        }
+    }
+
+    backtests
+        .into_iter()
+        .filter_map(|(detector_rule, acc)| {
+            let (latest_prop_status, backtest_newer) =
+                match latest_proposal_by_rule.get(&detector_rule) {
+                    Some(&prop_id) => (
+                        effective_claim_status(log, prop_id),
+                        decision_idx_by_event
+                            .get(&prop_id)
+                            .is_some_and(|&dec_idx| acc.latest_idx > dec_idx),
+                    ),
+                    None => (None, false),
+                };
+            let presence = check_backtest_proposal_presence(latest_prop_status, backtest_newer);
+            if !check_backtest_proposal_eligibility(acc.latest_verdict, presence).is_eligible() {
+                return None;
+            }
+            build_backtest_promotion_proposal(&detector_rule, acc, report)
+        })
+        .collect()
+}
+
 /// Synthesize alignment-ranked [`PromotionProposal`]s, paired compaction proposals,
 /// and the separate non-suppressed [`OrthogonalChallenge`] lane from `log` and `preferences`.
 #[must_use]
 pub fn plan_promotions(log: &SignalLog, preferences: &[PreferenceRule]) -> PromotionPlan {
     let report = analyze_signal_log(log, preferences);
+    let backtest_proposals = build_backtest_proposals(log, &report);
+    let backtest_rule_ids: BTreeSet<RuleId> =
+        backtest_proposals.iter().map(|p| p.proposal.rule_id().clone()).collect();
+
     let mut proposals: Vec<PromotionProposal> = report
         .clusters
         .iter()
         .filter_map(|cluster| build_promotion_proposal(cluster, &report))
+        .filter(|proposal| !backtest_rule_ids.contains(proposal.proposal.rule_id()))
         .collect();
+    proposals.extend(backtest_proposals);
 
     proposals.sort_by_key(|p| {
         (
             Reverse(p.evidence.score),
             Reverse(p.proposal.target_layer().strength_rank()),
             p.cluster_id.clone(),
+            p.proposal.rule_id().clone(),
         )
     });
 

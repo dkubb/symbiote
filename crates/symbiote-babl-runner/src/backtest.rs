@@ -27,7 +27,7 @@ use symbiote_babl::{
     FootprintLines, FootprintRuntimeMs, GitOid, LinkedTags, MaintenanceFootprint, ProposalPayload,
     ReproWitness, RuleId, SignalBody, SignalEvent, SignalLog, SignalSummary, WorkStratum,
     build_backtest_signal_event, classify_draft_branch_name, evaluate_burndown_gate,
-    format_backtest_summary_text,
+    format_backtest_summary_text, latest_rule_proposal,
 };
 use symbiote_event_log::EventId;
 use symbiote_kernel::sha256_hex;
@@ -849,6 +849,81 @@ verin::verus! {
                     spec_candidate_rule_file_requirement(kind, is_yaml_path),
                     validity,
                 ) == RuleFileResolution::TreatAsInline,
+    {
+    }
+
+    /// Closed three-state remediation classification explaining why a burn-down rule
+    /// failed [`BurndownGateStatus::UnratifiedRule`] and which CLI step comes next.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum UnratifiedRuleGuidance {
+        /// No proposal for `rule_id` is recorded yet: run `sym babl-f propose --record` first.
+        ProposeFirst,
+        /// A non-terminal proposal (`Proposed` or `Contested`) is open: accept it with `sym babl-f decide`.
+        DecideExistingProposal,
+        /// The latest proposal reached a terminal status (`Rejected` or `Superseded`): run a clean backtest and `sym babl-f propose --record`.
+        ReproposeAfterTerminal,
+    }
+
+    /// Spec classification of remediation guidance for an unratified rule given the
+    /// latest recorded proposal's effective [`ClaimStatus`].
+    pub open spec fn spec_classify_unratified_rule_guidance(
+        latest_proposal_status: Option<ClaimStatus>,
+    ) -> UnratifiedRuleGuidance {
+        match latest_proposal_status {
+            None => UnratifiedRuleGuidance::ProposeFirst,
+            Some(status) => {
+                if status.spec_is_terminal() {
+                    UnratifiedRuleGuidance::ReproposeAfterTerminal
+                } else {
+                    UnratifiedRuleGuidance::DecideExistingProposal
+                }
+            }
+        }
+    }
+
+    /// Classify remediation guidance for an unratified rule from its latest recorded
+    /// proposal's effective [`ClaimStatus`].
+    #[must_use]
+    pub const fn classify_unratified_rule_guidance(
+        latest_proposal_status: Option<ClaimStatus>,
+    ) -> (out: UnratifiedRuleGuidance)
+        ensures
+            out == spec_classify_unratified_rule_guidance(latest_proposal_status),
+            (latest_proposal_status is None) <==> (out == UnratifiedRuleGuidance::ProposeFirst),
+            (latest_proposal_status matches Some(s) && s.spec_is_terminal())
+                <==> (out == UnratifiedRuleGuidance::ReproposeAfterTerminal),
+            (latest_proposal_status matches Some(s) && !s.spec_is_terminal())
+                <==> (out == UnratifiedRuleGuidance::DecideExistingProposal),
+    {
+        match latest_proposal_status {
+            None => UnratifiedRuleGuidance::ProposeFirst,
+            Some(status) => {
+                if status.is_terminal() {
+                    UnratifiedRuleGuidance::ReproposeAfterTerminal
+                } else {
+                    UnratifiedRuleGuidance::DecideExistingProposal
+                }
+            }
+        }
+    }
+
+    /// Formal proof that unratified-rule guidance partitions `None`, non-terminal, and
+    /// terminal proposal states completely for every non-`Accepted` rule status.
+    pub(crate) proof fn lemma_unratified_rule_guidance_partition(
+        latest_proposal_status: Option<ClaimStatus>,
+    )
+        requires
+            latest_proposal_status != Some(ClaimStatus::Accepted),
+        ensures
+            (latest_proposal_status is None)
+                <==> (spec_classify_unratified_rule_guidance(latest_proposal_status)
+                    == UnratifiedRuleGuidance::ProposeFirst),
+            (latest_proposal_status matches Some(s) && s.spec_is_terminal())
+                <==> (spec_classify_unratified_rule_guidance(latest_proposal_status)
+                    == UnratifiedRuleGuidance::ReproposeAfterTerminal),
+            (latest_proposal_status matches Some(s) && !s.spec_is_terminal())
+                <==> (spec_classify_unratified_rule_guidance(latest_proposal_status)
+                    == UnratifiedRuleGuidance::DecideExistingProposal),
     {
     }
 }
@@ -3191,6 +3266,31 @@ fn check_ratified_candidate_for_burndown(
     }
 }
 
+fn format_unratified_rule_refusal(
+    rule_id: &RuleId,
+    latest_proposal: Option<(EventId, ClaimStatus)>,
+) -> String {
+    match (classify_unratified_rule_guidance(latest_proposal.map(|(_, s)| s)), latest_proposal) {
+        (UnratifiedRuleGuidance::DecideExistingProposal, Some((prop_id, status))) => format!(
+            "sandboxed burn-down refused by gate `unratified_rule` for rule `{}`: proposal `{prop_id}` for `{}` is `{}`; accept it with `sym babl-f decide --target {prop_id} --verdict accept` before burn-down",
+            rule_id.as_str(),
+            rule_id.as_str(),
+            status.as_str(),
+        ),
+        (UnratifiedRuleGuidance::ReproposeAfterTerminal, Some((prop_id, status))) => format!(
+            "sandboxed burn-down refused by gate `unratified_rule` for rule `{}`: latest proposal `{prop_id}` for `{}` is `{}`; run a clean backtest, then `sym babl-f propose --record`, and accept the new proposal with `sym babl-f decide`",
+            rule_id.as_str(),
+            rule_id.as_str(),
+            status.as_str(),
+        ),
+        _ => format!(
+            "sandboxed burn-down refused by gate `unratified_rule` for rule `{}`: no proposal for `{}` is recorded yet; run `sym babl-f propose --record` first and accept it with `sym babl-f decide`",
+            rule_id.as_str(),
+            rule_id.as_str(),
+        ),
+    }
+}
+
 fn resolve_burndown_plan<'a>(
     log: &SignalLog,
     rule_prefix: &str,
@@ -3250,6 +3350,10 @@ fn resolve_burndown_plan<'a>(
                 ),
             ))
         }
+        (_, BurndownGateStatus::UnratifiedRule, _) => Err(backtest_err(
+            "burndown",
+            format_unratified_rule_refusal(rule_id, latest_rule_proposal(log, rule_id)),
+        )),
         _ => Err(backtest_err(
             "burndown",
             format!(

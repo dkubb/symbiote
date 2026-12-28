@@ -21,8 +21,8 @@ use symbiote_babl::{
     SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary, WorkStratum,
 };
 use symbiote_babl_runner::babl_f::{
-    BablFDecideOptions, BablFProposeOptions, BablFRecordMode, execute_babl_f_decide,
-    execute_babl_f_propose,
+    BablFDecideOptions, BablFProposeOptions, BablFRecordMode, decode_babl_f_signal_log_str,
+    execute_babl_f_decide, execute_babl_f_propose,
 };
 use symbiote_babl_runner::backtest::{
     BACKTEST_RULE_STAGE_PREFIX, BablFBacktestOptions, DEFAULT_BACKTEST_TIMEOUT_SECS,
@@ -1035,9 +1035,10 @@ fn burn_down_after_accepting_all(dir: &Path) -> Result<Result<(), RunnerError>, 
     Ok(execute_babl_f_backtest_with_ports(&opts, &mut tools, &clock, &ids).map(drop))
 }
 
-/// Known flaw: `T-BUG-BACKTEST-RULE-CANNOT-BE-ACCEPTED`. Remove `should_panic` with the fix.
+/// `@BABL-22`: Backtesting a candidate, proposing with `--record`, and accepting
+/// the emitted proposals authorizes burning down that exact candidate without
+/// manual signal-log edits.
 #[test]
-#[should_panic(expected = "a person accepted all, and the burn-down is still refused")]
 fn accepted_backtest_can_be_burned_down() {
     let dir = fresh_dir("accept-all");
     let burned = burn_down_after_accepting_all(&dir);
@@ -1047,4 +1048,184 @@ fn accepted_backtest_can_be_burned_down() {
         burned.is_ok(),
         "a person accepted all, and the burn-down is still refused: {burned:?}"
     );
+}
+
+fn accept_event(
+    opts: &BablFBacktestOptions,
+    target_event: EventId,
+    why: &str,
+    tools: &mut Workshop,
+) -> Result<(), String> {
+    drop(
+        execute_babl_f_decide(
+            &BablFDecideOptions {
+                repo_path: opts.repo_path.clone(),
+                signal_log: opts.signal_log.clone(),
+                target_event,
+                verdict: HumanVerdict::Accepted,
+                rationale: RationaleText::try_new(why.to_owned()).map_err(|e| e.to_string())?,
+                preferences: None,
+                commit_oid: None,
+                supersedes_rule: None,
+                trade_off: None,
+                retirement_gate: None,
+                format: OutputFormat::Json,
+            },
+            tools,
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    Ok(())
+}
+
+/// `@BABL-22`: Two distinct candidates sharing the same failure class and tag each
+/// receive their own proposal; accepting one authorizes burning down that candidate
+/// without authorizing the other, and subsequent `propose --record` preserves the
+/// accepted rule's status.
+#[test]
+fn two_candidates_get_separate_proposals_and_accepting_one_does_not_allow_the_other() {
+    let dir = fresh_dir("two-candidates");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let clock = ManualClock::new();
+    let mut tools = Workshop::new(dir.clone());
+
+    let mut opts_a = base_opts(&dir).expect("opts_a");
+    opts_a.detector_kind = CandidateDetectorKind::AstGrepRule;
+    opts_a.candidate = CandidateSpec::try_new("$X.unwrap()".to_owned()).expect("cand a");
+    let mut opts_b = opts_a.clone();
+    opts_b.candidate = CandidateSpec::try_new("($X.unwrap())".to_owned()).expect("cand b");
+
+    let bt_a =
+        execute_babl_f_backtest_with_ports(&opts_a, &mut tools, &clock, &ids).expect("backtest A");
+    let bt_b =
+        execute_babl_f_backtest_with_ports(&opts_b, &mut tools, &clock, &ids).expect("backtest B");
+    assert_eq!(
+        (bt_a.verdict, bt_b.verdict),
+        (BacktestVerdict::CleanCatch, BacktestVerdict::CleanCatch)
+    );
+    assert_ne!(bt_a.rule_id, bt_b.rule_id);
+
+    let mut burndown_a = opts_a.clone();
+    burndown_a.burndown_mode = BurndownMode::QueuePlanTask;
+    burndown_a.plan_file = Some(PlanPath::try_new("plan.yaml".to_owned()).expect("plan"));
+    let pre_msg = execute_babl_f_backtest_with_ports(&burndown_a, &mut tools, &clock, &ids)
+        .expect_err("burn-down before propose must fail closed")
+        .to_string();
+    assert!(
+        pre_msg.contains(bt_a.rule_id.as_str()) && pre_msg.contains("sym babl-f propose --record")
+    );
+
+    let propose_opts = BablFProposeOptions {
+        repo_path: opts_a.repo_path.clone(),
+        signal_log: opts_a.signal_log.clone(),
+        preferences: None,
+        commit_oid: None,
+        record_mode: BablFRecordMode::AppendToLog,
+        format: OutputFormat::Json,
+    };
+    let proposed = execute_babl_f_propose(&propose_opts, &mut tools).expect("propose");
+    assert!(proposed.plan.proposals.iter().any(|p| p.proposal.rule_id() == &bt_a.rule_id));
+    assert!(proposed.plan.proposals.iter().any(|p| p.proposal.rule_id() == &bt_b.rule_id));
+
+    let (decoded, _) =
+        decode_babl_f_signal_log_str(&fs::read_to_string(dir.join("signals.jsonl")).expect("log"))
+            .expect("decode");
+    let find_prop = |rule: &RuleId| {
+        decoded.accepted().iter().find_map(|acc| match acc.payload().body() {
+            SignalBody::Proposal(p) if p.rule_id() == rule => Some(acc.id()),
+            _ => None,
+        })
+    };
+    let (first_proposal, second_proposal) =
+        (find_prop(&bt_a.rule_id).expect("prop A"), find_prop(&bt_b.rule_id).expect("prop B"));
+    assert_ne!(first_proposal, second_proposal);
+
+    accept_event(&opts_a, first_proposal, "accept A only", &mut tools).expect("accept A");
+    assert!(execute_babl_f_backtest_with_ports(&burndown_a, &mut tools, &clock, &ids).is_ok());
+
+    let mut burndown_b = opts_b.clone();
+    burndown_b.burndown_mode = BurndownMode::QueuePlanTask;
+    burndown_b.plan_file = Some(PlanPath::try_new("plan.yaml".to_owned()).expect("plan"));
+    let msg_b = execute_babl_f_backtest_with_ports(&burndown_b, &mut tools, &clock, &ids)
+        .expect_err("unaccepted candidate B must be refused")
+        .to_string();
+    assert!(
+        msg_b.contains(&second_proposal.to_string())
+            && msg_b.contains(bt_b.rule_id.as_str())
+            && msg_b.contains("sym babl-f decide")
+    );
+
+    let re_proposed = execute_babl_f_propose(&propose_opts, &mut tools).expect("re-propose");
+    assert_eq!(re_proposed.recorded_event_ids, Vec::<EventId>::new());
+    assert!(execute_babl_f_backtest_with_ports(&burndown_a, &mut tools, &clock, &ids).is_ok());
+
+    accept_event(&opts_b, second_proposal, "accept B", &mut tools).expect("accept B");
+    assert!(execute_babl_f_backtest_with_ports(&burndown_b, &mut tools, &clock, &ids).is_ok());
+    drop(fs::remove_dir_all(&dir));
+}
+
+/// `@BABL-22`: No backtest rule proposal is emitted when a candidate's latest
+/// backtest missed the defect (`MissedPreFix`) or had post-fix false positives
+/// (`PostFixFalsePositive`), including when a later non-clean backtest supersedes
+/// an earlier `CleanCatch`.
+#[test]
+fn non_clean_latest_backtest_emits_no_rule_proposal() {
+    let dir = fresh_dir("non-clean-no-proposal");
+    let ids = ManualTempIdPort::new(dir.clone(), NonZeroU32::MIN);
+    let clock = ManualClock::new();
+    let mut tools = Workshop::new(dir.clone());
+
+    // 1. Candidate that misses the pre-fix defect -> MissedPreFix
+    let mut miss_opts = base_opts(&dir).expect("miss_opts");
+    miss_opts.detector_kind = CandidateDetectorKind::AstGrepRule;
+    miss_opts.candidate = CandidateSpec::try_new("$X.never_matches()".to_owned()).expect("miss");
+    let miss_out = execute_babl_f_backtest_with_ports(&miss_opts, &mut tools, &clock, &ids)
+        .expect("miss backtest");
+    assert_eq!(miss_out.verdict, BacktestVerdict::MissedPreFix);
+
+    // 2. Candidate with post-fix false positives -> PostFixFalsePositive
+    let mut fp_opts = miss_opts.clone();
+    fp_opts.candidate = CandidateSpec::try_new("$X.fp_pattern()".to_owned()).expect("fp");
+    tools
+        .ends
+        .extend([ProcessExit::Exited(ExitCode::new(1)), ProcessExit::Exited(ExitCode::new(1))]);
+    let fp_out = execute_babl_f_backtest_with_ports(&fp_opts, &mut tools, &clock, &ids)
+        .expect("fp backtest");
+    assert_eq!(fp_out.verdict, BacktestVerdict::PostFixFalsePositive);
+
+    // 3. Candidate that first gets CleanCatch, then a later PostFixFalsePositive -> suppressed
+    let mut regressed_opts = miss_opts.clone();
+    regressed_opts.candidate = CandidateSpec::try_new("$X.unwrap()".to_owned()).expect("regressed");
+    let clean_first = execute_babl_f_backtest_with_ports(&regressed_opts, &mut tools, &clock, &ids)
+        .expect("clean first");
+    assert_eq!(clean_first.verdict, BacktestVerdict::CleanCatch);
+    tools
+        .ends
+        .extend([ProcessExit::Exited(ExitCode::new(1)), ProcessExit::Exited(ExitCode::new(1))]);
+    let fp_later = execute_babl_f_backtest_with_ports(&regressed_opts, &mut tools, &clock, &ids)
+        .expect("fp later");
+    assert_eq!(fp_later.verdict, BacktestVerdict::PostFixFalsePositive);
+    assert_eq!(clean_first.rule_id, fp_later.rule_id);
+
+    let proposed = execute_babl_f_propose(
+        &BablFProposeOptions {
+            repo_path: miss_opts.repo_path.clone(),
+            signal_log: miss_opts.signal_log.clone(),
+            preferences: None,
+            commit_oid: None,
+            record_mode: BablFRecordMode::AppendToLog,
+            format: OutputFormat::Json,
+        },
+        &mut tools,
+    )
+    .expect("propose");
+    for rule_id in [&miss_out.rule_id, &fp_out.rule_id, &clean_first.rule_id] {
+        assert!(
+            !proposed.plan.proposals.iter().any(|p| p.proposal.rule_id() == rule_id),
+            "non-clean candidate `{}` must not receive a backtest rule proposal",
+            rule_id.as_str(),
+        );
+    }
+
+    drop(fs::remove_dir_all(&dir));
 }

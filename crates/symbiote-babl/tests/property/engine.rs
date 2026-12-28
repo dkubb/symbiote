@@ -1047,3 +1047,243 @@ mod apply_human_ruling {
         }
     }
 }
+
+mod plan_promotions {
+    use super::*;
+
+    struct PropBtObs<'a> {
+        source: SignalSource,
+        stratum: WorkStratum,
+        with_crate: bool,
+        with_tag: bool,
+        summary_text: &'a str,
+        target_layer: Option<PreventionLayer>,
+        detector_rule: &'a str,
+        pre_fix_caught: bool,
+        post_fix_false_positives: u32,
+    }
+
+    fn mk_backtest_obs(spec: &PropBtObs<'_>) -> Result<SignalEvent, TestCaseError> {
+        let crates = if spec.with_crate {
+            let c = CrateName::try_new(String::from("symbiote-babl"))
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            AffectedCrates::try_new(vec![c]).unwrap_or_default()
+        } else {
+            AffectedCrates::empty()
+        };
+        let tags = if spec.with_tag {
+            let t = RequirementTag::parse("@BABL-22")
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            LinkedTags::try_new(vec![t]).unwrap_or_default()
+        } else {
+            LinkedTags::empty()
+        };
+        let rule = RuleId::try_new(String::from(spec.detector_rule))
+            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+        SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: spec.source,
+            stratum: spec.stratum,
+            status: ClaimStatus::Observed,
+            commit_oid: oid()?,
+            affected_crates: crates,
+            linked_tags: tags,
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Observation(ObservationPayload {
+                summary: SignalSummary::try_new(String::from(spec.summary_text))
+                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                target_layer: spec.target_layer,
+                witness: Some(ReproWitness::HistoricalBacktest {
+                    fix_commit: oid()?,
+                    pre_fix_caught: spec.pre_fix_caught,
+                    post_fix_false_positives: spec.post_fix_false_positives,
+                    detector_rule: rule,
+                }),
+            }),
+        })
+        .map_err(|e| TestCaseError::fail(format!("{e:?}")))
+    }
+
+    proptest! {
+        #[test]
+        fn emits_backtest_proposals_only_for_latest_clean_eligible_rules(
+            second_clean in any::<bool>(),
+            second_fp in 0u32..2,
+            reject_then_retest in any::<bool>(),
+            with_tokens in any::<bool>(),
+            collide_cluster_id in any::<bool>(),
+        ) {
+            let mut log = SignalLog::with_defaults();
+            let mut prefs = alloc::vec::Vec::new();
+
+            let rule_primary = if collide_cluster_id {
+                "promote:cluster:static_policy_violation:workspace"
+            } else {
+                "backtest:ast_grep_rule:primary-1111111111111111"
+            };
+            let rule_secondary = "backtest:ast_grep_rule:secondary-2222222222222222";
+            let rule_rejected_obs = "backtest:ast_grep_rule:rej-3333333333333333";
+
+            let sum_primary = if with_tokens {
+                "ToolCandidateBacktested: kind=ast_grep_rule verdict=clean_catch candidate_digest=1111111111111111"
+            } else {
+                "plain backtest without metadata tokens"
+            };
+
+            let ev1 = mk_backtest_obs(&PropBtObs {
+                source: if with_tokens { SignalSource::StaticVerify } else { SignalSource::CrossReview },
+                stratum: WorkStratum::L1,
+                with_crate: !collide_cluster_id,
+                with_tag: !collide_cluster_id,
+                summary_text: sum_primary,
+                target_layer: if with_tokens { Some(PreventionLayer::DeterministicTool) } else { None },
+                detector_rule: rule_primary,
+                pre_fix_caught: true,
+                post_fix_false_positives: 0,
+            })?;
+            let id1 = EventId::try_new(15, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(id1, ev1).is_ok());
+
+            // Second observation on primary: higher stratum L3 and clean catch
+            let ev2 = mk_backtest_obs(&PropBtObs {
+                source: if with_tokens { SignalSource::StaticVerify } else { SignalSource::CrossReview },
+                stratum: WorkStratum::L3,
+                with_crate: !collide_cluster_id,
+                with_tag: !collide_cluster_id,
+                summary_text: sum_primary,
+                target_layer: if with_tokens {
+                    Some(PreventionLayer::DeterministicTool)
+                } else if second_clean {
+                    None
+                } else {
+                    Some(PreventionLayer::TypeShape)
+                },
+                detector_rule: rule_primary,
+                pre_fix_caught: true,
+                post_fix_false_positives: 0,
+            })?;
+            let id2 = EventId::try_new(15, 2).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(id2, ev2).is_ok());
+
+            // Secondary rule under same failure class/tag: either clean, missed, or FP
+            let ev3 = mk_backtest_obs(&PropBtObs {
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L2,
+                with_crate: true,
+                with_tag: true,
+                summary_text: "ToolCandidateBacktested: kind=ast_grep_rule candidate_digest=2222222222222222",
+                target_layer: Some(PreventionLayer::DeterministicTool),
+                detector_rule: rule_secondary,
+                pre_fix_caught: second_clean,
+                post_fix_false_positives: second_fp,
+            })?;
+            let id3 = EventId::try_new(15, 3).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(id3, ev3).is_ok());
+
+            // Rejected observation is skipped when building backtest proposals
+            let ev_rej = mk_backtest_obs(&PropBtObs {
+                source: SignalSource::StaticVerify,
+                stratum: WorkStratum::L2,
+                with_crate: false,
+                with_tag: false,
+                summary_text: "ToolCandidateBacktested: kind=ast_grep_rule candidate_digest=3333333333333333",
+                target_layer: Some(PreventionLayer::DeterministicTool),
+                detector_rule: rule_rejected_obs,
+                pre_fix_caught: true,
+                post_fix_false_positives: 0,
+            })?;
+            let id_rej = EventId::try_new(15, 4).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(id_rej, ev_rej).is_ok());
+            let rej_obs_res = apply_human_ruling(
+                &mut log,
+                &mut prefs,
+                RulingRequest {
+                    event_id: EventId::try_new(14, 1)
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    target_event: id_rej,
+                    verdict: HumanVerdict::Rejected,
+                    commit_oid: oid()?,
+                    rationale: RationaleText::try_new(String::from("reject obs"))
+                        .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                    trade_off: None,
+                    supersedes_rule: None,
+                    retirement_gate: None,
+                },
+            );
+            prop_assert!(rej_obs_res.is_ok());
+
+            let plan = plan_promotions(&log, &prefs);
+            let primary_props: alloc::vec::Vec<_> = plan
+                .proposals
+                .iter()
+                .filter(|p| p.proposal.rule_id().as_str() == rule_primary)
+                .collect();
+            prop_assert_eq!(primary_props.len(), 1);
+            prop_assert!(primary_props[0].evidence.has_clean_backtest);
+            if with_tokens {
+                prop_assert!(primary_props[0].proposal.summary().as_str().contains("kind=ast_grep_rule"));
+                prop_assert!(primary_props[0].proposal.summary().as_str().contains("candidate_digest=1111111111111111"));
+            }
+
+            let has_secondary = plan
+                .proposals
+                .iter()
+                .any(|p| p.proposal.rule_id().as_str() == rule_secondary);
+            prop_assert_eq!(has_secondary, second_clean && second_fp == 0);
+            prop_assert!(!plan.proposals.iter().any(|p| p.proposal.rule_id().as_str() == rule_rejected_obs));
+
+            // Recording the primary proposal suppresses duplicates while active.
+            let prop_ev = primary_props[0]
+                .to_signal_event(oid()?)
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            let prop_id = EventId::try_new(13, 1).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+            prop_assert!(log.admit(prop_id, prop_ev).is_ok());
+            let after_record = plan_promotions(&log, &prefs);
+            prop_assert!(
+                !after_record.proposals.iter().any(|p| p.cluster_id.as_str() == rule_primary)
+            );
+
+            if reject_then_retest {
+                let rej_prop_res = apply_human_ruling(
+                    &mut log,
+                    &mut prefs,
+                    RulingRequest {
+                        event_id: EventId::try_new(14, 2)
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        target_event: prop_id,
+                        verdict: HumanVerdict::Rejected,
+                        commit_oid: oid()?,
+                        rationale: RationaleText::try_new(String::from("reject"))
+                            .map_err(|e| TestCaseError::fail(format!("{e:?}")))?,
+                        trade_off: None,
+                        supersedes_rule: None,
+                        retirement_gate: None,
+                    },
+                );
+                prop_assert!(rej_prop_res.is_ok());
+                let after_reject = plan_promotions(&log, &prefs);
+                prop_assert!(
+                    !after_reject.proposals.iter().any(|p| p.cluster_id.as_str() == rule_primary)
+                );
+
+                let ev_new = mk_backtest_obs(&PropBtObs {
+                    source: SignalSource::StaticVerify,
+                    stratum: WorkStratum::L2,
+                    with_crate: false,
+                    with_tag: false,
+                    summary_text: "ToolCandidateBacktested: kind=ast_grep_rule candidate_digest=4444444444444444",
+                    target_layer: Some(PreventionLayer::DeterministicTool),
+                    detector_rule: rule_primary,
+                    pre_fix_caught: true,
+                    post_fix_false_positives: 0,
+                })?;
+                let id_new = EventId::try_new(15, 5).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                prop_assert!(log.admit(id_new, ev_new).is_ok());
+                let after_retest = plan_promotions(&log, &prefs);
+                prop_assert!(
+                    after_retest.proposals.iter().any(|p| p.cluster_id.as_str() == rule_primary)
+                );
+            }
+        }
+    }
+}

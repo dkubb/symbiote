@@ -1,16 +1,17 @@
 use proptest::prelude::*;
 
 use symbiote_babl::{
-    BacktestVerdict, BurndownGateStatus, BurndownMode, CandidateDetectorKind, ClaimStatus,
-    DraftBranchSafety, FailureClass, HumanVerdict, OrthogonalChallengeKind, PreferenceStatus,
-    PreventionLayer, RetirementGateStatus, SignalBodyKind, SignalLane, SignalSource, WorkStratum,
-    check_alignment_score, check_backtest_verdict, check_body_status_compatible,
-    check_burndown_gate, check_candidate_signal_source, check_candidate_target_layer,
-    check_challenge_lane, check_claim_transition, check_clean_backtest_catch,
-    check_failure_class_target_layer, check_format_version_wire, check_human_verdict_status,
-    check_layer_gain, check_layer_supersedes, check_orthogonal_challenge_kind,
-    check_preference_transition, check_promote_one_layer, check_retirement_gate,
-    check_route_prevention_layer, check_ruling_contradicts_trade_off_winner,
+    BacktestProposalEligibility, BacktestProposalPresence, BacktestVerdict, BurndownGateStatus,
+    BurndownMode, CandidateDetectorKind, ClaimStatus, DraftBranchSafety, FailureClass,
+    HumanVerdict, OrthogonalChallengeKind, PreferenceStatus, PreventionLayer, RetirementGateStatus,
+    SignalBodyKind, SignalLane, SignalSource, WorkStratum, check_alignment_score,
+    check_backtest_proposal_eligibility, check_backtest_proposal_presence, check_backtest_verdict,
+    check_body_status_compatible, check_burndown_gate, check_candidate_signal_source,
+    check_candidate_target_layer, check_challenge_lane, check_claim_transition,
+    check_clean_backtest_catch, check_failure_class_target_layer, check_format_version_wire,
+    check_human_verdict_status, check_layer_gain, check_layer_supersedes,
+    check_orthogonal_challenge_kind, check_preference_transition, check_promote_one_layer,
+    check_retirement_gate, check_route_prevention_layer, check_ruling_contradicts_trade_off_winner,
     check_should_parse_legacy_rationale_markers, check_source_allows_status,
     check_status_applies_rule_transitions, check_verdict_applies_rule_transitions,
 };
@@ -559,6 +560,117 @@ mod check_ruling_contradicts_trade_off_winner {
                 check_ruling_contradicts_trade_off_winner(verdict, targets_winner),
                 expected
             );
+        }
+    }
+}
+
+mod check_backtest_proposal_presence {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn partitions_presence_and_blocks_active_proposals(
+            status in prop::option::of(prop::sample::select(ClaimStatus::members())),
+            newer in any::<bool>(),
+        ) {
+            let presence = check_backtest_proposal_presence(status, newer);
+            match status {
+                None => {
+                    prop_assert_eq!(presence, BacktestProposalPresence::None);
+                    prop_assert!(presence.allows_new_proposal());
+                }
+                Some(s) if !s.is_terminal() => {
+                    prop_assert_eq!(presence, BacktestProposalPresence::Active);
+                    prop_assert!(!presence.allows_new_proposal());
+                }
+                Some(_) if newer => {
+                    prop_assert_eq!(presence, BacktestProposalPresence::TerminalBeforeNewBacktest);
+                    prop_assert!(presence.allows_new_proposal());
+                }
+                Some(_) => {
+                    prop_assert_eq!(presence, BacktestProposalPresence::DecidedForLatestBacktest);
+                    prop_assert!(!presence.allows_new_proposal());
+                }
+            }
+        }
+    }
+}
+
+mod check_backtest_proposal_eligibility {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn matches_clean_catch_and_presence_biconditional(
+            verdict in prop::sample::select(BacktestVerdict::members()),
+            status in prop::option::of(prop::sample::select(ClaimStatus::members())),
+            newer in any::<bool>(),
+        ) {
+            let presence = check_backtest_proposal_presence(status, newer);
+            let elig = check_backtest_proposal_eligibility(verdict, presence);
+            let expected_eligible = verdict.is_clean_catch() && presence.allows_new_proposal();
+            prop_assert_eq!(elig.is_eligible(), expected_eligible);
+            if !verdict.is_clean_catch() {
+                prop_assert!(!elig.is_eligible());
+            }
+            if matches!(status, Some(s) if !s.is_terminal()) {
+                prop_assert_eq!(presence, BacktestProposalPresence::Active);
+                prop_assert!(!elig.is_eligible());
+            }
+            if verdict == BacktestVerdict::MissedPreFix {
+                prop_assert_eq!(elig, BacktestProposalEligibility::SuppressedMissedPreFix);
+            } else if verdict == BacktestVerdict::PostFixFalsePositive {
+                prop_assert_eq!(elig, BacktestProposalEligibility::SuppressedPostFixFalsePositive);
+            } else if presence.allows_new_proposal() {
+                prop_assert_eq!(elig, BacktestProposalEligibility::Eligible);
+            } else {
+                prop_assert_eq!(elig, BacktestProposalEligibility::SuppressedAlreadyRecorded);
+            }
+        }
+    }
+}
+
+mod backtest_proposal_presence {
+    use super::*;
+
+    mod allows_new_proposal {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn agrees_with_non_blocking_variants(
+                status in prop::option::of(prop::sample::select(ClaimStatus::members())),
+                newer in any::<bool>(),
+            ) {
+                let presence = check_backtest_proposal_presence(status, newer);
+                let expected = matches!(
+                    presence,
+                    BacktestProposalPresence::None
+                        | BacktestProposalPresence::TerminalBeforeNewBacktest
+                );
+                prop_assert_eq!(presence.allows_new_proposal(), expected);
+            }
+        }
+    }
+}
+
+mod backtest_proposal_eligibility {
+    use super::*;
+
+    mod is_eligible {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_true_iff_variant_is_eligible(
+                verdict in prop::sample::select(BacktestVerdict::members()),
+                status in prop::option::of(prop::sample::select(ClaimStatus::members())),
+                newer in any::<bool>(),
+            ) {
+                let presence = check_backtest_proposal_presence(status, newer);
+                let elig = check_backtest_proposal_eligibility(verdict, presence);
+                prop_assert_eq!(elig.is_eligible(), elig == BacktestProposalEligibility::Eligible);
+            }
         }
     }
 }

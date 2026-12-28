@@ -32,15 +32,16 @@ use symbiote_babl_runner::backtest::{
     DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome,
     DraftBranchCommitAction, DraftBranchName, DraftBranchRefAvailability, QueuePlanTaskDisposition,
     RatifiedCandidateCheck, ResolvedCandidateContent, RuleFileResolution, RuleFileTargetValidity,
-    StagedRuleFile, admit_and_encode_backtest_event, ast_grep_rule_yaml_has_fix,
-    autofix_command_spec, autofix_tool_fits_detector, build_ast_grep_inline_pattern_rule,
-    build_backtest_event_from_summary, build_maintenance_footprint,
-    candidate_rule_file_requirement, candidate_short_digest_hex, clamp_finding_count,
-    classify_detector_outcome, classify_detector_run, classify_draft_branch_ref_check,
-    classify_queue_plan_task_outcome, classify_rule_file_target, dag_chart_add_command_spec,
-    dag_chart_show_command_spec, decide_backtest_evaluation, decide_draft_branch_commit,
-    decide_rule_file_resolution, default_autofix_tool_for, derive_burndown_task_id,
-    derive_default_rule_id_with_content, derive_default_rule_id_with_prefix, detector_command_spec,
+    StagedRuleFile, UnratifiedRuleGuidance, admit_and_encode_backtest_event,
+    ast_grep_rule_yaml_has_fix, autofix_command_spec, autofix_tool_fits_detector,
+    build_ast_grep_inline_pattern_rule, build_backtest_event_from_summary,
+    build_maintenance_footprint, candidate_rule_file_requirement, candidate_short_digest_hex,
+    clamp_finding_count, classify_detector_outcome, classify_detector_run,
+    classify_draft_branch_ref_check, classify_queue_plan_task_outcome, classify_rule_file_target,
+    classify_unratified_rule_guidance, dag_chart_add_command_spec, dag_chart_show_command_spec,
+    decide_backtest_evaluation, decide_draft_branch_commit, decide_rule_file_resolution,
+    default_autofix_tool_for, derive_burndown_task_id, derive_default_rule_id_with_content,
+    derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
     execute_babl_f_backtest_with_programs, execute_draft_branch_burndown,
     existing_burndown_task_matches_json, format_burndown_task_description,
@@ -2531,6 +2532,104 @@ mod execute_babl_f_backtest_with_programs {
         .expect_err("colliding stage directory must fail closed");
         assert!(collide_err.to_string().contains("create staged rule directory"));
 
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn emits_clear_refusal_messages_for_missing_open_and_rejected_proposals() -> Result<(), String>
+    {
+        let dir = fresh_dir("unratified-msg-prog");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(31).ok_or("nz")?);
+        let oid = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
+        let rule_id = RuleId::try_new("team:unratified".to_owned()).map_err(|e| e.to_string())?;
+        let mut opts = base_opts(&dir)?;
+        opts.rule_id = Some(rule_id.clone());
+        opts.burndown_mode = BurndownMode::QueuePlanTask;
+
+        let mut runner = ScriptedRunner::new(Vec::new());
+        let run_err = |r: &mut ScriptedRunner| {
+            execute_babl_f_backtest_with_programs(
+                &opts,
+                r,
+                &clock,
+                &temp_id,
+                BacktestRuntimeBins::DEFAULT,
+            )
+            .err()
+            .map(|e| e.to_string())
+        };
+        let err_none = run_err(&mut runner).ok_or("no proposal must fail")?;
+        assert!(err_none.contains("team:unratified"));
+        assert!(err_none.contains("sym babl-f propose --record"));
+
+        let log_path = dir.join("signals.jsonl");
+        let prop_id = EventId::try_new(13, 1).map_err(|e| format!("{e:?}"))?;
+        let prop_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::StaticVerify,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Proposed,
+            commit_oid: oid.clone(),
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::empty(),
+            body: SignalBody::Proposal(
+                ProposalPayload::try_new(
+                    rule_id,
+                    PreventionLayer::DeterministicTool,
+                    None,
+                    SignalSummary::try_new("ban unwrap".to_owned()).map_err(|e| e.to_string())?,
+                    RationaleText::try_new("rationale".to_owned()).map_err(|e| e.to_string())?,
+                    None,
+                )
+                .map_err(|e| e.to_string())?,
+            ),
+        })
+        .map_err(|e| e.to_string())?;
+        let mut log = SignalLog::with_defaults();
+        let acc_p = log.admit(prop_id, prop_ev).map_err(|e| format!("{e:?}"))?;
+        fs::write(&log_path, format!("{}\n", encode_babl_signal_record(&acc_p)))
+            .map_err(|e| e.to_string())?;
+
+        let err_open = run_err(&mut runner).ok_or("open proposal must fail")?;
+        assert!(err_open.contains("sym babl-f decide --target 13:1 --verdict accept"));
+
+        let ruling_id = EventId::try_new(14, 1).map_err(|e| format!("{e:?}"))?;
+        let ruling_ev = SignalEvent::try_new(SignalEventParams {
+            format_version: FormatVersion::V1,
+            source: SignalSource::HumanRuling,
+            stratum: WorkStratum::L2,
+            status: ClaimStatus::Rejected,
+            commit_oid: oid,
+            affected_crates: AffectedCrates::empty(),
+            linked_tags: LinkedTags::empty(),
+            causal_parents: CausalParents::try_new(vec![prop_id]).map_err(|e| e.to_string())?,
+            body: SignalBody::HumanRuling(HumanRulingPayload {
+                target_event: prop_id,
+                verdict: HumanVerdict::Rejected,
+                rationale: RationaleText::try_new("no".to_owned()).map_err(|e| e.to_string())?,
+                trade_off: None,
+                rule_transitions: None,
+            }),
+        })
+        .map_err(|e| e.to_string())?;
+        let acc_r = log.admit(ruling_id, ruling_ev).map_err(|e| format!("{e:?}"))?;
+        fs::write(
+            &log_path,
+            format!(
+                "{}\n{}\n",
+                encode_babl_signal_record(&acc_p),
+                encode_babl_signal_record(&acc_r)
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let err_rej = run_err(&mut runner).ok_or("rejected proposal must fail")?;
+        assert!(err_rej.contains("13:1"));
+        assert!(err_rej.contains("rejected"));
+        assert!(err_rej.contains("sym babl-f propose --record"));
         drop(fs::remove_dir_all(&dir));
         Ok(())
     }
@@ -5561,5 +5660,22 @@ mod prepare_staged_rule_file {
 
         drop(fs::remove_dir_all(&dir));
         Ok(())
+    }
+}
+
+mod classify_unratified_rule_guidance {
+    use super::*;
+
+    #[test]
+    fn classifies_all_unratified_proposal_states() {
+        assert_eq!(classify_unratified_rule_guidance(None), UnratifiedRuleGuidance::ProposeFirst);
+        for &status in ClaimStatus::members() {
+            let expected = if status.is_terminal() {
+                UnratifiedRuleGuidance::ReproposeAfterTerminal
+            } else {
+                UnratifiedRuleGuidance::DecideExistingProposal
+            };
+            assert_eq!(classify_unratified_rule_guidance(Some(status)), expected);
+        }
     }
 }

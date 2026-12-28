@@ -15,7 +15,7 @@ use symbiote_babl::{
     ObservationPayload, PreventionLayer, ProposalPayload, RationaleText, ReproWitness, RuleId,
     SignalBody, SignalEvent, SignalEventParams, SignalLog, SignalSource, SignalSummary,
     WorkStratum, build_backtest_signal_event, classify_draft_branch_name, effective_rule_status,
-    evaluate_burndown_gate, format_backtest_summary_text,
+    evaluate_burndown_gate, format_backtest_summary_text, latest_rule_proposal,
 };
 
 fn oid_from_byte(b: u8) -> Option<GitOid> {
@@ -287,6 +287,7 @@ proptest! {
             EventId::try_new(2, 1),
         ) {
             // Empty log => None
+            prop_assert_eq!(latest_rule_proposal(&log, &r_target), None);
             prop_assert_eq!(effective_rule_status(&log, &r_target), None);
             if let Ok(obs) = SignalEvent::try_new(SignalEventParams {
                 format_version: FormatVersion::V1,
@@ -370,6 +371,7 @@ proptest! {
             }
 
             let expected_status = if ratify { ClaimStatus::Accepted } else { ClaimStatus::Proposed };
+            prop_assert_eq!(latest_rule_proposal(&log, &r_target), Some((id_prop, expected_status)));
             prop_assert_eq!(effective_rule_status(&log, &r_target), Some(expected_status));
 
             let gate = evaluate_burndown_gate(&log, &r_target, mode, branch);
@@ -394,6 +396,231 @@ proptest! {
                 }
             };
             prop_assert_eq!(gate, expected_gate);
+        }
+    }
+}
+
+mod latest_rule_proposal {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn returns_none_without_proposal_and_latest_id_with_effective_status(
+            add_second in any::<bool>(),
+            verdict in prop::option::of(prop::sample::select(HumanVerdict::members())),
+        ) {
+            let mut log = SignalLog::with_defaults();
+            if let (Some(commit), Ok(target), Ok(other), Ok(sum), Ok(rat)) = (
+                oid_from_byte(5),
+                RuleId::try_new(String::from("rule:prop-latest")),
+                RuleId::try_new(String::from("rule:prop-other")),
+                SignalSummary::try_new(String::from("summary")),
+                RationaleText::try_new(String::from("rationale")),
+            ) {
+                prop_assert_eq!(latest_rule_proposal(&log, &target), None);
+                if let (Ok(id_obs), Ok(obs)) = (
+                    EventId::try_new(1, 1),
+                    SignalEvent::try_new(SignalEventParams {
+                        format_version: FormatVersion::V1,
+                        source: SignalSource::StaticVerify,
+                        stratum: WorkStratum::L2,
+                        status: ClaimStatus::Observed,
+                        commit_oid: commit.clone(),
+                        affected_crates: AffectedCrates::empty(),
+                        linked_tags: LinkedTags::empty(),
+                        causal_parents: CausalParents::empty(),
+                        body: SignalBody::Observation(ObservationPayload {
+                            summary: sum.clone(),
+                            target_layer: None,
+                            witness: None,
+                        }),
+                    }),
+                ) {
+                    prop_assert!(log.admit(id_obs, obs).is_ok());
+                }
+                if let (Ok(id_other), Ok(p_other)) = (
+                    EventId::try_new(1, 2),
+                    ProposalPayload::try_new(
+                        other,
+                        PreventionLayer::DeterministicTool,
+                        None,
+                        sum.clone(),
+                        rat.clone(),
+                        None,
+                    ),
+                ) && let Ok(ev_other) = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::StaticVerify,
+                    stratum: WorkStratum::L2,
+                    status: ClaimStatus::Proposed,
+                    commit_oid: commit.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: SignalBody::Proposal(p_other),
+                }) {
+                    prop_assert!(log.admit(id_other, ev_other).is_ok());
+                }
+                prop_assert_eq!(latest_rule_proposal(&log, &target), None);
+
+                if let (Ok(p1), Ok(p1_payload)) = (
+                    EventId::try_new(1, 3),
+                    ProposalPayload::try_new(
+                        target.clone(),
+                        PreventionLayer::DeterministicTool,
+                        None,
+                        sum.clone(),
+                        rat.clone(),
+                        None,
+                    ),
+                ) && let Ok(ev1) = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::StaticVerify,
+                    stratum: WorkStratum::L2,
+                    status: ClaimStatus::Proposed,
+                    commit_oid: commit.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: SignalBody::Proposal(p1_payload),
+                }) {
+                    prop_assert!(log.admit(p1, ev1).is_ok());
+                    let mut latest_id = p1;
+                    if add_second
+                        && let (Ok(p2), Ok(p2_payload)) = (
+                            EventId::try_new(1, 4),
+                            ProposalPayload::try_new(
+                                target.clone(),
+                                PreventionLayer::DeterministicTool,
+                                None,
+                                sum,
+                                rat.clone(),
+                                None,
+                            ),
+                        )
+                        && let Ok(ev2) = SignalEvent::try_new(SignalEventParams {
+                            format_version: FormatVersion::V1,
+                            source: SignalSource::StaticVerify,
+                            stratum: WorkStratum::L2,
+                            status: ClaimStatus::Proposed,
+                            commit_oid: commit.clone(),
+                            affected_crates: AffectedCrates::empty(),
+                            linked_tags: LinkedTags::empty(),
+                            causal_parents: CausalParents::empty(),
+                            body: SignalBody::Proposal(p2_payload),
+                        })
+                    {
+                        prop_assert!(log.admit(p2, ev2).is_ok());
+                        latest_id = p2;
+                    }
+
+                    let mut expected_status = ClaimStatus::Proposed;
+                    if let Some(v) = verdict
+                        && v != HumanVerdict::Deferred
+                        && let (Ok(rid), Ok(parents)) =
+                            (EventId::try_new(2, 1), CausalParents::try_new(vec![latest_id]))
+                        && let Ok(r_ev) = SignalEvent::try_new(SignalEventParams {
+                            format_version: FormatVersion::V1,
+                            source: SignalSource::HumanRuling,
+                            stratum: WorkStratum::L2,
+                            status: v.resulting_claim_status(),
+                            commit_oid: commit,
+                            affected_crates: AffectedCrates::empty(),
+                            linked_tags: LinkedTags::empty(),
+                            causal_parents: parents,
+                            body: SignalBody::HumanRuling(HumanRulingPayload {
+                                target_event: latest_id,
+                                verdict: v,
+                                rationale: rat,
+                                trade_off: None,
+                                rule_transitions: None,
+                            }),
+                        })
+                    {
+                        prop_assert!(log.admit(rid, r_ev).is_ok());
+                        expected_status = v.resulting_claim_status();
+                    }
+                    prop_assert_eq!(
+                        latest_rule_proposal(&log, &target),
+                        Some((latest_id, expected_status))
+                    );
+                }
+            }
+        }
+    }
+}
+
+mod effective_rule_status {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn equals_status_component_of_latest_rule_proposal(
+            add_proposal in any::<bool>(),
+            verdict in prop::option::of(prop::sample::select(HumanVerdict::members())),
+        ) {
+            let mut log = SignalLog::with_defaults();
+            if let (Some(commit), Ok(target), Ok(sum), Ok(rat)) = (
+                oid_from_byte(7),
+                RuleId::try_new(String::from("rule:prop-status")),
+                SignalSummary::try_new(String::from("summary")),
+                RationaleText::try_new(String::from("rationale")),
+            ) {
+                if add_proposal
+                    && let (Ok(pid), Ok(payload)) = (
+                        EventId::try_new(1, 1),
+                        ProposalPayload::try_new(
+                            target.clone(),
+                            PreventionLayer::DeterministicTool,
+                            None,
+                            sum,
+                            rat.clone(),
+                            None,
+                        ),
+                    )
+                    && let Ok(ev) = SignalEvent::try_new(SignalEventParams {
+                        format_version: FormatVersion::V1,
+                        source: SignalSource::StaticVerify,
+                        stratum: WorkStratum::L2,
+                        status: ClaimStatus::Proposed,
+                        commit_oid: commit.clone(),
+                        affected_crates: AffectedCrates::empty(),
+                        linked_tags: LinkedTags::empty(),
+                        causal_parents: CausalParents::empty(),
+                        body: SignalBody::Proposal(payload),
+                    })
+                {
+                    prop_assert!(log.admit(pid, ev).is_ok());
+                    if let Some(v) = verdict
+                        && v != HumanVerdict::Deferred
+                        && let (Ok(rid), Ok(parents)) =
+                            (EventId::try_new(2, 1), CausalParents::try_new(vec![pid]))
+                        && let Ok(r_ev) = SignalEvent::try_new(SignalEventParams {
+                            format_version: FormatVersion::V1,
+                            source: SignalSource::HumanRuling,
+                            stratum: WorkStratum::L2,
+                            status: v.resulting_claim_status(),
+                            commit_oid: commit,
+                            affected_crates: AffectedCrates::empty(),
+                            linked_tags: LinkedTags::empty(),
+                            causal_parents: parents,
+                            body: SignalBody::HumanRuling(HumanRulingPayload {
+                                target_event: pid,
+                                verdict: v,
+                                rationale: rat,
+                                trade_off: None,
+                                rule_transitions: None,
+                            }),
+                        })
+                    {
+                        prop_assert!(log.admit(rid, r_ev).is_ok());
+                    }
+                }
+                prop_assert_eq!(
+                    effective_rule_status(&log, &target),
+                    latest_rule_proposal(&log, &target).map(|(_, st)| st)
+                );
+            }
         }
     }
 }

@@ -33,15 +33,16 @@ use symbiote_babl_runner::backtest::{
     DEFAULT_BACKTEST_PLAN_FILE, DEFAULT_BACKTEST_TIMEOUT_SECS, DetectorRunOutcome,
     DraftBranchCommitAction, DraftBranchName, DraftBranchRefAvailability, QueuePlanTaskDisposition,
     RatifiedCandidateCheck, ResolvedCandidateContent, RuleFileResolution, RuleFileTargetValidity,
-    admit_and_encode_backtest_event, ast_grep_rule_yaml_has_fix, autofix_command_spec,
-    autofix_tool_fits_detector, build_ast_grep_inline_pattern_rule,
+    UnratifiedRuleGuidance, admit_and_encode_backtest_event, ast_grep_rule_yaml_has_fix,
+    autofix_command_spec, autofix_tool_fits_detector, build_ast_grep_inline_pattern_rule,
     build_backtest_event_from_summary, build_maintenance_footprint,
     candidate_rule_file_requirement, candidate_short_digest_hex, clamp_finding_count,
     classify_detector_outcome, classify_detector_run, classify_draft_branch_ref_check,
-    classify_queue_plan_task_outcome, classify_rule_file_target, dag_chart_add_command_spec,
-    dag_chart_show_command_spec, decide_backtest_evaluation, decide_draft_branch_commit,
-    decide_rule_file_resolution, default_autofix_tool_for, derive_burndown_task_id,
-    derive_default_rule_id_with_content, derive_default_rule_id_with_prefix, detector_command_spec,
+    classify_queue_plan_task_outcome, classify_rule_file_target, classify_unratified_rule_guidance,
+    dag_chart_add_command_spec, dag_chart_show_command_spec, decide_backtest_evaluation,
+    decide_draft_branch_commit, decide_rule_file_resolution, default_autofix_tool_for,
+    derive_burndown_task_id, derive_default_rule_id_with_content,
+    derive_default_rule_id_with_prefix, detector_command_spec,
     evaluate_commit_in_detached_worktree, execute_babl_f_backtest_with_ports,
     execute_babl_f_backtest_with_programs, execute_draft_branch_burndown,
     existing_burndown_task_matches_json, format_burndown_task_description,
@@ -2091,6 +2092,129 @@ mod execute_babl_f_backtest_with_programs {
                             )
                             .is_err()
                         );
+                    }
+                }
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+
+        #[test]
+        fn formats_unratified_rule_refusals_across_proposal_states(
+            reject_open in any::<bool>(),
+        ) {
+            let dir = fresh_prop_dir("rti-prog-unratified-msg");
+            let log_file = dir.join("signals.jsonl");
+            if let (Ok(fix_commit), Ok(candidate), Ok(repo_path), Ok(scratch_dir), Ok(signal_log), Ok(rule_id), Some(nz)) = (
+                GitOid::try_new(FIX_OID),
+                CandidateSpec::try_new("clippy::unwrap_used".to_owned()),
+                WatchRepoPath::try_new(dir.to_string_lossy().into_owned()),
+                WatchScratchDir::try_new(dir.join("sc").to_string_lossy().into_owned()),
+                SignalLogPath::try_new(log_file.to_string_lossy().into_owned()),
+                RuleId::try_new("team:prop-unratified-prog".to_owned()),
+                NonZeroU32::new(42),
+            ) {
+                let clock = ManualClock::new();
+                let temp_id = ManualTempIdPort::new(dir.clone(), nz);
+                let opts = BablFBacktestOptions {
+                    fix_commit: fix_commit.clone(),
+                    candidate,
+                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                    rule_id: Some(rule_id.clone()),
+                    repo_path,
+                    scratch_dir: Some(scratch_dir),
+                    signal_log: Some(signal_log),
+                    timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                    stratum: WorkStratum::L2,
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    burndown_mode: BurndownMode::QueuePlanTask,
+                    plan_file: None,
+                    draft_branch: None,
+                    autofix_tool: None,
+                    format: OutputFormat::Json,
+                };
+                let mut runner = PropRunner::new(Vec::new());
+                let res_none = execute_babl_f_backtest_with_programs(
+                    &opts,
+                    &mut runner,
+                    &clock,
+                    &temp_id,
+                    BacktestRuntimeBins::DEFAULT,
+                );
+                prop_assert!(res_none.is_err());
+                if let Err(err) = res_none {
+                    prop_assert!(err.to_string().contains("sym babl-f propose --record"));
+                }
+
+                if let (Ok(prop_id), Ok(ruling_id), Ok(sum), Ok(rat)) = (
+                    EventId::try_new(13, 1),
+                    EventId::try_new(14, 1),
+                    SignalSummary::try_new("ban unwrap".to_owned()),
+                    RationaleText::try_new("rationale".to_owned()),
+                ) && let Ok(payload) = ProposalPayload::try_new(
+                    rule_id,
+                    PreventionLayer::DeterministicTool,
+                    None,
+                    sum,
+                    rat.clone(),
+                    None,
+                ) && let Ok(prop_ev) = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::StaticVerify,
+                    stratum: WorkStratum::L2,
+                    status: ClaimStatus::Proposed,
+                    commit_oid: fix_commit.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: SignalBody::Proposal(payload),
+                }) {
+                    let mut log = SignalLog::with_defaults();
+                    if let Ok(acc_p) = log.admit(prop_id, prop_ev) {
+                        let mut content = format!("{}\n", encode_babl_signal_record(&acc_p));
+                        if reject_open
+                            && let Ok(parents) = CausalParents::try_new(vec![prop_id])
+                            && let Ok(r_ev) = SignalEvent::try_new(SignalEventParams {
+                                format_version: FormatVersion::V1,
+                                source: SignalSource::HumanRuling,
+                                stratum: WorkStratum::L2,
+                                status: ClaimStatus::Rejected,
+                                commit_oid: fix_commit,
+                                affected_crates: AffectedCrates::empty(),
+                                linked_tags: LinkedTags::empty(),
+                                causal_parents: parents,
+                                body: SignalBody::HumanRuling(HumanRulingPayload {
+                                    target_event: prop_id,
+                                    verdict: HumanVerdict::Rejected,
+                                    rationale: rat,
+                                    trade_off: None,
+                                    rule_transitions: None,
+                                }),
+                            })
+                            && let Ok(acc_r) = log.admit(ruling_id, r_ev)
+                        {
+                            use core::fmt::Write as _;
+                            let _ = writeln!(content, "{}", encode_babl_signal_record(&acc_r));
+                        }
+                        if fs::write(&log_file, content).is_ok() {
+                            let res = execute_babl_f_backtest_with_programs(
+                                &opts,
+                                &mut runner,
+                                &clock,
+                                &temp_id,
+                                BacktestRuntimeBins::DEFAULT,
+                            );
+                            prop_assert!(res.is_err());
+                            if let Err(err) = res {
+                                let msg = err.to_string();
+                                prop_assert!(msg.contains("13:1"));
+                                if reject_open {
+                                    prop_assert!(msg.contains("sym babl-f propose --record"));
+                                } else {
+                                    prop_assert!(msg.contains("sym babl-f decide --target 13:1 --verdict accept"));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4442,6 +4566,142 @@ mod prepare_staged_rule_file {
                 prop_assert!(prepare_staged_rule_file(&dir, &fix_oid, &tdup, &bytes_b).is_err());
                 let huge = PathBuf::from("a".repeat(4080));
                 prop_assert!(prepare_staged_rule_file(&huge, &fix_oid, &ta, &bytes_a).is_err());
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod classify_unratified_rule_guidance {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn partitions_guidance_and_formats_refusals(
+            status in prop::option::of(prop::sample::select(ClaimStatus::members())),
+            reject_open in any::<bool>(),
+        ) {
+            let guidance = classify_unratified_rule_guidance(status);
+            match status {
+                None => prop_assert_eq!(guidance, UnratifiedRuleGuidance::ProposeFirst),
+                Some(s) if s.is_terminal() => {
+                    prop_assert_eq!(guidance, UnratifiedRuleGuidance::ReproposeAfterTerminal);
+                }
+                Some(_) => {
+                    prop_assert_eq!(guidance, UnratifiedRuleGuidance::DecideExistingProposal);
+                }
+            }
+
+            let dir = fresh_prop_dir("rti-unratified-msg");
+            let log_file = dir.join("signals.jsonl");
+            if let (Ok(fix_commit), Ok(candidate), Ok(repo_path), Ok(scratch_dir), Ok(signal_log), Ok(rule_id), Some(nz)) = (
+                GitOid::try_new(FIX_OID),
+                CandidateSpec::try_new("clippy::unwrap_used".to_owned()),
+                WatchRepoPath::try_new(dir.to_string_lossy().into_owned()),
+                WatchScratchDir::try_new(dir.join("sc").to_string_lossy().into_owned()),
+                SignalLogPath::try_new(log_file.to_string_lossy().into_owned()),
+                RuleId::try_new("team:prop-unratified".to_owned()),
+                NonZeroU32::new(41),
+            ) {
+                let clock = ManualClock::new();
+                let temp_id = ManualTempIdPort::new(dir.clone(), nz);
+                let opts = BablFBacktestOptions {
+                    fix_commit: fix_commit.clone(),
+                    candidate,
+                    detector_kind: CandidateDetectorKind::ClippyConfig,
+                    rule_id: Some(rule_id.clone()),
+                    repo_path,
+                    scratch_dir: Some(scratch_dir),
+                    signal_log: Some(signal_log),
+                    timeout_secs: CliTimeoutSecs::const_new::<DEFAULT_BACKTEST_TIMEOUT_SECS>(),
+                    stratum: WorkStratum::L2,
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    burndown_mode: BurndownMode::QueuePlanTask,
+                    plan_file: None,
+                    draft_branch: None,
+                    autofix_tool: None,
+                    format: OutputFormat::Json,
+                };
+                let mut runner = PropRunner::new(Vec::new());
+                let res_none = execute_babl_f_backtest_with_ports(&opts, &mut runner, &clock, &temp_id);
+                prop_assert!(res_none.is_err());
+                if let Err(err) = res_none {
+                    prop_assert!(err.to_string().contains("sym babl-f propose --record"));
+                }
+
+                if let (Ok(prop_id), Ok(ruling_id), Ok(sum), Ok(rat)) = (
+                    EventId::try_new(13, 1),
+                    EventId::try_new(14, 1),
+                    SignalSummary::try_new("ban unwrap".to_owned()),
+                    RationaleText::try_new("rationale".to_owned()),
+                ) && let Ok(payload) = ProposalPayload::try_new(
+                    rule_id,
+                    PreventionLayer::DeterministicTool,
+                    None,
+                    sum,
+                    rat.clone(),
+                    None,
+                ) && let Ok(prop_ev) = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::StaticVerify,
+                    stratum: WorkStratum::L2,
+                    status: ClaimStatus::Proposed,
+                    commit_oid: fix_commit.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: SignalBody::Proposal(payload),
+                }) {
+                    let mut log = SignalLog::with_defaults();
+                    if let Ok(acc_p) = log.admit(prop_id, prop_ev) {
+                        let mut content = format!("{}\n", encode_babl_signal_record(&acc_p));
+                        if reject_open
+                            && let Ok(parents) = CausalParents::try_new(vec![prop_id])
+                            && let Ok(r_ev) = SignalEvent::try_new(SignalEventParams {
+                                format_version: FormatVersion::V1,
+                                source: SignalSource::HumanRuling,
+                                stratum: WorkStratum::L2,
+                                status: ClaimStatus::Rejected,
+                                commit_oid: fix_commit,
+                                affected_crates: AffectedCrates::empty(),
+                                linked_tags: LinkedTags::empty(),
+                                causal_parents: parents,
+                                body: SignalBody::HumanRuling(HumanRulingPayload {
+                                    target_event: prop_id,
+                                    verdict: HumanVerdict::Rejected,
+                                    rationale: rat,
+                                    trade_off: None,
+                                    rule_transitions: None,
+                                }),
+                            })
+                            && let Ok(acc_r) = log.admit(ruling_id, r_ev)
+                        {
+                            content.push_str(&encode_babl_signal_record(&acc_r));
+                            content.push('\n');
+                        }
+                        if fs::write(&log_file, content).is_ok() {
+                            let res = execute_babl_f_backtest_with_ports(
+                                &opts,
+                                &mut runner,
+                                &clock,
+                                &temp_id,
+                            );
+                            prop_assert!(res.is_err());
+                            if let Err(err) = res {
+                                let msg = err.to_string();
+                                prop_assert!(msg.contains("13:1"));
+                                if reject_open {
+                                    prop_assert!(msg.contains("sym babl-f propose --record"));
+                                } else {
+                                    prop_assert!(msg.contains("sym babl-f decide --target 13:1 --verdict accept"));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             drop(fs::remove_dir_all(&dir));
         }

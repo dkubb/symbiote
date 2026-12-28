@@ -1267,12 +1267,105 @@ mod execute_babl_f_propose_with_store {
                     symbiote_babl_runner::execute_babl_f_propose_with_store(
                         &mut cap,
                         &[],
-                        path,
+                        path.clone(),
                         None,
                         BablFRecordMode::AppendToLog,
                     )
                     .is_err()
                 );
+
+                // Backtest candidate recording & re-proposal after rejection + new clean backtest.
+                if let (Some(oid), Ok(r_a), Ok(id_bt1), Ok(id_bt2), Ok(id_rej), Ok(sum), Ok(rat)) = (
+                    prop_oid(),
+                    RuleId::try_new("backtest:ast_grep_rule:store-prop-1111111111111111".to_owned()),
+                    EventId::try_new(15, 1),
+                    EventId::try_new(15, 2),
+                    EventId::try_new(14, 1),
+                    SignalSummary::try_new(
+                        "ToolCandidateBacktested: kind=ast_grep_rule verdict=clean_catch candidate_digest=1111111111111111".to_owned(),
+                    ),
+                    RationaleText::try_new("reject".to_owned()),
+                ) && let Ok(bt_ev) = SignalEvent::try_new(SignalEventParams {
+                    format_version: FormatVersion::V1,
+                    source: SignalSource::StaticVerify,
+                    stratum: WorkStratum::L2,
+                    status: ClaimStatus::Observed,
+                    commit_oid: oid.clone(),
+                    affected_crates: AffectedCrates::empty(),
+                    linked_tags: LinkedTags::empty(),
+                    causal_parents: CausalParents::empty(),
+                    body: SignalBody::Observation(ObservationPayload {
+                        summary: sum,
+                        target_layer: Some(PreventionLayer::DeterministicTool),
+                        witness: Some(symbiote_babl::ReproWitness::HistoricalBacktest {
+                            fix_commit: oid.clone(),
+                            pre_fix_caught: true,
+                            post_fix_false_positives: 0,
+                            detector_rule: r_a.clone(),
+                        }),
+                    }),
+                }) {
+                    let mut bt_store = InMemorySignalLogStore::new();
+                    drop(bt_store.append_event(id_bt1, bt_ev.clone()));
+                    if let Ok(first) = symbiote_babl_runner::execute_babl_f_propose_with_store(
+                        &mut bt_store,
+                        &[],
+                        path.clone(),
+                        Some(&oid),
+                        BablFRecordMode::AppendToLog,
+                    ) {
+                        prop_assert_eq!(first.recorded_event_ids.len(), 2);
+                    }
+                    if let Some(prop_id) = bt_store.signal_log().accepted().iter().find_map(|acc| {
+                        match acc.payload().body() {
+                            SignalBody::Proposal(p) if p.rule_id() == &r_a => Some(acc.id()),
+                            _ => None,
+                        }
+                    }) && let Ok(parents) = CausalParents::try_new(vec![prop_id])
+                        && let Ok(rej_ev) = SignalEvent::try_new(SignalEventParams {
+                            format_version: FormatVersion::V1,
+                            source: SignalSource::HumanRuling,
+                            stratum: WorkStratum::L2,
+                            status: ClaimStatus::Rejected,
+                            commit_oid: oid.clone(),
+                            affected_crates: AffectedCrates::empty(),
+                            linked_tags: LinkedTags::empty(),
+                            causal_parents: parents,
+                            body: SignalBody::HumanRuling(symbiote_babl::HumanRulingPayload {
+                                target_event: prop_id,
+                                verdict: HumanVerdict::Rejected,
+                                rationale: rat,
+                                trade_off: None,
+                                rule_transitions: None,
+                            }),
+                        })
+                    {
+                        drop(bt_store.append_event(id_rej, rej_ev));
+                        if let Ok(after_rej) =
+                            symbiote_babl_runner::execute_babl_f_propose_with_store(
+                                &mut bt_store,
+                                &[],
+                                path.clone(),
+                                Some(&oid),
+                                BablFRecordMode::AppendToLog,
+                            )
+                        {
+                            prop_assert!(after_rej.recorded_event_ids.is_empty());
+                        }
+                        drop(bt_store.append_event(id_bt2, bt_ev));
+                        if let Ok(after_new) =
+                            symbiote_babl_runner::execute_babl_f_propose_with_store(
+                                &mut bt_store,
+                                &[],
+                                path,
+                                Some(&oid),
+                                BablFRecordMode::AppendToLog,
+                            )
+                        {
+                            prop_assert_eq!(after_new.recorded_event_ids.len(), 1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2006,6 +2099,165 @@ mod execute_babl_f_propose_with_fallback {
                         )
                         .is_err()
                     );
+                }
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+
+        #[test]
+        fn records_distinct_candidates_and_reproposes_only_after_new_evidence(
+            add_second_candidate in any::<bool>(),
+            retest_after_reject in any::<bool>(),
+        ) {
+            let dir = fresh_prop_dir("symbiote-prop-bt-rec");
+            let log_file = dir.join("babl.jsonl");
+            if let (Some(oid), Ok(repo), Ok(log_path), Ok(r_a), Ok(r_b), Ok(krate), Ok(tag)) = (
+                prop_oid(),
+                WatchRepoPath::try_new(DEFAULT_WATCH_REPO.to_owned()),
+                SignalLogPath::try_new(log_file.to_string_lossy().into_owned()),
+                RuleId::try_new("backtest:ast_grep_rule:pa-1111111111111111".to_owned()),
+                RuleId::try_new("backtest:ast_grep_rule:pb-2222222222222222".to_owned()),
+                CrateName::try_new("symbiote-babl".to_owned()),
+                RequirementTag::parse("@BABL-22"),
+            ) {
+                let make_bt = |rule: &RuleId, sum_txt: &str| {
+                    SignalEvent::try_new(SignalEventParams {
+                        format_version: FormatVersion::V1,
+                        source: SignalSource::StaticVerify,
+                        stratum: WorkStratum::L2,
+                        status: ClaimStatus::Observed,
+                        commit_oid: oid.clone(),
+                        affected_crates: AffectedCrates::try_new(vec![krate.clone()]).unwrap_or_default(),
+                        linked_tags: LinkedTags::try_new(vec![tag.clone()]).unwrap_or_default(),
+                        causal_parents: CausalParents::empty(),
+                        body: SignalBody::Observation(ObservationPayload {
+                            summary: SignalSummary::try_new(sum_txt.to_owned()).ok()?,
+                            target_layer: Some(PreventionLayer::DeterministicTool),
+                            witness: Some(symbiote_babl::ReproWitness::HistoricalBacktest {
+                                fix_commit: oid.clone(),
+                                pre_fix_caught: true,
+                                post_fix_false_positives: 0,
+                                detector_rule: rule.clone(),
+                            }),
+                        }),
+                    })
+                    .ok()
+                };
+                if let (Ok(id1), Some(ev1)) = (
+                    EventId::try_new(15, 1),
+                    make_bt(
+                        &r_a,
+                        "ToolCandidateBacktested: kind=ast_grep_rule verdict=clean_catch candidate_digest=1111111111111111",
+                    ),
+                ) && let Some(line1) = prop_jsonl_line(id1, ev1)
+                    && fs::write(&log_file, format!("{line1}\n")).is_ok()
+                {
+                    let mut runner = FakeProcessRunner::new();
+                    let opts = BablFProposeOptions {
+                        repo_path: repo.clone(),
+                        signal_log: Some(log_path.clone()),
+                        preferences: None,
+                        commit_oid: Some(oid.clone()),
+                        record_mode: BablFRecordMode::AppendToLog,
+                        format: OutputFormat::Json,
+                    };
+                    let first = execute_babl_f_propose_with_fallback(
+                        &opts,
+                        &mut runner,
+                        Some(FALLBACK_COMMIT_OID_HEX),
+                    );
+                    prop_assert!(first.is_ok());
+                    let dup = execute_babl_f_propose_with_fallback(
+                        &opts,
+                        &mut runner,
+                        Some(FALLBACK_COMMIT_OID_HEX),
+                    );
+                    prop_assert!(dup.is_ok());
+                    if let Ok(d) = dup {
+                        prop_assert!(d.recorded_event_ids.is_empty());
+                    }
+
+                    if let Ok(raw) = fs::read_to_string(&log_file)
+                        && let Ok((decoded, _)) = decode_babl_f_signal_log_str(&raw)
+                        && let Some(prop_a_id) = decoded.accepted().iter().find_map(|acc| {
+                            match acc.payload().body() {
+                                SignalBody::Proposal(p) if p.rule_id() == &r_a => Some(acc.id()),
+                                _ => None,
+                            }
+                        })
+                        && let Ok(rat) = RationaleText::try_new("rejected".to_owned())
+                    {
+                        drop(execute_babl_f_decide(
+                            &BablFDecideOptions {
+                                repo_path: repo.clone(),
+                                signal_log: Some(log_path.clone()),
+                                target_event: prop_a_id,
+                                verdict: HumanVerdict::Rejected,
+                                rationale: rat.clone(),
+                                preferences: None,
+                                commit_oid: Some(oid.clone()),
+                                supersedes_rule: None,
+                                trade_off: None,
+                                retirement_gate: None,
+                                format: OutputFormat::Json,
+                            },
+                            &mut runner,
+                        ));
+                        drop(execute_babl_f_decide(
+                            &BablFDecideOptions {
+                                repo_path: repo,
+                                signal_log: Some(log_path.clone()),
+                                target_event: id1,
+                                verdict: HumanVerdict::Contested,
+                                rationale: rat,
+                                preferences: None,
+                                commit_oid: Some(oid.clone()),
+                                supersedes_rule: None,
+                                trade_off: None,
+                                retirement_gate: None,
+                                format: OutputFormat::Json,
+                            },
+                            &mut runner,
+                        ));
+                    }
+
+                    let mut expected_new = 0usize;
+                    if add_second_candidate
+                        && let (Ok(id2), Some(ev2)) = (
+                            EventId::try_new(15, 2),
+                            make_bt(
+                                &r_b,
+                                "ToolCandidateBacktested: kind=ast_grep_rule verdict=clean_catch candidate_digest=2222222222222222",
+                            ),
+                        )
+                        && let Some(line2) = prop_jsonl_line(id2, ev2)
+                    {
+                        drop(append_line_durably(&log_file, &line2));
+                        expected_new += 1;
+                    }
+                    if retest_after_reject
+                        && let (Ok(id3), Some(ev3)) = (
+                            EventId::try_new(15, 3),
+                            make_bt(
+                                &r_a,
+                                "ToolCandidateBacktested: kind=ast_grep_rule verdict=clean_catch candidate_digest=1111111111111111",
+                            ),
+                        )
+                        && let Some(line3) = prop_jsonl_line(id3, ev3)
+                    {
+                        drop(append_line_durably(&log_file, &line3));
+                        expected_new += 1;
+                    }
+
+                    let second = execute_babl_f_propose_with_fallback(
+                        &opts,
+                        &mut runner,
+                        Some(FALLBACK_COMMIT_OID_HEX),
+                    );
+                    prop_assert!(second.is_ok());
+                    if let Ok(s) = second {
+                        prop_assert_eq!(s.recorded_event_ids.len(), expected_new);
+                    }
                 }
             }
             drop(fs::remove_dir_all(&dir));

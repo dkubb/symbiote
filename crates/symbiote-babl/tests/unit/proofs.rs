@@ -1,14 +1,15 @@
 use symbiote_babl::{
-    BacktestVerdict, BurndownGateStatus, BurndownMode, CandidateDetectorKind, ClaimStatus,
-    DraftBranchSafety, FailureClass, HumanVerdict, OrthogonalChallengeKind, PreferenceStatus,
-    PreventionLayer, RetirementGateStatus, SignalBodyKind, SignalLane, SignalSource, WorkStratum,
-    check_alignment_score, check_backtest_verdict, check_body_status_compatible,
-    check_burndown_gate, check_candidate_signal_source, check_candidate_target_layer,
-    check_challenge_lane, check_claim_transition, check_clean_backtest_catch,
-    check_failure_class_target_layer, check_format_version_wire, check_human_verdict_status,
-    check_layer_gain, check_layer_supersedes, check_orthogonal_challenge_kind,
-    check_preference_transition, check_promote_one_layer, check_retirement_gate,
-    check_route_prevention_layer, check_ruling_contradicts_trade_off_winner,
+    BacktestProposalEligibility, BacktestProposalPresence, BacktestVerdict, BurndownGateStatus,
+    BurndownMode, CandidateDetectorKind, ClaimStatus, DraftBranchSafety, FailureClass,
+    HumanVerdict, OrthogonalChallengeKind, PreferenceStatus, PreventionLayer, RetirementGateStatus,
+    SignalBodyKind, SignalLane, SignalSource, WorkStratum, check_alignment_score,
+    check_backtest_proposal_eligibility, check_backtest_proposal_presence, check_backtest_verdict,
+    check_body_status_compatible, check_burndown_gate, check_candidate_signal_source,
+    check_candidate_target_layer, check_challenge_lane, check_claim_transition,
+    check_clean_backtest_catch, check_failure_class_target_layer, check_format_version_wire,
+    check_human_verdict_status, check_layer_gain, check_layer_supersedes,
+    check_orthogonal_challenge_kind, check_preference_transition, check_promote_one_layer,
+    check_retirement_gate, check_route_prevention_layer, check_ruling_contradicts_trade_off_winner,
     check_should_parse_legacy_rationale_markers, check_source_allows_status,
     check_status_applies_rule_transitions, check_verdict_applies_rule_transitions,
 };
@@ -536,6 +537,104 @@ mod check_ruling_contradicts_trade_off_winner {
                 check_ruling_contradicts_trade_off_winner(verdict, true),
                 check_verdict_applies_rule_transitions(verdict)
             );
+        }
+    }
+}
+
+mod check_backtest_proposal_presence {
+    use super::*;
+
+    #[test]
+    fn partitions_none_active_decided_and_reproposable_states() {
+        for newer in [false, true] {
+            let p_none = check_backtest_proposal_presence(None, newer);
+            assert_eq!(p_none, BacktestProposalPresence::None);
+            assert!(p_none.allows_new_proposal());
+
+            for &status in ClaimStatus::members() {
+                let presence = check_backtest_proposal_presence(Some(status), newer);
+                if !status.is_terminal() {
+                    assert_eq!(presence, BacktestProposalPresence::Active);
+                    assert!(!presence.allows_new_proposal());
+                } else if newer {
+                    assert_eq!(presence, BacktestProposalPresence::TerminalBeforeNewBacktest);
+                    assert!(presence.allows_new_proposal());
+                } else {
+                    assert_eq!(presence, BacktestProposalPresence::DecidedForLatestBacktest);
+                    assert!(!presence.allows_new_proposal());
+                }
+            }
+        }
+    }
+}
+
+mod check_backtest_proposal_eligibility {
+    use super::*;
+
+    #[test]
+    fn allows_only_clean_catch_without_active_or_decided_proposal() {
+        let presences = [
+            BacktestProposalPresence::None,
+            BacktestProposalPresence::Active,
+            BacktestProposalPresence::DecidedForLatestBacktest,
+            BacktestProposalPresence::TerminalBeforeNewBacktest,
+        ];
+        for &verdict in BacktestVerdict::members() {
+            for presence in presences {
+                let elig = check_backtest_proposal_eligibility(verdict, presence);
+                let expected = match verdict {
+                    BacktestVerdict::MissedPreFix => {
+                        BacktestProposalEligibility::SuppressedMissedPreFix
+                    }
+                    BacktestVerdict::PostFixFalsePositive => {
+                        BacktestProposalEligibility::SuppressedPostFixFalsePositive
+                    }
+                    BacktestVerdict::CleanCatch => {
+                        if presence.allows_new_proposal() {
+                            BacktestProposalEligibility::Eligible
+                        } else {
+                            BacktestProposalEligibility::SuppressedAlreadyRecorded
+                        }
+                    }
+                };
+                assert_eq!(elig, expected);
+                assert_eq!(
+                    elig.is_eligible(),
+                    verdict.is_clean_catch() && presence.allows_new_proposal()
+                );
+            }
+        }
+    }
+}
+
+mod backtest_proposal_presence {
+    use super::*;
+
+    mod allows_new_proposal {
+        use super::*;
+
+        #[test]
+        fn allows_only_none_and_terminal_before_new_backtest() {
+            assert!(BacktestProposalPresence::None.allows_new_proposal());
+            assert!(!BacktestProposalPresence::Active.allows_new_proposal());
+            assert!(!BacktestProposalPresence::DecidedForLatestBacktest.allows_new_proposal());
+            assert!(BacktestProposalPresence::TerminalBeforeNewBacktest.allows_new_proposal());
+        }
+    }
+}
+
+mod backtest_proposal_eligibility {
+    use super::*;
+
+    mod is_eligible {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_eligible_variant() {
+            assert!(BacktestProposalEligibility::Eligible.is_eligible());
+            assert!(!BacktestProposalEligibility::SuppressedMissedPreFix.is_eligible());
+            assert!(!BacktestProposalEligibility::SuppressedPostFixFalsePositive.is_eligible());
+            assert!(!BacktestProposalEligibility::SuppressedAlreadyRecorded.is_eligible());
         }
     }
 }
