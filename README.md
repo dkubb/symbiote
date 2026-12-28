@@ -85,6 +85,8 @@ organized into tiered verification commands:
     - `cargo xtask verify` — enforce `#![forbid(unsafe_code)]`, no-Python,
         Tier 0 isolation, Verus zero-escape hygiene, port parity, Gherkin tag
         parity, plan/archive provenance, and documentation path checks.
+    - `cargo xtask preferences` — print the prose union of deterministic tool
+        rules and residual preferences (optionally filtered by `--stratum`).
 - **PR and milestone gates:**
     - `cargo xtask ci` — run `fmt-check`, `lint`, the isolated feature builds
         from `check`, `test`, `docs`, `doc-build`, `verify`, `commit-msg`, and
@@ -96,10 +98,17 @@ organized into tiered verification commands:
     - `cargo xtask coverage --fixed` and `cargo xtask coverage --property` —
         run 4-axis LLVM-cov coverage (regions, functions, lines, branches) at
         strict 100.00% independently for fixed and property test suites.
+    - `cargo xtask commit-msg` — validate atomic commit subjects and `Task:`
+        trailers over a Git revision range.
     - `cargo xtask deny` — verify supply-chain licenses, advisories, and bans.
     - `cargo xtask rti` — run diff-scoped isolated coverage and mutation checks.
-- **Opt-in deep checks:** `cargo xtask dst-cov`, `cargo xtask rti-all`, and
-    `cargo xtask primitive-audit`.
+    - `cargo xtask merge-pr` — fail-closed verify PR CI, ancestry, and topology
+        before fast-forwarding the base branch.
+    - `cargo xtask try-reparent` — speculatively test reparenting a stacked
+        branch onto a grandparent base.
+- **Opt-in deep checks:** `cargo xtask dst`, `cargo xtask dst-canary`,
+    `cargo xtask dst-cov`, `cargo xtask dst-mutants`, `cargo xtask rti-all`,
+    and `cargo xtask primitive-audit`.
 
 ## Key Documentation
 
