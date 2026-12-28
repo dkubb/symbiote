@@ -11,8 +11,12 @@ tasks:
 - id: T-ADD-DST-READ-ONLY-DIRECTORY
   title: Add read-only directories to the DST track log_creation
   description: 'Maturity: publishable. The DST track log_creation in crates/symbiote-sim/tests/integration/sim_scenarios/log_creation.rs opens the logs of a session while syncs fail or files are replaced, but never while a file cannot be made or removed, so repairs that fail themselves in crates/symbiote-runtime/src/file_store/locking.rs are hardly run. Add a directory that becomes read-only before the open, when the name of a new log is asked for, or at a sync. A failed open may leave a new empty log only if it reports RollbackFailed, files that were there keep their bytes, and the directory opens again later. Show planted defects and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
-  status: active
+  status: completed
   assignee: claude-code://primary/1
+  git_branch: dkubb/add/dst-read-only-directory
+  git_base_revision: e8514284773570dfba7e298fd25ec0e8e609577a
+  git_head_revision: fcde6a6323af1632f83943ab9d934dc06b48a71e
+  evidence: 'The track log_creation (@SIM-31) now has four kinds of read-only directories. 8000 seeds pass, so no defect was found. 600 seeds find 2 of 5 planted defects that hide a failed repair. The other 3 are a link that works followed at once by a remove that fails; nothing outside of the store can act between them, and the unit tests of locking.rs cover them. Not covered: a process that runs as root, which can write to a read-only directory.'
 - id: T-ADD-DST-REVIEW-PACK-TRACK
   title: Add a DST track for the manifest of a review pack
   description: 'Maturity: publishable. DST reads only one fixed pack manifest, so parse_pack_manifest and the functions that it calls in crates/symbiote-babl-runner/src/review.rs are the largest group of regions in that file that DST does not run. Add a seed-window track that makes a manifest, writes it in many YAML forms (block and flow lists and mappings, quotes, comments, fields in any order, texts with the characters that matter to YAML), and reads it back. The oracle must compare each field, and a manifest with one wrong thing must be refused with the kind of error and the field of that thing. Cover each limit from both sides. Report defects as separate repro and task commits, show planted defects, and state what is not covered. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
