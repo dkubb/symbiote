@@ -241,6 +241,11 @@ tasks:
     revision: f6b1e6eed9fe3dfd807116a81b481567c87881e1
     first_consumer: d70878ab1444f6543025652cc6d74440caf26eeb
   evidence: 'HEAD 7a597c9: 4 atomic commits, cargo xtask ci PASS, Verus 116 verified/0 errors/0 triggers, llvm-cov 100.00% (1899/1899 regions, 134/134 fns, 1798/1798 lines), 9 Gherkin scenarios.'
+- id: T-REMOVE-UNUSED-SIGNAL-LOG-WRITERS
+  title: Remove the signal log writers that only tests use
+  description: 'Maturity: publishable. Three public functions in crates/symbiote-babl-runner write to the signal log, but only tests call them: append_line_durably in src/babl_f.rs, append_signal_line_with_io (with append_signal_line_result_with_io) and write_signal_line_file in src/watch.rs. The commands use LockedBablSignalLog instead. The copies have their own locking, repair and rollback code, so a fix in the real writer can be missed in them or be made in the wrong one, and their tests show nothing about the commands. Check again that no command calls them, move any case that only their tests have to tests of LockedBablSignalLog, and then remove the functions, their exports and their tests. The coverage of what is left must stay at 100 percent for the fixed and for the property tests. Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.'
+  status: pending
+  assignee: https://github.com/dkubb
 - id: T-SCHEDULER
   title: Implement symbiote-scheduler capacity, causal-depth ranking, and stuck diagnosis
   description: 'Maturity: publishable. Tier 1c crate crates/symbiote-scheduler (depends on symbiote-kernel ExecutionView) + spec/features/scheduler.feature. Model Capacity, Ranker trait, SchedulerPolicy, replay-independent admission_count, deterministic (rank, causal_depth, job_id) ranking, and four-state SessionDisposition (Selected, Blocked, Stuck(UnmatchedToken), Waiting) with Verus proofs. Must pass cargo xtask ci (including verus).'
