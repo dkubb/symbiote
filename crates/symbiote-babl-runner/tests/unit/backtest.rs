@@ -508,7 +508,7 @@ fn footprint_findings_witness_and_porcelain_helpers_cover_all_branches() -> Resu
     );
 
     assert_eq!(
-        parse_porcelain_changed_files(" M src/lib.rs\r\n?? a.rs\nab\nM   \n"),
+        parse_porcelain_changed_files(" M src/lib.rs\0?? a.rs\0").map_err(|e| e.to_string())?,
         vec!["src/lib.rs".to_owned(), "a.rs".to_owned()]
     );
     drop(fs::remove_dir_all(&dir));
@@ -752,7 +752,7 @@ fn execute_backtest_covers_happy_paths_burndown_and_failure_cleanup() -> Result<
     assert_eq!(q_out.burndown.queued_task_id.as_deref(), Some(expected_task_id.as_str()));
 
     // 3. Ratified DraftBranch with changed files AND without changed files
-    for porcelain in [" M src/lib.rs\n", ""] {
+    for porcelain in [" M src/lib.rs\0", ""] {
         let mut d_opts = q_opts.clone();
         d_opts.burndown_mode = BurndownMode::DraftBranch;
         d_opts.plan_file = None;
@@ -1115,18 +1115,19 @@ fn execute_backtest_burndown_error_paths_clean_up_and_fail_closed() -> Result<()
         ],
         vec![avail(), ok(), ScriptedRunner::env_out(1, "", "clippy fix failed")],
         vec![avail(), ok(), env_ok(), ScriptedRunner::err_out(1, "", "status fail")],
+        vec![avail(), ok(), env_ok(), ScriptedRunner::ok_out(" M a.rs\n")],
         vec![
             avail(),
             ok(),
             env_ok(),
-            ScriptedRunner::ok_out(" M a.rs\n"),
+            ScriptedRunner::ok_out(" M a.rs\0"),
             ScriptedRunner::err_out(1, "", "add fail"),
         ],
         vec![
             avail(),
             ok(),
             env_ok(),
-            ScriptedRunner::ok_out(" M a.rs\n"),
+            ScriptedRunner::ok_out(" M a.rs\0"),
             ok(),
             ScriptedRunner::err_out(1, "", "commit fail"),
         ],
@@ -1134,7 +1135,7 @@ fn execute_backtest_burndown_error_paths_clean_up_and_fail_closed() -> Result<()
             avail(),
             ok(),
             env_ok(),
-            ScriptedRunner::ok_out(" M a.rs\n"),
+            ScriptedRunner::ok_out(" M a.rs\0"),
             ok(),
             ok(),
             ScriptedRunner::err_out(128, "", "branch exists"),
@@ -2487,7 +2488,7 @@ mod execute_babl_f_backtest_with_programs {
             ScriptedRunner::err_out(1, "", ""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::env_out(0, "Applied 1 changes\n", ""),
-            ScriptedRunner::ok_out(" M src/lib.rs\n"),
+            ScriptedRunner::ok_out(" M src/lib.rs\0"),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
             ScriptedRunner::ok_out(""),
@@ -3429,7 +3430,7 @@ mod execute_draft_branch_burndown {
         let target_dir = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
             .map_err(|e| e.to_string())?;
 
-        for porcelain in [" M src/lib.rs\n", ""] {
+        for porcelain in [" M  b/f\0", ""] {
             let mut steps = vec![
                 ScriptedRunner::err_out(1, "", ""),
                 ScriptedRunner::ok_out(""),
@@ -3481,6 +3482,7 @@ mod execute_draft_branch_burndown {
                 ["show-ref", "--verify", "--quiet", "refs/heads/draft/ok"]
             );
             assert_eq!(&git_cmds[1][2..5], ["worktree", "add", "--detach"]);
+            assert_eq!(&git_cmds[2][2..], ["status", "--porcelain", "-z", "--untracked-files=all"]);
             assert!(!git_cmds.iter().any(|args| args.iter().any(|a| a == "-b" || a == "-f")));
             if porcelain.is_empty() {
                 assert!(
@@ -3490,6 +3492,7 @@ mod execute_draft_branch_burndown {
                     !git_cmds.iter().any(|args| args.get(2).map(String::as_str) == Some("commit"))
                 );
             } else {
+                assert_eq!(report.changed_files, vec![" b/f".to_owned()]);
                 assert_eq!(&git_cmds[5][2..], ["branch", "draft/ok", "HEAD"]);
             }
         }
@@ -3726,14 +3729,14 @@ mod execute_draft_branch_burndown {
                 avail(),
                 ok(),
                 env_ok(),
-                ScriptedRunner::ok_out(" M a.rs\n"),
+                ScriptedRunner::ok_out(" M a.rs\0"),
                 ScriptedRunner::err_out(1, "", "add"),
             ],
             vec![
                 avail(),
                 ok(),
                 env_ok(),
-                ScriptedRunner::ok_out(" M a.rs\n"),
+                ScriptedRunner::ok_out(" M a.rs\0"),
                 ok(),
                 ScriptedRunner::err_out(1, "", "cm"),
             ],
@@ -3741,7 +3744,7 @@ mod execute_draft_branch_burndown {
                 avail(),
                 ok(),
                 env_ok(),
-                ScriptedRunner::ok_out(" M a.rs\n"),
+                ScriptedRunner::ok_out(" M a.rs\0"),
                 ok(),
                 ok(),
                 ScriptedRunner::err_out(128, "", "branch raced"),
@@ -3768,6 +3771,68 @@ mod execute_draft_branch_burndown {
             assert_eq!(count, 1);
             assert!(!runner.recorded.iter().any(|spec| {
                 spec.args.as_slice().iter().any(|a| a == "-D" || a == "-d" || a == "-f")
+            }));
+        }
+
+        drop(fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn fails_closed_on_malformed_porcelain_without_git_mutation_side_effects() -> Result<(), String>
+    {
+        let dir = fresh_dir("rti-draft-burndown-malformed-status");
+        let clock = ManualClock::new();
+        let temp_id = ManualTempIdPort::new(dir.clone(), NonZeroU32::new(55).ok_or("nz")?);
+        let programs =
+            BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
+        let opts = base_opts(&dir)?;
+        let rid = RuleId::try_new("rule:unwrap".to_owned()).map_err(|e| e.to_string())?;
+        let target_dir = parse_backtest_working_dir(dir.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())?;
+
+        let avail = || ScriptedRunner::err_out(1, "", "");
+        let ok = || ScriptedRunner::ok_out("");
+        let env_ok = || ScriptedRunner::env_out(0, "", "");
+        for malformed_status in [" M a.rs\n", "R  new.rs\0", "MU bad.rs\0"] {
+            let mut runner = ScriptedRunner::new(vec![
+                avail(),
+                ok(),
+                env_ok(),
+                ScriptedRunner::ok_out(malformed_status),
+            ]);
+            let mut count = 0u32;
+            let err = execute_draft_branch_burndown(
+                &mut runner,
+                &clock,
+                &temp_id,
+                &programs,
+                &opts,
+                &rid,
+                &dir,
+                &target_dir,
+                "draft/err",
+                &mut count,
+            )
+            .err()
+            .ok_or("malformed porcelain status must fail")?;
+            assert!(
+                matches!(
+                    err,
+                    symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                        field: "git_status",
+                        ..
+                    }
+                ),
+                "expected InvalidConfig(git_status) for {malformed_status:?}, got {err:?}"
+            );
+            assert_eq!(count, 1);
+            assert!(!runner.recorded.iter().any(|spec| {
+                spec.program.as_str() == "git"
+                    && matches!(
+                        spec.args.as_slice().get(2).map(String::as_str),
+                        Some("add" | "commit" | "checkout" | "branch")
+                    )
             }));
         }
 
@@ -3804,7 +3869,7 @@ impl ProcessRunner for PlacedBacktestRunner {
             ["-C", _, "worktree", "prune"] => {
                 return Ok(ProcessOutput::new(ProcessExit::SUCCESS, "", ""));
             }
-            ["-C", draft_repo, "status", "--porcelain"] => {
+            ["-C", draft_repo, "status", "--porcelain", "-z", "--untracked-files=all"] => {
                 self.draft_git_repos.push((*draft_repo).to_owned());
             }
             _ => {}
@@ -5677,5 +5742,181 @@ mod classify_unratified_rule_guidance {
             };
             assert_eq!(classify_unratified_rule_guidance(Some(status)), expected);
         }
+    }
+}
+
+mod parse_porcelain_changed_files {
+    use super::*;
+
+    /// Exact 25 legal single-path `git-status(1)` Porcelain v1 `XY` pairs:
+    /// 4 worktree-only + 12 index M/T/A + 1 index D + 7 unmerged + 1 untracked.
+    const LEGAL_SINGLE_PATH_XY: [&str; 25] = [
+        " M", " T", " A", " D", "M ", "MM", "MT", "MD", "T ", "TM", "TT", "TD", "A ", "AM", "AT",
+        "AD", "D ", "DD", "AU", "UD", "UA", "DU", "AA", "UU", "??",
+    ];
+
+    /// Exact 10 legal rename/copy `git-status(1)` Porcelain v1 `XY` pairs.
+    const LEGAL_RENAME_COPY_XY: [&str; 10] =
+        ["R ", "RM", "RT", "RD", " R", "C ", "CM", "CT", "CD", " C"];
+
+    #[test]
+    fn parses_empty_and_preserves_spaces_quotes_utf8_and_renames_copies() -> Result<(), String> {
+        assert_eq!(
+            parse_porcelain_changed_files("").map_err(|e| e.to_string())?,
+            Vec::<String>::new()
+        );
+
+        let stream = concat!(
+            " M  b/f\0",
+            " M trail \0",
+            " M  \0",
+            " M has\"quote.rs\0",
+            " M a\nb.rs\0",
+            " M old -> new\0",
+            " M café.rs\0",
+            "??  untracked \0",
+            "R   b/new name.rs\0 b/old name.rs\0",
+            "RM  b/renamed_mod.rs\0orig.rs\0",
+            " R worktree_ren.rs\0src_ren.rs\0",
+            "C   b/copied.rs\0orig.rs\0",
+            " C worktree_copy.rs\0src_copy.rs\0",
+            "T  symlink\0",
+            "A  added.rs\0",
+            "D  deleted.rs\0",
+            "UU conflict.rs\0",
+            " M  after.rs\0",
+        );
+        let parsed = parse_porcelain_changed_files(stream).map_err(|e| e.to_string())?;
+        assert_eq!(
+            parsed,
+            vec![
+                " b/f".to_owned(),
+                "trail ".to_owned(),
+                " ".to_owned(),
+                "has\"quote.rs".to_owned(),
+                "a\nb.rs".to_owned(),
+                "old -> new".to_owned(),
+                "café.rs".to_owned(),
+                " untracked ".to_owned(),
+                " b/new name.rs".to_owned(),
+                " b/renamed_mod.rs".to_owned(),
+                "worktree_ren.rs".to_owned(),
+                " b/copied.rs".to_owned(),
+                "worktree_copy.rs".to_owned(),
+                "symlink".to_owned(),
+                "added.rs".to_owned(),
+                "deleted.rs".to_owned(),
+                "conflict.rs".to_owned(),
+                " after.rs".to_owned(),
+            ]
+        );
+
+        // Exercise every single one of the 35 legal git-status(1) Porcelain v1 XY pairs.
+        for xy in LEGAL_SINGLE_PATH_XY {
+            let record = format!("{xy} path.rs\0");
+            assert_eq!(
+                parse_porcelain_changed_files(&record).map_err(|e| e.to_string())?,
+                vec!["path.rs".to_owned()],
+                "legal single-path XY {xy:?} must succeed"
+            );
+        }
+        for xy in LEGAL_RENAME_COPY_XY {
+            let record = format!("{xy} dest.rs\0orig.rs\0");
+            assert_eq!(
+                parse_porcelain_changed_files(&record).map_err(|e| e.to_string())?,
+                vec!["dest.rs".to_owned()],
+                "legal rename/copy XY {xy:?} must succeed"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fails_closed_on_malformed_truncated_non_nul_and_non_ascii_headers() {
+        let malformed_cases = [
+            // Missing trailing NUL / non--z newline format / trailing garbage after final NUL
+            " M src/lib.rs\n",
+            " M src/lib.rs",
+            " M src/lib.rs\0trailing",
+            // Empty NUL fields and short records (< 4 bytes, including empty path at exact len 3)
+            "\0",
+            " M a.rs\0\0",
+            "M\0",
+            " M\0",
+            " M \0",
+            // Missing space separator at byte 2
+            " MMa.rs\0",
+            " M\ta.rs\0",
+            "??a.rs\0",
+            // Invalid XY pairs (unmodified, ignored, unknown, and impossible tracked pairings)
+            "   a.rs\0",
+            "?M a.rs\0",
+            "M? a.rs\0",
+            "!! ignored.rs\0",
+            "!! ignored.rs\0orig.rs\0",
+            "MU bad.rs\0",
+            "U  bad.rs\0",
+            " U bad.rs\0",
+            "RU bad.rs\0",
+            "RR bad.rs\0",
+            "X  a.rs\0",
+            "MX a.rs\0",
+            // Non-ASCII UTF-8 bytes inside header positions 0..3 (must fail closed, never panic)
+            "éa/f\0",
+            "aaéb\0",
+            "é a.rs\0",
+            "Méa.rs\0",
+            // Truncated rename/copy missing <orig_path> or empty <orig_path>
+            "R  new.rs\0",
+            " R new.rs\0",
+            "C  new.rs\0",
+            " C new.rs\0",
+            "R  new.rs\0\0",
+            "C  new.rs\0\0",
+        ];
+        for raw in malformed_cases {
+            let res = parse_porcelain_changed_files(raw);
+            assert!(
+                matches!(
+                    res,
+                    Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                        field: "git_status",
+                        ..
+                    })
+                ),
+                "expected InvalidConfig(git_status) for {raw:?}, got {res:?}"
+            );
+        }
+
+        // Exhaustively verify all 30 excluded tracked XY pairs (unmodified `  ` + 29 impossible
+        // pairs from the 8x8 tracked matrix) are rejected with both one path field and two path
+        // fields (so misclassifying an excluded pair as RenameOrCopy cannot pass by accident).
+        let tracked = [' ', 'M', 'T', 'A', 'D', 'R', 'C', 'U'];
+        let mut rejected_tracked_count = 0usize;
+        for x in tracked {
+            for y in tracked {
+                let xy = format!("{x}{y}");
+                if LEGAL_SINGLE_PATH_XY.contains(&xy.as_str())
+                    || LEGAL_RENAME_COPY_XY.contains(&xy.as_str())
+                {
+                    continue;
+                }
+                rejected_tracked_count += 1;
+                for raw in [format!("{xy} path.rs\0"), format!("{xy} dst.rs\0src.rs\0")] {
+                    let res = parse_porcelain_changed_files(&raw);
+                    assert!(
+                        matches!(
+                            res,
+                            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                                field: "git_status",
+                                ..
+                            })
+                        ),
+                        "expected impossible tracked XY {xy:?} ({raw:?}) to fail closed, got {res:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(rejected_tracked_count, 30);
     }
 }

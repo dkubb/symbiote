@@ -376,9 +376,9 @@ impl Workshop<'_> {
                 self.worktrees.retain(|path, _| path.is_dir());
                 end(0, "")
             }
-            ["status", "--porcelain"] => {
+            ["status", "--porcelain", "-z", "--untracked-files=all"] => {
                 let told: Vec<String> =
-                    self.changed.iter().map(|path| format!(" M {path}\n")).collect();
+                    self.changed.iter().map(|path| format!(" M {path}\0")).collect();
                 end(0, &told.concat())
             }
             ["add", "-A"] => end(0, ""),

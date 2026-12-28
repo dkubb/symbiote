@@ -32,6 +32,8 @@ use symbiote_babl::{
 use symbiote_event_log::EventId;
 use symbiote_kernel::sha256_hex;
 use symbiote_runtime::{ClockPort, TempIdPort, encode_babl_signal_record};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::{Seq, int};
 
 use crate::babl_f::{
     BABLF_BACKTEST_PRODUCER_ID, LockedBablSignalLog, LockedSignalLogOps, ProducerHeads,
@@ -2495,20 +2497,352 @@ pub fn evaluate_commit_in_detached_worktree(
     exec_res
 }
 
-/// Parse repository-relative changed file paths from `git status --porcelain` stdout.
-#[must_use]
-pub fn parse_porcelain_changed_files(stdout: &str) -> Vec<String> {
-    stdout
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim_end_matches('\r');
-            if trimmed.len() <= 3 {
-                return None;
+verin::verus! {
+    /// Byte length of the ASCII `XY ` header prefix in a `git status --porcelain -z` record (`3`).
+    const PORCELAIN_HEADER_BYTES: usize = 3;
+
+    /// Closed classification of a validated `git status --porcelain -z` entry header.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PorcelainEntryKind {
+        /// Single-path entry (`XY <path>\0`).
+        SinglePath,
+        /// Two-path rename or copy entry (`XY <new_path>\0<orig_path>\0`).
+        RenameOrCopy,
+    }
+
+    /// Closed two-state NUL-record parser state for `git status --porcelain -z`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PorcelainParseState {
+        /// Expecting a new `XY <path>` entry field (or clean end of stream).
+        ExpectEntry,
+        /// Expecting the mandatory non-empty `<orig_path>` field immediately
+        /// following a rename or copy entry.
+        ExpectOrigPath,
+    }
+
+    /// Closed step outcome of advancing [`PorcelainParseState`] on one NUL-delimited field.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PorcelainStepOutcome {
+        /// Valid entry header whose destination path begins at byte offset `3`
+        /// (proven UTF-8-safe because bytes `0..3` are verified ASCII `< 0x80` and `len > 3`).
+        EmitPath {
+            /// Next parser state after recording the destination path.
+            next_state: PorcelainParseState,
+        },
+        /// Consumed the mandatory non-empty `<orig_path>` field of a rename or copy entry.
+        ConsumedOrigPath,
+        /// Malformed NUL-delimited field; fail closed.
+        Malformed,
+    }
+
+    /// Spec classification of the exact 35 legal changed-file `git-status(1)`
+    /// Porcelain v1 `XY` pairs (25 single-path + 10 rename/copy; rejects `!!`
+    /// ignored, `  ` unmodified, and all 29 impossible tracked combinations).
+    spec fn spec_classify_porcelain_xy(x: u8, y: u8) -> Option<PorcelainEntryKind> {
+        match (x, y) {
+            // Rename or copy entries (10 pairs: 8 index R/C + 2 worktree R/C).
+            (b'R' | b'C', b' ' | b'M' | b'T' | b'D') | (b' ', b'R' | b'C') => {
+                Some(PorcelainEntryKind::RenameOrCopy)
             }
-            let path = trimmed[3..].trim();
-            (!path.is_empty()).then(|| path.to_owned())
-        })
-        .collect()
+            // Worktree-only non-rename/copy changes (4 pairs).
+            (b' ', b'M' | b'T' | b'A' | b'D')
+            // Index modified, type-changed, or added with optional worktree change (12 pairs).
+            | (b'M' | b'T' | b'A', b' ' | b'M' | b'T' | b'D')
+            // Index deleted (`D `) plus unmerged `DD` / `DU` (3 pairs).
+            | (b'D', b' ' | b'D' | b'U')
+            // Remaining unmerged conflict states (`AA`, `AU`, `UD`, `UA`, `UU`; 5 pairs).
+            | (b'A', b'A' | b'U')
+            | (b'U', b'D' | b'A' | b'U')
+            // Untracked path (1 pair).
+            | (b'?', b'?') => Some(PorcelainEntryKind::SinglePath),
+            _ => None,
+        }
+    }
+
+    /// Spec predicate: `true` iff `(x, y)` is one of the 35 legal changed-file
+    /// `git-status(1)` Porcelain v1 `XY` pairs.
+    spec fn spec_is_valid_porcelain_xy(x: u8, y: u8) -> bool {
+        spec_classify_porcelain_xy(x, y) is Some
+    }
+
+    /// Spec predicate: `true` iff `(x, y)` is one of the 10 legal rename (`R`) or
+    /// copy (`C`) pairs carrying a mandatory second NUL-terminated `<orig_path>` field.
+    spec fn spec_is_rename_or_copy_xy(x: u8, y: u8) -> bool {
+        spec_classify_porcelain_xy(x, y) == Some(PorcelainEntryKind::RenameOrCopy)
+    }
+
+    /// Spec predicate: `true` iff `bytes` begins with a valid 3-byte ASCII `XY ` header
+    /// followed by a non-empty path.
+    spec fn spec_is_valid_porcelain_header(bytes: Seq<u8>) -> bool {
+        bytes.len() > PORCELAIN_HEADER_BYTES
+            && spec_is_valid_porcelain_xy(bytes[0], bytes[1])
+            && bytes[2] == b' '
+    }
+
+    /// Pure specification of `git status --porcelain -z` entry header classification.
+    spec fn spec_classify_porcelain_header(
+        bytes: Seq<u8>,
+    ) -> Option<PorcelainEntryKind> {
+        if bytes.len() <= PORCELAIN_HEADER_BYTES || bytes[2] != b' ' {
+            None
+        } else {
+            spec_classify_porcelain_xy(bytes[0], bytes[1])
+        }
+    }
+
+    /// Pure specification of advancing [`PorcelainParseState`] on one NUL-delimited field.
+    spec fn spec_step_porcelain_field(
+        state: PorcelainParseState,
+        field_bytes: Seq<u8>,
+    ) -> PorcelainStepOutcome {
+        match state {
+            PorcelainParseState::ExpectEntry => match spec_classify_porcelain_header(field_bytes) {
+                Some(PorcelainEntryKind::SinglePath) => PorcelainStepOutcome::EmitPath {
+                    next_state: PorcelainParseState::ExpectEntry,
+                },
+                Some(PorcelainEntryKind::RenameOrCopy) => PorcelainStepOutcome::EmitPath {
+                    next_state: PorcelainParseState::ExpectOrigPath,
+                },
+                None => PorcelainStepOutcome::Malformed,
+            },
+            PorcelainParseState::ExpectOrigPath => {
+                if field_bytes.len() > 0 {
+                    PorcelainStepOutcome::ConsumedOrigPath
+                } else {
+                    PorcelainStepOutcome::Malformed
+                }
+            }
+        }
+    }
+
+    /// Pure specification of whether [`PorcelainParseState`] represents a complete stream.
+    spec fn spec_porcelain_parse_state_is_complete(state: PorcelainParseState) -> bool {
+        state == PorcelainParseState::ExpectEntry
+    }
+
+    #[inline]
+    const fn classify_porcelain_xy(x: u8, y: u8) -> (out: Option<PorcelainEntryKind>)
+        ensures
+            out == spec_classify_porcelain_xy(x, y),
+            out is Some ==> (x < 0x80u8 && y < 0x80u8),
+    {
+        match (x, y) {
+            (b'R' | b'C', b' ' | b'M' | b'T' | b'D') | (b' ', b'R' | b'C') => {
+                Some(PorcelainEntryKind::RenameOrCopy)
+            }
+            (b' ', b'M' | b'T' | b'A' | b'D')
+            | (b'M' | b'T' | b'A', b' ' | b'M' | b'T' | b'D')
+            | (b'D', b' ' | b'D' | b'U')
+            | (b'A', b'A' | b'U')
+            | (b'U', b'D' | b'A' | b'U')
+            | (b'?', b'?') => Some(PorcelainEntryKind::SinglePath),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn classify_porcelain_header(bytes: &[u8]) -> (out: Option<PorcelainEntryKind>)
+        ensures
+            out == spec_classify_porcelain_header(bytes@),
+            out is Some ==> (
+                bytes@.len() > PORCELAIN_HEADER_BYTES
+                    && bytes@[0] < 0x80u8
+                    && bytes@[1] < 0x80u8
+                    && bytes@[2] == b' '
+            ),
+    {
+        if bytes.len() <= PORCELAIN_HEADER_BYTES || bytes[2] != b' ' {
+            return None;
+        }
+        classify_porcelain_xy(bytes[0], bytes[1])
+    }
+
+    #[inline]
+    fn step_porcelain_field(
+        state: PorcelainParseState,
+        field_bytes: &[u8],
+    ) -> (out: PorcelainStepOutcome)
+        ensures
+            out == spec_step_porcelain_field(state, field_bytes@),
+            out matches PorcelainStepOutcome::EmitPath { .. } ==> (
+                field_bytes@.len() > PORCELAIN_HEADER_BYTES
+                    && field_bytes@[0] < 0x80u8
+                    && field_bytes@[1] < 0x80u8
+                    && field_bytes@[2] == b' '
+            ),
+    {
+        match state {
+            PorcelainParseState::ExpectEntry => match classify_porcelain_header(field_bytes) {
+                Some(PorcelainEntryKind::SinglePath) => {
+                    PorcelainStepOutcome::EmitPath { next_state: PorcelainParseState::ExpectEntry }
+                }
+                Some(PorcelainEntryKind::RenameOrCopy) => PorcelainStepOutcome::EmitPath {
+                    next_state: PorcelainParseState::ExpectOrigPath,
+                },
+                None => PorcelainStepOutcome::Malformed,
+            },
+            PorcelainParseState::ExpectOrigPath => {
+                if field_bytes.is_empty() {
+                    PorcelainStepOutcome::Malformed
+                } else {
+                    PorcelainStepOutcome::ConsumedOrigPath
+                }
+            }
+        }
+    }
+
+    #[inline]
+    const fn porcelain_parse_state_is_complete(state: PorcelainParseState) -> (out: bool)
+        ensures
+            out == spec_porcelain_parse_state_is_complete(state),
+    {
+        matches!(state, PorcelainParseState::ExpectEntry)
+    }
+
+    /// Formal proof that every accepted porcelain header has strictly more than
+    /// three bytes, all-ASCII bytes `0..3` ending with a space separator (so
+    /// byte offset `3` is a valid UTF-8 boundary), and a non-empty suffix from
+    /// offset `3` onward. Verbatim slice copying happens in
+    /// `parse_porcelain_changed_files`.
+    #[cfg(verus_keep_ghost)]
+    proof fn lemma_porcelain_header_ascii_boundary(bytes: Seq<u8>)
+        requires
+            spec_classify_porcelain_header(bytes) is Some,
+        ensures
+            bytes.len() > PORCELAIN_HEADER_BYTES,
+            bytes[0] < 0x80u8,
+            bytes[1] < 0x80u8,
+            bytes[2] == b' ',
+            bytes.subrange(PORCELAIN_HEADER_BYTES as int, bytes.len() as int).len() >= 1,
+    {
+    }
+
+    /// Formal proof that leading-space repository paths (such as `" M  b/f"` or
+    /// `" M  "`) are classified as valid headers whose path slice preserves the
+    /// leading space byte verbatim.
+    #[cfg(verus_keep_ghost)]
+    proof fn lemma_porcelain_leading_space_path_preserved(bytes: Seq<u8>)
+        requires
+            spec_is_valid_porcelain_header(bytes),
+            bytes[PORCELAIN_HEADER_BYTES as int] == b' ',
+        ensures
+            spec_classify_porcelain_header(bytes) is Some,
+            bytes.subrange(PORCELAIN_HEADER_BYTES as int, bytes.len() as int)[0] == b' ',
+    {
+    }
+
+    /// Formal proof that non-ASCII bytes in header positions `0..3` or a
+    /// non-space separator at byte `2` are always rejected before slicing.
+    #[cfg(verus_keep_ghost)]
+    proof fn lemma_porcelain_non_ascii_header_rejected(bytes: Seq<u8>)
+        requires
+            (bytes.len() > 0 && bytes[0] >= 0x80u8)
+                || (bytes.len() > 1 && bytes[1] >= 0x80u8)
+                || (bytes.len() > 2 && bytes[2] != b' '),
+        ensures
+            spec_classify_porcelain_header(bytes) is None,
+    {
+    }
+
+    /// Formal proof that stepping a rename or copy entry transitions the parser
+    /// into an incomplete state that cannot complete until a non-empty
+    /// NUL-delimited `<orig_path>` field is consumed (and rejects an empty
+    /// `<orig_path>` field).
+    #[cfg(verus_keep_ghost)]
+    proof fn lemma_porcelain_rename_or_copy_requires_orig_path(
+        header_bytes: Seq<u8>,
+        orig_bytes: Seq<u8>,
+    )
+        requires
+            spec_classify_porcelain_header(header_bytes) == Some(PorcelainEntryKind::RenameOrCopy),
+        ensures
+            spec_is_rename_or_copy_xy(header_bytes[0], header_bytes[1]),
+            spec_step_porcelain_field(PorcelainParseState::ExpectEntry, header_bytes)
+                == (PorcelainStepOutcome::EmitPath {
+                    next_state: PorcelainParseState::ExpectOrigPath,
+                }),
+            !spec_porcelain_parse_state_is_complete(PorcelainParseState::ExpectOrigPath),
+            orig_bytes.len() == 0 ==> spec_step_porcelain_field(
+                PorcelainParseState::ExpectOrigPath,
+                orig_bytes,
+            ) == PorcelainStepOutcome::Malformed,
+            orig_bytes.len() > 0 ==> spec_step_porcelain_field(
+                PorcelainParseState::ExpectOrigPath,
+                orig_bytes,
+            ) == PorcelainStepOutcome::ConsumedOrigPath,
+            spec_porcelain_parse_state_is_complete(PorcelainParseState::ExpectEntry),
+    {
+    }
+
+    /// Formal proof that ignored (`!!`), unmodified (`  `), and invalid unmerged
+    /// pairings (where `U` is combined with a non-conflict status byte) are rejected
+    /// by the exact `git-status(1)` Porcelain v1 `XY` table.
+    #[cfg(verus_keep_ghost)]
+    proof fn lemma_porcelain_xy_rejects_ignored_unmodified_and_invalid_unmerged(x: u8, y: u8)
+        requires
+            (x == b'!' && y == b'!')
+                || (x == b' ' && y == b' ')
+                || (x == b'U' && y != b'D' && y != b'A' && y != b'U')
+                || (y == b'U' && x != b'A' && x != b'D' && x != b'U'),
+        ensures
+            spec_classify_porcelain_xy(x, y) is None,
+    {
+    }
+}
+
+/// Parse repository-relative changed file paths from `git status --porcelain -z` stdout.
+///
+/// Preserves exact unquoted path bytes (including leading or trailing spaces,
+/// space-only filenames, quotes, and non-ASCII UTF-8), emits the destination
+/// path while consuming the mandatory `<orig_path>` field for rename (`R`) and
+/// copy (`C`) entries, and fails closed on missing NUL terminators, malformed
+/// status headers, empty paths, or truncated rename or copy records.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::InvalidConfig`] if `stdout` is non-empty without a
+/// trailing NUL terminator, contains a malformed `XY <path>` entry header or
+/// empty path, or omits or empties the mandatory `<orig_path>` field of a
+/// rename or copy entry.
+pub fn parse_porcelain_changed_files(stdout: &str) -> Result<Vec<String>, RunnerError> {
+    if stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(body) = stdout.strip_suffix('\0') else {
+        return Err(backtest_err(
+            "git_status",
+            "git status --porcelain -z output must be NUL-terminated",
+        ));
+    };
+    let mut state = PorcelainParseState::ExpectEntry;
+    let mut files = Vec::new();
+    for field in body.split('\0') {
+        match step_porcelain_field(state, field.as_bytes()) {
+            PorcelainStepOutcome::EmitPath { next_state } => {
+                // Verus proves `field.as_bytes().len() > 3` and bytes `0..3` are ASCII `< 0x80`,
+                // so byte index `PORCELAIN_HEADER_BYTES` (`3`) is always a valid non-empty UTF-8
+                // char boundary.
+                files.push(field[PORCELAIN_HEADER_BYTES..].to_owned());
+                state = next_state;
+            }
+            PorcelainStepOutcome::ConsumedOrigPath => {
+                state = PorcelainParseState::ExpectEntry;
+            }
+            PorcelainStepOutcome::Malformed => {
+                return Err(backtest_err(
+                    "git_status",
+                    "malformed record in git status --porcelain -z output",
+                ));
+            }
+        }
+    }
+    if !porcelain_parse_state_is_complete(state) {
+        return Err(backtest_err(
+            "git_status",
+            "truncated rename or copy record in git status --porcelain -z output",
+        ));
+    }
+    Ok(files)
 }
 
 verin::verus! {
@@ -2951,10 +3285,15 @@ fn execute_draft_branch_burndown_with_staged_rule(
             runner,
             "git",
             &draft_repo,
-            vec!["status".to_owned(), "--porcelain".to_owned()],
+            vec![
+                "status".to_owned(),
+                "--porcelain".to_owned(),
+                "-z".to_owned(),
+                "--untracked-files=all".to_owned(),
+            ],
             opts.timeout_secs,
         )?;
-        let changed_files = parse_porcelain_changed_files(&porcelain);
+        let changed_files = parse_porcelain_changed_files(&porcelain)?;
         let draft_branch = match decide_draft_branch_commit(!changed_files.is_empty()) {
             DraftBranchCommitAction::SkipNoChanges => None,
             DraftBranchCommitAction::CommitAndCreateBranch => Some(commit_and_create_draft_branch(

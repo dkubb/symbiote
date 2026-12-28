@@ -386,8 +386,8 @@ proptest! {
             prop_assert!(build_maintenance_footprint(1, 1, 0, u64::from(MAX_FOOTPRINT_RUNTIME_MS) + 1, CandidateDetectorKind::ClippyConfig).is_err());
 
             prop_assert_eq!(
-                parse_porcelain_changed_files(" M x.rs\nab\nM   \n"),
-                vec!["x.rs".to_owned()]
+                parse_porcelain_changed_files(" M x.rs\0").ok(),
+                Some(vec!["x.rs".to_owned()])
             );
 
             if let Ok(programs) = BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT) {
@@ -637,7 +637,7 @@ proptest! {
                     d_opts.rule_id = Some(rat_rule);
                     d_opts.burndown_mode = BurndownMode::DraftBranch;
                     d_opts.draft_branch = Some(safe_br);
-                    let porcelain = if has_changes { " M a.rs\n" } else { "" };
+                    let porcelain = if has_changes { " M a.rs\0" } else { "" };
                     let mut d_steps = vec![
                         PropRunner::ok(PARENT_OID),
                         PropRunner::ok(""),
@@ -698,13 +698,19 @@ proptest! {
                             PropRunner::ok(""),
                             PropRunner::env(0, "", ""),
                             PropRunner::ok(" M x.rs\n"),
+                        ],
+                        vec![
+                            PropRunner::fail(1, "", ""),
+                            PropRunner::ok(""),
+                            PropRunner::env(0, "", ""),
+                            PropRunner::ok(" M x.rs\0"),
                             PropRunner::fail(1, "", "add"),
                         ],
                         vec![
                             PropRunner::fail(1, "", ""),
                             PropRunner::ok(""),
                             PropRunner::env(0, "", ""),
-                            PropRunner::ok(" M x.rs\n"),
+                            PropRunner::ok(" M x.rs\0"),
                             PropRunner::ok(""),
                             PropRunner::fail(1, "", "cm"),
                         ],
@@ -712,13 +718,18 @@ proptest! {
                             PropRunner::fail(1, "", ""),
                             PropRunner::ok(""),
                             PropRunner::env(0, "", ""),
-                            PropRunner::ok(" M x.rs\n"),
+                            PropRunner::ok(" M x.rs\0"),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
                             PropRunner::fail(128, "", "br"),
                         ],
                     ];
                     for tail in draft_tails {
+                        let is_malformed_status = tail.len() == 4
+                            && matches!(
+                                tail.last(),
+                                Some(PropStep::Run(Ok(out))) if out.stdout.as_str() == " M x.rs\n"
+                            );
                         let mut s = vec![
                             PropRunner::ok(PARENT_OID),
                             PropRunner::ok(""),
@@ -733,6 +744,16 @@ proptest! {
                         s.extend(tail);
                         let mut er = PropRunner::new(s);
                         prop_assert!(execute_babl_f_backtest_with_ports(&d_opts, &mut er, &clock, &temp_id).is_err());
+                        if is_malformed_status {
+                            let had_mutation_cmd = er.recorded.iter().any(|spec| {
+                                spec.program.as_str() == "git"
+                                    && matches!(
+                                        spec.args.as_slice().get(2).map(String::as_str),
+                                        Some("add" | "commit" | "checkout" | "branch")
+                                    )
+                            });
+                            prop_assert!(!had_mutation_cmd);
+                        }
                     }
                 }
 
@@ -2059,7 +2080,7 @@ mod execute_babl_f_backtest_with_programs {
                             PropRunner::fail(1, "", ""),
                             PropRunner::ok(""),
                             PropRunner::env(0, "Applied 1 changes\n", ""),
-                            PropRunner::ok(" M src/lib.rs\n"),
+                            PropRunner::ok(" M src/lib.rs\0"),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
                             PropRunner::ok(""),
@@ -2858,7 +2879,7 @@ mod execute_draft_branch_burndown {
                 );
                 prop_assert_eq!(cleaned, 0);
 
-                let porcelain = if has_changes { " M a.rs\n" } else { "" };
+                let porcelain = if has_changes { " M  b/a.rs\0" } else { "" };
                 let mut steps = vec![
                     PropRunner::fail(1, "", ""),
                     PropRunner::ok(""),
@@ -2896,6 +2917,23 @@ mod execute_draft_branch_burndown {
                     prop_assert_eq!(rep.draft_branch.as_deref(), has_changes.then_some("draft/p"));
                     prop_assert_eq!(rep.changed_files.is_empty(), !has_changes);
                 }
+                let status_args = r_ok
+                    .recorded
+                    .iter()
+                    .find(|spec| {
+                        spec.program.as_str() == "git"
+                            && spec.args.as_slice().get(2).map(String::as_str) == Some("status")
+                    })
+                    .map(|spec| spec.args.as_slice()[2..].to_vec());
+                prop_assert_eq!(
+                    status_args,
+                    Some(vec![
+                        "status".to_owned(),
+                        "--porcelain".to_owned(),
+                        "-z".to_owned(),
+                        "--untracked-files=all".to_owned(),
+                    ])
+                );
 
                 for pre_err_steps in [
                     vec![PropStep::Run(Err(ProcessError::IoFailed("git io".to_owned())))],
@@ -2943,14 +2981,14 @@ mod execute_draft_branch_burndown {
                         PropRunner::fail(1, "", ""),
                         PropRunner::ok(""),
                         PropRunner::env(0, "", ""),
-                        PropRunner::ok(" M a.rs\n"),
+                        PropRunner::ok(" M a.rs\0"),
                         PropRunner::fail(1, "", "add"),
                     ],
                     vec![
                         PropRunner::fail(1, "", ""),
                         PropRunner::ok(""),
                         PropRunner::env(0, "", ""),
-                        PropRunner::ok(" M a.rs\n"),
+                        PropRunner::ok(" M a.rs\0"),
                         PropRunner::ok(""),
                         PropRunner::fail(1, "", "cm"),
                     ],
@@ -2958,7 +2996,7 @@ mod execute_draft_branch_burndown {
                         PropRunner::fail(1, "", ""),
                         PropRunner::ok(""),
                         PropRunner::env(0, "", ""),
-                        PropRunner::ok(" M a.rs\n"),
+                        PropRunner::ok(" M a.rs\0"),
                         PropRunner::ok(""),
                         PropRunner::ok(""),
                         PropRunner::fail(128, "", "br"),
@@ -2982,6 +3020,41 @@ mod execute_draft_branch_burndown {
                         .is_err()
                     );
                     prop_assert_eq!(c, 1);
+                }
+
+                // Malformed porcelain status must fail closed without staging, committing, or branching.
+                for malformed in [" M a.rs\n", "R  a.rs\0", "MU bad.rs\0"] {
+                    let mut r_mal = PropRunner::new(vec![
+                        PropRunner::fail(1, "", ""),
+                        PropRunner::ok(""),
+                        PropRunner::env(0, "", ""),
+                        PropRunner::ok(malformed),
+                    ]);
+                    let mut c = 0u32;
+                    prop_assert!(
+                        execute_draft_branch_burndown(
+                            &mut r_mal,
+                            &clock,
+                            &temp_id,
+                            &programs,
+                            &opts,
+                            &rid,
+                            &dir,
+                            &target_dir,
+                            "draft/e",
+                            &mut c,
+                        )
+                        .is_err()
+                    );
+                    prop_assert_eq!(c, 1);
+                    let had_mutation_cmd = r_mal.recorded.iter().any(|spec| {
+                        spec.program.as_str() == "git"
+                            && matches!(
+                                spec.args.as_slice().get(2).map(String::as_str),
+                                Some("add" | "commit" | "checkout" | "branch")
+                            )
+                    });
+                    prop_assert!(!had_mutation_cmd);
                 }
 
                 // Cover AstGrepRule YAML with fix, missing file, no-fix YAML, inline pattern, and
@@ -4704,6 +4777,175 @@ mod classify_unratified_rule_guidance {
                 }
             }
             drop(fs::remove_dir_all(&dir));
+        }
+    }
+}
+
+mod parse_porcelain_changed_files {
+    use super::*;
+
+    /// Exact 25 legal single-path `git-status(1)` Porcelain v1 `XY` pairs.
+    const SINGLE_STATUSES: [&str; 25] = [
+        " M", " T", " A", " D", "M ", "MM", "MT", "MD", "T ", "TM", "TT", "TD", "A ", "AM", "AT",
+        "AD", "D ", "DD", "AU", "UD", "UA", "DU", "AA", "UU", "??",
+    ];
+
+    /// Exact 10 legal rename/copy `git-status(1)` Porcelain v1 `XY` pairs.
+    const RENAME_COPY_STATUSES: [&str; 10] =
+        ["R ", "RM", "RT", "RD", " R", "C ", "CM", "CT", "CD", " C"];
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_preserves_arbitrary_non_nul_paths_and_consumes_rename_copy_orig_paths(
+            entries in prop::collection::vec(
+                (
+                    0usize..35,
+                    prop::collection::vec(
+                        prop::char::any().prop_filter("non-nul", |&c| c != '\0'),
+                        1..=24,
+                    ).prop_map(|cs| cs.into_iter().collect::<String>()),
+                    prop::collection::vec(
+                        prop::char::any().prop_filter("non-nul", |&c| c != '\0'),
+                        1..=24,
+                    ).prop_map(|cs| cs.into_iter().collect::<String>()),
+                ),
+                0..=8,
+            ),
+            prefix_space in any::<bool>(),
+            suffix_space in any::<bool>(),
+        ) {
+            let mut stream = String::new();
+            let mut expected = Vec::new();
+            for (kind_idx, raw_path, orig_path) in entries {
+                let mut path = raw_path;
+                if prefix_space {
+                    path.insert(0, ' ');
+                }
+                if suffix_space {
+                    path.push(' ');
+                }
+                if kind_idx < SINGLE_STATUSES.len() {
+                    let xy = SINGLE_STATUSES[kind_idx];
+                    stream.push_str(xy);
+                    stream.push(' ');
+                    stream.push_str(&path);
+                    stream.push('\0');
+                } else {
+                    let xy = RENAME_COPY_STATUSES[kind_idx - SINGLE_STATUSES.len()];
+                    stream.push_str(xy);
+                    stream.push(' ');
+                    stream.push_str(&path);
+                    stream.push('\0');
+                    stream.push_str(&orig_path);
+                    stream.push('\0');
+                }
+                expected.push(path);
+            }
+
+            let parsed = parse_porcelain_changed_files(&stream);
+            prop_assert_eq!(parsed, Ok(expected));
+        }
+
+        #[test]
+        fn prop_exercises_every_status_code_and_fails_closed_on_malformed_records(
+            path in prop_oneof![
+                Just(" b/f".to_owned()),
+                Just(" ".to_owned()),
+                Just("trail ".to_owned()),
+                Just("has\"quote.rs".to_owned()),
+                Just("café.rs".to_owned()),
+                Just("a\nb.rs".to_owned()),
+                Just("old -> new".to_owned()),
+            ],
+            orig in prop_oneof![
+                Just("orig.rs".to_owned()),
+                Just(" b/orig name.rs".to_owned()),
+            ],
+        ) {
+            prop_assert_eq!(parse_porcelain_changed_files(""), Ok(Vec::new()));
+
+            for xy in SINGLE_STATUSES {
+                let s = format!("{xy} {path}\0");
+                prop_assert_eq!(parse_porcelain_changed_files(&s), Ok(vec![path.clone()]));
+            }
+            for xy in RENAME_COPY_STATUSES {
+                let s = format!("{xy} {path}\0{orig}\0");
+                prop_assert_eq!(parse_porcelain_changed_files(&s), Ok(vec![path.clone()]));
+
+                // Missing <orig_path> and empty <orig_path> fail closed.
+                let truncated = format!("{xy} {path}\0");
+                prop_assert!(parse_porcelain_changed_files(&truncated).is_err());
+                let empty_orig = format!("{xy} {path}\0\0");
+                prop_assert!(parse_porcelain_changed_files(&empty_orig).is_err());
+            }
+
+            // All 30 excluded tracked XY pairs (unmodified `  ` + 29 impossible pairs) fail closed
+            // with both one path field and two path fields (prevents misclassifying an excluded
+            // pair as RenameOrCopy).
+            let tracked = [' ', 'M', 'T', 'A', 'D', 'R', 'C', 'U'];
+            for x in tracked {
+                for y in tracked {
+                    let xy = format!("{x}{y}");
+                    if SINGLE_STATUSES.contains(&xy.as_str())
+                        || RENAME_COPY_STATUSES.contains(&xy.as_str())
+                    {
+                        continue;
+                    }
+                    for bad in [format!("{xy} {path}\0"), format!("{xy} {path}\0{orig}\0")] {
+                        let is_invalid = matches!(
+                            parse_porcelain_changed_files(&bad),
+                            Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                                field: "git_status",
+                                ..
+                            })
+                        );
+                        prop_assert!(
+                            is_invalid,
+                            "expected impossible tracked XY {:?} ({:?}) to fail",
+                            xy,
+                            bad
+                        );
+                    }
+                }
+            }
+
+            // Missing trailing NUL, trailing garbage, empty path, bad sep, bad XY, non-ASCII header.
+            for bad in [
+                format!(" M {path}\n"),
+                format!(" M {path}\0extra"),
+                "\0".to_owned(),
+                "M\0".to_owned(),
+                " M\0".to_owned(),
+                " M \0".to_owned(),
+                format!(" MM{path}\0"),
+                format!("   {path}\0"),
+                format!("?M {path}\0"),
+                format!("M? {path}\0"),
+                format!("!! {path}\0"),
+                format!("!! {path}\0{orig}\0"),
+                format!("MU {path}\0"),
+                format!("U  {path}\0"),
+                format!(" U {path}\0"),
+                format!("RU {path}\0"),
+                format!("RR {path}\0"),
+                format!("X  {path}\0"),
+                format!("MX {path}\0"),
+                format!("éa/{path}\0"),
+                format!("aaé{path}\0"),
+                format!("é {path}\0"),
+                format!("Mé{path}\0"),
+            ] {
+                let is_invalid = matches!(
+                    parse_porcelain_changed_files(&bad),
+                    Err(symbiote_babl_runner::error::RunnerError::InvalidConfig {
+                        field: "git_status",
+                        ..
+                    })
+                );
+                prop_assert!(is_invalid, "expected InvalidConfig(git_status) for {:?}", bad);
+            }
         }
     }
 }

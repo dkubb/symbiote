@@ -224,6 +224,10 @@ Feature: Causal Signal, Claim Lifecycle, and Trade-Off Schema
       And ratified DraftBranch enforces closed compatibility between CandidateDetectorKind and AutofixToolKind (ClippyConfig with ClippyFix and AstGrepRule with AstGrepRewrite only), refusing GeneratorImprovement, XtaskVerifyCheck, mismatched AutofixToolKind overrides, inline ast-grep patterns, and ast-grep rule files without a fix rewrite before creating any worktree or branch
       And ratified DraftBranch runs ClippyFix with other warnings suppressed and only the target lint enabled, and runs AstGrepRewrite through ast-grep scan with update-all on the run-staged YAML rule file copy, in a detached scratch worktree without mutating main
       And DraftBranch fails closed before running autofix when the target draft branch already exists and never deletes or moves any pre-existing branch
+      And draft-branch burn-down inspects changed files with NUL-delimited Git status and all untracked files listed individually
+      And draft-branch burn-down preserves leading spaces, quotes, and UTF-8 paths verbatim
+      And draft-branch burn-down reports only destination paths for renamed or copied files
+      And malformed Git status output fails closed without staging, committing, or creating a draft branch
       And DraftBranch creates the draft branch only after commit succeeds, leaves no branch behind when autofix, status, staging, commit, or branch creation fails, and leaves no branch behind while reporting no draft branch when autofix changes zero files
       And every detached draft worktree is removed deterministically on both success and failure
       And failed burn-down execution fails closed without appending a duplicate observation to the signal log
