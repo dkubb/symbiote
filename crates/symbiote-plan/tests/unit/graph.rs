@@ -374,15 +374,167 @@ mod arb_task_graph {
     }
 }
 
-#[cfg(feature = "serde")]
 mod task_graph {
+    use super::*;
+
+    mod compiled_budget {
+        use super::*;
+        use crate::{
+            PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS,
+        };
+
+        #[test]
+        fn computes_exact_counts_for_single_diamond_and_multi_root_multi_leaf_shapes() -> TestResult
+        {
+            let empty = TaskGraph::try_new(Vec::new())?;
+            assert_eq!(empty.compiled_budget(), None);
+
+            let single = TaskGraph::try_new(vec![make_task("T-1", TaskStatus::Pending, &[])?])?;
+            assert_eq!(
+                single.compiled_budget().map(|b| (
+                    *b.places(),
+                    *b.transitions(),
+                    *b.fork_transitions(),
+                    *b.join_transitions(),
+                    b.has_fork(),
+                    b.has_join(),
+                )),
+                Some((2, 1, 0, 0, false, false))
+            );
+
+            let diamond = TaskGraph::try_new(vec![
+                make_task("T-A", TaskStatus::Pending, &[])?,
+                make_task("T-B", TaskStatus::Pending, &["T-A"])?,
+                make_task("T-C", TaskStatus::Pending, &["T-A"])?,
+                make_task("T-D", TaskStatus::Pending, &["T-B", "T-C"])?,
+            ])?;
+            assert_eq!(
+                diamond.compiled_budget().map(|b| (
+                    *b.places(),
+                    *b.transitions(),
+                    b.has_fork(),
+                    b.has_join()
+                )),
+                Some((6, 4, false, false))
+            );
+
+            // 3 roots, 3 leaves, 7 tasks, 6 edges: fork + join -> 14 places, 9 transitions.
+            let multi = TaskGraph::try_new(vec![
+                make_task("R-1", TaskStatus::Pending, &[])?,
+                make_task("R-2", TaskStatus::Pending, &[])?,
+                make_task("R-3", TaskStatus::Pending, &[])?,
+                make_task("MID", TaskStatus::Pending, &["R-1", "R-2", "R-3"])?,
+                make_task("L-1", TaskStatus::Pending, &["MID"])?,
+                make_task("L-2", TaskStatus::Pending, &["MID"])?,
+                make_task("L-3", TaskStatus::Pending, &["MID"])?,
+            ])?;
+            assert_eq!(
+                multi.compiled_budget().map(|b| (
+                    *b.places(),
+                    *b.transitions(),
+                    *b.fork_transitions(),
+                    *b.join_transitions(),
+                    b.has_fork(),
+                    b.has_join(),
+                )),
+                Some((14, 9, 1, 1, true, true))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_every_reachable_petri_limit_overflow_and_accepts_exact_bounds() -> TestResult {
+            // max_out_degree == 64 fits; 65-child fan with C-000 -> C-001 keeps leaves == 64 so
+            // ONLY max_out_degree == 65 triggers None (separated from leaf-count overflow).
+            let mut fan64 = vec![make_task("ROOT", TaskStatus::Pending, &[])?];
+            for idx in 0..PETRI_MAX_OUTPUT_PLACES {
+                fan64.push(make_task(&format!("C-{idx:03}"), TaskStatus::Pending, &["ROOT"])?);
+            }
+            assert!(TaskGraph::try_new(fan64)?.compiled_budget().is_some());
+            let mut fan65_out_only = vec![
+                make_task("ROOT", TaskStatus::Pending, &[])?,
+                make_task("C-000", TaskStatus::Pending, &["ROOT"])?,
+                make_task("C-001", TaskStatus::Pending, &["ROOT", "C-000"])?,
+            ];
+            for idx in 2..=PETRI_MAX_OUTPUT_PLACES {
+                fan65_out_only.push(make_task(
+                    &format!("C-{idx:03}"),
+                    TaskStatus::Pending,
+                    &["ROOT"],
+                )?);
+            }
+            assert_eq!(TaskGraph::try_new(fan65_out_only)?.compiled_budget(), None);
+
+            // roots == 64 fits; 65 roots with a sink consuming R-000 and R-001 keeps leaves == 64
+            // so ONLY roots == 65 triggers None (separated from leaf-count overflow).
+            let mut roots64 = Vec::with_capacity(PETRI_MAX_OUTPUT_PLACES + 2);
+            for idx in 0..PETRI_MAX_OUTPUT_PLACES {
+                roots64.push(make_task(&format!("R-{idx:03}"), TaskStatus::Pending, &[])?);
+            }
+            assert!(TaskGraph::try_new(roots64.clone())?.compiled_budget().is_some());
+            roots64.push(make_task("R-OVER", TaskStatus::Pending, &[])?);
+            roots64.push(make_task("SINK", TaskStatus::Pending, &["R-000", "R-001"])?);
+            assert_eq!(TaskGraph::try_new(roots64)?.compiled_budget(), None);
+
+            // leaves == 65 (with max_out_degree <= 33 and roots == 1) returns None.
+            let mut wide_leaves = vec![
+                make_task("R0", TaskStatus::Pending, &[])?,
+                make_task("M1", TaskStatus::Pending, &["R0"])?,
+                make_task("M2", TaskStatus::Pending, &["R0"])?,
+            ];
+            for idx in 0..=PETRI_MAX_INPUT_PORTS {
+                let parent = if idx < 33 { "M1" } else { "M2" };
+                wide_leaves.push(make_task(
+                    &format!("L-{idx:03}"),
+                    TaskStatus::Pending,
+                    &[parent],
+                )?);
+            }
+            assert_eq!(TaskGraph::try_new(wide_leaves)?.compiled_budget(), None);
+
+            // 1023-task chain has 1024 places and 1023 transitions (fits exact place bound).
+            let mut chain1023 = Vec::with_capacity(PETRI_MAX_TRANSITIONS);
+            for idx in 0..(PETRI_MAX_PLACES - 1) {
+                let prev = (idx > 0).then(|| format!("CH-{:04}", idx - 1));
+                let deps: Vec<&str> = prev.as_deref().into_iter().collect();
+                chain1023.push(make_task(&format!("CH-{idx:04}"), TaskStatus::Pending, &deps)?);
+            }
+            assert_eq!(
+                TaskGraph::try_new(chain1023.clone())?
+                    .compiled_budget()
+                    .map(|b| (*b.places(), *b.transitions())),
+                Some((PETRI_MAX_PLACES, PETRI_MAX_PLACES - 1))
+            );
+            // 1024-task chain exceeds PETRI_MAX_PLACES (2 + 1023 = 1025).
+            chain1023.push(make_task("CH-1023", TaskStatus::Pending, &["CH-1022"])?);
+            assert_eq!(TaskGraph::try_new(chain1023)?.compiled_budget(), None);
+
+            // 1024 tasks in two 512-task chains: 1024 + fork + join = 1026 > PETRI_MAX_TRANSITIONS.
+            let mut two_chains = Vec::with_capacity(PETRI_MAX_TRANSITIONS);
+            for branch in 0..2usize {
+                for idx in 0..512usize {
+                    let prev = (idx > 0).then(|| format!("B{branch}-{:03}", idx - 1));
+                    let deps: Vec<&str> = prev.as_deref().into_iter().collect();
+                    two_chains.push(make_task(
+                        &format!("B{branch}-{idx:03}"),
+                        TaskStatus::Pending,
+                        &deps,
+                    )?);
+                }
+            }
+            assert_eq!(TaskGraph::try_new(two_chains)?.compiled_budget(), None);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "serde")]
     mod deserialize {
         #[expect(
             clippy::module_inception,
             reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
         )]
         mod deserialize {
-            use super::super::super::TaskGraph;
+            use crate::TaskGraph;
 
             #[test]
             fn rejects_non_object_wire_values() {

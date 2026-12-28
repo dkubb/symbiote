@@ -315,9 +315,8 @@ impl TaskGraph {
     #[must_use]
     pub fn compiled_budget(&self) -> Option<CompiledBudget> {
         let (n, edges, roots, leaves, max_in, max_out) = self.degree_counts();
-        PlanTopology::try_new(n, edges, roots, leaves, max_in, max_out)
-            .ok()
-            .and_then(compiled_net_budget)
+        let topology = PlanTopology::from_validated_dag(n, edges, roots, leaves, max_in, max_out);
+        compiled_net_budget(topology)
     }
 
     /// Return `(tasks, edges, roots, leaves, max_in_degree, max_out_degree)`.

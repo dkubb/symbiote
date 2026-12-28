@@ -1001,3 +1001,43 @@ mod gate_loop_domain {
         }
     }
 }
+
+#[cfg(feature = "serde")]
+#[path = "../common/compact_serializer.rs"]
+mod compact_serializer;
+
+#[cfg(feature = "serde")]
+mod task_attempt {
+    mod serialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Serialize::serialize"
+        )]
+        mod serialize {
+            use super::super::super::compact_serializer::CompactSerializer;
+            use crate::{MaxTaskTries, TaskAttempt, TaskTryNumber};
+
+            #[test]
+            fn serializes_as_compact_struct_and_propagates_errors() {
+                let attempt = TaskAttempt::try_new(TaskTryNumber::FIRST, MaxTaskTries::DEFAULT);
+                assert!(attempt.is_ok());
+                if let Ok(attempt) = attempt {
+                    assert_eq!(
+                        serde::Serialize::serialize(&attempt, CompactSerializer { fail_at: None })
+                            .ok(),
+                        Some(2)
+                    );
+                    for fail in [0, 1, 999, usize::MAX] {
+                        assert!(
+                            serde::Serialize::serialize(
+                                &attempt,
+                                CompactSerializer { fail_at: Some(fail) }
+                            )
+                            .is_err()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
