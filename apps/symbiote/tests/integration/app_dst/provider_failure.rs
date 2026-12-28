@@ -94,3 +94,37 @@ fn a_plan_can_end_after_its_provider_failed_once() {
     let ended = matches!(ran, Ok((3, Ok(()), ())));
     assert!(ended, "no resume can end a plan after one failure of its provider");
 }
+
+/// Whether a file below `dir` holds `text`.
+fn holds(dir: &Path, text: &str) -> Result<bool, String> {
+    let failed = |error| format!("read {}: {error}", dir.display());
+    for entry in fs::read_dir(dir).map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
+        let found = if path.is_dir() {
+            holds(&path, text)?
+        } else {
+            let bytes = fs::read(&path).map_err(failed)?;
+            String::from_utf8_lossy(&bytes).contains(text)
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Known flaw: `T-BUG-REASON-OF-PROVIDER-IS-LOST`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the state directory does not hold what the provider said")]
+fn the_state_keeps_what_a_failed_provider_said() {
+    let reason = "Please log in first";
+    let ran = run_with_failure(reason, 100, 0, |state| {
+        if !holds(state, "SessionStarted")? {
+            return Err("the state directory holds no event log".to_owned());
+        }
+        holds(state, reason)
+    });
+    assert!(ran.is_ok(), "setup: {ran:?}");
+    let kept = matches!(ran, Ok((_, Err(_), true)));
+    assert!(kept, "the state directory does not hold what the provider said");
+}
