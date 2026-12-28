@@ -549,3 +549,12 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then each printed failure has a signal with its seed and the command to run it again, or is counted as left out with its track
       And a line that is cut or has a wrong field is not read as a failure
       And the seed position moves only when each track finished the window of this sweep
+
+  Rule: The babl-f commands do the same on a log in a file and in memory
+
+    @SIM-54 @DST
+    Scenario: Reports, proposals and rulings run on both kinds of log
+      Given preference rules in a file, and a log in a file and one in memory with the same signals
+      When sym babl-f reports, proposes and decides on both, after writers that died, syncs that failed and choices that must be refused
+      Then each command gives the same answer or is refused on both, and both logs have the same signals
+      And a refused command or a damaged preferences file changes nothing in the log

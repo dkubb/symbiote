@@ -10,6 +10,9 @@ mod artifact_damage;
 #[path = "sim_scenarios/atlas_contracts.rs"]
 mod atlas_contracts;
 #[cfg(all(feature = "adapters", feature = "file-store", unix))]
+#[path = "sim_scenarios/babl_commands.rs"]
+mod babl_commands;
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
 #[path = "sim_scenarios/backtest_loop.rs"]
 mod backtest_loop;
 #[path = "sim_scenarios/cancel_wait.rs"]

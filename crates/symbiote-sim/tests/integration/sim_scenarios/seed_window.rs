@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use crate::artifact_damage::run_artifact_damage_chaos;
+use crate::babl_commands::run_babl_commands_chaos;
 use crate::backtest_loop::run_backtest_loop_chaos;
 use crate::cancel_wait::run_cancel_wait_chaos;
 use crate::cgroup_leaf::run_cgroup_leaf_chaos;
@@ -175,6 +176,7 @@ seed_tracks! {
     unconfirmed_stop => |seed, _| check(run_unconfirmed_stop_chaos(seed));
     shared_log => |seed, _| check(run_shared_log_chaos(seed));
     sweep_output => |seed, _| check(run_sweep_output_chaos(seed));
+    babl_commands => |seed, _| check(run_babl_commands_chaos(seed));
     backtest_loop => |seed, _| check(run_backtest_loop_chaos(seed));
     review_diff => |seed, _| check(run_review_diff_chaos(seed));
     review_pack => |seed, _| check(run_review_pack_chaos(seed));
