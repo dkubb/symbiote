@@ -115,7 +115,7 @@ stratum rubric plus compact hard constraints:
     the same generators instead of duplicating static test topologies.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-DST-GEN-VARIANCE` (ratified in `74305db9`).
-    - `enforcement_owner`: `prose/rubric` and `test/proof` (`active`).
+    - `enforcement_owner`: `prose/rubric` and `test` (`active`).
     - `Revisit when:` a workspace-wide generator registry or custom lint
       mechanically rejects duplicated domain generators outside owning crates.
 - **Deterministic coverage independence (both suites at 100%):** Both test
@@ -151,29 +151,44 @@ stratum rubric plus compact hard constraints:
     - `Revisit when:` `cargo xtask coverage --fixed` or
       `cargo xtask coverage --property` is extended to non-default feature sets
       (such as `symbiote-atlas/routing`) or replaced by per-function RTI in CI.
-- **Shift-left bug-prevention ladder:** When you find a bug, first apply
-    `surface-hardening`, then shift prevention as far left as practical in
-    strict priority order. In bug fixing and prevention, *"shift left"* means
-    moving guarantees leftward up this four-rung ladder. This ladder governs
-    bug fixing and prevention. Prose-preference graduation out of
-    `spec/PREFERENCES.md` into tools follows
-    `skills/symbiote-sdlc/references/recursive-ratchet.md` Section 6.
-    1. **Type system:** Make impossible states unrepresentable via tighter
-       `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`, and
-       typestates.
-    1. **Proofs:** Encode invariants in Verus `requires`, `ensures`,
-       `#[verifier::type_invariant]`, and lemmas.
-    1. **Tests:** Verify behavior with fixed unit/integration tests, property
-       tests, and DST.
-    1. **Lints:** Catch residual anti-patterns with Clippy and native `syn`
-       `xtask verify` ratchets.
+- **Shift-left bug-prevention ladder:** When you fix a bug, design a new
+    boundary, or graduate a recurring preference, first apply
+    `surface-hardening`, then move guarantees as far left as practical along
+    one unified five-rung shift-left ladder
+    (`Types -> Proofs -> Lints -> Tests -> Prose`, composing portable `sdlc`
+    `2026-12-v6`):
+    1. **Types:** Make impossible states unrepresentable via tighter
+       `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`, sealed
+       visibility, and typestates.
+    1. **Proofs:** Encode universal semantic invariants over values,
+       arithmetic, and state transitions in Verus `requires`, `ensures`,
+       `#[verifier::type_invariant]`, and lemmas (plus sparing Lean at
+       cross-cutting edges).
+    1. **Lints:** Block clean structural, architectural, and API-misuse
+       patterns statically across all current and future code using Clippy
+       (`disallowed-methods`, workspace lints) and native `syn`
+       `xtask verify` ratchets. Structural and API-misuse classes skip Proofs
+       and land directly on Types or Lints. Keep lints focused on clean
+       syntactic signatures rather than brittle AST re-implementations of
+       semantic logic. Use lints to complement runtime tests rather than
+       replace them, and retire lints once promoted leftward to Types or
+       Proofs.
+    1. **Tests:** Verify remaining semantic runtime behavior with fixed
+       unit/integration tests, property tests, isolated `cargo xtask rti`
+       mutation testing, and DST, and graduate discovered invariants leftward.
+    1. **Prose:** Record residual preferences, rubrics, skills, and review
+       guidance (`spec/PREFERENCES.md`, `skills/*`) that cannot yet be
+       mechanized. Prose cannot be mechanized completely at the limit, yet it
+       stays on the ladder because it nudges humans and agents in the right
+       direction while marking rules that have not yet graduated leftward.
     - `stratum`: `L2 Contracts and Data Models`.
-    - `origin_task`: `T-SDLC-BUG-SHIFT-LEFT-LADDER`.
+    - `origin_task`: `T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER` (refining
+      `T-SDLC-BUG-SHIFT-LEFT-LADDER`).
     - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
       pre-context and post-context review) (`active`).
-    - `Revisit when:` domain types and Verus proofs exhaustively prevent
-      in-repo bug classes and remaining defects occur strictly at external I/O
-      boundaries.
+    - `Revisit when:` domain types, Verus proofs, and deterministic lints
+      exhaustively prevent in-repo bug classes and remaining defects occur
+      strictly at external I/O boundaries.
 
 ## 2. Architecture and Modularity
 
@@ -327,8 +342,8 @@ stratum rubric plus compact hard constraints:
     - `stratum`: `L3 Architecture and Boundaries`.
     - `origin_task`: `T-APP` (ratified in `39161d02`, alias added in
       `6ba08e88`).
-    - `enforcement_owner`: `test/proof` (`apps/symbiote` manifest and `@APP`
-      CLI tests) (`active`).
+    - `enforcement_owner`: `test` (`apps/symbiote` manifest and `@APP` CLI
+      tests) (`active`).
     - `Revisit when:` the `symbiote` alias is retired after deprecation or
       package distribution renames the primary executable.
 - **Black-box unit and property tests (public-API-only imports):** Write unit
@@ -441,8 +456,8 @@ stratum rubric plus compact hard constraints:
     - `Revisit when:` `dag-chart` integration tooling enforces minimal-DAG
       merge ancestry and ancestor-gated CI across all branches natively.
 - **Preferred bug-fix shape (tighter type over runtime check):** Follow the
-    Section 1 shift-left bug-prevention ladder
-    (`Type system -> Proofs -> Tests -> Lints`): prefer fixing a bug by
+    Section 1 five-rung shift-left ladder
+    (`Types -> Proofs -> Lints -> Tests -> Prose`): prefer fixing a bug by
     tightening the type, closed enum, typestate, or Verus invariant so the
     buggy state fails to compile rather than layering a runtime guard onto a
     loose representation. When a tighter representation causes an existing bug
@@ -464,8 +479,9 @@ stratum rubric plus compact hard constraints:
     type or proof makes it redundant.
     - `stratum`: `L4 Governance`.
     - `origin_task`: `T-DST-GEN-AND-ORACLE-HARDENING` (ratified in `b5c86507`).
-    - `enforcement_owner`: `prose/rubric`, `test/proof` (`crates/symbiote-sim`
-      DST and Verus), and `cargo xtask dst-mutants` (`active`).
+    - `enforcement_owner`: `prose/rubric`, `test`, `proof`
+      (`crates/symbiote-sim` DST and Verus), and `cargo xtask dst-mutants`
+      (`active`).
     - `Revisit when:` DST oracles are synthesized automatically from formal
       specs rather than discovered empirically.
 - **Current-state documentation (`now`-only docs; Git holds history):**

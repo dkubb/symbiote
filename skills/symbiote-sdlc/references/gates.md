@@ -373,12 +373,21 @@ Operational semantics:
 
 For every `publishable` change and bug fix:
 
-1. **Prevent at the strongest layer first**: ask what should kill the bug or
-   mutant in priority order:
-    1. **Construction** (make invalid states unrepresentable with `verin`).
-    1. **Types and formal proofs** (compile-time, Verus, or sparing Lean
+1. **Prevent at the leftmost practical rung first**: follow the unified
+   five-rung shift-left ladder in `spec/PREFERENCES.md` Section 1
+   (`Types -> Proofs -> Lints -> Tests -> Prose`) to decide what kills the bug
+   or mutant:
+    1. **Types** (make invalid states unrepresentable with `verin`, sealed
+       visibility, and typestates).
+    1. **Proofs** (Verus `requires`/`ensures`/`type_invariant` or sparing Lean
        invariant).
-    1. **Isolated unit and property tests**.
+    1. **Lints** (Clippy or native `syn` `xtask verify` check for clean
+       structural or API-misuse patterns. Structural and API-misuse classes
+       skip Proofs).
+    1. **Tests** (isolated unit, integration, and property tests,
+       `cargo xtask rti` mutation testing, and DST).
+    1. **Prose** (residual rule in `spec/PREFERENCES.md` or focused skill only
+       when mechanization is not yet practical).
 1. **Implement the minimal change** plus regression tests (`mod tests` and
    `mod proptests`, plus integration or `.feature` tests when boundary behavior
    changed).
