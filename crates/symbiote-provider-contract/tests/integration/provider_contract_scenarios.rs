@@ -374,3 +374,20 @@ fn preserves_markdown_in_a_fenced_answer() {
         "a single JSON fence must preserve Markdown in the context"
     );
 }
+
+/// Known flaw: `T-BUG-LARGE-ANSWER-GETS-WRONG-REASON`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the diagnostic must identify the byte limit")]
+fn reports_the_byte_limit_for_one_oversized_context_item() {
+    let limit = symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+    let answer = |size| json!({"outcome": 1, "context_delta": ["x".repeat(size)]}).to_string();
+    assert!(parse_provider_response(&answer(limit)).is_ok(), "the limit is inclusive");
+
+    let result = parse_provider_response(&answer(limit + 1));
+    assert!(result.is_err(), "the oversized answer must be rejected");
+    let summary = result.err().map(|error| error.redacted_summary());
+    assert!(
+        summary.as_deref().is_some_and(|text| text.contains("byte")),
+        "the diagnostic must identify the byte limit, got {summary:?}"
+    );
+}
