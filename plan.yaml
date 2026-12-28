@@ -625,6 +625,13 @@ tasks:
     revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
     first_consumer: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
   evidence: 'HEAD 2d211a6: 4 atomic commits, 10 ast-grep rules + 10 rule test suites passing, cargo xtask primitive-audit + ci PASS, docs/primitive-obsession-audit.md cataloging 115 findings (14 P0, 12 P1).'
+- id: T-BUG-COVERAGE-NONDETERMINISTIC-TIMING
+  title: Eliminate timing-dependent coverage flakes in plan_runner and watch
+  description: 'Maturity: publishable. Confirmed CI flake: commit 22c0aa7a3 (run 52132901411) failed Coverage Gate --property on attempt 1 (missed 4 regions, 1 function, 5 lines in apps/symbiote/src/plan_runner/execution.rs) and passed on attempt 2; probable timing flake in runs 52108882099 and 52109567543 missed 1 region in crates/symbiote-babl-runner/src/watch.rs. PROPTEST_RNG_SEED=0 fixes generated inputs but not OS thread or process timing. Keep retries = 0 (never paper over flakes with retries), isolate the exact timing-dependent branches in execution.rs and watch.rs, and drive them deterministically through injected clock/process ports or pure state-machine transitions so cargo xtask coverage --property is 100% deterministic across repeated runs. Acceptance: 10 consecutive local runs of the affected property suites show 0 missed regions/functions/lines/branches, and cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-APP
 - id: T-DST-CONTINUOUS
   title: Expand symbiote-sim DST coverage and run continuous bug-hunting sweeps
   description: 'Maturity: publishable. Expand symbiote-sim to stress deeper harness functionality: 3-level nested hierarchies, concurrent invocations of the same composite transition, guarded conflict branching, Stuck unmatched-token diagnosis, ArtifactStore fault statuses, and fuzzing CliWorkerPort and OpenResponsesWorkerPort. Run high-seed continuous chaos sweeps and escalate any discovered bug immediately to the coordinator for dag-chart triage.'
