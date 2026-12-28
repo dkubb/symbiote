@@ -111,6 +111,10 @@ mod watch_power_loss;
 #[path = "sim_scenarios/reused_process_id.rs"]
 mod reused_process_id;
 
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+#[path = "sim_scenarios/backtest_kill.rs"]
+mod backtest_kill;
+
 use symbiote_atlas::{InMemoryPatternCatalog, sequence};
 use symbiote_context::{Context, ContextStore};
 use symbiote_kernel::{
