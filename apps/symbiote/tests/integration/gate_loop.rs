@@ -957,3 +957,87 @@ fn resume_rejects_contexts_restored_from_another_run() {
         "the dependent task received another run's result"
     );
 }
+
+/// Run the chain until its first task is done, replace the text of the plan, and go on.
+///
+/// The change comes between a stop and a resume, or in the same run if `is_running`. Gives the
+/// prompts of the second task.
+fn prompts_after_edit(edited: &str, is_running: bool) -> Result<Vec<String>, Box<dyn Error>> {
+    let root = OwnedTempDir::new("edit")?;
+    let plan = root.path().join("plan.yaml");
+    fs::write(&plan, CHAIN_PLAN)?;
+    let state = root.path().join("state");
+    let base =
+        ["run-plan", plan.to_str().ok_or("utf8")?, "--state-dir", state.to_str().ok_or("utf8")?];
+    let mut prompts = Vec::new();
+    let mut run = |more: &[&str], answers: &[&str], on_line: &mut dyn FnMut(&str)| {
+        let opts = parse_run_plan(&[&base[..], more].concat())?;
+        let spawner = ScriptedGateAndProvider {
+            work_outcomes: answers.iter().map(|text| (1, (*text).to_owned())).collect(),
+            gate_results: VecDeque::new(),
+            work_prompts: &mut prompts,
+            gate_invocations: &mut Vec::new(),
+        };
+        let result = execute_plan_with_spawner(&opts, spawner, |_| {}, |line| on_line(line));
+        Ok::<_, Box<dyn Error>>(result)
+    };
+    if is_running {
+        let mut written = None;
+        let result = run(&[], &["built", "integrated"], &mut |line| {
+            if written.is_none() && line.contains("job_succeeded") {
+                written = Some(fs::write(&plan, edited));
+            }
+        })?;
+        written.ok_or("the first task did not end")??;
+        let _done = result?;
+    } else {
+        let stopped = run(&["--max-ticks", "4"], &["built"], &mut |_| {})?;
+        if !matches!(stopped, Err(AppError::TickBudgetExceeded { .. })) {
+            return Err(format!("the first run did not stop: {stopped:?}").into());
+        }
+        fs::write(&plan, edited)?;
+        let _done = run(&["--resume"], &["integrated"], &mut |_| {})??;
+    }
+    prompts.retain(|prompt| prompt.contains("plan task `T-B`"));
+    Ok(prompts)
+}
+
+/// Known flaw: `T-ADD-EDITS-OF-TASKS-THAT-DID-NOT-START`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a finished task cannot be marked as completed")]
+fn a_resume_accepts_the_completed_mark_of_a_finished_task() {
+    let same = prompts_after_edit(CHAIN_PLAN, false);
+    assert!(same.is_ok_and(|prompts| prompts.len() == 1), "a resume without a change fails");
+    let marked = CHAIN_PLAN.replacen("pending", "completed", 1);
+    let prompts = prompts_after_edit(&marked, false);
+    assert!(
+        prompts.as_ref().is_ok_and(|all| all.len() == 1 && all[0].contains("built")),
+        "a finished task cannot be marked as completed: {prompts:?}"
+    );
+}
+
+/// Known flaw: `T-ADD-EDITS-OF-TASKS-THAT-DID-NOT-START`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a resume does not take the new text of a waiting task")]
+fn a_resume_takes_the_new_text_of_a_task_that_did_not_start() {
+    let edited = CHAIN_PLAN.replace("Integrate feature", "Integrate behind a flag");
+    let prompts = prompts_after_edit(&edited, false);
+    assert!(
+        prompts.as_ref().is_ok_and(|all| all.len() == 1 && all[0].contains("behind a flag")),
+        "a resume does not take the new text of a waiting task: {prompts:?}"
+    );
+}
+
+/// Known flaw: `T-ADD-EDITS-OF-TASKS-THAT-DID-NOT-START`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a running plan does not take the new text of a waiting task")]
+fn a_running_plan_takes_the_new_text_of_a_task_that_did_not_start() {
+    let same = prompts_after_edit(CHAIN_PLAN, true);
+    assert!(same.is_ok_and(|prompts| prompts.len() == 1), "a run without a change fails");
+    let edited = CHAIN_PLAN.replace("Integrate feature", "Integrate behind a flag");
+    let prompts = prompts_after_edit(&edited, true);
+    assert!(
+        prompts.as_ref().is_ok_and(|all| all.len() == 1 && all[0].contains("behind a flag")),
+        "a running plan does not take the new text of a waiting task: {prompts:?}"
+    );
+}
