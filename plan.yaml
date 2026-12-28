@@ -454,7 +454,7 @@ tasks:
 - id: T-SDLC-CANONICAL-PLAN-YAML
   title: Store plan.yaml in one canonical order and layout
   description: |-
-    Maturity: publishable. Two branches that both add a task to plan.yaml conflict, because both append at the end. Two tools also write different layouts: one wraps text at 80 columns, and dag-chart writes each text on one line. Each switch rewrites about 2,000 lines, and conflicted PR #102.
+    Priority: Tier-2 feedback-loop top wave (prioritized alongside P0 CI speedups; plan.yaml conflicted in 21-23% of recent merges and is touched by 71/100 commits). Maturity: publishable. Two branches that both add a task to plan.yaml conflict, because both append at the end. Two tools also write different layouts: one wraps text at 80 columns, and dag-chart writes each text on one line. Each switch rewrites about 2,000 lines, and conflicted PR #102.
 
     A simulation of merges on the real plan.yaml (150 to 300 pairs of branches per case, using archived tasks as the "new" ones — treat as a guide and not exact predictions) gave these conflict rates, for appending / for the order below:
     - each branch adds 1 task: 100% / 5%
