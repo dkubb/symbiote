@@ -843,42 +843,83 @@ mod routing_policy {
             assert_eq!(checked, Some(()));
         }
 
-        fn count_projected_atomic(nodes: &[crate::routing::ActionTreeNode]) -> usize {
-            nodes
-                .iter()
-                .map(|node| match node {
-                    crate::routing::ActionTreeNode::Atomic(_) => 1,
-                    crate::routing::ActionTreeNode::Composite(children) => {
-                        count_projected_atomic(children)
-                    }
-                })
-                .sum()
-        }
-
         #[test]
         fn bounds_projection_at_u16_max_plus_one_for_million_action_workflow() {
             let checked = sample_policy()
                 .zip(native_action("step", NativeOperation::FormatCheck))
                 .map(|(policy, step)| {
-                    let leaf_255 = sequence(vec![step; 255]).ok();
+                    let leaf_255 = sequence(vec![step.clone(); 255]).ok();
                     let mid_255 = leaf_255.as_ref().and_then(|wf| repeat_composite(wf, 255));
-                    // 255 * 255 * 16 = 1_040_400 atomic actions; projection stops at 65_536.
+                    // 255 * 255 * 16 = 1_040_400 atomic actions; bounded projection rejects overflow.
                     let huge = mid_255.as_ref().and_then(|wf| repeat_composite(wf, 16));
-                    assert_eq!(
-                        huge.as_ref().map(|wf| {
-                            let mut observed = 0usize;
-                            let nodes =
-                                crate::routing::project_action_nodes_bounded(wf, &mut observed);
-                            (observed, count_projected_atomic(&nodes))
-                        }),
-                        Some((65_536usize, 65_536usize))
-                    );
                     assert_eq!(
                         huge.as_ref().map(|wf| policy.summarize_workflow(wf)),
                         Some(Err(CostSummaryError::TransitionCountOverflow))
                     );
+                });
+            assert_eq!(checked, Some(()));
+        }
 
-                    // Exact 65_535 atomic actions (255 * 255 + 255 + 255) succeeds.
+        #[test]
+        fn accepts_exact_u16_max_and_rejects_u16_max_plus_one_boundary() {
+            let checked = sample_policy()
+                .zip(native_action("step", NativeOperation::FormatCheck))
+                .map(|(policy, step)| {
+                    let leaf_255 = sequence(vec![step.clone(); 255]).ok();
+                    let mid_255 = leaf_255.as_ref().and_then(|wf| repeat_composite(wf, 255));
+
+                    // Exact 65_536 atomic actions (u16::MAX + 1) rejects with TransitionCountOverflow.
+                    let exact_max_plus_one =
+                        mid_255.as_ref().zip(leaf_255.as_ref()).and_then(|(b65025, b255)| {
+                            let p1 = PlaceId::const_new::<1>();
+                            let p2 = PlaceId::const_new::<2>();
+                            let p3 = PlaceId::const_new::<3>();
+                            let p4 = PlaceId::const_new::<4>();
+                            let p5 = PlaceId::const_new::<5>();
+                            let t1 = Transition::try_composite(
+                                TransitionId::const_new::<1>(),
+                                vec![InputPort::dependency(p1, None)],
+                                vec![p2],
+                                b65025.clone(),
+                            )
+                            .ok();
+                            let t2 = Transition::try_composite(
+                                TransitionId::const_new::<2>(),
+                                vec![InputPort::dependency(p2, None)],
+                                vec![p3],
+                                b255.clone(),
+                            )
+                            .ok();
+                            let t3 = Transition::try_composite(
+                                TransitionId::const_new::<3>(),
+                                vec![InputPort::dependency(p3, None)],
+                                vec![p4],
+                                b255.clone(),
+                            )
+                            .ok();
+                            let t4 = Transition::try_atomic(
+                                TransitionId::const_new::<4>(),
+                                vec![InputPort::dependency(p4, None)],
+                                vec![p5],
+                                step,
+                            )
+                            .ok();
+                            t1.zip(t2)
+                                .zip(t3)
+                                .zip(t4)
+                                .and_then(|(((tr1, tr2), tr3), tr4)| {
+                                    PetriNet::try_new(
+                                        vec![p1, p2, p3, p4, p5],
+                                        vec![tr1, tr2, tr3, tr4],
+                                    )
+                                    .ok()
+                                })
+                                .and_then(|net| WorkflowNet::try_new(net, p1, p5, Vec::new()).ok())
+                        });
+                    assert_eq!(
+                        exact_max_plus_one.as_ref().map(|wf| policy.summarize_workflow(wf)),
+                        Some(Err(CostSummaryError::TransitionCountOverflow))
+                    );
                     let exact_max = mid_255.zip(leaf_255).and_then(|(b65025, b255)| {
                         let p1 = PlaceId::const_new::<1>();
                         let p2 = PlaceId::const_new::<2>();
@@ -912,15 +953,6 @@ mod routing_policy {
                             })
                             .and_then(|net| WorkflowNet::try_new(net, p1, p4, Vec::new()).ok())
                     });
-                    assert_eq!(
-                        exact_max.as_ref().map(|wf| {
-                            let mut observed = 0usize;
-                            let nodes =
-                                crate::routing::project_action_nodes_bounded(wf, &mut observed);
-                            (observed, count_projected_atomic(&nodes))
-                        }),
-                        Some((65_535usize, 65_535usize))
-                    );
                     assert_eq!(
                         exact_max
                             .as_ref()
