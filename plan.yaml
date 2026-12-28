@@ -333,6 +333,16 @@ tasks:
   - T-REMOVE-UNUSED-SIGNAL-LOG-WRITERS
   - T-BUG-WATCH-DOES-NOT-SYNC-DIRECTORIES
   - T-BUG-KILLED-BACKTEST-LEAVES-DIRECTORIES
+- id: T-REORIENT-SANS-IO-LOOP-CONVENTIONS
+  title: Reorient loop, interrupt, and effect conventions across app and babl-runner
+  description: 'Maturity: publishable. Cycle 1 Reorientation C (apps/symbiote/src/ and crates/symbiote-babl-runner/src/{watch.rs,backtest.rs,review.rs}). Audit and align state-machine conventions (Step<Event, Effect>, Intent -> I/O -> Settlement, cooperative interrupt handling, and scratch-dir lifecycle) across apps/symbiote and symbiote-babl-runner after Cycle 1 extractions land. Share small pure helpers only where two or more layers demonstrably share identical semantics, remove any drift or competing idioms, and record concrete Cycle 2 extraction candidates (such as WatchMachine and BacktestMachine) in task evidence. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask verus, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-SANS-IO-RUNTIME-DURABLE-PROTOCOL
+  - T-SANS-IO-APP-RECONCILE-AND-LOOP
+  - T-BUG-WATCH-STOPS-AT-NON-ASCII-OUTPUT
+  - T-BUG-KILLED-BACKTEST-LEAVES-DIRECTORIES
 - id: T-SCHEDULER
   title: Implement symbiote-scheduler capacity, causal-depth ranking, and stuck diagnosis
   description: 'Maturity: publishable. Tier 1c crate crates/symbiote-scheduler (depends on symbiote-kernel ExecutionView) + spec/features/scheduler.feature. Model Capacity, Ranker trait, SchedulerPolicy, replay-independent admission_count, deterministic (rank, causal_depth, job_id) ranking, and four-state SessionDisposition (Selected, Blocked, Stuck(UnmatchedToken), Waiting) with Verus proofs. Must pass cargo xtask ci (including verus).'
