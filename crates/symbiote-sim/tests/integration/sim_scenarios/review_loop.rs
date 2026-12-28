@@ -872,3 +872,40 @@ fn a_review_tells_what_the_commits_have() {
     }
     assert!(total.iter().all(|count| *count > 0), "{total:?}");
 }
+
+fn review_two_shortcuts() -> Result<ReviewSummary, SimError> {
+    let desk = Desk::new(&mut SimRng::from_u64(1))?;
+    let options = desk.options(WorkStratum::L1, false)?;
+    let mut git = symbiote_adapter_cli::FakeProcessRunner::new();
+    git.push_stdout("a".repeat(40));
+    git.push_stdout("b".repeat(40));
+    git.push_stdout("A\0read.rs\0A\0write.rs\0".to_owned());
+    git.push_stdout(
+        concat!(
+            "diff --git a/read.rs b/read.rs\n--- /dev/null\n+++ b/read.rs\n@@ -0,0 +1 @@\n",
+            "+fn read() { load().unwrap(); } // @APP-01\n",
+            "diff --git a/write.rs b/write.rs\n--- /dev/null\n+++ b/write.rs\n@@ -0,0 +1 @@\n",
+            "+fn write() { save().expect(\"save\"); } // @APP-02\n",
+        )
+        .to_owned(),
+    );
+    made(execute_review_with_runner_and_default_preferences(&options, &mut git, None))
+}
+
+/// Known flaw: `T-BUG-REVIEW-ONLY-FIRST-FILE`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "review lost the second file's panic shortcut")]
+fn reports_panic_shortcuts_in_both_files() {
+    let result = review_two_shortcuts();
+    assert!(result.is_ok(), "{result:?}");
+    let Ok(review) = result else { return };
+    assert_eq!(review.changed_files, ["read.rs", "write.rs"]);
+    let reported = |file: &str, tag: &str| {
+        review.signals.iter().any(|event| {
+            matches!(event.body(), SignalBody::Observation(obs) if obs.summary.as_str().contains(file))
+                && told_tags(event) == BTreeSet::from([tag.to_owned()])
+        })
+    };
+    assert!(reported("read.rs", "@APP-01"));
+    assert!(reported("write.rs", "@APP-02"), "review lost the second file's panic shortcut");
+}
