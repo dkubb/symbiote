@@ -100,6 +100,9 @@ mod unconfirmed_stop;
 #[cfg(all(feature = "adapters", feature = "file-store", unix))]
 #[path = "sim_scenarios/watch_loop.rs"]
 mod watch_loop;
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+#[path = "sim_scenarios/watch_power_loss.rs"]
+mod watch_power_loss;
 
 use symbiote_atlas::{InMemoryPatternCatalog, sequence};
 use symbiote_context::{Context, ContextStore};
