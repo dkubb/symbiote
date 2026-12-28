@@ -267,15 +267,15 @@ impl ScopeState {
 mod sorted_event_ids {
     use symbiote_event_log::EventId;
 
-    /// Canonical, duplicate-free `EventId` list maintained in ascending `Ord` order.
+    /// Canonical ascending unique `EventId` list.
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub(in crate::state) struct SortedEventIds(Vec<EventId>);
 
     impl SortedEventIds {
         pub(in crate::state) fn insert(&mut self, id: EventId) {
-            if let Err(pos) = self.0.binary_search(&id) {
-                self.0.insert(pos, id);
-            }
+            let pos = self.0.partition_point(|existing| existing < &id);
+            self.0.insert(pos, id);
+            self.0.dedup();
         }
 
         pub(in crate::state) fn as_slice(&self) -> &[EventId] {
