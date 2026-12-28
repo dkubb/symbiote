@@ -271,8 +271,9 @@ stratum rubric plus compact hard constraints:
     - `enforcement_owner`: `xtask verify`
       (`check_no_load_snapshot_unwrap_or_default`) and `prose/rubric`
       (`active`).
-    - `Revisit when:` a built-in Clippy or `ast-grep` rule mechanically bans
-      fallible `Result` fallback swallowing across the entire workspace.
+    - `Revisit when:` a built-in Clippy lint or `xtask verify` check
+      mechanically bans fallible `Result` fallback swallowing across the entire
+      workspace.
 - **Typed errors with `thiserror` (no `anyhow`):** Model errors as explicit,
     exhaustive enums using `thiserror` across library and application crates
     (keeping types declared inside `verin::verus!` or `#[verin::closed_set]` on
@@ -333,8 +334,8 @@ stratum rubric plus compact hard constraints:
       and trailing review) and `xtask` `regex-lite`/`serde_json`/`syn` adoption
       (`active`).
     - `Revisit when:` a `#![no_std]` YAML parser replaces
-      `crates/symbiote-plan/src/parser.rs` or an `ast-grep` rule mechanically
-      flags multi-branch hand-rolled string scanners in `xtask`.
+      `crates/symbiote-plan/src/parser.rs` or an `xtask verify` check
+      mechanically flags multi-branch hand-rolled string scanners in `xtask`.
 - **Install CLI binary as `sym` (with `symbiote` alias):** Expose `sym` as the
     primary CLI executable (`default-run = "sym"`, `[[bin]] name = "sym"`,
     `#[command(name = "sym")]`, and all docs/READMEs) while also installing
