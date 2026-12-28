@@ -151,6 +151,29 @@ stratum rubric plus compact hard constraints:
     - `Revisit when:` `cargo xtask coverage --fixed` or
       `cargo xtask coverage --property` is extended to non-default feature sets
       (such as `symbiote-atlas/routing`) or replaced by per-function RTI in CI.
+- **Shift-left bug-prevention ladder:** When you find a bug, first apply
+    `surface-hardening`, then shift prevention as far left as practical in
+    strict priority order. In bug fixing and prevention, *"shift left"* means
+    moving guarantees leftward up this four-rung ladder. This ladder governs
+    bug fixing and prevention. Prose-preference graduation out of
+    `spec/PREFERENCES.md` into tools follows
+    `skills/symbiote-sdlc/references/recursive-ratchet.md` Section 6.
+    1. **Type system:** Make impossible states unrepresentable via tighter
+       `#[verin::domain]`, `#[verin::closed_set]`, `#[verin::model]`, and
+       typestates.
+    1. **Proofs:** Encode invariants in Verus `requires`, `ensures`,
+       `#[verifier::type_invariant]`, and lemmas.
+    1. **Tests:** Verify behavior with fixed unit/integration tests, property
+       tests, and DST.
+    1. **Lints:** Catch residual anti-patterns with Clippy and native `syn`
+       `xtask verify` ratchets.
+    - `stratum`: `L2 Contracts and Data Models`.
+    - `origin_task`: `T-SDLC-BUG-SHIFT-LEFT-LADDER`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`
+      pre-context and post-context review) (`active`).
+    - `Revisit when:` domain types and Verus proofs exhaustively prevent
+      in-repo bug classes and remaining defects occur strictly at external I/O
+      boundaries.
 
 ## 2. Architecture and Modularity
 
@@ -417,12 +440,14 @@ stratum rubric plus compact hard constraints:
       `skills/symbiote-sdlc/references/gates.md`) (`active`).
     - `Revisit when:` `dag-chart` integration tooling enforces minimal-DAG
       merge ancestry and ancestor-gated CI across all branches natively.
-- **Preferred bug-fix shape (tighter type over runtime check):** Prefer fixing
-    a bug by tightening the type, closed enum, typestate, or Verus invariant so
-    the buggy state fails to compile rather than layering a runtime guard onto
-    a loose representation. When a tighter representation causes an existing
-    bug to fail compilation, land the representation change and the fix
-    together in one atomic commit.
+- **Preferred bug-fix shape (tighter type over runtime check):** Follow the
+    Section 1 shift-left bug-prevention ladder
+    (`Type system -> Proofs -> Tests -> Lints`): prefer fixing a bug by
+    tightening the type, closed enum, typestate, or Verus invariant so the
+    buggy state fails to compile rather than layering a runtime guard onto a
+    loose representation. When a tighter representation causes an existing bug
+    to fail compilation, land the representation change and the fix together in
+    one atomic commit.
     - `stratum`: `L2 Contracts and Data Models`.
     - `origin_task`: `T-BUG-BUDGET-STATUS-AND-FLOOD` (ratified in `ba457165`,
       `b5c86507`).

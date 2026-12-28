@@ -210,10 +210,12 @@ review** before finalizing or merging any non-trivial `publishable` PR:
   `git-review`, `atomic-changes`, `daas`, `sdlc`, `data-modelling`,
   Gherkin/Verus contracts, `spec/GLOSSARY.md`, and `spec/PREFERENCES.md`,
   widening to surrounding invariants when a seam could be affected. For every bug
-  fix, explicitly audit the representation-and-twins gate: *"Could a tighter
-  type, closed set, typestate, or Verus invariant make this bug unrepresentable
-  instead of a point runtime check, and were all twin stores, readers, or
-  callers updated together?"* For `xtask` changes, also audit the parsing
+  fix, explicitly audit the shift-left representation-and-twins gate
+  (`surface-hardening`, then `Type system -> Proofs -> Tests -> Lints` per
+  `spec/PREFERENCES.md` Section 1): *"Could a tighter type, closed set,
+  typestate, or Verus invariant make this bug unrepresentable instead of a
+  point runtime check, and did you update all twin stores, readers, or callers
+  together?"* For `xtask` changes, also audit the parsing
   hierarchy in `spec/PREFERENCES.md` (structured parser over regex,
   `regex-lite` via `LazyLock<Regex>` over hand-rolled scanning loops, and
   `regex-review` rules for explicit ASCII classes, anchoring, and bounds).
@@ -271,6 +273,10 @@ in chat history:
   100% mechanically enforced with readable prose metadata inside its enforcing
   tool, graduate it out of `spec/PREFERENCES.md` to shrink worker pre-context
   while keeping the full union readable via `cargo xtask preferences`.
+  (Note: this prose-preference graduation ladder governs moving human judgment
+  out of `spec/PREFERENCES.md` into tools and is distinct from the four-rung
+  bug-prevention shift-left ladder in `spec/PREFERENCES.md` Section 1:
+  `Type system -> Proofs -> Tests -> Lints`.)
 - **Periodic full-union alignment and contradiction audits**: run
   `cargo xtask preferences` (optionally scoped with
   `--stratum <L4|L3|L2|L1>`) during `T-RATCHET-*` milestones to inspect the
@@ -461,7 +467,10 @@ input to the SDLC itself:
    the type or proof makes it redundant. When tightening a type causes an
    existing bug to fail compilation, land the tighter type and the fix together
    in one atomic commit rather than adding an ad-hoc runtime check.
-1. **Promote to the narrowest durable owner** (strongest practical layer first):
+1. **Promote SDLC rules to the narrowest durable owner** (for graduating
+   process and preference rules out of prompt text. For bug fixing and
+   prevention, follow the four-rung shift-left ladder in `spec/PREFERENCES.md`
+   Section 1: `Type system -> Proofs -> Tests -> Lints`):
     1. Compiler/type constraint, built-in Clippy lint, or `xtask verify` check
        (moves mechanical checking out of prompt text).
     1. Automated test, property test, mutation ratchet, or Lean invariant.
