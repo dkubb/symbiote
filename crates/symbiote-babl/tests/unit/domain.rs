@@ -1,14 +1,17 @@
 use alloc::format;
 use alloc::string::String;
-use core::str::FromStr as _;
+use core::borrow::Borrow;
+use core::fmt::Display;
+use core::str::FromStr;
 
 use verin::Predicate as _;
 
 use symbiote_babl::{
     ClaimStatus, CrateName, FormatVersion, GitOid, GitOidError, GitSha1, GitSha256, HumanVerdict,
-    LeadingLowercaseAscii, LeadingLowercaseError, MutantSpec, PreventionLayer, RationaleText,
-    RequirementTag, RequirementTagDigits, RequirementTagError, RequirementTagPrefix, RuleId,
-    SignalSource, SignalSummary, UnsupportedFormatVersion, WorkStratum,
+    LeadingLowercaseAscii, LeadingLowercaseError, MAX_SIGNAL_SUMMARY_BYTES, MutantSpec,
+    PreventionLayer, RationaleText, RequirementTag, RequirementTagDigits, RequirementTagError,
+    RequirementTagPrefix, RuleId, SignalSource, SignalSummary, UnsupportedFormatVersion,
+    WorkStratum,
 };
 
 #[test]
@@ -351,4 +354,250 @@ fn requirement_tag_crate_name_and_text_domains_enforce_bounds() {
     assert!(RationaleText::try_new(String::new()).is_err());
     assert!(MutantSpec::try_new(String::from("src/lib.rs:10:5 replace == with !=")).is_ok());
     assert!(MutantSpec::try_new(String::from("bad\nmutant")).is_err());
+}
+
+fn oracle_sanitize_lossy(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_control() || ch == ' ' {
+            if out.is_empty() {
+                continue;
+            }
+            if out.len() < MAX_SIGNAL_SUMMARY_BYTES {
+                out.push(' ');
+            } else {
+                break;
+            }
+        } else if ch.is_ascii() {
+            if out.len() < MAX_SIGNAL_SUMMARY_BYTES {
+                out.push(ch);
+            } else {
+                break;
+            }
+        } else {
+            let esc: String = ch.escape_unicode().collect();
+            if out.len() + esc.len() <= MAX_SIGNAL_SUMMARY_BYTES {
+                out.push_str(&esc);
+            } else {
+                break;
+            }
+        }
+    }
+    let trimmed = out.trim_end_matches(' ');
+    if trimmed.is_empty() { None } else { Some(String::from(trimmed)) }
+}
+
+#[test]
+fn signal_summary_preserves_verin_domain_traits_bounds_and_serde_cap() {
+    fn assert_domain_traits<T>()
+    where
+        T: Borrow<str>
+            + for<'a> TryFrom<&'a str>
+            + TryFrom<String>
+            + verin::Value
+            + verin::DomainType<Raw = String>
+            + AsRef<str>
+            + Display
+            + FromStr,
+    {
+    }
+    assert_domain_traits::<SignalSummary>();
+    assert_eq!(core::mem::size_of::<SignalSummary>(), core::mem::size_of::<String>());
+    assert_eq!(core::mem::align_of::<SignalSummary>(), core::mem::align_of::<String>());
+
+    let trimmed = SignalSummary::try_new(String::from(" \t\n\r\x0c hello ~ \x0c\r\n\t "));
+    assert_eq!(trimmed.as_ref().map(SignalSummary::as_str), Ok("hello ~"));
+    if let Ok(ref summary) = trimmed {
+        let borrowed: &str = summary.borrow();
+        assert_eq!(borrowed, "hello ~");
+        assert_eq!(summary.as_ref(), "hello ~");
+        assert_eq!(format!("{summary}"), "hello ~");
+        assert_eq!(summary.as_inner().as_str(), "hello ~");
+        assert_eq!(summary.clone().into_inner(), "hello ~");
+    }
+
+    assert_eq!(
+        SignalSummary::try_from(" from ref ").as_ref().map(SignalSummary::as_str),
+        Ok("from ref")
+    );
+    assert_eq!(
+        SignalSummary::try_from(String::from(" from owned ")).as_ref().map(SignalSummary::as_str),
+        Ok("from owned")
+    );
+    assert_eq!(
+        SignalSummary::from_str(" from str ").as_ref().map(SignalSummary::as_str),
+        Ok("from str")
+    );
+
+    // Exact 512-byte acceptance boundary and 513-byte rejection boundary.
+    let max_str = "a".repeat(MAX_SIGNAL_SUMMARY_BYTES);
+    let max_ok = SignalSummary::try_new(max_str.clone());
+    assert_eq!(max_ok.as_ref().map(SignalSummary::as_str), Ok(max_str.as_str()));
+    assert!(SignalSummary::try_new("a".repeat(MAX_SIGNAL_SUMMARY_BYTES + 1)).is_err());
+    assert!(SignalSummary::try_new(String::from(" \t\n\r\x0c ")).is_err());
+    assert!(SignalSummary::try_new(String::from("ab\x1fcd")).is_err());
+    assert!(SignalSummary::try_new(String::from("ab\x7fcd")).is_err());
+    let non_ascii_err = SignalSummary::try_new(String::from("café"));
+    assert!(non_ascii_err.is_err());
+    if let Err(err) = non_ascii_err {
+        let rendered = format!("{err}");
+        assert!(rendered.contains("byte offset 3"), "unexpected error: {rendered}");
+    }
+
+    #[cfg(feature = "serde")]
+    {
+        #[verin::model]
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct LabeledSummaryWrapper {
+            summary: SignalSummary,
+        }
+
+        fn assert_serde_verin_traits<T>()
+        where
+            T: verin::WireInjective
+                + verin::NonNullWire
+                + for<'de> verin::__private::DeserializeLabeled<'de>,
+        {
+        }
+        assert_serde_verin_traits::<SignalSummary>();
+        if let Ok(summary) = trimmed {
+            assert_eq!(serde_json::to_string(&summary).ok().as_deref(), Some("\"hello ~\""));
+            assert_eq!(
+                serde_json::from_str::<SignalSummary>("\"hello ~\"").ok(),
+                Some(summary.clone())
+            );
+            assert_eq!(
+                serde_json::from_str::<LabeledSummaryWrapper>(r#"{"summary":"hello ~"}"#)
+                    .ok()
+                    .map(|w| w.summary().clone()),
+                Some(summary)
+            );
+        }
+        let labeled_err = serde_json::from_str::<LabeledSummaryWrapper>(r#"{"summary":"café"}"#);
+        assert!(labeled_err.is_err());
+        if let Err(err) = labeled_err {
+            assert!(
+                format!("{err}").contains("summary"),
+                "expected labeled field name in error: {err}"
+            );
+        }
+        assert!(serde_json::from_str::<SignalSummary>("\"café\"").is_err());
+        assert!(serde_json::from_str::<SignalSummary>("123").is_err());
+        // Preserve verin::serde_caps 576-byte wire deserialization cap (576 accepted, 577 rejected).
+        let over_cap = format!("\"{}ok\"", " ".repeat(575));
+        assert!(serde_json::from_str::<SignalSummary>(&over_cap).is_err());
+        let within_cap = format!("\"{}ok\"", " ".repeat(574));
+        assert_eq!(
+            serde_json::from_str::<SignalSummary>(&within_cap)
+                .ok()
+                .as_ref()
+                .map(SignalSummary::as_str),
+            Some("ok")
+        );
+    }
+}
+
+mod signal_summary {
+    use super::*;
+
+    mod try_from_lossy {
+        use super::*;
+
+        #[test]
+        fn escapes_all_unicode_widths_controls_and_never_splits_escapes_at_512_bytes() {
+            // Blank and control-only inputs return None (C0, DEL, C1 including U+0085 and U+009F).
+            assert_eq!(SignalSummary::try_from_lossy(""), None);
+            assert_eq!(SignalSummary::try_from_lossy(" \x00\x1f\x7f\u{80}\u{85}\u{9f} "), None);
+
+            // Exact 512-byte printable-ASCII acceptance boundary.
+            let exact_512 = "a".repeat(MAX_SIGNAL_SUMMARY_BYTES);
+            assert_eq!(
+                SignalSummary::try_from_lossy(&exact_512).as_ref().map(SignalSummary::as_str),
+                Some(exact_512.as_str())
+            );
+
+            // Leading spaces/controls skipped even when exceeding 512 bytes.
+            let leading_blanks = format!("{}ok", " ".repeat(600));
+            assert_eq!(
+                SignalSummary::try_from_lossy(&leading_blanks).as_ref().map(SignalSummary::as_str),
+                Some("ok")
+            );
+
+            // Every Unicode escape width boundary (2..=6 hex digits) and hex nibbles 0..=f.
+            let samples = [
+                "\u{a0}",
+                "\u{e9}",
+                "\u{ff}",
+                "\u{100}",
+                "\u{fff}",
+                "\u{1000}",
+                "\u{2500}",
+                "\u{3478}",
+                "\u{ffff}",
+                "\u{10000}",
+                "\u{1f600}",
+                "\u{fffff}",
+                "\u{100000}",
+                "\u{10abcd}",
+                "\u{10ffff}",
+                "╭── café │ 😀 \t\u{85} ──╯",
+            ];
+            for sample in samples {
+                let got = SignalSummary::try_from_lossy(sample);
+                let expected = oracle_sanitize_lossy(sample);
+                assert_eq!(got.as_ref().map(|s| String::from(s.as_str())), expected);
+            }
+
+            // Boundary lengths right around 512 bytes never split any escape sequence.
+            for ch in ['é', '\u{100}', '─', '😀', '\u{10ffff}'] {
+                let esc_len = ch.escape_unicode().count();
+                for prefix_len in
+                    (MAX_SIGNAL_SUMMARY_BYTES - esc_len - 1)..=MAX_SIGNAL_SUMMARY_BYTES
+                {
+                    let raw = format!("{}{ch}Z", "a".repeat(prefix_len));
+                    let got = SignalSummary::try_from_lossy(&raw);
+                    let expected = oracle_sanitize_lossy(&raw);
+                    assert_eq!(got.as_ref().map(|s| String::from(s.as_str())), expected);
+                    if let Some(ref s) = got {
+                        assert!(s.as_str().len() <= MAX_SIGNAL_SUMMARY_BYTES);
+                        if prefix_len + esc_len <= MAX_SIGNAL_SUMMARY_BYTES {
+                            assert!(s.as_str().contains(&ch.escape_unicode().collect::<String>()));
+                        } else {
+                            assert_eq!(s.as_str(), "a".repeat(prefix_len));
+                        }
+                    }
+                }
+            }
+
+            // Trailing spaces before a non-fitting escape or at exact 512 bytes trim cleanly.
+            let trailing_before_esc = format!("{}   é", "a".repeat(508));
+            assert_eq!(
+                SignalSummary::try_from_lossy(&trailing_before_esc)
+                    .as_ref()
+                    .map(SignalSummary::as_str),
+                Some("a".repeat(508).as_str())
+            );
+            let space_at_512 = format!("{} b", "a".repeat(512));
+            assert_eq!(
+                SignalSummary::try_from_lossy(&space_at_512).as_ref().map(SignalSummary::as_str),
+                Some("a".repeat(512).as_str())
+            );
+        }
+    }
+
+    mod from_lossy_with_fallback {
+        use super::*;
+
+        #[test]
+        fn always_returns_valid_summary_across_primary_fallback_and_default() {
+            let primary = SignalSummary::from_lossy_with_fallback("café ─ 😀", "fallback");
+            assert_eq!(primary.as_str(), "caf\\u{e9} \\u{2500} \\u{1f600}");
+
+            let used_fb = SignalSummary::from_lossy_with_fallback(" \t\n\u{85} ", "fb ─");
+            assert_eq!(used_fb.as_str(), "fb \\u{2500}");
+
+            let used_default = SignalSummary::from_lossy_with_fallback(" \x07 ", "\t\r\n");
+            assert_eq!(used_default.as_str(), "empty summary");
+        }
+    }
 }

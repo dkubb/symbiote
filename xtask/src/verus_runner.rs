@@ -89,7 +89,7 @@ pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
     },
     VerusObligationFloor {
         package: "symbiote-babl",
-        min_verified: 581,
+        min_verified: 598,
         routing_min_verified: None,
     },
     VerusObligationFloor {

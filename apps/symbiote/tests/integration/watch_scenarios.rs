@@ -1182,9 +1182,9 @@ fn finished_sweep_with_error(error: &str) -> ProcessOutput {
     ProcessOutput::new(ProcessExit::Exited(ExitCode::new(1)), stdout, &stderr)
 }
 
-/// Known flaw: `T-BUG-WATCH-STOPS-AT-NON-ASCII-OUTPUT`. Remove `should_panic` with the fix.
+// @WATCH-15
+/// Regression test for `T-BUG-WATCH-STOPS-AT-NON-ASCII-OUTPUT`.
 #[test]
-#[should_panic(expected = "an accented letter in a failure stopped the watch")]
 fn a_failure_with_an_accented_letter_does_not_stop_the_watch() {
     let plain = sweep_twice("plain-error", finished_sweep_with_error("lost the text cafe"));
     assert_eq!(
@@ -1200,6 +1200,144 @@ fn a_failure_with_an_accented_letter_does_not_stop_the_watch() {
         Some(vec!["0", "10"]),
         "an accented letter in a failure stopped the watch"
     );
+    let parsed = accented.as_ref().and_then(|c| parse_and_replay_signal_log(&c.log).ok());
+    assert!(parsed.is_some(), "signal log with escaped accented failure must replay cleanly");
+    let has_escaped = parsed.is_some_and(|(records, _)| {
+        records.iter().any(|rec| {
+            matches!(rec.event.body(), SignalBody::Observation(obs)
+                if obs.summary.as_str().contains("caf\\u{e9}"))
+        })
+    });
+    assert!(has_escaped, "signal log must record escaped accented summary");
+}
+
+// @WATCH-15
+#[test]
+fn watch_15_box_drawing_emoji_control_and_overlong_non_ascii_failures_keep_watch_running() {
+    let box_stderr = concat!("╭── nextest ──╮\n", "│ FAIL café 😀 \x07\t\u{85} │\n", "╰──╯\n",);
+    let box_failure = ProcessOutput::new(ProcessExit::Exited(ExitCode::new(1)), "", box_stderr);
+    let box_cycles = sweep_twice("box-drawing-stderr", box_failure);
+    assert_eq!(
+        box_cycles.as_ref().map(TwoCycles::start_seeds),
+        Some(vec!["0", "0"]),
+        "box-drawing harness stderr must keep watch running without advancing uncovered cursor"
+    );
+    let box_parsed = box_cycles.as_ref().and_then(|c| parse_and_replay_signal_log(&c.log).ok());
+    assert!(box_parsed.is_some(), "box-drawing signal log must replay cleanly");
+    let has_box_escape = box_parsed.is_some_and(|(records, _)| {
+        records.iter().any(|rec| {
+            matches!(rec.event.body(), SignalBody::Observation(obs)
+                if obs.summary.as_str().contains("\\u{256d}")
+                    && obs.summary.as_str().contains("\\u{2500}")
+                    && obs.summary.as_str().contains("\\u{2502}")
+                    && obs.summary.as_str().contains("\\u{e9}")
+                    && obs.summary.as_str().contains("\\u{1f600}")
+                    && obs.summary.as_str().contains("\\u{256f}"))
+        })
+    });
+    assert!(has_box_escape, "signal log must escape box-drawing, accented, and emoji chars");
+
+    let overlong_error = format!("╭─{}─╯", "é".repeat(120));
+    let overlong = sweep_twice("overlong-non-ascii", finished_sweep_with_error(&overlong_error));
+    assert_eq!(
+        overlong.as_ref().map(TwoCycles::start_seeds),
+        Some(vec!["0", "10"]),
+        "overlong non-ASCII failure must not stop the watch"
+    );
+    let overlong_parsed = overlong.as_ref().and_then(|c| parse_and_replay_signal_log(&c.log).ok());
+    assert!(overlong_parsed.is_some(), "overlong non-ASCII signal log must replay cleanly");
+    if let Some((records, _)) = overlong_parsed {
+        let mut seed_3_summaries = Vec::new();
+        for rec in &records {
+            if let SignalBody::Observation(obs) = rec.event.body() {
+                let text = obs.summary.as_str();
+                assert!(text.len() <= 512);
+                assert!(text.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+                // Never end with a partial `\u{...` escape sequence.
+                assert!(!text.ends_with('\\'));
+                if let Some(last_open) = text.rfind("\\u{") {
+                    assert!(
+                        text[last_open..].contains('}'),
+                        "summary split an escape sequence: {text}"
+                    );
+                }
+                if let Some(ReproWitness::DstSeed {
+                    seed: 3,
+                    artifact_digest: Some(ref digest),
+                    ..
+                }) = obs.witness
+                {
+                    seed_3_summaries.push((
+                        &rec.event.commit_oid().as_str()[..12],
+                        digest.as_str(),
+                        text,
+                    ));
+                }
+            }
+        }
+        assert_eq!(
+            seed_3_summaries.len(),
+            1,
+            "signal log must record exactly one seed-3 DstSeed witness for overlong failure"
+        );
+        if let Some(&(short_oid, digest_str, detail)) = seed_3_summaries.first() {
+            let expected = format!(
+                "sym watch dst_sweep oracle_failed on commit {short_oid}: \
+                 track=power_loss seed=3 trials=8 repeats=true \
+                 artifact={digest_str} replay=\"cargo xtask dst\" \
+                 error=\\u{{256d}}\\u{{2500}}{}",
+                "\\u{e9}".repeat(46)
+            );
+            assert_eq!(expected.len(), 508);
+            assert_eq!(detail, expected);
+        }
+    }
+}
+
+// @WATCH-15
+#[test]
+fn watch_15_structured_dst_error_c1_controls_become_spaces() {
+    let c1_control =
+        sweep_twice("c1-control-dst-error", finished_sweep_with_error("left\u{85}right"));
+    assert_eq!(
+        c1_control.as_ref().map(TwoCycles::start_seeds),
+        Some(vec!["0", "10"]),
+        "structured DST error with C1 control must keep watch running and advance cursor"
+    );
+    let c1_parsed = c1_control.as_ref().and_then(|c| parse_and_replay_signal_log(&c.log).ok());
+    assert!(c1_parsed.is_some(), "C1-control structured DST signal log must replay cleanly");
+    if let Some((records, _)) = c1_parsed {
+        let mut c1_summaries = Vec::new();
+        for rec in &records {
+            if let SignalBody::Observation(obs) = rec.event.body()
+                && let Some(ReproWitness::DstSeed {
+                    seed: 3,
+                    artifact_digest: Some(ref digest),
+                    ..
+                }) = obs.witness
+            {
+                c1_summaries.push((
+                    &rec.event.commit_oid().as_str()[..12],
+                    digest.as_str(),
+                    obs.summary.as_str(),
+                ));
+            }
+        }
+        assert_eq!(
+            c1_summaries.len(),
+            1,
+            "signal log must record exactly one seed-3 DstSeed witness for C1-control error"
+        );
+        if let Some(&(short_oid, digest_str, detail)) = c1_summaries.first() {
+            let expected = format!(
+                "sym watch dst_sweep oracle_failed on commit {short_oid}: \
+                 track=power_loss seed=3 trials=8 repeats=true \
+                 artifact={digest_str} replay=\"cargo xtask dst\" \
+                 error=left right"
+            );
+            assert_eq!(detail, expected);
+        }
+    }
 }
 
 fn assert_dst_seed_witness(

@@ -117,8 +117,11 @@ fn text(rng: &mut SimRng) -> String {
 
 /// The first line of the text, as a signal can have it.
 fn first_line(text: &str) -> String {
-    let line: String =
-        text.chars().take_while(|ch| *ch != '\n').filter(|ch| !ch.is_control()).collect();
+    let line: String = text
+        .chars()
+        .take_while(|ch| *ch != '\n')
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
     line.trim_ascii().to_owned()
 }
 
@@ -348,8 +351,8 @@ fn check_signals(
         )?;
         let detail = signal.detail.as_deref();
         let summary = format_pass_summary(WatchPassKind::DstSweep, outcome, &oid, detail);
-        check(summary.len() <= MAX_SIGNAL_SUMMARY_BYTES, "sweep_summary_too_long")?;
-        check(!summary.contains(char::is_control), "sweep_summary_has_control")?;
+        check(summary.as_str().len() <= MAX_SIGNAL_SUMMARY_BYTES, "sweep_summary_too_long")?;
+        check(!summary.as_str().contains(char::is_control), "sweep_summary_has_control")?;
         let parts = [
             format!(" track={} ", failure.track),
             format!("seed={seed} "),
@@ -357,12 +360,15 @@ fn check_signals(
             format!(" artifact={} ", digest.as_str()),
             format!(" replay=\"{}\" ", failure.replay),
         ];
-        check(parts.iter().all(|part| summary.contains(part)), "sweep_summary_lost_a_part")?;
+        check(
+            parts.iter().all(|part| summary.as_str().contains(part)),
+            "sweep_summary_lost_a_part",
+        )?;
     }
     // Without a failure that can be read, the summary has the start of the output itself.
     let raw = format_pass_summary(WatchPassKind::DstSweep, outcome, &oid, Some(stderr));
-    check(raw.len() <= MAX_SIGNAL_SUMMARY_BYTES, "sweep_raw_summary_too_long")?;
-    check(!raw.contains(char::is_control), "sweep_raw_summary_has_control")?;
+    check(raw.as_str().len() <= MAX_SIGNAL_SUMMARY_BYTES, "sweep_raw_summary_too_long")?;
+    check(!raw.as_str().contains(char::is_control), "sweep_raw_summary_has_control")?;
     let Some(last) = artifacts.signals.last().filter(|_| left_out > 0) else {
         return Ok(());
     };

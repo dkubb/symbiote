@@ -3517,28 +3517,16 @@ fn inspect_git_range(
 /// Sanitize and bound raw text into a valid printable-ASCII [`SignalSummary`].
 ///
 /// Control characters become spaces and non-ASCII Unicode scalar values are
-/// escaped with `\u{...}` so non-ASCII file paths remain representable inside
+/// escaped with `\u{...}` before bounding to `512` bytes without splitting any
+/// escape sequence, so non-ASCII file paths remain representable inside
 /// [`SignalSummary`].
 ///
 /// # Errors
 ///
 /// Returns [`RunnerError::InvalidConfig`] when the sanitized string is empty.
 pub fn bounded_signal_summary(raw: &str) -> Result<SignalSummary, RunnerError> {
-    let mut cleaned = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_control() {
-            cleaned.push(' ');
-        } else if ch.is_ascii() {
-            cleaned.push(ch);
-        } else {
-            for esc in ch.escape_unicode() {
-                cleaned.push(esc);
-            }
-        }
-    }
-    let trimmed = cleaned.trim();
-    let bounded = &trimmed[..trimmed.len().min(512)];
-    SignalSummary::try_new(bounded.to_owned()).map_err(review_err)
+    SignalSummary::try_from_lossy(raw)
+        .ok_or_else(|| review_err("signal summary must contain at least one non-blank character"))
 }
 
 struct ObservationBuildContext<'a> {

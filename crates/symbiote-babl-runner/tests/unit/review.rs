@@ -3286,6 +3286,18 @@ mod bounded_signal_summary {
             Ok(exact.as_str())
         );
 
+        // Escape before truncating to 512 bytes: never split `\u{e9}` (6 bytes) mid-escape.
+        let split_boundary = format!("{}\u{e9}Z", "a".repeat(509));
+        assert_eq!(
+            bounded_signal_summary(&split_boundary).as_ref().map(SignalSummary::as_str),
+            Ok("a".repeat(509).as_str())
+        );
+        let box_emoji = bounded_signal_summary("╭─ café │ 😀 ─╯");
+        assert_eq!(
+            box_emoji.as_ref().map(SignalSummary::as_str),
+            Ok("\\u{256d}\\u{2500} caf\\u{e9} \\u{2502} \\u{1f600} \\u{2500}\\u{256f}")
+        );
+
         assert!(matches!(
             bounded_signal_summary(" \t\n\u{85} "),
             Err(RunnerError::InvalidConfig { field: "review", .. })

@@ -139,20 +139,34 @@ fn validates_budget_domains_subgraphs_and_sanitization() {
     assert!(is_provider_parse_rejection(CliFailureClass::ValidationRejected));
     assert!(!is_provider_parse_rejection(CliFailureClass::TimedOut));
 
+    assert_eq!(sanitize_signal_summary("line1\n\tline2", "fb").as_str(), "line1  line2");
+    assert_eq!(sanitize_signal_summary("  \n\t ", "fallback").as_str(), "fallback");
+    assert_eq!(sanitize_signal_summary("  \x07 ", "  \t ").as_str(), "empty summary");
     assert_eq!(
-        sanitize_signal_summary("line1\n\tline2", "fb")
-            .as_ref()
-            .map(symbiote_babl::SignalSummary::as_str),
-        Some("line1  line2")
-    );
-    assert_eq!(
-        sanitize_signal_summary("  \n\t ", "fallback")
-            .as_ref()
-            .map(symbiote_babl::SignalSummary::as_str),
-        Some("fallback")
+        sanitize_signal_summary("╭─ café │ 😀 ─╯", "fb").as_str(),
+        "\\u{256d}\\u{2500} caf\\u{e9} \\u{2502} \\u{1f600} \\u{2500}\\u{256f}"
     );
     let long = "a".repeat(600);
-    assert_eq!(sanitize_signal_summary(&long, "fb").map(|s| s.as_str().len()), Some(512));
+    assert_eq!(sanitize_signal_summary(&long, "fb").as_str().len(), 512);
+    let boundary = format!("{}éZ", "a".repeat(509));
+    assert_eq!(sanitize_signal_summary(&boundary, "fb").as_str(), "a".repeat(509));
+    if let Some(oid) = resolve_commit_oid(None) {
+        let ev = build_operational_signal_event(
+            OperationalSignalKind::ProviderParseRejection,
+            "provider rejected café ╭─╯ 😀",
+            oid,
+            CausalParents::empty(),
+        );
+        assert!(ev.is_some());
+        if let Some(signal) = ev {
+            assert!(matches!(
+                signal.body(),
+                symbiote_babl::SignalBody::Observation(obs)
+                    if obs.summary.as_str()
+                        == "provider rejected caf\\u{e9} \\u{256d}\\u{2500}\\u{256f} \\u{1f600}"
+            ));
+        }
+    }
 
     assert!(NonZeroU32::new(65_537).is_some_and(|n| TrackedBreachCapacity::try_new(n).is_err()));
     assert!(TrackedBreachCapacity::from_str("2048").is_ok());
@@ -1431,6 +1445,67 @@ mod run_plan_telemetry_emitter {
             );
             assert!(summaries.iter().any(|s| s.contains("job entered in_doubt")));
             assert!(summaries.iter().any(|s| s.contains("retry safety evidence recorded")));
+        }
+    }
+}
+
+mod sanitize_signal_summary {
+    use super::*;
+
+    #[test]
+    fn always_returns_escaped_printable_ascii_and_falls_back_on_blank() {
+        assert_eq!(sanitize_signal_summary("line1\n\tline2", "fb").as_str(), "line1  line2");
+        assert_eq!(
+            sanitize_signal_summary("╭─ café │ 😀 ─╯", "fb").as_str(),
+            "\\u{256d}\\u{2500} caf\\u{e9} \\u{2502} \\u{1f600} \\u{2500}\\u{256f}"
+        );
+        assert_eq!(sanitize_signal_summary("  \x07\t\u{85} ", "fallback").as_str(), "fallback");
+        assert_eq!(sanitize_signal_summary(" \t ", " \n ").as_str(), "empty summary");
+        let boundary = format!("{}éZ", "a".repeat(509));
+        assert_eq!(sanitize_signal_summary(&boundary, "fb").as_str(), "a".repeat(509));
+    }
+}
+
+mod build_operational_signal_event {
+    use super::*;
+
+    #[test]
+    fn builds_observed_signal_for_non_ascii_and_blank_diagnostics_without_dropping() {
+        let Some(oid) = resolve_commit_oid(None) else {
+            assert!(resolve_commit_oid(None).is_some());
+            return;
+        };
+        for &kind in OperationalSignalKind::members() {
+            let ev_non_ascii = build_operational_signal_event(
+                kind,
+                "error: ╭─ café 😀 ─╯",
+                oid.clone(),
+                CausalParents::empty(),
+            );
+            assert!(ev_non_ascii.is_some());
+            if let Some(signal) = ev_non_ascii {
+                assert_eq!(signal.source(), SignalSource::RunPlanTelemetry);
+                assert_eq!(signal.status(), ClaimStatus::Observed);
+                assert!(matches!(
+                    signal.body(),
+                    symbiote_babl::SignalBody::Observation(obs)
+                        if obs.summary.as_str()
+                            == "error: \\u{256d}\\u{2500} caf\\u{e9} \\u{1f600} \\u{2500}\\u{256f}"
+                ));
+            }
+            let ev_blank = build_operational_signal_event(
+                kind,
+                " \t\n\u{85} ",
+                oid.clone(),
+                CausalParents::empty(),
+            );
+            assert!(ev_blank.is_some());
+            if let Some(signal) = ev_blank {
+                assert!(matches!(
+                    signal.body(),
+                    symbiote_babl::SignalBody::Observation(obs) if obs.summary.as_str() == kind.as_str()
+                ));
+            }
         }
     }
 }

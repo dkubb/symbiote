@@ -2379,6 +2379,7 @@ mod bounded_signal_summary {
         fn produces_printable_ascii_within_512_bytes_and_rejects_empty(
             prefix in "[a-zA-Z0-9]{1,12}",
             extra_len in 0usize..=540,
+            arbitrary in any::<String>(),
         ) {
             let raw = format!("{prefix}\t\u{e9}\u{85}{}", "x".repeat(extra_len));
             let res = bounded_signal_summary(&raw);
@@ -2390,6 +2391,18 @@ mod bounded_signal_summary {
                 prop_assert!(text.starts_with(&expected_prefix));
                 prop_assert!(text.bytes().all(|b| (0x20..=0x7E).contains(&b)));
             }
+            let arb_res = bounded_signal_summary(&arbitrary);
+            let has_non_blank = arbitrary.chars().any(|ch| ch != ' ' && !ch.is_control());
+            prop_assert_eq!(arb_res.is_ok(), has_non_blank);
+            if let Ok(summary) = arb_res {
+                let text = summary.as_str();
+                prop_assert!(!text.is_empty() && text.len() <= 512);
+                prop_assert!(text.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+                prop_assert!(!text.starts_with(' ') && !text.ends_with(' '));
+            }
+            let boundary = format!("{}\u{2500}", "a".repeat(508));
+            let boundary_res = bounded_signal_summary(&boundary);
+            prop_assert_eq!(boundary_res.as_ref().map(|s| s.as_str().len()), Ok(508));
             let exact = "a".repeat(512);
             let exact_res = bounded_signal_summary(&exact);
             prop_assert_eq!(exact_res.as_ref().map(|s| s.as_str().len()), Ok(512));

@@ -111,9 +111,19 @@ proptest! {
             prop_assert_eq!(CompletionBreachDecision::from_str(decision.as_str()), Ok(decision));
         }
 
-        prop_assert!(sanitize_signal_summary("ok\nline", "fb").is_some());
-        prop_assert!(sanitize_signal_summary("   ", "fb").is_some());
-        prop_assert!(sanitize_signal_summary(&"x".repeat(600), "fb").is_some());
+        let s1 = sanitize_signal_summary("ok\nline", "fb");
+        prop_assert_eq!(s1.as_str(), "ok line");
+        let s2 = sanitize_signal_summary("   ", "fb");
+        prop_assert_eq!(s2.as_str(), "fb");
+        let s3 = sanitize_signal_summary("   ", "  \t ");
+        prop_assert_eq!(s3.as_str(), "empty summary");
+        let s4 = sanitize_signal_summary(&"x".repeat(600), "fb");
+        prop_assert_eq!(s4.as_str().len(), 512);
+        let escaped = sanitize_signal_summary("╭─ café 😀 ─╯", "fb");
+        prop_assert_eq!(
+            escaped.as_str(),
+            "\\u{256d}\\u{2500} caf\\u{e9} \\u{1f600} \\u{2500}\\u{256f}"
+        );
 
         let Some(oid) = resolve_commit_oid(Some(&hex)) else {
             return Err(TestCaseError::fail("valid oid"));
@@ -1505,6 +1515,53 @@ mod run_plan_telemetry_emitter {
                 prop_assert!(summaries.iter().any(|s| s.contains("provider parse rejection on job 6 (validation_rejected)")));
                 prop_assert!(summaries.iter().any(|s| s.contains("job entered in_doubt")));
                 prop_assert!(summaries.iter().any(|s| s.contains("retry safety evidence recorded")));
+            }
+        }
+    }
+}
+
+mod sanitize_signal_summary {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn produces_valid_printable_ascii_for_every_unicode_input_and_fallback(
+            raw in prop_oneof![any::<String>(), Just(String::from(" \t\n\u{85} "))],
+            fallback in prop_oneof![any::<String>(), Just(String::from(" \x07 "))],
+        ) {
+            let summary = sanitize_signal_summary(&raw, &fallback);
+            let text = summary.as_str();
+            prop_assert!(!text.is_empty() && text.len() <= 512);
+            prop_assert!(text.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+            prop_assert!(!text.starts_with(' ') && !text.ends_with(' '));
+            prop_assert_eq!(symbiote_babl::SignalSummary::try_new(text.to_owned()), Ok(summary));
+            let boundary = format!("{}éZ", "a".repeat(509));
+            prop_assert_eq!(sanitize_signal_summary(&boundary, "fb").as_str().len(), 509);
+        }
+    }
+}
+
+mod build_operational_signal_event {
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn always_builds_observed_signal_for_arbitrary_unicode_summary(
+            kind in prop::sample::select(OperationalSignalKind::members()),
+            raw in prop_oneof![any::<String>(), Just(String::from(" \t\n\u{85} "))],
+        ) {
+            if let Some(oid) = resolve_commit_oid(None) {
+                let ev = build_operational_signal_event(kind, &raw, oid, CausalParents::empty());
+                prop_assert!(ev.is_some());
+                if let Some(signal) = ev {
+                    prop_assert_eq!(signal.source(), SignalSource::RunPlanTelemetry);
+                    prop_assert_eq!(signal.status(), ClaimStatus::Observed);
+                    prop_assert_eq!(signal.stratum(), operational_signal_stratum(kind));
+                }
             }
         }
     }
