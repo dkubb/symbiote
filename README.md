@@ -69,7 +69,48 @@ cargo run -p symbiote --bin sym -- reconcile \
   --state-dir .symbiote-state \
   --all \
   --evidence "Verified external worker process exited cleanly"
+
+# Watch a local Git ref and run budgeted verification passes in detached worktrees
+cargo run -p symbiote --bin sym -- watch \
+  --ref main \
+  --once \
+  --json
+
+# Run a read-only babl-f cross-review against a pinned Git revision range
+cargo run -p symbiote --bin sym -- review \
+  --pack path/to/babl-f.pack.yaml \
+  --rev main~1..main \
+  --stratum L2 \
+  --json
+
+# Inspect causal signal clusters and preference alignment from an existing signal log
+cargo run -p symbiote --bin sym -- babl-f report \
+  --preferences spec/PREFERENCES.md \
+  --json
+
+# Rank promotion and compaction proposals (pass --record to append to the signal log)
+cargo run -p symbiote --bin sym -- babl-f propose \
+  --preferences spec/PREFERENCES.md \
+  --json
+
+# Record an explicit human ruling on a causal signal event
+cargo run -p symbiote --bin sym -- babl-f decide \
+  --target 1:1 \
+  --verdict accept \
+  --rationale "Adopt tighter boundary type" \
+  --json
+
+# Backtest a candidate detector against a 40-hex fix commit OID and its parent
+FIX_COMMIT_OID="$(git rev-parse HEAD)"
+cargo run -p symbiote --bin sym -- babl-f backtest \
+  --fix "$FIX_COMMIT_OID" \
+  --candidate "clippy::allow_attributes" \
+  --json
 ```
+
+See
+[skills/symbiote-sdlc/references/babl-f-pack-schema.md](skills/symbiote-sdlc/references/babl-f-pack-schema.md)
+for the `babl-f` review pack manifest schema used by `sym review --pack`.
 
 ## Verification
 
