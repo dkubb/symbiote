@@ -358,3 +358,19 @@ fn pc_06_redacted_parse_error_summaries_follow_strict_allowlist_grammar() {
                 && !serde_json_error_summary(err).contains(secret)
     ));
 }
+
+/// Known flaw: `T-BUG-CODE-IN-FENCED-ANSWER-FAILS-TASK`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a single JSON fence must preserve Markdown in the context")]
+fn preserves_markdown_in_a_fenced_answer() {
+    let raw = r#"{"outcome":1,"context_delta":["README example:\n```sh\ncargo test\n```"]}"#;
+    let expected = parse_provider_response(raw);
+    assert!(expected.is_ok(), "the raw answer must be valid");
+
+    let fenced = format!("```json\n{raw}\n```");
+    assert_eq!(
+        parse_provider_response(&fenced),
+        expected,
+        "a single JSON fence must preserve Markdown in the context"
+    );
+}
