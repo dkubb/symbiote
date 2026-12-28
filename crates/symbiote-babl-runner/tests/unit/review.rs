@@ -3352,6 +3352,25 @@ mod is_added_unsafe_code_line {
         assert!(!is_added_unsafe_code_line("lib.rs.bak", "unsafe { }"));
         assert!(is_added_unsafe_code_line("LIB.RS", "unsafe { }"));
     }
+
+    /// Known flaw: `T-BUG-REVIEW-SKIPS-CODE-AFTER-SLASHES`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "code after `//` in a string or block comment is not read")]
+    fn slashes_in_a_string_or_block_comment_do_not_hide_code() {
+        // Without the slashes, the code in each of these lines is found.
+        for line in [
+            "/* see https://example.com */ unsafe { x() }",
+            "f('\"', \"https://example.com\", unsafe { x() });",
+            "f(r\"\\\", \"https://example.com\", unsafe { x() });",
+        ] {
+            let plain = line.replace("//", "");
+            assert!(is_added_unsafe_code_line("a.rs", &plain), "`{plain}` is not read");
+            assert!(
+                is_added_unsafe_code_line("a.rs", line),
+                "code after `//` in a string or block comment is not read: `{line}`"
+            );
+        }
+    }
 }
 
 mod is_added_panic_shortcut_line {
