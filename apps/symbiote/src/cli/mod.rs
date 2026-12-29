@@ -7,6 +7,7 @@
 mod babl_f;
 mod review;
 mod run;
+mod task_timeout;
 mod types;
 mod watch;
 
@@ -31,6 +32,7 @@ use self::watch::{ClapWatchArgs, build_watch_options};
 #[cfg(feature = "sim")]
 pub use self::run::{DemoOptions, DstOptions};
 pub use self::run::{ReconcileOptions, RunOptions, RunPlanOptions, StatusOptions};
+pub use self::task_timeout::TaskTimeout;
 #[cfg(verus_keep_ghost)]
 pub(crate) use self::types::lemma_cli_defaults_in_bounds;
 pub use self::types::{
@@ -129,6 +131,7 @@ fn canonical_flag_name(raw: &str) -> &'static str {
         "--dry-run" => "--dry-run",
         "--poll-ms" => "--poll-ms",
         "--max-blocked-polls" => "--max-blocked-polls",
+        "--task-timeout" => "--task-timeout",
         "--liveness-timeout-secs" => "--liveness-timeout-secs",
         "--build-cache" => "--build-cache",
         "--gate-cmd" => "--gate-cmd",
@@ -224,6 +227,7 @@ fn value_taking_flag_name(token: &str) -> Option<&'static str> {
         "--state-dir" => Some("--state-dir"),
         "--poll-ms" => Some("--poll-ms"),
         "--max-blocked-polls" => Some("--max-blocked-polls"),
+        "--task-timeout" => Some("--task-timeout"),
         "--liveness-timeout-secs" => Some("--liveness-timeout-secs"),
         "--build-cache" => Some("--build-cache"),
         "--gate-cmd" => Some("--gate-cmd"),

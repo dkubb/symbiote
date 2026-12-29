@@ -2,6 +2,7 @@
 //! `OrderedConcurrentCliWorkerPort` with direct external gate command execution.
 
 use core::cell::RefCell;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -15,9 +16,9 @@ use symbiote_kernel::{EpochMillis, FailureKind, JobId};
 use symbiote_plan::{GATE_FAIL_GUARD, GATE_PASS_GUARD, TaskAttempt, TaskId};
 use symbiote_runtime::{
     CancelSignal, ClockPort, DispatchedJob, JobDeadlineTarget, JobReportCursor, JobReportSeq,
-    PerJobReportOrderer, ProducerProvenance, SequencedWorkerReport, SessionBinding,
-    SteeringGuidance, TempIdPort, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
-    WorkerRetentionState, WorkerSessionError,
+    MonotonicInstant, PerJobReportOrderer, ProducerProvenance, SequencedWorkerReport,
+    SessionBinding, SteeringGuidance, TempIdPort, WorkerError, WorkerJobOwnership, WorkerPort,
+    WorkerReport, WorkerRetentionState, WorkerSessionError,
 };
 
 use super::gates::{
@@ -107,6 +108,7 @@ pub(crate) type GateRouteTable = BTreeMap<TaskRouteKey, GateTaskRoute>;
 struct ActiveGateJob<H> {
     route: GateTaskRoute,
     cmd_index: usize,
+    deadline: MonotonicInstant,
     handle: H,
 }
 
@@ -155,6 +157,14 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
         &self.clock
     }
 
+    /// The runner checks for a timeout on poll. Wake for each command, even
+    /// when several commands share a gate job with a later overall deadline.
+    pub(super) fn next_gate_wait(&self) -> Duration {
+        self.gate_jobs.values().map(|job| job.deadline).min().map_or(Duration::MAX, |deadline| {
+            Duration::from_millis(deadline.saturating_duration_since(self.clock.now()).max(1))
+        })
+    }
+
     fn enqueue_gate_report(&mut self, report: WorkerReport<String>) {
         let job = report.job_id();
         self.gate_orderer.register_job(job);
@@ -168,7 +178,7 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
         &mut self,
         route: &GateTaskRoute,
         cmd_index: usize,
-    ) -> Result<S::Handle, ProcessError> {
+    ) -> Result<(S::Handle, MonotonicInstant), ProcessError> {
         let cmd = &route.commands[cmd_index];
         let spec = CommandSpec {
             program: cmd.program.clone(),
@@ -177,9 +187,13 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
             working_dir: Some(route.working_dir.clone()),
         };
         let timeout = cmd.timeout_secs.unwrap_or(CliTimeoutSecs::DEFAULT);
+        let limit = timeout.min(self.gate_spawner.max_timeout().unwrap_or(CliTimeoutSecs::MAX));
+        let deadline = self.clock.now().saturating_add_millis(limit.as_millis());
         let env_policy = ChildEnvPolicy::minimal();
-        self.gate_spawner.spawn_with_env_policy(&spec, &env_policy, Some(timeout), None).map_err(
-            |failure| match failure {
+        let handle = self
+            .gate_spawner
+            .spawn_with_env_policy(&spec, &env_policy, Some(timeout), None)
+            .map_err(|failure| match failure {
                 ProcessFailure::Terminal(err) => err,
                 ProcessFailure::Unconfirmed { error, mut stop_handle } => {
                     if let Some(handle) = stop_handle.as_mut() {
@@ -187,8 +201,8 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
                     }
                     error
                 }
-            },
-        )
+            })?;
+        Ok((handle, deadline))
     }
 
     fn start_gate_job(&mut self, job_id: JobId, route: GateTaskRoute) {
@@ -201,8 +215,11 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
             return;
         }
         match self.spawn_gate_command(&route, 0) {
-            Ok(handle) => {
-                drop(self.gate_jobs.insert(job_id, ActiveGateJob { route, cmd_index: 0, handle }));
+            Ok((handle, deadline)) => {
+                drop(
+                    self.gate_jobs
+                        .insert(job_id, ActiveGateJob { route, cmd_index: 0, deadline, handle }),
+                );
             }
             Err(ProcessError::TimedOut { timeout }) => {
                 let feedback = format_gate_timeout_context(
@@ -266,10 +283,15 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
             return;
         }
         match self.spawn_gate_command(&finished.route, next_index) {
-            Ok(handle) => {
+            Ok((handle, deadline)) => {
                 drop(self.gate_jobs.insert(
                     job_id,
-                    ActiveGateJob { route: finished.route, cmd_index: next_index, handle },
+                    ActiveGateJob {
+                        route: finished.route,
+                        cmd_index: next_index,
+                        deadline,
+                        handle,
+                    },
                 ));
             }
             Err(ProcessError::TimedOut { timeout }) => {

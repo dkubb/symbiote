@@ -33,7 +33,7 @@ use symbiote_runtime::{
 
 use crate::cli::{
     CatalogMode, ExecutionMode, MAX_PLAN_CAPACITY, PlanCapacity, ResumeMode, RunPlanOptions,
-    StateDirPath,
+    StateDirPath, TaskTimeout,
 };
 use crate::provenance::DurableProvenanceIndex;
 use crate::session::{AppError, build_cli_provider_config, checked_event_count, store_err_to_app};
@@ -558,7 +558,8 @@ fn validate_resume_state_readonly(
     steps: &[CompiledStepSummary],
     expected_bindings: &PersistedPlanBindings,
     requested_capacity: PlanCapacity,
-) -> Result<ValidatedResumeState, AppError> {
+    requested_timeout: Option<TaskTimeout>,
+) -> Result<TaskTimeout, AppError> {
     let dir = Path::new(state_dir.as_str());
     if !dir.is_dir() {
         return Err(AppError::InvalidConfig {
@@ -573,16 +574,17 @@ fn validate_resume_state_readonly(
                 state_dir,
                 validated.snapshot(),
             )?;
-            drop(verify_resumed_plan(
+            let (_, config) = verify_resumed_plan(
                 dir,
                 validated.state().view(),
                 compiled,
                 steps,
                 expected_bindings,
                 requested_capacity,
-            )?);
+                requested_timeout,
+            )?;
             validated.require_intact_session(SessionMutationAction::Resume)?;
-            Ok(validated)
+            Ok(config.task_timeout)
         })
     })
 }
@@ -834,14 +836,6 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: ClockPort + Clone, T: Temp
     progress: &mut dyn FnMut(&str),
     warning_sink: &mut dyn std::io::Write,
 ) -> Result<PlanRunSummary, AppError> {
-    let validated = validate_resume_state_readonly(
-        state_dir,
-        params.compiled,
-        steps,
-        expected_bindings,
-        params.options.capacity,
-    )?;
-    drop(validated);
     SessionPersistence::open_with_temp_id(state_dir.as_str(), temp_id)
         .map_err(store_err_to_app)
         .and_then(|persistence| {
@@ -891,6 +885,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: ClockPort + Clone, T: Temp
                         steps,
                         expected_bindings,
                         params.options.capacity,
+                        Some(expected_bindings.run_config.task_timeout),
                     )
                     .and_then(|(recovered_session, effective_config)| {
                         let resumed_params = PlanLoopParams {
@@ -941,6 +936,7 @@ fn build_plan_dry_run_summary(
                             provider: options.provider,
                             worker_mode: options.worker_mode,
                             capacity: fresh_capacity,
+                            task_timeout: options.task_timeout.unwrap_or_default(),
                             task_count,
                             transition_count,
                             place_count,
@@ -956,6 +952,36 @@ fn build_plan_dry_run_summary(
                 )
             })
     })
+}
+
+/// Resolve the limit before dispatch. Keep implicit command limits out of the
+/// saved gate policy so that older policies still compare equal on resume.
+fn resolve_task_timeout(
+    options: &RunPlanOptions,
+    compiled: &CompiledPlan,
+    steps: &[CompiledStepSummary],
+    bindings: &PersistedPlanBindings,
+    gate_routes: &mut GateRouteTable,
+) -> Result<TaskTimeout, AppError> {
+    let timeout = match (&options.state_dir, options.resume) {
+        (Some(dir), ResumeMode::Resume) => validate_resume_state_readonly(
+            dir,
+            compiled,
+            steps,
+            bindings,
+            options.capacity,
+            options.task_timeout,
+        )?,
+        _ => bindings.run_config.task_timeout,
+    };
+    if let Some(GateSpecSource::Commands(_)) = options.gate_config.as_ref().map(|cfg| &cfg.source) {
+        for route in gate_routes.values_mut() {
+            for command in &mut route.commands {
+                command.timeout_secs = Some(timeout.seconds());
+            }
+        }
+    }
+    Ok(timeout)
 }
 
 enum PlanExecutionTarget {
@@ -1020,7 +1046,7 @@ fn prepare_plan_execution(
     let compiled =
         load_and_compile_plan_with_mode(&options.plan_path, options.filter, compile_mode)?;
 
-    let (mut router, gate_routes, steps, base_dir, gate_policy) = build_plan_router_with_gates(
+    let (mut router, mut gate_routes, steps, base_dir, gate_policy) = build_plan_router_with_gates(
         &options.plan_path,
         &compiled,
         options.execution_mode,
@@ -1034,7 +1060,7 @@ fn prepare_plan_execution(
         return build_plan_dry_run_summary(options, fresh_capacity, &compiled, steps).map(Err);
     }
 
-    let persisted_bindings = build_persisted_plan_bindings_with_gates(
+    let mut persisted_bindings = build_persisted_plan_bindings_with_gates(
         &compiled,
         &steps,
         options,
@@ -1042,6 +1068,14 @@ fn prepare_plan_execution(
         &base_dir,
         gate_policy.map(|policy| policy.persisted().clone()),
     );
+    let timeout = resolve_task_timeout(
+        options,
+        &compiled,
+        steps.as_slice(),
+        &persisted_bindings,
+        &mut gate_routes,
+    )?;
+    persisted_bindings.run_config.task_timeout = timeout;
     let mut provider_config = build_cli_provider_config(
         options.provider.to_cli_provider_kind(),
         options.model.clone(),
@@ -1050,7 +1084,7 @@ fn prepare_plan_execution(
     );
     provider_config.working_dir = Some(base_dir);
     provider_config = provider_config
-        .with_timeout_secs(symbiote_adapter_cli::CliTimeoutSecs::MAX)
+        .with_timeout_secs(timeout.seconds())
         .with_liveness_timeout_secs(options.liveness_timeout_secs)
         .with_build_cache(options.build_cache.clone());
     if options.worker_mode == CliExecutionMode::WorkspaceWrite {

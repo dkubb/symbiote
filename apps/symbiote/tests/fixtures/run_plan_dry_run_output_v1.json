@@ -22,6 +22,8 @@
     }
   ],
   "task_count": 1,
+  "task_soft_limit": "PT30M",
+  "task_timeout": "PT1H",
   "transition_count": 1,
   "worker_mode": "read-only"
 }

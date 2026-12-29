@@ -11,6 +11,7 @@
 //!   printed, no worker starts, and no byte in the state directory changes;
 //! - a capacity that is left out is that of the file. Version 0 means capacity 1, no catalog,
 //!   workers that only read, and no forwarded variables;
+//! - an omitted task timeout inherits the saved limit, or PT1H for an older file;
 //! - a file without a provider takes the provider and the model of the resume;
 //! - a file without a base directory is refused, unless it has an absolute directory for each
 //!   task;
@@ -39,7 +40,7 @@ use super::{
 /// The values of settings, by the field name of a refusal.
 pub(super) type Settings = BTreeMap<&'static str, Option<&'static str>>;
 
-const CHOICES: [(&str, &str, [Option<&str>; 2]); 7] = [
+const CHOICES: [(&str, &str, [Option<&str>; 2]); 8] = [
     ("capacity", "--capacity", [Some("2"), Some("3")]),
     ("worker_mode", "--worker-mode", [Some("read-only"), Some("workspace-write")]),
     ("catalog", "--catalog", [Some("none"), Some("starter")]),
@@ -47,10 +48,11 @@ const CHOICES: [(&str, &str, [Option<&str>; 2]); 7] = [
     ("model", "--model", [None, Some("model-a")]),
     ("pass_env", "--pass-env", [None, Some("DST_REGION")]),
     ("pass_secret_env", "--pass-secret-env", [None, Some("DST_API_KEY")]),
+    ("task_timeout", "--task-timeout", [Some("PT45M"), Some("PT1H")]),
 ];
 
-/// One change for each setting, a capacity that is left out, and no change.
-const CHANGES: usize = CHOICES.len() + 2;
+/// Change each setting, omit capacity or the timeout, or repeat all settings.
+const CHANGES: usize = CHOICES.len() + 3;
 
 /// What an older version left out of `plan_bindings.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -117,6 +119,7 @@ fn downgrade(path: &Path, file: BindingsFile, started: &Settings) -> Result<Sett
             ]
         }
     };
+    let _previous = held.insert("task_timeout", Some("PT1H"));
     if gone.contains(&"provider") {
         held.retain(|name, _| !["provider", "model"].contains(name));
     }
@@ -125,6 +128,7 @@ fn downgrade(path: &Path, file: BindingsFile, started: &Settings) -> Result<Sett
         if fields.insert("format_version".to_owned(), json!(1)) != Some(json!(3)) {
             return Err("new bindings do not have version 3".to_owned());
         }
+        let _old = fields.remove("task_timeout_secs");
         fields.retain(|name, _| !gone.contains(&name.as_str()));
         Ok(())
     })?;
@@ -313,14 +317,14 @@ fn refuse(
     named.ok_or_else(|| format!(": no refusal of {refusals:?}, but {end:?}"))
 }
 
-/// Nine seeds in a row change each setting once, and 45 do so for each kind of bindings file.
+/// Each group of seeds exercises all setting changes for one kind of bindings file.
 fn run_app_resume_settings_seed(seed: u64) -> Result<Resumed, String> {
     let mut rng = SimRng::from_u64(seed ^ 0x5e77_1465);
     let pick = |value: u64, len: usize| {
         usize::try_from(value % u64::try_from(len).unwrap_or(1)).unwrap_or_default()
     };
     let change = pick(seed, CHANGES);
-    let file = FILES[pick(seed / 9, FILES.len())];
+    let file = FILES[pick(seed / CHANGES as u64, FILES.len())];
 
     let scratch = ScratchDir::new(&format!("settings-{seed}"))?;
     let model = build_seeded_plan(seed, false);
@@ -375,6 +379,8 @@ fn run_app_resume_settings_seed(seed: u64) -> Result<Resumed, String> {
     }
     if change == CHOICES.len() {
         let _capacity = asked.remove("capacity");
+    } else if change == CHOICES.len() + 1 {
+        let _timeout = asked.remove("task_timeout");
     }
     let mut refusals: Vec<&'static str> = asked
         .iter()
@@ -415,9 +421,7 @@ pub(super) fn check_seed(seed: u64) -> Result<(), String> {
 fn a_resume_refuses_each_changed_setting_by_name() {
     let mut refused = BTreeSet::new();
     let mut resumed = BTreeSet::new();
-    let changes = 0..CHOICES.len() as u64;
-    let nothing_changed = FILES.iter().zip(0..).map(|(_, file): (_, u64)| 9 * file + 8);
-    for seed in changes.chain(nothing_changed).chain(27..=35).chain([89, 134]) {
+    for seed in 0..(CHANGES * FILES.len()) as u64 {
         let result = run_app_resume_settings_seed(seed);
         assert!(result.is_ok(), "{result:?}");
         if let Ok(Resumed { file, refused: name }) = result {

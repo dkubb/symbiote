@@ -453,11 +453,24 @@ Feature: Symbiote composition root and CLI/session policy binary
     @APP-45
     Scenario: A resume with a changed setting is refused by the name of the setting and changes nothing
       Given a run-plan Session that stopped at any point, with a plan_bindings.json of the current version or cut down to what an older version wrote
-      When run-plan --resume changes the capacity, worker mode, catalog, provider, model or a forwarded variable that the file holds
+      When run-plan --resume changes the capacity, task timeout, worker mode, catalog, provider, model or a forwarded variable that the file holds
       Then the resume is refused by the name of that setting, prints no progress, starts no worker and changes no byte in the state directory
       And a file without a base directory is refused unless it has an absolute directory for each task
-      When run-plan --resume repeats the settings of the file, leaves the capacity out, or names a provider that the file does not hold
+      When run-plan --resume repeats the settings of the file, leaves out the capacity or task timeout, or names a provider that the file does not hold
       Then the Session goes on to the result of its plan, also after a refused resume
+      And a resume uses the saved task timeout if omitted and PT1H if the file has no task_timeout_secs
+      When a new run omits --task-timeout
+      Then the soft limit is PT30M and the hard limit is PT1H
+      When --task-timeout is outside PT1S through PT1H or is not an ISO 8601 duration in whole hours, minutes and seconds
+      Then sym refuses it with a valid example such as PT20M30S
+      When a user sets --task-timeout to PT2700S or PT45M
+      Then the dry run shows PT22M30S and PT45M and a new Session saves 2700 whole seconds in task_timeout_secs
+      And at half the limit sym names the task and the hard limit once per try and lets the worker continue
+      And at the hard limit sym stops the worker and reports the limit and --task-timeout
+      And the process runner allows PT1H and applies the shorter limit of the Job or each --gate-cmd
+      And a long poll does not delay a gate timeout or cause a task warning for a gate
+      And an extra poll for the soft limit does not shorten the time available to reach the hard limit
+      And if the next poll first sees the worker past the soft limit at completion, the warning precedes the result
 
   Rule: sym status, run-plan --resume and sym reconcile agree on a damaged state directory
 

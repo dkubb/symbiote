@@ -330,6 +330,8 @@ pub fn format_plan_dry_run(summary: &PlanDryRunSummary, format: OutputFormat) ->
             "provider": summary.provider.as_str(),
             "worker_mode": summary.worker_mode.as_str(),
             "capacity": summary.capacity.into_inner(),
+            "task_soft_limit": summary.task_timeout.soft_limit().to_string(),
+            "task_timeout": summary.task_timeout.to_string(),
             "task_count": summary.task_count.as_usize(),
             "transition_count": summary.transition_count.as_usize(),
             "place_count": summary.place_count.as_usize(),
@@ -347,6 +349,8 @@ pub fn format_plan_dry_run(summary: &PlanDryRunSummary, format: OutputFormat) ->
     let _ = writeln!(out, "provider: {}", summary.provider.as_str());
     let _ = writeln!(out, "worker_mode: {}", summary.worker_mode.as_str());
     let _ = writeln!(out, "capacity: {}", summary.capacity.into_inner());
+    let _ = writeln!(out, "task_soft_limit: {}", summary.task_timeout.soft_limit());
+    let _ = writeln!(out, "task_timeout: {}", summary.task_timeout);
     let _ = writeln!(out, "task_count: {}", summary.task_count.as_usize());
     let _ = writeln!(out, "transition_count: {}", summary.transition_count.as_usize());
     let _ = writeln!(out, "place_count: {}", summary.place_count.as_usize());

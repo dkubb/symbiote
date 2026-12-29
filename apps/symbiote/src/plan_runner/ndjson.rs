@@ -12,6 +12,7 @@ use symbiote_plan::{CompiledPlan, TaskBinding, TaskId};
 use symbiote_runtime::ReportDropCause;
 use symbiote_runtime::{CoordinatorSteeringState, SteeringGuidance};
 
+use crate::cli::TaskTimeout;
 use crate::format::CliOutputFormatVersion;
 use crate::session::{BudgetStopResumability, HaltKind};
 
@@ -62,10 +63,20 @@ fn format_job_failed_json(
     job: symbiote_kernel::JobId,
     reason: FailureKind,
     failure_diagnostic: Option<&CliFailureDiagnostic>,
+    timeout: Option<TaskTimeout>,
 ) -> Value {
     let failure_class = failure_diagnostic.map_or(reason.as_str(), |d| d.class().as_str());
-    let diagnostic =
-        failure_diagnostic.map_or(default_failure_summary(reason), CliFailureDiagnostic::summary);
+    let limit_message;
+    let diagnostic = if let Some(limit) = timeout
+        && reason == FailureKind::TimedOut
+        && failure_diagnostic
+            .is_none_or(|d| d.class() == symbiote_adapter_cli::CliFailureClass::TimedOut)
+    {
+        limit_message = format!("worker stopped at the hard limit (--task-timeout {limit})");
+        limit_message.as_str()
+    } else {
+        failure_diagnostic.map_or(default_failure_summary(reason), CliFailureDiagnostic::summary)
+    };
     let exit_code = failure_diagnostic
         .and_then(CliFailureDiagnostic::exit)
         .and_then(ProcessExit::exit_code)
@@ -126,6 +137,15 @@ pub fn format_fact_progress_ndjson_with_diagnostic(
     compiled: &CompiledPlan,
     failure_diagnostic: Option<&CliFailureDiagnostic>,
 ) -> String {
+    format_plan_fact_progress_ndjson(accepted, compiled, failure_diagnostic, None)
+}
+
+pub(super) fn format_plan_fact_progress_ndjson(
+    accepted: &Accepted<Fact>,
+    compiled: &CompiledPlan,
+    failure_diagnostic: Option<&CliFailureDiagnostic>,
+    timeout: Option<TaskTimeout>,
+) -> String {
     let event_id = accepted.id().to_string();
     let depth = accepted.depth().as_u32();
     let format_version = CliOutputFormatVersion::CURRENT.as_u8();
@@ -160,7 +180,7 @@ pub fn format_fact_progress_ndjson_with_diagnostic(
             ..
         } => job_succeeded_progress_json(&event_id, depth, *job, *outcome, *ctx, exp.is_some()),
         Fact::JobFailed { job, reason, .. } => {
-            format_job_failed_json(&event_id, depth, *job, *reason, failure_diagnostic)
+            format_job_failed_json(&event_id, depth, *job, *reason, failure_diagnostic, timeout)
         }
         Fact::JobCancelled { job, .. } => {
             job_fact_progress_json("job_cancelled", &event_id, depth, *job)
@@ -459,6 +479,23 @@ pub(super) fn format_in_doubt_halted_ndjson(jobs: &InDoubtJobList) -> String {
         "event": "halted",
         "halt_kind": "in_doubt",
         "in_doubt_jobs": entries,
+    })
+    .to_string()
+}
+
+pub(super) fn format_task_soft_limit_ndjson(
+    job: JobId,
+    task: &symbiote_plan::BoundTask,
+    timeout: TaskTimeout,
+) -> String {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+        "event": "task_soft_limit",
+        "job_id": job.as_u64(),
+        "task_id": task.task_id().as_str(),
+        "try_number": task.attempt().map_or(1, |attempt| attempt.try_number().as_u8()),
+        "soft_limit": timeout.soft_limit().to_string(),
+        "hard_limit": timeout.to_string(),
     })
     .to_string()
 }

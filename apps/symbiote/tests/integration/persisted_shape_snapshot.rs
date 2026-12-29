@@ -95,6 +95,7 @@ fn run_diamond_plan_for_snapshot(dir: &std::path::Path) -> Option<std::path::Pat
         execution_mode: ExecutionMode::Execute,
         state_dir: Some(state_dir),
         resume: ResumeMode::Fresh,
+        task_timeout: None,
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         gate_config: None,
@@ -152,6 +153,7 @@ fn plan_bindings_persisted_shape_snapshot() {
                 "format_version",
                 "model",
                 "provider",
+                "task_timeout_secs",
                 "worker_mode",
             ]
         );
@@ -268,11 +270,7 @@ fn assert_demo_dst_run_json_shapes(expected_version: &Value) -> Option<()> {
     Some(())
 }
 
-fn assert_plan_json_shapes(
-    dir: &std::path::Path,
-    state_dir: &StateDirPath,
-    expected_version: &Value,
-) -> Option<()> {
+fn assert_plan_dry_run_shape(dir: &std::path::Path, expected_version: &Value) -> Option<PlanPath> {
     let dry_opts = RunPlanOptions {
         plan_path: PlanPath::try_new(dir.join("plan.yaml").to_str()?.to_owned()).ok()?,
         provider: CliProviderChoice::Codex,
@@ -288,6 +286,7 @@ fn assert_plan_json_shapes(
         execution_mode: ExecutionMode::DryRun,
         state_dir: None,
         resume: ResumeMode::Fresh,
+        task_timeout: None,
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         gate_config: None,
@@ -321,13 +320,23 @@ fn assert_plan_json_shapes(
             "provider",
             "steps",
             "task_count",
+            "task_soft_limit",
+            "task_timeout",
             "transition_count",
             "worker_mode",
         ]
     );
 
+    Some(dry_opts.plan_path)
+}
+
+fn assert_plan_json_shapes(
+    dir: &std::path::Path,
+    state_dir: &StateDirPath,
+    expected_version: &Value,
+) -> Option<()> {
     let plan_run_summary = symbiote::PlanRunSummary {
-        plan_path: dry_opts.plan_path,
+        plan_path: assert_plan_dry_run_shape(dir, expected_version)?,
         provider: CliProviderChoice::Codex,
         worker_mode: CliExecutionMode::ReadOnly,
         filter: PlanFilterMode::All,
@@ -592,6 +601,7 @@ fn plan_v1_golden_fixtures_match_canonical_formatter_outputs() {
             provider: CliProviderChoice::Codex,
             worker_mode: CliExecutionMode::ReadOnly,
             capacity: Capacity::const_new::<2>(),
+            task_timeout: symbiote::TaskTimeout::DEFAULT,
             task_count: symbiote::EventCount::const_new::<1>(),
             transition_count: symbiote::EventCount::const_new::<1>(),
             place_count: symbiote::EventCount::const_new::<2>(),

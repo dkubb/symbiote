@@ -119,7 +119,7 @@ proptest! {
             0u8..=4u8,
         ],
         long_pad in 1500usize..=2200usize,
-        timeout_secs in 1u16..=600u16,
+        timeout_secs in 1u16..=3_600u16,
         cmd_count in 1usize..=16usize,
     ) {
         // GateSpecFormatVersion: CURRENT, as_u8, FromStr (valid, parse error, range error), serde
@@ -186,7 +186,9 @@ proptest! {
 
                 let timeout_text = format_gate_timeout_context(&tid, attempt, &cmd, timeout);
                 prop_assert!(timeout_text.len() <= MAX_GATE_FEEDBACK_BYTES);
-                prop_assert!(timeout_text.contains("exit=timed_out"));
+                let limit = symbiote::TaskTimeout::from(timeout);
+                let expected = format!("exit=timed_out timeout={limit} cmd=");
+                prop_assert!(timeout_text.contains(&expected));
             }
         }
     }

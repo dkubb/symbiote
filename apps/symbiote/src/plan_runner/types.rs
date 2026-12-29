@@ -733,6 +733,8 @@ pub struct PlanDryRunSummary {
     pub worker_mode: CliExecutionMode,
     /// Configured scheduler [`Capacity`].
     pub capacity: Capacity,
+    /// Hard limit per try, from which the soft limit is derived.
+    pub task_timeout: crate::cli::TaskTimeout,
     /// Number of real `PlanTask` transitions compiled.
     pub task_count: EventCount,
     /// Total `WorkflowNet` `Transition` count including synthetic transitions.

@@ -58,6 +58,7 @@ cargo run -p symbiote --bin sym -- run-plan plan.yaml \
   --capacity 2 \
   --filter runnable \
   --catalog starter \
+  --task-timeout PT45M \
   --dry-run
 
 # Compile and execute a dag-chart plan.yaml with concurrent CLI workers
@@ -67,6 +68,7 @@ cargo run -p symbiote --bin sym -- run-plan plan.yaml \
   --capacity 2 \
   --filter runnable \
   --catalog starter \
+  --task-timeout PT45M \
   --state-dir .symbiote-state
 
 # Inspect durable Session disposition read-only
@@ -119,6 +121,32 @@ cargo run -p symbiote --bin sym -- babl-f backtest \
 See
 [skills/symbiote-sdlc/references/babl-f-pack-schema.md](skills/symbiote-sdlc/references/babl-f-pack-schema.md)
 for the `babl-f` review pack manifest schema used by `sym review --pack`.
+
+### Plan task time limits
+
+Each try has a hard limit of `PT1H` by default. At `PT30M`, `sym` reports
+`task_soft_limit` once with the task ID, try number and hard limit. Work
+continues until it finishes or reaches the hard limit. Each `--gate-cmd`
+gets the same hard limit and no soft warning. The process runner always
+allows one hour. The shorter of that ceiling and the limit on the job or
+gate command wins. An optional `--liveness-timeout-secs` can stop a silent
+worker earlier.
+
+The first blocked poll is immediate. The defaults allow 72,000 waits of
+50 ms, enough for one hour. A shorter wait to report the soft limit does
+not spend a full poll. If you change `--poll-ms` or `--max-blocked-polls`,
+the polling budget can expire before the task limit.
+
+Set `--task-timeout` to an ISO 8601 duration from `PT1S` through `PT1H`.
+Use whole hours, minutes and seconds in that order. For example, `PT45M`
+sets the hard limit to `PT45M` and the soft limit to `PT22M30S`. A dry run
+shows both as `task_timeout` and `task_soft_limit`. The soft limit is always
+half the hard limit, including for odd seconds.
+
+A saved Session records the hard limit in whole seconds as
+`task_timeout_secs` in `plan_bindings.json`. Omit `--task-timeout` on
+`--resume` to reuse it. A different value is refused. Sessions without
+the field use `PT1H`.
 
 ## Verification
 

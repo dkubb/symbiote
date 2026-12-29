@@ -65,7 +65,39 @@ mod parse_cli_args {
     use super::*;
 
     proptest! {
+        #[test]
+        fn names_the_task_timeout_if_no_value_follows(
+            next in prop_oneof![
+                Just("--json".to_owned()),
+                Just("--resume".to_owned()),
+                (1u16..=60).prop_map(|minutes| format!("-PT{minutes}M")),
+            ],
+        ) {
+            prop_assert_eq!(
+                parse_cli_args(["run-plan", "plan.yaml", "--task-timeout", next.as_str()]),
+                Err(CliParseError::MissingFlagValue("--task-timeout"))
+            );
+        }
+
         #[cfg(feature = "sim")]
+        #[test]
+        fn accepts_only_bounded_whole_seconds_in_task_durations(
+            seconds in prop_oneof![0u64..=3_600, 3_601u64..=u64::MAX],
+        ) {
+            let raw = format!("PT{seconds}S");
+            let result = parse_cli_args(["run-plan", "plan.yaml", "--task-timeout", &raw]);
+            if (1..=3_600).contains(&seconds) {
+                let Ok(CliCommand::RunPlan(opts)) = result else {
+                    return Err(TestCaseError::fail("valid duration rejected"));
+                };
+                prop_assert_eq!(opts.task_timeout.map(|t| u64::from(t.seconds().as_u16())), Some(seconds));
+            } else {
+                let error = result.expect_err("out of bounds");
+                prop_assert!(error.to_string().contains("--task-timeout"));
+                prop_assert!(error.to_string().contains("PT20M30S"));
+            }
+        }
+
         #[test]
         fn parses_any_valid_demo_and_dst_flag_combinations(
             seed in any::<u64>(),
@@ -881,6 +913,7 @@ mod complete_cli_surface {
                 "--dry-run",
                 "--poll-ms",
                 "--max-blocked-polls",
+                "--task-timeout",
                 "--liveness-timeout-secs",
                 "--build-cache",
                 "--gate-cmd",

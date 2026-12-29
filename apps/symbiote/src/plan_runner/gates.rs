@@ -601,12 +601,12 @@ pub(crate) fn format_gate_timeout_context(
     timeout: CliTimeoutSecs,
 ) -> String {
     bound_feedback_text(format!(
-        "gate_failed task={} try={}/{} cmd=`{}` exit=timed_out timeout_secs={}",
+        "gate_failed task={} try={}/{} exit=timed_out timeout={} cmd=`{}`",
         task_id.as_str(),
         attempt.try_number().as_u8(),
         attempt.max_tries().as_u8(),
+        crate::cli::TaskTimeout::from(timeout),
         command.display_command(),
-        timeout.as_u16(),
     ))
 }
 

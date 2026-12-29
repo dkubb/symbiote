@@ -277,6 +277,7 @@ mod outcome {
         "completed",
         "halted",
         "worker_telemetry",
+        "task_soft_limit",
         "steering_applied",
         "process_containment",
         "interrupted",
@@ -1733,7 +1734,9 @@ fn run_live_timeout_subtrack(
         "--poll-ms",
         "1000",
         "--max-blocked-polls",
-        "400",
+        "302",
+        "--task-timeout",
+        "PT5M1S",
     ])?;
     let mut lines = Vec::new();
     let res = execute_plan_with_ports(
@@ -1749,8 +1752,12 @@ fn run_live_timeout_subtrack(
         &interrupt,
         |line| lines.push(line.to_owned()),
     );
-    if res.is_ok() {
-        return Err(format!("seed {seed}: hanging task must fail with timeout, not succeed"));
+    if !matches!(res, Err(AppError::SessionHalted(HaltKind::Idle)))
+        || !lines
+            .iter()
+            .any(|line| line.contains("worker stopped at the hard limit (--task-timeout PT5M1S)"))
+    {
+        return Err(format!("seed {seed}: missing hard timeout diagnostic: {res:?}"));
     }
     verify_plan_trace(
         model,
@@ -1764,9 +1771,9 @@ fn run_live_timeout_subtrack(
             return Err(format!("expected 1 dispatch, got {}", guard.timings.len()));
         }
         let (_, spawned_ms, killed_ms, was_hang) = &guard.timings[0];
-        if !*was_hang || !killed_ms.is_some_and(|k| k.saturating_sub(*spawned_ms) >= 300_000) {
+        if !*was_hang || !killed_ms.is_some_and(|k| k.saturating_sub(*spawned_ms) == 301_000) {
             return Err(format!(
-                "hanging task killed too early: spawned={spawned_ms}, killed={killed_ms:?}"
+                "hanging task missed its deadline: spawned={spawned_ms}, killed={killed_ms:?}"
             ));
         }
     }
@@ -1798,7 +1805,14 @@ fn run_durable_deadline_crash_subtrack(
         hang_first_attempt_only: true,
         ..Default::default()
     }));
-    let opts_b = parse_run_plan_opts(&["run-plan", plan_str, "--state-dir", state_b_str])?;
+    let opts_b = parse_run_plan_opts(&[
+        "run-plan",
+        plan_str,
+        "--state-dir",
+        state_b_str,
+        "--task-timeout",
+        "PT5M",
+    ])?;
     let crashed = run_until_simulated_crash(|| {
         execute_plan_with_ports(
             &opts_b,

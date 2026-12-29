@@ -546,7 +546,7 @@ fn gate_context_formatters_bound_utf8_output_and_handle_signals_and_timeouts() {
     let timeout_msg =
         format_gate_timeout_context(&tid, attempt, &cmd, CliTimeoutSecs::const_new::<45>());
     assert!(timeout_msg.contains("exit=timed_out"));
-    assert!(timeout_msg.contains("timeout_secs=45"));
+    assert!(timeout_msg.contains("timeout=PT45S"));
     assert!(timeout_msg.len() <= MAX_GATE_FEEDBACK_BYTES);
 
     let wide_args: Vec<String> = (0..64).map(|_| "z".repeat(40)).collect();
@@ -724,6 +724,7 @@ fn prepare_plan_execution_and_bindings_cover_gate_loop_unit_paths() {
         max_ticks: MaxTicks::const_new::<64>(),
         poll_ms: PollIntervalMs::const_new::<10>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<10>(),
+        task_timeout: None,
         liveness_timeout_secs: None,
         build_cache: BuildCacheConfig::Disabled,
         gate_config: Some(gate_cfg),
@@ -748,6 +749,7 @@ fn prepare_plan_execution_and_bindings_cover_gate_loop_unit_paths() {
         model: options.model.clone(),
         base_dir: base_dir.clone(),
         capacity: cap,
+        task_timeout: symbiote::TaskTimeout::DEFAULT,
         pass_env: Vec::new(),
         pass_secret_env: Vec::new(),
         gate_loop: persisted.run_config.gate_loop.clone(),

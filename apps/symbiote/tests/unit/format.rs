@@ -289,6 +289,7 @@ mod format_plan_execution_output {
                 provider: CliProviderChoice::Agy,
                 worker_mode: CliExecutionMode::ReadOnly,
                 capacity: Capacity::const_new::<2>(),
+                task_timeout: symbiote::TaskTimeout::DEFAULT,
                 task_count: EventCount::const_new::<2>(),
                 transition_count: EventCount::const_new::<4>(),
                 place_count: EventCount::const_new::<6>(),
@@ -976,6 +977,7 @@ mod format_plan_dry_run {
                 provider: CliProviderChoice::Agy,
                 worker_mode: CliExecutionMode::ReadOnly,
                 capacity: Capacity::const_new::<2>(),
+                task_timeout: symbiote::TaskTimeout::DEFAULT,
                 task_count: EventCount::const_new::<1>(),
                 transition_count: EventCount::const_new::<1>(),
                 place_count: EventCount::const_new::<2>(),
@@ -985,11 +987,15 @@ mod format_plan_dry_run {
             };
             let text = super::super::format_plan_dry_run(&summary, OutputFormat::Text);
             assert!(text.contains("plan_path: plan.yaml"));
+            assert!(text.contains("task_soft_limit: PT30M\n"));
+            assert!(text.contains("task_timeout: PT1H\n"));
             let json_str = super::super::format_plan_dry_run(&summary, OutputFormat::Json);
             let val: Value = serde_json::from_str(&json_str).ok()?;
             assert_eq!(val["format_version"], 1);
             assert_eq!(val["mode"], "dry-run");
             assert_eq!(val["task_count"], 1);
+            assert_eq!(val["task_soft_limit"], "PT30M");
+            assert_eq!(val["task_timeout"], "PT1H");
             Some(())
         })();
         assert_eq!(checked, Some(()));

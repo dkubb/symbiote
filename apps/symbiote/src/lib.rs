@@ -304,7 +304,8 @@ fn system_env_var(key: &str) -> Option<String> {
 }
 
 /// Build the system spawner used by `run-plan` for callers of [`execute_plan_with_ports`].
-/// Its ceiling lets each task use its full timeout. Only execution probes containment.
+/// The runner always allows one hour. Each job and gate command can set a shorter limit.
+/// Only execution probes containment.
 #[must_use]
 pub fn plan_process_runner(
     mode: ExecutionMode,
@@ -378,7 +379,7 @@ pub use crate::cli::{
     DemoMode, ExecutionMode, GoalText, MAX_BLOCKED_POLLS, MAX_PLAN_CAPACITY, MaxBlockedPolls,
     MaxTicks, OutputFormat, PlanCapacity, PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice,
     ReconcileEvidence, ReconcileOptions, ReconcileTarget, ResumeMode, RunOptions, RunPlanOptions,
-    SeedCount, StateDirPath, StatusOptions, parse_cli_args, parse_cli_args_os,
+    SeedCount, StateDirPath, StatusOptions, TaskTimeout, parse_cli_args, parse_cli_args_os,
     requested_output_format_os, usage_text,
 };
 #[cfg(feature = "sim")]

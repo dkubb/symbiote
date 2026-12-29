@@ -229,6 +229,7 @@ mod format_plan_dry_run {
             provider_idx in 0usize..2,
             filter_idx in 0usize..3,
             capacity_raw in 1usize..=8,
+            half_minutes in 1u16..=29,
         ) {
             let provider = CliProviderChoice::members()[provider_idx];
             let filter = PlanFilterMode::members()[filter_idx];
@@ -252,6 +253,7 @@ mod format_plan_dry_run {
                     provider,
                     worker_mode: CliExecutionMode::ReadOnly,
                     capacity,
+                    task_timeout: format!("PT{}M", 2 * half_minutes).parse().expect("valid duration"),
                     task_count: EventCount::const_new::<1>(),
                     transition_count: EventCount::const_new::<1>(),
                     place_count: EventCount::const_new::<2>(),
@@ -268,6 +270,15 @@ mod format_plan_dry_run {
                         Some(u64::from(CliOutputFormatVersion::CURRENT.as_u8()))
                     );
                     prop_assert_eq!(val["mode"].as_str(), Some("dry-run"));
+                    let soft = format!("PT{half_minutes}M");
+                    let hard = format!("PT{}M", 2 * half_minutes);
+                    prop_assert_eq!(val["task_soft_limit"].as_str(), Some(soft.as_str()));
+                    prop_assert_eq!(val["task_timeout"].as_str(), Some(hard.as_str()));
+                    let text = format_plan_dry_run(&summary, OutputFormat::Text);
+                    let soft_line = format!("task_soft_limit: {soft}\n");
+                    let hard_line = format!("task_timeout: {hard}\n");
+                    prop_assert!(text.contains(&soft_line));
+                    prop_assert!(text.contains(&hard_line));
                     prop_assert_eq!(val["provider"].as_str(), Some(provider.as_str()));
                 }
             }
@@ -612,6 +623,7 @@ mod format_plan_execution_output {
                         provider: CliProviderChoice::Agy,
                         worker_mode: CliExecutionMode::ReadOnly,
                         capacity: Capacity::const_new::<2>(),
+                        task_timeout: symbiote::TaskTimeout::DEFAULT,
                         task_count: EventCount::const_new::<1>(),
                         transition_count: EventCount::const_new::<1>(),
                         place_count: EventCount::const_new::<2>(),
@@ -879,6 +891,7 @@ mod complete_text_and_json_formatters {
                             provider: CliProviderChoice::Agy,
                             worker_mode: CliExecutionMode::ReadOnly,
                             capacity: Capacity::const_new::<2>(),
+                            task_timeout: symbiote::TaskTimeout::DEFAULT,
                             task_count: EventCount::const_new::<1>(),
                             transition_count: EventCount::const_new::<6>(),
                             place_count: EventCount::const_new::<7>(),

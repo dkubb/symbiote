@@ -99,6 +99,21 @@ mod execute_plan_with_ports {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(4))]
 
+        #[cfg(feature = "sim")]
+        #[test]
+        fn reports_idle_expansions_without_a_task_warning(seconds in 2u16..=59) {
+            super::super::tests::execute_plan_with_ports::check_silent_expansion(seconds)?;
+        }
+
+        #[cfg(feature = "sim")]
+        #[test]
+        fn runner_stops_the_gate_and_the_next_try_at_their_own_limits(seconds in 1u16..=3_600) {
+            for late_poll in [false, true] {
+                let dir = PropPlanDir::new()?;
+                super::super::tests::execute_plan_with_ports::check_runner_limits(&dir.0, seconds, late_poll)?;
+            }
+        }
+
         #[test]
         fn liveness_does_not_shorten_the_wall_clock_budget(seconds in 1u16..=3600) {
             let opts = options(&[
@@ -120,7 +135,7 @@ mod execute_plan_with_ports {
             let output = run(&opts, &[DONE, ""], &mut budgets)?;
             prop_assert!(matches!(output, PlanExecutionOutput::Executed(s)
                 if s.state_dir == opts.state_dir));
-            prop_assert_eq!(&budgets, &[(3600, 3_600_000), (300, 300_000)]);
+            prop_assert_eq!(&budgets, &[(3600, 3_600_000); 2]);
 
             opts.resume = ResumeMode::Resume;
             budgets.clear();
@@ -559,6 +574,7 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<256>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                task_timeout: None,
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 gate_config: None,
@@ -658,6 +674,7 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<256>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                task_timeout: None,
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 gate_config: None,
@@ -816,6 +833,7 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<256>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                task_timeout: None,
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 gate_config: None,
@@ -931,6 +949,7 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<256>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                task_timeout: None,
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 gate_config: None,
@@ -1259,6 +1278,7 @@ mod execute_plan_with_spawner_and_clock {
                 model: if has_model { Some(model_a.clone()) } else { None },
                 base_dir: base_a.clone(),
                 capacity: cap_a,
+                task_timeout: symbiote::TaskTimeout::DEFAULT,
                 pass_env: Vec::new(),
                 pass_secret_env: Vec::new(),
                 gate_loop: None,
@@ -1268,8 +1288,8 @@ mod execute_plan_with_spawner_and_clock {
 
             let typed = super::super::PersistedRunConfig::Typed(cfg.clone());
             prop_assert_eq!(typed.capacity(), cap_a);
-            prop_assert_eq!(typed.resolve_for_resume(&cfg, PlanCapacity::Default, &[]), Ok(cfg.clone()));
-            let explicit_res = typed.resolve_for_resume(&cfg, PlanCapacity::Explicit(cap_b), &[]);
+            prop_assert_eq!(typed.resolve_for_resume(&cfg, PlanCapacity::Default, None, &[]), Ok(cfg.clone()));
+            let explicit_res = typed.resolve_for_resume(&cfg, PlanCapacity::Explicit(cap_b), None, &[]);
             if cap_a == cap_b {
                 prop_assert_eq!(explicit_res, Ok(cfg.clone()));
             } else {
@@ -1345,16 +1365,17 @@ mod execute_plan_with_spawner_and_clock {
                     model: None,
                     base_dir: None,
                     capacity: cap_a,
+                    task_timeout: symbiote::TaskTimeout::DEFAULT,
                     pass_env: Vec::new(),
                     pass_secret_env: Vec::new(),
                 },
             );
             prop_assert_eq!(
-                legacy_omitted.resolve_for_resume(&cfg, PlanCapacity::Default, &[abs_task]),
+                legacy_omitted.resolve_for_resume(&cfg, PlanCapacity::Default, None, &[abs_task]),
                 Ok(cfg.clone())
             );
             let is_rel_err = matches!(
-                legacy_omitted.resolve_for_resume(&cfg, PlanCapacity::Default, &[rel_task]),
+                legacy_omitted.resolve_for_resume(&cfg, PlanCapacity::Default, None, &[rel_task]),
                 Err(crate::session::AppError::InvalidConfig { field: "plan_path", .. })
             );
             prop_assert!(is_rel_err);
@@ -1367,11 +1388,12 @@ mod execute_plan_with_spawner_and_clock {
                     model: Some(model_a),
                     base_dir: Some(base_a),
                     capacity: cap_a,
+                    task_timeout: symbiote::TaskTimeout::DEFAULT,
                     pass_env: Vec::new(),
                     pass_secret_env: Vec::new(),
                 },
             );
-            let with_base_res = legacy_with_base.resolve_for_resume(&cfg, PlanCapacity::Default, &[]);
+            let with_base_res = legacy_with_base.resolve_for_resume(&cfg, PlanCapacity::Default, None, &[]);
             if has_model {
                 prop_assert_eq!(with_base_res, Ok(cfg));
             } else {
@@ -1443,6 +1465,7 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<4>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
+                task_timeout: None,
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 gate_config: None,
@@ -1635,6 +1658,7 @@ mod execute_plan_with_spawner_and_clock {
                         max_ticks: MaxTicks::const_new::<7>(),
                         poll_ms: PollIntervalMs::const_new::<1>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
+                        task_timeout: None,
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         gate_config: None,
@@ -1712,6 +1736,7 @@ mod execute_plan_with_spawner_and_clock {
                         max_ticks: MaxTicks::const_new::<2>(),
                         poll_ms: PollIntervalMs::const_new::<1>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<3>(),
+                        task_timeout: None,
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         gate_config: None,
@@ -1761,6 +1786,7 @@ mod execute_plan_with_spawner_and_clock {
                         max_ticks: MaxTicks::const_new::<2>(),
                         poll_ms: PollIntervalMs::const_new::<1>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
+                        task_timeout: None,
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         gate_config: None,
@@ -1806,6 +1832,7 @@ mod execute_plan_with_spawner_and_clock {
                         max_ticks: MaxTicks::const_new::<8>(),
                         poll_ms: PollIntervalMs::const_new::<1>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<2>(),
+                        task_timeout: None,
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         gate_config: None,
@@ -3624,6 +3651,7 @@ mod complete_a3_leaves {
                         max_ticks: MaxTicks::const_new::<64>(),
                         poll_ms: PollIntervalMs::const_new::<10>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<10>(),
+                        task_timeout: None,
                         liveness_timeout_secs: None,
                         env_passthrough: crate::cli::CliEnvPassthrough::default(),
                         build_cache: SharedBuildCacheMode::Disabled,
@@ -3687,7 +3715,7 @@ mod complete_a3_leaves {
                             &c1,
                             steps1.as_slice(),
                             &exp1,
-                            PlanCapacity::Default,
+                            PlanCapacity::Default, None,
                         )
                         .is_err()
                     );
@@ -3730,7 +3758,7 @@ mod complete_a3_leaves {
                                 &c2,
                                 steps1.as_slice(),
                                 &exp1,
-                                PlanCapacity::Default,
+                                PlanCapacity::Default, None,
                             )
                             .is_err()
                         );
@@ -3742,7 +3770,7 @@ mod complete_a3_leaves {
                                 &c1,
                                 steps1.as_slice(),
                                 &exp1,
-                                PlanCapacity::Default,
+                                PlanCapacity::Default, None,
                             )
                             .is_err()
                         );
@@ -3755,7 +3783,7 @@ mod complete_a3_leaves {
                                 &c1,
                                 steps1.as_slice(),
                                 &exp1,
-                                PlanCapacity::Explicit(Capacity::const_new::<2>()),
+                                PlanCapacity::Explicit(Capacity::const_new::<2>()), None,
                             )
                             .is_err()
                         );
@@ -3769,7 +3797,7 @@ mod complete_a3_leaves {
                                 &c1,
                                 steps1.as_slice(),
                                 &exp_diff_filter,
-                                PlanCapacity::Default,
+                                PlanCapacity::Default, None,
                             )
                             .is_err()
                         );
@@ -3782,7 +3810,7 @@ mod complete_a3_leaves {
                                 &c1,
                                 steps1.as_slice(),
                                 &exp_diff_bindings,
-                                PlanCapacity::Default,
+                                PlanCapacity::Default, None,
                             )
                             .is_err()
                         );
@@ -3888,6 +3916,7 @@ mod complete_bindings {
                     model: if has_model { Some(m1.clone()) } else { None },
                     base_dir: wd1.clone(),
                     capacity: cap,
+                    task_timeout: symbiote::TaskTimeout::DEFAULT,
                     pass_env: vec![op_v],
                     pass_secret_env: vec![sec_v],
                     gate_loop: Some(gate_cfg),
@@ -3941,13 +3970,14 @@ mod complete_bindings {
                     model: expected_no_gate.model.clone(),
                     base_dir: Some(wd1),
                     capacity: cap,
+                    task_timeout: symbiote::TaskTimeout::DEFAULT,
                     pass_env: expected_no_gate.pass_env.clone(),
                     pass_secret_env: expected_no_gate.pass_secret_env.clone(),
                 });
                 prop_assert_eq!(legacy_with_prov.capacity(), cap);
                 prop_assert!(
                     legacy_with_prov
-                        .resolve_for_resume(&expected_no_gate, PlanCapacity::Default, &[])
+                        .resolve_for_resume(&expected_no_gate, PlanCapacity::Default, None, &[])
                         .is_ok()
                 );
 
@@ -3959,6 +3989,7 @@ mod complete_bindings {
                     model: expected_no_gate.model.clone(),
                     base_dir: None,
                     capacity: cap,
+                    task_timeout: symbiote::TaskTimeout::DEFAULT,
                     pass_env: expected_no_gate.pass_env.clone(),
                     pass_secret_env: expected_no_gate.pass_secret_env.clone(),
                 });
@@ -4002,7 +4033,7 @@ mod complete_bindings {
                 ];
                 prop_assert!(
                     legacy_no_base
-                        .resolve_for_resume(&expected_no_gate, PlanCapacity::Default, &abs_bindings)
+                        .resolve_for_resume(&expected_no_gate, PlanCapacity::Default, None, &abs_bindings)
                         .is_ok()
                 );
                 let rel_bindings = vec![PersistedPlanBinding {
@@ -4019,7 +4050,7 @@ mod complete_bindings {
                 }];
                 prop_assert!(
                     legacy_no_base
-                        .resolve_for_resume(&expected_no_gate, PlanCapacity::Default, &rel_bindings)
+                        .resolve_for_resume(&expected_no_gate, PlanCapacity::Default, None, &rel_bindings)
                         .is_err()
                 );
             }
@@ -4116,6 +4147,7 @@ mod complete_bindings {
                             max_ticks: MaxTicks::const_new::<32>(),
                             poll_ms: PollIntervalMs::const_new::<10>(),
                             max_blocked_polls: MaxBlockedPolls::const_new::<10>(),
+                            task_timeout: None,
                             liveness_timeout_secs: None,
                             env_passthrough: CliEnvPassthrough::default(),
                             build_cache: SharedBuildCacheMode::Disabled,
@@ -5117,10 +5149,140 @@ mod complete_execution_and_runner {
             max_ticks: MaxTicks::const_new::<128>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+            task_timeout: None,
             liveness_timeout_secs: None,
             env_passthrough: CliEnvPassthrough::default(),
             build_cache: SharedBuildCacheMode::Disabled,
             gate_config: None,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn task_timeout_warns_once_and_stops_at_the_exact_limit(
+            seconds in 1u16..=59,
+            poll in 100u16..=60_000,
+        ) {
+            use symbiote_runtime::ClockPort as _;
+
+            let tmp = PropPlanDir::new().expect("create directory");
+            let path = tmp.0.join("plan.yaml");
+            fs::write(&path, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n").expect("write plan");
+            let mut opts = base_plan_options(path.to_str().expect("path").parse().expect("plan path"));
+            opts.provider = CliProviderChoice::Agy;
+            let hard = format!("PT{seconds}S");
+            opts.task_timeout = Some(hard.parse().expect("valid limit"));
+            opts.poll_ms = poll.to_string().parse().expect("poll interval");
+            let waits = (u32::from(seconds) * 1_000).div_ceil(u32::from(poll));
+            opts.max_blocked_polls = (waits + 1).to_string().parse().expect("poll budget");
+            let clock = ManualClock::new();
+            let mut warnings = Vec::new();
+            let mut failures = Vec::new();
+            let result = execute_plan_with_spawner_and_clock(
+                &opts, NeverExitSpawner, &clock,
+                |duration| { let _ = clock.advance(duration); },
+                |line| {
+                    let event: serde_json::Value = serde_json::from_str(line).expect("progress JSON");
+                    match event["event"].as_str() {
+                        Some("task_soft_limit") => warnings.push((clock.now().as_millis(), event)),
+                        Some("job_failed") => failures.push((clock.now().as_millis(), event)),
+                        _ => {}
+                    }
+                },
+            );
+            prop_assert!(matches!(result, Err(AppError::SessionHalted(HaltKind::Idle))));
+            let half_ms = u64::from(seconds) * 500;
+            prop_assert_eq!(warnings.len(), 1);
+            prop_assert_eq!(warnings[0].0, half_ms);
+            prop_assert_eq!(&warnings[0].1["task_id"], "T-A");
+            prop_assert_eq!(&warnings[0].1["hard_limit"], hard.as_str());
+            let soft = format!("PT{}S", f64::from(seconds) / 2.0);
+            prop_assert_eq!(&warnings[0].1["soft_limit"], soft.as_str());
+            prop_assert_eq!(failures.len(), 1);
+            prop_assert_eq!(failures[0].0, half_ms * 2);
+            prop_assert_eq!(&failures[0].1["reason"], "timed_out");
+            let diagnostic = format!("worker stopped at the hard limit (--task-timeout {hard})");
+            prop_assert_eq!(&failures[0].1["diagnostic"], diagnostic.as_str());
+        }
+
+        #[test]
+        fn a_soft_limit_at_the_end_of_a_full_wait_spends_that_poll(seconds in 1u16..=59) {
+            use symbiote_runtime::ClockPort as _;
+
+            let tmp = PropPlanDir::new().expect("create directory");
+            let path = tmp.0.join("plan.yaml");
+            fs::write(&path, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n").expect("write plan");
+            let mut opts = base_plan_options(path.to_str().expect("path").parse().expect("plan path"));
+            opts.provider = CliProviderChoice::Agy;
+            opts.task_timeout = Some(format!("PT{seconds}S").parse().expect("valid limit"));
+            let half_ms = u64::from(seconds) * 500;
+            opts.poll_ms = half_ms.to_string().parse().expect("poll interval");
+            // The immediate poll and the full wait up to the soft limit spend the budget.
+            opts.max_blocked_polls = "2".parse().expect("poll budget");
+            let clock = ManualClock::new();
+            let mut events = Vec::new();
+            let result = execute_plan_with_spawner_and_clock(
+                &opts, NeverExitSpawner, &clock,
+                |duration| { let _ = clock.advance(duration); },
+                |line| {
+                    let event: serde_json::Value = serde_json::from_str(line).expect("progress JSON");
+                    if matches!(event["event"].as_str(), Some("task_soft_limit" | "job_failed")) {
+                        events.push((clock.now().as_millis(), event["event"].clone()));
+                    }
+                },
+            );
+            let budget_spent = matches!(result, Err(AppError::BlockedPollBudgetExceeded { .. }));
+            prop_assert!(budget_spent, "{result:?}");
+            prop_assert_eq!(events, [(half_ms, serde_json::json!("task_soft_limit"))]);
+        }
+
+        #[test]
+        fn task_timeout_is_inherited_by_workers_and_gates_on_resume(
+            seconds in 1u16..=3_599,
+            legacy in any::<bool>(),
+        ) {
+            let tmp = PropPlanDir::new().expect("create directory");
+            let path = tmp.0.join("plan.yaml");
+            fs::write(&path, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n").expect("write plan");
+            let state = tmp.0.join("state");
+            let mut opts = base_plan_options(path.to_str().expect("path").parse().expect("plan path"));
+            opts.state_dir = Some(state.to_str().expect("path").parse().expect("state directory"));
+            opts.task_timeout = Some(format!("PT{seconds}S").parse().expect("valid limit"));
+            opts.gate_config = Some(GateCliConfig {
+                source: GateSpecSource::Commands(vec!["true".parse().expect("command")]),
+                max_tries: MaxTaskTries::const_new::<2>(),
+            });
+            opts.max_ticks = MaxTicks::const_new::<1>();
+            let stopped = run_ports(&opts, FakeProcessRunner::new(), false);
+            let before_work = matches!(stopped, Err(AppError::TickBudgetExceeded { .. }));
+            prop_assert!(before_work);
+            let file = state.join("plan_bindings.json");
+            let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).expect("bindings")).expect("JSON");
+            prop_assert_eq!(saved["task_timeout_secs"].as_u64(), Some(u64::from(seconds)));
+            if legacy {
+                drop(saved.as_object_mut().expect("bindings").remove("task_timeout_secs"));
+                fs::write(&file, saved.to_string()).expect("write old bindings");
+            }
+            opts.resume = ResumeMode::Resume;
+            opts.task_timeout = None;
+            let expected = if legacy { 3_600 } else { seconds };
+            let prepared = super::super::prepare_plan_execution(&opts).expect("resume").expect("execute");
+            let (_, _, _, routes, bindings, provider, _, _) = *prepared;
+            prop_assert_eq!(bindings.run_config.task_timeout.seconds().as_u16(), expected);
+            prop_assert_eq!(provider.timeout_secs.as_u16(), expected);
+            prop_assert_eq!(routes.len(), 2);
+            for route in routes.values() {
+                prop_assert_eq!(route.commands[0].timeout_secs.map(symbiote_adapter_cli::CliTimeoutSecs::as_u16), Some(expected));
+            }
+            opts.task_timeout = Some(format!("PT{expected}S").parse().expect("same limit"));
+            prop_assert!(super::super::prepare_plan_execution(&opts).is_ok());
+            let other = if legacy { seconds } else { 3_600 };
+            opts.task_timeout = Some(format!("PT{other}S").parse().expect("other limit"));
+            let mismatch = matches!(super::super::prepare_plan_execution(&opts),
+                Err(AppError::InvalidConfig { field: "task_timeout", .. }));
+            prop_assert!(mismatch);
         }
     }
 
@@ -5241,7 +5403,7 @@ tasks:
                             &compiled,
                             steps.as_slice(),
                             &persisted,
-                            PlanCapacity::Explicit(Capacity::const_new::<2>()),
+                            PlanCapacity::Explicit(Capacity::const_new::<2>()), None,
                         ).is_err());
 
                         // Fresh run on already-populated state_ok -> execute_fresh_persistent Err (plan_runner.rs:467)
@@ -5509,7 +5671,7 @@ tasks:
                     if let Ok(sd_file) = StateDirPath::try_new(not_a_dir.to_string_lossy().into_owned()) {
                         prop_assert!(super::super::validate_fresh_state_readonly(&sd_file).is_err());
                         prop_assert!(super::super::validate_resume_state_readonly(
-                            &sd_file, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                            &sd_file, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default, None
                         ).is_err());
                     }
                     // Parent traversal through missing dir in validate_fresh_state_readonly (line 183)
@@ -5523,7 +5685,7 @@ tasks:
                     if let Ok(sd_ne) = StateDirPath::try_new(nonempty_dir.to_string_lossy().into_owned()) {
                         // Empty dir (no event_log.jsonl) -> empty state dir refusal
                         let empty_res = super::super::validate_resume_state_readonly(
-                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default, None
                         );
                         let is_empty_resume = matches!(
                             empty_res,
@@ -5547,7 +5709,7 @@ tasks:
                         // Only empty contexts.jsonl -> empty state dir refusal
                         prop_assert!(fs::write(nonempty_dir.join("contexts.jsonl"), "").is_ok());
                         let empty_ctx_res = super::super::validate_resume_state_readonly(
-                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default, None
                         );
                         let is_empty_ctx_resume = matches!(
                             empty_ctx_res,
@@ -5559,7 +5721,7 @@ tasks:
                         // Non-empty contexts.jsonl without event_log.jsonl -> damage refusal
                         prop_assert!(fs::write(nonempty_dir.join("contexts.jsonl"), "x").is_ok());
                         let nonempty_ctx_res = super::super::validate_resume_state_readonly(
-                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default, None
                         );
                         let is_nonempty_ctx_damage = matches!(
                             nonempty_ctx_res,
@@ -5571,7 +5733,7 @@ tasks:
                         prop_assert!(fs::write(nonempty_dir.join("stray.txt"), "hi").is_ok());
                         prop_assert!(super::super::validate_fresh_state_readonly(&sd_ne).is_err());
                         let stray_res = super::super::validate_resume_state_readonly(
-                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default, None
                         );
                         let is_stray_damage = matches!(
                             stray_res,
@@ -5582,7 +5744,7 @@ tasks:
                         prop_assert!(fs::write(nonempty_dir.join("event_log.jsonl"), "").is_ok());
                         prop_assert!(super::super::validate_fresh_state_readonly(&sd_ne).is_err());
                         prop_assert!(super::super::validate_resume_state_readonly(
-                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default, None
                         ).is_err());
                     }
                     // Unreadable dir -> read_dir error in validate_fresh_dir_empty (lines 149-151)

@@ -11,7 +11,7 @@ use symbiote_runtime::{
     EventLogSnapshot, LogDigestStatus, RuntimeError, SessionPersistence, StoreError,
 };
 
-use crate::cli::{PlanCapacity, StateDirPath};
+use crate::cli::{PlanCapacity, StateDirPath, TaskTimeout};
 use crate::session::{AppError, kernel_err_to_app};
 use crate::status::{
     ContextLogTailHealth, ContextRecoveryStatus, EventLogTailHealth, StatusDiagnostic,
@@ -41,6 +41,7 @@ pub(super) fn verify_resumed_plan(
     steps: &[CompiledStepSummary],
     expected_bindings: &PersistedPlanBindings,
     requested_capacity: PlanCapacity,
+    requested_timeout: Option<TaskTimeout>,
 ) -> Result<(SessionId, SessionRunConfig), AppError> {
     let Some((session_id, started_workflow)) = view
         .event_log()
@@ -63,6 +64,7 @@ pub(super) fn verify_resumed_plan(
     let resolved_config = persisted_bindings.run_config.resolve_for_resume(
         &expected_bindings.run_config,
         requested_capacity,
+        requested_timeout,
         &persisted_bindings.bindings,
     )?;
     validate_concurrent_write_workdirs(
@@ -518,6 +520,7 @@ pub(super) fn validate_resume_event_snapshot(
             steps,
             expected_bindings,
             requested_capacity,
+            Some(expected_bindings.run_config.task_timeout),
         )
     })
 }

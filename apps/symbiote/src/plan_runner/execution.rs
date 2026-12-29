@@ -23,7 +23,9 @@ use symbiote_scheduler::{
     Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
 };
 
-use crate::cli::{CatalogMode, MaxBlockedPolls, MaxTicks, PollIntervalMs, RunPlanOptions};
+use crate::cli::{
+    CatalogMode, MaxBlockedPolls, MaxTicks, PollIntervalMs, RunPlanOptions, TaskTimeout,
+};
 use crate::provenance::{
     DurableProvenanceIndex, GitCommitOid, WorktreeCommitProvenance, WorktreeCommitSpan,
     load_worktree_commit_span, probe_git_head_oid, record_worktree_commit_provenance,
@@ -37,9 +39,9 @@ use crate::session::{
 use super::gate_worker::PlanGateWorkerPort;
 use super::ndjson::{
     WorkerTelemetryEvent, format_completed_ndjson, format_fact_progress_ndjson,
-    format_fact_progress_ndjson_with_diagnostic, format_halted_ndjson,
-    format_in_doubt_halted_ndjson, format_interrupted_ndjson, format_report_dropped_ndjson,
-    format_report_refused_ndjson, format_steering_applied_ndjson, format_worker_telemetry_ndjson,
+    format_halted_ndjson, format_in_doubt_halted_ndjson, format_interrupted_ndjson,
+    format_plan_fact_progress_ndjson, format_report_dropped_ndjson, format_report_refused_ndjson,
+    format_steering_applied_ndjson, format_task_soft_limit_ndjson, format_worker_telemetry_ndjson,
 };
 use super::routing::compiled_binding_for_job;
 use super::types::{
@@ -612,6 +614,8 @@ trait PlanCoordinatorOps: SyntheticInDoubtRecoveryOps {
     fn request_cancel(&mut self, job_id: JobId) -> Result<Accepted<Fact>, RuntimeError>;
     fn tick_with_mode(&mut self, tick_mode: TickMode) -> Result<TickOutcome, RuntimeError>;
     fn send_cancel(&mut self, job_id: JobId, signal: symbiote_runtime::CancelSignal);
+    fn task_timeout(&self) -> TaskTimeout;
+    fn next_gate_wait(&self) -> Duration;
     fn active_job_telemetry(&self) -> Vec<symbiote_adapter_cli::WorkerProgressTelemetry>;
     fn failure_diagnostic(
         &self,
@@ -660,6 +664,14 @@ where
     fn send_cancel(&mut self, job_id: JobId, signal: symbiote_runtime::CancelSignal) {
         use symbiote_runtime::WorkerPort as _;
         self.worker_mut().send_cancel(job_id, signal);
+    }
+
+    fn task_timeout(&self) -> TaskTimeout {
+        self.worker().cli_inner().config().timeout_secs.into()
+    }
+
+    fn next_gate_wait(&self) -> Duration {
+        self.worker().next_gate_wait()
     }
 
     fn active_job_telemetry(&self) -> Vec<symbiote_adapter_cli::WorkerProgressTelemetry> {
@@ -777,6 +789,40 @@ impl TelemetryEmissionTracker {
         });
     }
 
+    /// On the first crossing, warn for a plan task and return the length of
+    /// the poll that crossed the limit. The last sample can be the result.
+    fn observe_soft_limit(
+        &self,
+        snapshot: &symbiote_adapter_cli::WorkerProgressTelemetry,
+        coord: &dyn PlanCoordinatorOps,
+        compiled: &CompiledPlan,
+        progress: &mut dyn FnMut(&str),
+    ) -> Option<u64> {
+        let timeout = coord.task_timeout();
+        let soft = timeout.soft_limit_ms();
+        let job = snapshot.job_id;
+        let previous = self.last_emitted.get(&job).map_or(0, |&(elapsed, _)| elapsed);
+        if snapshot.elapsed_ms < soft || previous >= soft {
+            return None;
+        }
+        if let Some(task) = coord
+            .view()
+            .job(job)
+            .and_then(|record| {
+                compiled_binding_for_job(
+                    compiled,
+                    record.scope,
+                    record.transition,
+                    Some(record.capability),
+                )
+            })
+            .and_then(TaskBinding::task)
+        {
+            progress(&format_task_soft_limit_ndjson(job, task, timeout));
+        }
+        Some(snapshot.elapsed_ms - previous)
+    }
+
     pub(super) fn emit_active(
         &mut self,
         snapshots: &[symbiote_adapter_cli::WorkerProgressTelemetry],
@@ -819,12 +865,18 @@ impl TelemetryEmissionTracker {
 fn emit_progressed_fact_inner(
     accepted: &Accepted<Fact>,
     compiled: &CompiledPlan,
+    timeout: TaskTimeout,
     failure_diagnostic: Option<&symbiote_adapter_cli::CliFailureDiagnostic>,
     completed_telemetry: Option<symbiote_adapter_cli::WorkerProgressTelemetry>,
     telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
 ) {
-    progress(&format_fact_progress_ndjson_with_diagnostic(accepted, compiled, failure_diagnostic));
+    progress(&format_plan_fact_progress_ndjson(
+        accepted,
+        compiled,
+        failure_diagnostic,
+        Some(timeout),
+    ));
     if let Fact::JobSucceeded { job, .. }
     | Fact::JobFailed { job, .. }
     | Fact::JobCancelled { job, .. } = accepted.payload()
@@ -850,6 +902,9 @@ fn emit_progressed_fact_dyn(
         | Fact::JobCancelled { job, .. } => coord.completed_job_telemetry(*job),
         _ => None,
     };
+    if let Some(snapshot) = &completed_telemetry {
+        let _ = telemetry.observe_soft_limit(snapshot, coord, compiled, progress);
+    }
     telemetry.observe_fact(
         coord.clock_now(),
         accepted.payload(),
@@ -859,6 +914,7 @@ fn emit_progressed_fact_dyn(
     emit_progressed_fact_inner(
         accepted,
         compiled,
+        coord.task_timeout(),
         failure_diagnostic,
         completed_telemetry,
         telemetry,
@@ -1056,6 +1112,25 @@ pub(super) fn apply_tick_outcome(
     }
 }
 
+/// Wake for the first limit that applies. Once a stop is pending, poll for
+/// confirmation at the normal cadence even if the user set a long interval.
+fn next_worker_wait(
+    snapshot: &symbiote_adapter_cli::WorkerProgressTelemetry,
+    timeout: TaskTimeout,
+    liveness: Option<symbiote_adapter_cli::LivenessTimeoutSecs>,
+) -> Duration {
+    let soft = timeout.soft_limit_ms();
+    let next = if snapshot.elapsed_ms < soft { soft } else { timeout.seconds().as_millis() };
+    let remaining = next.saturating_sub(snapshot.elapsed_ms);
+    let wait = liveness
+        .map_or(remaining, |idle| remaining.min(idle.as_millis().saturating_sub(snapshot.idle_ms)));
+    Duration::from_millis(if wait == 0 {
+        u64::from(crate::cli::DEFAULT_POLL_INTERVAL_MS)
+    } else {
+        wait
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper threads coordinator, trackers, and callbacks for one tick"
@@ -1083,8 +1158,27 @@ fn step_plan_tick_dyn(
         tick_mode,
     );
     coord.tick_with_mode(tick_mode).map_err(AppError::from).and_then(|outcome| {
+        let mut task_wait = Duration::MAX;
         if matches!(outcome, TickOutcome::Blocked(_)) {
             let active = coord.active_job_telemetry();
+            task_wait = coord.next_gate_wait();
+            let timeout = coord.task_timeout();
+            let mut early_wake = false;
+            for snapshot in &active {
+                early_wake |= telemetry
+                    .observe_soft_limit(snapshot, coord, params.compiled, progress)
+                    .is_some_and(|elapsed| elapsed < params.poll_ms.as_u64());
+                task_wait = task_wait.min(next_worker_wait(
+                    snapshot,
+                    timeout,
+                    params.options.liveness_timeout_secs,
+                ));
+            }
+            // An extra wake for the soft limit must not consume a full poll
+            // from the budget, even when several workers cross together.
+            if early_wake {
+                *consecutive_blocked = consecutive_blocked.saturating_sub(1);
+            }
             telemetry.emit_active(&active, progress);
         }
         let track_res = if let TickOutcome::Progressed(ref accepted) = outcome {
@@ -1113,7 +1207,7 @@ fn step_plan_tick_dyn(
                         progress_out,
                     );
                 },
-                wait,
+                &mut |kind, duration| wait(kind, duration.min(task_wait)),
                 progress,
             )
             .and_then(|step| match step {

@@ -23,7 +23,7 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::cli::{
     CatalogMode, CliEnvPassthrough, CliProviderChoice, MAX_PLAN_CAPACITY, PlanCapacity,
-    PlanFilterMode, RunPlanOptions,
+    PlanFilterMode, RunPlanOptions, TaskTimeout,
 };
 use crate::session::AppError;
 use crate::status::{OpenReadOnlyRegularError, open_readonly_regular_file};
@@ -124,6 +124,8 @@ pub(crate) struct SessionRunConfig {
     pub(crate) model: Option<ModelName>,
     pub(crate) base_dir: WorkingDir,
     pub(crate) capacity: Capacity,
+    #[serde(rename = "task_timeout_secs")]
+    pub(crate) task_timeout: TaskTimeout,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pass_env: Vec<OperationalEnvVarName>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -149,6 +151,7 @@ impl SessionRunConfig {
             model: options.model.clone(),
             base_dir,
             capacity,
+            task_timeout: options.task_timeout.unwrap_or_default(),
             pass_env: options.env_passthrough.operational_vars().to_vec(),
             pass_secret_env: options.env_passthrough.secret_vars().to_vec(),
             gate_loop,
@@ -175,6 +178,7 @@ impl SessionRunConfig {
             model,
             base_dir: _,
             capacity,
+            task_timeout,
             pass_env,
             pass_secret_env,
             gate_loop,
@@ -186,6 +190,15 @@ impl SessionRunConfig {
                     "resumed capacity {} does not match persisted capacity {} in plan_bindings.json",
                     expected.capacity.into_inner(),
                     capacity.into_inner(),
+                ),
+            });
+        }
+        if *task_timeout != expected.task_timeout {
+            return Err(AppError::InvalidConfig {
+                field: "task_timeout",
+                detail: format!(
+                    "resumed --task-timeout {} does not match saved --task-timeout {task_timeout} in plan_bindings.json",
+                    expected.task_timeout,
                 ),
             });
         }
@@ -267,6 +280,7 @@ pub(crate) struct LegacySessionRunConfig {
     pub(crate) model: Option<ModelName>,
     pub(crate) base_dir: Option<WorkingDir>,
     pub(crate) capacity: Capacity,
+    pub(crate) task_timeout: TaskTimeout,
     pub(crate) pass_env: Vec<OperationalEnvVarName>,
     pub(crate) pass_secret_env: Vec<SecretEnvVarName>,
 }
@@ -280,6 +294,7 @@ impl LegacySessionRunConfig {
             model: None,
             base_dir: None,
             capacity: default_legacy_plan_capacity(),
+            task_timeout: TaskTimeout::DEFAULT,
             pass_env: Vec::new(),
             pass_secret_env: Vec::new(),
         }
@@ -323,6 +338,7 @@ impl LegacySessionRunConfig {
             model: effective_model,
             base_dir: effective_base_dir,
             capacity: self.capacity,
+            task_timeout: self.task_timeout,
             pass_env: self.pass_env.clone(),
             pass_secret_env: self.pass_secret_env.clone(),
             gate_loop: None,
@@ -355,6 +371,7 @@ impl PersistedRunConfig {
         &self,
         expected: &SessionRunConfig,
         requested_capacity: PlanCapacity,
+        requested_timeout: Option<TaskTimeout>,
         persisted_bindings: &[PersistedPlanBinding],
     ) -> Result<SessionRunConfig, AppError> {
         let persisted_effective = match self {
@@ -365,7 +382,11 @@ impl PersistedRunConfig {
             match requested_capacity.resolve_resumed(persisted_effective.capacity) {
                 Ok(cap) | Err(cap) => cap,
             };
-        let candidate = SessionRunConfig { capacity: candidate_capacity, ..expected.clone() };
+        let candidate = SessionRunConfig {
+            capacity: candidate_capacity,
+            task_timeout: requested_timeout.unwrap_or(persisted_effective.task_timeout),
+            ..expected.clone()
+        };
         persisted_effective.verify_structural_match(&candidate)?;
         Ok(persisted_effective)
     }
@@ -389,6 +410,8 @@ struct RawPersistedPlanBindings {
     base_dir: Option<WorkingDir>,
     #[serde(default, deserialize_with = "deserialize_present_capacity")]
     capacity: Option<Capacity>,
+    #[serde(default)]
+    task_timeout_secs: TaskTimeout,
     #[serde(default)]
     pass_env: Vec<OperationalEnvVarName>,
     #[serde(default)]
@@ -1478,6 +1501,7 @@ pub(super) fn decode_plan_bindings_bytes(
             model: raw.model,
             base_dir,
             capacity,
+            task_timeout: raw.task_timeout_secs,
             pass_env,
             pass_secret_env,
             gate_loop: raw.gate_loop,
@@ -1489,6 +1513,7 @@ pub(super) fn decode_plan_bindings_bytes(
             model: raw.model,
             base_dir,
             capacity,
+            task_timeout: raw.task_timeout_secs,
             pass_env,
             pass_secret_env,
         }),

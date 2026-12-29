@@ -19,6 +19,7 @@ use crate::plan_runner::{
     GateCliConfig, GateCommandLine, GateSpecPath, GateSpecSource, MAX_GATE_COMMANDS,
 };
 
+use super::TaskTimeout;
 use super::types::{
     CatalogMode, CliEnvPassthrough, CliParseError, CliProviderChoice, DEFAULT_MAX_BLOCKED_POLLS,
     DEFAULT_MAX_TICKS, DEFAULT_PLAN_MAX_TICKS, DEFAULT_POLL_INTERVAL_MS, ExecutionMode, GoalText,
@@ -125,6 +126,8 @@ pub struct RunPlanOptions {
     pub poll_ms: PollIntervalMs,
     /// Maximum consecutive `TickKind::Blocked` polls before timing out.
     pub max_blocked_polls: MaxBlockedPolls,
+    /// Explicit hard limit per task try. Omission inherits the saved limit on resume.
+    pub task_timeout: Option<TaskTimeout>,
     /// Optional worker liveness timeout in seconds (`1..=3600`).
     pub liveness_timeout_secs: Option<LivenessTimeoutSecs>,
     /// Shared Rust build cache configuration injected into isolated worker environments.
@@ -286,6 +289,11 @@ pub(super) struct ClapRunPlanArgs {
     /// Maximum consecutive waiting polls without progress before timing out (1..=172800).
     #[arg(long = "max-blocked-polls", value_parser = parse_max_blocked_polls_clap)]
     pub(super) max_blocked_polls: Option<MaxBlockedPolls>,
+    /// Hard limit for each try and each --gate-cmd (ISO 8601, PT1S to PT1H, default PT1H).
+    /// Warn once per worker try at half the limit. Gates have no soft warning.
+    /// Omit on resume to use the saved limit.
+    #[arg(long, value_name = "DURATION")]
+    pub(super) task_timeout: Option<TaskTimeout>,
     /// Worker liveness timeout in seconds before terminating silent workers (1..=3600).
     #[arg(long = "liveness-timeout-secs", value_parser = parse_liveness_timeout_secs_clap)]
     pub(super) liveness_timeout_secs: Option<LivenessTimeoutSecs>,
@@ -581,6 +589,7 @@ pub(super) fn build_run_plan_options(
         max_blocked_polls: args
             .max_blocked_polls
             .unwrap_or(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>()),
+        task_timeout: args.task_timeout,
         liveness_timeout_secs: args.liveness_timeout_secs,
         build_cache: args.build_cache.unwrap_or(SharedBuildCacheMode::Disabled),
         gate_config,

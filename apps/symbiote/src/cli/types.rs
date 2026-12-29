@@ -61,9 +61,9 @@ verin::verus! {
     /// Default poll interval in milliseconds between `TickKind::Blocked` ticks (`50`).
     pub const DEFAULT_POLL_INTERVAL_MS: u16 = 50;
 
-    /// Default consecutive `TickKind::Blocked` poll budget for `run-plan`
-    /// (`72_000`: 60 minutes at [`DEFAULT_POLL_INTERVAL_MS`] = `50` ms).
-    pub const DEFAULT_MAX_BLOCKED_POLLS: u32 = 72_000;
+    /// Default consecutive `TickKind::Blocked` poll budget for `run-plan`.
+    /// The first poll is immediate. Allow 72,000 waits of 50 ms to reach PT1H.
+    pub const DEFAULT_MAX_BLOCKED_POLLS: u32 = 72_001;
 
     /// Maximum permitted consecutive `TickKind::Blocked` poll budget (`172_800`).
     pub const MAX_BLOCKED_POLLS: u32 = 172_800;
@@ -713,7 +713,7 @@ pub const fn usage_text() -> &'static str {
             "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
             "  schema\n",
             "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
-            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
+            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--task-timeout <ISO-8601-duration, PT1S..PT1H, default PT1H>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
             "  status    <state-dir> [--json]\n",
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
             "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=4>] [--continuous] [--cov-probe-every <1..=10000>] [--mutants-probe-every <1..=10000>] [--max-window-budget-ms <1..=86400000>] [--once | --max-cycles <1..=100000>] [--json]\n",
@@ -728,7 +728,7 @@ pub const fn usage_text() -> &'static str {
             "Commands:\n",
             "  schema\n",
             "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
-            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
+            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--task-timeout <ISO-8601-duration, PT1S..PT1H, default PT1H>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
             "  status    <state-dir> [--json]\n",
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]\n",
             "  watch     [--ref <REF>] [--repo <DIR>] [--scratch-dir <DIR>] [--signal-log <FILE>] [--poll-ms <1..=60000>] [--pass-budget-secs <1..=3600>] [--dst-seeds <1..=100000>] [--max-passes <1..=4>] [--continuous] [--cov-probe-every <1..=10000>] [--mutants-probe-every <1..=10000>] [--max-window-budget-ms <1..=86400000>] [--once | --max-cycles <1..=100000>] [--json]\n",

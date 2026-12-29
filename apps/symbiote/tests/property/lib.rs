@@ -346,6 +346,7 @@ mod execute_plan_with_spawner {
                     max_ticks: MaxTicks::const_new::<16>(),
                     poll_ms: PollIntervalMs::const_new::<1>(),
                     max_blocked_polls: MaxBlockedPolls::const_new::<16>(),
+                    task_timeout: None,
                     liveness_timeout_secs: None,
                     build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                     gate_config: None,

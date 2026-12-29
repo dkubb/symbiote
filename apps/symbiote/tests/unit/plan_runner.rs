@@ -167,6 +167,7 @@ fn base_options(plan_path: PlanPath) -> RunPlanOptions {
         max_ticks: MaxTicks::const_new::<256>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+        task_timeout: None,
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         gate_config: None,
@@ -1355,6 +1356,129 @@ mod execute_plan_with_spawner_and_clock {
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn preserves_an_earlier_liveness_timeout_without_a_task_warning() {
+        use symbiote_runtime::{ClockPort as _, ManualClock};
+
+        let tmp = TempPlanDir::new("idle-worker").expect("create directory");
+        let plan = tmp
+            .write_plan("plan.yaml", "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")
+            .expect("write plan");
+        let mut opts = base_options(plan);
+        opts.task_timeout = Some("PT3S".parse().expect("three seconds"));
+        opts.liveness_timeout_secs =
+            Some(symbiote_adapter_cli::LivenessTimeoutSecs::const_new::<1>());
+        opts.poll_ms = PollIntervalMs::const_new::<60_000>();
+        let clock = ManualClock::new();
+        let mut messages = Vec::new();
+        let result = execute_plan_with_spawner_and_clock(
+            &opts,
+            HangingSpawner,
+            &clock,
+            |duration| {
+                let _ = clock.advance(duration);
+            },
+            |line| {
+                let event: Value = serde_json::from_str(line).expect("progress JSON");
+                if matches!(event["event"].as_str(), Some("task_soft_limit" | "job_failed")) {
+                    messages.push(event);
+                }
+            },
+        );
+        assert!(matches!(result, Err(AppError::SessionHalted(HaltKind::Idle))));
+        assert_eq!(clock.now().as_millis(), 1_000);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["failure_class"], "liveness_timed_out");
+        assert_eq!(messages[0]["diagnostic"], "local CLI subprocess produced no activity for 1s");
+    }
+
+    #[test]
+    fn warns_once_at_half_a_second_even_when_polls_are_longer_than_the_task_timeout() {
+        use symbiote_runtime::{ClockPort as _, ManualClock};
+
+        let tmp = TempPlanDir::new("short-limit").expect("create directory");
+        let plan = tmp
+            .write_plan("plan.yaml", "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")
+            .expect("write plan");
+        let mut opts = base_options(plan);
+        opts.task_timeout = Some("PT1S".parse().expect("one second"));
+        // One immediate poll and one full wait suffice without the extra wake at 500 ms.
+        opts.max_blocked_polls = MaxBlockedPolls::const_new::<2>();
+        opts.poll_ms = PollIntervalMs::const_new::<5_000>();
+        let clock = ManualClock::new();
+        let mut warnings = Vec::new();
+        let mut failures = Vec::new();
+        let result = execute_plan_with_spawner_and_clock(
+            &opts,
+            HangingSpawner,
+            &clock,
+            |duration| {
+                let _ = clock.advance(duration);
+            },
+            |line| {
+                let event: Value = serde_json::from_str(line).expect("progress JSON");
+                match event["event"].as_str() {
+                    Some("task_soft_limit") => warnings.push((clock.now().as_millis(), event)),
+                    Some("job_failed") => failures.push((clock.now().as_millis(), event)),
+                    _ => {}
+                }
+            },
+        );
+        assert!(matches!(result, Err(AppError::SessionHalted(HaltKind::Idle))));
+        assert_eq!(
+            warnings,
+            [(
+                500,
+                json!({
+                    "format_version": 1, "event": "task_soft_limit", "job_id": 1, "task_id": "T-A",
+                    "try_number": 1, "soft_limit": "PT0.5S", "hard_limit": "PT1S",
+                })
+            )]
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, 1_000);
+        assert_eq!(failures[0].1["failure_class"], "timed_out");
+        assert_eq!(
+            failures[0].1["diagnostic"],
+            "worker stopped at the hard limit (--task-timeout PT1S)"
+        );
+    }
+
+    #[test]
+    fn a_soft_limit_at_the_end_of_a_full_wait_spends_that_poll() {
+        use symbiote_runtime::{ClockPort as _, ManualClock};
+
+        let tmp = TempPlanDir::new("full-wait").expect("create directory");
+        let plan = tmp
+            .write_plan("plan.yaml", "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")
+            .expect("write plan");
+        let mut opts = base_options(plan);
+        opts.task_timeout = Some("PT1S".parse().expect("one second"));
+        // The immediate poll and the full wait of 500 ms spend the budget.
+        opts.max_blocked_polls = MaxBlockedPolls::const_new::<2>();
+        opts.poll_ms = PollIntervalMs::const_new::<500>();
+        let clock = ManualClock::new();
+        let mut events = Vec::new();
+        let result = execute_plan_with_spawner_and_clock(
+            &opts,
+            HangingSpawner,
+            &clock,
+            |duration| {
+                let _ = clock.advance(duration);
+            },
+            |line| {
+                let event: Value = serde_json::from_str(line).expect("progress JSON");
+                if matches!(event["event"].as_str(), Some("task_soft_limit" | "job_failed")) {
+                    events.push((clock.now().as_millis(), event["event"].clone()));
+                }
+            },
+        );
+        assert!(
+            matches!(result, Err(AppError::BlockedPollBudgetExceeded { limit, .. }) if limit == opts.max_blocked_polls)
+        );
+        assert_eq!(events, [(500, json!("task_soft_limit"))]);
     }
 
     #[cfg(feature = "sim")]
@@ -2939,6 +3063,61 @@ tasks:
                 String::new(),
             )))
         }
+    }
+
+    #[test]
+    fn resume_uses_saved_task_timeout_for_the_worker_and_every_gate() {
+        let tmp = TempPlanDir::new("saved-timeout").expect("create directory");
+        let plan = tmp
+            .write_plan("plan.yaml", "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")
+            .expect("write plan");
+        let state = tmp.state_dir("state").expect("state directory");
+        let command = crate::parse_cli_args([
+            "run-plan",
+            plan.as_str(),
+            "--state-dir",
+            state.as_str(),
+            "--max-ticks",
+            "1",
+            "--task-timeout",
+            "PT20M30S",
+            "--gate-cmd",
+            "true",
+            "--gate-cmd",
+            "true",
+        ])
+        .expect("parse plan");
+        let runner = TimeoutRecordingRunner::default();
+        let stopped = crate::execute_command_with(&command, runner.clone(), |_| None);
+        assert!(matches!(stopped, Err(AppError::TickBudgetExceeded { .. })));
+        assert!(runner.timed.lock().expect("recorded calls").is_empty());
+        let path = tmp.path.join("state/plan_bindings.json");
+        let saved = fs::read(&path).expect("read bindings");
+        let bindings: Value = serde_json::from_slice(&saved).expect("bindings JSON");
+        assert_eq!(bindings["task_timeout_secs"], 1_230);
+        assert!(bindings.get("task_soft_limit").is_none());
+
+        let mut resume = command;
+        if let crate::CliCommand::RunPlan(opts) = &mut resume {
+            opts.resume = ResumeMode::Resume;
+            opts.max_ticks = MaxTicks::const_new::<64>();
+            opts.task_timeout = Some("PT1H".parse().expect("one hour"));
+        }
+        let refused = crate::execute_command_with(&resume, runner.clone(), |_| None);
+        assert!(matches!(refused, Err(AppError::InvalidConfig { field: "task_timeout", detail })
+            if detail.contains("PT20M30S") && detail.contains("PT1H")));
+        assert!(runner.timed.lock().expect("recorded calls").is_empty());
+        assert_eq!(fs::read(&path).expect("read bindings"), saved);
+
+        if let crate::CliCommand::RunPlan(opts) = &mut resume {
+            opts.task_timeout = None;
+        }
+        let result = crate::execute_command_with(&resume, runner.clone(), |_| None);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            *runner.timed.lock().expect("recorded calls"),
+            [symbiote_adapter_cli::CliTimeoutSecs::const_new::<1_230>(); 3]
+        );
     }
 
     #[test]
@@ -7079,6 +7258,7 @@ tasks:
                     steps.as_slice(),
                     &expected,
                     PlanCapacity::Default,
+                    None,
                 )
             };
 
@@ -7155,6 +7335,7 @@ tasks:
                 base_dir: symbiote_adapter_cli::WorkingDir::try_new("/tmp/base-a".to_owned())
                     .ok()?,
                 capacity: Capacity::const_new::<2>(),
+                task_timeout: symbiote::TaskTimeout::DEFAULT,
                 pass_env: Vec::new(),
                 pass_secret_env: Vec::new(),
                 gate_loop: None,
@@ -7237,6 +7418,7 @@ tasks:
                 base_dir: symbiote_adapter_cli::WorkingDir::try_new("/tmp/base-a".to_owned())
                     .ok()?,
                 capacity: Capacity::const_new::<2>(),
+                task_timeout: symbiote::TaskTimeout::DEFAULT,
                 pass_env: Vec::new(),
                 pass_secret_env: Vec::new(),
                 gate_loop: None,
@@ -7249,6 +7431,7 @@ tasks:
                     model: None,
                     base_dir: None,
                     capacity: base_cfg.capacity,
+                    task_timeout: symbiote::TaskTimeout::DEFAULT,
                     pass_env: Vec::new(),
                     pass_secret_env: Vec::new(),
                 },
@@ -7266,7 +7449,12 @@ tasks:
                 max_tries: None,
             };
             assert!(matches!(
-                legacy_omitted.resolve_for_resume(&base_cfg, PlanCapacity::Default, &[rel_syn]),
+                legacy_omitted.resolve_for_resume(
+                    &base_cfg,
+                    PlanCapacity::Default,
+                    None,
+                    &[rel_syn]
+                ),
                 Err(AppError::InvalidConfig { field: "plan_path", .. })
             ));
             let legacy_no_provider_with_base = super::super::PersistedRunConfig::Legacy(
@@ -7277,6 +7465,7 @@ tasks:
                     model: None,
                     base_dir: Some(base_cfg.base_dir.clone()),
                     capacity: base_cfg.capacity,
+                    task_timeout: symbiote::TaskTimeout::DEFAULT,
                     pass_env: Vec::new(),
                     pass_secret_env: Vec::new(),
                 },
@@ -7285,6 +7474,7 @@ tasks:
                 legacy_no_provider_with_base.resolve_for_resume(
                     &base_cfg,
                     PlanCapacity::Default,
+                    None,
                     &[]
                 ),
                 Ok(base_cfg)
@@ -9994,6 +10184,7 @@ mod streaming_telemetry_and_interrupt {
                 &steps,
                 &bindings,
                 opts.capacity,
+                None,
             );
             assert!(matches!(
                 missing_log,
@@ -10010,6 +10201,7 @@ mod streaming_telemetry_and_interrupt {
                 &steps,
                 &bindings,
                 opts.capacity,
+                None,
             );
             assert!(matches!(
                 empty_ctx_log,
@@ -10026,6 +10218,7 @@ mod streaming_telemetry_and_interrupt {
                 &steps,
                 &bindings,
                 opts.capacity,
+                None,
             );
             assert!(matches!(
                 zero_log,
@@ -10071,6 +10264,7 @@ mod streaming_telemetry_and_interrupt {
                     &steps,
                     &bindings,
                     opts.capacity,
+                    None,
                 )
             };
 
@@ -10469,6 +10663,162 @@ pub(super) mod execute_plan_with_ports {
         ])
     }
 
+    /// Use the production runner with a virtual clock and scripted children. The first
+    /// worker succeeds, the gate times out, and the second worker reaches its limit.
+    #[cfg(feature = "sim")]
+    pub(crate) fn check_runner_limits(dir: &Path, seconds: u16, late_poll: bool) -> io::Result<()> {
+        use std::sync::Arc;
+        use symbiote::{HaltKind, execute_plan_with_spawner_and_clock, plan_process_runner};
+        use symbiote_adapter_cli::StdProcessRunner;
+        use symbiote_runtime::{ClockPort as _, SystemClock};
+        use symbiote_sim::{SimChildScript, SimProcessControlPort};
+
+        let mut opts = gated_task(dir, 2)?;
+        let limit = format!("PT{seconds}S").parse::<symbiote::TaskTimeout>().expect("timeout");
+        opts.task_timeout = Some(limit);
+        opts.poll_ms = symbiote::PollIntervalMs::const_new::<60_000>();
+        let clock = Arc::new(ManualClock::new());
+        let mut children = SimProcessControlPort::new();
+        children.push_child(SimChildScript::completed(ProcessExit::SUCCESS, DONE, ""));
+        children.push_child(SimChildScript::running());
+        let mut worker = SimChildScript::running();
+        if !late_poll {
+            worker.finalize_outcomes.push_back(Err("stop confirmation pending".to_owned()));
+        }
+        children.push_child(worker);
+        let ceiling = plan_process_runner(opts.execution_mode, SystemClock::new()).timeout();
+        assert_eq!(ceiling.as_u16(), 3_600);
+        let runner = StdProcessRunner::with_clock_control_and_timeout(
+            Arc::clone(&clock),
+            children.clone(),
+            ceiling,
+        );
+        let mut events = Vec::new();
+        let hard_ms = u64::from(seconds) * 1_000;
+
+        let result = execute_plan_with_spawner_and_clock(
+            &opts,
+            runner,
+            Arc::clone(&clock),
+            |wait| {
+                if late_poll && children.spawn_count() == 3 {
+                    let _ = clock.advance_millis(hard_ms);
+                } else {
+                    let _ = clock.advance(wait);
+                }
+            },
+            |line| {
+                let event: serde_json::Value = serde_json::from_str(line).expect("progress");
+                if matches!(event["event"].as_str(), Some("task_soft_limit" | "job_failed")) {
+                    events.push((clock.now().as_millis(), event));
+                }
+            },
+        );
+
+        assert_eq!(result, Err(AppError::SessionHalted(HaltKind::Idle)));
+        let confirmed_at = 2 * hard_ms + if late_poll { 0 } else { 50 };
+        assert_eq!(clock.now().as_millis(), confirmed_at);
+        let specs = children.recorded_specs();
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[1].program.as_str(), "true");
+        let prompt = format!("{}\n{}", specs[2].args.as_slice().join(" "), specs[2].stdin.as_str());
+        assert!(
+            prompt
+                .contains(&format!("gate_failed task=T-A try=1/2 exit=timed_out timeout={limit}"))
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, hard_ms + if late_poll { hard_ms } else { hard_ms / 2 });
+        assert_eq!(events[0].1["event"], "task_soft_limit");
+        assert_eq!(events[0].1["try_number"], 2);
+        assert_eq!(events[0].1["hard_limit"], limit.to_string());
+        assert_eq!(events[1].0, confirmed_at);
+        assert_eq!(events[1].1["failure_class"], "timed_out");
+        assert_eq!(
+            events[1].1["diagnostic"],
+            format!("worker stopped at the hard limit (--task-timeout {limit})")
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn wakes_the_runner_at_the_gate_deadline_before_the_next_poll() -> io::Result<()> {
+        let dir = TempPlanDir::new("gate-deadline")?;
+        check_runner_limits(&dir.path, 1, false)
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn warns_before_the_result_when_one_poll_crosses_both_limits() -> io::Result<()> {
+        let dir = TempPlanDir::new("late-poll")?;
+        check_runner_limits(&dir.path, 600, true)
+    }
+
+    #[cfg(feature = "sim")]
+    pub(crate) fn check_silent_expansion(idle_secs: u16) -> io::Result<()> {
+        use std::sync::Arc;
+        use symbiote::{HaltKind, execute_plan_with_spawner_and_clock};
+        use symbiote_adapter_cli::StdProcessRunner;
+        use symbiote_runtime::ClockPort as _;
+        use symbiote_sim::{SimChildScript, SimProcessControlPort};
+
+        let opts = options(&[
+            "run-plan",
+            PARALLEL,
+            "--catalog",
+            "starter",
+            "--poll-ms",
+            "60000",
+            "--task-timeout",
+            &format!("PT{}S", idle_secs + 1),
+            "--liveness-timeout-secs",
+            &idle_secs.to_string(),
+        ])?;
+        let clock = Arc::new(ManualClock::new());
+        let mut children = SimProcessControlPort::new();
+        children.push_child(SimChildScript::completed(ProcessExit::SUCCESS, REMEDIATE, ""));
+        children.push_child(SimChildScript::completed(ProcessExit::SUCCESS, DONE, ""));
+        children.push_child(SimChildScript::running());
+        let runner = StdProcessRunner::with_clock_control_and_timeout(
+            Arc::clone(&clock),
+            children.clone(),
+            CliTimeoutSecs::MAX,
+        );
+        let mut messages = Vec::new();
+
+        let result = execute_plan_with_spawner_and_clock(
+            &opts,
+            runner,
+            Arc::clone(&clock),
+            |wait| {
+                let _ = clock.advance(wait);
+            },
+            |line| {
+                let event: serde_json::Value = serde_json::from_str(line).expect("progress");
+                if matches!(event["event"].as_str(), Some("task_soft_limit" | "job_failed")) {
+                    messages.push(event);
+                }
+            },
+        );
+
+        assert_eq!(result, Err(AppError::SessionHalted(HaltKind::Idle)));
+        assert_eq!(children.spawn_count(), 3);
+        assert_eq!(clock.now().as_millis(), u64::from(idle_secs) * 1_000);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["failure_class"], "liveness_timed_out");
+        assert_eq!(
+            messages[0]["diagnostic"],
+            format!("local CLI subprocess produced no activity for {idle_secs}s")
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn stops_a_silent_expansion_at_its_idle_limit_without_a_task_warning() -> io::Result<()> {
+        check_silent_expansion(2)
+    }
+
     /// Record the timeout and budget for each scripted process without launching a provider.
     struct RecordingSpawner<'a> {
         replies: std::slice::Iter<'a, &'static str>,
@@ -10577,8 +10927,8 @@ pub(super) mod execute_plan_with_ports {
     }
 
     #[test]
-    fn keeps_gate_limits_separate_and_skips_completed_work_on_resume() -> Result<(), Box<dyn Error>>
-    {
+    fn gives_each_task_and_gate_one_hour_and_skips_completed_work_on_resume()
+    -> Result<(), Box<dyn Error>> {
         let dir = TempPlanDir::new("gated-task")?;
         let mut opts = gated_task(&dir.path, 2)?;
         let mut budgets = Vec::new();
@@ -10586,7 +10936,7 @@ pub(super) mod execute_plan_with_ports {
         assert!(
             matches!(output, PlanExecutionOutput::Executed(s) if s.state_dir == opts.state_dir)
         );
-        assert_eq!(budgets, [(3600, 3_600_000), (300, 300_000)]);
+        assert_eq!(budgets, [(3600, 3_600_000); 2]);
 
         opts.resume = ResumeMode::Resume;
         budgets.clear();

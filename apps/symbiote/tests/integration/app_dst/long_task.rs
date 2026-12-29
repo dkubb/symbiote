@@ -110,3 +110,107 @@ fn the_tokens_of_a_worker_are_reported() {
     };
     assert!(!lines.is_empty(), "no line has the tokens of the worker");
 }
+
+#[test]
+fn a_task_that_passes_thirty_minutes_warns_once_and_can_finish() -> Result<(), String> {
+    let (ended, warnings) = run_task_of(31, "60000", "task_soft_limit")?;
+    assert!(ended);
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&warnings[0]).expect("progress JSON"),
+        json!({
+            "format_version": 1,
+            "event": "task_soft_limit",
+            "job_id": 1,
+            "task_id": "T-A",
+            "try_number": 1,
+            "soft_limit": "PT30M",
+            "hard_limit": "PT1H",
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn the_default_poll_budget_allows_the_worker_to_reach_the_hard_limit() -> Result<(), String> {
+    let (ended, failures) = run_task_of(61, "50", "job_failed")?;
+    assert!(!ended);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("\"reason\":\"timed_out\""));
+    assert!(failures[0].contains("--task-timeout PT1H"));
+    Ok(())
+}
+
+/// The first gate times out. The next try passes.
+struct RetryOnce<'a> {
+    worker: Slow,
+    limits: &'a mut Vec<(String, u16)>,
+}
+
+impl ProcessSpawner for RetryOnce<'_> {
+    type Handle = Working;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Working, ProcessError> {
+        self.worker.spawn(spec)
+    }
+
+    fn spawn_with_timeout(
+        &mut self,
+        spec: &CommandSpec,
+        timeout: symbiote_adapter_cli::CliTimeoutSecs,
+    ) -> Result<Working, ProcessError> {
+        self.limits.push((spec.program.as_str().to_owned(), timeout.as_u16()));
+        if self.limits.len() == 2 {
+            return Err(ProcessError::TimedOut { timeout });
+        }
+        self.spawn(spec)
+    }
+}
+
+#[test]
+fn each_try_warns_once_and_continues_to_its_gate() -> Result<(), String> {
+    let scratch = ScratchDir::new("long-retry")?;
+    let plan = scratch.path().join("plan.yaml");
+    fs::write(&plan, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")
+        .map_err(|error| format!("write plan: {error}"))?;
+    let opts = parse_run_plan_opts(&[
+        "run-plan",
+        plan.to_str().ok_or("plan path")?,
+        "--poll-ms",
+        "10000",
+        "--task-timeout",
+        "PT10M",
+        "--gate-cmd",
+        "true",
+    ])?;
+    let ports = AppDstPorts::new(scratch.path(), 1_700_000_000_000);
+    let mut limits = Vec::new();
+    let mut warnings = Vec::new();
+    let result = execute_plan_with_ports(
+        &opts,
+        RetryOnce {
+            worker: Slow { minutes: 7, clock: Arc::clone(&ports.clock) },
+            limits: &mut limits,
+        },
+        ports.clock.as_ref(),
+        &ports.temp_id,
+        &ports.drain_wait,
+        &ports.interrupt,
+        |line| {
+            if line.contains("\"task_soft_limit\"") {
+                warnings
+                    .push(serde_json::from_str::<serde_json::Value>(line).expect("progress JSON"));
+            }
+        },
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(limits, ["agy", "true", "agy", "true"].map(|name| (name.to_owned(), 600)));
+    assert_eq!(warnings.len(), 2);
+    for (warning, attempt) in warnings.iter().zip(1..=2) {
+        assert_eq!(warning["task_id"], "T-A");
+        assert_eq!(warning["try_number"], attempt);
+        assert_eq!(warning["soft_limit"], "PT5M");
+        assert_eq!(warning["hard_limit"], "PT10M");
+    }
+    Ok(())
+}

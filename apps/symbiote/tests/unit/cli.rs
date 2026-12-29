@@ -323,11 +323,11 @@ mod run_plan_types {
             Some(true)
         );
 
-        assert_eq!(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>().as_u32(), 72_000);
-        assert_eq!(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>().as_usize(), 72_000);
+        assert_eq!(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>().as_u32(), 72_001);
+        assert_eq!(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>().as_usize(), 72_001);
         assert_eq!(
             u64::from(DEFAULT_MAX_BLOCKED_POLLS) * u64::from(DEFAULT_POLL_INTERVAL_MS),
-            3_600_000
+            3_600_050
         );
         assert!(MaxBlockedPolls::from_str("0").is_err());
         assert_eq!(
@@ -708,6 +708,7 @@ mod parse_cli_args {
             max_ticks: MaxTicks::const_new::<DEFAULT_PLAN_MAX_TICKS>(),
             poll_ms: PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>(),
+            task_timeout: None,
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             gate_config: None,
@@ -768,6 +769,7 @@ mod parse_cli_args {
                         max_ticks: MaxTicks::const_new::<512>(),
                         poll_ms: PollIntervalMs::const_new::<10>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<500>(),
+                        task_timeout: None,
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         gate_config: None,
@@ -801,6 +803,7 @@ mod parse_cli_args {
                         poll_ms: PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>(
                         ),
+                        task_timeout: None,
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         gate_config: None,
@@ -1717,6 +1720,55 @@ mod parse_cli_args {
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn accepts_a_duration_only_for_run_plan() -> Result<(), &'static str> {
+        let args = ["run-plan", "plan.yaml", "--task-timeout", "PT45M"];
+        let Ok(CliCommand::RunPlan(opts)) = parse_cli_args(args) else {
+            return Err("valid --task-timeout was rejected");
+        };
+        assert_eq!(opts.task_timeout.map(|t| t.seconds().as_u16()), Some(2_700));
+        assert!(usage_text().contains("--task-timeout"));
+        assert!(usage_text().contains("PT1H"));
+        assert!(parse_cli_args(["run", "--goal", "test", "--task-timeout", "PT1H"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn names_the_option_on_invalid_missing_or_duplicate_input() {
+        for invalid in ["PT90M", "PT1H30M", "P1D", "PT0S", "500"] {
+            let error = parse_cli_args(["run-plan", "plan.yaml", "--task-timeout", invalid])
+                .expect_err("invalid duration");
+            assert!(matches!(
+                error,
+                CliParseError::InvalidFlagValue { flag: "--task-timeout", .. }
+            ));
+            assert!(error.to_string().contains("PT20M30S"));
+        }
+        assert_eq!(
+            parse_cli_args(["run-plan", "plan.yaml", "--task-timeout"]),
+            Err(CliParseError::MissingFlagValue("--task-timeout")),
+        );
+        assert_eq!(
+            parse_cli_args(["run-plan", "plan.yaml", "--task-timeout", "--json"]),
+            Err(CliParseError::MissingFlagValue("--task-timeout")),
+        );
+        assert_eq!(
+            parse_cli_args(["run-plan", "plan.yaml", "--task-timeout", "-PT1M"]),
+            Err(CliParseError::MissingFlagValue("--task-timeout")),
+        );
+        assert_eq!(
+            parse_cli_args([
+                "run-plan",
+                "plan.yaml",
+                "--task-timeout",
+                "PT1H",
+                "--task-timeout",
+                "PT2M"
+            ]),
+            Err(CliParseError::DuplicateFlag("--task-timeout")),
+        );
     }
 }
 
