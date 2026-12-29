@@ -941,6 +941,13 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-APP
+- id: T-ADD-PRE-PUSH-COMMIT-SUBJECT-HOOK
+  title: Add fast local pre-push hook rejecting WIP, fixup!, and bad commit messages
+  description: 'Maturity: publishable. Dan approved on 2026-12-29 adding a millisecond local pre-push hook alongside the CI preflight gate so unnormalized checkpoints never leave the machine or waste a CI build. Build: (1) Add a POSIX/bash .githooks/pre-push hook (zero Python, zero cargo builds — completes in milliseconds, honoring Tiered Verification Cadence) that inspects non-merge commits in every non-delete ref range being pushed and rejects [WIP] (case-insensitive), fixup!, squash!, amend!, non-atomic commit verbs, or missing Task: trailers before bytes hit GitHub. (2) Add a documented setup helper or cargo xtask / README / symbiote-sdlc note configuring repo-local core.hooksPath=.githooks (which applies across all linked worktrees even when GIT_CONFIG_GLOBAL=/dev/null). (3) Add unit/integration tests against disposable local git repositories verifying rejection of [WIP]/fixup!/squash!/amend!/bad-verb/missing-Task pushes, acceptance of clean atomic commits and ref deletions, and parity with xtask/src/commit_msg.rs. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-EFF-CI-XTASK-FAST-GATES
 - id: T-CI-STRUCTURED-TEST-AND-STEP-TIMING-ARTIFACTS
   title: Export Zstd-compressed nextest timing and xtask step telemetry from CI
   description: 'Maturity: publishable. Dan requested on 2026-12-28 that CI emit structured per-test and per-step timing telemetry as compressed build artifacts so Symbiote can download, archive, and analyze CI hotspots over time. Build: (1) Configure [profile.ci.junit] in .config/nextest.toml to export per-test durations, slow/leak status, and failure output, plus tighter per-suite slow overrides distinguishing unit/property tests from simulation suites. (2) Teach cargo xtask ci, coverage, and deny to write a versioned ci-step-timings.json (format_version: 1, commit_sha, tree_hash, workflow/job metadata, per-step and per-crate durations, exit status) with golden fixtures. (3) Package JUnit XML, step-timing JSON, and coverage summary into a single Zstd-compressed bundle (.tar.zst) and upload from .github/workflows/ci.yml with if: always(), compression-level: 0 (avoid double compression), and short staging retention-days (for example 7 days), updating actions.lock via gh actions-lock. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
