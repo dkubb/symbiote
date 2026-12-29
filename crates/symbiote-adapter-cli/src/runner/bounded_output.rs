@@ -45,20 +45,20 @@ verin::verus! {
             Ok(Self(bytes))
         }
 
-        /// Add a whole chunk, or fail if not all of it fits. No part of a chunk is dropped in
-        /// silence.
-        pub(super) fn with_chunk(self, chunk: &[u8]) -> (out: Result<Self, OutputLimitExceeded>)
+        /// Add a whole chunk, or return the original buffer so the caller can inspect it.
+        pub(super) fn with_chunk(self, chunk: &[u8]) -> (out: Result<Self, Self>)
             ensures
                 out is Ok <==> self.spec_bytes().len() + chunk@.len() <= MAX_PROCESS_OUTPUT_BYTES,
                 out matches Ok(kept) ==> kept.spec_bytes() == self.spec_bytes() + chunk@,
+                out matches Err(original) ==> original.spec_bytes() == self.spec_bytes(),
         {
             proof {
                 use_type_invariant(&self);
             }
-            let mut bytes = self.0;
-            if chunk.len() > MAX_PROCESS_OUTPUT_BYTES - bytes.len() {
-                return Err(OutputLimitExceeded);
+            if chunk.len() > MAX_PROCESS_OUTPUT_BYTES - self.0.len() {
+                return Err(self);
             }
+            let mut bytes = self.0;
             bytes.extend_from_slice(chunk);
             Ok(Self(bytes))
         }
@@ -73,6 +73,14 @@ verin::verus! {
                 use_type_invariant(self);
             }
             self.0.len()
+        }
+
+        /// Inspect the kept bytes without giving up their bound.
+        pub(super) fn as_slice(&self) -> (out: &[u8])
+            ensures
+                out@ == self.spec_bytes(),
+        {
+            self.0.as_slice()
         }
 
         /// Return the kept bytes.
@@ -94,3 +102,11 @@ impl Default for BoundedOutput {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/bounded_output.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/bounded_output.rs"]
+mod proptests;

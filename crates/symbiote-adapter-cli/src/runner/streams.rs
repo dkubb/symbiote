@@ -37,26 +37,29 @@ pub(super) enum StreamChunk {
 }
 
 pub(super) fn output_limit_exceeded_detail(max_bytes: usize) -> String {
+    if max_bytes == crate::worker_log::MAX_WORKER_LOG_BYTES {
+        return format!("Codex worker log exceeded {max_bytes} byte limit (stdout and stderr)");
+    }
     format!("process output stream exceeded {max_bytes} byte limit")
 }
 
 fn spawn_pipe_reader<R: io::Read + Send + 'static>(pipe: R) -> io::Result<OutputStreamSlot> {
-    let (tx, rx) = mpsc::channel::<StreamChunk>();
+    let (tx, rx) = mpsc::sync_channel::<StreamChunk>(super::output_queue::QUEUED_READS);
     thread::Builder::new()
         .spawn(move || {
-            read_bounded_stream_chunks(pipe, MAX_PROCESS_OUTPUT_BYTES, &tx);
+            read_bounded_stream_chunks(pipe, crate::worker_log::MAX_WORKER_LOG_BYTES, &tx);
         })
         .map(|_handle| OutputStreamSlot::pending(rx))
 }
 
 #[cfg(unix)]
 fn spawn_watched_pipe_reader(pipe: io::PipeReader) -> io::Result<OutputStreamSlot> {
-    let (tx, rx) = mpsc::channel::<StreamChunk>();
+    let (tx, rx) = mpsc::sync_channel::<StreamChunk>(super::output_queue::QUEUED_READS);
     let leader = LeaderExit::default();
     let watch = leader.watch();
     thread::Builder::new()
         .spawn(move || {
-            read_watched_stream_chunks(pipe, MAX_PROCESS_OUTPUT_BYTES, &tx, &watch);
+            read_watched_stream_chunks(pipe, crate::worker_log::MAX_WORKER_LOG_BYTES, &tx, &watch);
         })
         .map(|_handle| OutputStreamSlot::watched(rx, leader))
 }
@@ -93,7 +96,7 @@ pub(super) enum OutputStreamSlot {
     /// More output may come.
     Reading {
         rx: mpsc::Receiver<StreamChunk>,
-        kept: BoundedOutput,
+        kept: super::codex_log::Capture,
         leader: LeaderExit,
         /// Whether all output of the leader is in `kept`.
         leader_output_read: bool,
@@ -103,9 +106,9 @@ pub(super) enum OutputStreamSlot {
         kept_when_time_was_over: Option<usize>,
     },
     /// The end of the stream was seen.
-    Complete(BoundedOutput),
+    Complete(super::codex_log::Capture),
     /// The output is not complete, and never will be.
-    Failed { error: ProcessError, kept: BoundedOutput },
+    Failed { error: ProcessError, kept: super::codex_log::Capture },
 }
 
 impl OutputStreamSlot {
@@ -121,7 +124,7 @@ impl OutputStreamSlot {
     const fn reading(rx: mpsc::Receiver<StreamChunk>, leader: LeaderExit, can_tell: bool) -> Self {
         Self::Reading {
             rx,
-            kept: BoundedOutput::new(),
+            kept: super::codex_log::Capture::Full(BoundedOutput::new()),
             leader,
             leader_output_read: false,
             can_tell,
@@ -180,12 +183,17 @@ impl OutputStreamSlot {
     }
 
     pub(super) fn ready_ok(bytes: Vec<u8>) -> Self {
-        BoundedOutput::try_new(bytes)
-            .map_or_else(|OutputLimitExceeded| Self::over_limit(), Self::Complete)
+        BoundedOutput::try_new(bytes).map_or_else(
+            |OutputLimitExceeded| Self::over_limit(),
+            |kept| Self::Complete(super::codex_log::Capture::Full(kept)),
+        )
     }
 
     pub(super) const fn ready_err(detail: String) -> Self {
-        Self::Failed { error: ProcessError::IoFailed(detail), kept: BoundedOutput::new() }
+        Self::Failed {
+            error: ProcessError::IoFailed(detail),
+            kept: super::codex_log::Capture::Full(BoundedOutput::new()),
+        }
     }
 
     fn over_limit() -> Self {
@@ -197,31 +205,42 @@ impl OutputStreamSlot {
     /// A failure is a state, so each later call reports it again. Once the output kept coming
     /// after its time, nothing more is taken in, so that the first decision holds.
     pub(super) fn poll(&mut self, stream_name: &str) -> Result<bool, ProcessError> {
+        self.poll_with_other_stream(stream_name, 0)
+    }
+
+    fn poll_with_other_stream(
+        &mut self,
+        stream_name: &str,
+        other: usize,
+    ) -> Result<bool, ProcessError> {
         loop {
             if self.kept_coming() {
                 return Ok(false);
             }
             let next = match self {
                 Self::Reading { rx, kept, leader_output_read, .. } => match rx.try_recv() {
-                    Ok(StreamChunk::LeaderOutputRead(_)) => {
-                        *leader_output_read = true;
-                        continue;
+                    Ok(end @ (StreamChunk::LeaderOutputRead(_) | StreamChunk::Eof)) => {
+                        // Both prove that the last line can be read, even without a newline.
+                        match kept.end_of_output() {
+                            Err(detail) => Self::ready_err(detail),
+                            Ok(()) if matches!(end, StreamChunk::Eof) => {
+                                Self::Complete(core::mem::take(kept))
+                            }
+                            Ok(()) => {
+                                *leader_output_read = true;
+                                continue;
+                            }
+                        }
                     }
                     #[cfg(any(unix, test))]
                     Ok(StreamChunk::CannotTell(err)) => Self::Failed {
                         error: ProcessError::IncompleteOutput(format!("{stream_name}: {err}")),
                         kept: core::mem::take(kept),
                     },
-                    Ok(StreamChunk::Data(chunk)) => {
-                        match core::mem::take(kept).with_chunk(&chunk) {
-                            Ok(longer) => {
-                                *kept = longer;
-                                continue;
-                            }
-                            Err(OutputLimitExceeded) => Self::over_limit(),
-                        }
-                    }
-                    Ok(StreamChunk::Eof) => Self::Complete(core::mem::take(kept)),
+                    Ok(StreamChunk::Data(chunk)) => match kept.append(&chunk, other) {
+                        Ok(()) => continue,
+                        Err(detail) => Self::ready_err(detail),
+                    },
                     Ok(StreamChunk::Err(err)) => {
                         let error = ProcessError::IoFailed(err.to_string());
                         Self::Failed { error, kept: core::mem::take(kept) }
@@ -241,7 +260,7 @@ impl OutputStreamSlot {
         }
     }
 
-    const fn kept(&self) -> &BoundedOutput {
+    const fn kept(&self) -> &super::codex_log::Capture {
         match self {
             Self::Reading { kept, .. } | Self::Complete(kept) | Self::Failed { kept, .. } => kept,
         }
@@ -315,6 +334,34 @@ impl StreamSlots {
         cfg!(unix) && self.stdout.as_mut().is_some_and(OutputStreamSlot::may_still_be_whole)
     }
 
+    pub(super) fn select_capture(&mut self, args: &super::types::CommandArgs) {
+        use crate::provider::{BuiltInOption, CliExecutionMode};
+
+        // Match the protocol, even if the configured executable has a different name.
+        let codex = CliExecutionMode::members().iter().any(|mode| {
+            let prefix = [
+                "exec",
+                BuiltInOption::Json.as_str(),
+                BuiltInOption::Ephemeral.as_str(),
+                BuiltInOption::Sandbox.as_str(),
+                mode.as_str(),
+                BuiltInOption::Color.as_str(),
+                "never",
+            ];
+            args.iter().take(prefix.len()).map(String::as_str).eq(prefix)
+        });
+        if codex {
+            for (slot, stdout) in [
+                (&mut self.stdout, Some(super::codex_log::CodexLog::default())),
+                (&mut self.stderr, None),
+            ] {
+                if let Some(OutputStreamSlot::Reading { kept, .. }) = slot {
+                    *kept = super::codex_log::Capture::Worker { observed: 0, stdout };
+                }
+            }
+        }
+    }
+
     pub(super) fn poll_all(&mut self) -> Result<StreamPollStatus, ProcessError> {
         let stdin = match &mut self.stdin {
             None => StdinPoll::Resolved(StdinDeliveryState::NotProvided),
@@ -349,13 +396,14 @@ impl StreamSlots {
             },
         };
 
-        let stdout_ready = match self.stdout.as_mut() {
-            Some(slot) => slot.poll("stdout")?,
-            None => true,
-        };
-        let stderr_ready = match self.stderr.as_mut() {
-            Some(slot) => slot.poll("stderr")?,
-            None => true,
+        let (stdout_ready, stderr_ready) = match (&mut self.stdout, &mut self.stderr) {
+            (Some(out), Some(err)) => (
+                out.poll_with_other_stream("stdout", err.observed_bytes())?,
+                err.poll_with_other_stream("stderr", out.observed_bytes())?,
+            ),
+            (Some(out), None) => (out.poll("stdout")?, true),
+            (None, Some(err)) => (true, err.poll("stderr")?),
+            (None, None) => (true, true),
         };
 
         Ok(StreamPollStatus { stdin, outputs_ready: stdout_ready && stderr_ready })
@@ -494,8 +542,8 @@ impl fmt::Debug for ChildOutputStream {
 }
 
 impl ChildOutputStream {
-    /// Spawn a background reader thread draining `pipe` up to
-    /// [`MAX_PROCESS_OUTPUT_BYTES`].
+    /// Drain `pipe` through a bounded queue. The runner limits full captures to
+    /// [`MAX_PROCESS_OUTPUT_BYTES`] and counts Codex log bytes across both pipes.
     ///
     /// Such a reader can't tell whether something is missing while the stream is open. So on Unix
     /// the output counts only once its end has come.
@@ -556,3 +604,11 @@ impl ChildOutputStream {
         self.0
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/streams.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/streams.rs"]
+mod proptests;

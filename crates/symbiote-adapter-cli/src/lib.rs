@@ -61,6 +61,7 @@ mod run_verdict;
 mod runner;
 mod unwinding;
 mod worker;
+pub mod worker_log;
 
 pub use symbiote_provider_contract::{
     ExpansionDto, MAX_PROMPT_BYTES, ModelName, ParseError, ParsedProviderOutput, PromptText,

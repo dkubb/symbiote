@@ -66,12 +66,8 @@ fn ends_well(lines: usize) -> Result<(bool, String), String> {
     Ok((ran.exit == ProcessExit::SUCCESS, said))
 }
 
-/// The limit for the output of a process is 4 MiB. A worker that builds and tests code logs more
-/// than that in half an hour, but `sym` needs only the last message.
-///
-/// Known flaw: `T-BUG-LONG-WORKER-LOG-ENDS-TASK`. Remove `should_panic` with the fix.
+/// Both a short log and one longer than the capture limit leave the answer intact.
 #[test]
-#[should_panic(expected = "a long log ends the task of a worker that did its work")]
 fn a_long_log_of_a_worker_does_not_end_its_task() {
     let short = ends_well(1_000);
     assert!(matches!(short, Ok((true, _))), "setup: {short:?}");
