@@ -44,8 +44,12 @@ tasks:
     6. Bound the time. 93 mutations took 26 minutes on a busy machine with three at a time. If more mutations than the limit are found, say so and fail. Never pass on a part of them.
 
     xtask and the tests of the gate need full coverage in both suites. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify and cargo xtask commit-msg.
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  evidence: 'sym drove GPT on this in three runs: the work, the tests for places that no test reached, and the tests for six mutations that survived. With the real cargo xtask gate on a small change of symbiote-event-log and an answer of rti that it cannot judge: a good change passes, and the last line says that coverage and mutants judged it; tests that do not look at the result are refused with file, line and mutation; a gap in the property tests alone is refused with file and suite; a failure that rti reports stays a failure, without further checks. On this change itself rti ended as incomplete, and the new way found the six surviving mutations of 78 in 45 minutes; after the new tests none of them survives. All tests of xtask pass, and each suite alone reaches all of xtask. Lint, verify and docs pass on macOS arm64.'
+  git_branch: dkubb/add/gate-judge-without-rti
+  git_base_revision: 33c18dc483f3096184559ac2e7e5b95ba0710f69
+  git_head_revision: 4ff6e64c615b1b2bc9358fcf03b50fe558c87ba4
 - id: T-ADD-GATE-TRIAL-BEFORE-WORK
   title: Run the gate of a fix before the work and expect it to fail
   description: |-
