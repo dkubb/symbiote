@@ -3537,6 +3537,29 @@ mod is_added_verus_escape_line {
         assert!(!is_added_verus_escape_line("notes.txt", "admit()"));
         assert!(!is_added_verus_escape_line("docs/verification.md", "#[verifier::external_body]"));
     }
+
+    #[test]
+    fn pins_bare_axiom_modifier_keyword_boundaries() {
+        for escape in ["axiom fn", "axiom proof", "axiom spec", "axiom broadcast"] {
+            assert!(
+                is_added_verus_escape_line("crates/one/src/lib.rs", escape),
+                "expected Verus escape detection for `{escape}`"
+            );
+        }
+
+        for benign in [
+            "axiom foo",
+            "axiom fn_helper",
+            "axiom proof_helper",
+            "axiom spec_helper",
+            "axiom broadcast_helper",
+        ] {
+            assert!(
+                !is_added_verus_escape_line("crates/one/src/lib.rs", benign),
+                "expected no Verus escape detection for `{benign}`"
+            );
+        }
+    }
 }
 
 mod capped_count {
