@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v12"
+  version: "2026-12-v13"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -22,7 +22,7 @@ triggers:
 
 # Symbiote SDLC (`symbiote-sdlc`)
 
-Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v7`) and
+Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v8`) and
 `daas`. Portable rules live in `sdlc`. This SOP binds only Symbiote's crates,
 `dag-chart` and `plan.yaml` workflow, `verin`/Verus laws, and `cargo xtask`
 gates.
@@ -63,7 +63,7 @@ contradictions to Dan instead of choosing silently):
 
 ## Utilities and Local References
 
-Compose focused skills for their owned methods: `sdlc` (`2026-12-v7`), `daas`,
+Compose focused skills for their owned methods: `sdlc` (`2026-12-v8`), `daas`,
 `dag-chart`, `code-review`, `data-modelling`, `state-space-minimization`,
 `state-space-minimization-formal`, `asd-ste100`
 (<https://github.com/danyuchn/asd-ste100-skill>, Strict for specs, docstrings,
@@ -146,9 +146,11 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
 
 - **Glossary & Gherkin first**: use `spec/GLOSSARY.md` terms within each
   crate's `Scope`, write `.feature` scenarios first with `@TAG` executable test
-  bindings and zero symbol leakage, and version persisted files and CLI JSON or
-  NDJSON outputs (`format_version` plus golden fixtures, with per-request
-  schema DTOs exempt).
+  bindings and zero symbol leakage, apply `sdlc`
+  `references/verification-and-testing.md` §6 (reverse spec-completeness) to
+  `spec/features/*.feature` and `spec/GLOSSARY.md`, and version persisted files
+  and CLI JSON or NDJSON outputs (`format_version` plus golden fixtures, with
+  per-request schema DTOs exempt).
 - **`verin` + Verus (+ sparing Lean)**: encode bounds and state machines with
   `verin`/Verus, record exact linkage tiers in `docs/verification.md`, and keep
   DST/conformance oracles non-circular with negative controls.
@@ -207,8 +209,9 @@ Compose `sdlc` (`references/recursive-improvement.md` §§ 4–8) and
 - Ran in a claimed 1:1 `dag-chart` worktree with declared maturity and
   reconciled `plan.yaml` evidence (every contract clause delivered or split).
 - Glossary terms (`Scope`), `.feature` scenarios (written first, zero symbol
-  leakage, 100% `@TAG` bound), `format_version` + goldens, `docs/verification.md`
-  linkage tiers, and non-circular oracles all agree.
+  leakage, 100% `@TAG` bound, `sdlc` §6 reverse spec-completeness applied),
+  `format_version` + goldens, `docs/verification.md` linkage tiers, and
+  non-circular oracles all agree.
 - Active vs. `planned (<TASK-ID>)` status is honest. Checked-in docs describe
   only current `main` (zero ADRs or stale historical snapshots). Every new
   preference, check, or allowlist carries provenance (`stratum`, `origin_task`,

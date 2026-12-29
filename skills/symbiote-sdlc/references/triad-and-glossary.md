@@ -71,9 +71,12 @@ glossary checker in `xtask` (Rust).
 
 ## 5. Cross-surface disagreement protocol `[L2]`
 
-- `cargo xtask verify` enforces 100% `@TAG` parity between
+- `cargo xtask verify` enforces 100% bidirectional `@TAG` parity between
   `spec/features/*.feature` and executable tests (`#[test]` or `proptest!`) and
-  rejects implementation or test-double symbols in `.feature` steps.
+  rejects implementation or test-double symbols in `.feature` steps. Pair this
+  with the reverse spec-completeness audit and rolling clean-room rebuild
+  drills (`sdlc` `references/verification-and-testing.md` §6) over
+  `spec/features/*.feature` and `spec/GLOSSARY.md`.
 - When Gherkin, Verus/Lean, and Rust disagree, do not silently bend one to
   match another: identify the conflicting scenario or transition, file a
   `dag-chart` question task (or escalate to Dan) with a recommended resolution,
