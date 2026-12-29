@@ -195,3 +195,33 @@ fn docs_fails_on_real_markdown_lint_error_with_empty_and_open_input() -> Result<
     assert!(piped_combined.contains("MD001"), "expected MD001 lint error, got: {piped_combined}");
     Ok(())
 }
+
+/// Runs the built `xtask` as `cargo xtask` does in another checkout that shares the build
+/// directory. That checkout breaks the rule against Python.
+fn check_other_checkout() -> std::io::Result<std::process::Output> {
+    let dir = std::env::temp_dir().join(format!("xtask-other-checkout-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("xtask"))?;
+    std::fs::write(dir.join("broken.py"), "print()\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify", "--check", "check_no_python"])
+        .env("CARGO_MANIFEST_DIR", dir.join("xtask"))
+        .current_dir(&dir)
+        .output();
+    drop(std::fs::remove_dir_all(&dir));
+    output
+}
+
+/// Cargo does not build `xtask` again for another checkout with the same build directory. The
+/// checks must then look at that checkout or refuse to run.
+///
+/// Known flaw: `T-BUG-XTASK-CHECKS-OTHER-CHECKOUT`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "xtask passed a checkout that it did not look at")]
+fn checks_do_not_pass_for_another_checkout() {
+    let output = check_other_checkout();
+    assert!(output.is_ok(), "setup: {output:?}");
+    assert!(
+        output.is_ok_and(|output| !output.status.success()),
+        "xtask passed a checkout that it did not look at"
+    );
+}
