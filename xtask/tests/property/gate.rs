@@ -50,13 +50,15 @@ proptest! {
     }
 
     #[test]
-    fn accepts_only_successful_complete_publishable_verdicts(
+    fn retries_only_incomplete_publishable_runs_and_passes_only_complete_reports(
         status in prop::sample::select(vec!["passed", "survived", "failed", "superseded", "incomplete"]),
         code in 0..=2i32
     ) {
         let report = COMPLETE.replace(":\"passed\"", &format!(":\"{status}\""));
         let result = rti_fallback(&output(code, &report), false);
-        prop_assert_eq!(result.is_ok(), code == 0 && status == "passed");
+        let verdict = result.ok();
+        prop_assert_eq!(verdict == Some(super::RtiVerdict::Passed), code == 0 && status == "passed");
+        prop_assert_eq!(verdict == Some(super::RtiVerdict::Incomplete), code == 2 && status == "incomplete");
     }
 
     #[test]
@@ -105,7 +107,7 @@ proptest! {
         let labels = ["fmt-check", "verify", "docs", "lint", "nextest", "verus", "rti"];
         for (failure_index, label) in labels.iter().enumerate() {
             let mut calls = 0;
-            let error = execute(Path::new("."), &diff, Level::Publishable, &mut |_, _, args| {
+            let error = execute(Path::new("."), &diff, Level::Publishable, &mut |_, _, args, _| {
                 calls += 1;
                 if calls == failure_index + 1 { Err(slug.clone()) } else { Ok(output(0, if args == ["verus"] { "verus floor: xtask" } else { "" })) }
             }).unwrap_err();
@@ -129,7 +131,7 @@ proptest! {
             ("verus", 6),
         ] {
             let mut calls = 0usize;
-            let result = execute(Path::new("."), &diff, Level::Publishable, &mut |_, _, args| {
+            let result = execute(Path::new("."), &diff, Level::Publishable, &mut |_, _, args, _| {
                 calls += 1;
                 if args == [failing_label] {
                     return Ok(output(code, &body));
@@ -162,7 +164,7 @@ proptest! {
             (FAST, false),
         ] {
             let mut nextest = false;
-            let lines = execute(Path::new("."), &diff, Level::Provisional, &mut |_, program, args| {
+            let lines = execute(Path::new("."), &diff, Level::Provisional, &mut |_, program, args, _| {
                 if program == "rti" {
                     assert!(args.contains(&"--fast"));
                     assert!(!args.contains(&"--coverage") && !args.contains(&"--mutate"));
@@ -187,7 +189,7 @@ proptest! {
         let old = diff::inspect(&dir.path, &options).map_err(TestCaseError::fail)?;
         prop_assert!(old.dirty && !old.proofs);
         let mut calls = Vec::new();
-        let lines = execute(&dir.path, &old, Level::Provisional, &mut |_, _, args| {
+        let lines = execute(&dir.path, &old, Level::Provisional, &mut |_, _, args, _| {
             calls.push(args.join(" "));
             Ok(output(0, ""))
         }).map_err(TestCaseError::fail)?;
@@ -199,7 +201,7 @@ proptest! {
         let diff = diff::inspect(&dir.path, &opts).map_err(TestCaseError::fail)?;
         prop_assert!(diff.proofs);
         let mut invocations = Vec::new();
-        execute(&dir.path, &diff, Level::Publishable, &mut |_, program, args| {
+        execute(&dir.path, &diff, Level::Publishable, &mut |_, program, args, _| {
             invocations.push(format!("{program} {}", args.join(" ")));
             Ok(output(0, if args == ["verus"] { "verus floor: alpha" } else { COMPLETE }))
         }).map_err(TestCaseError::fail)?;
@@ -210,7 +212,7 @@ proptest! {
             prop_assert!(read_log(&error).contains(":4 adds"));
         }
         dir.write(".tools/verus-x86-linux/cargo-verus", "").unwrap();
-        let env = invoke(&dir.path, GateKind::Verus, "env", &[], std::env::current_exe).map_err(TestCaseError::fail)?;
+        let env = invoke(&dir.path, GateKind::Verus, "env", &[], &[], std::env::current_exe).map_err(TestCaseError::fail)?;
         let vars = String::from_utf8_lossy(&env.stdout);
         prop_assert!(vars.contains("VERUS_BIN_DIR="));
         prop_assert!(!vars.lines().any(|line| line.starts_with("CARGO_TARGET_DIR=")));
@@ -278,5 +280,34 @@ proptest! {
         let packages = plan(Level::Publishable, &inspected).packages;
         let err = cargo_commands(&dir.path, &packages, lint);
         prop_assert_eq!(err, Err(format!("no workspace package owns {unowned_dir}")));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(3))]
+
+    #[test]
+    fn scopes_coverage_and_mutation_to_each_workspace(name in "check_[a-z]{1,12}") {
+        super::judge_cases::check_routing(&name).map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
+    fn stops_before_mutation_when_inputs_are_unavailable(name in "pkg_[a-z]{1,12}") {
+        super::judge_cases::check_coverage_inputs(&name).map_err(TestCaseError::fail)?;
+        super::judge_cases::check_patch_and_copy(&name).map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
+    fn preserves_existing_files_and_reports_mutation_failures(
+        detail in "[a-z ]{1,40}", code in 1..=255i32
+    ) {
+        super::judge_cases::check_trial_collision(&detail).map_err(TestCaseError::fail)?;
+        super::judge_cases::check_mutant_commands(&detail, code).map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
+    fn locates_uncovered_lines_and_survivors(line in 10..=100_000u64) {
+        super::judge_cases::check_gaps(line).map_err(TestCaseError::fail)?;
+        super::judge_cases::check_mutations(line).map_err(TestCaseError::fail)?;
     }
 }

@@ -104,24 +104,27 @@ pub(super) fn check_inputs(name: &str) -> Result<(), String> {
     }
     let diff = changes(&["apps/unknown/src/main.rs"], false, false);
     let error =
-        execute(root, &diff, Level::Publishable, &mut |_, _, _| Ok(output(0, ""))).unwrap_err();
+        execute(root, &diff, Level::Publishable, &mut |_, _, _, _| Ok(output(0, ""))).unwrap_err();
     assert!(read_log(&error).contains("no workspace package"));
     let diff = changes(&["crates/a/src/lib.rs"], false, false);
     dir.write("crates/a/Cargo.toml", "[package]")?;
     let error =
-        execute(root, &diff, Level::Publishable, &mut |_, _, _| Ok(output(0, ""))).unwrap_err();
+        execute(root, &diff, Level::Publishable, &mut |_, _, _, _| Ok(output(0, ""))).unwrap_err();
     assert!(read_log(&error).contains("missing package name"));
     let error = failure_at("nextest", "start\n   FAIL case", root);
     assert!(error.starts_with("nextest:    FAIL case\ncannot save output"));
 
     let broken = root.join("bad:path");
     dir.write("bad:path/.tools/verus-x86-linux/cargo-verus", "")?;
-    let err = invoke(&broken, GateKind::Mutation, "rti", &[], std::env::current_exe).unwrap_err();
+    let err =
+        invoke(&broken, GateKind::Mutation, "rti", &[], &[], std::env::current_exe).unwrap_err();
     assert!(err.contains("cannot add Verus to PATH"));
     assert!(diff::verus_dir(root)?.is_none());
-    assert!(invoke(root, GateKind::Verus, "env", &[], std::env::current_exe)?.status.success());
+    assert!(
+        invoke(root, GateKind::Verus, "env", &[], &[], std::env::current_exe)?.status.success()
+    );
     // A missing executable must fail before the first test.
-    assert!(invoke(root, GateKind::Test, "./missing", &[], std::env::current_exe).is_err());
+    assert!(invoke(root, GateKind::Test, "./missing", &[], &[], std::env::current_exe).is_err());
     Ok(())
 }
 
@@ -148,10 +151,10 @@ pub(super) fn check_discovery_failures(path: &str) -> Result<(), String> {
     assert!(diff::inspect_with(root, &options, &mut |_, _| Ok("bad sha".to_owned())).is_err());
     assert!(diff::inspect_rust(root, path, Some("@@ malformed"), false).is_err());
     let missing = root.join("missing");
-    let bad = invoke(&missing, GateKind::Mutation, "rti", &[], std::env::current_exe);
+    let bad = invoke(&missing, GateKind::Mutation, "rti", &[], &[], std::env::current_exe);
     assert!(bad.unwrap_err().contains("cannot run git"));
     let no_binary =
-        invoke(root, GateKind::FmtCheck, "xtask", &[], || Err(std::io::Error::other("gone")));
+        invoke(root, GateKind::FmtCheck, "xtask", &[], &[], || Err(std::io::Error::other("gone")));
     assert_eq!(no_binary.unwrap_err(), "cannot locate xtask: gone");
     let report = output(2, r#"{"status":"incomplete","error":"watch failed"}"#);
     assert!(rti_fallback(&report, true).is_err());
@@ -233,11 +236,11 @@ pub(super) fn check_proof_and_test_reports(path: &str) -> Result<(), String> {
     use std::path::Path;
 
     let change = changes(&[path], true, true);
-    let missing = execute(Path::new("."), &change, Level::Publishable, &mut |_, _, _| {
+    let missing = execute(Path::new("."), &change, Level::Publishable, &mut |_, _, _, _| {
         Err("cannot locate xtask".to_owned())
     });
     assert_eq!(read_log(&missing.unwrap_err()), "cannot locate xtask");
-    let empty = execute(Path::new("."), &change, Level::Publishable, &mut |_, _, _| {
+    let empty = execute(Path::new("."), &change, Level::Publishable, &mut |_, _, _, _| {
         Ok(output(0, "verus: no crates"))
     });
     assert_eq!(
@@ -245,7 +248,7 @@ pub(super) fn check_proof_and_test_reports(path: &str) -> Result<(), String> {
         "no Verus results\nexit status: 0\n\nverus: no crates"
     );
 
-    let passed = execute(Path::new("."), &change, Level::Publishable, &mut |_, _, args| {
+    let passed = execute(Path::new("."), &change, Level::Publishable, &mut |_, _, args, _| {
         Ok(output(
             0,
             if args == ["verus"] {
