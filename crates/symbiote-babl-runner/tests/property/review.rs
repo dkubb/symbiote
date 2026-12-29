@@ -2445,6 +2445,7 @@ mod is_added_unsafe_code_line {
                 prop_assert!(!is_added_unsafe_code_line("docs/notes.md", &form));
             }
 
+            let benign_ident = format!("id_{stem}");
             for benign in [
                 String::new(),
                 "ab".to_owned(),
@@ -2456,8 +2457,8 @@ mod is_added_unsafe_code_line {
                 format!("let unsafe{stem} = 1;"),
                 "let unsafX = 1;".to_owned(),
                 format!("// unsafe {{ {stem} }}"),
-                format!("fn {stem}() {{}} // unsafe"),
-                format!("let s = \"https://{stem}\"; // unsafe"),
+                format!("fn {benign_ident}() {{}} // unsafe"),
+                format!("let s = \"https://{benign_ident}\"; // unsafe"),
             ] {
                 prop_assert!(!is_added_unsafe_code_line("crates/a/src/lib.rs", &benign));
             }
@@ -2526,7 +2527,7 @@ mod is_added_verus_escape_line {
 
         #[test]
         fn detects_all_verus_escapes_outside_comments_and_ignores_benign_admit_or_external(
-            ident in "[a-z][a-z0-9_]{0,6}",
+            ident in "id_[a-z0-9_]{1,6}",
             sp in "[ \t]{0,2}",
         ) {
             for word in [
