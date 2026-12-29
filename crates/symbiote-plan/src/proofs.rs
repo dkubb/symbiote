@@ -5,8 +5,10 @@ use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, SpecBitAnd, SpecBitOr, SpecShl, int};
 
+use symbiote_kernel::CapabilityId;
 use symbiote_petri::{
     GuardTag, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PortKind,
+    TransitionId,
 };
 
 use crate::domain::{
@@ -1740,6 +1742,17 @@ verin::verus! {
         Some((PLAN_FIRST_GATE_PASS_CAP as usize + slot) as u16)
     }
 
+    /// The transition itself identifies a trial, outside all attempt bands.
+    pub(crate) fn gate_trial_capability(transition: TransitionId) -> (out: CapabilityId)
+        ensures
+            out@ == PLAN_LAST_GATE_PASS_CAP + transition@,
+            out@ > PLAN_LAST_GATE_PASS_CAP,
+            out@ > PLAN_JOIN_CAP_RAW,
+            out@ > PLAN_FORK_CAP_RAW,
+    {
+        CapabilityId::saturating_from_u16(PLAN_LAST_GATE_PASS_CAP + transition.as_u16())
+    }
+
     /// Proof that task, gate, gate-pass, fork, and join capabilities are pairwise disjoint
     /// across all valid attempt slots.
     pub proof fn lemma_gate_loop_capability_disjoint(i: usize, j: usize)
@@ -1768,30 +1781,42 @@ verin::verus! {
     /// Proof that every directed edge in the unrolled gate-loop net strictly increases
     /// transition index (`work(t, k) < gate(t, k) < pass(t, k)`,
     /// `gate(t, k) < work(t, k + 1)`, and `pass(u, k) < work(v, 0)` for `u < v`),
-    /// proving acyclicity by construction.
+    /// proving acyclicity by construction. The cumulative trial counts shift
+    /// the work steps, with the new trials directly before each task.
     pub proof fn lemma_gate_loop_strictly_acyclic(
         first_task: int,
         u: int,
         v: int,
         k: int,
         max_tries: int,
+        through_u: int,
+        before_v: int,
+        through_v: int,
+        i: int,
     )
         requires
+            0 <= through_u <= before_v <= through_v,
             0 <= first_task <= 1,
             1 <= max_tries <= PLAN_MAX_TASK_TRIES,
             0 <= u < v,
             0 <= k < max_tries,
         ensures
             // Intra-attempt ordering: work -> gate -> pass
-            first_task + 3 * (u * max_tries + k) < first_task + 3 * (u * max_tries + k) + 1,
-            first_task + 3 * (u * max_tries + k) + 1 < first_task + 3 * (u * max_tries + k) + 2,
+            first_task + through_u + 3 * (u * max_tries + k) < first_task + through_u + 3 * (u * max_tries + k) + 1,
+            first_task + through_u + 3 * (u * max_tries + k) + 1 < first_task + through_u + 3 * (u * max_tries + k) + 2,
             // Retry feedback ordering: gate(u, k) -> work(u, k + 1) when k + 1 < max_tries
             k + 1 < max_tries ==> (
-                first_task + 3 * (u * max_tries + k) + 1
-                    < first_task + 3 * (u * max_tries + (k + 1))
+                first_task + through_u + 3 * (u * max_tries + k) + 1
+                    < first_task + through_u + 3 * (u * max_tries + (k + 1))
             ),
-            // Cross-task dependency ordering: pass(u, k) -> work(v, 0) for every topological edge u < v
-            first_task + 3 * (u * max_tries + k) + 2 < first_task + 3 * (v * max_tries),
+            // Dependencies target the first trial, or work when there are none.
+            first_task + through_u + 3 * (u * max_tries + k) + 2 < first_task + before_v + 3 * (v * max_tries),
+            // Every trial advances by one up to and including the first work step.
+            before_v <= i < through_v ==> (
+                first_task + i + 3 * (v * max_tries)
+                    < first_task + i + 1 + 3 * (v * max_tries)
+                    <= first_task + through_v + 3 * (v * max_tries)
+            ),
     {
         assert(u * max_tries + k + 1 <= (u + 1) * max_tries) by (nonlinear_arith)
             requires

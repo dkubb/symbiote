@@ -1041,3 +1041,92 @@ fn a_running_plan_takes_the_new_text_of_a_task_that_did_not_start() {
         "a running plan does not take the new text of a waiting task: {prompts:?}"
     );
 }
+
+/// Bound to `spec/features/app.feature` (`@APP-49`).
+#[test]
+fn gate_trial_resume_keeps_each_message_and_runs_all_gates_after_work() -> Result<(), Box<dyn Error>>
+{
+    let root = OwnedTempDir::new("trial-resume")?;
+    let workdir = root.path().join("workspace");
+    fs::create_dir_all(&workdir)?;
+    let plan = workdir.join("plan.yaml");
+    let state = root.path().join("state");
+    let spec = root.path().join("gates.json");
+    fs::write(&plan, "tasks:\n- id: T-A\n  title: Fix\n  status: pending\n")?;
+    fs::write(
+        &spec,
+        json!({
+            "format_version": 1,
+            "gates": [{"program": "other"}],
+            "task_gates": {"T-A": [
+                {"program": "first", "fails_before_work": true},
+                {"program": "lint", "fails_before_work": false},
+                {"program": "second", "fails_before_work": true},
+                {"program": "all"}
+            ]}
+        })
+        .to_string(),
+    )?;
+    let mut opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("plan")?,
+        "--state-dir",
+        state.to_str().ok_or("state")?,
+        "--gate-spec",
+        spec.to_str().ok_or("spec")?,
+        "--max-task-tries",
+        "1",
+        "--max-ticks",
+        "4",
+    ])?;
+    let mut prompts = Vec::new();
+    let mut gates = Vec::new();
+    for name in ["first", "second"] {
+        let spawner = ScriptedGateAndProvider {
+            work_outcomes: VecDeque::new(),
+            gate_results: VecDeque::from([Ok(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::const_new::<1>()),
+                format!("{name} failure"),
+                String::new(),
+            ))]),
+            work_prompts: &mut prompts,
+            gate_invocations: &mut gates,
+        };
+        let mut events = Vec::new();
+        let halted =
+            execute_plan_with_spawner(&opts, spawner, |_| {}, |line| events.push(line.to_owned()));
+        assert!(matches!(halted, Err(AppError::TickBudgetExceeded { .. })), "{halted:?}");
+        assert_eq!(prompts.len(), 0);
+        assert_eq!(gates.pop(), Some((name.to_owned(), vec![])));
+        assert_eq!(gates.len(), 0);
+        assert!(
+            events.iter().any(|line| line.contains("\"step_kind\":\"gate_trial\"")
+                && !line.contains("try_number"))
+        );
+        assert!(events.iter().any(|line| line.contains("\"event\":\"job_succeeded\"")));
+        opts.resume = symbiote::ResumeMode::Resume;
+    }
+
+    opts.max_ticks = symbiote::MaxTicks::const_new::<64>();
+    let spawner = ScriptedGateAndProvider {
+        work_outcomes: VecDeque::from([(1, "fixed".to_owned())]),
+        gate_results: (0..4)
+            .map(|_| Ok(ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new())))
+            .collect(),
+        work_prompts: &mut prompts,
+        gate_invocations: &mut gates,
+    };
+    let output = execute_plan_with_spawner(&opts, spawner, |_| {}, |_| {})?;
+
+    assert!(matches!(output, PlanExecutionOutput::Executed(_)));
+    assert_eq!(prompts.len(), 1);
+    for message in ["Attempt: 1 of 1", "first failure", "second failure"] {
+        assert_eq!(prompts[0].matches(message).count(), 1);
+    }
+    assert_eq!(
+        gates.iter().map(|(program, _)| program.as_str()).collect::<Vec<_>>(),
+        ["first", "lint", "second", "all"]
+    );
+    assert_eq!(inspect_session_status(opts.state_dir.as_ref().ok_or("state")?)?.jobs.len(), 5);
+    Ok(())
+}

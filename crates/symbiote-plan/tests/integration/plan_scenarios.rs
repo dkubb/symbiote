@@ -92,7 +92,7 @@ fn plan_01_domain_wrappers_and_closed_sets_enforce_bounds() -> TestResult {
     );
     assert_eq!(
         PlanStepKind::members().iter().map(|k| k.as_str()).collect::<Vec<_>>(),
-        vec!["plan_fork", "task", "gate", "gate_pass", "plan_join"]
+        vec!["plan_fork", "task", "gate", "gate_pass", "plan_join", "gate_trial"]
     );
     for (idx, &status) in TaskStatus::members().iter().enumerate() {
         assert_eq!(TaskStatus::verus_from_index(idx), Some(status));
@@ -1475,4 +1475,62 @@ fn a_plan_may_have_more_than_64_ready_tasks() {
     assert!(matches!(most, Ok(64)), "setup: {most:?}");
     let more = compile_ready_tasks(65);
     assert!(matches!(more, Ok(65)), "a plan with 65 ready tasks was refused: {more:?}");
+}
+
+/// Bound to `spec/features/plan.feature` (`@PLAN-13`).
+#[test]
+fn gate_trials_follow_dependencies_and_precede_only_the_first_try() -> TestResult {
+    use symbiote_plan::{GATE_FAIL_GUARD, GATE_PASS_GUARD};
+
+    let a = TaskId::from_str("T-A")?;
+    let b = TaskId::from_str("T-B")?;
+    let graph = TaskGraph::try_new(vec![
+        PlanTask::new(a.clone(), TaskTitle::from_str("Build")?, TaskStatus::Pending),
+        PlanTask::new(b.clone(), TaskTitle::from_str("Fix")?, TaskStatus::Pending)
+            .with_depends_on(vec![a]),
+    ])?;
+    let tries = MaxTaskTries::const_new::<2>();
+    let compiled = graph
+        .compile_with_gate_trials(PlanFilter::All, tries, |id| if *id == b { 2 } else { 0 })?;
+
+    let wf = compiled.workflow();
+    assert_eq!(wf.net().transitions().len(), 14);
+    assert_eq!(wf.net().places().len(), 13);
+    let steps = compiled.bindings_for_task(&b);
+    assert_eq!(steps.len(), 8);
+    for trial in &steps[..2] {
+        assert_eq!(trial.kind(), PlanStepKind::GateTrial);
+        assert_eq!(trial.attempt(), None);
+        assert_eq!(trial.capability_id().as_u16(), 4072 + trial.transition_id().as_u16());
+    }
+    let pass = GATE_PASS_GUARD;
+    let fail = GATE_FAIL_GUARD;
+    let mut marking = wf.initial_marking(ColoredToken::new(1u64, 1u64, pass));
+    let route = [
+        (1, pass),
+        (2, pass),
+        (3, pass),
+        (7, fail),
+        (8, fail),
+        (9, pass),
+        (10, fail),
+        (12, pass),
+        (13, pass),
+        (14, pass),
+    ];
+    for (number, tag) in route {
+        let tr = TransitionId::try_from_u16(number).ok_or("transition")?;
+        let event = u64::from(number) + 1;
+        if number == 7 || number == 8 {
+            let refused = wf.fire(&marking, tr, &[0], &ColoredToken::new(event, event, pass))?;
+            let next = TransitionId::try_from_u16(number + 1).ok_or("next")?;
+            assert!(
+                wf.fire(refused.marking(), next, &[0], &ColoredToken::new(50, 50, fail)).is_err()
+            );
+        }
+        marking =
+            wf.fire(&marking, tr, &[0], &ColoredToken::new(event, event, tag))?.marking().clone();
+    }
+    assert_eq!(marking.count_at(wf.exit()), 1);
+    Ok(())
 }

@@ -3903,7 +3903,7 @@ mod complete_bindings {
                     max_tries: MaxTaskTries::const_new::<2>(),
                     gate_spec_digest: None,
                     default_gates: vec![GateCommandSpec {
-                        program: prog,
+                        fails_before_work: false, program: prog,
                         args: CommandArgs::default(),
                         timeout_secs: None,
                     }],
@@ -6555,6 +6555,41 @@ tasks:
                     }
                 }
             }
+        }
+    }
+}
+
+mod gate_trials {
+    use super::super::tests::gate_trials::{
+        check_failed_work, check_first_attempt, check_gate_in_worktree, check_limits,
+        check_refusals, check_retry, check_trial_binding,
+    };
+    use super::PropPlanDir;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn trials_share_the_transition_budget_with_work(tasks in 54usize..=64) {
+            check_limits(&PropPlanDir::new()?.0, tasks)?;
+        }
+
+        #[test]
+        fn only_a_nonzero_exit_enables_work(
+            code in 1u8..=255,
+            message in "regression_[A-Za-z0-9]{1,48}",
+            seconds in 1u16..=3600,
+        ) {
+            let dir = PropPlanDir::new()?;
+            check_first_attempt(&dir.0, code, &message)?;
+            check_retry(&dir.0, code)?;
+            check_failed_work(&dir.0, code)?;
+            check_gate_in_worktree(&dir.0, seconds)?;
+            check_refusals(&dir.0, seconds)?;
+            check_trial_binding(&dir.0, seconds)?;
+            #[cfg(feature = "sim")]
+            super::super::tests::gate_trials::check_deadline(&dir.0, seconds)?;
         }
     }
 }

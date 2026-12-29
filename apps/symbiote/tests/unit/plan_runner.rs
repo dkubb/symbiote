@@ -11288,3 +11288,413 @@ mod execute_plan_with_ports_tests {
         assert_eq!(checked, Some(()));
     }
 }
+
+pub(super) mod gate_trials {
+    use super::*;
+    use symbiote::{CliExitCode, SyncRunnerSpawner, format_plan_dry_run};
+    use symbiote_adapter_cli::{CliTimeoutSecs, ExitCode};
+    use symbiote_plan::{MaxTaskTries, PlanFilter};
+
+    fn fixture(dir: &Path, seconds: u16) -> io::Result<RunPlanOptions> {
+        let workspace = dir.join("work");
+        fs::create_dir_all(workspace.join("task"))?;
+        let plan = workspace.join("tasks.yaml");
+        fs::write(
+            &plan,
+            "tasks:\n- id: T-A\n  title: Fix\n  status: pending\n  git_worktree_path: task\n",
+        )?;
+        let spec = dir.join("checks.json");
+        fs::write(&spec, json!({"format_version": 1, "gates": [
+            {"program":"lint"},
+            {"program":"check","args":["regression"],"fails_before_work":true,"timeout_secs":seconds},
+            {"program":"suite","fails_before_work":false}
+        ]}).to_string())?;
+        super::execute_plan_with_ports::options(&[
+            "run-plan",
+            &plan.to_string_lossy(),
+            "--gate-spec",
+            &spec.to_string_lossy(),
+            "--max-task-tries",
+            "1",
+        ])
+    }
+
+    pub(crate) fn check_limits(dir: &Path, tasks: usize) -> io::Result<()> {
+        use core::fmt::Write as _;
+        use symbiote_plan::CompileError;
+
+        let mut opts = fixture(dir, 1)?;
+        opts.execution_mode = ExecutionMode::DryRun;
+        opts.filter = PlanFilterMode::Runnable;
+        let plan = dir.join("work/tasks.yaml");
+        let mut runner = FakeProcessRunner::new();
+        fs::write(&plan, "tasks:\n- id: DONE\n  title: Done\n  status: completed\n")?;
+        let empty =
+            execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
+        assert_eq!(
+            empty,
+            Err(AppError::PlanCompile(CompileError::EmptySubgraph {
+                filter: PlanFilter::Runnable,
+            }))
+        );
+
+        let mut yaml = String::from("tasks:\n");
+        for index in 0..tasks {
+            writeln!(yaml, "- id: T-{index}\n  title: Fix\n  status: pending")
+                .expect("write to string");
+        }
+        fs::write(plan, yaml)?;
+        let commands = vec![json!({"program":"check","fails_before_work":true}); 16];
+        fs::write(
+            dir.join("checks.json"),
+            json!({"format_version":1,"gates":commands}).to_string(),
+        )?;
+        let oversized =
+            execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
+        assert_eq!(
+            oversized,
+            Err(AppError::PlanCompile(CompileError::TransitionLimitExceeded {
+                required: 2 + tasks * (16 + 3),
+                max: symbiote_petri::MAX_TRANSITIONS,
+            }))
+        );
+        assert_eq!(runner.recorded(), []);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_an_empty_selection_and_counts_trials_toward_the_transition_limit() -> io::Result<()>
+    {
+        check_limits(&TempPlanDir::new("trial-limits")?.path, 54)
+    }
+
+    pub(crate) fn check_refusals(dir: &Path, seconds: u16) -> io::Result<()> {
+        let mut opts = fixture(dir, seconds)?;
+        fs::write(
+            dir.join("checks.json"),
+            json!({"format_version": 1, "gates": [{
+                "program": "check", "args": ["regression\ntest"],
+                "fails_before_work": true, "timeout_secs": seconds
+            }]})
+            .to_string(),
+        )?;
+        let timeout =
+            CliTimeoutSecs::try_new(core::num::NonZeroU16::new(seconds).expect("positive"))
+                .expect("valid timeout");
+        let pass = ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new());
+        let signal = ProcessOutput::new(ProcessExit::Signaled, String::new(), String::new());
+        for (response, reason) in [
+            (Ok(pass), "passes without any work"),
+            (Err(ProcessError::TimedOut { timeout }), "timed out before work started"),
+            (
+                Err(ProcessError::SpawnFailed {
+                    program: "check".to_owned(),
+                    detail: "missing".to_owned(),
+                }),
+                "could not start or finish before work",
+            ),
+            (Ok(signal), "ended without an exit code before work"),
+        ] {
+            opts.state_dir = Some(
+                StateDirPath::try_new(dir.join(reason).to_string_lossy().into_owned())
+                    .map_err(io::Error::other)?,
+            );
+            opts.resume = ResumeMode::Fresh;
+            let mut runner = FakeProcessRunner::with_responses([response]);
+            let result =
+                execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
+            let error = result.expect_err("trial must block work");
+            assert_eq!(error.cli_exit_code(), CliExitCode::Failure);
+            assert_eq!(
+                error,
+                AppError::InvalidConfig {
+                    field: "gate_spec",
+                    detail: format!("Gate `check regression test` for task `T-A` {reason}."),
+                }
+            );
+            opts.resume = ResumeMode::Resume;
+            let resumed =
+                execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
+            assert_eq!(resumed, Err(error));
+            assert_eq!(runner.recorded().len(), 1);
+            assert_eq!(runner.recorded()[0].program.as_str(), "check");
+            assert_eq!(runner.recorded()[0].args.as_slice(), ["regression\ntest"]);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_first_attempt(dir: &Path, code: u8, message: &str) -> io::Result<()> {
+        let opts = fixture(dir, 2)?;
+        let mut runner = FakeProcessRunner::new();
+        runner.push_output(ProcessOutput::new(
+            ProcessExit::Exited(ExitCode::new(code)),
+            "baseline".to_owned(),
+            message.to_owned(),
+        ));
+        runner.push_stdout(agy_ok("fixed"));
+        for _ in 0..3 {
+            runner.push_stdout("");
+        }
+
+        let result =
+            execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
+
+        assert!(matches!(result, Ok(PlanExecutionOutput::Executed(_))), "{result:?}");
+        let specs = runner.recorded();
+        assert_eq!(
+            specs.iter().map(|s| s.program.as_str()).collect::<Vec<_>>(),
+            ["check", "agy", "lint", "check", "suite"]
+        );
+        let task = fs::canonicalize(dir.join("work/task"))?;
+        for spec in specs {
+            assert_eq!(
+                spec.working_dir.as_ref().map(symbiote_adapter_cli::WorkingDir::as_str),
+                task.to_str()
+            );
+        }
+        let prompt = format!("{}\n{}", specs[1].args.as_slice().join(" "), specs[1].stdin.as_str());
+        assert!(prompt.contains("Attempt: 1 of 1"));
+        assert!(
+            prompt
+                .contains(&format!("gate_trial task=T-A cmd=`check regression` exit=code_{code}"))
+        );
+        assert!(prompt.contains(message));
+        assert!(prompt.contains("baseline"));
+        Ok(())
+    }
+
+    pub(crate) fn check_retry(dir: &Path, code: u8) -> io::Result<()> {
+        let mut opts = fixture(dir, 2)?;
+        opts.gate_config.as_mut().expect("gate config").max_tries = MaxTaskTries::DEFAULT;
+        let mut runner = FakeProcessRunner::new();
+        let failure = ProcessOutput::new(
+            ProcessExit::Exited(ExitCode::new(code)),
+            String::new(),
+            "still broken".to_owned(),
+        );
+        runner.push_output(failure.clone());
+        runner.push_stdout(agy_ok("first"));
+        runner.push_stdout("");
+        runner.push_output(failure);
+        runner.push_stdout(agy_ok("second"));
+        runner.push_stdout("");
+        runner.push_error(ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<2>() });
+        runner.push_stdout(agy_ok("third"));
+        for _ in 0..3 {
+            runner.push_stdout("");
+        }
+
+        let result =
+            execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
+        assert!(matches!(result, Ok(PlanExecutionOutput::Executed(_))), "{result:?}");
+        let specs = runner.recorded();
+        assert_eq!(
+            specs.iter().map(|s| s.program.as_str()).collect::<Vec<_>>(),
+            [
+                "check", "agy", "lint", "check", "agy", "lint", "check", "agy", "lint", "check",
+                "suite"
+            ]
+        );
+        for (worker, expected) in [
+            (1, "gate_trial task=T-A"),
+            (4, "gate_failed task=T-A try=1/3"),
+            (7, "gate_failed task=T-A try=2/3 exit=timed_out"),
+        ] {
+            let spec = &specs[worker];
+            let prompt = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+            assert!(prompt.contains(expected), "{prompt}");
+        }
+        Ok(())
+    }
+
+    /// The trial did its part, so the end of the run must not name it as the reason.
+    pub(crate) fn check_failed_work(dir: &Path, code: u8) -> io::Result<()> {
+        let opts = fixture(dir, 2)?;
+        let failure = ProcessOutput::new(
+            ProcessExit::Exited(ExitCode::new(code)),
+            String::new(),
+            "still broken".to_owned(),
+        );
+        let mut runner = FakeProcessRunner::new();
+        runner.push_output(failure.clone());
+        runner.push_stdout(agy_ok("not fixed"));
+        runner.push_stdout("");
+        runner.push_output(failure);
+
+        let result =
+            execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
+
+        assert!(matches!(result, Err(AppError::SessionHalted(_))), "{result:?}");
+        assert_eq!(
+            runner.recorded().iter().map(|s| s.program.as_str()).collect::<Vec<_>>(),
+            ["check", "agy", "lint", "check"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_blame_a_good_trial_for_work_that_failed() -> io::Result<()> {
+        check_failed_work(&TempPlanDir::new("trial-work")?.path, 1)
+    }
+
+    /// A worker could change a gate in its own worktree, also if the plan is somewhere else.
+    pub(crate) fn check_gate_in_worktree(dir: &Path, seconds: u16) -> io::Result<()> {
+        let mut opts = fixture(dir, seconds)?;
+        let worktree = fs::canonicalize(dir)?.join("elsewhere");
+        fs::create_dir_all(&worktree)?;
+        fs::write(
+            dir.join("work/tasks.yaml"),
+            format!(
+                "tasks:\n- id: T-A\n  title: Fix\n  status: pending\n  git_worktree_path: {}\n",
+                worktree.display()
+            ),
+        )?;
+        opts.execution_mode = ExecutionMode::DryRun;
+        let mut runner = FakeProcessRunner::new();
+        let outside =
+            execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
+        assert!(matches!(outside, Ok(PlanExecutionOutput::DryRun(_))), "{outside:?}");
+
+        let spec = worktree.join("checks.json");
+        fs::copy(dir.join("checks.json"), &spec)?;
+        let gate_config = super::execute_plan_with_ports::options(&[
+            "run-plan",
+            &dir.join("work/tasks.yaml").to_string_lossy(),
+            "--gate-spec",
+            &spec.to_string_lossy(),
+        ])?
+        .gate_config;
+        opts.gate_config = gate_config;
+        let inside =
+            execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
+
+        assert!(
+            matches!(inside, Err(AppError::InvalidConfig { field: "gate_spec", .. })),
+            "{inside:?}"
+        );
+        assert_eq!(runner.recorded(), []);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_gate_file_in_the_worktree_of_a_task() -> io::Result<()> {
+        check_gate_in_worktree(&TempPlanDir::new("trial-inside")?.path, 1)
+    }
+
+    #[test]
+    fn retries_post_work_failures_and_timeouts_without_repeating_the_trial() -> io::Result<()> {
+        check_retry(&TempPlanDir::new("trial-retry")?.path, 1)
+    }
+
+    pub(crate) fn check_trial_binding(dir: &Path, seconds: u16) -> io::Result<()> {
+        let mut opts = fixture(dir, seconds)?;
+        opts.execution_mode = ExecutionMode::DryRun;
+        let mut runner = FakeProcessRunner::new();
+        let result =
+            execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
+        let Ok(PlanExecutionOutput::DryRun(summary)) = result else {
+            return Err(io::Error::other(format!("dry run failed: {result:?}")));
+        };
+        assert_eq!(runner.recorded(), []);
+        let steps = summary.steps.as_slice();
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].kind(), PlanStepKind::GateTrial);
+        assert_eq!(steps[0].attempt(), None);
+        assert_eq!(steps[0].task(), None);
+        assert_eq!(steps[0].joined_leaves(), None);
+        assert_eq!(steps[0].title(), None);
+        assert_eq!(steps[0].status(), None);
+        assert_eq!(steps[0].depends_on(), []);
+        assert_eq!(steps[0].git_branch(), None);
+        let raw: Value = serde_json::from_str(&format_plan_dry_run(&summary, OutputFormat::Json))
+            .map_err(io::Error::other)?;
+        let workdir = fs::canonicalize(dir.join("work/task"))?;
+        assert_eq!(
+            raw["steps"][0],
+            json!({
+                "kind": "gate_trial", "task_id": "T-A", "command": "check regression",
+                "transition_id": 1, "capability_id": 4073, "working_dir": workdir.to_string_lossy()
+            })
+        );
+        let graph =
+            super::super::types::load_plan_graph(&opts.plan_path).map_err(io::Error::other)?;
+        let compiled = graph
+            .compile_with_gate_trials(PlanFilter::All, MaxTaskTries::ONE, |_| 1)
+            .map_err(io::Error::other)?;
+        let missing = build_plan_router(&opts.plan_path, &compiled, opts.execution_mode);
+        assert!(matches!(missing, Err(AppError::InvalidConfig { field: "gate_loop", detail })
+            if detail == "missing marked command for task `T-A`"));
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    pub(crate) fn check_deadline(dir: &Path, seconds: u16) -> io::Result<()> {
+        use std::sync::Arc;
+        use symbiote::execute_plan_with_spawner_and_clock;
+        use symbiote_adapter_cli::StdProcessRunner;
+        use symbiote_runtime::{ClockPort as _, ManualClock};
+        use symbiote_sim::{SimChildScript, SimProcessControlPort};
+
+        let mut opts = fixture(dir, seconds)?;
+        opts.poll_ms = symbiote::PollIntervalMs::const_new::<60_000>();
+        let clock = Arc::new(ManualClock::new());
+        let mut children = SimProcessControlPort::new();
+        children.push_child(SimChildScript::running());
+        let runner = StdProcessRunner::with_clock_control_and_timeout(
+            Arc::clone(&clock),
+            children.clone(),
+            CliTimeoutSecs::MAX,
+        );
+        let mut failures = Vec::new();
+        let result = execute_plan_with_spawner_and_clock(
+            &opts,
+            runner,
+            Arc::clone(&clock),
+            |wait| {
+                let _ = clock.advance(wait);
+            },
+            |line| {
+                let event: Value = serde_json::from_str(line).expect("progress");
+                if event["event"] == "job_failed" {
+                    failures.push(event);
+                }
+            },
+        );
+
+        assert_eq!(
+            result,
+            Err(AppError::InvalidConfig {
+                field: "gate_spec",
+                detail: "Gate `check regression` for task `T-A` timed out before work started."
+                    .to_owned(),
+            })
+        );
+        assert_eq!(clock.now().as_millis(), u64::from(seconds) * 1_000);
+        assert_eq!(children.spawn_count(), 1);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["failure_class"], "timed_out");
+        assert_eq!(failures[0]["diagnostic"], "execution exceeded timeout bound");
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn stops_the_trial_at_its_own_deadline_before_the_next_poll() -> io::Result<()> {
+        check_deadline(&TempPlanDir::new("trial-deadline")?.path, 1)
+    }
+
+    #[test]
+    fn refuses_a_pass_timeout_launch_error_or_signal_before_work() -> io::Result<()> {
+        check_refusals(&TempPlanDir::new("trial-refusal")?.path, 1)
+    }
+
+    #[test]
+    fn gives_the_first_worker_the_trial_output_and_runs_every_gate_afterwards() -> io::Result<()> {
+        check_first_attempt(&TempPlanDir::new("trial-start")?.path, 101, "test failed")
+    }
+
+    #[test]
+    fn shows_a_trial_without_an_attempt_in_the_dry_run() -> io::Result<()> {
+        check_trial_binding(&TempPlanDir::new("trial-dry")?.path, 60)
+    }
+}

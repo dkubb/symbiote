@@ -709,6 +709,9 @@ pub enum PlanStepKind {
     /// Synthetic structural fan-in `Transition` joining multiple leaf tasks into `exit`.
     #[verin(wire = "plan_join")]
     PlanJoin,
+    /// One external command that must fail before the first work attempt.
+    #[verin(wire = "gate_trial")]
+    GateTrial,
 }
 
 /// Validated `dag-chart` task definition with bounded execution-planning fields.
@@ -1156,7 +1159,7 @@ verin::verus! {
 
         /// Specification predicate: `true` when this transition represents a product-executed verification gate.
         pub open spec fn spec_is_gate(self) -> bool {
-            matches!(self, PlanStepKind::Gate)
+            matches!(self, PlanStepKind::Gate | PlanStepKind::GateTrial)
         }
 
         /// Return `true` when this transition is synthetic (`PlanFork`, `GatePass`, or `PlanJoin`).
@@ -1186,13 +1189,14 @@ verin::verus! {
             ensures
                 out == self.spec_is_gate(),
         {
-            matches!(self, Self::Gate)
+            matches!(self, Self::Gate | Self::GateTrial)
         }
     }
 
     /// Proof that `PlanStepKind` partitions cleanly into synthetic, work task, and external gate classes.
     pub proof fn lemma_plan_step_kind_partition(kind: PlanStepKind)
         ensures
+            kind == PlanStepKind::GateTrial ==> kind.spec_is_gate(),
             kind.spec_is_synthetic() || kind.spec_is_task() || kind.spec_is_gate(),
             !(kind.spec_is_synthetic() && kind.spec_is_task()),
             !(kind.spec_is_synthetic() && kind.spec_is_gate()),

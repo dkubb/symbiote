@@ -232,6 +232,10 @@ fn configure_gate_loop_worker(
                 CapabilityBehavior::ok(format!("work:{}#try={try_u8}", task.task_id().as_str()))
                     .with_outcome(guard)
             }
+            symbiote_plan::TaskBindingBody::GateTrial(task_id) => {
+                CapabilityBehavior::ok(format!("gate_trial:{}", task_id.as_str()))
+                    .with_outcome(GATE_FAIL_GUARD)
+            }
             symbiote_plan::TaskBindingBody::Gate(gate) => {
                 let try_u8 = gate.attempt().try_number().as_u8();
                 let script = scripts
@@ -312,7 +316,8 @@ fn collect_observed_trace(
                             .or_default()
                             .push(gate_pass.attempt().try_number().as_u8());
                     }
-                    symbiote_plan::TaskBindingBody::PlanFork
+                    symbiote_plan::TaskBindingBody::GateTrial(_)
+                    | symbiote_plan::TaskBindingBody::PlanFork
                     | symbiote_plan::TaskBindingBody::PlanJoin(_) => {}
                 }
             }
@@ -630,7 +635,9 @@ fn compile_seeded_gate_plan(
     build_seeded_gate_dag(rng)
         .ok_or(SimError::Oracle(OracleError::StateMismatch { field: "task_graph" }))
         .and_then(|graph| {
-            let compiled = graph.compile_with_gate_loop(PlanFilter::All, max_tries);
+            let compiled = graph.compile_with_gate_trials(PlanFilter::All, max_tries, |id| {
+                usize::from(id.as_str() == "T-00")
+            });
             compiled
                 .ok()
                 .ok_or(SimError::Oracle(OracleError::StateMismatch { field: "compile_gate_loop" }))

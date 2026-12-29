@@ -413,6 +413,17 @@ Feature: Symbiote composition root and CLI/session policy binary
 
   Rule: run-plan executes configured immutable external verification gates in a bounded work-gates-feedback loop
 
+    @APP-49
+    Scenario: A gate for a fix must fail before work starts
+      Given a gate file with fails_before_work set to true for some commands
+      When the task prerequisites are complete
+      Then run-plan executes each marked command in order in the task worktree with its usual time limit
+      And a nonzero exit adds bounded output to the first worker prompt without spending a try
+      And a pass, timeout or failure to start stops the task with a nonzero run exit and a sentence naming the gate and reason
+      And a resume after a recorded trial keeps its result and Context without repeating it
+      And unmarked commands and --gate-cmd run only after work
+      And all commands still run in order after a done claim until one fails
+
     @APP-42
     Scenario: run-plan enforces immutable external gate authority, feeds gate failure Context into retries, halts cleanly on not done or exhaustion, and preserves resume and reconciliation parity
       Given a multi-Task plan where a dependent PlanTask waits on a prerequisite PlanTask

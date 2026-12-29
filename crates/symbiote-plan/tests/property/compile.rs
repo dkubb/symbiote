@@ -294,19 +294,70 @@ mod task_graph {
             Ok(())
         }
 
+        fn fire_trials(
+            compiled: &symbiote_plan::CompiledPlan,
+            task_id: &TaskId,
+            trials: usize,
+            marking: &mut symbiote_petri::Marking<ColoredToken<u64, u64, symbiote_petri::GuardTag>>,
+            next_ev: &mut u64,
+        ) -> Result<(), TestCaseError> {
+            let wf = compiled.workflow();
+            for trial in compiled.bindings_for_task(task_id).into_iter().take(trials) {
+                prop_assert_eq!(trial.kind(), symbiote_plan::PlanStepKind::GateTrial);
+                prop_assert_eq!(trial.task_id(), Some(task_id));
+                prop_assert_eq!(trial.attempt(), None);
+                prop_assert_eq!(
+                    trial.capability_id().as_u16(),
+                    4072 + trial.transition_id().as_u16()
+                );
+                prop_assert_eq!(trial.task(), None);
+                prop_assert_eq!(trial.gate(), None);
+                prop_assert_eq!(trial.gate_pass(), None);
+                prop_assert_eq!(trial.title(), None);
+                prop_assert_eq!(trial.description(), None);
+                prop_assert_eq!(trial.status(), None);
+                prop_assert!(trial.depends_on().is_empty());
+                prop_assert_eq!(trial.git_branch(), None);
+                prop_assert_eq!(trial.git_worktree_path(), None);
+                prop_assert_eq!(trial.assignee(), None);
+                #[cfg(feature = "serde")]
+                {
+                    let wire = serde_json::to_string(trial)?;
+                    let decoded = serde_json::from_str::<symbiote_plan::TaskBinding>(&wire)?;
+                    prop_assert_eq!(&decoded, trial);
+                    let mut raw: serde_json::Value = serde_json::from_str(&wire)?;
+                    raw["capability_id"] = 1.into();
+                    prop_assert!(
+                        serde_json::from_str::<symbiote_plan::TaskBinding>(&raw.to_string())
+                            .is_err()
+                    );
+                }
+                let tr = wf
+                    .net()
+                    .transition(trial.transition_id())
+                    .ok_or_else(|| TestCaseError::fail("trial"))?;
+                fire_step(wf, marking, tr.id(), tr.inputs().len(), next_ev, GATE_FAIL_GUARD)?;
+            }
+
+            Ok(())
+        }
+
         fn check_gate_loop_dag(
             graph: &TaskGraph,
             max_tries_raw: u8,
             pass_on_raw: u8,
+            trials: usize,
         ) -> Result<(), TestCaseError> {
             let Some(max_tries) = MaxTaskTries::try_from_u8(max_tries_raw) else {
                 return Err(TestCaseError::fail("valid max_tries"));
             };
-            let Ok(compiled) = graph.compile_with_gate_loop(PlanFilter::All, max_tries) else {
+            let Ok(compiled) =
+                graph.compile_with_gate_trials(PlanFilter::All, max_tries, |_| trials)
+            else {
                 return Err(TestCaseError::fail("valid gate loop compile"));
             };
             let k = max_tries.as_usize();
-            let expected_transitions = 3 * graph.len() * k
+            let expected_transitions = (3 * k + trials) * graph.len()
                 + usize::from(compiled.has_plan_fork())
                 + usize::from(compiled.has_plan_join());
             prop_assert_eq!(compiled.workflow().net().transitions().len(), expected_transitions);
@@ -331,6 +382,7 @@ mod task_graph {
             }
 
             for (task_idx, task_id) in compiled.task_order().iter().enumerate() {
+                fire_trials(&compiled, task_id, trials, &mut marking, &mut next_ev)?;
                 for try_idx in 0..k {
                     let try_num = u8::try_from(try_idx + 1).ok();
                     let Some(tn) = try_num.and_then(TaskTryNumber::try_from_u8) else {
@@ -398,12 +450,13 @@ mod task_graph {
             #[test]
             fn any_small_acyclic_dag_compiles_as_bounded_gate_loop_and_reaches_exit(
                 graph in rich_acyclic_dag(6),
+                trials in 0usize..=16,
                 max_tries_raw in 1u8..=4u8,
                 pass_on_raw in 1u8..=4u8,
             ) {
                 prop_assert!(graph.is_some(), "valid-by-construction DAG must succeed");
                 if let Some(graph) = graph {
-                    check_gate_loop_dag(&graph, max_tries_raw, pass_on_raw)?;
+                    check_gate_loop_dag(&graph, max_tries_raw, pass_on_raw, trials)?;
                 }
             }
 
@@ -414,7 +467,7 @@ mod task_graph {
                 max_tries_raw in 1u8..=4u8,
                 pass_on_raw in 1u8..=4u8,
             ) {
-                check_gate_loop_dag(&graph, max_tries_raw, pass_on_raw)?;
+                check_gate_loop_dag(&graph, max_tries_raw, pass_on_raw, 0)?;
             }
         }
     }
@@ -530,7 +583,7 @@ mod binding_and_compile_error_laws {
                     Err(TaskBindingError::DuplicateDependency(_))
                 ));
 
-                // Full TaskBinding accessors + serde round-trip across ALL 5 variants!
+                // GateTrial bindings come from the compiler and are checked in fire_trials.
                 let full_plan_task = PlanTask::new(tid.clone(), title, TaskStatus::Active)
                     .with_description(desc)
                     .with_depends_on(vec![tid2.clone()])
@@ -569,6 +622,7 @@ mod binding_and_compile_error_laws {
                 assert_eq!(b_fork.depends_on().len(), 0);
                 assert!(b_fork.git_branch().is_none() && b_fork.git_worktree_path().is_none() && b_fork.assignee().is_none());
 
+                assert_eq!(b_task.kind(), PlanStepKind::Task);
                 assert!(b_task.task().is_some() && b_task.gate().is_none() && b_task.gate_pass().is_none());
                 assert_eq!(b_task.task_id(), Some(&tid));
                 assert_eq!(b_task.attempt(), Some(att));
@@ -576,16 +630,19 @@ mod binding_and_compile_error_laws {
                 assert_eq!(b_task.status(), Some(TaskStatus::Active));
                 assert!(b_task.git_branch().is_some() && b_task.git_worktree_path().is_some() && b_task.assignee().is_some());
 
+                assert_eq!(b_gate.kind(), PlanStepKind::Gate);
                 assert!(b_gate.task().is_none() && b_gate.gate().is_some() && b_gate.gate_pass().is_none());
                 assert_eq!(b_gate.task_id(), Some(&tid));
                 assert_eq!(b_gate.attempt(), Some(att));
                 assert_eq!(b_gate.depends_on().len(), 0);
 
+                assert_eq!(b_pass.kind(), PlanStepKind::GatePass);
                 assert!(b_pass.task().is_none() && b_pass.gate().is_none() && b_pass.gate_pass().is_some());
                 assert_eq!(b_pass.task_id(), Some(&tid));
                 assert_eq!(b_pass.attempt(), Some(att));
                 assert_eq!(b_pass.depends_on().len(), 0);
 
+                assert_eq!(b_join.kind(), PlanStepKind::PlanJoin);
                 assert_eq!(b_join.capability_id(), CAP_PLAN_JOIN);
                 assert_eq!(b_join.depends_on().len(), 2);
 

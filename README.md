@@ -122,6 +122,43 @@ See
 [skills/symbiote-sdlc/references/babl-f-pack-schema.md](skills/symbiote-sdlc/references/babl-f-pack-schema.md)
 for the `babl-f` review pack manifest schema used by `sym review --pack`.
 
+### Check that a gate detects a flaw
+
+Use `sym run-plan plan.yaml --gate-spec /checks/gates.json` to run commands
+in each task's worktree. Keep the file, executables and path arguments
+outside all writable worktrees. The version 1 JSON file can contain up to
+256 KiB. For example, this gate checks that a regression test fails before
+the fix and passes afterwards.
+
+```json
+{
+  "format_version": 1,
+  "gates": [
+    { "program": "cargo", "args": ["test", "detects_timeout"], "timeout_secs": 60, "fails_before_work": true },
+    { "program": "cargo", "args": ["test"] }
+  ],
+  "task_gates": {
+    "T-DOCS": [{ "program": "cargo", "args": ["doc"] }]
+  }
+}
+```
+
+A `task_gates` entry replaces the default `gates` list for that task.
+Each task needs 1 to 16 commands. Symbiote runs `program` directly with
+`args` (default `[]`). Each invocation has its own `timeout_secs` limit
+(1 to 3600 whole seconds, default 300).
+
+Set the boolean `fails_before_work` only on checks that should detect the
+flaw. It defaults to `false`. Commands from `--gate-cmd` never run before
+work. After prerequisites finish, each marked command runs in file order
+as a separate `gate_trial` step. A nonzero exit adds bounded stdout and
+stderr to the first worker prompt. A pass, timeout, signal or launch error
+stops the task before work. A trial consumes no try. On `--resume`, use the
+same file. Symbiote reuses each recorded result and its output.
+
+After each done claim, all commands run in order until one fails.
+A failure feeds the next try, up to `--max-task-tries` (1 to 8, default 3).
+
 ### Plan task time limits
 
 Each try has a hard limit of `PT1H` by default. At `PT30M`, `sym` reports

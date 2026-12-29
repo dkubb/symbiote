@@ -5,7 +5,7 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
     @PLAN-01
     Scenario: Plan domain wrappers and closed sets enforce bounds and wire values
       Given bounded PlanYaml (1..=1_048_576 untrimmed UTF-8 bytes), TaskId (1..=128 trimmed ASCII letters, digits, "-", "_", ".", "/"), TaskTitle, TaskBranch, and TaskAssignee (1..=256 trimmed single-line UTF-8 bytes accepting Unicode letters of every language while rejecting Unicode control characters U+0000..=U+001F and U+007F..=U+009F including U+0085, line and paragraph separators U+2028 and U+2029, and bidirectional controls U+061C, U+200E, U+200F, U+202A..=U+202E, and U+2066..=U+2069), TaskWorktreePath (1..=1024 trimmed single-line UTF-8 bytes enforcing the same single-line Unicode exclusions), TaskDescription (1..=16_384 trimmed UTF-8 bytes permitting escaped control characters), MaxTaskTries (1..=8, default 3), and TaskAttempt (map-only JSON)
-      And closed sets TaskStatus (pending, active, completed, error), PlanFilter (all, runnable, pending_only), and PlanStepKind (plan_fork, task, gate, gate_pass, plan_join)
+      And closed sets TaskStatus (pending, active, completed, error), PlanFilter (all, runnable, pending_only), and PlanStepKind (plan_fork, task, gate, gate_pass, plan_join, gate_trial)
       When domain construction, JSON decoding, and closed-set parsing run
       Then valid inputs normalize and succeed within byte and alphabet bounds
       And empty, oversized, control-character, line-separator, bidirectional-control, disallowed, or positional-array TaskAttempt inputs fail closed
@@ -66,7 +66,7 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
       Given a TaskGraph with multiple roots and multiple leaves
       When TaskGraph compilation runs with PlanFilter All
       Then CompiledPlan records its PlanFilter and inserts synthetic PlanFork (capability 1) and PlanJoin (capability 2)
-      And every atomic Transition CapabilityId and TransitionId maps 1:1 to a role-discriminated TaskBindingBody (PlanFork, Task(BoundTask), Gate(BoundGate), GatePass(BoundGatePass), PlanJoin(JoinedLeaves)) in canonical Kahn lexicographical TaskId topological order
+      And every atomic Transition CapabilityId and TransitionId maps 1:1 to a role-discriminated TaskBindingBody (PlanFork, Task(BoundTask), GateTrial(TaskId), Gate(BoundGate), GatePass(BoundGatePass), PlanJoin(JoinedLeaves)) in canonical Kahn lexicographical TaskId topological order
       And each TaskBinding PlanStepKind distinguishes synthetic PlanFork and PlanJoin transitions from Task transitions
 
     @PLAN-07
@@ -121,9 +121,18 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
     @PLAN-12
     Scenario: Gate-loop compilation unrolls each PlanTask into bounded acyclic work, external gate, and gate-pass Transitions
       Given an acyclic TaskGraph with dependent PlanTasks and a bounded MaxTaskTries ceiling
-      When TaskGraph compilation runs with GateLoop CompileMode carrying MaxTaskTries
+      When TaskGraph compilation runs with GateLoop CompileMode carrying MaxTaskTries and no marked gates
       Then each PlanTask compiles into 3 * MaxTaskTries transitions and 2 * MaxTaskTries internal places across strictly acyclic statically unrolled tries from 1 up to MaxTaskTries
       And each try assigns disjoint CapabilityIds across work (1001..=2024), external gate (2025..=3048), and synthetic gate-pass (3049..=4072) bindings carrying TaskAttempt metadata distinguishing the first try from retries
       And each work Transition routes guard 1 (work done) to its try's external gate Transition while unmatched outcomes never enable the gate or dependent PlanTasks
       And each external gate Transition writes to a shared per-try gate-output Place feeding both its synthetic gate-pass Transition (guard 1) to the task exit Place and the next try's work Transition (guard 2) when tries remain
       And exhausting MaxTaskTries without a gate pass leaves no retry arc so execution halts without unblocking dependent PlanTasks
+
+    @PLAN-13
+    Scenario: Each marked gate adds one GateTrial before the first TaskAttempt
+      Given a TaskGraph with marked gates for some PlanTasks
+      When Symbiote compiles the gate loop
+      Then each marked command adds one Transition and one Place after the task prerequisites in command order
+      And each GateTrial has a distinct CapabilityId above 4072 and no TaskAttempt
+      And only guard 2 carries the trial Context to the next GateTrial or the first work Transition
+      And a retry bypasses all trials

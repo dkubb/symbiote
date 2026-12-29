@@ -95,6 +95,9 @@ pub struct GateCommandSpec {
     /// Optional per-command timeout ceiling in seconds (`CliTimeoutSecs::DEFAULT` when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<CliTimeoutSecs>,
+    /// Require a nonzero exit before the first work attempt.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub fails_before_work: bool,
 }
 
 impl GateCommandSpec {
@@ -119,7 +122,7 @@ impl GateCommandSpec {
             field: "gate_cmd",
             detail: format!("invalid gate arguments: {err}"),
         })?;
-        Ok(Self { program, args, timeout_secs: None })
+        Ok(Self { program, args, timeout_secs: None, fails_before_work: false })
     }
 
     /// Render a concise display label combining `program` and `args`.
@@ -196,6 +199,13 @@ impl ResolvedGatePolicy {
             .task_gates
             .get(task_id)
             .map_or(self.persisted.default_gates.as_slice(), Vec::as_slice)
+    }
+
+    pub(super) fn trials_for_task(
+        &self,
+        task_id: &TaskId,
+    ) -> impl Iterator<Item = &GateCommandSpec> {
+        self.commands_for_task(task_id).iter().filter(|command| command.fails_before_work)
     }
 
     /// Load, parse, bound-check, and authority-validate `config` against every
@@ -581,6 +591,28 @@ pub(crate) fn format_gate_failure_context(
         attempt.max_tries().as_u8(),
         command.display_command(),
     );
+    append_gate_excerpts(out, stdout, stderr)
+}
+
+/// Preserve room for both excerpts even when the command line is long.
+pub(super) fn format_gate_trial_context(
+    task_id: &TaskId,
+    command: &GateCommandSpec,
+    code: symbiote_adapter_cli::ExitCode,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    let label = command.display_command();
+    let out = format!(
+        "gate_trial task={} cmd=`{}` exit=code_{}",
+        task_id.as_str(),
+        truncate_utf8_excerpt(&label, 768),
+        code.as_u8(),
+    );
+    append_gate_excerpts(out, stdout, stderr)
+}
+
+fn append_gate_excerpts(mut out: String, stdout: &str, stderr: &str) -> String {
     let stderr_excerpt = truncate_utf8_excerpt(stderr, MAX_GATE_EXCERPT_BYTES);
     if !stderr_excerpt.is_empty() {
         let _ = write!(out, "\nstderr:\n{stderr_excerpt}");
