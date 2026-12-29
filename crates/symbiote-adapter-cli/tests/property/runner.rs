@@ -6087,20 +6087,38 @@ mod batch_c3_runner_core_contracts {
             prop_assert_eq!(parse_ps_group_stop_state(&format!("{pid_raw} {pid_raw} Z extra"), pid_raw), None);
             prop_assert_eq!(parse_ps_group_stop_state(&format!("{pid_raw} {} Z", pid_raw + 1), pid_raw), None);
 
-            // 3. resolve_macos_group_probe!
-            prop_assert_eq!(
-                resolve_macos_group_probe(true, &ps_z, pid_raw, &mut || Ok(false)).ok(),
-                Some(GroupProbeStatus::NoLiveMembers)
-            );
-            prop_assert!(resolve_macos_group_probe(true, "", pid_raw, &mut || Ok(false)).is_err());
-            prop_assert_eq!(
-                resolve_macos_group_probe(false, "", pid_raw, &mut || Ok(true)).ok(),
-                Some(GroupProbeStatus::NoLiveMembers)
-            );
-            prop_assert!(resolve_macos_group_probe(false, "", pid_raw, &mut || Ok(false)).is_err());
-            prop_assert!(
-                resolve_macos_group_probe(false, "", pid_raw, &mut || Err(io::Error::other("e"))).is_err()
-            );
+            // 3. A missing process list cannot establish that a group has stopped.
+            let rows = |text| Ok(Answer { succeeded: true, text });
+            let probe = |ps, success, text| {
+                resolve_macos_group_probe(ps, pid_raw, || classify_kill_zero_output(success, text))
+            };
+            let denied = format!("kill: -{pid_raw}: Operation not permitted\n");
+            let absent = format!("kill: -{pid_raw}: No such process\n");
+            prop_assert_eq!(probe(rows(ps_z), true, "")?, GroupProbeStatus::NoLiveMembers);
+            prop_assert_eq!(probe(rows(ps_live), false, &absent)?, GroupProbeStatus::LiveMembersRemain);
+            prop_assert!(probe(rows(String::new()), false, &absent).is_err());
+            let failed = Ok(Answer { succeeded: false, text: String::new() });
+            prop_assert_eq!(probe(failed, false, &absent)?, GroupProbeStatus::NoLiveMembers);
+            for error in [io::ErrorKind::PermissionDenied, io::ErrorKind::TimedOut] {
+                let missing = || Err(error.into());
+                prop_assert_eq!(probe(missing(), true, "")?, GroupProbeStatus::LiveMembersRemain);
+                prop_assert_eq!(probe(missing(), false, &denied)?, GroupProbeStatus::RestrictedVisibility);
+                prop_assert_eq!(probe(missing(), false, &absent)?, GroupProbeStatus::NoLiveMembers);
+                prop_assert!(probe(missing(), false, "").is_err());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use process_group::resolve_macos_group_kill;
+
+                let pid = PosixPid::try_from_u32(pid_raw).expect("valid group id");
+                let late = |check| resolve_macos_group_kill(Err(io::ErrorKind::TimedOut.into()), pid, check);
+                prop_assert!(late(|_| Ok(true))?);
+                prop_assert!(!late(|_| Ok(false))?);
+                prop_assert!(!late(|_| Err(nix::errno::Errno::ECHILD.into()))?);
+                prop_assert!(late(|_| Err(io::ErrorKind::Other.into())).is_err());
+                prop_assert!(resolve_macos_group_kill(rows(z_ok), pid, |_| Ok(false))?);
+                prop_assert!(!resolve_macos_group_kill(rows(z_live), pid, |_| Ok(true))?);
+            }
 
             // 4. parse_proc_stat_pgid & proc_mountinfo_has_unrestricted_visibility!
             let stat_ok = format!("{pid_raw} (a)b) Z 1 {pid_raw} 0");
@@ -6338,6 +6356,35 @@ mod batch_c3_runner_core_contracts {
                 prop_assert_eq!(process_group_has_only_zombies(PosixPid::MAX).ok(), Some(false));
             }
             prop_assert!(probe_leader_is_zombie(PosixPid::MAX).is_err());
+        }
+
+        #[test]
+        fn keeps_the_exit_until_signal_zero_confirms_group_absence(code in any::<u8>()) {
+            let (child, inner) = ScriptedManagedChild::new();
+            let exit = ProcessExit::Exited(ExitCode::new(code));
+            let denied = || classify_kill_zero_output(false, "Operation not permitted");
+            {
+                let mut script = inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                script.kill_group.push_back(Ok(GroupKillOutcome::PermissionDenied));
+                script.only_zombies.push_back(Ok(true));
+                script.probe_stopped.push_back(resolve_macos_group_probe(
+                    Err(io::ErrorKind::TimedOut.into()), 42, denied,
+                ));
+                script.try_wait.push_back(Ok(Some(exit)));
+                script.probe_absent.extend([
+                    denied(),
+                    classify_kill_zero_output(true, ""),
+                    classify_kill_zero_output(false, "No such process"),
+                ]);
+            }
+            let mut process = make_managed(child, Arc::new(ManualClock::new()), 50, StreamSlots::empty());
+
+            prop_assert!(matches!(process.try_wait(), Err(ProcessError::IoFailed(_))));
+            prop_assert_eq!(process.poll_stop_status(), ProcessStopStatus::StillRunning);
+            let stopped = process.poll_stop_status();
+            prop_assert_eq!(stopped.termination().map(ConfirmedTermination::basis),
+                Some(TerminationProofBasis::LeaderReapedGroupAbsent));
+            prop_assert_eq!(stopped.into_output(), Some(ProcessOutput::new(exit, "", "")));
         }
 
         #[test]

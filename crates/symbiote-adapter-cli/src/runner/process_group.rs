@@ -8,7 +8,7 @@ use std::process::ExitStatus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::View;
 
-#[cfg(all(unix, any(target_os = "linux", test)))]
+#[cfg(all(unix, any(target_os = "linux", target_os = "macos", test)))]
 use super::helper::Answer;
 #[cfg(unix)]
 use super::helper::{Reads, ask};
@@ -44,9 +44,8 @@ pub enum GroupKillOutcome {
     /// leader must still be signaled in case it moved to another process group.
     #[verin(wire = "no_such_process_group")]
     NoSuchProcessGroup,
-    /// Signaling the process group returned permission denied (`EPERM`); callers
-    /// must verify whether every remaining member is a zombie before treating
-    /// the signal as satisfied.
+    /// Signaling the process group returned permission denied (`EPERM`).
+    /// Check for zombies before proceeding to stop confirmation.
     #[verin(wire = "permission_denied")]
     PermissionDenied,
 }
@@ -157,8 +156,7 @@ verin::verus! {
             matches!(self, Self::Signaled | Self::NoSuchProcessGroup)
         }
 
-        /// Return `true` when a zombie-only group inspection is required before
-        /// accepting this outcome.
+        /// Return `true` when the caller must check for zombies after a refused signal.
         #[inline]
         #[must_use]
         pub const fn requires_zombie_probe(self) -> (out: bool)
@@ -468,6 +466,9 @@ pub(super) fn classify_kill_zero_output(success: bool, stderr: &str) -> io::Resu
     if stderr.contains("No such process") {
         return Ok(true);
     }
+    if stderr.contains("Operation not permitted") {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     Err(io::Error::other("inconclusive process group existence check"))
 }
 
@@ -479,12 +480,33 @@ pub(super) fn process_group_is_absent_via_kill_zero(pgid: PosixPid) -> io::Resul
 }
 
 #[cfg(target_os = "macos")]
+fn ask_about_group(pgid: PosixPid) -> io::Result<Answer> {
+    // Only ps distinguishes a member still exiting or awaiting reap by another parent
+    // from a live member we cannot signal. All three can give EPERM to signal 0.
+    let group = pgid.as_u32().to_string();
+    ask("/bin/ps", &["-o", "pid=,pgid=,stat=", "-g", &group], Reads::Stdout)
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn process_group_has_only_zombies(leader_pid: PosixPid) -> io::Result<bool> {
-    let raw_pid = leader_pid.as_u32();
-    let pgid_arg = raw_pid.to_string();
-    ask("/bin/ps", &["-o", "pid=,pgid=,stat=", "-g", &pgid_arg], Reads::Stdout).map(|output| {
-        output.succeeded && parse_ps_group_has_only_zombies(&output.text, raw_pid).unwrap_or(false)
-    })
+    resolve_macos_group_kill(ask_about_group(leader_pid), leader_pid, probe_leader_is_zombie)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn resolve_macos_group_kill(
+    ps: io::Result<Answer>,
+    leader_pid: PosixPid,
+    probe_leader: fn(PosixPid) -> io::Result<bool>,
+) -> io::Result<bool> {
+    if let Ok(Answer { succeeded: true, text }) = ps {
+        return Ok(parse_ps_group_has_only_zombies(&text, leader_pid.as_u32()).unwrap_or(false));
+    }
+    match probe_leader(leader_pid) {
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) => {
+            Ok(false)
+        }
+        result => result,
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -599,19 +621,22 @@ pub(super) fn proc_mountinfo_has_unrestricted_visibility(mountinfo: &str) -> boo
 
 #[cfg(all(unix, any(target_os = "macos", test)))]
 pub(super) fn resolve_macos_group_probe(
-    ps_success: bool,
-    ps_stdout: &str,
+    ps: io::Result<Answer>,
     raw_pgid: u32,
-    check_group_absent: &mut dyn FnMut() -> io::Result<bool>,
+    check_group_absent: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<GroupProbeStatus> {
-    if ps_success {
-        return parse_ps_group_stop_state(ps_stdout, raw_pgid)
+    if let Ok(Answer { succeeded: true, text }) = ps {
+        return parse_ps_group_stop_state(&text, raw_pgid)
             .ok_or_else(|| io::Error::other("inconclusive process group inspection"));
     }
-    if check_group_absent()? {
-        return Ok(GroupProbeStatus::NoLiveMembers);
+    match check_group_absent() {
+        Ok(true) => Ok(GroupProbeStatus::NoLiveMembers),
+        Ok(false) => Ok(GroupProbeStatus::LiveMembersRemain),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            Ok(GroupProbeStatus::RestrictedVisibility)
+        }
+        Err(err) => Err(err),
     }
-    Err(io::Error::other("inconclusive process group inspection"))
 }
 
 #[cfg(all(unix, any(target_os = "linux", test)))]
@@ -687,15 +712,9 @@ pub(super) fn probe_linux_process_group_stopped_in(
 pub(super) fn probe_process_group_stopped(pgid: PosixPid) -> io::Result<GroupProbeStatus> {
     #[cfg(target_os = "macos")]
     {
-        let raw_pgid = pgid.as_u32();
-        let pgid_arg = raw_pgid.to_string();
-        ask("/bin/ps", &["-o", "pid=,pgid=,stat=", "-g", &pgid_arg], Reads::Stdout).and_then(
-            |output| {
-                resolve_macos_group_probe(output.succeeded, &output.text, raw_pgid, &mut || {
-                    process_group_is_absent_via_kill_zero(pgid)
-                })
-            },
-        )
+        resolve_macos_group_probe(ask_about_group(pgid), pgid.as_u32(), || {
+            process_group_is_absent_via_kill_zero(pgid)
+        })
     }
     #[cfg(target_os = "linux")]
     {

@@ -64,26 +64,20 @@ fn ends_well(sandbox: bool) -> Result<bool, String> {
     let limit = CliTimeoutSecs::const_new::<30>();
     let mut runner = StdProcessRunner::with_clock_and_timeout(SystemClock::new(), limit);
     match runner.run(&spec) {
-        Ok(ran) => Ok(ran.exit == ProcessExit::SUCCESS),
+        Ok(ran) => {
+            let output = fs::read_to_string(place.0.join("out")).map_err(failed)?;
+            Ok(ran.exit == ProcessExit::SUCCESS
+                && output
+                    .lines()
+                    .any(|line| line == "final_context: [plan:plan.yaml filter:runnable, done]"))
+        }
         Err(ProcessError::TimedOut { .. }) => Ok(false),
         Err(error) => Err(format!("script: {error}")),
     }
 }
 
-/// Known flaw: `T-BUG-ANSWER-IS-HELD-WITHOUT-PS`. Remove `should_panic` with the fix.
 #[test]
-#[should_panic(expected = "sym does not take the answer of a worker that ended by itself")]
 fn an_answer_is_taken_without_ps() {
-    let open = ends_well(false);
-    if !matches!(open, Ok(true)) {
-        return;
-    }
-    let boxed = ends_well(true);
-    if boxed.is_err() {
-        return;
-    }
-    assert!(
-        matches!(boxed, Ok(true)),
-        "sym does not take the answer of a worker that ended by itself"
-    );
+    assert_eq!(ends_well(false), Ok(true));
+    assert_eq!(ends_well(true), Ok(true));
 }

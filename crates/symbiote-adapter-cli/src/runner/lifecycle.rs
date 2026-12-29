@@ -63,11 +63,8 @@ pub(super) fn execute_group_kill<C: ManagedChildPort>(child: &mut C) -> io::Resu
             child.kill_direct_child()
         }
         GroupKillOutcome::PermissionDenied => {
-            // On macOS/XNU, kill(-pgid, SIGKILL) returns EPERM both when only
-            // zombie processes remain in the group AND when living group
-            // members cannot be signaled. Never trust leader exit alone;
-            // confirm every member in the process group is a zombie, or is
-            // exiting already, without reaping the leader.
+            // An exited leader lets us proceed even with restricted visibility.
+            // The caller must still confirm that the group stopped.
             if child.probe_group_has_only_zombies().unwrap_or(false) {
                 Ok(())
             } else {

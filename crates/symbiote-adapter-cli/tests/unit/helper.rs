@@ -340,7 +340,7 @@ fn output_has_a_limit() {
 fn missing_helper_answer_never_counts_as_stopped_group() {
     use crate::runner::process_group::resolve_macos_group_probe;
 
-    let result = resolve_macos_group_probe(false, "", 42, &mut || {
+    let result = resolve_macos_group_probe(Err(io::ErrorKind::TimedOut.into()), 42, || {
         Err(io::Error::new(io::ErrorKind::TimedOut, "`/bin/kill` gave no answer"))
     });
     assert_eq!(kind(&result), Some(io::ErrorKind::TimedOut));

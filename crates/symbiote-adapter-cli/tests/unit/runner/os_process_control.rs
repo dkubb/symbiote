@@ -411,39 +411,68 @@ fn classifies_kill_outputs_and_validates_child_posix_pids() {
         super::super::classify_kill_zero_output(false, "kill: -99: No such process\n").ok(),
         Some(true)
     );
-    assert!(
+    assert_eq!(
         super::super::classify_kill_zero_output(false, "kill: -1: Operation not permitted\n")
-            .is_err()
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
     );
+    assert!(super::super::classify_kill_zero_output(false, "").is_err());
 }
 
 #[cfg(unix)]
 #[test]
-fn resolves_macos_group_probe_across_ps_and_kill_zero_outcomes() {
-    use std::io;
+fn resolves_macos_group_probe_across_ps_and_kill_zero_outcomes() -> std::io::Result<()> {
+    use std::io::ErrorKind;
 
+    use super::super::{Answer, classify_kill_zero_output, resolve_macos_group_probe};
+
+    let rows = |text: &str| Ok(Answer { succeeded: true, text: text.to_owned() });
+    let probe = |ps, success, text| {
+        resolve_macos_group_probe(ps, 42, || classify_kill_zero_output(success, text))
+    };
+    assert_eq!(probe(rows("42 42 Z+\n"), true, "")?, GroupProbeStatus::NoLiveMembers);
     assert_eq!(
-        super::super::resolve_macos_group_probe(true, "42 42 Z+\n", 42, &mut || Ok(false)).ok(),
-        Some(GroupProbeStatus::NoLiveMembers)
+        probe(rows("42 42 S+\n"), false, "No such process")?,
+        GroupProbeStatus::LiveMembersRemain
     );
-    assert_eq!(
-        super::super::resolve_macos_group_probe(true, "42 42 S+\n", 42, &mut || Ok(true)).ok(),
-        Some(GroupProbeStatus::LiveMembersRemain)
-    );
-    assert!(
-        super::super::resolve_macos_group_probe(true, "malformed\n", 42, &mut || Ok(true)).is_err()
-    );
-    assert_eq!(
-        super::super::resolve_macos_group_probe(false, "", 42, &mut || Ok(true)).ok(),
-        Some(GroupProbeStatus::NoLiveMembers)
-    );
-    assert!(super::super::resolve_macos_group_probe(false, "", 42, &mut || Ok(false)).is_err());
-    assert!(
-        super::super::resolve_macos_group_probe(false, "", 42, &mut || {
-            Err(io::Error::other("kill-zero-io-error"))
-        })
-        .is_err()
-    );
+    assert!(probe(rows("malformed\n"), false, "No such process").is_err());
+    let failed = Ok(Answer { succeeded: false, text: String::new() });
+    assert_eq!(probe(failed, false, "No such process")?, GroupProbeStatus::NoLiveMembers);
+
+    for error in [ErrorKind::PermissionDenied, ErrorKind::TimedOut] {
+        let missing = || Err(error.into());
+        assert_eq!(probe(missing(), true, "")?, GroupProbeStatus::LiveMembersRemain);
+        assert_eq!(
+            probe(missing(), false, "Operation not permitted")?,
+            GroupProbeStatus::RestrictedVisibility
+        );
+        assert_eq!(probe(missing(), false, "No such process")?, GroupProbeStatus::NoLiveMembers);
+        assert!(probe(missing(), false, "").is_err());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_late_ps_allows_the_stop_check_only_after_leader_exit() -> std::io::Result<()> {
+    use std::io::ErrorKind;
+
+    use super::super::Answer;
+    use super::super::process_group::resolve_macos_group_kill;
+
+    let pid = PosixPid::const_new::<42>();
+    let late = |probe| resolve_macos_group_kill(Err(ErrorKind::TimedOut.into()), pid, probe);
+    assert!(!late(|_| Ok(false))?);
+    assert!(late(|leader| Ok(leader.as_u32() == 42))?);
+    assert!(!late(|_| Err(nix::errno::Errno::ECHILD.into()))?);
+    assert_eq!(late(|_| Err(ErrorKind::Other.into())).unwrap_err().kind(), ErrorKind::Other);
+
+    let live = Answer { succeeded: true, text: "42 42 Z\n43 42 S\n".to_owned() };
+    assert!(!resolve_macos_group_kill(Ok(live), pid, |_| Ok(true))?);
+    let exiting = Answer { succeeded: true, text: "42 42 ?E\n".to_owned() };
+    assert!(resolve_macos_group_kill(Ok(exiting), pid, |_| Ok(false))?);
+    Ok(())
 }
 
 #[test]

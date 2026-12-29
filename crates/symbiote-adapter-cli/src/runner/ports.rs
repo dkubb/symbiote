@@ -850,10 +850,8 @@ pub trait ManagedChildPort: Send {
 
     /// Send a termination signal to the child's managed process group.
     ///
-    /// Returning [`GroupKillOutcome::PermissionDenied`] triggers a
-    /// [`Self::probe_group_has_only_zombies`] inspection so macOS/XNU
-    /// zombie-only `EPERM` responses can be distinguished from living
-    /// unkillable members.
+    /// Returning [`GroupKillOutcome::PermissionDenied`] triggers
+    /// [`Self::probe_group_has_only_zombies`] before stop confirmation.
     ///
     /// # Errors
     ///
@@ -871,10 +869,10 @@ pub trait ManagedChildPort: Send {
     /// Returns [`io::Error`] if signaling the direct child fails.
     fn kill_direct_child(&mut self) -> io::Result<()>;
 
-    /// Probe whether every remaining member of the child's process group is a
-    /// zombie or already exiting (including the unreaped leader) after
-    /// [`GroupKillOutcome::PermissionDenied`]. None of them can be signaled, so
-    /// the kill has nothing left to do.
+    /// Check for a group of zombies or exiting members after a refused kill.
+    /// When the group cannot be inspected, an unreaped leader that has exited
+    /// suffices to proceed to [`Self::probe_group_stopped`]. A positive result
+    /// alone never confirms termination.
     ///
     /// Defaults to `Ok(false)` (fail-closed).
     ///
