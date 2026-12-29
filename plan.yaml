@@ -1281,6 +1281,14 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-REJECTED-PROPOSAL-BLOCKS-LATER-ONES
+  - T-BUG-REVIEW-ONLY-FIRST-FILE
+  - T-BUG-REVIEW-SPLITS-CODE-IN-POLICY-TEXT
+  - T-BUG-WATCH-PASSES-BECOME-WEAKNESSES
+  - T-BUG-BACKTEST-ACCEPTS-BROKEN-BUILD
+  - T-BUG-BACKTEST-ACCEPTS-SCAN-OF-NO-FILES
+  - T-BUG-BACKTEST-ACCEPTS-UNKNOWN-LINT
+  - T-BUG-REVIEW-MISSES-UNWRAP-BY-PATH
+  - T-BUG-REVIEW-SKIPS-CODE-AFTER-SLASHES
 - id: T-VERIFY-ANTI-SELF-GRADING-COMMIT-PATHS-AND-CODEOWNERS
   title: Enforce product-vs-SDLC commit paths and add CODEOWNERS
   description: 'Maturity: publishable. Phoenix audit F-05 and F-06 follow-up: (1) add .github/CODEOWNERS covering /spec/, /skills/, /docs/, /.github/, /.cargo/, and /xtask/; (2) add a mechanical check in cargo xtask commit-msg or verify enforcing AGENTS.md''s product-vs-SDLC commit-separation rule (rejecting non-bootstrap commits that mix crates/* or apps/* edits with skills/* or spec/PREFERENCES.md governance edits unless explicitly ratified); (3) add a pre-archive provenance checklist/check ensuring enduring negative knowledge from T-Q-* and T-ARCH-* tasks is folded into live spec/ or module docstrings before tasks move to docs/plan-archive.yaml. Pass dag-chart validate, cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
