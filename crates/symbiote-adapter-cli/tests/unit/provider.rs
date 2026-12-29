@@ -1048,6 +1048,22 @@ mod extract_cli_assistant_text {
         ));
     }
 
+    /// `agy` 1.6.3 answers like this when the model wanted to run a command and nobody could allow
+    /// it. The reason must not be that text is missing.
+    ///
+    /// Known flaw: `T-BUG-DENIED-ACTION-LOOKS-LIKE-NO-ANSWER`. Remove `should_panic` with the fix.
+    #[test]
+    #[should_panic(expected = "the error does not say that an action was denied")]
+    fn says_that_agy_denied_an_action() {
+        let receipt = r#"{"status":"SUCCESS","response":"","num_turns":1,"denied_actions":[{"action":"command","display_name":"Bash"}]}"#;
+        let error = extract_cli_assistant_text(CliProviderKind::Agy, receipt)
+            .map_err(|error| error.to_string());
+        assert!(
+            error.as_ref().is_err_and(|text| text.contains("denied")),
+            "the error does not say that an action was denied: {error:?}"
+        );
+    }
+
     #[test]
     fn rejects_non_string_status_missing_status_and_unknown_agy_receipt_objects() {
         for non_string_status in [
