@@ -397,9 +397,20 @@ Feature: Symbiote composition root and CLI/session policy binary
       When the provider of the first PlanTask answers another outcome and then outcome 1
       Then run-plan quotes the earlier answer in one second prompt, and the dependent PlanTask runs after the corrected answer
       When the provider answers another outcome twice, or answers outcome 2
-      Then the Job is Failed, the provider is not asked again, and the dependent PlanTask does not start
+      Then the Job is Failed, the provider is not asked again in this run, and the dependent PlanTask does not start
       And a child Transition spliced from a PatternCatalog keeps accepting any valid GuardTag outcome
       And independent plan outcome checks track Jobs by scope and transition place, preserve exact declared Context order without sorting, and fail closed on unknown progress events
+
+    @APP-51
+    Scenario: Resume a plan after a provider failure
+      Given an active durable plan with failed work
+      When the user resumes the plan
+      Then each failed step gets one new Job with the same input and working directory
+      And progress names the task and the earlier failure
+      And the prompt explains the earlier failure and asks the worker to continue unfinished work
+      And a failure in this run waits for another resume
+      And after three failed tries the user sees the limit and no new Job starts for that step
+      But an explicit answer of not done stays final even on resume
 
   Rule: CLI status inspection and operator reconciliation surface and isolate multiple concurrent Sessions in one durable directory
 
@@ -420,7 +431,8 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then run-plan executes each marked command in order in the task worktree with its usual time limit
       And a nonzero exit adds bounded output to the first worker prompt without spending a try
       And a pass, timeout or failure to start stops the task with a nonzero run exit and a sentence naming the gate and reason
-      And a resume after a recorded trial keeps its result and Context without repeating it
+      And a resume keeps a completed trial and its Context but retries a trial that timed out or could not run
+      And only the last Job of that trial can explain a later halt
       And unmarked commands and --gate-cmd run only after work
       And all commands still run in order after a done claim until one fails
 
@@ -502,7 +514,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       When sym status, sym reconcile and run-plan --resume work on that disk after each fault
       Then each event that was printed before any of the faults is in the event log
       And sym status reports completed only if each PlanTask succeeded, and idle only if a PlanTask failed
-      And no PlanTask that ended according to the event log starts again
+      And only an eligible provider failure from a previous run permits one more attempt at a PlanTask that ended in the log
       And a Session that sym status reports as not_started can be started
       And once the faults stop, the Session ends within three runs with the Context of its plan, or halts because a PlanTask of the plan failed
 

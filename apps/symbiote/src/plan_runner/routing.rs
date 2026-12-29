@@ -410,6 +410,14 @@ pub(super) fn render_task_instructions(task: &BoundTask) -> Result<PromptText, A
     checked_prompt_text(text)
 }
 
+/// Build the same route on first submission and after a provider failure.
+pub(super) fn task_route(instructions: PromptText, working_dir: WorkingDir) -> TaskRoute {
+    TaskRoute::Cli(
+        CliTaskRoute::new(Some(instructions), Some(working_dir))
+            .with_answer_rule(AnswerRule::DoneOrNotDone),
+    )
+}
+
 pub(super) fn insert_plan_route(
     router: &mut CapabilityTaskRouter,
     route_key: TaskRouteKey,
@@ -455,12 +463,8 @@ fn route_plan_binding(
         ),
         TaskBindingBody::Task(task) => {
             let working_dir = workdirs_by_task.get(task.task_id()).unwrap_or(fallback_dir).clone();
-            let route_res = render_task_instructions(task).map(|instructions| {
-                TaskRoute::Cli(
-                    CliTaskRoute::new(Some(instructions), Some(working_dir.clone()))
-                        .with_answer_rule(AnswerRule::DoneOrNotDone),
-                )
-            });
+            let route_res = render_task_instructions(task)
+                .map(|instructions| task_route(instructions, working_dir.clone()));
             (
                 route_res.map(Some),
                 CompiledStepSummary::Task {

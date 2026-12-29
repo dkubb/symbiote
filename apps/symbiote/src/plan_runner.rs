@@ -9,6 +9,7 @@ mod gates;
 mod ndjson;
 mod platform;
 mod resume;
+mod retry;
 mod routing;
 mod types;
 
@@ -897,22 +898,30 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: ClockPort + Clone, T: Temp
                             recovered_session,
                             recovered_count,
                         ));
-                        let mut tracker = WorktreeProvenanceTracker::new(
-                            &canonical_dir,
-                            &mut provenance_artifacts,
-                            steps,
-                            active_starts,
-                        );
-                        drive_plan_coordinator(
+                        retry::retry_failed_steps(
                             &mut coord,
                             recovered_session,
                             &resumed_params,
-                            Some(&mut tracker),
-                            interrupt,
-                            wait,
                             progress,
-                            warning_sink,
                         )
+                        .and_then(|()| {
+                            let mut tracker = WorktreeProvenanceTracker::new(
+                                &canonical_dir,
+                                &mut provenance_artifacts,
+                                steps,
+                                active_starts,
+                            );
+                            drive_plan_coordinator(
+                                &mut coord,
+                                recovered_session,
+                                &resumed_params,
+                                Some(&mut tracker),
+                                interrupt,
+                                wait,
+                                progress,
+                                warning_sink,
+                            )
+                        })
                     })
                 })
             })

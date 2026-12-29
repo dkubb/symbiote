@@ -156,7 +156,7 @@ pub(super) fn format_plan_fact_progress_ndjson(
     payload.to_string()
 }
 
-fn plan_fact_progress_json(
+pub(super) fn plan_fact_progress_json(
     accepted: &Accepted<Fact>,
     compiled: &CompiledPlan,
     failure_diagnostic: Option<&CliFailureDiagnostic>,

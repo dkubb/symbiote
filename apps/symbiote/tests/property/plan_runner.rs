@@ -6570,6 +6570,29 @@ tasks:
     }
 }
 
+mod failure_retries {
+    use super::super::tests::failure_retries::{check_limit, check_not_done, check_parallel};
+    use super::PropPlanDir;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn retries_only_failed_steps(code in 1u8..=255, prose in "[A-Za-z]{1,32}") {
+            check_parallel(&PropPlanDir::new()?.0, code)?;
+            check_limit(&PropPlanDir::new()?.0, &prose)?;
+            check_not_done(&PropPlanDir::new()?.0, &prose)?;
+        }
+
+        #[cfg(feature = "sim")]
+        #[test]
+        fn preserves_the_queued_attempt_and_its_result_after_a_crash(delta in "[a-z]{1,64}") {
+            super::super::tests::failure_retries::check_queued_retry(&PropPlanDir::new()?.0, &delta)?;
+        }
+    }
+}
+
 mod gate_trials {
     use super::super::tests::gate_trials::{
         check_failed_work, check_first_attempt, check_gate_in_worktree, check_limits,

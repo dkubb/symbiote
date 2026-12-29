@@ -1478,11 +1478,6 @@ fn drive_plan_coordinator_dyn(
         warning_sink,
     );
     telemetry.release_signal_emitter(warning_sink);
-    if matches!(result, Err(AppError::SessionHalted(_)))
-        && let Some(error) = gate_trial_halt(coord.view(), params.steps)
-    {
-        return Err(error);
-    }
     result
 }
 
@@ -1506,12 +1501,9 @@ fn gate_trial_halt(view: ExecutionView<'_>, steps: &[CompiledStepSummary]) -> Op
             }
             _ => return None,
         };
-        let step = view.job(*job).and_then(|record| {
-            steps.iter().find(|step| {
-                (record.scope, record.transition, record.capability)
-                    == (ROOT_SCOPE_ID, step.transition_id(), step.capability_id())
-            })
-        });
+        // Every replacement leaves its predecessor Retried, even if it too was replaced.
+        let record = view.job(*job).filter(|record| record.phase() != JobPhase::Retried)?;
+        let step = super::retry::plan_step(record, steps);
         let Some(CompiledStepSummary::GateTrial { command, task_id, .. }) = step else {
             return None;
         };
@@ -1546,7 +1538,7 @@ where
     T: TempIdPort,
     A: ArtifactStore,
 {
-    drive_plan_coordinator_dyn(
+    let result = drive_plan_coordinator_dyn(
         coord,
         session_id,
         params,
@@ -1555,7 +1547,15 @@ where
         wait,
         progress,
         warning_sink,
-    )
+    );
+    if matches!(result, Err(AppError::SessionHalted(_)))
+        && let Some(error) =
+            super::retry::limit_error(coord.view(), coord.store(), session_id, params.steps)
+                .or_else(|| gate_trial_halt(coord.view(), params.steps))
+    {
+        return Err(error);
+    }
+    result
 }
 
 #[expect(

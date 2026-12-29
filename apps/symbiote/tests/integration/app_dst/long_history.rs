@@ -11,8 +11,7 @@
 //!
 //! After each run and reconcile:
 //! - each event that was ever printed before a fault is in the log;
-//! - a task that ended according to the log did so once, as its plan says, and never starts
-//!   again;
+//! - an attempt ends once and only a provider failure from a prior run may be retried;
 //! - `sym status` says completed only if each task ended well, idle only if a task failed, and
 //!   that nothing started only if the log is empty and no event was printed. It never says
 //!   corrupt or stuck.
@@ -28,7 +27,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use symbiote::{AppError, HaltKind, StatusDisposition};
+use symbiote::{AppError, StatusDisposition};
 use symbiote_runtime::sync_probe::with_sync;
 use symbiote_sim::{DirOrder, PowerDisk, PowerNode, SimRng};
 
@@ -172,12 +171,16 @@ impl World {
 
     /// Compare the log with all that was printed, and with the tasks that ended before.
     /// `seen` has the starts of tasks that ended in the last run, at that moment.
-    fn check_log(&mut self, seen: &BTreeMap<String, u32>) -> Result<(), String> {
+    fn check_log(
+        &mut self,
+        before: &BTreeSet<String>,
+        seen: &BTreeMap<String, u32>,
+    ) -> Result<(), String> {
         let ids = self.log_ids()?;
         if let Some(gone) = self.printed.difference(&ids).next() {
             return Err(format!("event {gone} was printed, and is lost"));
         }
-        let mut ends = ends_in_log(&self.session.state_dir)?;
+        let mut ends = ends_in_log(&self.session.state_dir, &self.session.model, before)?;
         for (task, end) in &mut ends {
             let now = starts_of(&self.session.world, task);
             // A power loss can take an end that no one saw. Then the task may start again.
@@ -246,7 +249,7 @@ impl World {
                 return Err("a reconcile lost events that were in the log".to_owned());
             }
         }
-        self.check_log(&BTreeMap::new())
+        self.check_log(&before, &BTreeMap::new())
     }
 
     /// Run or resume the session. `None` is a fault.
@@ -256,6 +259,7 @@ impl World {
         crash_after: usize,
         power_fails: bool,
     ) -> Result<Option<Result<Vec<String>, AppError>>, String> {
+        let before = self.log_ids()?;
         let settings = self.settings.clone();
         let power = Rc::clone(&self.power);
         let mut printed = Vec::new();
@@ -285,7 +289,7 @@ impl World {
         self.tell(format_args!("; {} events", printed.len()));
         printed.truncate(lost.unwrap_or(usize::MAX));
         self.printed.extend(printed);
-        self.check_log(&seen)?;
+        self.check_log(&before, &seen)?;
         if lost.is_some() {
             return Ok(None);
         }
@@ -392,7 +396,7 @@ fn live_and_finish(world: &mut World) -> Result<(), String> {
                 }
                 return check_end(world);
             }
-            Some(Err(AppError::SessionHalted(HaltKind::Idle))) if !can_complete => {
+            Some(Err(error)) if !can_complete && super::expected_halt(&error, &world.ended) => {
                 check_end(world)?;
                 if std::mem::replace(&mut world.history.halted, true) || calm {
                     return Ok(());
