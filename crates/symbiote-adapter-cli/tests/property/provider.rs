@@ -176,6 +176,16 @@ mod extract_cli_assistant_text {
             let codex_out = extract_cli_assistant_text(CliProviderKind::Codex, &codex_stream);
             prop_assert_eq!(codex_out, Ok(body));
         }
+
+        #[test]
+        fn refuses_blank_output_of_both_providers(blank in "[ \t\r\n]{0,16}") {
+            for provider in [CliProviderKind::Agy, CliProviderKind::Codex] {
+                prop_assert_eq!(
+                    extract_cli_assistant_text(provider, &blank),
+                    Err(crate::provider::CliGatewayError::EmptyOutput)
+                );
+            }
+        }
     }
 }
 
