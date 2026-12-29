@@ -1730,6 +1730,14 @@ tasks:
   depends_on:
   - T-AUDIT-DATA-MODEL-APP
   - T-AUDIT-DATA-MODEL-XTASK
+- id: T-VERIFY-SIBLING-MOD-BLANK-LINE
+  title: Enforce blank lines between adjacent sibling inline mod blocks
+  description: 'Maturity: publishable. Aligned with rust-test-isolator PR #83 (which caught 140 unseparated sibling inline mod blocks): stable rustfmt does not force a separating blank line between adjacent inline mod blocks (common in RTI-style mod <owner> { mod <method> { ... } } test suites), and symbiote currently has 7 unseparated sibling inline mod blocks across 6 test files (symbiote-runtime, symbiote-context, symbiote-atlas). Build: (1) Fix all existing unseparated sibling inline mod blocks across crates/, apps/, and xtask/ (both src/ and tests/) in a dedicated Fix commit. (2) Add a syn-based check in xtask/src/verify_checks/source_hygiene.rs enforcing at least one blank line between adjacent sibling inline mod blocks across files, nested modules, function blocks, and verus! blocks (ignoring string literals), with positive, negative-control, and workspace tests and full provenance descriptor in xtask/src/verify_checks/mod.rs. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-VERIFY-BLACKBOX-UNIT-PROP-IMPORTS
+  - T-VERIFY-TEST-LAYOUT-MODULE-GRAPH
 - id: T-VERIFY-TIER3-FS-CONFINEMENT-AND-STATE-DIR-OWNERSHIP
   title: Confine Tier-3 std::fs and enforce state-dir ownership
   description: 'Maturity: publishable. Phoenix audit F-01 follow-up: (1) confine direct std::fs operations out of Tier 3 orchestration (crates/symbiote-babl-runner/src/{watch,backtest,review,babl_f,types}.rs [50 sites] and crates/symbiote-adapter-cli/src/worker/schema_temp.rs [15 sites]) behind injectable symbiote-runtime/adapter persistence ports with symbiote-sim fault-injected equivalents; (2) encapsulate .symbiote-state/ directory layout inside symbiote-runtime::SessionPersistence so apps/symbiote/src/plan_runner/* and status.rs stop performing cross-boundary raw file/temp-file inspection; (3) optionally bring babl_signals.jsonl to hash-chained line_digest parity with V3 event_log.jsonl; (4) enforce Tier-3 std::fs confinement mechanically in cargo xtask verify. Pass dag-chart validate, cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
