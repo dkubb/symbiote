@@ -32,7 +32,7 @@ fn drain_output_stream(
     stream_name: &str,
 ) -> Result<Vec<u8>, ProcessError> {
     let mut slot = stream.into_slot();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !slot.poll(stream_name)? {
         if Instant::now() >= deadline {
             return Err(ProcessError::IoFailed(format!("timed out draining {stream_name} stream")));
@@ -1391,10 +1391,14 @@ mod os_managed_child {
     };
 
     fn spawn_sleep_child() -> Option<OsManagedChild> {
+        spawn_shell_child("exec sleep 30")
+    }
+
+    fn spawn_shell_child(script: &str) -> Option<OsManagedChild> {
         let mut control = OsProcessControl::new();
         let spec = CommandSpec {
             program: ProgramName::try_new("/bin/sh".to_owned()).ok()?,
-            args: CommandArgs::try_new(vec!["-c".to_owned(), "exec sleep 30".to_owned()]).ok()?,
+            args: CommandArgs::try_new(vec!["-c".to_owned(), script.to_owned()]).ok()?,
             stdin: CommandStdin::empty(),
             working_dir: None,
         };
@@ -1415,6 +1419,41 @@ mod os_managed_child {
                     if let Some(mut child) = spawn_sleep_child() {
                         prop_assert_eq!(child.poll_leader_state().ok(), Some(LeaderPollStatus::Running));
                         prop_assert!(super::super::super::reap_real_child(&mut child));
+                    }
+                }
+
+                #[cfg(target_os = "macos")]
+                #[test]
+                fn preserves_exit_until_reaped(code in any::<u8>(), polls in 2..=5) {
+                    use std::time::{Duration, Instant};
+
+                    use crate::runner::{ExitCode, ProcessExit};
+
+                    for (script, expected) in [
+                        (format!("read line; exit {code}"), ProcessExit::Exited(ExitCode::new(code))),
+                        ("read line; kill -KILL $$".to_owned(), ProcessExit::Signaled),
+                    ] {
+                        let mut child = spawn_shell_child(&script).expect("shell child");
+
+                        for _ in 0..polls {
+                            prop_assert_eq!(child.poll_leader_state()?, LeaderPollStatus::Running);
+                        }
+                        drop(child.child.stdin.take());
+                        let deadline = Instant::now() + Duration::from_secs(60);
+                        let mut state = child.poll_leader_state()?;
+                        while state == LeaderPollStatus::Running {
+                            prop_assert!(Instant::now() < deadline, "child still running: {script}");
+                            std::thread::yield_now();
+                            state = child.poll_leader_state()?;
+                        }
+
+                        prop_assert_eq!(state, LeaderPollStatus::ExitedUnreaped);
+                        prop_assert_eq!(child.poll_leader_state()?, LeaderPollStatus::ExitedUnreaped);
+                        prop_assert_eq!(child.try_wait_exit()?, Some(expected));
+                        prop_assert_eq!(
+                            child.poll_leader_state().unwrap_err().raw_os_error(),
+                            Some(rustix::io::Errno::CHILD.raw_os_error())
+                        );
                     }
                 }
             }

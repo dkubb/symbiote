@@ -716,7 +716,7 @@ pub(super) fn probe_process_group_stopped(pgid: PosixPid) -> io::Result<GroupPro
     }
 }
 
-#[cfg(any(all(unix, not(target_os = "linux")), test))]
+#[cfg(any(all(unix, not(any(target_os = "linux", target_os = "macos"))), test))]
 pub(super) fn parse_ps_leader_is_zombie(stdout: &str) -> Option<bool> {
     let mut lines = stdout.lines().map(str::trim).filter(|line| !line.is_empty());
     let stat = lines.next()?;
@@ -800,13 +800,26 @@ pub(super) fn probe_linux_leader_is_zombie_in(
 
 #[cfg(unix)]
 pub(super) fn probe_leader_is_zombie(pid: PosixPid) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::io::{Errno, retry_on_intr};
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        // Keep the leader waitable until the runner has checked its process group.
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        Pid::from_raw(pid.as_u32().cast_signed())
+            .ok_or(Errno::INVAL)
+            .and_then(|pid| retry_on_intr(|| waitid(WaitId::Pid(pid), options)))
+            .map(|status| status.is_some())
+            .map_err(|error| io::Error::from_raw_os_error(error.raw_os_error()))
+    }
     #[cfg(target_os = "linux")]
     {
         probe_linux_leader_is_zombie_in(std::path::Path::new("/proc"), pid, &mut |pid_arg| {
             ask("/bin/ps", &["-o", "stat=,nlwp=", "-p", pid_arg], Reads::Stdout)
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let pid_arg = pid.as_u32().to_string();
         ask("/bin/ps", &["-o", "stat=", "-p", &pid_arg], Reads::Stdout).and_then(|output| {

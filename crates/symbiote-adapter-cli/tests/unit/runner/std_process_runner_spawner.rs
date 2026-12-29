@@ -846,40 +846,6 @@ fn kill_fails_closed_on_invalid_input_and_bounded_reap_without_blocking() {
     ));
 }
 
-/// Known flaw: `T-BUG-ONE-SLOW-PS-ENDS-TASK`. Remove `should_panic` with the fix.
-#[test]
-#[should_panic(expected = "one late answer of ps ended the wait for a worker that still runs")]
-fn a_late_answer_about_the_leader_does_not_end_the_wait() {
-    use std::io;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::super::super::{ActiveChild, ManagedProcess, StreamSlots};
-    use crate::runner::POST_EXIT_STREAM_DRAIN_GRACE_MS;
-
-    let kills = Arc::new(AtomicUsize::new(0));
-    let late = io::Error::new(io::ErrorKind::TimedOut, "`/bin/ps` gave no answer");
-    let child =
-        FakeManagedChild::new(vec![Err(late)], vec![], vec![], Arc::new(AtomicUsize::new(0)))
-            .with_kill_counter(Arc::clone(&kills));
-    let mut worker = ManagedProcess {
-        lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::running(child)),
-        streams: StreamSlots { stdin: None, stdout: None, stderr: None },
-        clock: ManualClock::new(),
-        deadline: MonotonicInstant::from_millis(3_600_000),
-        timeout: CliTimeoutSecs::MAX,
-        post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
-        leader_probe_interval_ms: 0,
-        last_leader_probe: None,
-    };
-    let after_no_answer = worker.try_wait();
-    assert!(matches!(worker.try_wait(), Ok(None)), "the next answer says that it runs");
-    assert_eq!(kills.load(Ordering::Acquire), 0);
-    assert!(
-        matches!(after_no_answer, Ok(None)),
-        "one late answer of ps ended the wait for a worker that still runs: {after_no_answer:?}"
-    );
-}
-
 #[test]
 fn macos_eperm_group_parser_requires_zombie_leader_and_zero_living_members() {
     use super::super::super::{

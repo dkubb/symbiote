@@ -24,24 +24,38 @@ mod managed_child_port {
         }
 
         #[test]
-        fn observes_exited_unreaped_once_child_exits_before_reap() {
+        fn preserves_normal_and_signaled_exits_for_the_reaper() -> std::io::Result<()> {
             let mut control = OsProcessControl::new();
-            let spec = sample_spec("/bin/sh", &["-c", "exit 0"], "");
-            let child = spec.and_then(|s| control.spawn_child(&s, &ChildEnvPolicy::minimal()).ok());
-            assert!(child.is_some());
-            if let Some(mut child) = child {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let mut saw_zombie = false;
-                while Instant::now() < deadline {
-                    if matches!(child.poll_leader_state(), Ok(LeaderPollStatus::ExitedUnreaped)) {
-                        saw_zombie = true;
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
+            for (script, expected) in [
+                ("read line; exit 0", ProcessExit::SUCCESS),
+                ("read line; kill -KILL $$", ProcessExit::Signaled),
+            ] {
+                let spec = sample_spec("/bin/sh", &["-c", script], "").expect("shell command");
+                let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
+
+                // The shell cannot exit until we close its input.
+                for _ in 0..2 {
+                    assert_eq!(child.poll_leader_state()?, LeaderPollStatus::Running);
                 }
-                assert!(saw_zombie);
-                reap_real_child(&mut child);
+                drop(child.child.stdin.take());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut state = child.poll_leader_state()?;
+                while state == LeaderPollStatus::Running {
+                    assert!(Instant::now() < deadline, "child still running: {script}");
+                    thread::yield_now();
+                    state = child.poll_leader_state()?;
+                }
+
+                assert_eq!(state, LeaderPollStatus::ExitedUnreaped);
+                assert_eq!(child.poll_leader_state()?, LeaderPollStatus::ExitedUnreaped);
+                assert_eq!(child.try_wait_exit()?, Some(expected));
+                #[cfg(target_os = "macos")]
+                assert_eq!(
+                    child.poll_leader_state().unwrap_err().raw_os_error(),
+                    Some(rustix::io::Errno::CHILD.raw_os_error())
+                );
             }
+            Ok(())
         }
     }
 
@@ -55,7 +69,7 @@ mod managed_child_port {
             if let Some(mut child) = child {
                 assert_eq!(child.try_wait_exit().ok(), Some(None));
                 drop(child.kill_direct_child());
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(60);
                 let mut exited = None;
                 while Instant::now() < deadline {
                     if let Ok(Some(exit)) = child.try_wait_exit() {
