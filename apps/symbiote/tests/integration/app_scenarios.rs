@@ -6,6 +6,9 @@
     reason = "tests exercise real OS clocks, threads, or subprocess fixtures"
 )]
 
+#[cfg(unix)]
+#[path = "app_scenarios/long_log.rs"]
+mod long_log;
 #[path = "app_scenarios/run_signals.rs"]
 mod run_signals;
 #[cfg(unix)]
