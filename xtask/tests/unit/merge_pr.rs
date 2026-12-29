@@ -1544,5 +1544,7 @@ fn run_with_runner_propagates_topology_ancestor_and_ls_remote_errors() {
     }
 }
 
+#[path = "merge_pr/feature_head_ci.rs"]
+mod feature_head_ci;
 #[path = "merge_pr/moved_pr_head.rs"]
 mod moved_pr_head;
