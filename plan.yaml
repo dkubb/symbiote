@@ -12,6 +12,26 @@ tasks:
   description: 'Maturity: publishable. High value: a person can put what they learned into the tasks that still wait. Decision of the project owner on 2026-12-28: a task that did not start is still open to change, right up until it starts. Today run-plan reads plan.yaml once. A resume compares the whole plan with the session and refuses each difference as a drifted plan (verify_resumed_plan in apps/symbiote/src/plan_runner/resume.rs and apps/symbiote/src/plan_runner/bindings.rs), and a running plan ignores edits. Tests, all in apps/symbiote/tests/integration/gate_loop.rs and marked should_panic; remove the marks with the work: a_resume_accepts_the_completed_mark_of_a_finished_task, a_resume_takes_the_new_text_of_a_task_that_did_not_start, a_running_plan_takes_the_new_text_of_a_task_that_did_not_start. Rules: (1) Take a new title or description of a task that has no submitted job, on a resume and during a run. (2) Accept the completed mark of a task that this session finished. The compiled plan leaves completed tasks out today, so the workflow differs. (3) Refuse a changed text of a task that is running or finished, and a completed mark of a task that this session did not finish, and name the task and the change in the error. Suggestions: (4) Read the plan again just before a task is submitted, bind its text at that moment, and record the text or its digest in the event log, so that a resume and sym status know what the worker got. (5) An edit can be half written or invalid when it is read during a run. Keep the last valid text, tell the user, and do not stop the run. (6) A gate and a new try after a refusal should use the text of the first try; decide and write that down. (7) Not decided: added or removed tasks and changed dependencies. They change the workflow of the session, so keep the refusal for now, with an error that names the change, and ask the owner before more. (8) resume_fails_closed_when_plan_bindings_or_workflow_drifted in apps/symbiote/tests/unit/plan_runner.rs expects some of the old refusals. Write the rules as a scenario in spec/features/app.feature first. No trial was made. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage and cargo xtask commit-msg.'
   status: pending
   assignee: https://github.com/dkubb
+- id: T-ADD-GATE-JUDGE-WITHOUT-RTI
+  title: Judge a change with coverage and mutants if rti cannot
+  description: |-
+    Maturity: publishable. cargo xtask gate --level publishable fails if rti cannot judge a change, even if the change is good. On 2026-12-29 this stopped three changes in one day:
+    1. --task-timeout: an older test module in a changed file has no public owner.
+    2. The fix for long worker logs: an ambiguous test owner first, and then a file watcher that got no events.
+    3. The repro for a slow ps: it added one test, and rti reported spawn_with_env_policy, which the change did not touch, as uncovered.
+    Each time, coverage of both suites and cargo mutants on the changed lines gave the answer, and cargo mutants found four gaps in the tests that the authors had missed.
+
+    Let the gate do that by itself:
+    1. If rti ends as incomplete (exit code 2), run the fixed tests alone and the property tests alone with coverage, and then cargo mutants with --in-diff on the changed packages.
+    2. Judge only the files that the change touches. CI measures the whole workspace, so one package measured alone shows gaps in other files that are none. A false gap made a worker write tests for a file outside its task.
+    3. A mutation passes if a test fails, if it does not compile, or if a test fails before the time limit. A mutation that only runs out of time is reported. A survivor fails the gate, with file, line and mutation.
+    4. Some survivors change nothing, for example | and ^ on flags that share no bit. Do not add a list of exceptions. Say in the message that the code can be written so that the mutation is not possible.
+    5. Say in the last line which way judged the change. An exit code 1 of rti stays a failure.
+    6. Bound the time. 93 mutations took 26 minutes on a busy machine with three at a time. If more mutations than the limit are found, say so and fail. Never pass on a part of them.
+
+    xtask and the tests of the gate need full coverage in both suites. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify and cargo xtask commit-msg.
+  status: pending
+  assignee: https://github.com/dkubb
 - id: T-ADD-GATE-TRIAL-BEFORE-WORK
   title: Run the gate of a fix before the work and expect it to fail
   description: |-
