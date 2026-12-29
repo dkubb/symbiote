@@ -9,6 +9,9 @@
 #[cfg(unix)]
 #[path = "app_scenarios/long_log.rs"]
 mod long_log;
+#[cfg(target_os = "macos")]
+#[path = "app_scenarios/no_ps.rs"]
+mod no_ps;
 #[path = "app_scenarios/run_signals.rs"]
 mod run_signals;
 #[cfg(unix)]
