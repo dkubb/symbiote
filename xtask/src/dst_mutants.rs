@@ -59,12 +59,12 @@ struct CommandSpec {
     envs: Vec<(OsString, OsString)>,
 }
 
-struct TempDiffFile {
+pub(crate) struct TempDiffFile {
     path: PathBuf,
 }
 
 impl TempDiffFile {
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -304,7 +304,10 @@ fn write_diff_bytes(
         .map_err(|err| format!("failed to write temporary diff `{}`: {err}", path.display()))
 }
 
-fn write_temp_diff_file(isolated_dir: &Path, diff_bytes: &[u8]) -> Result<TempDiffFile, String> {
+pub(crate) fn write_temp_diff_file(
+    isolated_dir: &Path,
+    diff_bytes: &[u8],
+) -> Result<TempDiffFile, String> {
     write_temp_diff_file_with(
         isolated_dir,
         diff_bytes,

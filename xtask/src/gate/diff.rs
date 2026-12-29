@@ -40,7 +40,7 @@ pub(super) fn inspect(root: &Path, options: &Options) -> Result<Changes, String>
     inspect_with(root, options, &mut git)
 }
 
-type GitRunner<'a> = &'a mut dyn FnMut(&Path, &[&str]) -> Result<String, String>;
+pub(super) type GitRunner<'a> = &'a mut dyn FnMut(&Path, &[&str]) -> Result<String, String>;
 
 pub(super) fn inspect_with(
     root: &Path,

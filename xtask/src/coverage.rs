@@ -108,13 +108,13 @@ struct CoverageConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CommandSpec {
+pub(crate) struct CommandSpec {
     program: OsString,
-    args: Vec<OsString>,
-    envs: Vec<(OsString, OsString)>,
+    pub(crate) args: Vec<OsString>,
+    pub(crate) envs: Vec<(OsString, OsString)>,
 }
 
-fn table_declares_property_test_binary(table: &toml::Table) -> bool {
+pub(crate) fn table_declares_property_test_binary(table: &toml::Table) -> bool {
     table.get("test").and_then(toml::Value::as_array).is_some_and(|tests| {
         tests.iter().any(|entry| {
             entry.as_table().and_then(|tbl| tbl.get("name")).and_then(toml::Value::as_str)
@@ -254,6 +254,25 @@ fn build_xtask_command_specs_with(
         envs,
     };
     (clean, test_run, report)
+}
+
+/// Keep the suite, seed and clean step identical to CI. The gate also needs
+/// the per-function records to locate misses in a file's summary.
+pub(crate) fn gate_commands(
+    toolchain: &CoverageToolchain,
+    suite: CoverageSuite,
+    xtask: bool,
+    packages: &[String],
+    property_binary: bool,
+) -> [CommandSpec; 3] {
+    let build = if xtask { build_xtask_command_specs_with } else { build_command_specs_with };
+    let (clean, mut test, mut report) =
+        build(OsStr::new("cargo"), toolchain.as_str(), suite, property_binary, &[]);
+    if let Some(index) = test.args.iter().position(|arg| arg == "--workspace") {
+        test.args.splice(index..=index, packages.iter().map(OsString::from));
+    }
+    report.args.retain(|arg| arg != "--summary-only");
+    [clean, test, report]
 }
 
 fn format_command_spec(spec: &CommandSpec) -> String {
@@ -411,7 +430,9 @@ fn run_with_cargo(
     xtask_gate
 }
 
-fn resolve_coverage_toolchain(override_value: Option<&OsStr>) -> Result<CoverageToolchain, String> {
+pub(crate) fn resolve_coverage_toolchain(
+    override_value: Option<&OsStr>,
+) -> Result<CoverageToolchain, String> {
     resolve_coverage_toolchain_with(override_value, DEFAULT_COVERAGE_TOOLCHAIN)
 }
 
@@ -688,9 +709,16 @@ struct LlvmCovDataDto {
 }
 
 #[derive(Debug, Deserialize)]
-struct LlvmCovFileDto {
-    filename: String,
+pub(crate) struct LlvmCovFileDto {
+    pub(crate) filename: String,
     summary: LlvmCovFileSummaryDto,
+}
+
+impl LlvmCovFileDto {
+    pub(crate) fn misses(&self) -> [u64; 4] {
+        let s = &self.summary;
+        [s.regions.missed(), s.functions.missed(), s.lines.missed(), s.branches.missed()]
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -772,10 +800,7 @@ fn parse_llvm_cov_report(json: &str) -> Result<(CoverageTotals, Vec<String>), St
             .checked_add(parsed)
             .ok_or_else(|| "llvm-cov coverage totals overflowed u64".to_owned())?;
         for file in entry.files {
-            let regions = file.summary.regions.missed();
-            let functions = file.summary.functions.missed();
-            let lines = file.summary.lines.missed();
-            let branches = file.summary.branches.missed();
+            let [regions, functions, lines, branches] = file.misses();
             if (regions | functions | lines | branches) != 0 {
                 uncovered.push(format!(
                     "  {}: regions={regions}, functions={functions}, lines={lines}, branches={branches}",

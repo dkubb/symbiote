@@ -94,8 +94,17 @@ Both levels reject added Rust uses of `unsafe`, `allow`, `ignore`,
 - `--level publishable` (default) adds verify and checks Markdown when it
     changes. For Rust it runs Clippy and nextest on changed packages, including
     standalone `xtask`, Verus for changes to proofs or proof-bearing types,
-    then diff-scoped RTI with coverage and mutation. An incomplete RTI run fails.
-    Run `cargo xtask ci` before pushing to check dependents too.
+    then diff-scoped RTI with coverage and mutation. If RTI reports
+    `incomplete` and exits with code 2, the gate checks changed source files
+    for full coverage in the fixed and property suites separately. It then
+    runs `cargo mutants --in-diff` on the changed packages. RTI failures
+    (exit 1) and superseded runs still fail the gate.
+
+The fallback refuses changes with more than 100 mutations. Split such changes.
+Each mutation has a 180-second test limit. A failed test or a build failure
+closes a mutation. A timeout needs evidence that a test already failed.
+If a surviving mutation preserves behavior, rewrite the code to remove the
+mutation opportunity. Run `cargo xtask ci` before pushing to check dependents too.
 
 A worker editing `xtask` can change its own gate. Build `xtask` from the
 trusted base and run that binary with `gate --base <REV>` from the changed

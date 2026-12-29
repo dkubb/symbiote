@@ -1,9 +1,13 @@
 //! Diff-scoped checks for one checkpoint or publishable change.
 
 mod diff;
+mod judge;
 
 use std::collections::BTreeSet;
 use std::env;
+#[cfg(not(test))]
+use std::env::temp_dir as log_dir;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,6 +18,8 @@ use crate::domain::{GateKind, GitBaseRef};
 use crate::runner::{self, NullStdinCommand};
 use crate::verify_checks;
 use diff::Changes;
+#[cfg(test)]
+use test_support::log_dir;
 
 #[verin::closed_set]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,6 +98,18 @@ struct Plan {
     packages: BTreeSet<PathBuf>,
 }
 
+fn package_dir(file: &Path) -> PathBuf {
+    let depth = if file.starts_with("xtask") {
+        1
+    } else if file.starts_with("crates") || file.starts_with("apps") {
+        2
+    } else {
+        // A root manifest or lockfile belongs to the whole workspace.
+        0
+    };
+    file.iter().take(depth).collect()
+}
+
 // Forbidden additions are checked while reading the diff, before any subprocess gate.
 fn plan(level: Level, changes: &Changes) -> Plan {
     let mut packages = BTreeSet::new();
@@ -102,15 +120,7 @@ fn plan(level: Level, changes: &Changes) -> Plan {
         });
         let file = Path::new(path);
         if rust_path(path) || file.ends_with("Cargo.toml") || file.ends_with("Cargo.lock") {
-            let depth = if file.starts_with("xtask") {
-                1
-            } else if file.starts_with("crates") || file.starts_with("apps") {
-                2
-            } else {
-                // A root manifest or lockfile belongs to the whole workspace.
-                0
-            };
-            packages.insert(file.iter().take(depth).collect());
+            packages.insert(package_dir(file));
         }
     }
     let mut checks = vec![Check::Format];
@@ -195,6 +205,7 @@ fn invoke(
     kind: GateKind,
     program: &str,
     args: &[&str],
+    envs: &[(OsString, OsString)],
     xtask: fn() -> std::io::Result<PathBuf>,
 ) -> Result<Output, String> {
     // Reuse this executable even if the worker has edited the xtask sources.
@@ -208,6 +219,9 @@ fn invoke(
         .args(args)
         .env_remove("CARGO_TARGET_DIR")
         .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1");
+    for (key, value) in envs {
+        command = command.env(key, value);
+    }
     if program == "rti" {
         for (key, value) in runner::rti_env_vars(root) {
             command = command.env(key, value);
@@ -244,24 +258,26 @@ fn checked(output: &Output) -> Result<(), String> {
 enum RtiVerdict {
     Passed,
     NoFunctions,
+    Incomplete,
     Fallback(&'static str),
 }
 
 // A fast run can legitimately select no tests, including for standalone xtask.
-// Only selection gaps can fall back. A failing test or superseded run stays red.
+// Fast runs only retry selection gaps. A failing or superseded run stays red.
 fn rti_fallback(output: &Output, fast: bool) -> Result<RtiVerdict, String> {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|err| format!("invalid RTI report: {err}\n{}", transcript(output)))?;
     let status = report["status"].as_str().unwrap_or("missing status");
     let error = report["error"].as_str().unwrap_or_default();
-    if fast
-        && status == "incomplete"
-        && output.status.code() == Some(2)
-        && (error == "no selected functions or declarations"
-            || (error.starts_with("changed test module ")
-                && error.contains(" has no public owner")))
-    {
-        return Ok(RtiVerdict::Fallback("RTI could not select tests"));
+    if status == "incomplete" && output.status.code() == Some(2) {
+        if !fast {
+            return Ok(RtiVerdict::Incomplete);
+        }
+        if error == "no selected functions or declarations"
+            || (error.starts_with("changed test module ") && error.contains(" has no public owner"))
+        {
+            return Ok(RtiVerdict::Fallback("RTI could not select tests"));
+        }
     }
     if !output.status.success() || status != "passed" || !report["error"].is_null() {
         return Err(format!("{status} {error}\n{}", transcript(output)));
@@ -323,7 +339,8 @@ fn rti_evidence(report: &serde_json::Value, fast: bool) -> Result<RtiVerdict, &'
     Ok(RtiVerdict::Passed)
 }
 
-type CheckRunner<'a> = &'a mut dyn FnMut(GateKind, &str, &[&str]) -> Result<Output, String>;
+type CheckRunner<'a> =
+    &'a mut dyn FnMut(GateKind, &str, &[&str], &[(OsString, OsString)]) -> Result<Output, String>;
 
 fn execute(
     root: &Path,
@@ -343,7 +360,7 @@ fn execute(
                     Check::Verus => GateKind::Verus,
                     _ => GateKind::Check,
                 };
-                let out = run(kind, "xtask", &[label]).map_err(|err| failure(label, &err))?;
+                let out = run(kind, "xtask", &[label], &[]).map_err(|err| failure(label, &err))?;
                 checked(&out).map_err(|err| failure(label, &err))?;
                 if check == Check::Verus
                     && !String::from_utf8_lossy(&out.stdout)
@@ -361,10 +378,19 @@ fn execute(
                 if check == Check::Fast {
                     extra.push("--fast");
                 }
-                let fallback = run(GateKind::Mutation, "rti", &runner::rti_args(false, &extra))
-                    .and_then(|out| rti_fallback(&out, check == Check::Fast))
-                    .map_err(|err| failure(label, &err))?;
+                let fallback =
+                    run(GateKind::Mutation, "rti", &runner::rti_args(false, &extra), &[])
+                        .and_then(|out| rti_fallback(&out, check == Check::Fast))
+                        .map_err(|err| failure(label, &err))?;
                 match fallback {
+                    RtiVerdict::Incomplete => {
+                        let toolchain = env::var_os(crate::coverage::COVERAGE_TOOLCHAIN_ENV);
+                        let result = judge::run(root, changes, run, toolchain.as_deref()).map_err(
+                            |err| failure("coverage + cargo mutants (rti incomplete)", &err),
+                        )?;
+                        passed.push(result);
+                        continue;
+                    }
                     RtiVerdict::Passed => {
                         passed.push(format!("{label} passed"));
                         continue;
@@ -390,7 +416,7 @@ fn execute(
             cargo_commands(root, &plan.packages, lint).map_err(|err| failure(&label, &err))?
         {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
-            run(kind, "cargo", &args)
+            run(kind, "cargo", &args, &[])
                 .and_then(|out| checked(&out))
                 .map_err(|err| failure(&label, &err))?;
         }
@@ -402,7 +428,7 @@ fn execute(
 fn failure(check: &str, full: &str) -> String {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let id = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let path = env::temp_dir().join(format!("symbiote-gate-{}-{id}.log", std::process::id()));
+    let path = log_dir().join(format!("symbiote-gate-{}-{id}.log", std::process::id()));
     failure_at(check, full, &path)
 }
 
@@ -434,8 +460,8 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
     println!("gate level: {}", options.level.as_str());
     let changes =
         diff::inspect(root, &options).map_err(|err| failure("forbidden additions / diff", &err))?;
-    let passed = execute(root, &changes, options.level, &mut |kind, program, args| {
-        invoke(root, kind, program, args, env::current_exe)
+    let passed = execute(root, &changes, options.level, &mut |kind, program, args, envs| {
+        invoke(root, kind, program, args, envs, env::current_exe)
     })?;
     println!("{}", passed.join("\n"));
     Ok(())
@@ -444,6 +470,9 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 #[path = "../tests/unit/gate/support.rs"]
 mod test_support;
+
+#[cfg(test)]
+use judge::judge_cases;
 
 #[cfg(test)]
 #[path = "../tests/unit/gate.rs"]

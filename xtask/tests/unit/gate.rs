@@ -118,7 +118,7 @@ fn limits_clippy_and_nextest_to_changed_packages_with_xtask_separate() -> Result
     let mixed =
         changes(&["crates/a/src/a.rs", "crates/a/src/b.rs", "xtask/src/main.rs"], false, true);
     let mut calls = Vec::new();
-    let passed = execute(&dir.path, &mixed, Level::Publishable, &mut |_, program, args| {
+    let passed = execute(&dir.path, &mixed, Level::Publishable, &mut |_, program, args, _| {
         calls.push(format!("{program} {}", args.join(" ")));
         Ok(output(0, if args == ["verus"] { "verus floor: alpha" } else { COMPLETE }))
     })?;
@@ -179,7 +179,7 @@ fn falls_back_for_dirty_or_unowned_changes_and_runs_fast_for_owned_changes() -> 
         let mut calls = Vec::new();
         let diff = changes(&["xtask/src/main.rs"], dirty, false);
         let passed =
-            execute(Path::new("."), &diff, Level::Provisional, &mut |_, program, args| {
+            execute(Path::new("."), &diff, Level::Provisional, &mut |_, program, args, _| {
                 calls.push(program.to_owned());
                 if program == "rti" {
                     assert!(args.contains(&"--fast"));
@@ -221,7 +221,7 @@ fn refuses_incomplete_superseded_and_failed_rti_even_with_a_zero_exit() {
 fn stops_on_first_failure_and_keeps_the_full_diagnostic_outside_the_checkout() {
     let diff = changes(&["a.md", "xtask/src/main.rs"], false, false);
     let mut calls = Vec::new();
-    let err = execute(Path::new("."), &diff, Level::Publishable, &mut |_, _, args| {
+    let err = execute(Path::new("."), &diff, Level::Publishable, &mut |_, _, args, _| {
         calls.push(args.join(" "));
         if args == ["docs"] {
             return Ok(output(1, "log\nerror: broken link\nmore\n"));
@@ -249,7 +249,7 @@ fn prefers_the_worktree_verus_but_finds_the_main_checkout_and_removes_the_caller
     dir.write(&format!("{main}/cargo-verus"), "")?;
     assert_eq!(diff::verus_dir(&linked)?, Some(dir.path.join(main).canonicalize().unwrap()));
     dir.write("linked/.tools/verus-arm64-macos/cargo-verus", "")?;
-    let out = invoke(&linked, GateKind::Verus, "env", &[], std::env::current_exe)?;
+    let out = invoke(&linked, GateKind::Verus, "env", &[], &[], std::env::current_exe)?;
     let vars = String::from_utf8_lossy(&out.stdout);
     assert!(vars.contains(&format!("PATH={}/.tools/verus-arm64-macos:", linked.display())));
     assert!(vars.contains("VERUS_Z3_PATH="));
@@ -272,7 +272,7 @@ fn names_the_failing_rust_check_and_stops() {
     let diff = changes(&["xtask/src/main.rs"], false, false);
     for (failure_index, label) in [(3, "lint"), (4, "nextest"), (5, "rti")] {
         let mut calls = 0;
-        let error = execute(Path::new("."), &diff, Level::Publishable, &mut |_, _, _| {
+        let error = execute(Path::new("."), &diff, Level::Publishable, &mut |_, _, _, _| {
             calls += 1;
             if calls == failure_index { Err("stopped".into()) } else { Ok(output(0, "")) }
         })
@@ -441,4 +441,19 @@ fn checks_both_packages_for_a_deleted_proof_and_manifest_only_change() -> Result
     assert!(plan.checks.contains(&Check::Verus));
     assert_eq!(plan.packages, ["apps/b", "crates/a"].map(PathBuf::from).into());
     Ok(())
+}
+
+#[test]
+fn checks_both_workspaces_only_when_rti_cannot_judge() -> Result<(), String> {
+    super::judge_cases::check_routing("sample")
+}
+
+#[test]
+fn names_the_suite_and_source_location_even_when_segments_are_covered() -> Result<(), String> {
+    super::judge_cases::check_gaps(43)
+}
+
+#[test]
+fn requires_evidence_for_every_listed_mutation() -> Result<(), String> {
+    super::judge_cases::check_mutations(12)
 }

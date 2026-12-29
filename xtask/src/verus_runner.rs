@@ -590,14 +590,8 @@ fn clean_verus_partial_package(
     manifest_path: Option<&str>,
     pkg: &str,
 ) -> Result<(), String> {
-    let target_dir_env = env::var_os("CARGO_TARGET_DIR");
-    clean_verus_partial_package_with(
-        repo_root,
-        manifest_path,
-        pkg,
-        OsStr::new("cargo"),
-        target_dir_env.as_deref(),
-    )
+    // Keep cleanup inside the fixture even when the test runner sets CARGO_TARGET_DIR.
+    clean_verus_partial_package_with(repo_root, manifest_path, pkg, OsStr::new("cargo"), None)
 }
 
 fn clean_verus_partial_package_with(
