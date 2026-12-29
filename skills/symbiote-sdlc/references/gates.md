@@ -35,10 +35,16 @@ Symbiote gate bindings:
   `planned (T-HARDEN-GIT-GATES-AND-WORKTREE-GC)`), ancestor-gated CI (never
   accept `cancelled` CI as passed on its own, and block merging on any failing
   or still-running ancestor build), and exact-SHA fast-forward push before
-  deleting the remote branch. Keep at most one target-base merge at `HEAD`
-  (replace it on base movement rather than stacking merge-on-merge). Merges
-  pulling other prerequisite or sibling branches into the feature branch
-  remain valid DAG joins.
+  deleting the remote branch. Immediately before the push,
+  `cargo xtask merge-pr` reads `refs/heads/<base>` and `refs/pull/<PR>/head` in
+  one `git ls-remote` call. It matches both refs by exact full name and refuses
+  the push if either ref is missing or differs from the verified SHA. A brief
+  time-of-check to time-of-use (TOCTOU) window remains between that check and
+  `git push`. Git cannot condition a push to `refs/heads/<base>` on another
+  remote ref, so a concurrent PR update can still land the verified SHA. Keep
+  at most one target-base merge at `HEAD` (replace it on base movement rather
+  than stacking merge-on-merge). Merges pulling other prerequisite or sibling
+  branches into the feature branch remain valid DAG joins.
 - **Clause-complete closure**: before marking any `publishable` task
   `completed` in `plan.yaml`, verify every contract clause is delivered (with
   reachable `git_head_revision` OIDs, host platform, and executed `ci`,

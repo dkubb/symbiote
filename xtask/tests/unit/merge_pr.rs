@@ -2,11 +2,11 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 
 use super::{
-    CommandOutput, CommandRunner, MergePrArgs, PullRequestSnapshot, StatusCheck,
-    SystemCommandRunner, encode_branch_path_segment, evaluate_pr_readiness, format_outcome,
-    parse_args, parse_commit_sha_lines, parse_ls_remote_sha, parse_merge_parents_lines,
-    parse_pr_snapshot, parse_required_checks_from_branch_rules, run, run_and_print,
-    run_with_runner, validate_ancestor_commit_checks,
+    CommandOutput, CommandRunner, MergePrArgs, ObservedPrePushRefs, PullRequestSnapshot,
+    StatusCheck, SystemCommandRunner, encode_branch_path_segment, evaluate_pr_readiness,
+    format_outcome, parse_args, parse_commit_sha_lines, parse_merge_parents_lines,
+    parse_pr_snapshot, parse_pre_push_ls_remote, parse_required_checks_from_branch_rules, run,
+    run_and_print, run_with_runner, validate_ancestor_commit_checks,
 };
 use crate::domain::{
     FullGitSha, GitBranchName, GitRemoteName, PrMergeStateStatus, PrMergeableState,
@@ -386,8 +386,8 @@ fn run_with_runner_executes_exact_sha_ff_push_and_syncs_clean_base() -> Result<(
         ("gh", &["api", BASE_STATUS_API], ok_out(PASSING_STATUS_JSON)),
         (
             "git",
-            &["ls-remote", "origin", "refs/heads/main"],
-            ok_out(&format!("{BASE_SHA}\trefs/heads/main\n")),
+            &["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"],
+            ok_out(&format!("{BASE_SHA}\trefs/heads/main\n{HEAD_SHA}\trefs/pull/12/head\n")),
         ),
         ("git", &["push", "origin", &push_refspec], ok_out("")),
         ("git", &["fetch", "--prune", "origin"], ok_out("")),
@@ -497,8 +497,10 @@ fn run_with_runner_leaves_other_or_dirty_local_checkouts_unchanged() -> Result<(
         ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
         (
             "git",
-            &["ls-remote", "origin", "refs/heads/dkubb/add/stream-a"],
-            ok_out(&format!("{BASE_SHA}\trefs/heads/dkubb/add/stream-a\n")),
+            &["ls-remote", "origin", "refs/heads/dkubb/add/stream-a", "refs/pull/15/head"],
+            ok_out(&format!(
+                "{HEAD_SHA}\trefs/pull/15/head\n{BASE_SHA}\trefs/heads/dkubb/add/stream-a\n"
+            )),
         ),
         ("git", &["push", "origin", &push_refspec], ok_out("")),
         ("git", &["fetch", "--prune", "origin"], ok_out("")),
@@ -542,8 +544,10 @@ fn run_with_runner_leaves_other_or_dirty_local_checkouts_unchanged() -> Result<(
         ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
         (
             "git",
-            &["ls-remote", "origin", "refs/heads/dkubb/add/stream-a"],
-            ok_out(&format!("{BASE_SHA}\trefs/heads/dkubb/add/stream-a\n")),
+            &["ls-remote", "origin", "refs/heads/dkubb/add/stream-a", "refs/pull/15/head"],
+            ok_out(&format!(
+                "{HEAD_SHA}\trefs/pull/15/head\n{BASE_SHA}\trefs/heads/dkubb/add/stream-a\n"
+            )),
         ),
         ("git", &["push", "origin", &push_refspec], ok_out("")),
         ("git", &["fetch", "--prune", "origin"], ok_out("")),
@@ -849,8 +853,10 @@ fn run_with_runner_propagates_fetch_and_push_errors() {
                 ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
                 (
                     "git",
-                    &["ls-remote", "origin", "refs/heads/main"],
-                    ok_out(&format!("{BASE_SHA}\trefs/heads/main\n")),
+                    &["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"],
+                    ok_out(&format!(
+                        "{BASE_SHA}\trefs/heads/main\n{HEAD_SHA}\trefs/pull/12/head\n"
+                    )),
                 ),
                 ("git", &push_args, err_out(1, "", "rejected")),
             ],
@@ -896,8 +902,8 @@ fn run_with_runner_propagates_sync_errors_and_handles_detached_head() -> Result<
         ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
         (
             "git",
-            &["ls-remote", "origin", "refs/heads/main"],
-            ok_out(&format!("{BASE_SHA}\trefs/heads/main\n")),
+            &["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"],
+            ok_out(&format!("{BASE_SHA}\trefs/heads/main\n{HEAD_SHA}\trefs/pull/12/head\n")),
         ),
         ("git", &push_args, ok_out("")),
     ];
@@ -953,15 +959,80 @@ fn parsers_for_merge_parents_commit_lines_ls_remote_and_ancestor_checks_enforce_
     assert!(parse_merge_parents_lines(&format!("{HEAD_SHA} {BASE_SHA}")).is_err());
 
     let commits = parse_commit_sha_lines(&format!("\n{HEAD_SHA}\n  \n{FEATURE_SHA}\n"))?;
-    assert_eq!(commits, vec![head_sha, feat_sha]);
+    assert_eq!(commits, vec![head_sha.clone(), feat_sha]);
     assert!(parse_commit_sha_lines("bad").is_err());
 
     assert_eq!(
-        parse_ls_remote_sha(&format!("\n{BASE_SHA}\trefs/heads/main\n"), "origin/main")?,
-        base_sha
+        parse_pre_push_ls_remote(
+            &format!("{BASE_SHA}\trefs/heads/main\r\n{HEAD_SHA}\trefs/pull/12/head\n"),
+            "refs/heads/main",
+            "refs/pull/12/head",
+        )?,
+        ObservedPrePushRefs {
+            base_sha: Some(base_sha.clone()),
+            pr_head_sha: Some(head_sha.clone())
+        }
     );
-    assert!(parse_ls_remote_sha("   \n\n", "origin/main").is_err());
-    assert!(parse_ls_remote_sha("bad-sha\trefs/heads/main", "origin/main").is_err());
+    assert_eq!(
+        parse_pre_push_ls_remote(
+            &format!(
+                "{}\trefs/pull/12/head\n{}\trefs/heads/main\n",
+                HEAD_SHA.to_ascii_uppercase(),
+                BASE_SHA.to_ascii_uppercase(),
+            ),
+            "refs/heads/main",
+            "refs/pull/12/head",
+        )?,
+        ObservedPrePushRefs {
+            base_sha: Some(base_sha.clone()),
+            pr_head_sha: Some(head_sha.clone())
+        }
+    );
+    assert_eq!(
+        parse_pre_push_ls_remote("", "refs/heads/main", "refs/pull/12/head")?,
+        ObservedPrePushRefs { base_sha: None, pr_head_sha: None }
+    );
+    assert_eq!(
+        parse_pre_push_ls_remote(
+            &format!("{BASE_SHA}\trefs/heads/main\n"),
+            "refs/heads/main",
+            "refs/pull/12/head",
+        )?,
+        ObservedPrePushRefs { base_sha: Some(base_sha.clone()), pr_head_sha: None }
+    );
+    assert_eq!(
+        parse_pre_push_ls_remote(
+            &format!("{HEAD_SHA}\trefs/pull/12/head\n"),
+            "refs/heads/main",
+            "refs/pull/12/head",
+        )?,
+        ObservedPrePushRefs { base_sha: None, pr_head_sha: Some(head_sha) }
+    );
+    for malformed in [
+        "\n".to_owned(),
+        "   \n".to_owned(),
+        format!("{BASE_SHA}\n"),
+        format!("{BASE_SHA}\t\n"),
+        format!("{BASE_SHA} refs/heads/main\n"),
+        format!("{BASE_SHA}\t\trefs/heads/main\n"),
+        format!(" {BASE_SHA}\trefs/heads/main\n"),
+        format!("{BASE_SHA} \trefs/heads/main\n"),
+        format!("{BASE_SHA}\t refs/heads/main\n"),
+        format!("{BASE_SHA}\trefs/heads/main \n"),
+        format!("{BASE_SHA}\trefs/heads/main  \r\n"),
+        format!("{BASE_SHA}\trefs/heads/main\textra\n"),
+        "bad-sha\trefs/heads/main\n".to_owned(),
+        format!("{BASE_SHA}\trefs/heads/main\nbad-sha\trefs/pull/12/head\n"),
+        format!("{BASE_SHA}\trefs/heads/main\n{OTHER_SHA}\trefs/heads/main\n"),
+        format!("{HEAD_SHA}\trefs/pull/12/head\n{OTHER_SHA}\trefs/pull/12/head\n"),
+        format!("{BASE_SHA}\trefs/heads/main-backup\n"),
+        format!("{HEAD_SHA}\trefs/pull/12/head^{{}}\n"),
+    ] {
+        assert!(
+            parse_pre_push_ls_remote(&malformed, "refs/heads/main", "refs/pull/12/head").is_err(),
+            "expected malformed ls-remote output to fail: {malformed:?}"
+        );
+    }
 
     assert_eq!(
         validate_ancestor_commit_checks(&base_sha, EMPTY_CHECK_RUNS_JSON, EMPTY_STATUS_JSON, None)?,
@@ -1295,8 +1366,8 @@ fn run_with_runner_rejects_failed_ancestor_and_base_drift() -> Result<(), String
         ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
         (
             "git",
-            &["ls-remote", "origin", "refs/heads/main"],
-            ok_out(&format!("{OTHER_SHA}\trefs/heads/main\n")),
+            &["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"],
+            ok_out(&format!("{OTHER_SHA}\trefs/heads/main\n{HEAD_SHA}\trefs/pull/12/head\n")),
         ),
     ];
     base_moved_steps.extend(moved_tail);
@@ -1304,7 +1375,93 @@ fn run_with_runner_rejects_failed_ancestor_and_base_drift() -> Result<(), String
     let err = run_with_runner(Path::new("."), &s(&["12"]), &mut base_moved_runner)
         .err()
         .ok_or("base drift before push must fail")?;
+    assert!(err.contains("PR #12 base"));
     assert!(err.contains("moved from"));
+    assert!(err.contains(BASE_SHA));
+    assert!(err.contains(OTHER_SHA));
+    assert!(err.contains("before you push."));
+    Ok(())
+}
+
+#[test]
+fn run_with_runner_rejects_missing_or_replaced_pre_push_refs() -> Result<(), String> {
+    let pr_json = valid_pr_json(12, "main", "dkubb/add/xtask-merge-pr", HEAD_SHA, "");
+    let pr_view_args: &[&str] = &[
+        "pr",
+        "view",
+        "12",
+        "--json",
+        "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+    ];
+    let ff_prefix = merge_ff_prefix(&pr_json, pr_view_args);
+
+    // 1. Rejects missing remote base ref when only PR head is returned.
+    let mut base_missing_steps = ff_prefix.clone();
+    let base_missing_tail: Vec<MockStep<'_>> = vec![
+        ("git", &["rev-list", "--merges", "--parents", RANGE_BASE_HEAD], ok_out("")),
+        ("git", &["rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)),
+        ("gh", &["api", BASE_CHECK_RUNS_API], ok_out(EMPTY_CHECK_RUNS_JSON)),
+        ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+        (
+            "git",
+            &["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"],
+            ok_out(&format!("{HEAD_SHA}\trefs/pull/12/head\n")),
+        ),
+    ];
+    base_missing_steps.extend(base_missing_tail);
+    let mut base_missing_runner = MockRunner::new(base_missing_steps);
+    let err = run_with_runner(Path::new("."), &s(&["12"]), &mut base_missing_runner)
+        .err()
+        .ok_or("missing base ref before push must fail")?;
+    assert!(err.contains("PR #12 base"));
+    assert!(err.contains("no ref"));
+    assert!(err.contains("refs/heads/main"));
+
+    // 2. Rejects missing PR head ref when only remote base is returned.
+    let mut head_missing_steps = ff_prefix.clone();
+    let head_missing_tail: Vec<MockStep<'_>> = vec![
+        ("git", &["rev-list", "--merges", "--parents", RANGE_BASE_HEAD], ok_out("")),
+        ("git", &["rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)),
+        ("gh", &["api", BASE_CHECK_RUNS_API], ok_out(EMPTY_CHECK_RUNS_JSON)),
+        ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+        (
+            "git",
+            &["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"],
+            ok_out(&format!("{BASE_SHA}\trefs/heads/main\n")),
+        ),
+    ];
+    head_missing_steps.extend(head_missing_tail);
+    let mut head_missing_runner = MockRunner::new(head_missing_steps);
+    let err = run_with_runner(Path::new("."), &s(&["12"]), &mut head_missing_runner)
+        .err()
+        .ok_or("missing PR head ref before push must fail")?;
+    assert!(err.contains("no ref"));
+    assert!(err.contains("refs/pull/12/head"));
+
+    // 3. Rejects replaced PR head right before push with actionable guidance.
+    let mut head_moved_steps = ff_prefix;
+    let head_moved_tail: Vec<MockStep<'_>> = vec![
+        ("git", &["rev-list", "--merges", "--parents", RANGE_BASE_HEAD], ok_out("")),
+        ("git", &["rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)),
+        ("gh", &["api", BASE_CHECK_RUNS_API], ok_out(EMPTY_CHECK_RUNS_JSON)),
+        ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+        (
+            "git",
+            &["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"],
+            ok_out(&format!("{BASE_SHA}\trefs/heads/main\n{OTHER_SHA}\trefs/pull/12/head\n")),
+        ),
+    ];
+    head_moved_steps.extend(head_moved_tail);
+    let mut head_moved_runner = MockRunner::new(head_moved_steps);
+    let err = run_with_runner(Path::new("."), &s(&["12"]), &mut head_moved_runner)
+        .err()
+        .ok_or("PR head drift before push must fail")?;
+    assert!(err.contains("has a new head"));
+    assert!(err.contains(OTHER_SHA));
+    assert!(err.contains(HEAD_SHA));
+    assert!(err.contains(
+        "When its checks pass, run `cargo xtask merge-pr 12 --base main --remote origin` again."
+    ));
     Ok(())
 }
 
@@ -1354,14 +1511,29 @@ fn run_with_runner_propagates_topology_ancestor_and_ls_remote_errors() {
             ("git", &["rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)),
             ("gh", &["api", BASE_CHECK_RUNS_API], ok_out(EMPTY_CHECK_RUNS_JSON)),
             ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
-            ("git", &["ls-remote", "origin", "refs/heads/main"], err_out(1, "", "ls fail")),
+            (
+                "git",
+                &["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"],
+                err_out(1, "", "ls fail"),
+            ),
         ],
         vec![
             ("git", &["rev-list", "--merges", "--parents", RANGE_BASE_HEAD], ok_out("")),
             ("git", &["rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)),
             ("gh", &["api", BASE_CHECK_RUNS_API], ok_out(EMPTY_CHECK_RUNS_JSON)),
             ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
-            ("git", &["ls-remote", "origin", "refs/heads/main"], ok_out("")),
+            ("git", &["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"], ok_out("")),
+        ],
+        vec![
+            ("git", &["rev-list", "--merges", "--parents", RANGE_BASE_HEAD], ok_out("")),
+            ("git", &["rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)),
+            ("gh", &["api", BASE_CHECK_RUNS_API], ok_out(EMPTY_CHECK_RUNS_JSON)),
+            ("gh", &["api", BASE_STATUS_API], ok_out(EMPTY_STATUS_JSON)),
+            (
+                "git",
+                &["ls-remote", "origin", "refs/heads/main", "refs/pull/12/head"],
+                ok_out(&format!("{BASE_SHA}\trefs/heads/other\n")),
+            ),
         ],
     ];
     for tail in error_tails {

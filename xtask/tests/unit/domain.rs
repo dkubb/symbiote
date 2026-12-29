@@ -799,3 +799,34 @@ fn gate_timeout_secs_and_gate_kind_enforce_bounds_and_round_trip() -> Result<(),
     assert!(GateKind::parse("no-such-gate").is_err());
     Ok(())
 }
+
+#[test]
+fn pre_push_decision_allows_push_only_when_both_refs_match() {
+    use super::{PrePushDecision, PrePushRefStatus, decide_pre_push};
+
+    let statuses =
+        [PrePushRefStatus::Matched, PrePushRefStatus::Changed, PrePushRefStatus::Missing];
+    for base in statuses {
+        for pr_head in statuses {
+            let decision = decide_pre_push(base, pr_head);
+            let expected = match (base, pr_head) {
+                (PrePushRefStatus::Missing, _) => PrePushDecision::BaseMissing,
+                (PrePushRefStatus::Changed, _) => PrePushDecision::BaseChanged,
+                (PrePushRefStatus::Matched, PrePushRefStatus::Missing) => {
+                    PrePushDecision::PrHeadMissing
+                }
+                (PrePushRefStatus::Matched, PrePushRefStatus::Changed) => {
+                    PrePushDecision::PrHeadChanged
+                }
+                (PrePushRefStatus::Matched, PrePushRefStatus::Matched) => {
+                    PrePushDecision::AllowPush
+                }
+            };
+            assert_eq!(decision, expected);
+            assert_eq!(
+                decision == PrePushDecision::AllowPush,
+                base == PrePushRefStatus::Matched && pr_head == PrePushRefStatus::Matched
+            );
+        }
+    }
+}
