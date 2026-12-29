@@ -101,6 +101,27 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-ARCH-EXTERNAL-EVENT-CONTRACT
+- id: T-BUG-ANSWER-IS-HELD-WITHOUT-PS
+  title: Take the answer of a worker without the help of ps
+  description: |-
+    Maturity: publishable. High severity on macOS: if the system does not let sym start /bin/ps, sym run-plan never takes the answer of a worker that ended by itself. It waits until the time of the task is over, one hour by default, and then the work is lost. macOS starts no program with the rights of another user in a sandbox, and ps is one, also if the sandbox allows everything. So this meets each sym that a worker runs in its own sandbox, for example the tests of a Codex worker, and each user who runs sym in one.
+
+    T-BUG-ONE-SLOW-PS-ENDS-TASK removed ps from the question if the worker still runs. Its check showed that the worker may finish without ps, but not that its answer is taken. Two places still need ps after the end: process_group_has_only_zombies and the macOS part of probe_process_group_stopped, both in crates/symbiote-adapter-cli/src/runner/process_group.rs.
+
+    Repro: an_answer_is_taken_without_ps in apps/symbiote/tests/integration/app_scenarios/no_ps.rs, marked should_panic; remove the mark with the fix. It runs on macOS only, so CI does not run it.
+
+    Suggested fix, tried once with the real sym: the answer came after 2 seconds, and a child that the worker had left in its group was still stopped.
+    1. If ps cannot answer in probe_process_group_stopped, return GroupProbeStatus::RestrictedVisibility. That way exists for Linux with hidden processes: collect the leader, then ask with signal 0 if the group is gone. Only the answer that there is no such group confirms the stop.
+    2. If ps cannot answer in process_group_has_only_zombies, ask with probe_leader_is_zombie if the leader has ended. This does not confirm a stop, it only lets the check of step 1 follow.
+    3. Alone, step 1 ends the wait but makes the task fail, so test that the answer is kept.
+    What macOS says to signal 0 for a group: with a live member that sym may signal, success; with only an ended leader that nobody collected, or with a member of another user, EPERM; with nobody left, ESRCH. So EPERM must never count as gone. Test a live member, a member that cannot be signaled, and a late answer of ps.
+    Consider whether ps is needed at all on macOS after this; if not, remove it, with the parsers and their proofs. Keep the rule that no answer never means that the group is gone.
+
+    Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage and cargo xtask commit-msg.
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-BUG-ONE-SLOW-PS-ENDS-TASK
 - id: T-BUG-APP-POWER-TRACK-SKIPS-RECONCILE
   title: Fix the app power-loss track counting a correct request to reconcile as a failure
   description: 'Maturity: publishable. verify_app_power_crash_snapshot in apps/symbiote/tests/integration/app_dst.rs reconciles only when sym status reports InDoubt before the resume. After a power loss the status can be Active, and the resume then stops with JobsInDoubt and asks for sym reconcile, which is correct. The track reports a failure, so about a third of new seeds fail and hide other defects. Evidence: 437 of 1200 seeds from 300000 failed from this cause or from T-BUG-STATUS-OF-UNSTARTED-SESSION; with a trial fix, none of 1000 seeds from 500000 failed from this cause. The product is correct here. Repro: app_power_loss_track_reconciles_a_session_that_asks_for_it. Suggested fix: when the resume returns AppError::JobsInDoubt, run the reconcile command one time and resume one time more, then compare the final context as now; a second stop is a failure. Also check that the stop names only jobs that were running in the crash snapshot, so that the track cannot excuse a wrong stop, and run the seeds of stress_app_dst_deep_sweep. Remove the should_panic marker in the fix commit. Pass cargo xtask ci, cargo xtask coverage, and cargo xtask verify.'
