@@ -79,6 +79,30 @@ or specialized mirror, bridged to runtime code via tests and DST).
 
 ## 4. Test Execution
 
+### Check one change
+
+`cargo xtask gate` checks the working tree against the merge base of `HEAD`
+and `origin/main`. Use `--base <REV>` to compare directly with a revision.
+The diff includes committed, staged, unstaged and new non-ignored files.
+Both levels reject added Rust uses of `unsafe`, `allow`, `ignore`,
+`coverage(off)` and `should_panic`, then check formatting. Use
+`--allow-should-panic` only for a commit that reproduces a bug.
+
+- `--level provisional` checks tests for an unshared checkpoint. It uses
+    `rti --fast` and reports a nextest fallback for uncommitted changes or
+    changes RTI cannot assign to tests. This gives no coverage or mutation result.
+- `--level publishable` (default) adds verify and checks Markdown when it
+    changes. For Rust it runs Clippy and nextest on changed packages, including
+    standalone `xtask`, Verus for changes to proofs or proof-bearing types,
+    then diff-scoped RTI with coverage and mutation. An incomplete RTI run fails.
+    Run `cargo xtask ci` before pushing to check dependents too.
+
+A worker editing `xtask` can change its own gate. Build `xtask` from the
+trusted base and run that binary with `gate --base <REV>` from the changed
+checkout's root. Have a person review the change.
+
+### Workspace checks
+
 - **Unit, integration, and `xtask` suites:** `cargo xtask test` runs all
     non-doc test binaries through `cargo nextest run` using
     `.config/nextest.toml` (`retries = 0`).

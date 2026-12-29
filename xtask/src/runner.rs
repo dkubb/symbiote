@@ -95,7 +95,7 @@ pub(crate) struct NullStdinCommand {
     program: OsString,
     args: Vec<OsString>,
     cwd: Option<PathBuf>,
-    envs: Vec<(OsString, OsString)>,
+    envs: Vec<(OsString, Option<OsString>)>,
     gate: GateKind,
     suppress_stdio: bool,
 }
@@ -144,7 +144,14 @@ impl NullStdinCommand {
     /// Set an environment variable for the subprocess.
     #[must_use]
     pub(crate) fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
-        self.envs.push((key.as_ref().to_os_string(), value.as_ref().to_os_string()));
+        self.envs.push((key.as_ref().to_os_string(), Some(value.as_ref().to_os_string())));
+        self
+    }
+
+    /// Remove a variable inherited from the caller for this child only.
+    #[must_use]
+    pub(crate) fn env_remove(mut self, key: &str) -> Self {
+        self.envs.push((key.into(), None));
         self
     }
 
@@ -178,7 +185,11 @@ impl NullStdinCommand {
             command.current_dir(dir);
         }
         for (key, value) in &self.envs {
-            command.env(key, value);
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
         }
         command
     }
@@ -275,10 +286,14 @@ pub(crate) fn rti_env_vars_with(
     envs
 }
 
-fn rti_env_vars(repo_root: &Path) -> Vec<(&'static str, String)> {
+pub(crate) fn rti_env_vars(repo_root: &Path) -> Vec<(&'static str, String)> {
     let toolchain_override = env::var("RTI_COVERAGE_TOOLCHAIN").ok();
     let mutants_bin = resolve_rti_mutants_bin(repo_root, env::var("RTI_MUTANTS").ok());
     rti_env_vars_with(toolchain_override, mutants_bin)
+}
+
+pub(crate) fn rti_bin() -> String {
+    env::var("RTI_BIN").unwrap_or_else(|_| "rti".to_owned())
 }
 
 pub(crate) fn run_rti(
@@ -286,7 +301,7 @@ pub(crate) fn run_rti(
     all_functions: bool,
     extra_args: &[String],
 ) -> Result<(), String> {
-    let rti_bin = env::var("RTI_BIN").unwrap_or_else(|_| "rti".to_owned());
+    let rti_bin = rti_bin();
     let envs = rti_env_vars(repo_root);
     run_rti_with(repo_root, all_functions, extra_args, &rti_bin, &envs, &mut run_status)
 }
@@ -299,13 +314,21 @@ fn run_rti_with(
     envs: &[(&str, String)],
     runner: StatusRunner<'_>,
 ) -> Result<(), String> {
-    let mut owned_args = vec!["--coverage".to_owned(), "--mutate".to_owned()];
-    if all_functions {
-        owned_args.push("--all-functions".to_owned());
+    let extra: Vec<_> = extra_args.iter().map(String::as_str).collect();
+    let args = rti_args(all_functions, &extra);
+    runner(repo_root, GateKind::Mutation, rti_bin, &args, envs)
+}
+
+pub(crate) fn rti_args<'a>(all_functions: bool, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = Vec::new();
+    if !extra.contains(&"--fast") {
+        args.extend(["--coverage", "--mutate"]);
     }
-    owned_args.extend(extra_args.iter().cloned());
-    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-    runner(repo_root, GateKind::Mutation, rti_bin, &arg_refs, envs)
+    if all_functions {
+        args.push("--all-functions");
+    }
+    args.extend_from_slice(extra);
+    args
 }
 
 pub(crate) fn run_status(

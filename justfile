@@ -3,6 +3,11 @@ set shell := ["bash", "--noprofile", "--norc", "-o", "errexit", "-o", "errtrace"
 default:
     just --list
 
+# Check the change since a base revision
+[positional-arguments]
+gate *args:
+    cargo xtask gate "$@"
+
 # Fast type-check across workspace and xtask
 check:
     cargo xtask check

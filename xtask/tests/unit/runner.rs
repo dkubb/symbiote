@@ -132,6 +132,15 @@ fn run_status_and_public_wrappers_handle_spawn_and_exit_errors() -> Result<(), S
 }
 
 #[test]
+fn forwards_fast_without_coverage_or_mutation() -> Result<(), String> {
+    let args = ["--fast".to_owned(), "HEAD".to_owned()];
+    run_rti_with(Path::new("."), false, &args, "rti", &[], &mut |_, _, _, actual, _| {
+        assert_eq!(actual, ["--fast", "HEAD"]);
+        Ok(())
+    })
+}
+
+#[test]
 fn run_rti_fmt_check_lint_and_test_with_record_and_propagate_failures() -> Result<(), String> {
     let dir = RunnerTempDir::new("with-runners")?;
     dir.write(

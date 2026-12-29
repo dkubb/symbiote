@@ -17,12 +17,12 @@ use super::{
 static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_TEST_TEMP_ATTEMPTS: usize = 64;
 
-struct TestTempDir {
-    path: PathBuf,
+pub(crate) struct TestTempDir {
+    pub(crate) path: PathBuf,
 }
 
 impl TestTempDir {
-    fn new(label: &str) -> Result<Self, String> {
+    pub(crate) fn new(label: &str) -> Result<Self, String> {
         Self::create_in(&std::env::temp_dir(), label, &TEST_TEMP_COUNTER, MAX_TEST_TEMP_ATTEMPTS)
     }
 
@@ -50,7 +50,7 @@ impl TestTempDir {
         ))
     }
 
-    fn write(&self, rel: &str, content: &str) -> Result<(), String> {
+    pub(crate) fn write(&self, rel: &str, content: &str) -> Result<(), String> {
         let target = self.path.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
@@ -73,6 +73,7 @@ fn command_wire_round_trip() {
         assert_eq!(TaskCommand::parse(cmd.as_str()), Ok(cmd));
     }
     assert_eq!(TaskCommand::parse("dst"), Ok(TaskCommand::Dst));
+    assert_eq!(TaskCommand::parse("gate"), Ok(TaskCommand::Gate));
     assert!(super::is_valid_xtask_command("dst"));
     assert_eq!(TaskCommand::parse("dst-canary"), Ok(TaskCommand::DstCanary));
     assert!(super::is_valid_xtask_command("dst-canary"));
@@ -2207,6 +2208,7 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() {
         |_, _| Err("step failed".to_owned());
 
     let ok_handlers = super::CommandHandlers {
+        gate: ok_args,
         check: ok_path,
         isolated_check: ok_path,
         fmt_check: ok_path,
@@ -2316,5 +2318,37 @@ fn run_verify_executes_full_suite_or_isolated_single_check() -> Result<(), Strin
     let bad_checks = TestTempDir::new("run-verify-checks")?;
     bad_checks.write("docs/verification.md", &sample_valid_tcb_manifest(""))?;
     assert!(super::run_verify(&bad_checks.path, &[]).is_err());
+    Ok(())
+}
+
+#[test]
+fn resolve_repo_root_prefers_checkout_directory_and_falls_back_to_manifest_parent()
+-> Result<(), String> {
+    let fallback = Path::new("/fallback/repo");
+    let manifest_dir = fallback.join("xtask");
+
+    let with_git = TestTempDir::new("repo-root-git")?;
+    with_git.write(".git", "gitdir: ../main/.git/worktrees/linked\n")?;
+    assert_eq!(
+        super::resolve_repo_root_in(Some(&with_git.path), &manifest_dir),
+        Ok(with_git.path.clone())
+    );
+
+    let with_xtask_manifest = TestTempDir::new("repo-root-xtask")?;
+    with_xtask_manifest.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    assert_eq!(
+        super::resolve_repo_root_in(Some(&with_xtask_manifest.path), &manifest_dir),
+        Ok(with_xtask_manifest.path.clone())
+    );
+
+    let empty = TestTempDir::new("repo-root-empty")?;
+    assert_eq!(
+        super::resolve_repo_root_in(Some(&empty.path), &manifest_dir),
+        Ok(fallback.to_path_buf())
+    );
+    assert!(super::resolve_repo_root_in(Some(&empty.path), Path::new("/")).is_err());
+
+    assert_eq!(super::resolve_repo_root_in(None, &manifest_dir), Ok(fallback.to_path_buf()));
+    assert!(super::resolve_repo_root_in(None, Path::new("/")).is_err());
     Ok(())
 }

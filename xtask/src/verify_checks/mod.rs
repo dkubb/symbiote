@@ -107,9 +107,7 @@ pub(crate) use test_layout::{
 #[cfg(test)]
 use verin_pin::parse_crate_verus_manifest;
 pub(crate) use verin_pin::{check_verin_pin_parity, check_verus_feature_forwarding};
-pub(crate) use verin_verus::check_verin_crates_enable_verus;
-#[cfg(test)]
-use verin_verus::source_uses_verin_macros;
+pub(crate) use verin_verus::{check_verin_crates_enable_verus, source_uses_verin_macros};
 pub(crate) use workflows::check_github_workflows_pinned;
 #[cfg(test)]
 use workflows::find_workflow_pinning_violation;

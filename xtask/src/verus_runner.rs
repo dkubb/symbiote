@@ -472,6 +472,13 @@ fn validate_verus_dir_version(dir: &Path, pinned_version: &str) -> Result<PathBu
     Ok(canonical)
 }
 
+pub(crate) fn local_verus_dir(root: &Path) -> Option<PathBuf> {
+    ["verus-arm64-macos", "verus-x86-linux"]
+        .map(|name| root.join(".tools").join(name))
+        .into_iter()
+        .find(|dir| dir.join("cargo-verus").is_file())
+}
+
 fn find_verus_dir_with(
     repo_root: &Path,
     verus_bin_dir_override: Option<&Path>,
@@ -488,18 +495,10 @@ fn find_verus_dir_with(
         return validate_verus_dir_version(custom_dir, &pinned_version).map(Some);
     }
 
-    let candidates = [
-        repo_root.join(".tools/verus-arm64-macos"),
-        repo_root.join(".tools/verus-x86-linux"),
-        repo_root.join("../vs-next/.tools/verus-arm64-macos"),
-        repo_root.join("../vs-next/.tools/verus-x86-linux"),
-    ];
-    for candidate in candidates {
-        if candidate.join("cargo-verus").is_file() {
-            return validate_verus_dir_version(&candidate, &pinned_version).map(Some);
-        }
-    }
-    Ok(None)
+    local_verus_dir(repo_root)
+        .or_else(|| local_verus_dir(&repo_root.join("../vs-next")))
+        .map(|dir| validate_verus_dir_version(&dir, &pinned_version))
+        .transpose()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

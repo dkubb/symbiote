@@ -14,6 +14,7 @@ fn xtask_binary_prints_usage_when_invoked_without_arguments() -> Result<(), Stri
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Usage: cargo xtask <command>"), "unexpected stderr: {stderr}");
     assert!(stderr.contains("verify [--check <NAME>]"), "missing verify usage: {stderr}");
+    assert!(stderr.contains("gate [--base <REV>]"), "missing gate usage: {stderr}");
     Ok(())
 }
 
@@ -56,10 +57,136 @@ fn xtask_binary_supports_verify_check_and_refuses_unknown_or_stray_args() -> Res
     Ok(())
 }
 
+/// Run the already-built binary in a different repository. The RTI fixture
+/// validates the environment and arguments it actually receives.
+#[cfg(unix)]
+fn provisional_gate(package: &str) -> std::io::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("gate-cli-{}-{package}", std::process::id()));
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("rust-toolchain.toml"), include_str!("../../../rust-toolchain.toml"))?;
+    fs::create_dir_all(dir.join("xtask/src"))?;
+    fs::create_dir_all(dir.join("src"))?;
+    fs::create_dir_all(dir.join(".tools/verus-x86-linux"))?;
+    fs::write(dir.join(".tools/verus-x86-linux/cargo-verus"), "")?;
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!("[package]\nname = '{package}'\nversion = '0.1.0'\n"),
+    )?;
+    fs::write(dir.join("xtask/Cargo.toml"), "[package]\nname = 'xtask'\nversion = '0.1.0'\n")?;
+    fs::write(dir.join("xtask/src/main.rs"), "fn main() {}\n")?;
+    fs::write(dir.join("src/lib.rs"), "pub fn old() {}\n")?;
+    let rti = dir.join("rti");
+    fs::write(
+        &rti,
+        r#"#!/bin/sh
+set -eu
+test -z "${CARGO_TARGET_DIR+x}"
+test "$PROPTEST_DISABLE_FAILURE_PERSISTENCE" = 1
+test "${PATH%%:*}" = "$VERUS_BIN_DIR"
+test -f "$VERUS_BIN_DIR/cargo-verus"
+test "$VERUS_Z3_PATH" = "$VERUS_BIN_DIR/z3"
+test "$*" = "--jobs 4 --fail-fast --json $(git rev-parse HEAD^).. --fast"
+echo "$REPORT"
+"#,
+    )?;
+    fs::set_permissions(&rti, fs::Permissions::from_mode(0o755))?;
+    let git = |args: &[&str]| -> std::io::Result<()> {
+        let out = Command::new("git")
+            .current_dir(&dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()?;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["add", "."])?;
+    git(&["commit", "-qm", "Fixture base"])?;
+    fs::write(dir.join("src/lib.rs"), "pub fn new() {}\n")?;
+    git(&["commit", "-qam", "Fixture change"])?;
+
+    let mut gate = Command::new(env!("CARGO_BIN_EXE_xtask"));
+    gate.args(["gate", "--level", "provisional", "--base", "HEAD^"])
+        .current_dir(&dir)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("CARGO_TARGET_DIR", dir.join("unwanted"))
+        .env("RTI_BIN", &rti)
+        .env("REPORT", r#"{"status":"passed","scope":[{"file":"src/lib.rs","function":"new"}],"tests":{"passed":true,"unit_tests":1,"property_tests":1}}"#);
+    let output = gate.output()?;
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "gate level: provisional\nforbidden additions passed\nfmt-check passed\nrti --fast passed\n"
+    );
+    assert!(!dir.join("unwanted").exists());
+    git(&["diff", "--exit-code", "HEAD"])?;
+    // A successful process exit alone cannot certify an incomplete RTI run.
+    gate.env("REPORT", r#"{"status":"incomplete","error":"watch failed"}"#);
+    assert_gate_failure(&gate.output()?, "rti --fast: incomplete watch failed")?;
+    for (argument, reason) in [("--level=unknown", "arguments"), ("--base=missing", "diff")] {
+        let failed = Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["gate", argument])
+            .current_dir(&dir)
+            .output()?;
+        assert_gate_failure(&failed, reason)?;
+    }
+    gate.env("RTI_BIN", dir.join("missing-rti"));
+    assert_gate_failure(&gate.output()?, "cannot run rti")?;
+
+    // Deleting the manifest must not redirect a trusted gate to its build tree.
+    git(&["branch", "fixture-base"])?;
+    fs::remove_file(dir.join("xtask/Cargo.toml"))?;
+    fs::write(dir.join("src/lib.rs"), "unsafe fn forbidden() {}\n")?;
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["gate", "--base", "fixture-base"])
+        .current_dir(&dir)
+        .output()?;
+    assert_gate_failure(&out, "src/lib.rs:1 adds unsafe")?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_gate_failure(out: &std::process::Output, reason: &str) -> std::io::Result<()> {
+    assert!(!out.status.success());
+    assert!(out.stdout.len() + out.stderr.len() <= 1_400);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("passed"));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains(reason), "{error}");
+    std::fs::remove_file(error.trim().rsplit_once("full output: ").unwrap().1)
+}
+
+#[cfg(unix)]
+#[test]
+fn xtask_binary_runs_the_gate_in_the_callers_worktree() -> std::io::Result<()> {
+    provisional_gate("fixture")
+}
+
 mod proptests {
     use std::process::Command;
 
     use proptest::prelude::*;
+
+    #[cfg(unix)]
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2))]
+
+        #[test]
+        fn xtask_binary_keeps_the_gate_independent_of_the_callers_build_directory(package in "pkg[a-z]{1,10}") {
+            super::provisional_gate(&package).map_err(|err| TestCaseError::fail(err.to_string()))?;
+        }
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(4))]

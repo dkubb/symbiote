@@ -9,6 +9,7 @@ mod dst;
 mod dst_canary;
 mod dst_cov;
 mod dst_mutants;
+mod gate;
 mod hygiene;
 mod merge_pr;
 mod preferences;
@@ -50,6 +51,9 @@ use verus_runner::{VerusPackage, discover_verus_packages, discover_xtask_verus_e
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskCommand {
+    /// Check a change against a base revision.
+    #[verin(wire = "gate")]
+    Gate,
     /// Type-check workspace and `xtask`.
     #[verin(wire = "check")]
     Check,
@@ -205,7 +209,11 @@ fn print_usage() {
     eprintln!("Usage: cargo xtask <command>");
     eprintln!("Commands:");
     for &variant in TaskCommand::members() {
-        if variant == TaskCommand::Verify {
+        if variant == TaskCommand::Gate {
+            eprintln!(
+                "  gate [--base <REV>] [--level provisional|publishable] [--allow-should-panic]"
+            );
+        } else if variant == TaskCommand::Verify {
             eprintln!("  verify [--check <NAME>]");
         } else if variant == TaskCommand::Coverage {
             eprintln!(
@@ -240,7 +248,20 @@ fn print_usage() {
 }
 
 fn resolve_repo_root() -> Result<PathBuf, String> {
-    resolve_repo_root_from(Path::new(env!("CARGO_MANIFEST_DIR")))
+    resolve_repo_root_in(env::current_dir().ok().as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+fn resolve_repo_root_in(
+    current_dir: Option<&Path>,
+    manifest_dir: &Path,
+) -> Result<PathBuf, String> {
+    // A gate built at the base can run from the root of a different worktree.
+    if let Some(root) = current_dir
+        && (root.join(".git").exists() || root.join("xtask/Cargo.toml").is_file())
+    {
+        return Ok(root.to_path_buf());
+    }
+    resolve_repo_root_from(manifest_dir)
 }
 
 fn resolve_repo_root_from(manifest_dir: &Path) -> Result<PathBuf, String> {
@@ -251,6 +272,7 @@ fn resolve_repo_root_from(manifest_dir: &Path) -> Result<PathBuf, String> {
 }
 
 struct CommandHandlers {
+    gate: fn(&Path, &[String]) -> Result<(), String>,
     check: fn(&Path) -> Result<(), String>,
     isolated_check: fn(&Path) -> Result<(), String>,
     fmt_check: fn(&Path) -> Result<(), String>,
@@ -275,6 +297,7 @@ struct CommandHandlers {
 }
 
 const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
+    gate: gate::run,
     check: runner::run_check,
     isolated_check: runner::run_isolated_check,
     fmt_check: runner::run_fmt_check,
@@ -324,6 +347,7 @@ fn dispatch_with(
         reject_unexpected_args(cmd, extra_args)?;
     }
     match cmd {
+        TaskCommand::Gate => (handlers.gate)(repo_root, extra_args),
         TaskCommand::Check => (handlers.check)(repo_root),
         TaskCommand::FmtCheck => (handlers.fmt_check)(repo_root),
         TaskCommand::Lint => (handlers.lint)(repo_root),

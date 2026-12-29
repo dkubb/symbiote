@@ -7,7 +7,8 @@ use proptest::prelude::*;
 use super::{
     CommandHandlers, TaskCommand, VerifySelection, dispatch, dispatch_with,
     format_verify_pass_message, is_valid_xtask_command, parse_verify_args, print_usage,
-    resolve_repo_root, resolve_repo_root_from, run_cli, run_verify, run_verify_tail,
+    resolve_repo_root, resolve_repo_root_from, resolve_repo_root_in, run_cli, run_verify,
+    run_verify_tail,
 };
 
 static CI_STEP_FAIL_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -31,6 +32,7 @@ fn step_rti_ok(repo: &Path, _all: bool, _args: &[String]) -> Result<(), String> 
 }
 
 const STUB_HANDLERS: CommandHandlers = CommandHandlers {
+    gate: step_args_ok_or_fail,
     check: step_ok_or_fail,
     isolated_check: step_ok_or_fail,
     fmt_check: step_ok_or_fail,
@@ -333,5 +335,45 @@ Zero escapes: `#![forbid(unsafe_code)]`, `#[coverage(off)]`, `admit(`, `assume(`
                 drop(std::fs::remove_dir_all(&t3));
             }
         }
+    }
+
+    #[test]
+    fn resolve_repo_root_in_uses_checkout_markers_or_manifest_parent(
+        repo_name in "[a-z][a-z0-9_-]{0,12}",
+        label in "[a-z]{1,8}",
+    ) {
+        let fallback = PathBuf::from("/fallback").join(repo_name);
+        let manifest_dir = fallback.join("xtask");
+
+        let with_git = crate::tests::TestTempDir::new(&format!("prop-git-{label}"))
+            .map_err(TestCaseError::fail)?;
+        with_git
+            .write(".git", "gitdir: ../main/.git/worktrees/linked\n")
+            .map_err(TestCaseError::fail)?;
+        prop_assert_eq!(
+            resolve_repo_root_in(Some(&with_git.path), &manifest_dir),
+            Ok(with_git.path.clone())
+        );
+
+        let with_xtask = crate::tests::TestTempDir::new(&format!("prop-xtask-{label}"))
+            .map_err(TestCaseError::fail)?;
+        with_xtask
+            .write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")
+            .map_err(TestCaseError::fail)?;
+        prop_assert_eq!(
+            resolve_repo_root_in(Some(&with_xtask.path), &manifest_dir),
+            Ok(with_xtask.path.clone())
+        );
+
+        let empty = crate::tests::TestTempDir::new(&format!("prop-empty-{label}"))
+            .map_err(TestCaseError::fail)?;
+        prop_assert_eq!(
+            resolve_repo_root_in(Some(&empty.path), &manifest_dir),
+            Ok(fallback.clone())
+        );
+        prop_assert!(resolve_repo_root_in(Some(&empty.path), Path::new("/")).is_err());
+
+        prop_assert_eq!(resolve_repo_root_in(None, &manifest_dir), Ok(fallback));
+        prop_assert!(resolve_repo_root_in(None, Path::new("/")).is_err());
     }
 }

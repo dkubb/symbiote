@@ -40,6 +40,17 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(6))]
 
     #[test]
+    fn preserves_the_fast_flag_and_selection_without_heavy_phases(jobs in 1..128u8) {
+        let args = ["--jobs".to_owned(), jobs.to_string(), "--fast".to_owned()];
+        let mut seen = Vec::new();
+        run_rti_with(Path::new("."), false, &args, "rti", &[], &mut |_, _, _, actual, _| {
+            seen.extend(actual.iter().map(ToString::to_string));
+            Ok(())
+        }).map_err(TestCaseError::fail)?;
+        prop_assert_eq!(seen, args);
+    }
+
+    #[test]
     fn manifest_discovery_planning_and_runner_wrappers_preserve_all_invariants(
         pkg_slug in "[a-z][a-z0-9_]{1,8}",
         all_funcs in any::<bool>(),

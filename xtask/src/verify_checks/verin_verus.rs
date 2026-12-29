@@ -141,7 +141,6 @@ struct VerinScopeGraph {
 }
 
 impl VerinScopeGraph {
-    #[cfg(test)]
     fn from_items(items: &[syn::Item]) -> Self {
         let mut graph = Self {
             nodes: vec![VerinModuleNode {
@@ -1124,8 +1123,7 @@ fn crate_src_uses_verin_macros(src_dir: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-#[cfg(test)]
-pub(super) fn source_uses_verin_macros(source: &str) -> Result<bool, String> {
+pub(crate) fn source_uses_verin_macros(source: &str) -> Result<bool, String> {
     let parsed = syn::parse_file(source).map_err(|err| err.to_string())?;
     let graph = VerinScopeGraph::from_items(&parsed.items);
     let root_env = VerinEnv { graph: &graph, mod_id: 0 };
