@@ -1452,3 +1452,27 @@ fn reports_fork_overflow_before_task_overflow() {
     });
     assert_eq!(errors, [fork.clone(), fork], "PlanFork must report overflow before R0");
 }
+
+/// Compiles a plan of `count` tasks that wait for nothing.
+fn compile_ready_tasks(count: usize) -> Result<usize, Box<dyn Error>> {
+    let tasks: Vec<String> = (0..count)
+        .map(|task| format!("- id: T-{task}\n  title: Ready\n  status: pending\n"))
+        .collect();
+    let yaml = format!("tasks:\n{}", tasks.concat());
+    let compiled = parse_plan_yaml(&PlanYaml::try_new(yaml)?)?.compile(PlanFilter::Runnable)?;
+    fire_topologically(&compiled)?;
+    Ok(compiled.task_order().len())
+}
+
+/// Tasks that are ready and wait for a free worker are normal. The capacity limits how many run at
+/// once, not how many may be ready.
+///
+/// Known flaw: `T-CHANGE-PLAN-TO-HOLD-MORE-READY-TASKS`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "a plan with 65 ready tasks was refused")]
+fn a_plan_may_have_more_than_64_ready_tasks() {
+    let most = compile_ready_tasks(64);
+    assert!(matches!(most, Ok(64)), "setup: {most:?}");
+    let more = compile_ready_tasks(65);
+    assert!(matches!(more, Ok(65)), "a plan with 65 ready tasks was refused: {more:?}");
+}
