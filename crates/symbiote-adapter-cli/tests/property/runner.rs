@@ -1834,9 +1834,42 @@ mod std_process_runner {
 
         mod run {
             use super::*;
+            use symbiote_adapter_cli::{ProcessExit, ProcessOutput};
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(4))]
+
+                #[test]
+                fn releases_a_full_queue_when_starting_the_worker_fails(last in "[a-z]{1,128}") {
+                    symbiote_adapter_cli::worker_log::test_support::check_failed_start(&last);
+                }
+
+                #[cfg(unix)]
+                #[test]
+                fn accepts_the_leaders_last_line_without_eof(text in "[a-z🦀]{1,128}") {
+                    let answer = format!(r#"{{"type":"agent_message","text":"{text}"}}"#);
+                    let log = format!("{{\"type\":\"turn.started\"}}\n{answer}");
+                    let (mut runner, spec, pipe) = symbiote_adapter_cli::worker_log::test_support::held_open(&log);
+
+                    let result = runner.run(&spec);
+
+                    prop_assert_eq!(result, Ok(ProcessOutput::new(ProcessExit::SUCCESS, answer, "")));
+                    prop_assert!(!pipe.send_bytes(b"late".to_vec()));
+                }
+
+                #[test]
+                fn drains_the_last_line_from_a_full_queue(text in "[a-z🦀]{1,128}") {
+                    let answer = format!(r#"{{"type":"agent_message","text":"{text}"}}"#);
+                    let (mut runner, spec, reader) = symbiote_adapter_cli::worker_log::test_support::full_queue(&answer);
+
+                    let result = runner.run(&spec);
+
+                    prop_assert_eq!(result, Ok(ProcessOutput::new(ProcessExit::SUCCESS, answer, "")));
+                    prop_assert_eq!(
+                        reader.recv_timeout(std::time::Duration::from_secs(5)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    );
+                }
 
                 #[test]
                 fn captures_stdout_for_alphanumeric_token(token in "[a-z0-9]{1,8}") {
@@ -2196,6 +2229,30 @@ mod std_spawned_process {
         CommandArgs, CommandSpec, CommandStdin, ProcessSpawner as _, ProgramName,
         SpawnedProcess as _, StdProcessRunner,
     };
+
+    mod drop {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            fn reaps_the_child_and_releases_a_reader_on_its_last_send(last in "[a-z]{1,512}") {
+                let (mut runner, spec, reader) = symbiote_adapter_cli::worker_log::test_support::full_queue(&last);
+                let (reaped, exit) = std::sync::mpsc::channel();
+                runner.control_mut().reaped = Some(reaped);
+                let handle = runner.spawn(&spec).expect("scripted worker");
+
+                drop(handle);
+
+                prop_assert_eq!(exit.try_recv(), Ok(()));
+                prop_assert_eq!(
+                    reader.recv_timeout(std::time::Duration::from_secs(5)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                );
+            }
+        }
+    }
 
     fn sleep_spec() -> Option<CommandSpec> {
         Some(CommandSpec {

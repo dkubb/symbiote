@@ -4,6 +4,40 @@ mod run {
     use super::*;
 
     #[test]
+    fn releases_a_full_queue_when_starting_the_worker_fails() {
+        symbiote_adapter_cli::worker_log::test_support::check_failed_start("last");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn returns_the_last_unterminated_line_while_a_descendant_holds_the_pipe() {
+        let answer = r#"{"type":"agent_message","text":"last"}"#;
+        let log = format!("{{\"type\":\"turn.started\"}}\n{answer}");
+        let (mut runner, spec, pipe) =
+            symbiote_adapter_cli::worker_log::test_support::held_open(&log);
+
+        let result = runner.run(&spec);
+
+        assert_eq!(result, Ok(ProcessOutput::new(ProcessExit::SUCCESS, answer, "")));
+        assert!(!pipe.send_bytes(b"late".to_vec()));
+    }
+
+    #[test]
+    fn drains_a_full_queue_before_accepting_the_leaders_final_unterminated_line() {
+        let answer = r#"{"type":"agent_message","text":"last"}"#;
+        let (mut runner, spec, reader) =
+            symbiote_adapter_cli::worker_log::test_support::full_queue(answer);
+
+        let result = runner.run(&spec);
+
+        assert_eq!(result, Ok(ProcessOutput::new(ProcessExit::SUCCESS, answer, "")));
+        assert_eq!(
+            reader.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
     fn pipes_stdin_captures_stdout_stderr_working_dir_and_spawn_errors() {
         let mut runner = StdProcessRunner::new();
 

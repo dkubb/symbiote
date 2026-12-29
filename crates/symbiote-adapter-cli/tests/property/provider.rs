@@ -146,6 +146,24 @@ mod extract_cli_assistant_text {
 
     proptest! {
         #[test]
+        fn reports_pending_and_terminal_errors_even_after_an_answer(
+            message in "[a-z]{1,64}",
+            terminal in any::<bool>(),
+        ) {
+            let answer = r#"{"type":"agent_message","text":"old"}"#;
+            let failure = if terminal {
+                format!(r#"{{"type":"turn.failed","error":{{"message":"{message}"}}}}"#)
+            } else {
+                format!(r#"{{"type":"error","message":"{message}"}}"#)
+            };
+            let log = format!("{answer}\n{failure}");
+
+            let result = extract_cli_assistant_text(CliProviderKind::Codex, &log);
+
+            prop_assert_eq!(result, Err(crate::CliGatewayError::ProviderReportedError(message)));
+        }
+
+        #[test]
         fn extracts_non_empty_assistant_payload_from_agy_and_codex_envelopes(
             body in "[a-zA-Z0-9_{}\":, -]{1,48}"
         ) {

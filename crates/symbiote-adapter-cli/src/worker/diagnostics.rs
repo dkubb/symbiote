@@ -489,9 +489,15 @@ pub(super) fn diagnostic_from_process_error(err: &ProcessError) -> CliFailureDia
         ProcessError::IncompleteOutput(_) => {
             (CliFailureKind::PollFailed, make_summary_detail("process output is incomplete"))
         }
-        ProcessError::IoFailed(_)
-        | ProcessError::UnconfirmedTermination(_)
-        | ProcessError::NoScriptedResponse => (CliFailureKind::PollFailed, None),
+        ProcessError::IoFailed(detail) => (
+            CliFailureKind::PollFailed,
+            crate::runner::codex_log::limit_summary(detail)
+                .as_deref()
+                .and_then(make_summary_detail),
+        ),
+        ProcessError::UnconfirmedTermination(_) | ProcessError::NoScriptedResponse => {
+            (CliFailureKind::PollFailed, None)
+        }
     };
     CliFailureDiagnostic::from_kind(kind, detail)
 }
@@ -556,3 +562,11 @@ impl FailureDiagnosticCache {
         self.entries.push_back((job, diagnostic));
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/diagnostics.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/diagnostics.rs"]
+mod proptests;

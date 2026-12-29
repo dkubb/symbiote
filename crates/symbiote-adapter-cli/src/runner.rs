@@ -5,11 +5,13 @@
 //! zero async runtime dependencies.
 
 mod bounded_output;
+pub(crate) mod codex_log;
 mod containment;
 #[cfg(unix)]
 mod helper;
 mod input_writer;
 mod lifecycle;
+mod output_queue;
 mod output_reader;
 mod ports;
 mod process_group;
@@ -820,8 +822,8 @@ impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> StdProcessRun
 /// Live child process handle returned by [`StdProcessRunner::spawn`].
 ///
 /// Drains `stdout` and `stderr` into bounded buffers capped at
-/// [`MAX_PROCESS_OUTPUT_BYTES`] to prevent pipe-buffer deadlocks and unbounded
-/// buffer growth, enforces its bounded wall-clock deadline via its injected
+/// [`MAX_PROCESS_OUTPUT_BYTES`]. For Codex JSONL it keeps the decisive event and
+/// counts all log bytes on both streams. It enforces its bounded wall-clock deadline via its injected
 /// [`ClockPort`], polls both exit status and stream completion without blocking
 /// via [`SpawnedProcess::try_wait`], and terminates plus reaps the child
 /// process group on [`SpawnedProcess::kill`] or drop.
@@ -971,6 +973,7 @@ impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> StdProcessRun
                 control.start_stdin(child, &spec.stdin)?.map(ChildStdinStream::into_slot);
             streams.stdout = control.start_stdout(child)?.map(ChildOutputStream::into_slot);
             streams.stderr = control.start_stderr(child)?.map(ChildOutputStream::into_slot);
+            streams.select_capture(&spec.args);
             Ok(())
         });
         match started {

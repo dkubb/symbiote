@@ -286,3 +286,163 @@ mod system_pipe {
         }
     }
 }
+
+mod read_bounded_stream_chunks {
+    use super::*;
+
+    // Scripted readers finish before the test polls, so their queue has no wait.
+    impl crate::runner::output_queue::ChunkSender for mpsc::Sender<StreamChunk> {
+        fn send(&self, chunk: StreamChunk) -> Result<(), mpsc::SendError<StreamChunk>> {
+            self.send(chunk)
+        }
+    }
+
+    #[test]
+    fn sends_data_then_eof() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        read_bounded_stream_chunks(b"abc".as_slice(), 3, &tx);
+        assert!(matches!(rx.try_recv(),Ok(StreamChunk::Data(bytes)) if bytes==b"abc"));
+        assert!(matches!(rx.try_recv(), Ok(StreamChunk::Eof)));
+    }
+
+    #[test]
+    fn stops_after_the_first_excess_byte() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        read_bounded_stream_chunks(b"abc".as_slice(), 2, &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(StreamChunk::Err(err)) if err.to_string()=="process output stream exceeded 2 byte limit")
+        );
+    }
+}
+
+mod read_watched_stream_chunks {
+    use super::*;
+    use symbiote_adapter_cli::worker_log::test_support::Pipes;
+
+    impl Pipes {
+        /// The first read fills the queue before the leader exits with data still in the pipe.
+        /// A descendant keeps the pipe open, so EOF cannot stand in for the leader mark.
+        pub(crate) fn check_full_queue(last: &[u8]) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.send(StreamChunk::Data(b"first".to_vec())).expect("empty queue");
+            let exit = LeaderExit::default();
+            exit.tell();
+            let bytes = last.to_vec();
+            let reader = std::thread::spawn(move || {
+                let watch = exit.watch();
+                let leader = RefCell::new(Some(exit));
+                let limit = bytes.len();
+                let pipe = ScriptedPipe {
+                    content: RefCell::new([Ok(bytes)].into()),
+                    answers: RefCell::new([Answer::Empty, Answer::EmptyThenDropped].into()),
+                    leader: &leader,
+                    asked: Cell::new(0),
+                };
+                read_watched_stream_chunks(pipe, limit, &tx, &watch);
+            });
+
+            let limit = std::time::Duration::from_secs(5);
+            for expected in [b"first".as_slice(), last] {
+                assert!(
+                    matches!(rx.recv_timeout(limit), Ok(StreamChunk::Data(bytes)) if bytes == expected)
+                );
+            }
+            assert!(matches!(rx.recv_timeout(limit), Ok(StreamChunk::LeaderOutputRead(_))));
+            assert!(matches!(rx.recv_timeout(limit), Err(mpsc::RecvTimeoutError::Disconnected)));
+            assert!(reader.join().is_ok());
+        }
+
+        /// The same scripted pipe drives both the fixed and generated reader contracts.
+        pub(crate) fn check_reader(data: &[u8]) {
+            let text = String::from_utf8_lossy(data);
+            let after_mark =
+                vec![Answer::Empty, Answer::EmptyThenLastWords("late"), Answer::EmptyThenDropped];
+            assert_eq!(passed_on(vec![], after_mark, true), ["<all of the leader>", "late"]);
+            for exited in [false, true] {
+                assert_eq!(
+                    passed_on(vec![Ok(data.to_vec()), Ok(vec![])], vec![], exited),
+                    [text.as_ref(), "<end>"]
+                );
+                assert_eq!(
+                    passed_on(vec![], vec![Answer::Fails(io::ErrorKind::PermissionDenied)], exited),
+                    ["<can't tell: permission denied>"]
+                );
+            }
+            let steps = vec![
+                Answer::Fails(io::ErrorKind::Interrupted),
+                Answer::EmptyThenLastWords("last"),
+                Answer::EmptyThenDropped,
+            ];
+            assert_eq!(
+                passed_on(vec![Err(io::ErrorKind::WouldBlock.into())], steps, false),
+                ["last", "<all of the leader>"]
+            );
+            assert_eq!(
+                passed_on(vec![Ok(vec![0; 1025])], vec![], true),
+                ["<error: process output stream exceeded 1024 byte limit>"]
+            );
+            assert_eq!(
+                passed_on(vec![Err(io::Error::other("broken"))], vec![], false),
+                ["<error: broken>"]
+            );
+
+            let leader = RefCell::new(Some(LeaderExit::default()));
+            let watch = leader.borrow().as_ref().expect("live leader").watch();
+            leader.borrow().as_ref().expect("live leader").tell();
+            let pipe = ScriptedPipe {
+                content: RefCell::default(),
+                answers: RefCell::new([Answer::Empty].into()),
+                leader: &leader,
+                asked: Cell::new(0),
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            drop(rx);
+            read_watched_stream_chunks(pipe, 1_024, &tx, &watch);
+        }
+
+        /// Events from a watched pipe that are not available on a plain reader.
+        pub(crate) fn check_drain(detail: &str) {
+            use crate::ProcessError;
+            use crate::runner::streams::{OutputStreamSlot, PIPE_HOLDS_AT_MOST, StreamSlots};
+            let (tx, rx) = mpsc::channel();
+            let mut slot = OutputStreamSlot::pending(rx);
+            tx.send(StreamChunk::CannotTell(io::Error::other(detail.to_owned())))
+                .expect("receiver");
+            assert_eq!(
+                slot.poll("stdout"),
+                Err(ProcessError::IncompleteOutput(format!("stdout: {detail}")))
+            );
+            let (tx, rx) = mpsc::channel();
+            let mut streams = StreamSlots::empty();
+            streams.stdout = Some(OutputStreamSlot::watched(rx, LeaderExit::default()));
+            if cfg!(unix) {
+                assert!(streams.answer_may_still_be_whole());
+                tx.send(StreamChunk::Data(vec![0; PIPE_HOLDS_AT_MOST + 1])).expect("receiver");
+                assert!(!streams.poll_all().expect("poll").outputs_ready);
+                assert!(!streams.answer_may_still_be_whole());
+            }
+        }
+
+        /// A real pipe with the leader's last bytes already written.
+        #[cfg(unix)]
+        pub(crate) fn after_exit(data: &[u8]) -> Self {
+            use std::io::Write as _;
+            let (reader, mut writer) = io::pipe().expect("pipe");
+            writer.write_all(data).expect("short answer");
+            Self {
+                stdout: Some(crate::ChildOutputStream::from_pipe(reader).expect("reader")),
+                ..Self::default()
+            }
+        }
+    }
+
+    #[test]
+    fn drains_the_full_queue_before_marking_the_leaders_last_read() {
+        Pipes::check_full_queue(&[b'x'; 8_192]);
+    }
+
+    #[test]
+    fn marks_only_output_read_after_the_leader_exits() {
+        Pipes::check_reader(b"answer");
+    }
+}

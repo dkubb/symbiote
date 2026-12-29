@@ -141,7 +141,7 @@ fn wait_for_output(pipe: &impl ReadyPipe) -> io::Result<Next> {
 pub(super) fn read_watched_stream_chunks<P: ReadyPipe>(
     mut pipe: P,
     max_bytes: usize,
-    tx: &mpsc::Sender<StreamChunk>,
+    tx: &dyn super::output_queue::ChunkSender,
     leader: &LeaderWatch,
 ) {
     let mut total = 0;
@@ -159,11 +159,10 @@ pub(super) fn read_watched_stream_chunks<P: ReadyPipe>(
                 }
             }
             Ok(Next::LookAgain) => {}
-            Ok(Next::Tell(read)) => {
-                told = true;
-                // If nobody listens, nobody watches either, and the next look ends the thread.
-                drop(tx.send(StreamChunk::LeaderOutputRead(read)));
-            }
+            Ok(Next::Tell(read)) => match tx.send(StreamChunk::LeaderOutputRead(read)) {
+                Ok(()) => told = true,
+                Err(mpsc::SendError(_)) => return,
+            },
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => {
                 drop(tx.send(StreamChunk::CannotTell(err)));
@@ -177,7 +176,7 @@ pub(super) fn read_watched_stream_chunks<P: ReadyPipe>(
 pub(super) fn read_bounded_stream_chunks<R: io::Read>(
     mut pipe: R,
     max_bytes: usize,
-    tx: &mpsc::Sender<StreamChunk>,
+    tx: &dyn super::output_queue::ChunkSender,
 ) {
     let mut total = 0;
     while pass_on_next_read(&mut pipe, &mut total, max_bytes, tx) {}
@@ -203,7 +202,7 @@ fn pass_on_next_read(
     pipe: &mut impl io::Read,
     total: &mut usize,
     max_bytes: usize,
-    tx: &mpsc::Sender<StreamChunk>,
+    tx: &dyn super::output_queue::ChunkSender,
 ) -> bool {
     let mut buf = [0u8; 8192];
     let last = match pipe.read(&mut buf) {
@@ -228,3 +227,7 @@ fn pass_on_next_read(
 #[cfg(test)]
 #[path = "../../tests/unit/output_reader.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/output_reader.rs"]
+mod proptests;

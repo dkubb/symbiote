@@ -1,5 +1,26 @@
 use super::*;
 
+mod drop {
+    use super::*;
+
+    #[test]
+    fn reaps_the_child_and_releases_a_reader_waiting_on_a_full_queue() {
+        let (mut runner, spec, reader) =
+            symbiote_adapter_cli::worker_log::test_support::full_queue("last");
+        let (reaped, exit) = std::sync::mpsc::channel();
+        runner.control_mut().reaped = Some(reaped);
+        let handle = runner.spawn(&spec).expect("scripted worker");
+
+        drop(handle);
+
+        assert_eq!(exit.try_recv(), Ok(()));
+        assert_eq!(
+            reader.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+}
+
 mod spawned_process {
     use super::*;
 
