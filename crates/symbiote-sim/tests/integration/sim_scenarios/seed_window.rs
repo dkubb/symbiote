@@ -196,6 +196,7 @@ seed_tracks! {
     plan_text => |seed, _| check(run_plan_text_chaos(seed));
     plan_dag_context => |seed, _| check(run_plan_dag_context_oracle_track(seed));
     atlas_routing => |seed, _| check(run_atlas_combinator_and_routing_track(seed));
+    worker_log => |seed, _| crate::worker_log::check_seed(seed);
 }
 
 mod requested_window {

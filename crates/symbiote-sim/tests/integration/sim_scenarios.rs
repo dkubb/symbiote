@@ -106,6 +106,9 @@ mod watch_loop;
 #[cfg(all(feature = "adapters", feature = "file-store", unix))]
 #[path = "sim_scenarios/watch_power_loss.rs"]
 mod watch_power_loss;
+#[cfg(feature = "adapters")]
+#[path = "sim_scenarios/worker_log.rs"]
+mod worker_log;
 
 #[cfg(all(feature = "adapters", feature = "file-store", unix))]
 #[path = "sim_scenarios/reused_process_id.rs"]

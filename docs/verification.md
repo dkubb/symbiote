@@ -166,6 +166,12 @@ checkout's root. Have a person review the change.
     so `symbiote-sim` never depends upward on Tier 5 `apps/symbiote`. Default
     seed windows stay fast and bounded under `.config/nextest.toml`, while
     deeper multi-seed sweeps remain opt-in (`#[ignore]` / `cargo xtask dst`).
+- **Codex worker logs.** Use `--filter 'test(worker_log)'` to run the fixed
+    tests and the seed window (`@SIM-56`). The simulation generates the
+    expected answer before sending chunks to the runner and checks both the
+    retained bytes and the decoded answer. Every 256 seeds include one
+    oversized command, one oversized answer and one log over the combined
+    limit. Fixed tests cover all three even in a short window.
 - **Seed windows:** `cargo xtask dst --start-seed <S> --seeds <N> --trials <T>`
     runs each `seed_window` track in `symbiote-sim` (`sim_scenarios`) and
     `symbiote` (`app_dst`) over seeds `S..S+N`. Adding `--seed-tracks-only`

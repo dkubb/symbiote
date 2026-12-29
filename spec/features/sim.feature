@@ -568,3 +568,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When sym watch, reviews, proposals and rulings write to it and the power is lost at any sync, over several lives of the disk
       Then each disk has all signals of the commands that had ended, and only whole lines of the log besides a cut last one
       And the commands of the next life read that log and add to it
+
+  Rule: The answer of a worker survives a long log and any split between reads
+
+    @SIM-56 @DST
+    Scenario: A simulated worker writes a log and diagnostics in separate streams
+      Given a seed that chooses the turns, their answers and errors, and the sizes of the writes
+      When the reader receives the log and diagnostics a piece at a time
+      Then the last answer of the last turn or the reason it failed agrees with the generated case
+      And a command longer than 4 MiB can be skipped but an answer that long is refused
+      And the reader counts both streams including skipped commands and names the limit above 40 MiB
