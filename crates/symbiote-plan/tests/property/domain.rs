@@ -86,7 +86,7 @@ mod attempts_and_step_kinds {
         fn task_attempt_bounds_iteration_and_step_kind_partition_hold(
             try_raw in 0u8..=12,
             max_raw in 0u8..=12,
-            kind_idx in 0usize..5,
+            kind_idx in 0usize..6,
         ) {
             let max_opt = MaxTaskTries::try_from_u8(max_raw);
             let try_opt = TaskTryNumber::try_from_u8(try_raw);
@@ -156,6 +156,7 @@ mod attempts_and_step_kinds {
                 PlanStepKind::Gate,
                 PlanStepKind::GatePass,
                 PlanStepKind::PlanJoin,
+                PlanStepKind::GateTrial,
             ][kind_idx];
             prop_assert_eq!(
                 usize::from(kind.is_synthetic())

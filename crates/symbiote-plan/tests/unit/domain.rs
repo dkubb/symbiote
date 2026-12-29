@@ -373,6 +373,7 @@ mod plan_step_kind {
                 PlanStepKind::Gate,
                 PlanStepKind::GatePass,
                 PlanStepKind::PlanJoin,
+                PlanStepKind::GateTrial,
             ]
         );
         for (idx, &kind) in PlanStepKind::members().iter().enumerate() {
@@ -393,7 +394,7 @@ mod plan_step_kind {
         assert!(PlanStepKind::Gate.is_gate());
         assert!(PlanStepKind::GatePass.is_synthetic());
         assert!(PlanStepKind::PlanJoin.is_synthetic());
-        assert_eq!(PlanStepKind::verus_from_index(5), None);
+        assert_eq!(PlanStepKind::verus_from_index(6), None);
         assert_eq!(PlanStepKind::verus_parse_bytes(b"other"), None);
         assert!(PlanStepKind::parse("other").is_err());
         assert!(PlanStepKind::from_str("other").is_err());

@@ -233,29 +233,32 @@ verin::verus! {
         (tasks as int) * (max_tries@ as int)
     }
 
-    /// Specification: `Transition` count for a gate-loop compiled net (`3 * tasks * max_tries + fork + join`).
+    /// Specification: `Transition` count for a gate-loop compiled net including a transition per trial.
     pub(crate) open spec fn spec_gate_loop_transitions(
         tasks: usize,
         roots: usize,
         leaves: usize,
         max_tries: MaxTaskTries,
+        trials: usize,
     ) -> int {
-        3 * spec_total_tries(tasks, max_tries)
+        trials + 3 * spec_total_tries(tasks, max_tries)
             + (if roots > 1 { 1int } else { 0int })
             + (if leaves > 1 { 1int } else { 0int })
     }
 
-    /// Specification: `Place` count for a gate-loop compiled net (`2 + edges + fork + join + 2 * tasks * max_tries`).
+    /// Specification: `Place` count for a gate-loop compiled net including a place per trial.
     pub(crate) open spec fn spec_gate_loop_places(
         edges: usize,
         roots: usize,
         leaves: usize,
         tasks: usize,
         max_tries: MaxTaskTries,
+        trials: usize,
     ) -> int {
         2 + edges
             + spec_synthetic_places(roots)
             + spec_synthetic_places(leaves)
+            + trials
             + 2 * spec_total_tries(tasks, max_tries)
     }
 
@@ -391,22 +394,23 @@ verin::verus! {
             roots: usize,
             leaves: usize,
             max_tries: MaxTaskTries,
+            trials: usize,
         ) -> (out: Result<Self, NetSizeError>)
             ensures
                 out is Ok <==> (
                     spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
                     && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
-                    && spec_gate_loop_transitions(tasks, roots, leaves, max_tries)
+                    && spec_gate_loop_transitions(tasks, roots, leaves, max_tries, trials)
                         <= PETRI_MAX_TRANSITIONS
-                    && spec_gate_loop_places(edges, roots, leaves, tasks, max_tries)
+                    && spec_gate_loop_places(edges, roots, leaves, tasks, max_tries, trials)
                         <= PETRI_MAX_PLACES
                 ),
                 out matches Ok(size) ==> (
                     size.spec_places()
-                        == spec_gate_loop_places(edges, roots, leaves, tasks, max_tries)
+                        == spec_gate_loop_places(edges, roots, leaves, tasks, max_tries, trials)
                     && size.spec_total_tries_field() == spec_total_tries(tasks, max_tries)
                     && size.spec_transitions()
-                        == spec_gate_loop_transitions(tasks, roots, leaves, max_tries)
+                        == spec_gate_loop_transitions(tasks, roots, leaves, max_tries, trials)
                     && size.spec_has_fork() == (roots > 1)
                     && size.spec_has_join() == (leaves > 1)
                 ),
@@ -418,17 +422,17 @@ verin::verus! {
                     && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
                 ),
                 out matches Err(NetSizeError::Transitions(count)) ==> (
-                    count == spec_reported(spec_gate_loop_transitions(tasks, roots, leaves, max_tries))
+                    count == spec_reported(spec_gate_loop_transitions(tasks, roots, leaves, max_tries, trials))
                     && count > PETRI_MAX_TRANSITIONS
                     && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
                     && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
                 ),
                 out matches Err(NetSizeError::Places(count)) ==> (
-                    count == spec_reported(spec_gate_loop_places(edges, roots, leaves, tasks, max_tries))
+                    count == spec_reported(spec_gate_loop_places(edges, roots, leaves, tasks, max_tries, trials))
                     && count > PETRI_MAX_PLACES
                     && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
                     && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
-                    && spec_gate_loop_transitions(tasks, roots, leaves, max_tries)
+                    && spec_gate_loop_transitions(tasks, roots, leaves, max_tries, trials)
                         <= PETRI_MAX_TRANSITIONS
                 ),
         {
@@ -448,13 +452,13 @@ verin::verus! {
 
             let tries = max_tries.as_usize();
             let total_tries = tasks.saturating_mul(tries);
-            let task_transitions = total_tries.saturating_mul(3);
+            let task_transitions = total_tries.saturating_mul(3).saturating_add(trials);
             let transitions = task_transitions.saturating_add(fork_transitions + join_transitions);
             if transitions > PETRI_MAX_TRANSITIONS {
                 return Err(NetSizeError::Transitions(transitions));
             }
 
-            let internal_places = total_tries.saturating_mul(2);
+            let internal_places = total_tries.saturating_mul(2).saturating_add(trials);
             let places = edges
                 .saturating_add(2 + fork_places + join_places)
                 .saturating_add(internal_places);

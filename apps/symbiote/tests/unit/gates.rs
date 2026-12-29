@@ -48,6 +48,7 @@ fn gate_cmd(raw: &str) -> GateCommandLine {
 
 fn gate_spec_cmd(prog: &str, args: &[&str]) -> GateCommandSpec {
     GateCommandSpec {
+        fails_before_work: false,
         program: ProgramName::try_new(prog.to_owned()).expect("valid prog"),
         args: CommandArgs::try_new(args.iter().map(|s| (*s).to_owned()).collect())
             .expect("valid args"),
@@ -551,6 +552,7 @@ fn gate_context_formatters_bound_utf8_output_and_handle_signals_and_timeouts() {
 
     let wide_args: Vec<String> = (0..64).map(|_| "z".repeat(40)).collect();
     let wide_cmd = GateCommandSpec {
+        fails_before_work: false,
         program: ProgramName::try_new("cargo".to_owned()).expect("prog"),
         args: CommandArgs::try_new(wide_args).expect("args"),
         timeout_secs: None,

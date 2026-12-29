@@ -139,11 +139,10 @@ fn gate_route(commands: Vec<GateCommandSpec>) -> (TaskRouteKey, GateTaskRoute) {
     );
     let route = GateTaskRoute {
         task_id: TaskId::try_new("T-A".to_owned()).expect("id"),
-        attempt: TaskAttempt::try_new(
-            TaskTryNumber::const_new::<1>(),
-            MaxTaskTries::const_new::<2>(),
-        )
-        .expect("attempt"),
+        attempt: Some(
+            TaskAttempt::try_new(TaskTryNumber::const_new::<1>(), MaxTaskTries::const_new::<2>())
+                .expect("attempt"),
+        ),
         working_dir: WorkingDir::try_new(
             std::fs::canonicalize(std::env::temp_dir())
                 .expect("canon temp dir")
@@ -159,6 +158,7 @@ fn gate_route(commands: Vec<GateCommandSpec>) -> (TaskRouteKey, GateTaskRoute) {
 
 fn gate_cmd(prog: &str, timeout_secs: Option<CliTimeoutSecs>) -> GateCommandSpec {
     GateCommandSpec {
+        fails_before_work: false,
         program: ProgramName::try_new(prog.to_owned()).expect("prog"),
         args: CommandArgs::default(),
         timeout_secs,
@@ -470,7 +470,7 @@ fn gate_worker_covers_multi_command_pass_non_zero_fail_pending_and_delegation_pa
         TaskRouteKey::root(TransitionId::const_new::<40>(), CapabilityId::const_new::<1>()),
         GateTaskRoute {
             task_id: TaskId::try_new("T-PASS".to_owned()).expect("tid"),
-            attempt,
+            attempt: Some(attempt),
             working_dir: workdir.clone(),
             commands: vec![cmd.clone(), cmd.clone()],
         },
@@ -479,7 +479,7 @@ fn gate_worker_covers_multi_command_pass_non_zero_fail_pending_and_delegation_pa
         TaskRouteKey::root(TransitionId::const_new::<41>(), CapabilityId::const_new::<1>()),
         GateTaskRoute {
             task_id: TaskId::try_new("T-FAIL".to_owned()).expect("tid"),
-            attempt,
+            attempt: Some(attempt),
             working_dir: workdir,
             commands: vec![cmd],
         },

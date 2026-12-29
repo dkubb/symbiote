@@ -164,11 +164,12 @@ fn make_prop_gate_route(commands: Vec<GateCommandSpec>) -> Option<(TaskRouteKey,
     let attempt =
         TaskAttempt::try_new(TaskTryNumber::const_new::<1>(), MaxTaskTries::const_new::<2>())
             .ok()?;
-    Some((key, GateTaskRoute { task_id: tid, attempt, working_dir: wd, commands }))
+    Some((key, GateTaskRoute { task_id: tid, attempt: Some(attempt), working_dir: wd, commands }))
 }
 
 fn make_prop_gate_cmd(prog: &str, timeout_secs: Option<CliTimeoutSecs>) -> Option<GateCommandSpec> {
     Some(GateCommandSpec {
+        fails_before_work: false,
         program: ProgramName::try_new(prog.to_owned()).ok()?,
         args: CommandArgs::default(),
         timeout_secs,

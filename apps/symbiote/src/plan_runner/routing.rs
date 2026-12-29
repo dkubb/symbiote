@@ -434,12 +434,12 @@ pub(super) fn build_plan_router_with_base(
 
 fn route_plan_binding(
     binding: &TaskBinding,
-    workdirs_by_task: &BTreeMap<TaskId, WorkingDir>,
-    fallback_dir: &WorkingDir,
-    gate_policy: Option<&ResolvedGatePolicy>,
+    routing: &PlanRouting,
+    trial: Option<&super::gates::GateCommandSpec>,
     router: &mut CapabilityTaskRouter,
     gate_routes: &mut GateRouteTable,
 ) -> Result<CompiledStepSummary, AppError> {
+    let PlanRouting { workdirs_by_task, fallback_dir, policy: gate_policy } = routing;
     let route_key = TaskRouteKey::root(binding.transition_id(), binding.capability_id());
     let (maybe_route, step) = match binding.body() {
         TaskBindingBody::PlanFork => (
@@ -470,6 +470,32 @@ fn route_plan_binding(
                 },
             )
         }
+        TaskBindingBody::GateTrial(id) => {
+            let command = trial.ok_or_else(|| AppError::InvalidConfig {
+                field: "gate_loop",
+                detail: format!("missing marked command for task `{}`", id.as_str()),
+            })?;
+            let working_dir = workdirs_by_task.get(id).unwrap_or(fallback_dir).clone();
+            drop(gate_routes.insert(
+                route_key,
+                GateTaskRoute {
+                    task_id: id.clone(),
+                    attempt: None,
+                    working_dir: working_dir.clone(),
+                    commands: vec![command.clone()],
+                },
+            ));
+            (
+                Ok(None),
+                CompiledStepSummary::GateTrial {
+                    transition_id: binding.transition_id(),
+                    capability_id: binding.capability_id(),
+                    task_id: id.clone(),
+                    working_dir,
+                    command: command.display_command(),
+                },
+            )
+        }
         TaskBindingBody::Gate(gate) => {
             let Some(policy) = gate_policy else {
                 return Err(AppError::InvalidConfig {
@@ -483,7 +509,7 @@ fn route_plan_binding(
                 route_key,
                 GateTaskRoute {
                     task_id: gate.task_id().clone(),
-                    attempt: gate.attempt(),
+                    attempt: Some(gate.attempt()),
                     working_dir: working_dir.clone(),
                     commands,
                 },
@@ -528,49 +554,71 @@ pub(super) fn build_plan_router_with_gates(
     ),
     AppError,
 > {
-    let fallback_dir = fallback_plan_working_dir(plan_path, mode)?;
-    let mut router = CapabilityTaskRouter::new();
-    let mut gate_routes = GateRouteTable::new();
-    let mut steps = Vec::with_capacity(compiled.bindings().len());
-    let mut workdirs_by_task: BTreeMap<TaskId, WorkingDir> = BTreeMap::new();
-    let mut protected_dirs = vec![fallback_dir.clone()];
+    let routing = PlanRouting::resolve(plan_path, compiled, mode, gate_config)?;
+    let (router, gate_routes, steps) = routing.bind(compiled)?;
+    Ok((router, gate_routes, steps, routing.fallback_dir, routing.policy))
+}
 
-    for binding in compiled.bindings().values() {
-        if let TaskBindingBody::Task(task) = binding.body()
-            && !workdirs_by_task.contains_key(task.task_id())
-        {
-            let working_dir = resolve_task_working_dir(task, &fallback_dir, mode)?;
-            if !protected_dirs.contains(&working_dir) {
-                protected_dirs.push(working_dir.clone());
+/// Resolve the immutable policy once, against the exact directories used for dispatch.
+pub(super) struct PlanRouting {
+    pub(super) fallback_dir: WorkingDir,
+    pub(super) policy: Option<ResolvedGatePolicy>,
+    workdirs_by_task: BTreeMap<TaskId, WorkingDir>,
+}
+
+impl PlanRouting {
+    pub(super) fn resolve(
+        plan_path: &PlanPath,
+        compiled: &CompiledPlan,
+        mode: ExecutionMode,
+        gate_config: Option<&super::gates::GateCliConfig>,
+    ) -> Result<Self, AppError> {
+        let fallback_dir = fallback_plan_working_dir(plan_path, mode)?;
+        let mut workdirs_by_task: BTreeMap<TaskId, WorkingDir> = BTreeMap::new();
+        let mut protected_dirs = vec![fallback_dir.clone()];
+
+        for binding in compiled.bindings().values() {
+            if let TaskBindingBody::Task(task) = binding.body()
+                && !workdirs_by_task.contains_key(task.task_id())
+            {
+                let working_dir = resolve_task_working_dir(task, &fallback_dir, mode)?;
+                if !protected_dirs.contains(&working_dir) {
+                    protected_dirs.push(working_dir.clone());
+                }
+                drop(workdirs_by_task.insert(task.task_id().clone(), working_dir));
             }
-            drop(workdirs_by_task.insert(task.task_id().clone(), working_dir));
         }
+
+        let policy = gate_config
+            .map(|cfg| ResolvedGatePolicy::resolve(cfg, compiled.task_order(), &protected_dirs))
+            .transpose()?;
+
+        Ok(Self { fallback_dir, policy, workdirs_by_task })
     }
 
-    gate_config
-        .map(|cfg| ResolvedGatePolicy::resolve(cfg, compiled.task_order(), &protected_dirs))
-        .transpose()
-        .and_then(|gate_policy| {
-            compiled
-                .bindings()
-                .values()
-                .try_for_each(|binding| {
-                    route_plan_binding(
-                        binding,
-                        &workdirs_by_task,
-                        &fallback_dir,
-                        gate_policy.as_ref(),
-                        &mut router,
-                        &mut gate_routes,
-                    )
-                    .map(|step| steps.push(step))
+    pub(super) fn bind(
+        &self,
+        compiled: &CompiledPlan,
+    ) -> Result<(CapabilityTaskRouter, GateRouteTable, CompiledStepList), AppError> {
+        let mut router = CapabilityTaskRouter::new();
+        let mut gate_routes = GateRouteTable::new();
+        let mut steps = Vec::with_capacity(compiled.bindings().len());
+        // Consume marked commands in transition order, including repeated commands.
+        let mut bindings: Vec<_> = compiled.bindings().values().collect();
+        bindings.sort_by_key(|binding| binding.transition_id());
+        let mut trials = BTreeMap::new();
+        for binding in bindings {
+            let trial = if let TaskBindingBody::GateTrial(id) = binding.body() {
+                self.policy.as_ref().and_then(|policy| {
+                    trials.entry(id).or_insert_with(|| policy.trials_for_task(id)).next()
                 })
-                .map(|()| {
-                    steps.sort_by_key(CompiledStepSummary::transition_id);
-                    let step_list = CompiledStepList::from_proven_bounded(steps);
-                    (router, gate_routes, step_list, fallback_dir, gate_policy)
-                })
-        })
+            } else {
+                None
+            };
+            steps.push(route_plan_binding(binding, self, trial, &mut router, &mut gate_routes)?);
+        }
+        Ok((router, gate_routes, CompiledStepList::from_proven_bounded(steps)))
+    }
 }
 
 /// Build a [`CapabilityTaskRouter`] and bounded [`CompiledStepList`] from `compiled`.

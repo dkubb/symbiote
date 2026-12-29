@@ -131,7 +131,7 @@ use self::resume::{
 use self::resume::{started_session_and_workflow, verify_snapshot_contexts_present};
 #[cfg(test)]
 use self::routing::build_plan_router_with_base;
-use self::routing::{PinnedWorktreeSpawner, build_plan_router_with_gates};
+use self::routing::{PinnedWorktreeSpawner, PlanRouting};
 
 fn open_session_persistence_and_anchor_with_dyn<'a>(
     state_dir: &StateDirPath,
@@ -984,6 +984,43 @@ fn resolve_task_timeout(
     Ok(timeout)
 }
 
+/// Resolve protected directories before reading the manifest. Reuse that policy
+/// and the parsed graph if any selected task needs a trial.
+fn compile_plan_for_execution(
+    options: &RunPlanOptions,
+) -> Result<
+    (
+        CompiledPlan,
+        PlanRouting,
+        symbiote_adapter_cli::CapabilityTaskRouter,
+        GateRouteTable,
+        CompiledStepList,
+    ),
+    AppError,
+> {
+    let compile_mode = options
+        .gate_config
+        .as_ref()
+        .map_or(CompileMode::Direct, |cfg| CompileMode::GateLoop(cfg.max_tries));
+    let graph = types::load_plan_graph(&options.plan_path)?;
+    let filter = options.filter.to_plan_filter();
+    let mut compiled = graph.compile_with_mode(filter, compile_mode)?;
+    let routing = PlanRouting::resolve(
+        &options.plan_path,
+        &compiled,
+        options.execution_mode,
+        options.gate_config.as_ref(),
+    )?;
+    if let Some(policy) = &routing.policy
+        && compiled.task_order().iter().any(|id| policy.trials_for_task(id).next().is_some())
+    {
+        compiled = graph.compile_with_gate_trials(filter, policy.persisted().max_tries, |id| {
+            policy.trials_for_task(id).count()
+        })?;
+    }
+    routing.bind(&compiled).map(|(router, gates, steps)| (compiled, routing, router, gates, steps))
+}
+
 enum PlanExecutionTarget {
     FreshInMemory,
     FreshPersistent(StateDirPath),
@@ -1039,19 +1076,9 @@ fn prepare_plan_execution(
         });
     }
     let fresh_capacity = options.capacity.resolve_fresh();
-    let compile_mode = options
-        .gate_config
-        .as_ref()
-        .map_or(CompileMode::Direct, |cfg| CompileMode::GateLoop(cfg.max_tries));
-    let compiled =
-        load_and_compile_plan_with_mode(&options.plan_path, options.filter, compile_mode)?;
-
-    let (mut router, mut gate_routes, steps, base_dir, gate_policy) = build_plan_router_with_gates(
-        &options.plan_path,
-        &compiled,
-        options.execution_mode,
-        options.gate_config.as_ref(),
-    )?;
+    let (compiled, routing, mut router, mut gate_routes, steps) =
+        compile_plan_for_execution(options)?;
+    let base_dir = routing.fallback_dir;
     if options.resume == ResumeMode::Fresh {
         validate_concurrent_write_workdirs(steps.as_slice(), options.worker_mode, fresh_capacity)?;
     }
@@ -1066,7 +1093,7 @@ fn prepare_plan_execution(
         options,
         fresh_capacity,
         &base_dir,
-        gate_policy.map(|policy| policy.persisted().clone()),
+        routing.policy.map(|policy| policy.persisted().clone()),
     );
     let timeout = resolve_task_timeout(
         options,

@@ -9,8 +9,8 @@ use symbiote_adapter_cli::ProcessSpawner;
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{
-    CapabilityId, ExecutionView, Fact, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence,
-    RetryWitnessId, SessionId,
+    CapabilityId, ExecutionView, Fact, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID,
+    RetrySafetyEvidence, RetryWitnessId, SessionId,
 };
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{CompiledPlan, TaskBinding};
@@ -865,18 +865,13 @@ impl TelemetryEmissionTracker {
 fn emit_progressed_fact_inner(
     accepted: &Accepted<Fact>,
     compiled: &CompiledPlan,
-    timeout: TaskTimeout,
+    timeout: Option<TaskTimeout>,
     failure_diagnostic: Option<&symbiote_adapter_cli::CliFailureDiagnostic>,
     completed_telemetry: Option<symbiote_adapter_cli::WorkerProgressTelemetry>,
     telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
 ) {
-    progress(&format_plan_fact_progress_ndjson(
-        accepted,
-        compiled,
-        failure_diagnostic,
-        Some(timeout),
-    ));
+    progress(&format_plan_fact_progress_ndjson(accepted, compiled, failure_diagnostic, timeout));
     if let Fact::JobSucceeded { job, .. }
     | Fact::JobFailed { job, .. }
     | Fact::JobCancelled { job, .. } = accepted.payload()
@@ -892,9 +887,24 @@ fn emit_progressed_fact_dyn(
     telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
 ) {
-    let failure_diagnostic = match accepted.payload() {
-        Fact::JobFailed { job, .. } => coord.failure_diagnostic(*job),
-        _ => None,
+    let (failure_diagnostic, timeout) = match accepted.payload() {
+        Fact::JobFailed { job, .. } => {
+            // A trial uses the command's own deadline, independent of --task-timeout.
+            let trial = coord
+                .view()
+                .job(*job)
+                .and_then(|record| {
+                    compiled_binding_for_job(
+                        compiled,
+                        record.scope,
+                        record.transition,
+                        Some(record.capability),
+                    )
+                })
+                .is_some_and(|binding| binding.kind() == symbiote_plan::PlanStepKind::GateTrial);
+            (coord.failure_diagnostic(*job), (!trial).then_some(coord.task_timeout()))
+        }
+        _ => (None, None),
     };
     let completed_telemetry = match accepted.payload() {
         Fact::JobSucceeded { job, .. }
@@ -914,7 +924,7 @@ fn emit_progressed_fact_dyn(
     emit_progressed_fact_inner(
         accepted,
         compiled,
-        coord.task_timeout(),
+        timeout,
         failure_diagnostic,
         completed_telemetry,
         telemetry,
@@ -1381,7 +1391,50 @@ fn drive_plan_coordinator_dyn(
         warning_sink,
     );
     telemetry.release_signal_emitter(warning_sink);
+    if matches!(result, Err(AppError::SessionHalted(_)))
+        && let Some(error) = gate_trial_halt(coord.view(), params.steps)
+    {
+        return Err(error);
+    }
     result
+}
+
+/// Recover the same diagnostic on resume, even if the trial finished before the stop.
+fn gate_trial_halt(view: ExecutionView<'_>, steps: &[CompiledStepSummary]) -> Option<AppError> {
+    view.event_log().accepted().iter().find_map(|event| {
+        let (job, reason) = match event.payload() {
+            Fact::JobSucceeded { job, outcome, .. }
+                if *outcome == symbiote_plan::GATE_PASS_GUARD =>
+            {
+                (job, "passes without any work")
+            }
+            Fact::JobFailed { job, reason: FailureKind::TimedOut, .. } => {
+                (job, "timed out before work started")
+            }
+            Fact::JobFailed { job, reason: FailureKind::CapabilityError, .. } => {
+                (job, "could not start or finish before work")
+            }
+            Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. } => {
+                (job, "ended without an exit code before work")
+            }
+            _ => return None,
+        };
+        let step = view.job(*job).and_then(|record| {
+            steps.iter().find(|step| {
+                (record.scope, record.transition, record.capability)
+                    == (ROOT_SCOPE_ID, step.transition_id(), step.capability_id())
+            })
+        });
+        let Some(CompiledStepSummary::GateTrial { command, task_id, .. }) = step else {
+            return None;
+        };
+        // Arguments can span lines. Keep the refusal on one line.
+        let command = command.replace(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'], " ");
+        Some(AppError::InvalidConfig {
+            field: "gate_spec",
+            detail: format!("Gate `{command}` for task `{}` {reason}.", task_id.as_str()),
+        })
+    })
 }
 
 #[expect(

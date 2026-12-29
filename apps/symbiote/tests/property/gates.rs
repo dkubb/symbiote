@@ -87,7 +87,7 @@ proptest! {
         ) {
             let args_vec = if with_args { vec!["test".to_owned()] } else { Vec::new() };
             if let Ok(args) = CommandArgs::try_new(args_vec) {
-                let cmd = GateCommandSpec { program: prog, args, timeout_secs: None };
+                let cmd = GateCommandSpec { fails_before_work: false, program: prog, args, timeout_secs: None };
                 let exit = if signaled {
                     ProcessExit::Signaled
                 } else {
@@ -170,7 +170,7 @@ proptest! {
 
             let long_args: Vec<String> = (0..12).map(|_| "a".repeat(200)).collect();
             if let Ok(args) = CommandArgs::try_new(long_args) {
-                let cmd = GateCommandSpec { program: prog, args, timeout_secs: Some(timeout) };
+                let cmd = GateCommandSpec { fails_before_work: false, program: prog, args, timeout_secs: Some(timeout) };
                 let big_err = "e".repeat(long_pad);
                 let big_out = "o".repeat(long_pad);
                 let fail_text = format_gate_failure_context(
@@ -204,7 +204,7 @@ proptest! {
             CommandArgs::try_new(vec!["test".to_owned()]),
             TaskId::try_new("T-1".to_owned()),
         ) {
-            let cmd = GateCommandSpec { program: prog, args, timeout_secs: None };
+            let cmd = GateCommandSpec { fails_before_work: false, program: prog, args, timeout_secs: None };
             let default_gates = vec![cmd.clone(); default_len];
             let mut task_gates = BTreeMap::new();
             if include_task {

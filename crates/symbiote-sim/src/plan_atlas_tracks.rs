@@ -446,7 +446,10 @@ fn execute_compiled_plan_exact(
         let delta = match binding.kind() {
             PlanStepKind::PlanFork => "plan-fork".to_owned(),
             PlanStepKind::PlanJoin => "plan-join".to_owned(),
-            PlanStepKind::Task | PlanStepKind::Gate | PlanStepKind::GatePass => {
+            PlanStepKind::Task
+            | PlanStepKind::GateTrial
+            | PlanStepKind::Gate
+            | PlanStepKind::GatePass => {
                 binding.task().map_or_default(|t| format!("task:{}", t.task_id().as_str()))
             }
         };

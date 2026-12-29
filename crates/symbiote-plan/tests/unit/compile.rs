@@ -1013,3 +1013,64 @@ mod task_graph {
         }
     }
 }
+
+mod compile_with_gate_trials {
+    use super::*;
+    use symbiote_plan::MaxTaskTries;
+
+    #[test]
+    fn adds_no_attempt_or_worker_metadata_and_preserves_unmarked_nets() -> TestResult {
+        let graph = TaskGraph::try_new(vec![make_task("T-A", TaskStatus::Pending, &[])?])?;
+        let tries = MaxTaskTries::ONE;
+        let compiled = graph.compile_with_gate_trials(PlanFilter::All, tries, |_| 1)?;
+
+        assert_eq!(compiled.bindings().len(), 4);
+        let trial = compiled.binding(CapabilityId::const_new::<4073>()).ok_or("trial")?;
+        assert_eq!(trial.kind(), PlanStepKind::GateTrial);
+        assert!(trial.kind().is_gate());
+        assert_eq!(trial.task_id(), Some(&id("T-A")?));
+        assert_eq!(trial.attempt(), None);
+        assert_eq!(trial.task(), None);
+        assert_eq!(trial.gate(), None);
+        assert_eq!(trial.gate_pass(), None);
+        assert_eq!(trial.title(), None);
+        assert_eq!(trial.description(), None);
+        assert_eq!(trial.status(), None);
+        assert_eq!(trial.depends_on(), []);
+        assert_eq!(trial.git_branch(), None);
+        assert_eq!(trial.git_worktree_path(), None);
+        assert_eq!(trial.assignee(), None);
+        #[cfg(feature = "serde")]
+        {
+            let wire = serde_json::to_string(trial)?;
+            let mut raw: serde_json::Value = serde_json::from_str(&wire)?;
+            assert_eq!(
+                raw,
+                serde_json::json!({
+                    "kind":"gate_trial", "capability_id":4073, "transition_id":1, "task_id":"T-A"
+                })
+            );
+            assert_eq!(&serde_json::from_str::<symbiote_plan::TaskBinding>(&wire)?, trial);
+            raw["capability_id"] = 4074.into();
+            assert!(serde_json::from_str::<symbiote_plan::TaskBinding>(&raw.to_string()).is_err());
+        }
+        assert_eq!(
+            graph.compile_with_gate_trials(PlanFilter::All, tries, |_| 0)?,
+            graph.compile_with_gate_loop(PlanFilter::All, tries)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_excess_trials_before_allocating_places() -> TestResult {
+        let graph = TaskGraph::try_new(vec![make_task("T-A", TaskStatus::Pending, &[])?])?;
+        assert_eq!(
+            graph.compile_with_gate_trials(PlanFilter::All, MaxTaskTries::ONE, |_| usize::MAX),
+            Err(CompileError::TransitionLimitExceeded {
+                required: usize::MAX,
+                max: MAX_TRANSITIONS
+            })
+        );
+        Ok(())
+    }
+}

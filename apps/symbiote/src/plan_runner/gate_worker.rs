@@ -23,7 +23,7 @@ use symbiote_runtime::{
 
 use super::gates::{
     GateCommandSpec, format_gate_failure_context, format_gate_pass_context,
-    format_gate_timeout_context,
+    format_gate_timeout_context, format_gate_trial_context,
 };
 use super::routing::PinnedWorktreeSpawner;
 use symbiote_adapter_cli::TaskRouteKey;
@@ -97,7 +97,8 @@ impl<S: ProcessSpawner> ProcessSpawner for SharedSpawner<S> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GateTaskRoute {
     pub(crate) task_id: TaskId,
-    pub(crate) attempt: TaskAttempt,
+    /// A trial runs one marked command before any attempt.
+    pub(crate) attempt: Option<TaskAttempt>,
     pub(crate) working_dir: WorkingDir,
     pub(crate) commands: Vec<GateCommandSpec>,
 }
@@ -112,7 +113,7 @@ struct ActiveGateJob<H> {
     handle: H,
 }
 
-/// Composite [`WorkerPort`] routing `PlanStepKind::Gate` jobs to product-executed
+/// Composite [`WorkerPort`] routing gate and trial jobs to product-executed
 /// immutable external gate commands and all other jobs to [`OrderedConcurrentCliWorkerPort`].
 pub(crate) struct PlanGateWorkerPort<S: ProcessSpawner, Clk: ClockPort, T: TempIdPort> {
     cli_worker:
@@ -214,34 +215,46 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
             });
             return;
         }
-        match self.spawn_gate_command(&route, 0) {
+        self.start_gate_command(job_id, route, 0);
+    }
+
+    fn start_gate_command(&mut self, job: JobId, route: GateTaskRoute, cmd_index: usize) {
+        match self.spawn_gate_command(&route, cmd_index) {
             Ok((handle, deadline)) => {
                 drop(
                     self.gate_jobs
-                        .insert(job_id, ActiveGateJob { route, cmd_index: 0, deadline, handle }),
+                        .insert(job, ActiveGateJob { route, cmd_index, deadline, handle }),
                 );
             }
-            Err(ProcessError::TimedOut { timeout }) => {
-                let feedback = format_gate_timeout_context(
-                    &route.task_id,
-                    route.attempt,
-                    &route.commands[0],
-                    timeout,
-                );
-                self.enqueue_gate_report(WorkerReport::Succeeded {
-                    job: job_id,
-                    outcome: GATE_FAIL_GUARD,
-                    context_delta: vec![feedback],
-                    expansion: None,
-                });
-            }
-            Err(_) => {
-                self.enqueue_gate_report(WorkerReport::Failed {
-                    job: job_id,
-                    reason: FailureKind::CapabilityError,
-                });
-            }
+            Err(error) => self.report_gate_error(job, &route, cmd_index, &error),
         }
+    }
+
+    fn report_gate_error(
+        &mut self,
+        job: JobId,
+        route: &GateTaskRoute,
+        index: usize,
+        error: &ProcessError,
+    ) {
+        let report = match (error, route.attempt) {
+            (ProcessError::TimedOut { timeout }, Some(attempt)) => WorkerReport::Succeeded {
+                job,
+                outcome: GATE_FAIL_GUARD,
+                context_delta: vec![format_gate_timeout_context(
+                    &route.task_id,
+                    attempt,
+                    &route.commands[index],
+                    *timeout,
+                )],
+                expansion: None,
+            },
+            (ProcessError::TimedOut { .. }, None) => {
+                WorkerReport::Failed { job, reason: FailureKind::TimedOut }
+            }
+            _ => WorkerReport::Failed { job, reason: FailureKind::CapabilityError },
+        };
+        self.enqueue_gate_report(report);
     }
 
     fn handle_completed_gate_command(
@@ -250,10 +263,36 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
         finished: ActiveGateJob<S::Handle>,
         output: &symbiote_adapter_cli::ProcessOutput,
     ) {
+        let Some(attempt) = finished.route.attempt else {
+            // An absent exit code cannot demonstrate a regression.
+            let report = match output.exit.exit_code() {
+                None => {
+                    WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected }
+                }
+                Some(code) => WorkerReport::Succeeded {
+                    job: job_id,
+                    outcome: if output.exit.is_success() {
+                        GATE_PASS_GUARD
+                    } else {
+                        GATE_FAIL_GUARD
+                    },
+                    context_delta: vec![format_gate_trial_context(
+                        &finished.route.task_id,
+                        &finished.route.commands[0],
+                        code,
+                        &output.stdout,
+                        &output.stderr,
+                    )],
+                    expansion: None,
+                },
+            };
+            self.enqueue_gate_report(report);
+            return;
+        };
         if !output.exit.is_success() {
             let feedback = format_gate_failure_context(
                 &finished.route.task_id,
-                finished.route.attempt,
+                attempt,
                 &finished.route.commands[finished.cmd_index],
                 output.exit,
                 &output.stdout,
@@ -271,7 +310,7 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
         if next_index >= finished.route.commands.len() {
             let pass_msg = format_gate_pass_context(
                 &finished.route.task_id,
-                finished.route.attempt,
+                attempt,
                 finished.route.commands.len(),
             );
             self.enqueue_gate_report(WorkerReport::Succeeded {
@@ -282,39 +321,7 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
             });
             return;
         }
-        match self.spawn_gate_command(&finished.route, next_index) {
-            Ok((handle, deadline)) => {
-                drop(self.gate_jobs.insert(
-                    job_id,
-                    ActiveGateJob {
-                        route: finished.route,
-                        cmd_index: next_index,
-                        deadline,
-                        handle,
-                    },
-                ));
-            }
-            Err(ProcessError::TimedOut { timeout }) => {
-                let feedback = format_gate_timeout_context(
-                    &finished.route.task_id,
-                    finished.route.attempt,
-                    &finished.route.commands[next_index],
-                    timeout,
-                );
-                self.enqueue_gate_report(WorkerReport::Succeeded {
-                    job: job_id,
-                    outcome: GATE_FAIL_GUARD,
-                    context_delta: vec![feedback],
-                    expansion: None,
-                });
-            }
-            Err(_) => {
-                self.enqueue_gate_report(WorkerReport::Failed {
-                    job: job_id,
-                    reason: FailureKind::CapabilityError,
-                });
-            }
-        }
+        self.start_gate_command(job_id, finished.route, next_index);
     }
 
     fn advance_gate_jobs(&mut self) {
@@ -327,25 +334,8 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
                 Ok(Some(output)) => {
                     self.handle_completed_gate_command(job_id, active, &output);
                 }
-                Err(ProcessError::TimedOut { timeout }) => {
-                    let feedback = format_gate_timeout_context(
-                        &active.route.task_id,
-                        active.route.attempt,
-                        &active.route.commands[active.cmd_index],
-                        timeout,
-                    );
-                    self.enqueue_gate_report(WorkerReport::Succeeded {
-                        job: job_id,
-                        outcome: GATE_FAIL_GUARD,
-                        context_delta: vec![feedback],
-                        expansion: None,
-                    });
-                }
-                Err(_) => {
-                    self.enqueue_gate_report(WorkerReport::Failed {
-                        job: job_id,
-                        reason: FailureKind::CapabilityError,
-                    });
+                Err(error) => {
+                    self.report_gate_error(job_id, &active.route, active.cmd_index, &error);
                 }
             }
         }

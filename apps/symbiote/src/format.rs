@@ -297,6 +297,16 @@ fn compiled_steps_json(steps: &[CompiledStepSummary]) -> Vec<Value> {
                 }
                 Value::Object(obj)
             }
+            CompiledStepSummary::GateTrial {
+                transition_id, task_id, working_dir, command, ..
+            } => json!({
+                "capability_id": s.capability_id().as_u16(),
+                "transition_id": transition_id.as_u16(),
+                "kind": s.kind().as_str(),
+                "task_id": task_id.as_str(),
+                "working_dir": working_dir.as_str(),
+                "command": command,
+            }),
             CompiledStepSummary::Gate { transition_id, gate, working_dir } => json!({
                 "capability_id": *gate.capability_id().as_inner(),
                 "transition_id": *transition_id.as_inner(),
