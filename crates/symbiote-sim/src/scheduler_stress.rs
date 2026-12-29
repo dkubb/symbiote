@@ -2,8 +2,7 @@
 
 use symbiote_atlas::{InMemoryPatternCatalog, fan_out_join};
 use symbiote_context::ContextStore;
-use symbiote_event_log::EventId;
-use symbiote_kernel::{CapabilityId, ExecutionView, Fact, JobId, SessionId};
+use symbiote_kernel::{CapabilityId, ExecutionView, Fact, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{Coordinator, DeterministicEnv, EventLogStore, TickKind};
 use symbiote_scheduler::{
@@ -13,7 +12,7 @@ use symbiote_scheduler::{
 use crate::fault::FaultProfile;
 use crate::oracle::verify_replay_confluence;
 use crate::rng::{SimRng, SimSeed};
-use crate::scenario::SimError;
+use crate::scenario::{SimError, find_pending_retry};
 use crate::store::{
     FaultyEventLogStore, SimTickStep, drain_while_some_dyn, drive_ticks_until_done_dyn,
     load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
@@ -507,17 +506,6 @@ fn crash_and_recover<R: Ranker + Copy>(
     .map(|next| {
         *coord = next;
     })
-}
-
-fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
-    for accepted in view.event_log().accepted() {
-        if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view.job(*job).is_some_and(|rec| rec.lifecycle.can_retry())
-        {
-            return Some((*job, accepted.id()));
-        }
-    }
-    None
 }
 
 /// Run [`SchedulerStressScenario::run_differential`] for a single `seed` and `profile`.

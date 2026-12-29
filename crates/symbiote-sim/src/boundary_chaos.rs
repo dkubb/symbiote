@@ -6,11 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use symbiote_atlas::{InMemoryPatternCatalog, sequence};
 use symbiote_context::{Context, ContextStore, MAX_CONTEXT_ITEMS};
-use symbiote_event_log::EventId;
 use symbiote_kernel::{
-    CapabilityId, CompositeEntryRejectionReason, ExecutionView, Fact, FailureKind, JobId,
-    KernelError, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, ScopeDrainState,
-    ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId, SpliceRejectionReason,
+    CapabilityId, CompositeEntryRejectionReason, Fact, FailureKind, JobId, KernelError,
+    ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, ScopeDrainState, ScopeInstanceId,
+    ScopeOutputState, ScopeRollup, SessionId, SpliceRejectionReason,
 };
 use symbiote_petri::{
     GuardTag, InputPort, MAX_PLACES, MAX_TRANSITIONS, PlaceId, Transition, TransitionId,
@@ -25,7 +24,7 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use crate::fault::FaultProfile;
 use crate::oracle::OracleError;
 use crate::rng::{SimRng, SimSeed};
-use crate::scenario::{SimError, build_workflow_net};
+use crate::scenario::{SimError, build_workflow_net, find_pending_retry};
 use crate::store::{
     FaultyEventLogStore, SimTickStep, drain_while_some_dyn, drive_ticks_until_done_dyn,
     load_and_verify_confluence, retry_coord_write, start_session_with_retries,
@@ -1956,17 +1955,6 @@ fn assert_cancel_refused(
         })),
         Err(err) => Err(err),
     }
-}
-
-fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
-    for accepted in view.event_log().accepted() {
-        if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view.job(*job).is_some_and(|rec| rec.lifecycle.can_retry())
-        {
-            return Some((*job, accepted.id()));
-        }
-    }
-    None
 }
 
 fn build_live_splice_transitions() -> Vec<Option<Transition<CapabilityId, GuardTag>>> {

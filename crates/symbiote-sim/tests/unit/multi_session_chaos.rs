@@ -1,4 +1,4 @@
-use symbiote_kernel::SessionStatus;
+use symbiote_kernel::{JobId, SessionStatus};
 use symbiote_scheduler::Capacity;
 
 use super::*;

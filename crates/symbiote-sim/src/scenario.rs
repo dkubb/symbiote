@@ -707,10 +707,12 @@ type SimCoordinator = Coordinator<
     SimArtifactStore,
 >;
 
-fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
+/// Only live evidence for the current doubt can authorize reconciliation.
+/// A failed job may be retryable, but it needs its failure event instead.
+pub(crate) fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
     for accepted in view.event_log().accepted() {
         if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view.job(*job).is_some_and(|rec| rec.lifecycle.can_retry())
+            && view.current_retry_evidence(*job).contains(&accepted.id())
         {
             return Some((*job, accepted.id()));
         }
