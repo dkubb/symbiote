@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v14"
+  version: "2026-12-v15"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -69,8 +69,8 @@ Compose focused skills for their owned methods: `sdlc` (`2026-12-v10`), `daas`,
 (<https://github.com/danyuchn/asd-ste100-skill>, Strict for specs, docstrings,
 errors, and SOP, and STE-flavored for READMEs and PRs, with zero Python
 scripts in this repo), `atomic-changes`, `git-review`, `surface-hardening`,
-`read-back`, `codex-coordination`, `claude-coordination`, `regex-review`, and
-`trailblazer`.
+`read-back`, `codex-coordination` (direct fallback only when `sym run-plan`
+cannot run the job), `claude-coordination`, `regex-review`, and `trailblazer`.
 
 Load only the local references required for your Work Stratum:
 
@@ -79,7 +79,7 @@ Load only the local references required for your Work Stratum:
   Clippy/`mado`/TCB manifest, and version-tag + `actions.lock` CI pinning.
 - [`references/gates.md`](references/gates.md) — `cargo xtask` trigger matrix,
   `rust-test-isolator` (`rti`) commands, test layout migration, DST-lag gates,
-  and `sym run-plan` gate-loop rules.
+  and `sym run-plan` gate-loop and `codex`/`agy` dogfooding runbook (§9).
 - [`references/triad-and-glossary.md`](references/triad-and-glossary.md) —
   Symbiote glossary scopes, `verin`/Verus and `.feature` bindings, and
   cross-surface disagreement escalation.
@@ -99,16 +99,23 @@ constraints (`#![forbid(unsafe_code)]`, zero Python, zero Verus escapes,
 product-vs-SDLC commit separation, `Task:` trailers, `now`-only docs on `main`,
 five-rung shift-left ladder `Types -> Proofs -> Lints -> Tests -> Prose` per
 `spec/PREFERENCES.md` §1, sequential `rti --mutate` per checkout, never treat
-`rti` exit `2` as pass, and pre-finalization two-tier cross-model review per
-[`references/recursive-ratchet.md`](references/recursive-ratchet.md) §4), plus
-their active Work Stratum (and one adjacent stratum if crossing a boundary):
+`rti` exit `2` as pass, pre-finalization two-tier cross-model review per
+[`references/recursive-ratchet.md`](references/recursive-ratchet.md) §4, and
+dogfooding `codex`/`agy` reviews and small code tasks through `sym run-plan`
+instead of calling `codex`/`agy` directly — attempting `sym run-plan` first
+unless a verified live `sym` defect blocks the capability, falling back
+directly only when `sym` cannot do the job, and logging every fallback
+(command, exit code, and why — or the blocking known defect ID) in `Outputs` §5
+plus filing a repro and `plan.yaml` task if untracked per
+[`references/gates.md`](references/gates.md) §9), plus their active Work
+Stratum (and one adjacent stratum if crossing a boundary):
 
 | Work Stratum | Load These Rubrics |
 | --- | --- |
-| `L4 Governance` | Process §§ 1, 5; `recursive-ratchet.md`; `babl-f-pack-schema.md`; `dst-hunt-loop.md` § 1; `L4` rules in `spec/PREFERENCES.md` |
-| `L3 Architecture and Boundaries` | `repo-baseline.md`; `gates.md` §§ 1, 3, 9; `dst-hunt-loop.md` §§ 1, 6; `L3` rules in `spec/PREFERENCES.md` |
-| `L2 Contracts and Data Models` | Process § 3; `triad-and-glossary.md`; `gates.md` § 8; `dst-hunt-loop.md` §§ 1, 2, 4, 5; `L2` rules in `spec/PREFERENCES.md` |
-| `L1 Concrete Execution and Triage` | Process §§ 2, 4; `gates.md` §§ 1–7; `dst-hunt-loop.md` §§ 1, 3, 6; `L1` rules in `spec/PREFERENCES.md` |
+| `L4 Governance` | Process §§ 1, 5; `recursive-ratchet.md`; `gates.md` § 9; `babl-f-pack-schema.md`; `dst-hunt-loop.md` § 1; `L4` rules in `spec/PREFERENCES.md` |
+| `L3 Architecture and Boundaries` | `repo-baseline.md`; `gates.md` §§ 1, 3, 9; `recursive-ratchet.md` § 4; `dst-hunt-loop.md` §§ 1, 6; `L3` rules in `spec/PREFERENCES.md` |
+| `L2 Contracts and Data Models` | Process § 3; `triad-and-glossary.md`; `gates.md` §§ 8, 9; `recursive-ratchet.md` § 4; `dst-hunt-loop.md` §§ 1, 2, 4, 5; `L2` rules in `spec/PREFERENCES.md` |
+| `L1 Concrete Execution and Triage` | Process §§ 2, 4; `gates.md` §§ 1–7, 9; `recursive-ratchet.md` § 4; `dst-hunt-loop.md` §§ 1, 3, 6; `L1` rules in `spec/PREFERENCES.md` |
 
 ## Process
 

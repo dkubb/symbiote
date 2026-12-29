@@ -16,6 +16,19 @@
     `spec/PREFERENCES.md`, `spec/features/*.feature`, Verus/sparing Lean, and
     Rust), handoffs, and SDLC ratcheting.
 - Keep product commits and SDLC/SOP commits strictly separate.
+- For reviews and small code tasks invoking `codex` or `agy`, dogfood them
+    through `sym run-plan` (each in its own worktree, using a `sym` binary
+    copied outside every worktree) rather than calling `codex` or `agy`
+    directly. Call `codex` or `agy` directly only when `sym` cannot do the job;
+    log every fallback in `Outputs` §5 (exact `sym` command, exit code, and why
+    — or the blocking tracked task ID when a verified live defect makes an
+    attempt unnecessary), and file a repro and bug task in `plan.yaml` (in its
+    own PR) if untracked (see
+    [skills/symbiote-sdlc/references/gates.md](skills/symbiote-sdlc/references/gates.md)
+    §9 and
+    [skills/symbiote-sdlc/references/recursive-ratchet.md](skills/symbiote-sdlc/references/recursive-ratchet.md)
+    §4; standardized 10-line templates and unconditional default routing
+    `planned (T-WORKFLOW-REVIEWS-THROUGH-SYM)`).
 - When creating, reviewing, or updating pull requests, follow
     [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md).
 

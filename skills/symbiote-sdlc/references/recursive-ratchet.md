@@ -77,8 +77,13 @@ Symbiote binds the two review tiers as follows:
 
 - **Standard tier (everyday substantive `publishable` PRs — including ordinary
   CLI, formatting, docs/skills, test helpers, and non-parser `xtask`):**
-  parallel read-only review on `<base>..<head>` pairing **Sol** (`codex` CLI)
-  or **Opus** (`claude` CLI) alongside a fresh **Neon** internal subagent.
+  parallel read-only review on `<base>..<head>` pairing **Sol** (invoked via
+  `sym run-plan --provider codex --model gpt-6.2-sol --worker-mode read-only`)
+  or **Opus** (`claude` CLI) alongside a fresh **Neon** reviewer (internal
+  subagent or
+  `sym run-plan --provider agy --model <NEON_MODEL> --worker-mode read-only`).
+  Prefer routing `codex`/`agy` through `sym run-plan` rather than sidestepping
+  dogfooding.
 - **Frontier tier (identical-tree dual-adversarial `VERDICT: CLEAN`
   convergence, strict `fixup!`-only intermediate rounds before a single
   unshared `PRE_TREE == POST_TREE` normalization pass, `<= 1,000` LOC soft
@@ -90,9 +95,20 @@ Symbiote binds the two review tiers as follows:
   `symbiote-provider-contract`, durability/wire modules in `symbiote-runtime`
   (such as `file_store`), and process, session-recovery, gate-loop, or
   security-boundary modules in `symbiote-adapter-cli` and `apps/symbiote`.
-  Pairs **Astra** (`codex` CLI) or **Fable** (`claude` CLI) as Adversary A
-  (empirical/generative probes in a temp dir) with a fresh **Carbon** internal
-  subagent as Adversary B (analytical/grammar, sibling, and full rubric audit).
+  Pairs **Astra** (invoked via
+  `sym run-plan --provider codex --model gpt-6.3-astra --worker-mode read-only`,
+  or direct `codex` fallback logged per [`gates.md`](gates.md) §9 only if
+  `--worker-mode read-only` blocks temp-dir probe execution) or **Fable**
+  (`claude` CLI) as Adversary A (empirical/generative probes in a temp dir)
+  with a fresh **Carbon** internal subagent as Adversary B
+  (analytical/grammar, sibling, and full rubric audit).
+- **Dogfooding `codex` and `agy` via `sym run-plan` (active):** Follow the
+  full setup, external plan YAML (with absolute `git_worktree_path`),
+  `--dry-run`, dedicated empty `--state-dir`, no `--liveness-timeout-secs` on
+  `agy`, field-proven rules, fallback/repro protocol, and post-run telemetry
+  note in [`gates.md`](gates.md) §9 (standardized 10-line review templates,
+  token metrics, and unconditional default routing through `sym` are
+  `planned (T-WORKFLOW-REVIEWS-THROUGH-SYM)`).
 - **Review focus & triage**: apply `code-review`, `git-review`,
   `atomic-changes`, `daas`, `sdlc`, `data-modelling`, `.feature`/Verus
   contracts, `spec/GLOSSARY.md`, and `spec/PREFERENCES.md`. Apply `sdlc`
