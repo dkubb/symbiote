@@ -754,6 +754,62 @@ pub(in crate::coordinator) mod coordinator {
             #![proptest_config(ProptestConfig::with_cases(32))]
 
             #[test]
+            fn keeps_not_done_distinct_when_retrying_failed_work(cap_raw in 1u16..=64) {
+                let checked = (|| -> Option<()> {
+                    let wf = sequence(vec![CapabilityId::try_from_u16(cap_raw)?]).ok()?;
+                    let job = JobId::const_new::<1>();
+                    let replacement = JobId::const_new::<2>();
+                    let mut coord = Coordinator::new(
+                        InMemoryEventLogStore::new(), InMemoryPatternCatalog::new(),
+                        AutoWorker::default(), DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                    );
+                    drop(coord.start_session(SessionId::const_new::<1>(), wf, Context::empty(), GuardTag::const_new::<1>()).ok()?);
+                    for _ in 0..2 {
+                        assert_eq!(coord.tick().ok()?.kind(), TickKind::Progressed);
+                    }
+                    coord.worker_mut().reports = VecDeque::from([WorkerReport::InDoubt { job }]);
+                    assert_eq!(coord.tick().ok()?.kind(), TickKind::Progressed);
+                    assert_eq!(coord.view().job(job)?.phase(), JobPhase::InDoubt);
+                    let safety = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+                    let evidence = coord.record_retry_evidence(job, safety).ok()?;
+                    assert_eq!(coord.view().current_retry_evidence(job), &[evidence.id()]);
+                    coord.worker_mut().reports = VecDeque::from([
+                        WorkerReport::Reconciled { job },
+                        WorkerReport::Failed { job, reason: FailureKind::CapabilityError },
+                    ]);
+                    assert_eq!(coord.tick().ok()?.kind(), TickKind::Progressed);
+                    assert_eq!(coord.view().job(job)?.phase(), JobPhase::Running);
+                    assert_eq!(coord.view().current_retry_evidence(job), &[]);
+                    let TickOutcome::Progressed(failed) = coord.tick().ok()? else { return None };
+                    assert!(!coord.store().accepted_report_metadata(failed.id())?.is_not_done(job));
+                    drop(coord.retry_job(job, failed.id()).ok()?);
+                    assert_eq!(coord.view().admission_count(), 0);
+                    let report = WorkerReport::NotDone { job: replacement };
+                    assert!(report.is_terminal());
+                    coord.worker_mut().reports = VecDeque::from([report.clone()]);
+                    assert_eq!(coord.tick().ok()?.kind(), TickKind::ReportRefused);
+                    assert_eq!(coord.view().job(replacement)?.phase(), JobPhase::Created);
+                    assert_eq!(coord.tick().ok()?.kind(), TickKind::Progressed);
+                    coord.worker_mut().reports = VecDeque::from([report.clone()]);
+                    let TickOutcome::Progressed(stop) = coord.tick().ok()? else { return None };
+                    let meta = coord.store().accepted_report_metadata(stop.id())?;
+                    assert!(meta.is_not_done(replacement));
+                    assert!(!meta.is_not_done(job));
+                    let recorded = |report| crate::coordinator::is_unacknowledged_report_already_persisted(
+                        &coord.persisted, &coord.catalog, &coord.contexts,
+                        &std::collections::BTreeMap::new(), &std::collections::BTreeMap::new(), &report,
+                    );
+                    assert!(recorded(report));
+                    assert!(!recorded(WorkerReport::NotDone { job }));
+                    assert_eq!(coord.view().job(replacement)?.phase(), JobPhase::Failed);
+                    Some(())
+                })();
+                prop_assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn blocks_while_pending_report_awaits_flush_and_reconciles_on_tick(
                 cap_raw in 1u16..=64,
                 witness_raw in 1u64..=10_000,

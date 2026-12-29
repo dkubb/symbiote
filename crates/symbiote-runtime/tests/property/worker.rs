@@ -16,6 +16,40 @@ use crate::domain::{
     WorkerSessionError,
 };
 
+mod cancel_signal {
+    mod merge_option {
+        use proptest::prelude::*;
+        use symbiote_event_log::EventId;
+
+        use super::super::CancelSignal;
+
+        proptest! {
+            #[test]
+            fn keeps_the_last_requested_event_across_retirement_fences(
+                requests in prop::collection::vec(any::<bool>(), 1..=32),
+            ) {
+                let mut signal = None;
+                let mut latest = CancelSignal::FenceRetired;
+                for (index, requested) in requests.into_iter().enumerate() {
+                    let incoming = if requested {
+                        let event = EventId::try_new(1, index as u64 + 1)
+                            .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                        latest = CancelSignal::Requested(event);
+                        latest
+                    } else {
+                        CancelSignal::FenceRetired
+                    };
+
+                    let merged = CancelSignal::merge_option(signal, incoming);
+
+                    prop_assert_eq!(merged, latest);
+                    signal = Some(merged);
+                }
+            }
+        }
+    }
+}
+
 mod expansion_proposal {
     use super::*;
 

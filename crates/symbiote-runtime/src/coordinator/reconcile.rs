@@ -654,6 +654,10 @@ pub(super) fn is_unacknowledged_report_already_persisted_dyn<
                 expansion.as_ref(),
             )
         }
+        WorkerReport::NotDone { job } => accepted.iter().any(|ev| {
+            matches!(ev.payload(), Fact::JobFailed { job: j, reason: FailureKind::CapabilityError, .. } if j == job)
+                && recorded_metadata(ev.id()).is_some_and(|meta| meta.is_not_done(*job))
+        }),
         WorkerReport::Failed { job, reason: FailureKind::Cancelled } => accepted.iter().any(|ev| {
             *ev.id().producer() == WORKER_PRODUCER.as_u16()
                 && matches!(ev.payload(), Fact::JobCancelled { job: j, .. } if j == job)

@@ -187,7 +187,7 @@ fn there_is_no_third_ask() {
 #[test]
 fn not_done_fails_at_once() {
     let mut worker = started(&[Some(2), Some(1)], AnswerRule::DoneOrNotDone);
-    assert!(matches!(worker.poll_report(), Some(WorkerReport::Failed { job, .. }) if job == JOB));
+    assert_eq!(worker.poll_report(), Some(WorkerReport::NotDone { job: JOB }));
     assert_eq!(worker.spawner().prompts.len(), 1);
     let class = worker.failure_diagnostic(JOB).map(CliFailureDiagnostic::class);
     assert_eq!(class, Some(CliFailureClass::ProviderError));
