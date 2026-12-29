@@ -36,7 +36,11 @@ impl SpawnedProcess for Working {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
         let answer = json!({
             "status": "SUCCESS",
-            "structured_output": { "outcome": 1, "context_delta": ["done"] }
+            "structured_output": { "outcome": 1, "context_delta": ["done"] },
+            "usage": {
+                "input_tokens": 1200, "output_tokens": 300, "thinking_tokens": 100,
+                "cache_read_tokens": 800, "total_tokens": 1500
+            }
         });
         let ended = self.clock.now_epoch_millis().as_millis() >= self.ends_at_ms;
         Ok(ended.then(|| ProcessOutput::new(ProcessExit::SUCCESS, answer.to_string(), "")))
@@ -93,4 +97,17 @@ fn a_silent_worker_gives_few_lines() {
         return;
     };
     assert!(lines.len() <= 4 * 60, "a silent worker gave more than one line for each second");
+}
+
+/// The answer of the provider says how many tokens it took.
+///
+/// Known flaw: `T-BUG-TOKENS-OF-CLI-PROVIDERS-ARE-LOST`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "no line has the tokens of the worker")]
+fn the_tokens_of_a_worker_are_reported() {
+    let ran = run_task_of(1, "10000", "\"total_tokens\":1500");
+    let Ok((true, lines)) = ran else {
+        return;
+    };
+    assert!(!lines.is_empty(), "no line has the tokens of the worker");
 }
