@@ -7460,11 +7460,13 @@ fn sym_examples(text: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Known flaw: `T-BUG-README-PLAN-EXAMPLE-IS-REFUSED`. Remove `should_panic` with the fix.
+/// Verifies that `sym` parses every CLI example in `README.md`.
 #[test]
-#[should_panic(expected = "sym refuses an example of the README")]
 fn sym_accepts_each_example_of_the_readme() {
-    let examples = sym_examples(include_str!("../../../../README.md"));
+    // The shell sets this variable in the line before the example.
+    let readme = include_str!("../../../../README.md")
+        .replace("$FIX_COMMIT_OID", "0123456789abcdef0123456789abcdef01234567");
+    let examples = sym_examples(&readme);
     assert!(examples.len() >= 5, "the README has too few examples: {examples:?}");
     let refused: Vec<_> = examples
         .iter()

@@ -51,6 +51,15 @@ cargo run -p symbiote --bin sym -- run \
   --worker-mode read-only \
   --max-ticks 128
 
+# Validate and compile a dag-chart plan.yaml without executing workers
+cargo run -p symbiote --bin sym -- run-plan plan.yaml \
+  --provider codex \
+  --worker-mode read-only \
+  --capacity 2 \
+  --filter runnable \
+  --catalog starter \
+  --dry-run
+
 # Compile and execute a dag-chart plan.yaml with concurrent CLI workers
 cargo run -p symbiote --bin sym -- run-plan plan.yaml \
   --provider codex \
@@ -58,8 +67,7 @@ cargo run -p symbiote --bin sym -- run-plan plan.yaml \
   --capacity 2 \
   --filter runnable \
   --catalog starter \
-  --state-dir .symbiote-state \
-  --dry-run
+  --state-dir .symbiote-state
 
 # Inspect durable Session disposition read-only
 cargo run -p symbiote --bin sym -- status .symbiote-state --json
