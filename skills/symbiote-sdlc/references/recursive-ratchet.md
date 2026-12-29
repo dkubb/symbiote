@@ -1,6 +1,8 @@
 # Recursive SDLC Ratchet and Provenance
 
-Compose portable `sdlc` (`references/recursive-improvement.md` §§ 1–8) for
+Compose portable `sdlc` (`2026-12-v10`, `references/architectures.md` §11 and
+`references/recursive-improvement.md` §§ 1–8) for polling-first external signal
+plugins, three-tier service tooling, CI staging-artifact telemetry archiving,
 anti-self-grading, parent Q&A fold-back, reasoning provenance, `now`-only docs,
 constraint provenance, Work Strata, probe-first flag-and-fix promotion, cluster
 escalation, and two-tier adversarial review mechanics. This reference binds
@@ -40,17 +42,31 @@ only Symbiote's local tools, `plan.yaml` rules, models, and crates.
   tasks for duplicate helpers or shared-concept drift and make an explicit
   **converge or diverge** decision instead of letting abstractions fork
   silently.
-- **Archiving completed leaves into `docs/plan-archive.yaml`**: `symbiote-plan`
-  joins all roots in one `PlanFork` (`<= 64`) and all leaves in one `PlanJoin`
-  (`<= 64`). `cargo xtask verify` (`check_plan_yaml_port_budget`) warns at **48**
-  and fails closed above **64**. To archive:
-    1. Select `completed` tasks with no pending/active transitive dependents
-       and not pinned by live-plan tests (such as `T-RUN-PLAN-CLI`).
-    1. Move them losslessly into `docs/plan-archive.yaml` (leaving `<= 32`
-       roots and `<= 32` leaves in `plan.yaml`).
-    1. Verify with `dag-chart --file plan.yaml validate`, `cargo xtask verify`,
+- **Archiving completed tasks into `docs/plan-archive.yaml`**: `symbiote-plan`
+  currently joins all roots in one `PlanFork` (`<= 64`) and all leaves in one
+  `PlanJoin` (`<= 64`) (raising the limit from 64 to 128 is
+  `planned (T-CHANGE-PLAN-TO-HOLD-MORE-READY-TASKS)`). `cargo xtask verify`
+  (`check_plan_yaml_port_budget`) warns at **48** and fails closed above
+  **64**. To archive:
+    1. Preview eligible completed tasks without mutating either file (adding
+       `--prune-completed-deps` alongside `--dry-run` once root budget
+       permits), preserving tasks pinned by live-plan tests (such as
+       `T-RUN-PLAN-CLI`):
+
+       ```bash
+       dag-chart --file plan.yaml archive \
+         --to docs/plan-archive.yaml --dry-run
+       ```
+    1. Move them losslessly into `docs/plan-archive.yaml` (keeping roots and
+       leaves safely within budget).
+    1. Verify with `dag-chart --file plan.yaml validate --repo .`
+       (`--baseline-ref origin/main --require-evidence`), `cargo xtask verify`,
        `cargo xtask commit-msg`, and `cargo xtask test`, and commit in a
        dedicated `Move` commit.
+- **Worktree startup from prerequisites**: use
+  `dag-chart --file plan.yaml git worktree-start` (with `--task`, `--branch`,
+  `--path`, and optional `--preview`) to materialize a 1:1 linked task worktree
+  at the minimal prerequisite frontier and record task metadata atomically.
 
 ## 4. Pre-finalization two-tier adversarial cross-model review `[L4]`
 
@@ -64,8 +80,11 @@ Symbiote binds the two review tiers as follows:
   parallel read-only review on `<base>..<head>` pairing **Sol** (`codex` CLI)
   or **Opus** (`claude` CLI) alongside a fresh **Neon** internal subagent.
 - **Frontier tier (identical-tree dual-adversarial `VERDICT: CLEAN`
-  convergence, `>= 2` recurrence redesign trigger, 6-round hard pause, and
-  unshared `PRE_TREE == POST_TREE` normalization):** mandatory for
+  convergence, strict `fixup!`-only intermediate rounds before a single
+  unshared `PRE_TREE == POST_TREE` normalization pass, `<= 1,000` LOC soft
+  vertical-slice budget, zero duplicated semantic oracles, upfront OS/Git/FS
+  edge-case pre-flight checklists, `>= 2` recurrence redesign trigger, and
+  6-round hard pause):** mandatory for
   `symbiote-petri`, `symbiote-event-log`, `symbiote-context`,
   `symbiote-kernel`, `symbiote-plan` (parser/compiler),
   `symbiote-provider-contract`, durability/wire modules in `symbiote-runtime`
@@ -124,7 +143,17 @@ Symbiote binds the two review tiers as follows:
     1. `docs/architecture.md` and `docs/verification.md` parity against
        `Cargo.toml`, `PUBLIC_TRAIT_MANIFEST`, and Verus floors.
     1. `plan.yaml` and `docs/plan-archive.yaml` `completed` task OID ancestry,
-       non-empty `evidence:` / `evidence_waived:`, and 48/64 port budget.
+       non-empty `evidence:` / `evidence_waived:`, and 48/64 port budget
+       (mirroring `dag-chart --file plan.yaml validate --repo .` with
+       `--baseline-ref origin/main --require-evidence`; blank-line enforcement
+       between adjacent sibling inline `mod` blocks is
+       `planned (T-VERIFY-SIBLING-MOD-BLANK-LINE)`).
+- **Closed-loop external-signal & CI telemetry flywheel**: external signal
+  plugins (`ExternalEventSource`, GitHub/Buildkite/telemetry adapters, native
+  Petri-net waits, three-tier service tooling, and S3 CI telemetry archiving
+  with fail-closed GitHub artifact pruning) are
+  `planned (T-ARCH-EXTERNAL-EVENT-CONTRACT)` through
+  `planned (T-WORKFLOW-CI-HOTSPOT-AND-SLOW-TEST-DETECTOR)`.
 - **Ratchet bindings**: register async `T-SWEEP-*` tasks on confirmed
   production bugs, `T-ARCH-*`/`T-RATCHET-*` tasks on `>= 2` clusters or
   post-milestone sweeps, validate candidate detectors in detached

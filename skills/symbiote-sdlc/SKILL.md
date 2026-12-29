@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v13"
+  version: "2026-12-v14"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -22,7 +22,7 @@ triggers:
 
 # Symbiote SDLC (`symbiote-sdlc`)
 
-Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v8`) and
+Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v10`) and
 `daas`. Portable rules live in `sdlc`. This SOP binds only Symbiote's crates,
 `dag-chart` and `plan.yaml` workflow, `verin`/Verus laws, and `cargo xtask`
 gates.
@@ -63,7 +63,7 @@ contradictions to Dan instead of choosing silently):
 
 ## Utilities and Local References
 
-Compose focused skills for their owned methods: `sdlc` (`2026-12-v8`), `daas`,
+Compose focused skills for their owned methods: `sdlc` (`2026-12-v10`), `daas`,
 `dag-chart`, `code-review`, `data-modelling`, `state-space-minimization`,
 `state-space-minimization-formal`, `asd-ste100`
 (<https://github.com/danyuchn/asd-ste100-skill>, Strict for specs, docstrings,
@@ -130,7 +130,8 @@ their active Work Stratum (and one adjacent stratum if crossing a boundary):
 ### 2. Claim and orient (Fresh subagent) `[L1]`
 
 - Claim the task via `dag-chart` and bind strictly to its 1:1 worktree and
-  branch (`dkubb/${verb}/${slug}`).
+  branch (`dkubb/${verb}/${slug}`, using `dag-chart git worktree-start` when
+  starting from a prerequisite frontier).
 - Follow Minimal-DAG merge topology and ancestor-gated pipelined CI (`sdlc`
   `references/verification-and-testing.md` §8), enforced by
   `cargo xtask merge-pr <PR> [--base <BRANCH>]`
@@ -169,11 +170,12 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   invariant?"* Land the fix with compiler-enforced callers and same-module
   twins atomically, and register an async `T-SWEEP-*` task in `plan.yaml` via
   `dag-chart` (`<5 min` fast-disprove `ast-grep` probe at `<fix-commit>~1`).
-- **Conventions, `now`-only docs, and immediate capture**: record new refactor
-  conventions in `spec/PREFERENCES.md` or a mechanical gate. Keep checked-in
-  docs describing only current `main` (`plan.yaml` holds planned work, Git
-  holds history, and `docs/plan-archive.yaml` is a machine manifest only). File
-  every verified discovery immediately in `plan.yaml`, and escalate
+- **Conventions, `now`-only docs, and immediate capture**: report new refactor
+  conventions in `Outputs` §5 for a separate SDLC commit (or enforce them via a
+  mechanical gate; never edit `spec/PREFERENCES.md` inside a product PR). Keep
+  checked-in docs describing only current `main` (`plan.yaml` holds planned
+  work, Git holds history, and `docs/plan-archive.yaml` is a machine manifest
+  only). File every verified discovery immediately in `plan.yaml`, and escalate
   cross-surface disagreements instead of bending one surface silently.
 
 ### 4. Verify and shape history `[L1]`
@@ -184,8 +186,10 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   `references/verification-and-testing.md` §8).
 - Pass diff-scoped `cargo xtask rti` on `publishable` commits and full `HEAD`
   gates plus pre-finalization two-tier cross-model review
-  ([`references/recursive-ratchet.md`](references/recursive-ratchet.md) §4)
-  before `cargo xtask merge-pr`.
+  ([`references/recursive-ratchet.md`](references/recursive-ratchet.md) §4,
+  keeping code convergence strictly in `fixup!` commits before a single
+  unshared `PRE_TREE == POST_TREE` history-normalization pass) before
+  `cargo xtask merge-pr`.
 - Never weaken gates or mix product commits with SDLC/SOP commits.
 
 ### 5. Hand off, integrate, and ratchet `[L4]`

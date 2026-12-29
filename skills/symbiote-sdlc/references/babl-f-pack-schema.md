@@ -33,7 +33,7 @@ Fresh workers load:
 ```yaml
 schema_version: 1
 pack_id: symbiote-sdlc
-version: "2026-12-v13"
+version: "2026-12-v14"
 authority_order:
   - explicit_owner_intent_and_preferences
   - living_behavioral_specs
@@ -171,7 +171,7 @@ detectors:
   - id: diff-rti
     stratum: L1
     tier: publishable-commit
-    command: cargo xtask rti
+    command: cargo xtask rti --jobs 4 --verbose HEAD
     exit_semantics: fail-closed
   - id: primitive-audit
     stratum: L2

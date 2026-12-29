@@ -24,8 +24,14 @@ Symbiote gate bindings:
 - **Actions lockfile**: after editing `.github/workflows/*.yml`, run
   `gh actions-lock` and verify with `gh actions-lock --verify` and
   `cargo xtask verify`.
-- **CI staging & exact-SHA promotion**: `.github/workflows/ci.yml` runs on
-  `pull_request` and `workflow_dispatch` (no duplicate `push` run on `main`).
+- **CI staging, telemetry & exact-SHA promotion**: `.github/workflows/ci.yml`
+  runs on `pull_request` and `workflow_dispatch` (no duplicate `push` run on
+  `main`). Exporting Zstd-compressed nextest JUnit + `xtask` step-timing
+  bundles from CI into S3 (`by-commit/` + `by-tree/` alias) with fail-closed
+  GitHub artifact pruning and automated slow-test/hotspot detection is
+  `planned (T-CI-STRUCTURED-TEST-AND-STEP-TIMING-ARTIFACTS)`,
+  `planned (T-ADAPTER-CI-ARTIFACT-INGEST-S3-AND-PRUNE)`, and
+  `planned (T-WORKFLOW-CI-HOTSPOT-AND-SLOW-TEST-DETECTOR)`.
   Branch names follow `dkubb/${verb}/${slug}` using the 9 closed
   `atomic-changes` verbs. `cargo xtask merge-pr <PR> [--base <BRANCH>]`
   enforces minimal-DAG topology (`parent_1 == origin/<base>` when `HEAD` is a
@@ -54,15 +60,21 @@ Symbiote gate bindings:
 
 ## 2. Development and Commit Strategies `[L1]`
 
-Compose `sdlc` (`references/verification-and-testing.md` §8) for **Direct
-Atomic**, **`[WIP]`-to-Atomic**, **`trailblazer`**, and **Discovery Mode**.
-Symbiote's publication verification before pushing:
+Compose `sdlc` (`references/verification-and-testing.md` §8 and
+`references/recursive-improvement.md` §8) for **Direct Atomic**,
+**`[WIP]`-to-Atomic**, **`trailblazer`**, and **Discovery Mode**. Target
+`<= 1,000` LOC of production changes per PR as a soft vertical-slice budget,
+and never mix commit-stack splitting or reordering into intermediate review
+rounds (accumulate `fixup!` commits until review converges, then normalize
+once). Symbiote's publication verification before pushing:
 
 1. Assert `PRE_TREE == POST_TREE` after rewriting `[WIP]`/`fixup!` commits.
 1. Run `cargo xtask rti --jobs 4 --verbose HEAD` per rewritten commit in a
    clean checkout (for example via `git rebase -x`) and pass full `HEAD` gates.
-1. Reconcile `plan.yaml` (`git_head_revision`, `git_prerequisites`, `evidence`)
-   and pass `cargo xtask commit-msg` with zero `[WIP]`/`fixup!` subjects.
+1. Reconcile `plan.yaml` (`git_head_revision`, `git_prerequisites`, `evidence`),
+   verify with `dag-chart --file plan.yaml validate --repo .`
+   (`--baseline-ref origin/main --require-evidence`), and pass
+   `cargo xtask commit-msg` with zero `[WIP]`/`fixup!` subjects.
 
 ## 3. Environment Configuration (OSS-Safe) `[L3]`
 
@@ -91,13 +103,13 @@ Keep extracted crate tests under `./tests/unit/`, `./tests/integration/`, and
   `symbiote-provider-contract`, and `symbiote-babl-runner` already use
   standalone `tests/unit/main.rs` + `tests/property/main.rs` binaries with zero
   `#[cfg(test)]` blocks in `src/`.
-- **Transitional `#[path]` crates (remaining under
-  `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS`):** `symbiote-runtime`,
-  `symbiote-adapter-cli`, `symbiote-adapter-llm`, `symbiote-sim`,
-  `apps/symbiote`, and `xtask` mount `mod tests` before `mod proptests` via
-  `#[path]`, importing strictly through `use <crate_name>::...;`
-  (`#[cfg(test)] extern crate self as <crate_name>;`). Legacy white-box files
-  are capped by `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST` in
+- **Transitional `#[path]` crates (remaining 5 workspace packages plus
+  standalone `xtask` under `T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS`):**
+  `symbiote-runtime`, `symbiote-adapter-cli`, `symbiote-adapter-llm`,
+  `symbiote-sim`, `apps/symbiote`, and `xtask` mount `mod tests` before
+  `mod proptests` via `#[path]`, importing strictly through
+  `use <crate_name>::...;` (`#[cfg(test)] extern crate self as <crate_name>;`).
+  Legacy white-box files are capped by `BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST` in
   `xtask/src/verify_checks/blackbox_imports.rs` (checked by
   `cargo xtask verify`).
 - Mirror public owners cleanly (`<mod>::tests::<type>::<method>` /
