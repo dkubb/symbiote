@@ -1599,3 +1599,10 @@ tasks:
   depends_on:
   - T-REORIENT-SANS-IO-DURABLE-SHELLS
   - T-SANS-IO-APP-RECONCILE-AND-LOOP
+- id: T-WORKFLOW-PR-REVIEW-AND-CI-QUEUE
+  title: Compose PR adversarial review and CI watch merge-queue workflows
+  description: 'Maturity: publishable. Compose the first two production event-driven SDLC workflow nets on top of the vendor-neutral ExternalEventSource and Petri wait/trigger engine: (1) pr-opened-adversarial-review: ForgeEvent::PullRequestOpened or PullRequestSynchronized triggers cancellation of any stale SHA review session and runs a fresh adversarial cross-model review workflow net against the exact PR head OID. (2) ci-watch-and-merge-queue: WaitEvent(CiEvent) paired with BranchRefUpdated routes CI_PASS with unchanged base to merge-pr, BASE_MOVED to dag-chart git queue plus re-wait, and CI_FAIL to bounded LLM fixup plus babl-f signal ingestion. Both workflows depend only on canonical CiEvent and ForgeEvent types so Buildkite or custom CI plugins work unchanged. Document in README.md and skills/symbiote-sdlc in a separate docs/SDLC commit. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-PETRI-WAIT-EVENT-AND-TRIGGER-LOOP
