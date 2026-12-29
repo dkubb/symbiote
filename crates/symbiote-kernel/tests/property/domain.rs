@@ -242,6 +242,47 @@ mod session_late_notification_count {
     }
 }
 
+mod job_lifecycle {
+    mod can_retry {
+        use proptest::prelude::*;
+        use symbiote_event_log::EventId;
+        use symbiote_kernel::JobLifecycle;
+
+        proptest! {
+            #[test]
+            fn permits_only_uncancelled_doubt_or_failure_for_any_event_ids(seq in 1u64..=10_000) {
+                let event = |producer| EventId::try_new(producer, seq)
+                    .map_err(|err| TestCaseError::fail(err.to_string()));
+                let in_doubt_event = event(1)?;
+                let cancel = event(2)?;
+                let observed = JobLifecycle::CancelObserved {
+                    cancel_event: cancel,
+                    ack_event: event(3)?,
+                    bounding_deadline: None,
+                };
+
+                for cancel_request in [None, Some(cancel)] {
+                    let doubt = JobLifecycle::InDoubt { in_doubt_event, cancel_request };
+                    let failed = JobLifecycle::Failed { cancel_request };
+                    prop_assert_eq!(doubt.can_retry(), cancel_request.is_none());
+                    prop_assert_eq!(failed.can_retry(), cancel_request.is_none());
+                    for job in [
+                        JobLifecycle::Submitted { cancel_request },
+                        JobLifecycle::Running { cancel_request },
+                        JobLifecycle::Succeeded { cancel_request },
+                        JobLifecycle::Cancelled { cancel_request },
+                    ] {
+                        prop_assert!(!job.can_retry(), "{job:?}");
+                    }
+                }
+                for job in [JobLifecycle::Created, observed, JobLifecycle::Retried] {
+                    prop_assert!(!job.can_retry(), "{job:?}");
+                }
+            }
+        }
+    }
+}
+
 mod epoch_millis {
     use proptest::prelude::*;
 

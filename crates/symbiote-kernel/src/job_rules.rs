@@ -11,7 +11,7 @@ use crate::domain::{
 };
 use crate::proofs::{
     LifecycleAction, check_phase_transition, check_retry_evidence_allowed,
-    check_session_late_notification_allowed,
+    check_session_late_notification_allowed, event_ids_match,
 };
 #[cfg(verus_keep_ghost)]
 use crate::proofs::{
@@ -94,7 +94,7 @@ verin::verus! {
     /// Why a `Job` may not be retried, most basic reason first.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum RetryRefusal {
-        /// The `Job` is not `InDoubt`.
+        /// The `Job` is neither `InDoubt` nor `Failed`.
         Phase,
         /// Its cancellation was asked for.
         CancelRequested,
@@ -102,42 +102,47 @@ verin::verus! {
         NoEvidence,
     }
 
-    /// Admit the retry of a `Job` and return its doubt event.
-    /// `has_evidence` tells whether the cited event is evidence.
+    /// Return the causal event for the retry. Late notifications do not advance
+    /// `latest_event`, so for a failed job it still identifies that job's failure.
     pub(crate) fn admit_retry(
         lifecycle: JobLifecycle,
-        has_evidence: bool,
+        latest_event: EventId,
+        evidence_event: EventId,
+        has_doubt_evidence: bool,
     ) -> (out: Result<EventId, RetryRefusal>)
         ensures
-            out is Ok <==> spec_valid_transition(
-                lifecycle,
-                has_evidence,
-                LifecycleAction::Retry,
-            ) is Some,
-            match out {
-                Err(RetryRefusal::Phase) => lifecycle.spec_phase() != JobPhase::InDoubt,
-                Err(RetryRefusal::CancelRequested) => {
-                    lifecycle.spec_phase() == JobPhase::InDoubt
-                        && lifecycle.spec_is_cancel_requested()
+            ({
+                let failed = lifecycle.spec_phase() == JobPhase::Failed;
+                let evidence = if failed {
+                    spec_event_ids_match(evidence_event, latest_event)
+                } else {
+                    has_doubt_evidence
+                };
+                let eligible = failed || lifecycle.spec_phase() == JobPhase::InDoubt;
+                &&& (out is Ok <==> spec_valid_transition(
+                    lifecycle, evidence, LifecycleAction::Retry,
+                ) is Some)
+                &&& match out {
+                    Err(RetryRefusal::Phase) => !eligible,
+                    Err(RetryRefusal::CancelRequested) => eligible && lifecycle.spec_is_cancel_requested(),
+                    Err(RetryRefusal::NoEvidence) => lifecycle.spec_can_retry() && !evidence,
+                    Ok(cause) => lifecycle.spec_can_retry() && if failed {
+                        cause == latest_event && spec_event_ids_match(evidence_event, latest_event)
+                    } else {
+                        lifecycle.spec_in_doubt_event() == Some(cause) && has_doubt_evidence
+                    },
                 }
-                Err(RetryRefusal::NoEvidence) => {
-                    lifecycle.spec_phase() == JobPhase::InDoubt
-                        && !lifecycle.spec_is_cancel_requested()
-                        && !has_evidence
-                }
-                Ok(in_doubt_event) => {
-                    lifecycle == JobLifecycle::InDoubt { in_doubt_event, cancel_request: None }
-                        && has_evidence
-                }
-            },
+            }),
     {
-        let JobLifecycle::InDoubt { in_doubt_event, cancel_request } = lifecycle else {
-            return Err(RetryRefusal::Phase);
+        let (cause, has_evidence) = match lifecycle {
+            JobLifecycle::InDoubt { in_doubt_event, .. } => (in_doubt_event, has_doubt_evidence),
+            JobLifecycle::Failed { .. } => (latest_event, event_ids_match(evidence_event, latest_event)),
+            _ => return Err(RetryRefusal::Phase),
         };
-        if cancel_request.is_some() {
+        if lifecycle.is_cancel_requested() {
             Err(RetryRefusal::CancelRequested)
         } else if has_evidence {
-            Ok(in_doubt_event)
+            Ok(cause)
         } else {
             Err(RetryRefusal::NoEvidence)
         }

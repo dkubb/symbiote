@@ -80,6 +80,21 @@ fn arb_action(
 
 proptest! {
     #[test]
+    fn failed_retry_keeps_admission_and_requires_evidence(seq in 1u64..=100) {
+        let cancel = EventId::try_new(1, seq).map_err(|err| TestCaseError::fail(err.to_string()))?;
+        for cancel_request in [None, Some(cancel)] {
+            let failed = JobLifecycle::Failed { cancel_request };
+            prop_assert_eq!(check_phase_transition(failed, false, LifecycleAction::Retry), None);
+            let expected = cancel_request.is_none().then_some(symbiote_kernel::TransitionOutcome {
+                next_lifecycle: JobLifecycle::Retried,
+                emits_data_tokens: false,
+                admission_delta: 0,
+            });
+            prop_assert_eq!(check_phase_transition(failed, true, LifecycleAction::Retry), expected);
+        }
+    }
+
+    #[test]
     fn phase_transition_always_preserves_admission_delta_and_safety_laws(
         phase_idx in 0usize..9,
         action_idx in 0usize..12,
@@ -129,7 +144,7 @@ proptest! {
             if action == LifecycleAction::Retry {
                 prop_assert!(has_retry_evidence);
                 prop_assert!(!lifecycle.is_cancel_requested());
-                prop_assert_eq!(phase, JobPhase::InDoubt);
+                prop_assert!(matches!(phase, JobPhase::InDoubt | JobPhase::Failed));
             }
             if matches!(action, LifecycleAction::MarkInDoubt(_)) {
                 prop_assert!(matches!(phase, JobPhase::Submitted | JobPhase::Running));

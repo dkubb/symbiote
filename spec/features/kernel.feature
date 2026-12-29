@@ -114,6 +114,14 @@ Feature: Lowered Petri execution authority and replayable kernel state
       When a late notification is admitted for Retried Job 2
       Then late notifications retain the event without modifying any Marking
 
+    @KERNEL-25
+    Scenario: Replace a Failed Job once with its own failure as evidence
+      Given a Failed Job without an active cancel signal in an Active Session
+      When a retry cites its accepted failure even after a late notification
+      Then the old Job becomes Retried and the new Created Job keeps its scope and input Tokens
+      And no Token is emitted and the admitted Job count does not change
+      And a different event, a second replacement or an active cancel signal prevents retry
+
   Rule: Guarded places report unmatched data Tokens for stuck detection
 
     @KERNEL-08
@@ -230,7 +238,7 @@ Feature: Lowered Petri execution authority and replayable kernel state
     Scenario: Job retry fails closed when cancellation is active on the superseded InDoubt Job
       Given a Submitted or Running Job that admits a cancel-requested Fact and later enters InDoubt inside JobLifecycle
       When accepted RetrySafetyEvidence exists for that Job and Job retry proposes a replacement Job
-      Then Command admission rejects the retry because JobLifecycle defines retry only on InDoubt without an active cancel signal and materializes zero replacement Jobs
+      Then Command admission rejects the retry because JobLifecycle defines retry only on InDoubt or Failed without an active cancel signal and materializes zero replacement Jobs
       And kernel replay rejects a tampered Job-retried Fact superseding a cancel-requested Job because active cancellation forbids retry
       And reconciling the InDoubt Job back to Running preserves the held cancel-requested EventId so correlated cancel acknowledgement and cancelled failure complete cancellation cleanly
 
