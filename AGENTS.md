@@ -37,6 +37,7 @@
 All commands run via `cargo xtask <cmd>` (with thin `just <cmd>` wrappers
 locally; CI runs `cargo xtask` directly without `just`):
 
+- **One change** — Use `cargo xtask gate` or add `--level provisional`.
 - **Fast dev loop:** `cargo xtask check`, `cargo xtask fmt-check`,
     `cargo xtask lint`, `cargo xtask test`, `cargo xtask docs`,
     `cargo xtask verify`, `cargo xtask preferences`.
