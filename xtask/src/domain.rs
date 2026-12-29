@@ -3164,6 +3164,105 @@ verin::verus! {
             VerifyCheck::spec_from_kind(kind).spec_classify() == kind,
     {
     }
+
+    /// Observed state of one remote ref re-checked right before `git push` in `merge-pr`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PrePushRefStatus {
+        /// Remote ref is present and matches the expected verified commit SHA.
+        Matched,
+        /// Remote ref is present and points to a different commit SHA.
+        Changed,
+        /// Remote ref is absent from `git ls-remote` output.
+        Missing,
+    }
+
+    /// Pre-push authorization outcome derived from the remote base branch and PR head states.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PrePushDecision {
+        /// Both the remote base ref and the remote PR head ref still match their verified SHAs.
+        AllowPush,
+        /// The remote base ref was missing from `git ls-remote` output.
+        BaseMissing,
+        /// The remote base ref moved to a different commit SHA.
+        BaseChanged,
+        /// The remote PR head ref was missing from `git ls-remote` output.
+        PrHeadMissing,
+        /// The remote PR head ref moved to a different commit SHA.
+        PrHeadChanged,
+    }
+
+    /// Specification decision for whether `merge-pr` may push the verified PR head.
+    pub open spec fn spec_decide_pre_push(
+        base: PrePushRefStatus,
+        pr_head: PrePushRefStatus,
+    ) -> PrePushDecision {
+        match base {
+            PrePushRefStatus::Missing => PrePushDecision::BaseMissing,
+            PrePushRefStatus::Changed => PrePushDecision::BaseChanged,
+            PrePushRefStatus::Matched => match pr_head {
+                PrePushRefStatus::Missing => PrePushDecision::PrHeadMissing,
+                PrePushRefStatus::Changed => PrePushDecision::PrHeadChanged,
+                PrePushRefStatus::Matched => PrePushDecision::AllowPush,
+            },
+        }
+    }
+
+    /// Authorize a `merge-pr` push only when both the remote base branch and the
+    /// remote PR head still match their verified SHAs.
+    #[inline]
+    #[must_use]
+    pub const fn decide_pre_push(
+        base: PrePushRefStatus,
+        pr_head: PrePushRefStatus,
+    ) -> (out: PrePushDecision)
+        ensures
+            out == spec_decide_pre_push(base, pr_head),
+            (out == PrePushDecision::AllowPush)
+                <==> (base == PrePushRefStatus::Matched
+                    && pr_head == PrePushRefStatus::Matched),
+            (base == PrePushRefStatus::Missing) ==> (out == PrePushDecision::BaseMissing),
+            (base == PrePushRefStatus::Changed) ==> (out == PrePushDecision::BaseChanged),
+            (base == PrePushRefStatus::Matched && pr_head == PrePushRefStatus::Missing)
+                ==> (out == PrePushDecision::PrHeadMissing),
+            (base == PrePushRefStatus::Matched && pr_head == PrePushRefStatus::Changed)
+                ==> (out == PrePushDecision::PrHeadChanged),
+    {
+        match base {
+            PrePushRefStatus::Missing => PrePushDecision::BaseMissing,
+            PrePushRefStatus::Changed => PrePushDecision::BaseChanged,
+            PrePushRefStatus::Matched => match pr_head {
+                PrePushRefStatus::Missing => PrePushDecision::PrHeadMissing,
+                PrePushRefStatus::Changed => PrePushDecision::PrHeadChanged,
+                PrePushRefStatus::Matched => PrePushDecision::AllowPush,
+            },
+        }
+    }
+
+    /// Prove that `spec_decide_pre_push` permits pushing if and only if both
+    /// the remote base ref and the remote PR head ref matched.
+    pub proof fn lemma_allow_push_requires_both_refs_matched(
+        base: PrePushRefStatus,
+        pr_head: PrePushRefStatus,
+    )
+        ensures
+            (spec_decide_pre_push(base, pr_head) == PrePushDecision::AllowPush)
+                <==> (base == PrePushRefStatus::Matched
+                    && pr_head == PrePushRefStatus::Matched),
+    {
+    }
+
+    /// Prove that a missing or replaced PR head never authorizes a push, even
+    /// when the remote base branch is unchanged.
+    pub proof fn lemma_unmatched_pr_head_never_allows_push(
+        base: PrePushRefStatus,
+        pr_head: PrePushRefStatus,
+    )
+        requires
+            pr_head != PrePushRefStatus::Matched,
+        ensures
+            spec_decide_pre_push(base, pr_head) != PrePushDecision::AllowPush,
+    {
+    }
 }
 
 #[cfg(test)]

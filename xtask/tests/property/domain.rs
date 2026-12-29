@@ -578,5 +578,36 @@ proptest! {
             prop_assert_eq!(timeout.as_duration(), std::time::Duration::from_secs(u64::from(raw)));
         }
         prop_assert!(super::GateKind::parse(&bad_stratum).is_err());
+
+        // PrePushRefStatus & PrePushDecision
+        let pre_push_statuses = [
+            super::PrePushRefStatus::Matched,
+            super::PrePushRefStatus::Changed,
+            super::PrePushRefStatus::Missing,
+        ];
+        for base in pre_push_statuses {
+            for pr_head in pre_push_statuses {
+                let decision = super::decide_pre_push(base, pr_head);
+                let expected = match (base, pr_head) {
+                    (super::PrePushRefStatus::Missing, _) => super::PrePushDecision::BaseMissing,
+                    (super::PrePushRefStatus::Changed, _) => super::PrePushDecision::BaseChanged,
+                    (super::PrePushRefStatus::Matched, super::PrePushRefStatus::Missing) => {
+                        super::PrePushDecision::PrHeadMissing
+                    }
+                    (super::PrePushRefStatus::Matched, super::PrePushRefStatus::Changed) => {
+                        super::PrePushDecision::PrHeadChanged
+                    }
+                    (super::PrePushRefStatus::Matched, super::PrePushRefStatus::Matched) => {
+                        super::PrePushDecision::AllowPush
+                    }
+                };
+                prop_assert_eq!(decision, expected);
+                prop_assert_eq!(
+                    decision == super::PrePushDecision::AllowPush,
+                    base == super::PrePushRefStatus::Matched
+                        && pr_head == super::PrePushRefStatus::Matched
+                );
+            }
+        }
     }
 }

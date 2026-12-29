@@ -7,7 +7,9 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::LazyLock;
 
+use regex_lite::Regex;
 use serde::Deserialize;
 
 use crate::domain::{
@@ -22,6 +24,18 @@ const PR_VIEW_JSON_FIELDS: &str = "number,url,state,isDraft,baseRefName,headRefN
 
 const USAGE_HINT: &str =
     "usage: cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]";
+
+// Anchored exact Git `ls-remote` tab-separated record: `<oid>\t<refname>`.
+// Rejects leading/trailing spaces, space separators, repeated tabs, blank
+// lines, and control characters. `FullGitSha::try_new` validates the 40-hex SHA.
+static LS_REMOTE_RECORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(r"^([\x21-\x7e]{1,128})\t([\x21-\x7e]{1,512})$")
+        .expect("LS_REMOTE_RECORD_RE must compile")
+});
 
 /// Parsed arguments for `cargo xtask merge-pr`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,20 +575,16 @@ pub(crate) fn run_with_runner(
     let local_branch_fast_forwarded = if args.dry_run {
         false
     } else {
-        verify_remote_base_unchanged(
+        let verified_refs = pre_push_gate::verify_remote_refs_before_push(
             runner,
             repo_root,
             &args.remote,
             &snapshot.base_ref_name,
+            args.pr_number,
             &old_base_sha,
+            &fetched_head_sha,
         )?;
-        let push_refspec = format!("{fetched_head_sha}:refs/heads/{}", snapshot.base_ref_name);
-        drop(run_checked(
-            runner,
-            "git",
-            &["push", args.remote.as_str(), &push_refspec],
-            repo_root,
-        )?);
+        verified_refs.push(runner)?;
         sync_local_checkout_if_on_clean_base(
             runner,
             repo_root,
@@ -823,13 +833,56 @@ pub(crate) fn parse_commit_sha_lines(raw: &str) -> Result<Vec<FullGitSha>, Strin
     Ok(commits)
 }
 
-/// Parse the commit SHA from `git ls-remote <remote> refs/heads/<branch>`.
-pub(crate) fn parse_ls_remote_sha(raw: &str, label: &str) -> Result<FullGitSha, String> {
-    let sha_token = raw
-        .lines()
-        .find_map(|line| line.split_ascii_whitespace().next())
-        .ok_or_else(|| format!("`git ls-remote` returned no ref for `{label}`"))?;
-    parse_fetched_sha(sha_token, label)
+/// Parsed remote base branch and pull request head SHAs from `git ls-remote`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedPrePushRefs {
+    pub(crate) base_sha: Option<FullGitSha>,
+    pub(crate) pr_head_sha: Option<FullGitSha>,
+}
+
+/// Parse exact `<40-hex-sha>\t<refname>` entries from
+/// `git ls-remote <remote> <base_ref> <pr_head_ref>`.
+///
+/// Matches `base_ref` and `pr_head_ref` by exact full ref name in any order,
+/// accepts `\n` or `\r\n` line endings, and fails closed on blank lines,
+/// space-separated or whitespace-padded lines, repeated tabs, invalid SHAs,
+/// duplicate entries, or unexpected refs.
+pub(crate) fn parse_pre_push_ls_remote(
+    raw: &str,
+    base_ref: &str,
+    pr_head_ref: &str,
+) -> Result<ObservedPrePushRefs, String> {
+    let mut base_sha: Option<FullGitSha> = None;
+    let mut pr_head_sha: Option<FullGitSha> = None;
+
+    for line in raw.lines() {
+        let Some(caps) = LS_REMOTE_RECORD_RE.captures(line) else {
+            return Err(format!(
+                "`git ls-remote` returned malformed line `{line}`: expected `<40-hex-sha>\\t<refname>`"
+            ));
+        };
+        let sha_raw = &caps[1];
+        let ref_name = &caps[2];
+        let sha = FullGitSha::try_new(sha_raw.to_ascii_lowercase()).map_err(|err| {
+            format!("invalid commit SHA resolved for `{ref_name}` (`{sha_raw}`): {err}")
+        })?;
+
+        if ref_name == base_ref {
+            if base_sha.is_some() {
+                return Err(format!("`git ls-remote` returned duplicate ref `{base_ref}`"));
+            }
+            base_sha = Some(sha);
+        } else if ref_name == pr_head_ref {
+            if pr_head_sha.is_some() {
+                return Err(format!("`git ls-remote` returned duplicate ref `{pr_head_ref}`"));
+            }
+            pr_head_sha = Some(sha);
+        } else {
+            return Err(format!("`git ls-remote` returned unexpected ref `{ref_name}`"));
+        }
+    }
+
+    Ok(ObservedPrePushRefs { base_sha, pr_head_sha })
 }
 
 /// Validate recorded GitHub check runs and status contexts on an ancestor
@@ -949,23 +1002,115 @@ fn verify_ancestor_builds_passing(
     Ok(())
 }
 
-fn verify_remote_base_unchanged(
-    runner: &mut impl CommandRunner,
-    repo_root: &Path,
-    remote: &GitRemoteName,
-    base_branch: &GitBranchName,
-    old_base_sha: &FullGitSha,
-) -> Result<(), String> {
-    let ref_name = format!("refs/heads/{base_branch}");
-    let out = run_checked(runner, "git", &["ls-remote", remote.as_str(), &ref_name], repo_root)?;
-    let label = format!("{remote}/{base_branch}");
-    let current_sha = parse_ls_remote_sha(&out, &label)?;
-    if current_sha != *old_base_sha {
-        return Err(format!(
-            "`{label}` moved from `{old_base_sha}` to `{current_sha}` during verification; reset/re-merge onto `{current_sha}` and re-run CI before pushing"
-        ));
+mod pre_push_gate {
+    use std::path::Path;
+
+    use crate::domain::{
+        FullGitSha, GitBranchName, GitRemoteName, PrePushDecision, PrePushRefStatus,
+        PullRequestNumber, decide_pre_push,
+    };
+
+    use super::{CommandRunner, ObservedPrePushRefs, parse_pre_push_ls_remote, run_checked};
+
+    /// Sealed single-use witness proving both the remote base ref and the remote
+    /// PR head ref matched their verified commit SHAs in one `git ls-remote`
+    /// check right before you push.
+    pub(super) struct VerifiedPrePushRefs<'a> {
+        repo_root: &'a Path,
+        remote: &'a GitRemoteName,
+        push_refspec: String,
     }
-    Ok(())
+
+    fn authorize_pre_push_refs<'a>(
+        repo_root: &'a Path,
+        remote: &'a GitRemoteName,
+        base_branch: &GitBranchName,
+        pr_number: PullRequestNumber,
+        expected_base_sha: &FullGitSha,
+        expected_head_sha: &FullGitSha,
+        observed: &ObservedPrePushRefs,
+    ) -> Result<VerifiedPrePushRefs<'a>, String> {
+        let mut current_base = expected_base_sha;
+        let base_status = match &observed.base_sha {
+            None => PrePushRefStatus::Missing,
+            Some(actual) if actual == expected_base_sha => PrePushRefStatus::Matched,
+            Some(actual) => {
+                current_base = actual;
+                PrePushRefStatus::Changed
+            }
+        };
+
+        let mut current_head = expected_head_sha;
+        let pr_head_status = match &observed.pr_head_sha {
+            None => PrePushRefStatus::Missing,
+            Some(actual) if actual == expected_head_sha => PrePushRefStatus::Matched,
+            Some(actual) => {
+                current_head = actual;
+                PrePushRefStatus::Changed
+            }
+        };
+
+        let base_label = format!("{remote}/{base_branch}");
+        let base_ref = format!("refs/heads/{base_branch}");
+        let pr_head_ref = format!("refs/pull/{pr_number}/head");
+
+        match decide_pre_push(base_status, pr_head_status) {
+            PrePushDecision::AllowPush => Ok(VerifiedPrePushRefs {
+                repo_root,
+                remote,
+                push_refspec: format!("{expected_head_sha}:{base_ref}"),
+            }),
+            PrePushDecision::BaseMissing => Err(format!(
+                "`git ls-remote` returned no ref for PR #{pr_number} base `{base_label}` (`{base_ref}`)"
+            )),
+            PrePushDecision::BaseChanged => Err(format!(
+                "PR #{pr_number} base `{base_label}` moved from `{expected_base_sha}` to `{current_base}` during verification. Reset or re-merge onto `{current_base}` and run CI again before you push."
+            )),
+            PrePushDecision::PrHeadMissing => Err(format!(
+                "`git ls-remote` returned no ref for PR #{pr_number} head (`{pr_head_ref}`)"
+            )),
+            PrePushDecision::PrHeadChanged => Err(format!(
+                "PR #{pr_number} has a new head `{current_head}` (expected `{expected_head_sha}` at `{pr_head_ref}`). When its checks pass, run `cargo xtask merge-pr {pr_number} --base {base_branch} --remote {remote}` again."
+            )),
+        }
+    }
+
+    pub(super) fn verify_remote_refs_before_push<'a>(
+        runner: &mut impl CommandRunner,
+        repo_root: &'a Path,
+        remote: &'a GitRemoteName,
+        base_branch: &GitBranchName,
+        pr_number: PullRequestNumber,
+        expected_base_sha: &FullGitSha,
+        expected_head_sha: &FullGitSha,
+    ) -> Result<VerifiedPrePushRefs<'a>, String> {
+        let base_ref = format!("refs/heads/{base_branch}");
+        let pr_head_ref = format!("refs/pull/{pr_number}/head");
+        let out = run_checked(
+            runner,
+            "git",
+            &["ls-remote", remote.as_str(), &base_ref, &pr_head_ref],
+            repo_root,
+        )?;
+        let observed = parse_pre_push_ls_remote(&out, &base_ref, &pr_head_ref)?;
+        authorize_pre_push_refs(
+            repo_root,
+            remote,
+            base_branch,
+            pr_number,
+            expected_base_sha,
+            expected_head_sha,
+            &observed,
+        )
+    }
+
+    impl VerifiedPrePushRefs<'_> {
+        pub(super) fn push(self, runner: &mut impl CommandRunner) -> Result<(), String> {
+            let Self { repo_root, remote, push_refspec } = self;
+            drop(run_checked(runner, "git", &["push", remote.as_str(), &push_refspec], repo_root)?);
+            Ok(())
+        }
+    }
 }
 
 fn sync_local_checkout_if_on_clean_base(

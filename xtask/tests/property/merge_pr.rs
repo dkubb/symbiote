@@ -9,10 +9,10 @@ use crate::domain::{
 };
 
 use super::{
-    CommandOutput, CommandRunner, MergePrArgs, MergePrOutcome, PullRequestSnapshot, StatusCheck,
-    SystemCommandRunner, encode_branch_path_segment, evaluate_pr_readiness, format_outcome,
-    parse_args, parse_commit_sha_lines, parse_fetched_sha, parse_ls_remote_sha,
-    parse_merge_parents_lines, parse_pr_snapshot, parse_repo_nwo,
+    CommandOutput, CommandRunner, MergePrArgs, MergePrOutcome, ObservedPrePushRefs,
+    PullRequestSnapshot, StatusCheck, SystemCommandRunner, encode_branch_path_segment,
+    evaluate_pr_readiness, format_outcome, parse_args, parse_commit_sha_lines, parse_fetched_sha,
+    parse_merge_parents_lines, parse_pr_snapshot, parse_pre_push_ls_remote, parse_repo_nwo,
     parse_required_checks_from_branch_rules, run, run_and_print, run_checked, run_with_runner,
     validate_ancestor_commit_checks,
 };
@@ -210,10 +210,65 @@ proptest! {
         prop_assert_eq!(parse_commit_sha_lines(&commits_raw).map(|v| v.len()), Ok(2));
         prop_assert!(parse_commit_sha_lines("not-a-sha\n").is_err());
 
-        let ls_raw = format!("{sha_a}\trefs/heads/main\n");
-        prop_assert!(parse_ls_remote_sha(&ls_raw, "origin/main").is_ok());
-        prop_assert!(parse_ls_remote_sha("", "origin/main").is_err());
-        prop_assert!(parse_ls_remote_sha("bad\trefs/heads/main\n", "origin/main").is_err());
+        let pr_ref = format!("refs/pull/{pr}/head");
+        let ls_normal = format!("{sha_a}\trefs/heads/main\r\n{sha_b}\t{pr_ref}\n");
+        let ls_reversed = format!("{sha_b}\t{pr_ref}\n{sha_a}\trefs/heads/main\n");
+        let expected_both = ObservedPrePushRefs {
+            base_sha: parse_fetched_sha(&sha_a, "refs/heads/main").ok(),
+            pr_head_sha: parse_fetched_sha(&sha_b, &pr_ref).ok(),
+        };
+        prop_assert_eq!(
+            parse_pre_push_ls_remote(&ls_normal, "refs/heads/main", &pr_ref),
+            Ok(expected_both.clone())
+        );
+        prop_assert_eq!(
+            parse_pre_push_ls_remote(&ls_reversed, "refs/heads/main", &pr_ref),
+            Ok(expected_both)
+        );
+        prop_assert_eq!(
+            parse_pre_push_ls_remote("", "refs/heads/main", &pr_ref),
+            Ok(ObservedPrePushRefs { base_sha: None, pr_head_sha: None })
+        );
+        prop_assert_eq!(
+            parse_pre_push_ls_remote(
+                &format!("{sha_a}\trefs/heads/main\n"),
+                "refs/heads/main",
+                &pr_ref,
+            ),
+            Ok(ObservedPrePushRefs {
+                base_sha: parse_fetched_sha(&sha_a, "refs/heads/main").ok(),
+                pr_head_sha: None,
+            })
+        );
+        prop_assert_eq!(
+            parse_pre_push_ls_remote(&format!("{sha_b}\t{pr_ref}\n"), "refs/heads/main", &pr_ref),
+            Ok(ObservedPrePushRefs {
+                base_sha: None,
+                pr_head_sha: parse_fetched_sha(&sha_b, &pr_ref).ok(),
+            })
+        );
+        for bad_ls in [
+            "\n".to_owned(),
+            "  \n".to_owned(),
+            format!("{sha_a}\n"),
+            format!("{sha_a}\t\n"),
+            format!("{sha_a} refs/heads/main\n"),
+            format!("{sha_a}\t\trefs/heads/main\n"),
+            format!(" {sha_a}\trefs/heads/main\n"),
+            format!("{sha_a} \trefs/heads/main\n"),
+            format!("{sha_a}\t refs/heads/main\n"),
+            format!("{sha_a}\trefs/heads/main \n"),
+            format!("{sha_a}\trefs/heads/main  \r\n"),
+            format!("{sha_a}\trefs/heads/main\textra\n"),
+            "bad\trefs/heads/main\n".to_owned(),
+            format!("{sha_a}\trefs/heads/main\nbad\t{pr_ref}\n"),
+            format!("{sha_a}\trefs/heads/main\n{sha_c}\trefs/heads/main\n"),
+            format!("{sha_b}\t{pr_ref}\n{sha_c}\t{pr_ref}\n"),
+            format!("{sha_a}\trefs/heads/main-other\n"),
+        ] {
+            let res = parse_pre_push_ls_remote(&bad_ls, "refs/heads/main", &pr_ref);
+            prop_assert!(res.is_err());
+        }
     }
 
     #[test]
@@ -477,33 +532,61 @@ proptest! {
         let dry_res = run_and_print(cwd, &[pr_arg.clone(), "--dry-run".to_owned()], &mut r);
         prop_assert!(dry_res.is_ok());
 
-        // 8. Remote base moved before push fails closed.
-        let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
-        steps.push(ok_out("")); // no merges
-        steps.push(ok_out(format!("{head_sha}\n"))); // rev-list
-        steps.push(ok_out(empty_runs));
-        steps.push(ok_out(empty_status));
-        steps.push(ok_out(format!("{other_sha}\trefs/heads/main\n"))); // ls-remote moved!
-        let mut r = ScriptedRunner::from_results(steps);
-        prop_assert!(run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r).is_err());
+        // 8. Pre-push ref check fails closed when remote base or PR head is missing or moved.
+        let pr_ref = format!("refs/pull/{pr}/head");
+        let base_pr_label = format!("PR #{pr} base");
+        let head_pr_label = format!("PR #{pr} head");
+        let retry_hint = format!(
+            "When its checks pass, run `cargo xtask merge-pr {pr} --base main --remote origin` again."
+        );
+        for (ls_out, expected_needles) in [
+            (format!("{head_sha}\t{pr_ref}\n"), ["no ref", base_pr_label.as_str()]),
+            (
+                format!("{other_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n"),
+                ["before you push.", base_pr_label.as_str()],
+            ),
+            (format!("{old_sha}\trefs/heads/main\n"), ["no ref", head_pr_label.as_str()]),
+            (
+                format!("{old_sha}\trefs/heads/main\n{other_sha}\t{pr_ref}\n"),
+                [retry_hint.as_str(), "has a new head"],
+            ),
+        ] {
+            let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
+            steps.push(ok_out("")); // no merges
+            steps.push(ok_out(format!("{head_sha}\n"))); // rev-list
+            steps.push(ok_out(empty_runs));
+            steps.push(ok_out(empty_status));
+            steps.push(ok_out(ls_out));
+            let mut r = ScriptedRunner::from_results(steps);
+            let res = run_with_runner(cwd, std::slice::from_ref(&pr_arg), &mut r);
+            prop_assert!(res.is_err_and(|m| expected_needles.iter().all(|n| m.contains(n))));
+        }
 
-        // 9. Live push succeeds across all 4 local-sync outcomes:
+        // 9. Live push succeeds across all 4 local-sync outcomes (with both ref orderings):
         //    (a) detached HEAD -> local_branch_fast_forwarded = false
         //    (b) on a different local branch -> local_branch_fast_forwarded = false
         //    (c) on target branch but dirty working tree -> local_branch_fast_forwarded = false
         //    (d) on clean target branch -> git merge --ff-only -> local_branch_fast_forwarded = true
-        for (branch_resp, status_resp, expected_ff) in [
+        for (idx, (branch_resp, status_resp, expected_ff)) in [
             (exit_out(1, "", ""), None, false),
             (ok_out("other-branch\n"), None, false),
             (ok_out("main\n"), Some(" M dirty.rs\n"), false),
             (ok_out("main\n"), Some(""), true),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut steps = base_steps(pr_resp.clone(), &head_sha, 0);
             steps.push(ok_out("")); // rev-list --merges
             steps.push(ok_out(format!("{head_sha}\n"))); // rev-list
             steps.push(ok_out(empty_runs));
             steps.push(ok_out(empty_status));
-            steps.push(ok_out(format!("{old_sha}\trefs/heads/main\n"))); // ls-remote unchanged
+            let ls_both = if idx % 2 == 0 {
+                format!("{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n")
+            } else {
+                format!("{head_sha}\t{pr_ref}\n{old_sha}\trefs/heads/main\n")
+            };
+            steps.push(ok_out(ls_both)); // ls-remote unchanged
             steps.push(ok_out("")); // git push
             steps.push(ok_out("")); // git fetch --prune
             steps.push(branch_resp); // symbolic-ref
@@ -536,7 +619,7 @@ proptest! {
             ok_out(format!("{head_sha}\n")),                  // 11: rev-list range
             ok_out(empty_runs),                               // 12: ancestor check-runs
             ok_out(empty_status),                             // 13: ancestor status
-            ok_out(format!("{old_sha}\trefs/heads/main\n")),  // 14: ls-remote
+            ok_out(format!("{old_sha}\trefs/heads/main\n{head_sha}\t{pr_ref}\n")), // 14: ls-remote
             ok_out(""),                                       // 15: git push
             ok_out(""),                                       // 16: git fetch --prune
             ok_out("main\n"),                                 // 17: symbolic-ref
