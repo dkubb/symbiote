@@ -122,10 +122,14 @@ tasks:
     Consider whether ps is needed at all on macOS after this; if not, remove it, with the parsers and their proofs. Keep the rule that no answer never means that the group is gone.
 
     Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage and cargo xtask commit-msg.
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-ONE-SLOW-PS-ENDS-TASK
+  evidence: sym drove GPT on this fix in one try. The real sym with a stand-in for codex takes the answer in a macOS sandbox in which /bin/ps cannot start, and a child that the worker left in its group is stopped, in and out of the sandbox. The same check failed before the fix. The repro an_answer_is_taken_without_ps passes without its mark. Both suites alone reach all of the changed files; cargo mutants on the changed lines leaves no survivor. Clippy, tests of symbiote-adapter-cli, symbiote-sim and symbiote, verify, docs and Verus pass on macOS arm64.
+  git_branch: dkubb/fix/answer-without-ps
+  git_base_revision: 61c13a04aecbe8546f080b2a1539703c7cb5dbb8
+  git_head_revision: 8e82223b846b36fff4072d3c43e4a4d04dde4662
 - id: T-BUG-APP-POWER-TRACK-SKIPS-RECONCILE
   title: Fix the app power-loss track counting a correct request to reconcile as a failure
   description: 'Maturity: publishable. verify_app_power_crash_snapshot in apps/symbiote/tests/integration/app_dst.rs reconciles only when sym status reports InDoubt before the resume. After a power loss the status can be Active, and the resume then stops with JobsInDoubt and asks for sym reconcile, which is correct. The track reports a failure, so about a third of new seeds fail and hide other defects. Evidence: 437 of 1200 seeds from 300000 failed from this cause or from T-BUG-STATUS-OF-UNSTARTED-SESSION; with a trial fix, none of 1000 seeds from 500000 failed from this cause. The product is correct here. Repro: app_power_loss_track_reconciles_a_session_that_asks_for_it. Suggested fix: when the resume returns AppError::JobsInDoubt, run the reconcile command one time and resume one time more, then compare the final context as now; a second stop is a failure. Also check that the stop names only jobs that were running in the crash snapshot, so that the track cannot excuse a wrong stop, and run the seeds of stress_app_dst_deep_sweep. Remove the should_panic marker in the fix commit. Pass cargo xtask ci, cargo xtask coverage, and cargo xtask verify.'
