@@ -223,7 +223,7 @@ concrete commit-time gates:
    request. Starting or restarting a standing continuous hunt always requires
    Dan's explicit instruction per [`dst-hunt-loop.md`](dst-hunt-loop.md) §1.
 
-## 9. Gates Inside a Plan Task (`active`) `[L3]`
+## 9. Gates Inside a Plan Task and Dogfooding `sym run-plan` (`active`) `[L1/L3]`
 
 When `sym run-plan` configures external gates via `--gate-cmd <CMD>` or
 `--gate-spec <FILE>` (bounded `--max-task-tries <1..=8>`, default `3`),
@@ -245,3 +245,115 @@ validation of `--gate-spec`, gate executables, and gate path arguments outside
 every provider-writable workdir with `ArtifactDigest` tamper check on
 `--resume`, and first-class Petri-net `EventLog` durability (`sym status`,
 `sym reconcile` treating interrupted gates as `InDoubt`, `--resume`).
+
+### Dogfooding `codex` and `agy` via `sym run-plan` (active)
+
+Run `agy` and `codex` through `sym run-plan` instead of calling them directly
+for **reviews and small code tasks**, each in its own worktree. Every real run
+should either do the work or expose what `sym` still lacks. Call `agy` or
+`codex` directly only when `sym` cannot do the job, and record why as a
+finding.
+
+- **Setup**:
+    - Build `sym` from newest `main` (`cargo build -p symbiote --bin sym`),
+      copy the binary to a folder outside every worktree, and run that copy.
+    - While `T-BUG-PLAN-TASK-HAS-FIVE-MINUTES` is pending on `main`, `sym`
+      stops each worker after 300 seconds; give it work taking under 4 minutes,
+      and rebuild `sym` once that task lands.
+    - Model lookup: run `agy models` for the newest Neon (`medium` or `high`,
+      by difficulty); use `gpt-6.3-astra` (or `gpt-6.2-sol` for Standard-tier
+      reviews) with `--provider codex`.
+- **Minimal external plan file** (stored in its own directory outside the
+  worktree, with an **absolute** `git_worktree_path` because relative paths
+  resolve from the plan file's directory):
+
+```yaml
+tasks:
+  - id: T-FIX-SOMETHING
+    title: Short title
+    description: "The intent, the limits, and what must not change."
+    status: pending
+    git_worktree_path: /absolute/path/to/worktree
+  - id: T-REVIEW-SOMETHING
+    title: Try to break the change
+    description: "What to attack. Correct only real mistakes."
+    status: pending
+    depends_on: [T-FIX-SOMETHING]
+    git_worktree_path: /absolute/path/to/worktree
+```
+
+- **Dry-run, then run** (keep `gates.json` and `gate.sh` in a separate
+  directory outside **both** the plan directory and the worktree, because `sym`
+  protects the plan's parent directory as well; pass the same gate flags to
+  `--dry-run` without `--state-dir`, and use a fresh empty `--state-dir`
+  directory containing no unrelated files; set `MODEL` from `agy models` or
+  `gpt-6.3-astra` / `gpt-6.2-sol`):
+
+```bash
+# Gated code task (or writable fix + corrective-review chain):
+sym run-plan /path/outside-plan/plan.yaml --dry-run \
+  --gate-spec /path/outside-gates/gates.json --max-task-tries 3
+sym run-plan /path/outside-plan/plan.yaml --provider agy --model "$MODEL" \
+  --worker-mode workspace-write --capacity 1 --catalog none \
+  --gate-spec /path/outside-gates/gates.json --max-task-tries 3 \
+  --state-dir /path/outside-state --json > out.json 2> events.jsonl
+
+# Separate read-only review (omit both --gate-spec and --max-task-tries):
+sym run-plan /path/outside-review/plan.yaml --dry-run
+sym run-plan /path/outside-review/plan.yaml --provider codex --model "$MODEL" \
+  --worker-mode read-only --capacity 1 --catalog none \
+  --state-dir /path/outside-review-state --json > out.json 2> events.jsonl
+```
+
+  `gates.json`:
+  `{"format_version":1,"gates":[{"program":"/path/outside-gates/gate.sh","timeout_secs":1800}]}`.
+  Because `--worker-mode` and `--gate-spec` apply to the entire `sym run-plan`
+  invocation, run a strictly read-only review in its own invocation omitting
+  both `--gate-spec` and `--max-task-tries` (the runner rejects
+  `--max-task-tries` without a gate). Use `--provider codex` for GPT. Omit
+  `--liveness-timeout-secs` for `--provider agy` (silent under
+  `--output-format json` until exit; keep it optional for streaming `codex`
+  runs only).
+
+- **Field-proven rules**:
+    1. Put mechanically checkable rules (format, lint, tests, forbidden
+       changes) in the gate; keep only intent in `description`. For code tasks,
+       never accept `"done"` from a worker without a gate.
+    1. Keep the gate script and `gates.json` outside both the worktree and the
+       temp plan directory (`sym` refuses gates in any protected directory).
+    1. Set `PATH` and `HOME` in the gate script, and run tests with
+       `cargo nextest run` (not `cargo test`) so process-isolated tests do not
+       collide.
+    1. Run the gate once before starting the worker; confirm it fails for the
+       right reason and for no other.
+    1. Print the failure reason first and keep output short (`sym` truncates
+       long gate output).
+    1. For `--provider agy`, instruct the worker *"use file tools only and run
+       no commands"* (a denied command currently exits as an empty answer under
+       `T-BUG-DENIED-ACTION-LOOKS-LIKE-NO-ANSWER`).
+    1. For a review, write the diff into a file in the checkout and ask for at
+       most five findings in `context_delta`.
+    1. Tell the worker not to commit and not to change `plan.yaml`. The parent
+       checks the result, commits atomically, and takes it through normal gates
+       and merge rules.
+    1. Never wrap `sym` in `timeout` or kill it hard (`kill -9`); the paid
+       worker keeps running.
+- **When `sym` itself blocks the job**:
+    1. Attempt `sym run-plan` first unless a verified live defect blocks the
+       specific capability (for example `T-BUG-PLAN-TASK-HAS-FIVE-MINUTES`,
+       `T-ADD-REASONING-EFFORT-OPTION`, or
+       `T-BUG-DENIED-ACTION-LOOKS-LIKE-NO-ANSWER`). Check `plan.yaml` for an
+       existing task covering the failure.
+    1. Log **every** direct fallback in `Outputs` §5 — exact `sym` command,
+       exit code, and why/error (or the blocking tracked task ID when a known
+       defect made an attempt unnecessary). If the defect is untracked, also
+       add a repro plus a `plan.yaml` entry in a PR of its own.
+    1. When fixing a `sym` blocker, make the smallest fix in a worktree, prove
+       it with the real `sym` binary (not only a simulated test), rebuild `sym`
+       from it, and let that `sym` finish the rest.
+- **Post-run telemetry note (`Outputs` §5)**: after each run, record provider,
+  model, elapsed time, tries, what the gate caught, what required manual work,
+  and what `sym` should have done instead. Add complexity one step at a time
+  (one gated task → review after it → later commit, PR, and CI). Standardized
+  10-line review templates, token metrics, and unconditional default routing
+  through `sym` are `planned (T-WORKFLOW-REVIEWS-THROUGH-SYM)`.

@@ -33,7 +33,7 @@ Fresh workers load:
 ```yaml
 schema_version: 1
 pack_id: symbiote-sdlc
-version: "2026-12-v14"
+version: "2026-12-v15"
 authority_order:
   - explicit_owner_intent_and_preferences
   - living_behavioral_specs
@@ -74,6 +74,7 @@ stratified_rubrics:
       - skills/symbiote-sdlc/SKILL.md#1-plan-and-decompose-planner-session-l4
       - skills/symbiote-sdlc/SKILL.md#5-hand-off-integrate-and-ratchet-l4
       - skills/symbiote-sdlc/references/recursive-ratchet.md
+      - skills/symbiote-sdlc/references/gates.md#9-gates-inside-a-plan-task-and-dogfooding-sym-run-plan-active-l1l3
       - skills/symbiote-sdlc/references/babl-f-pack-schema.md
       - skills/symbiote-sdlc/references/dst-hunt-loop.md#1-explicit-authority-gate-l4
   L3:
@@ -82,7 +83,8 @@ stratified_rubrics:
       - skills/symbiote-sdlc/references/repo-baseline.md
       - skills/symbiote-sdlc/references/gates.md#1-trigger-to-gate-matrix-l3
       - skills/symbiote-sdlc/references/gates.md#3-environment-configuration-oss-safe-l3
-      - skills/symbiote-sdlc/references/gates.md#9-gates-inside-a-plan-task-active-l3
+      - skills/symbiote-sdlc/references/gates.md#9-gates-inside-a-plan-task-and-dogfooding-sym-run-plan-active-l1l3
+      - skills/symbiote-sdlc/references/recursive-ratchet.md#4-pre-finalization-two-tier-adversarial-cross-model-review-l4
       - skills/symbiote-sdlc/references/dst-hunt-loop.md#1-explicit-authority-gate-l4
       - skills/symbiote-sdlc/references/dst-hunt-loop.md#6-cpu-memory-and-disk-limits-l3
   L2:
@@ -91,6 +93,8 @@ stratified_rubrics:
       - skills/symbiote-sdlc/SKILL.md#3-develop-in-lockstep-glossary--gherkin--veruslean--rust-l2
       - skills/symbiote-sdlc/references/triad-and-glossary.md
       - skills/symbiote-sdlc/references/gates.md#8-dst-lag-prevention-gates-and-evidence-l2
+      - skills/symbiote-sdlc/references/gates.md#9-gates-inside-a-plan-task-and-dogfooding-sym-run-plan-active-l1l3
+      - skills/symbiote-sdlc/references/recursive-ratchet.md#4-pre-finalization-two-tier-adversarial-cross-model-review-l4
       - skills/symbiote-sdlc/references/dst-hunt-loop.md#1-explicit-authority-gate-l4
       - skills/symbiote-sdlc/references/dst-hunt-loop.md#2-pre-flight-planted-defect-canary-l2
       - skills/symbiote-sdlc/references/dst-hunt-loop.md#4-finding-triage-and-resolution-pipeline-l2
@@ -107,6 +111,8 @@ stratified_rubrics:
       - skills/symbiote-sdlc/references/gates.md#5-rti-commands-l1
       - skills/symbiote-sdlc/references/gates.md#6-prevent-at-strongest-layer-feedback-loop-l1
       - skills/symbiote-sdlc/references/gates.md#7-diagnosing-rti-failures-l1
+      - skills/symbiote-sdlc/references/gates.md#9-gates-inside-a-plan-task-and-dogfooding-sym-run-plan-active-l1l3
+      - skills/symbiote-sdlc/references/recursive-ratchet.md#4-pre-finalization-two-tier-adversarial-cross-model-review-l4
       - skills/symbiote-sdlc/references/dst-hunt-loop.md#1-explicit-authority-gate-l4
       - skills/symbiote-sdlc/references/dst-hunt-loop.md#3-starting-observing-and-stopping-the-hunter-l1
       - skills/symbiote-sdlc/references/dst-hunt-loop.md#6-cpu-memory-and-disk-limits-l3
