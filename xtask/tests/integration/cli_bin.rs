@@ -315,3 +315,29 @@ fn ci_tests_the_head_commit_of_a_pull_request() {
         "CI does not name the commit that it tests"
     );
 }
+
+#[test]
+fn a_stale_lockfile_of_xtask_is_refused() -> std::io::Result<()> {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("gate-alias-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    fs::create_dir(dir.join(".cargo"))?;
+    fs::create_dir_all(dir.join("xtask/src"))?;
+    fs::write(dir.join(".cargo/config.toml"), include_str!("../../../.cargo/config.toml"))?;
+    fs::write(dir.join("xtask/Cargo.toml"), "[package]\nname='xtask'\nversion='0.2.0'\n")?;
+    fs::write(dir.join("xtask/src/main.rs"), "fn main() {}\n")?;
+    let lock = dir.join("xtask/Cargo.lock");
+    let before = "version = 4\n[[package]]\nname = 'xtask'\nversion = '0.1.0'\n";
+    fs::write(&lock, before)?;
+
+    let out =
+        Command::new("cargo").current_dir(&dir).args(["--offline", "xtask", "gate"]).output()?;
+
+    let after = fs::read_to_string(lock)?;
+    fs::remove_dir_all(dir)?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--locked"));
+    assert_eq!(after, before);
+    Ok(())
+}
