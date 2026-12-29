@@ -65,6 +65,8 @@ mod resume_settings;
 mod run_plan_kill;
 #[path = "app_dst/signal_drain.rs"]
 mod signal_drain;
+#[path = "app_dst/silent_stop.rs"]
+mod silent_stop;
 #[path = "app_dst/state_damage.rs"]
 mod state_damage;
 
