@@ -57,6 +57,17 @@ use crate::runner::{
     SpawnedProcess, ThreadedProcessSpawner,
 };
 
+/// A live worker whose stop attempts ran out without confirmation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnconfirmedStop<'a> {
+    /// Why the worker was asked to stop.
+    pub reason: CliFailureDiagnostic,
+    /// Safe single-line summary of the last failed stop attempt.
+    pub last_error: &'a str,
+    /// The leader exited on its own and its output is held until confirmation.
+    pub answer_held: bool,
+}
+
 #[derive(Debug)]
 struct UnconfirmedCliStop {
     handle: LastStop<BoxedSpawnedProcess>,

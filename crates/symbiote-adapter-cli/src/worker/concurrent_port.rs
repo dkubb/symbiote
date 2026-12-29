@@ -28,6 +28,7 @@ use super::prepare::{
 use super::schema_temp::CodexSchemaTempFile;
 use super::{
     CliReportLatch, ConcurrentCliWorkerPort, OrderedConcurrentCliWorkerPort, UnconfirmedCliStop,
+    UnconfirmedStop,
 };
 use crate::answer_rule::AnswerRule;
 use crate::provider::CliProviderConfig;
@@ -159,6 +160,24 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
     #[must_use]
     pub fn held_failure_diagnostic(&self, job: JobId) -> Option<CliFailureDiagnostic> {
         self.in_flight.get(&job).and_then(InFlightCliJob::held_diagnostic)
+    }
+
+    /// Return a stop only after all retries failed. Reading it never signals or polls the child.
+    #[must_use]
+    pub fn unconfirmed_stop(&self, job: JobId) -> Option<UnconfirmedStop<'_>> {
+        let InFlightCliJob::Process(LiveProcess {
+            state: LiveProcessState::UnconfirmedStop { reason, last_error },
+            handle,
+            ..
+        }) = self.in_flight.get(&job)?
+        else {
+            return None;
+        };
+        Some(UnconfirmedStop {
+            reason: reason.diagnostic(),
+            last_error: last_error.summary(),
+            answer_held: handle.is_awaiting_post_exit_confirmation(),
+        })
     }
 
     /// Record an explicit liveness progress heartbeat for an in-flight `Job`
@@ -429,7 +448,7 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
                             | StopReason::LivenessTimedOut { .. },
                         ..
                     } => return,
-                    LiveProcessState::UnconfirmedStop { ref mut reason } => {
+                    LiveProcessState::UnconfirmedStop { ref mut reason, .. } => {
                         reason.merge_cancel(signal);
                         return;
                     }
@@ -439,16 +458,17 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
                     } => {
                         *held = held.merge(signal);
                         let merged = *held;
-                        let Ok(output) = LiveProcess::kill_and_take_output(&mut live.handle) else {
-                            *attempts_remaining = attempts_remaining.saturating_sub(1);
-                            if *attempts_remaining == 0 {
-                                live.state = LiveProcessState::UnconfirmedStop {
-                                    reason: StopReason::Cancelled(merged),
-                                };
+                        match LiveProcess::kill_and_take_output(&mut live.handle) {
+                            Ok(output) => (merged, output),
+                            Err(error) => {
+                                live.state = LiveProcessState::after_failed_stop(
+                                    StopReason::Cancelled(merged),
+                                    *attempts_remaining,
+                                    &error,
+                                );
+                                return;
                             }
-                            return;
-                        };
-                        (merged, output)
+                        }
                     }
                     LiveProcessState::Running => {
                         let Ok(output) = LiveProcess::kill_and_take_output(&mut live.handle) else {

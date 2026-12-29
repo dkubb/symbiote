@@ -94,7 +94,22 @@ impl StopReason {
 pub(super) enum LiveProcessState {
     Running,
     Stopping { reason: StopReason, attempts_remaining: u16 },
-    UnconfirmedStop { reason: StopReason },
+    UnconfirmedStop { reason: StopReason, last_error: CliFailureDiagnostic },
+}
+
+impl LiveProcessState {
+    pub(super) fn after_failed_stop(
+        reason: StopReason,
+        attempts_remaining: u16,
+        error: &ProcessError,
+    ) -> Self {
+        let attempts_remaining = attempts_remaining.saturating_sub(1);
+        if attempts_remaining == 0 {
+            Self::UnconfirmedStop { reason, last_error: super::diagnostics::stop_diagnostic(error) }
+        } else {
+            Self::Stopping { reason, attempts_remaining }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -335,23 +350,28 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         let outcome = match &mut self.state {
             LiveProcessState::Running => self.poll_running(job_id, format, clock),
             LiveProcessState::Stopping { reason, attempts_remaining } => {
-                let outcome = Self::poll_stopping(
-                    &mut self.handle,
+                let output = match Self::poll_stopping(&mut self.handle) {
+                    Ok(output) => output,
+                    Err(error) => {
+                        self.state = LiveProcessState::after_failed_stop(
+                            reason.clone(),
+                            *attempts_remaining,
+                            &error,
+                        );
+                        return None;
+                    }
+                };
+                Some(Self::complete_after_confirmed_stop(
                     job_id,
                     format,
                     reason,
-                    attempts_remaining,
+                    output.as_ref(),
                     clock,
                     self.deadline,
                     self.deadline_epoch_ms,
-                );
-                if outcome.is_none() && *attempts_remaining == 0 {
-                    let parked_reason = reason.clone();
-                    self.state = LiveProcessState::UnconfirmedStop { reason: parked_reason };
-                }
-                outcome
+                ))
             }
-            LiveProcessState::UnconfirmedStop { reason } => Self::poll_unconfirmed_stop(
+            LiveProcessState::UnconfirmedStop { reason, .. } => Self::poll_unconfirmed_stop(
                 &mut self.handle,
                 job_id,
                 format,
@@ -434,60 +454,12 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "private poll helper forwards live process fields explicitly to avoid borrow conflicts with state transitions"
-    )]
-    pub(super) fn poll_stopping<C: ClockPort>(
-        handle: &mut H,
-        job_id: JobId,
-        format: AnswerFormat,
-        reason: &StopReason,
-        attempts_remaining: &mut u16,
-        clock: &C,
-        deadline: MonotonicInstant,
-        deadline_epoch_ms: Option<EpochMillis>,
-    ) -> Option<(CompletedCliJob, MonotonicInstant)> {
-        if let Ok(output) = Self::kill_and_take_output(handle) {
-            return Some(Self::complete_after_confirmed_stop(
-                job_id,
-                format,
-                reason,
-                output.as_ref(),
-                clock,
-                deadline,
-                deadline_epoch_ms,
-            ));
-        }
-
-        match handle.poll_stop_status() {
-            ProcessStopStatus::ConfirmedWithOutput { output, .. } => {
-                return Some(Self::complete_after_confirmed_stop(
-                    job_id,
-                    format,
-                    reason,
-                    Some(&output),
-                    clock,
-                    deadline,
-                    deadline_epoch_ms,
-                ));
-            }
-            ProcessStopStatus::ConfirmedStopped(_) => {
-                return Some(Self::complete_after_confirmed_stop(
-                    job_id,
-                    format,
-                    reason,
-                    None,
-                    clock,
-                    deadline,
-                    deadline_epoch_ms,
-                ));
-            }
-            ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => {}
-        }
-
-        *attempts_remaining = attempts_remaining.saturating_sub(1);
-        None
+    fn poll_stopping(handle: &mut H) -> Result<Option<ProcessOutput>, ProcessError> {
+        Self::kill_and_take_output(handle).or_else(|error| match handle.poll_stop_status() {
+            ProcessStopStatus::ConfirmedWithOutput { output, .. } => Ok(Some(output)),
+            ProcessStopStatus::ConfirmedStopped(_) => Ok(None),
+            ProcessStopStatus::StillRunning | ProcessStopStatus::Inconclusive => Err(error),
+        })
     }
 
     pub(super) fn poll_unconfirmed_stop<C: ClockPort>(
@@ -559,7 +531,7 @@ impl<H> InFlightCliJob<H> {
             Self::UnconfirmedInitStop(stop) => Some(stop.diagnostic.clone()),
             Self::Process(live) => match &live.state {
                 LiveProcessState::Stopping { reason, .. }
-                | LiveProcessState::UnconfirmedStop { reason } => Some(reason.diagnostic()),
+                | LiveProcessState::UnconfirmedStop { reason, .. } => Some(reason.diagnostic()),
                 LiveProcessState::Running => None,
             },
             Self::Synthetic(_) => None,

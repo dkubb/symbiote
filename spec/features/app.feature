@@ -516,3 +516,17 @@ Feature: Symbiote composition root and CLI/session policy binary
       And run-plan reports that it was interrupted, unless its plan had ended before
       And sym status reads the Session and does not report it as corrupt
       And after a kill, sym reconcile settles each Job that is in doubt
+
+  Rule: A Job keeps its place until the worker's processes have stopped
+
+    @APP-50
+    Scenario: A worker's stop is still in doubt after the retries
+      Given a run-plan worker whose processes may still change files
+      When the last attempt to stop them fails and the system cannot confirm the stop
+      Then worker_stop_unconfirmed replaces worker_telemetry for that Job
+      And it gives the task, try, Job, reason, last safe error, task deadline and remaining polls
+      And it says when the worker exited on its own and its answer is held back
+      And without --json a single line tells the user what to check
+      And reminders come at growing intervals, at most ten notices in an hour
+      And the final Job event gives the time spent waiting for confirmation
+      But a stop confirmed during the retries gives no warning

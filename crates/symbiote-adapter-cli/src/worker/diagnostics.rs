@@ -476,6 +476,33 @@ pub(super) fn make_summary_detail(raw: &str) -> Option<CliFailureSummary> {
     CliFailureSummary::try_new(sanitize_single_line(raw, MAX_FAILURE_SUMMARY_BYTES)).ok()
 }
 
+/// A provider can supply arbitrary I/O text. Accept only fixed stop messages or
+/// an exact match for the system's own rendering of an error number.
+fn stop_detail(raw: &str) -> Option<CliFailureSummary> {
+    match raw {
+        "process group kill not permitted"
+        | "process group kill exited unsuccessfully"
+        | "live process group members remained after termination signal"
+        | "child process did not exit within bounded reap window after termination signal"
+        | "the process has ended, but the end of its output has not arrived yet" => {
+            make_summary_detail(raw)
+        }
+        _ => {
+            let (_, code) = raw.strip_suffix(')')?.rsplit_once(" (os error ")?;
+            let message = std::io::Error::from_raw_os_error(code.parse().ok()?).to_string();
+            (message == raw).then(|| make_summary_detail(&message)).flatten()
+        }
+    }
+}
+
+pub(super) fn stop_diagnostic(error: &ProcessError) -> CliFailureDiagnostic {
+    if let ProcessError::IoFailed(raw) = error {
+        let detail = stop_detail(raw).or_else(|| make_summary_detail("process stop I/O failed"));
+        return CliFailureDiagnostic::from_kind(CliFailureKind::PollFailed, detail);
+    }
+    diagnostic_from_process_error(error)
+}
+
 pub(super) fn diagnostic_from_process_error(err: &ProcessError) -> CliFailureDiagnostic {
     let (kind, detail) = match err {
         ProcessError::SpawnFailed { .. } => (CliFailureKind::SpawnFailed, None),

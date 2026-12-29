@@ -2403,7 +2403,7 @@ impl SpawnedProcess for GatedUnconfirmedHandle {
     }
 }
 
-mod concurrent_cli_worker_port {
+pub(super) mod concurrent_cli_worker_port {
     use super::*;
 
     #[derive(Clone)]
@@ -2486,6 +2486,48 @@ mod concurrent_cli_worker_port {
         fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
             self.next.pop_front().unwrap_or(Err(ProcessError::NoScriptedResponse))
         }
+    }
+
+    pub(crate) fn check_stop_error(last: ProcessError, expected: &str) {
+        let mut handle = ScriptedHandle::new(None, Arc::default());
+        handle.kill_results = std::iter::repeat_n(
+            Err(ProcessError::IoFailed("private provider text".to_owned())),
+            usize::from(MAX_STOPPING_KILL_ATTEMPTS),
+        )
+        .collect();
+        handle.kill_results.push_back(Err(last));
+        let mut worker = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy(),
+            ScriptedSpawner { next: [Ok(handle)].into() },
+            ManualClock::new(),
+            Vec::new(),
+        );
+        let job = JobId::const_new::<1>();
+        assert_eq!(worker.unconfirmed_stop(job), None);
+        assert_eq!(worker.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+        worker.send_cancel(job, CancelSignal::FenceRetired);
+        for _ in 0..MAX_STOPPING_KILL_ATTEMPTS {
+            assert_eq!(worker.unconfirmed_stop(job), None);
+            assert_eq!(worker.poll_report(), None);
+        }
+        let stop = worker.unconfirmed_stop(job).expect("retries exhausted");
+        assert_eq!(stop.reason.class(), CliFailureClass::Cancelled);
+        assert_eq!(stop.last_error, expected);
+        assert!(!stop.answer_held);
+        assert_eq!(worker.in_flight_count(), 1);
+    }
+
+    #[test]
+    fn unconfirmed_stop_reports_only_recognized_system_errors() {
+        let denied = std::io::Error::from_raw_os_error(1).to_string();
+        check_stop_error(ProcessError::IoFailed(denied.clone()), &denied);
+        let fixed = "process group kill not permitted";
+        check_stop_error(ProcessError::IoFailed(fixed.to_owned()), fixed);
+        for raw in ["secret\n", "secret)", "secret (os error x)", "secret (os error 1)"] {
+            check_stop_error(ProcessError::IoFailed(raw.to_owned()), "process stop I/O failed");
+        }
+        check_stop_error(ProcessError::RunnerPanicked, "process runner panicked");
     }
 
     fn poll_next_report<W: WorkerPort<String>>(

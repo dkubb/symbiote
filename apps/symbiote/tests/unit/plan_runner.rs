@@ -10663,6 +10663,116 @@ pub(super) mod execute_plan_with_ports {
         ])
     }
 
+    #[cfg(feature = "sim")]
+    pub(crate) fn check_unconfirmed_stop(
+        dir: &Path,
+        poll_ms: u16,
+        failed_polls: usize,
+        exited: bool,
+        format: symbiote::OutputFormat,
+    ) -> io::Result<()> {
+        use std::sync::Arc;
+        use symbiote::{HaltKind, OutputFormat, execute_plan_with_ports_and_warnings};
+        use symbiote_adapter_cli::{LeaderPollStatus, StdProcessRunner};
+        use symbiote_runtime::ClockPort as _;
+        use symbiote_sim::{SimChildScript, SimProcessControlPort};
+
+        let path = dir.join("plan.yaml");
+        std::fs::write(&path, "tasks:\n- id: T-A\n  title: A\n  status: pending\n")?;
+        let mut opts =
+            options(&["run-plan", &path.to_string_lossy(), "--poll-ms", &poll_ms.to_string()])?;
+        opts.format = format;
+        let clock = Arc::new(ManualClock::new());
+        let mut children = SimProcessControlPort::new();
+        let mut worker = SimChildScript::completed(ProcessExit::SUCCESS, DONE, "private output");
+        worker.leader_polls = [Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))].into();
+        if !exited {
+            worker.leader_polls.push_front(Ok(LeaderPollStatus::Running));
+            worker.leader_polls.push_front(Err("private poll error".to_owned()));
+        }
+        let denied = io::Error::from_raw_os_error(1).to_string();
+        worker.group_kill_outcomes = std::iter::repeat_n(Err(denied.clone()), 18).collect();
+        worker.group_probe_outcomes =
+            std::iter::repeat_n(Err("private probe".to_owned()), failed_polls).collect();
+        children.push_child(worker);
+        let runner = StdProcessRunner::with_clock_control_and_timeout(
+            Arc::clone(&clock),
+            children,
+            CliTimeoutSecs::MAX,
+        );
+        let mut warnings = Vec::new();
+        let mut notices = Vec::new();
+        let mut failure = None;
+
+        let result = execute_plan_with_ports_and_warnings(
+            &opts,
+            runner,
+            &clock,
+            &OsTempIdPort::new(),
+            &ClockDrainWait::new(&clock),
+            &AtomicBool::new(false),
+            |line| {
+                assert!(!line.contains("private"));
+                let event: serde_json::Value = serde_json::from_str(line).expect("progress");
+                match event["event"].as_str() {
+                    Some("worker_stop_unconfirmed") => notices.push(event),
+                    Some("job_failed") => failure = Some(event),
+                    Some("worker_telemetry") => assert!(notices.is_empty() || failure.is_some()),
+                    _ => {}
+                }
+            },
+            &mut warnings,
+        );
+
+        assert_eq!(result, Err(AppError::SessionHalted(HaltKind::Idle)));
+        let ended = (u64::try_from(failed_polls).expect("polls") + 1) * u64::from(poll_ms);
+        assert_eq!(clock.now().as_millis(), ended);
+        let failure = failure.expect("terminal job event");
+        assert_eq!(failure["failure_class"], "poll_failed");
+        if failed_polls < 16 {
+            assert_eq!(notices, Vec::<serde_json::Value>::new());
+            assert_eq!(warnings, b"");
+            assert!(failure.get("stop_unconfirmed_ms").is_none());
+            assert!(failure.get("stop_note").is_none());
+            return Ok(());
+        }
+        let first = 16 * u64::from(poll_ms);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["elapsed_ms"], first);
+        assert_eq!(notices[0]["deadline_epoch_ms"], 3_600_000);
+        assert_eq!(notices[0]["last_error"], denied);
+        assert_eq!(notices[0]["answer_held"], exited);
+        assert_eq!(notices[0]["exited_on_own"], exited);
+        assert_eq!(failure["stop_unconfirmed_ms"], ended - first);
+        assert_eq!(
+            failure["stop_note"],
+            format!("Worker stop was unconfirmed for {} ms.", ended - first)
+        );
+        let text = String::from_utf8(warnings).expect("warnings");
+        if format == OutputFormat::Text {
+            assert_eq!(text.lines().count(), 1);
+            assert!(text.contains("Task T-A, job 1, try 1"));
+            assert_eq!(text.contains("exited on its own. Its answer is held back"), exited);
+            assert!(text.contains(&denied));
+            assert!(text.contains("Check the process group"));
+            assert!(!text.contains("private"));
+        } else {
+            assert_eq!(text, "");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn reports_an_unconfirmed_stop_until_the_group_is_gone() -> io::Result<()> {
+        use symbiote::OutputFormat::{Json, Text};
+        let dir = TempPlanDir::new("stop")?;
+        check_unconfirmed_stop(&dir.path, 50, 2, true, Text)?;
+        check_unconfirmed_stop(&dir.path, 50, 16, true, Text)?;
+        check_unconfirmed_stop(&dir.path, 50, 24, false, Text)?;
+        check_unconfirmed_stop(&dir.path, 50, 24, true, Json)
+    }
+
     /// Use the production runner with a virtual clock and scripted children. The first
     /// worker succeeds, the gate times out, and the second worker reaches its limit.
     #[cfg(feature = "sim")]

@@ -1,0 +1,17 @@
+{
+  "format_version": 1,
+  "event": "worker_stop_unconfirmed",
+  "job_id": 1,
+  "task_id": "T-A",
+  "try_number": 1,
+  "reason": "poll_failed",
+  "diagnostic": "failed to poll local CLI subprocess",
+  "last_error": "process stop I/O failed",
+  "exited_on_own": false,
+  "answer_held": false,
+  "elapsed_ms": 220000,
+  "stop_unconfirmed_ms": 0,
+  "deadline_epoch_ms": 1700003600000,
+  "hard_limit": "PT1H",
+  "remaining_blocked_polls": 338
+}

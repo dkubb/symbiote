@@ -279,6 +279,7 @@ mod outcome {
         "completed",
         "halted",
         "worker_telemetry",
+        "worker_stop_unconfirmed",
         "task_soft_limit",
         "steering_applied",
         "process_containment",

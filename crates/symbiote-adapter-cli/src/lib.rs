@@ -122,5 +122,5 @@ pub use crate::worker::{
     CliFailureClass, CliFailureDiagnostic, CliFailureDiagnosticError, CliFailureSummary,
     CliFailureSummaryError, CliWorkerPort, ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES,
     OrderedCliWorkerPort, OrderedConcurrentCliWorkerPort, SingleLineSummary,
-    SingleLineSummaryError, WorkerProgressTelemetry,
+    SingleLineSummaryError, UnconfirmedStop, WorkerProgressTelemetry,
 };

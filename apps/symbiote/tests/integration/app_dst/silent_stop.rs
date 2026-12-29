@@ -4,7 +4,7 @@ use std::fs;
 use std::sync::Arc;
 
 use serde_json::Value;
-use symbiote::execute_plan_with_ports;
+use symbiote::{AppError, execute_plan_with_ports};
 use symbiote_adapter_cli::{
     CommandSpec, ProcessError, ProcessOutput, ProcessSpawner, SpawnedProcess,
 };
@@ -40,17 +40,26 @@ impl SpawnedProcess for Unknown {
     }
 }
 
-/// The events of a run until minute ten, with the minute of each.
-fn events() -> Result<Vec<(u64, String)>, String> {
+/// Bound to `spec/features/app.feature` (`@APP-50`).
+#[test]
+fn a_stop_that_nothing_confirms_is_reported() -> Result<(), String> {
     let scratch = ScratchDir::new("silent-stop")?;
     let plan = scratch.path().join("plan.yaml");
     fs::write(&plan, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")
         .map_err(|error| format!("write plan: {error}"))?;
     let plan = plan.to_str().ok_or("non-utf8 plan")?;
-    let opts = parse_run_plan_opts(&["run-plan", plan, "--poll-ms", "10000"])?;
+    let opts = parse_run_plan_opts(&[
+        "run-plan",
+        plan,
+        "--poll-ms",
+        "10000",
+        "--max-blocked-polls",
+        "361",
+        "--json",
+    ])?;
     let ports = AppDstPorts::new(scratch.path(), START_MS);
-    let mut events = Vec::new();
-    let _ended = execute_plan_with_ports(
+    let mut notices = Vec::new();
+    let ended = execute_plan_with_ports(
         &opts,
         Unknown(Arc::clone(&ports.clock)),
         ports.clock.as_ref(),
@@ -58,32 +67,28 @@ fn events() -> Result<Vec<(u64, String)>, String> {
         &ports.drain_wait,
         &ports.interrupt,
         |line| {
-            let minute = (ports.clock.now_epoch_millis().as_millis() - START_MS) / MINUTE_MS;
-            let event = serde_json::from_str::<Value>(line)
-                .ok()
-                .and_then(|line| line["event"].as_str().map(ToOwned::to_owned));
-            if let Some(event) = event.filter(|_| minute < 10) {
-                events.push((minute, event));
+            let event: Value = serde_json::from_str(line).expect("progress JSON");
+            if !notices.is_empty() {
+                assert_ne!(event["event"], "worker_telemetry");
+            }
+            if event["event"] == "worker_stop_unconfirmed" {
+                assert_eq!(event["elapsed_ms"], ports.clock.now().as_millis());
+                notices.push(event);
             }
         },
     );
-    Ok(events)
-}
-
-/// A user who waits needs to know that the worker is no longer at work, and why the run goes on.
-///
-/// Known flaw: `T-BUG-UNCONFIRMED-STOP-IS-SILENT`. Remove `should_panic` with the fix.
-#[test]
-#[should_panic(expected = "for nine minutes no event says that the worker is being stopped")]
-fn a_stop_that_nothing_confirms_is_reported() {
-    let Ok(events) = events() else {
-        return;
-    };
-    if !events.iter().any(|(minute, event)| *minute == 9 && event == "worker_telemetry") {
-        return;
-    }
-    assert!(
-        events.iter().any(|(minute, event)| *minute >= 1 && event != "worker_telemetry"),
-        "for nine minutes no event says that the worker is being stopped"
+    assert!(matches!(ended, Err(AppError::BlockedPollBudgetExceeded { .. })));
+    assert_eq!(ports.clock.now().as_millis(), 60 * MINUTE_MS);
+    let expected: Value =
+        serde_json::from_str(include_str!("../../fixtures/worker_stop_unconfirmed_v1.json"))
+            .expect("golden event");
+    assert_eq!(notices.first(), Some(&expected));
+    assert_eq!(
+        notices
+            .iter()
+            .filter_map(|notice| notice["stop_unconfirmed_ms"].as_u64())
+            .collect::<Vec<_>>(),
+        [0, 10_000, 30_000, 70_000, 150_000, 310_000, 630_000, 1_270_000, 2_550_000]
     );
+    Ok(())
 }

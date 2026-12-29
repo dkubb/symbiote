@@ -101,6 +101,17 @@ mod execute_plan_with_ports {
 
         #[cfg(feature = "sim")]
         #[test]
+        fn unconfirmed_stop_uses_the_run_clock(poll_ms in 1u16..=250, polls in 16usize..=48) {
+            use super::super::tests::execute_plan_with_ports::check_unconfirmed_stop;
+            use symbiote::OutputFormat::{Json, Text};
+            let dir = PropPlanDir::new()?;
+            check_unconfirmed_stop(&dir.0, poll_ms, 3, true, Text)?;
+            check_unconfirmed_stop(&dir.0, poll_ms, polls, true, Text)?;
+            check_unconfirmed_stop(&dir.0, poll_ms, polls, false, Json)?;
+        }
+
+        #[cfg(feature = "sim")]
+        #[test]
         fn reports_idle_expansions_without_a_task_warning(seconds in 2u16..=59) {
             super::super::tests::execute_plan_with_ports::check_silent_expansion(seconds)?;
         }

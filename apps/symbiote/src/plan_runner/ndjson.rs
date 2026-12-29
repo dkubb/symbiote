@@ -2,13 +2,14 @@
 
 use serde_json::{Value, json};
 use symbiote_adapter_cli::{
-    CliFailureDiagnostic, ContainmentTier, ExitCode, ProcessExit, WorkerProgressTelemetry,
+    CliFailureDiagnostic, ContainmentTier, ExitCode, ProcessExit, UnconfirmedStop,
+    WorkerProgressTelemetry,
 };
 use symbiote_adapter_llm::{CostMicros, TokenUsage};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{Fact, FailureKind, JobId, RevisionId, ScopeInstanceId, SessionId};
 use symbiote_petri::TransitionId;
-use symbiote_plan::{CompiledPlan, TaskBinding, TaskId};
+use symbiote_plan::{BoundTask, CompiledPlan, TaskBinding, TaskId};
 use symbiote_runtime::ReportDropCause;
 use symbiote_runtime::{CoordinatorSteeringState, SteeringGuidance};
 
@@ -137,7 +138,7 @@ pub fn format_fact_progress_ndjson_with_diagnostic(
     compiled: &CompiledPlan,
     failure_diagnostic: Option<&CliFailureDiagnostic>,
 ) -> String {
-    format_plan_fact_progress_ndjson(accepted, compiled, failure_diagnostic, None)
+    format_plan_fact_progress_ndjson(accepted, compiled, failure_diagnostic, None, None)
 }
 
 pub(super) fn format_plan_fact_progress_ndjson(
@@ -145,11 +146,26 @@ pub(super) fn format_plan_fact_progress_ndjson(
     compiled: &CompiledPlan,
     failure_diagnostic: Option<&CliFailureDiagnostic>,
     timeout: Option<TaskTimeout>,
+    stop_unconfirmed_ms: Option<u64>,
 ) -> String {
+    let mut payload = plan_fact_progress_json(accepted, compiled, failure_diagnostic, timeout);
+    if let Some(ms) = stop_unconfirmed_ms {
+        payload["stop_unconfirmed_ms"] = ms.into();
+        payload["stop_note"] = format!("Worker stop was unconfirmed for {ms} ms.").into();
+    }
+    payload.to_string()
+}
+
+fn plan_fact_progress_json(
+    accepted: &Accepted<Fact>,
+    compiled: &CompiledPlan,
+    failure_diagnostic: Option<&CliFailureDiagnostic>,
+    timeout: Option<TaskTimeout>,
+) -> Value {
     let event_id = accepted.id().to_string();
     let depth = accepted.depth().as_u32();
     let format_version = CliOutputFormatVersion::CURRENT.as_u8();
-    let payload: Value = match accepted.payload() {
+    match accepted.payload() {
         Fact::SessionStarted { session, .. } => json!({
             "format_version": format_version, "event": "session_started",
             "event_id": event_id, "depth": depth, "session_id": session.as_u64(),
@@ -242,8 +258,7 @@ pub(super) fn format_plan_fact_progress_ndjson(
         Fact::ContextUpdated { session, previous_head, context_id, .. } => {
             context_updated_progress_json(&event_id, depth, *session, *previous_head, *context_id)
         }
-    };
-    payload.to_string()
+    }
 }
 
 fn job_submitted_progress_json(
@@ -483,9 +498,13 @@ pub(super) fn format_in_doubt_halted_ndjson(jobs: &InDoubtJobList) -> String {
     .to_string()
 }
 
+fn try_number(task: &BoundTask) -> u8 {
+    task.attempt().map_or(1, |attempt| attempt.try_number().as_u8())
+}
+
 pub(super) fn format_task_soft_limit_ndjson(
     job: JobId,
-    task: &symbiote_plan::BoundTask,
+    task: &BoundTask,
     timeout: TaskTimeout,
 ) -> String {
     json!({
@@ -493,11 +512,50 @@ pub(super) fn format_task_soft_limit_ndjson(
         "event": "task_soft_limit",
         "job_id": job.as_u64(),
         "task_id": task.task_id().as_str(),
-        "try_number": task.attempt().map_or(1, |attempt| attempt.try_number().as_u8()),
+        "try_number": try_number(task),
         "soft_limit": timeout.soft_limit().to_string(),
         "hard_limit": timeout.to_string(),
     })
     .to_string()
+}
+
+pub(super) fn format_worker_stop_unconfirmed(
+    snapshot: &WorkerProgressTelemetry,
+    stop: &UnconfirmedStop<'_>,
+    task: Option<&BoundTask>,
+    deadline: Option<symbiote_runtime::EpochMillis>,
+    timeout: TaskTimeout,
+    waited_ms: u64,
+    polls_left: usize,
+) -> (String, String) {
+    let task_id = task.map(BoundTask::task_id).map(TaskId::as_str);
+    let attempt = task.map_or(1, try_number);
+    let job = snapshot.job_id.as_u64();
+    let event = json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+        "event": "worker_stop_unconfirmed",
+        "job_id": job, "task_id": task_id, "try_number": attempt,
+        "reason": stop.reason.class().as_str(), "diagnostic": stop.reason.summary(),
+        "last_error": stop.last_error,
+        "exited_on_own": stop.answer_held, "answer_held": stop.answer_held,
+        "elapsed_ms": snapshot.elapsed_ms, "stop_unconfirmed_ms": waited_ms,
+        "deadline_epoch_ms": deadline.map(symbiote_runtime::EpochMillis::as_millis),
+        "hard_limit": timeout.to_string(), "remaining_blocked_polls": polls_left,
+    });
+    let held = if stop.answer_held {
+        "The worker exited on its own. Its answer is held back. "
+    } else {
+        ""
+    };
+    let line = format!(
+        "Task {}, job {job}, try {attempt}. {}. {held}sym cannot confirm that all worker \
+         processes stopped ({}). Waiting for confirmation with {polls_left} polls left \
+         (task limit {timeout}). Check the process group and signal permissions.",
+        task_id.unwrap_or("unknown"),
+        stop.reason.summary(),
+        stop.last_error,
+    );
+    (event.to_string(), line)
 }
 
 /// Structured per-worker streaming progress, token, and cost telemetry payload.

@@ -5,7 +5,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use symbiote_adapter_cli::ProcessSpawner;
+use symbiote_adapter_cli::{ProcessSpawner, UnconfirmedStop, WorkerProgressTelemetry};
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{
@@ -24,7 +24,8 @@ use symbiote_scheduler::{
 };
 
 use crate::cli::{
-    CatalogMode, MaxBlockedPolls, MaxTicks, PollIntervalMs, RunPlanOptions, TaskTimeout,
+    CatalogMode, MaxBlockedPolls, MaxTicks, OutputFormat, PollIntervalMs, RunPlanOptions,
+    TaskTimeout,
 };
 use crate::provenance::{
     DurableProvenanceIndex, GitCommitOid, WorktreeCommitProvenance, WorktreeCommitSpan,
@@ -41,7 +42,8 @@ use super::ndjson::{
     WorkerTelemetryEvent, format_completed_ndjson, format_fact_progress_ndjson,
     format_halted_ndjson, format_in_doubt_halted_ndjson, format_interrupted_ndjson,
     format_plan_fact_progress_ndjson, format_report_dropped_ndjson, format_report_refused_ndjson,
-    format_steering_applied_ndjson, format_task_soft_limit_ndjson, format_worker_telemetry_ndjson,
+    format_steering_applied_ndjson, format_task_soft_limit_ndjson, format_worker_stop_unconfirmed,
+    format_worker_telemetry_ndjson,
 };
 use super::routing::compiled_binding_for_job;
 use super::types::{
@@ -617,6 +619,7 @@ trait PlanCoordinatorOps: SyntheticInDoubtRecoveryOps {
     fn task_timeout(&self) -> TaskTimeout;
     fn next_gate_wait(&self) -> Duration;
     fn active_job_telemetry(&self) -> Vec<symbiote_adapter_cli::WorkerProgressTelemetry>;
+    fn unconfirmed_stop(&self, job: JobId) -> Option<UnconfirmedStop<'_>>;
     fn failure_diagnostic(
         &self,
         job_id: JobId,
@@ -676,6 +679,10 @@ where
 
     fn active_job_telemetry(&self) -> Vec<symbiote_adapter_cli::WorkerProgressTelemetry> {
         self.worker().cli_inner().active_job_telemetry()
+    }
+
+    fn unconfirmed_stop(&self, job: JobId) -> Option<UnconfirmedStop<'_>> {
+        self.worker().cli_inner().unconfirmed_stop(job)
     }
 
     fn failure_diagnostic(
@@ -753,9 +760,15 @@ fn finish_budget_stop_dyn(
     }
 }
 
+struct StopWait {
+    since_ms: u64,
+    next_notice_ms: u64,
+}
+
 #[derive(Default)]
 pub(super) struct TelemetryEmissionTracker {
     last_emitted: BTreeMap<JobId, (u64, u64)>,
+    stops: BTreeMap<JobId, StopWait>,
     signal_emitter: Option<crate::telemetry::RunPlanTelemetryEmitter>,
 }
 
@@ -768,7 +781,7 @@ impl TelemetryEmissionTracker {
                 crate::telemetry::TelemetryBudget::default(),
             )
         });
-        Self { last_emitted: BTreeMap::new(), signal_emitter }
+        Self { signal_emitter, ..Self::default() }
     }
 
     pub(super) fn release_signal_emitter(&mut self, warning_sink: &mut dyn std::io::Write) {
@@ -823,6 +836,59 @@ impl TelemetryEmissionTracker {
         Some(snapshot.elapsed_ms - previous)
     }
 
+    fn emit_worker_progress(
+        &mut self,
+        active: &[WorkerProgressTelemetry],
+        coord: &dyn PlanCoordinatorOps,
+        params: &PlanLoopParams<'_>,
+        polls_left: usize,
+        progress: &mut dyn FnMut(&str),
+        warning_sink: &mut dyn std::io::Write,
+    ) {
+        for snapshot in active {
+            let job = snapshot.job_id;
+            let Some(stop) = coord.unconfirmed_stop(job) else {
+                self.emit_active(core::slice::from_ref(snapshot), progress);
+                continue;
+            };
+            // Keep the previous poll for soft-limit accounting without emitting a heartbeat.
+            let now = snapshot.elapsed_ms;
+            let _ = self.last_emitted.insert(job, (now, snapshot.bytes_observed));
+            let wait =
+                self.stops.entry(job).or_insert(StopWait { since_ms: now, next_notice_ms: now });
+            if now < wait.next_notice_ms {
+                continue;
+            }
+            // At 0, 10, 30, 70, ... seconds. A late poll skips missed reminders.
+            let waited_ms = now.saturating_sub(wait.since_ms);
+            wait.next_notice_ms = now.saturating_add(waited_ms).saturating_add(10_000);
+            let record = coord.view().job(job);
+            let task = record
+                .and_then(|record| {
+                    compiled_binding_for_job(
+                        params.compiled,
+                        record.scope,
+                        record.transition,
+                        Some(record.capability),
+                    )
+                })
+                .and_then(TaskBinding::task);
+            let (event, line) = format_worker_stop_unconfirmed(
+                snapshot,
+                &stop,
+                task,
+                record.and_then(|record| record.deadline_epoch_ms),
+                coord.task_timeout(),
+                waited_ms,
+                polls_left,
+            );
+            progress(&event);
+            if params.options.format == OutputFormat::Text {
+                drop(writeln!(warning_sink, "{line}"));
+            }
+        }
+    }
+
     pub(super) fn emit_active(
         &mut self,
         snapshots: &[symbiote_adapter_cli::WorkerProgressTelemetry],
@@ -871,7 +937,19 @@ fn emit_progressed_fact_inner(
     telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
 ) {
-    progress(&format_plan_fact_progress_ndjson(accepted, compiled, failure_diagnostic, timeout));
+    let waited_ms = completed_telemetry.and_then(|snapshot| {
+        telemetry
+            .stops
+            .remove(&snapshot.job_id)
+            .map(|wait| snapshot.elapsed_ms.saturating_sub(wait.since_ms))
+    });
+    progress(&format_plan_fact_progress_ndjson(
+        accepted,
+        compiled,
+        failure_diagnostic,
+        timeout,
+        waited_ms,
+    ));
     if let Fact::JobSucceeded { job, .. }
     | Fact::JobFailed { job, .. }
     | Fact::JobCancelled { job, .. } = accepted.payload()
@@ -1189,7 +1267,16 @@ fn step_plan_tick_dyn(
             if early_wake {
                 *consecutive_blocked = consecutive_blocked.saturating_sub(1);
             }
-            telemetry.emit_active(&active, progress);
+            let polls_left =
+                params.max_blocked_polls.as_usize().saturating_sub(*consecutive_blocked + 1);
+            telemetry.emit_worker_progress(
+                &active,
+                coord,
+                params,
+                polls_left,
+                progress,
+                warning_sink,
+            );
         }
         let track_res = if let TickOutcome::Progressed(ref accepted) = outcome {
             WorktreeProvenanceTracker::on_progressed_fact_opt(

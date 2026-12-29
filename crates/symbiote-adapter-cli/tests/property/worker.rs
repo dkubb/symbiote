@@ -52,6 +52,24 @@ mod cli_failure_diagnostic {
 
     proptest! {
         #[test]
+        fn unconfirmed_stop_never_echoes_provider_text(
+            code in 1i32..=128, secret in "[A-Za-z0-9]{1,64}",
+        ) {
+            use super::super::tests::concurrent_cli_worker_port::check_stop_error;
+            use symbiote_adapter_cli::ProcessError;
+
+            let system = std::io::Error::from_raw_os_error(code).to_string();
+            check_stop_error(ProcessError::IoFailed(system.clone()), &system);
+            let fixed = "live process group members remained after termination signal";
+            check_stop_error(ProcessError::IoFailed(fixed.to_owned()), fixed);
+            for suffix in ["", ")", " (os error x)", " (os error 1)"] {
+                let raw = format!("TOKEN={secret}\n{suffix}");
+                check_stop_error(ProcessError::IoFailed(raw), "process stop I/O failed");
+            }
+            check_stop_error(ProcessError::RunnerPanicked, "process runner panicked");
+        }
+
+        #[test]
         fn enforces_exit_invariant_and_preserves_valid_diagnostics(
             idx in 0usize..CliFailureClass::members().len(),
             raw_code in prop::option::of(0u8..=255),

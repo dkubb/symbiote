@@ -191,6 +191,7 @@ Feature: Local CLI provider adapter for agy and codex
       When the ProcessControlPort injects transient and permanent kill errors, permission-denied zombie-only and exiting-member and live-member group kills, clock or control panics, inconclusive and restricted-visibility group probes, reap-window failures, abort retry exhaustion, and stream setup init failures
       Then zombie-only or exiting-member permission-denied and restricted-visibility post-reap absence confirm termination with sealed ConfirmedTermination witnesses while panicking clock or control paths still kill and reap the child
       And live-member permission-denied, inconclusive probes, reap errors, abort exhaustion, unconfirmed init-cleanup, and lost threaded runs retain stop handles fail-closed, keep temporary schema files alive until stop is confirmed, route abandoned handles into the panic-isolated exponential-backoff orphan pool with bounded admission limits, and never release capacity prematurely
+      And after the last stop attempt the concurrent worker exposes the stop reason, a safe summary of the last error and whether the leader exited on its own
 
   Rule: Termination witnesses and outputs report ContainmentTier honestly
 
