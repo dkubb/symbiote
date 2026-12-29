@@ -57,3 +57,50 @@ fn refuses_to_push_a_head_replaced_during_ancestor_checks() -> Result<(), String
     );
     Ok(())
 }
+
+/// Runs a merge that passes each check, and returns the arguments of its `git push`.
+fn arguments_of_push() -> Vec<String> {
+    struct RecordPush(MovingHead, Vec<String>);
+
+    impl CommandRunner for RecordPush {
+        fn run(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+        ) -> Result<CommandOutput, String> {
+            if let ("git", ["push", rest @ ..]) = (program, args) {
+                self.1 = rest.iter().map(|&arg| arg.to_owned()).collect();
+                return Err("recorded".to_owned());
+            }
+            let output = self.0.run(program, args, cwd);
+            self.0.head = HEAD_SHA;
+            output
+        }
+    }
+
+    let pr = valid_pr_json(12, "main", "dkubb/add/feature", HEAD_SHA, "");
+    let view = ["pr", "view", "12", "--json", super::super::PR_VIEW_JSON_FIELDS];
+    let mut steps = merge_ff_prefix(&pr, &view);
+    steps.push(("git", &["rev-list", "--merges", "--parents", RANGE_BASE_HEAD], ok_out("")));
+    steps.push(("git", &["rev-list", RANGE_BASE_HEAD], ok_out(HEAD_SHA)));
+    steps.push(("gh", &["api", BASE_CHECK_RUNS_API], ok_out(PASSING_CHECK_RUNS_JSON)));
+    steps.push(("gh", &["api", BASE_STATUS_API], ok_out(PASSING_STATUS_JSON)));
+    let script = MovingHead { script: MockRunner::new(steps), head: HEAD_SHA, pushed: false };
+    let mut runner = RecordPush(script, Vec::new());
+    drop(run_with_runner(Path::new("."), &s(&["12"]), &mut runner));
+    runner.1
+}
+
+/// The base can still move between the last check and the push. Git accepts the push if the new
+/// base is a commit of the PR, unless the push names the base that was checked.
+///
+/// Known flaw: `T-BUG-MERGE-PR-PUSH-IS-NOT-BOUND`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "the push does not name the base that was checked")]
+fn the_push_names_the_base_that_was_checked() {
+    let push = arguments_of_push();
+    assert!(!push.is_empty(), "setup: no push");
+    let lease = format!("--force-with-lease=refs/heads/main:{BASE_SHA}");
+    assert!(push.contains(&lease), "the push does not name the base that was checked: {push:?}");
+}
