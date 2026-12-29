@@ -77,9 +77,8 @@ fn run_task_of(minutes: u64, poll_ms: &str, event: &str) -> Result<(bool, Vec<St
     Ok((ended.is_ok(), lines))
 }
 
-/// Known flaw: `T-BUG-PLAN-TASK-HAS-FIVE-MINUTES`. Remove `should_panic` with the fix.
+/// Real work, such as a fix with its tests, takes longer than five minutes.
 #[test]
-#[should_panic(expected = "a task of twenty minutes cannot end")]
 fn a_task_may_take_twenty_minutes() {
     let short = run_task_of(4, "10000", "job_failed");
     assert!(matches!(short, Ok((true, _))), "four minutes: {short:?}");

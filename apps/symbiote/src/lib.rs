@@ -303,6 +303,20 @@ fn system_env_var(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
+/// Build the system spawner used by `run-plan` for callers of [`execute_plan_with_ports`].
+/// Its ceiling lets each task use its full timeout. Only execution probes containment.
+#[must_use]
+pub fn plan_process_runner(
+    mode: ExecutionMode,
+    clock: SystemClock,
+) -> StdProcessRunner<SystemClock> {
+    match mode {
+        ExecutionMode::Execute => StdProcessRunner::with_detected_containment(clock),
+        ExecutionMode::DryRun => StdProcessRunner::with_clock(clock),
+    }
+    .with_timeout(CliTimeoutSecs::MAX)
+}
+
 fn execute_cli_command_with_system(
     command: &CliCommand,
     interrupt: &AtomicBool,
@@ -312,10 +326,7 @@ fn execute_cli_command_with_system(
     let temp_id = OsTempIdPort::new();
     let drain_wait = ClockDrainWait::new(clock);
     if let CliCommand::RunPlan(opts) = command {
-        let spawner = match opts.execution_mode {
-            ExecutionMode::Execute => StdProcessRunner::with_detected_containment(clock),
-            ExecutionMode::DryRun => StdProcessRunner::with_clock(clock),
-        };
+        let spawner = plan_process_runner(opts.execution_mode, clock);
         // Reported before the first progress line, so a dry run or a plan that
         // fails to load writes no progress.
         let mut containment = Some(format_process_containment_ndjson(spawner.containment_tier()));

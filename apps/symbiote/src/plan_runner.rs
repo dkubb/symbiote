@@ -1050,6 +1050,7 @@ fn prepare_plan_execution(
     );
     provider_config.working_dir = Some(base_dir);
     provider_config = provider_config
+        .with_timeout_secs(symbiote_adapter_cli::CliTimeoutSecs::MAX)
         .with_liveness_timeout_secs(options.liveness_timeout_secs)
         .with_build_cache(options.build_cache.clone());
     if options.worker_mode == CliExecutionMode::WorkspaceWrite {

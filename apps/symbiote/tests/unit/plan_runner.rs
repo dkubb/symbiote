@@ -10418,6 +10418,192 @@ mod compiled_step_summary {
     }
 }
 
+pub(super) mod execute_plan_with_ports {
+    use std::error::Error;
+    use std::io;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+
+    use symbiote::{
+        AppError, CatalogMode, CliCommand, CliExecutionMode, ExecutionMode, PlanCapacity,
+        PlanExecutionOutput, ResumeMode, RunPlanOptions, execute_plan_with_ports, parse_cli_args,
+    };
+    use symbiote_adapter_cli::{
+        CliTimeoutSecs, CommandSpec, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner,
+        SpawnedProcess,
+    };
+    use symbiote_runtime::{ClockDrainWait, ManualClock, OsTempIdPort};
+    use symbiote_scheduler::Capacity;
+
+    use super::TempPlanDir;
+
+    pub(crate) const PARALLEL: &str = "tests/fixtures/parallel_tasks.yaml";
+    pub(crate) const DONE: &str =
+        r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":["done"]}}"#;
+    pub(crate) const REMEDIATE: &str = r#"{"status":"SUCCESS","structured_output":{
+        "outcome":1,"context_delta":["diagnosed"],
+        "expansion":{"PatternRef":{"id":"remediation","version":1}}
+    }}"#;
+
+    pub(crate) fn options(args: &[&str]) -> io::Result<RunPlanOptions> {
+        match parse_cli_args(args).map_err(io::Error::other)? {
+            CliCommand::RunPlan(opts) => Ok(opts),
+            _ => Err(io::Error::other("expected run-plan")),
+        }
+    }
+
+    pub(crate) fn gated_task(dir: &Path, tries: u8) -> io::Result<RunPlanOptions> {
+        let plan = dir.join("plan.yaml");
+        std::fs::write(&plan, "tasks:\n- id: T-A\n  title: A\n  status: pending\n")?;
+        options(&[
+            "run-plan",
+            &plan.to_string_lossy(),
+            "--worker-mode",
+            "workspace-write",
+            "--gate-cmd",
+            "true",
+            "--max-task-tries",
+            &tries.to_string(),
+            "--state-dir",
+            &dir.join("state").to_string_lossy(),
+        ])
+    }
+
+    /// Record the timeout and budget for each scripted process without launching a provider.
+    struct RecordingSpawner<'a> {
+        replies: std::slice::Iter<'a, &'static str>,
+        budgets: &'a mut Vec<(u16, u64)>,
+    }
+
+    impl ProcessSpawner for RecordingSpawner<'_> {
+        type Handle = Completed;
+
+        fn spawn(&mut self, _: &CommandSpec) -> Result<Completed, ProcessError> {
+            Err(ProcessError::NoScriptedResponse)
+        }
+
+        fn spawn_with_budget(
+            &mut self,
+            _: &CommandSpec,
+            timeout: CliTimeoutSecs,
+            budget_ms: u64,
+        ) -> Result<Completed, ProcessError> {
+            self.budgets.push((timeout.as_u16(), budget_ms));
+            let stdout = self.replies.next().ok_or(ProcessError::NoScriptedResponse)?;
+            Ok(Completed(Some(ProcessOutput::new(ProcessExit::SUCCESS, *stdout, ""))))
+        }
+    }
+
+    struct Completed(Option<ProcessOutput>);
+
+    impl SpawnedProcess for Completed {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(self.0.take())
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn run(
+        opts: &RunPlanOptions,
+        replies: &[&'static str],
+        budgets: &mut Vec<(u16, u64)>,
+    ) -> Result<PlanExecutionOutput, AppError> {
+        let clock = ManualClock::new();
+        execute_plan_with_ports(
+            opts,
+            RecordingSpawner { replies: replies.iter(), budgets },
+            &clock,
+            &OsTempIdPort::new(),
+            &ClockDrainWait::new(&clock),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+    }
+
+    /// Direct callers can combine options that the CLI parser would reject.
+    pub(crate) fn check_preflight(capacity: Capacity, excess: Capacity) -> io::Result<()> {
+        let mut opts = options(&["run-plan", PARALLEL, "--capacity", "64", "--dry-run"])?;
+        let mut budgets = Vec::new();
+        let dry = run(&opts, &[], &mut budgets).map_err(io::Error::other)?;
+        assert!(matches!(dry, PlanExecutionOutput::DryRun(s) if s.capacity.as_u16() == 64));
+
+        opts.capacity = PlanCapacity::Explicit(capacity);
+        let write =
+            RunPlanOptions { worker_mode: CliExecutionMode::WorkspaceWrite, ..opts.clone() };
+        for (invalid, expected) in [
+            (RunPlanOptions { resume: ResumeMode::Resume, ..opts.clone() }, "resume"),
+            (RunPlanOptions { catalog: CatalogMode::Starter, ..write.clone() }, "catalog"),
+            (
+                RunPlanOptions { capacity: PlanCapacity::Explicit(excess), ..opts.clone() },
+                "capacity",
+            ),
+            (write, "working_dir"),
+            (options(&["run-plan", PARALLEL, "--gate-cmd", "./check"])?, "gate_cmd"),
+        ] {
+            let result = run(&invalid, &[], &mut budgets);
+            assert!(
+                matches!(result, Err(AppError::InvalidConfig { field, .. }) if field == expected),
+                "expected {expected}, got {result:?}"
+            );
+        }
+        opts.execution_mode = ExecutionMode::Execute;
+        opts.resume = ResumeMode::Resume;
+        assert_eq!(
+            run(&opts, &[], &mut budgets),
+            Err(AppError::MissingConfig("--state-dir (required with --resume)"))
+        );
+        let missing = options(&["run-plan", "tests/fixtures/missing-plan.yaml"])?;
+        assert!(matches!(
+            run(&missing, &[], &mut budgets),
+            Err(AppError::Io { operation: "open plan file", .. })
+        ));
+        assert_eq!(budgets, []);
+        Ok(())
+    }
+
+    #[test]
+    fn gives_both_tasks_and_their_read_only_expansion_an_hour() -> Result<(), Box<dyn Error>> {
+        let opts = options(&["run-plan", PARALLEL, "--catalog", "starter"])?;
+        let mut budgets = Vec::new();
+        let output = run(&opts, &[REMEDIATE, DONE, DONE], &mut budgets)?;
+        assert!(
+            matches!(output, PlanExecutionOutput::Executed(s) if s.splices_admitted.as_usize() == 1)
+        );
+        assert_eq!(budgets, [(3600, 3_600_000); 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_gate_limits_separate_and_skips_completed_work_on_resume() -> Result<(), Box<dyn Error>>
+    {
+        let dir = TempPlanDir::new("gated-task")?;
+        let mut opts = gated_task(&dir.path, 2)?;
+        let mut budgets = Vec::new();
+        let output = run(&opts, &[DONE, ""], &mut budgets)?;
+        assert!(
+            matches!(output, PlanExecutionOutput::Executed(s) if s.state_dir == opts.state_dir)
+        );
+        assert_eq!(budgets, [(3600, 3_600_000), (300, 300_000)]);
+
+        opts.resume = ResumeMode::Resume;
+        budgets.clear();
+        let resumed = run(&opts, &[], &mut budgets)?;
+        assert!(
+            matches!(resumed, PlanExecutionOutput::Executed(s) if s.resume == ResumeMode::Resume)
+        );
+        assert_eq!(budgets, []);
+        Ok(())
+    }
+
+    #[test]
+    fn checks_mode_conflicts_and_the_capacity_boundary_before_dispatch() -> std::io::Result<()> {
+        check_preflight(Capacity::const_new::<2>(), Capacity::const_new::<65>())
+    }
+}
+
 mod execute_plan_with_ports_tests {
     use core::num::NonZeroU32;
     use core::sync::atomic::AtomicBool;

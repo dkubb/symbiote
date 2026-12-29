@@ -247,6 +247,71 @@ mod execute_command_with {
     }
 }
 
+mod plan_process_runner {
+    use proptest::prelude::*;
+    use symbiote::{ExecutionMode, plan_process_runner};
+    use symbiote_adapter_cli::{CliTimeoutSecs, ProcessSpawner};
+    use symbiote_runtime::SystemClock;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn permits_the_full_task_timeout_in_either_mode(
+            mode in prop_oneof![Just(ExecutionMode::Execute), Just(ExecutionMode::DryRun)],
+        ) {
+            let runner = plan_process_runner(mode, SystemClock::new());
+            prop_assert_eq!(runner.max_timeout(), Some(CliTimeoutSecs::MAX));
+        }
+    }
+}
+
+mod run_cli {
+    use proptest::prelude::*;
+    use serde_json::Value;
+    use symbiote::{AppError, BudgetStopResumability, MaxTicks, run_cli};
+
+    const PLAN: &str = "tests/fixtures/parallel_tasks.yaml";
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn honors_capacity_but_stops_before_the_first_task_at_one_tick(capacity in 1u16..=64) {
+            let cap = capacity.to_string();
+            let args = ["run-plan", PLAN, "--capacity", &cap];
+            let dry = run_cli(args.into_iter().chain(["--dry-run", "--json"]))?;
+            let summary: Value = serde_json::from_str(&dry)?;
+            prop_assert_eq!(summary["capacity"].as_u64(), Some(u64::from(capacity)));
+            prop_assert_eq!(summary["task_count"].as_u64(), Some(2));
+
+            let result = run_cli(args.into_iter().chain(["--max-ticks", "1"]));
+            prop_assert_eq!(result, Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<1>(),
+                resumability: BudgetStopResumability::Transient,
+            }));
+        }
+
+        #[test]
+        fn rejects_a_base_url_too_long_for_the_responses_suffix(len in 2039usize..=2048) {
+            let prefix = "https://example.org/";
+            let url = format!("{prefix}{}", "a".repeat(len - prefix.len()));
+            let result = run_cli([
+                "run", "--provider", "openresponses", "--goal", "probe", "--model", "m",
+                "--base-url", &url,
+            ]);
+            prop_assert!(matches!(result, Err(AppError::InvalidConfig { field: "base_url", .. })),
+                "unexpected result: {result:?}");
+        }
+
+        #[test]
+        fn shows_help_without_loading_the_plan(name in "[a-z]{1,16}") {
+            let help = run_cli(["run-plan", &name, "--help"])?;
+            prop_assert!(help.contains("--max-ticks"));
+        }
+    }
+}
+
 mod execute_plan_with_spawner {
     use proptest::prelude::*;
     use symbiote_adapter_cli::{FakeProcessRunner, ThreadedProcessSpawner};

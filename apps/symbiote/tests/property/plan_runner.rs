@@ -86,6 +86,59 @@ impl Drop for PropPlanDir {
     }
 }
 
+mod execute_plan_with_ports {
+    use proptest::prelude::*;
+    use symbiote::{PlanExecutionOutput, ResumeMode};
+    use symbiote_scheduler::Capacity;
+
+    use super::super::tests::execute_plan_with_ports::{
+        DONE, PARALLEL, REMEDIATE, check_preflight, gated_task, options, run,
+    };
+    use super::PropPlanDir;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4))]
+
+        #[test]
+        fn liveness_does_not_shorten_the_wall_clock_budget(seconds in 1u16..=3600) {
+            let opts = options(&[
+                "run-plan", PARALLEL, "--catalog", "starter",
+                "--liveness-timeout-secs", &seconds.to_string(),
+            ])?;
+            let mut budgets = Vec::new();
+            let output = run(&opts, &[REMEDIATE, DONE, DONE], &mut budgets)?;
+            prop_assert!(matches!(output, PlanExecutionOutput::Executed(s)
+                if s.splices_admitted.as_usize() == 1));
+            prop_assert_eq!(budgets, [(3600, 3_600_000); 3]);
+        }
+
+        #[test]
+        fn task_and_gate_budgets_are_independent_of_retry_count(tries in 1u8..=8) {
+            let dir = PropPlanDir::new()?;
+            let mut opts = gated_task(&dir.0, tries)?;
+            let mut budgets = Vec::new();
+            let output = run(&opts, &[DONE, ""], &mut budgets)?;
+            prop_assert!(matches!(output, PlanExecutionOutput::Executed(s)
+                if s.state_dir == opts.state_dir));
+            prop_assert_eq!(&budgets, &[(3600, 3_600_000), (300, 300_000)]);
+
+            opts.resume = ResumeMode::Resume;
+            budgets.clear();
+            let resumed = run(&opts, &[], &mut budgets)?;
+            prop_assert!(matches!(resumed, PlanExecutionOutput::Executed(s)
+                if s.resume == ResumeMode::Resume));
+            prop_assert_eq!(budgets, []);
+        }
+
+        #[test]
+        fn rejects_incompatible_modes_and_excess_capacity(cap in 2u16..=64, excess in 65u16..=1024) {
+            let parallel = Capacity::try_new(cap.try_into()?)?;
+            let excessive = Capacity::try_new(excess.try_into()?)?;
+            check_preflight(parallel, excessive)?;
+        }
+    }
+}
+
 mod blocked_poll_count {
     use super::*;
 

@@ -860,8 +860,47 @@ mod execute_command_with {
     }
 }
 
+mod plan_process_runner {
+    use symbiote::{ExecutionMode, plan_process_runner};
+    use symbiote_adapter_cli::{CliTimeoutSecs, ProcessSpawner};
+    use symbiote_runtime::SystemClock;
+
+    #[test]
+    fn does_not_end_a_worker_before_the_limit_of_its_task() {
+        for mode in [ExecutionMode::Execute, ExecutionMode::DryRun] {
+            let runner = plan_process_runner(mode, SystemClock::new());
+            assert_eq!(runner.max_timeout(), Some(CliTimeoutSecs::MAX), "{mode:?}");
+        }
+    }
+}
+
 mod run_cli {
     use super::*;
+    use symbiote::{BudgetStopResumability, MaxTicks};
+
+    const PLAN: &str = "tests/fixtures/parallel_tasks.yaml";
+
+    #[test]
+    fn reports_parallel_tasks_without_starting_workers() -> Result<(), Box<dyn std::error::Error>> {
+        let output = run_cli(["run-plan", PLAN, "--dry-run", "--json"])?;
+        let summary: Value = serde_json::from_str(&output)?;
+        assert_eq!(summary["mode"], "dry-run");
+        assert_eq!(summary["task_count"], 2);
+        assert_eq!(summary["has_plan_fork"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn stops_at_the_tick_limit_before_dispatching_workers() {
+        // The first tick creates the synthetic fork, before either task can run.
+        assert_eq!(
+            run_cli(["run-plan", PLAN, "--max-ticks", "1"]),
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<1>(),
+                resumability: BudgetStopResumability::Transient,
+            })
+        );
+    }
 
     #[test]
     fn runs_demo_dst_schema_and_rejects_invalid_args() {
@@ -892,12 +931,20 @@ mod run_cli {
             Err(AppError::Parse(CliParseError::MissingSubcommand))
         );
 
-        // Exercises system_env_var lookup path in run_cli_os_with_progress without network I/O.
-        let env_lookup = run_cli(["run", "--provider", "openresponses", "--goal", "probe"]);
-        assert!(matches!(
-            env_lookup,
-            Err(AppError::MissingConfig(_) | AppError::InvalidConfig { .. } | AppError::Runtime(_))
-        ));
+        // Appending /responses exceeds the endpoint bound even with a configured environment.
+        let url = format!("https://example.org/{}", "a".repeat(2_024));
+        let result = run_cli([
+            "run",
+            "--provider",
+            "openresponses",
+            "--goal",
+            "probe",
+            "--model",
+            "m",
+            "--base-url",
+            &url,
+        ]);
+        assert!(matches!(result, Err(AppError::InvalidConfig { field: "base_url", .. })));
     }
 }
 

@@ -1,0 +1,7 @@
+tasks:
+- id: T-A
+  title: Alpha
+  status: pending
+- id: T-B
+  title: Beta
+  status: pending
