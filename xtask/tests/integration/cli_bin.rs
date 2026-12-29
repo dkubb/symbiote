@@ -64,7 +64,9 @@ fn provisional_gate(package: &str) -> std::io::Result<()> {
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = std::env::temp_dir().join(format!("gate-cli-{}-{package}", std::process::id()));
+    let temp = std::env::temp_dir().join(format!("gate-cli-{}-{package}", std::process::id()));
+    fs::create_dir(&temp)?;
+    let dir = temp.join("repo");
     fs::create_dir(&dir)?;
     fs::write(dir.join("rust-toolchain.toml"), include_str!("../../../rust-toolchain.toml"))?;
     fs::create_dir_all(dir.join("xtask/src"))?;
@@ -115,9 +117,13 @@ echo "$REPORT"
     fs::write(dir.join("src/lib.rs"), "pub fn new() {}\n")?;
     git(&["commit", "-qam", "Fixture change"])?;
 
-    let mut gate = Command::new(env!("CARGO_BIN_EXE_xtask"));
+    let xtask = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+        command.current_dir(&dir).env("TMPDIR", &temp);
+        command
+    };
+    let mut gate = xtask();
     gate.args(["gate", "--level", "provisional", "--base", "HEAD^"])
-        .current_dir(&dir)
         .env_remove("RUSTUP_TOOLCHAIN")
         .env("CARGO_TARGET_DIR", dir.join("unwanted"))
         .env("RTI_BIN", &rti)
@@ -135,10 +141,7 @@ echo "$REPORT"
     gate.env("REPORT", r#"{"status":"incomplete","error":"watch failed"}"#);
     assert_gate_failure(&gate.output()?, "rti --fast: incomplete watch failed")?;
     for (argument, reason) in [("--level=unknown", "arguments"), ("--base=missing", "diff")] {
-        let failed = Command::new(env!("CARGO_BIN_EXE_xtask"))
-            .args(["gate", argument])
-            .current_dir(&dir)
-            .output()?;
+        let failed = xtask().args(["gate", argument]).output()?;
         assert_gate_failure(&failed, reason)?;
     }
     gate.env("RTI_BIN", dir.join("missing-rti"));
@@ -148,12 +151,9 @@ echo "$REPORT"
     git(&["branch", "fixture-base"])?;
     fs::remove_file(dir.join("xtask/Cargo.toml"))?;
     fs::write(dir.join("src/lib.rs"), "unsafe fn forbidden() {}\n")?;
-    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .args(["gate", "--base", "fixture-base"])
-        .current_dir(&dir)
-        .output()?;
+    let out = xtask().args(["gate", "--base", "fixture-base"]).output()?;
     assert_gate_failure(&out, "src/lib.rs:1 adds unsafe")?;
-    fs::remove_dir_all(dir)?;
+    fs::remove_dir_all(temp)?;
     Ok(())
 }
 

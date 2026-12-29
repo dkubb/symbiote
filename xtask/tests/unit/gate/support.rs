@@ -39,8 +39,17 @@ pub(super) fn repository() -> Result<TestTempDir, String> {
     Ok(dir)
 }
 
+// A previous run with the same PID can leave a log at any serial number.
+pub(super) fn log_dir() -> std::path::PathBuf {
+    thread_local! {
+        static LOGS: TestTempDir = TestTempDir::new("gate-logs").unwrap();
+    }
+    LOGS.with(|dir| dir.path.clone())
+}
+
 pub(super) fn read_log(message: &str) -> String {
-    let (_, path) = message.rsplit_once("full output: ").unwrap();
+    let (_, path) = message.rsplit_once("full output: ").expect(message);
+    assert_eq!(std::path::Path::new(path).parent(), Some(log_dir().as_path()));
     let body = std::fs::read_to_string(path).unwrap();
     std::fs::remove_file(path).unwrap();
     body

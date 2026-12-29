@@ -5,6 +5,8 @@ mod judge;
 
 use std::collections::BTreeSet;
 use std::env;
+#[cfg(not(test))]
+use std::env::temp_dir as log_dir;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
@@ -16,6 +18,8 @@ use crate::domain::{GateKind, GitBaseRef};
 use crate::runner::{self, NullStdinCommand};
 use crate::verify_checks;
 use diff::Changes;
+#[cfg(test)]
+use test_support::log_dir;
 
 #[verin::closed_set]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -424,7 +428,7 @@ fn execute(
 fn failure(check: &str, full: &str) -> String {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let id = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let path = env::temp_dir().join(format!("symbiote-gate-{}-{id}.log", std::process::id()));
+    let path = log_dir().join(format!("symbiote-gate-{}-{id}.log", std::process::id()));
     failure_at(check, full, &path)
 }
 
