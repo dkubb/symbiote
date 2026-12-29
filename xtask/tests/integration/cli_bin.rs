@@ -285,3 +285,33 @@ fn ci_workflow_jobs_need_merge_conflict_gate() -> Result<(), String> {
     assert!(other_jobs > 0, "expected ci.yml to define jobs after `{GATE_JOB}`");
     Ok(())
 }
+
+/// Counts the checkouts in the CI workflow, and those that name the head commit of the PR.
+fn checkouts_in_ci() -> std::io::Result<(usize, usize)> {
+    let ci = concat!(env!("CARGO_MANIFEST_DIR"), "/../.github/workflows/ci.yml");
+    let text = std::fs::read_to_string(ci)?;
+    let steps: Vec<&str> =
+        text.split("- name:").filter(|step| step.contains("uses: actions/checkout@")).collect();
+    let named = steps.iter().filter(|step| {
+        let mut lines = step.lines().map(str::trim);
+        lines.any(|line| {
+            line.starts_with("ref:") && line.contains("github.event.pull_request.head.sha")
+        })
+    });
+    Ok((steps.len(), named.count()))
+}
+
+/// Without a `ref`, a run for a PR gets a merge commit that GitHub makes from the PR and its base.
+/// Then a green run does not show that the head of the PR works by itself.
+///
+/// Known flaw: `T-BUG-CI-TESTS-MERGE-OF-GITHUB`. Remove `should_panic` with the fix.
+#[test]
+#[should_panic(expected = "CI does not name the commit that it tests")]
+fn ci_tests_the_head_commit_of_a_pull_request() {
+    let checkouts = checkouts_in_ci();
+    assert!(matches!(checkouts, Ok((1.., _))), "setup: {checkouts:?}");
+    assert!(
+        checkouts.is_ok_and(|(all, named)| all == named),
+        "CI does not name the commit that it tests"
+    );
+}
