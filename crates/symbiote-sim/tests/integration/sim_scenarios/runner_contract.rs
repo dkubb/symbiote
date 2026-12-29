@@ -558,7 +558,10 @@ fn check_shared(rng: &mut SimRng, report: &mut RunnerContractReport) -> Result<(
 
 fn group_alive(pid_file: &std::path::Path) -> Result<bool, SimError> {
     let text = std::fs::read_to_string(pid_file).map_err(|_| fail("runner_group_no_pid"))?;
-    let pid = text.trim().parse::<u32>().map_err(|_| fail("runner_group_no_pid"))?;
+    pid_group_alive(text.trim().parse::<u32>().map_err(|_| fail("runner_group_no_pid"))?)
+}
+
+fn pid_group_alive(pid: u32) -> Result<bool, SimError> {
     probe_process_group_alive("/bin/sh", pid)
         .map(|status| status == ProcessGroupProbeStatus::Alive)
         .map_err(|_| fail("runner_group_probe"))
@@ -748,35 +751,6 @@ fn runner_contract_seeded_sweep() {
     assert_eq!(total.cancelled_mid_flight, 3);
 }
 
-/// Makes a process that has ended, in a group of its own, and that nobody collects.
-///
-/// `set -m` gives the child its own group. The shell then becomes a `sleep`, which never waits for
-/// a child.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn probe_group_of_ended_process() -> Result<bool, SimError> {
-    let dir = Scratch::new().ok_or_else(|| fail("runner_scratch"))?;
-    let bash = ProgramName::try_new("/bin/bash").map_err(|_| fail("runner_sh"))?;
-    let marker = dir.0.join("marker");
-    let marker_s = marker.to_string_lossy().into_owned();
-    let mut runner = StdProcessRunner::new();
-    let parent =
-        format!("set -m; sh -c \"echo \\$\\$ > '{marker_s}'; exec sleep 1\" & exec sleep 300");
-    let mut parent = runner.spawn(&spec_for(&bash, &parent)?).map_err(|_| fail("runner_spawn"))?;
-    wait_for_file(&marker)?;
-
-    let state = spec_for(&bash, &format!("ps -o stat= -p \"$(cat '{marker_s}')\""))?;
-    until("runner_child_did_not_end", || {
-        runner.run(&state).ok().filter(|out| out.stdout.trim_start().starts_with('Z'))
-    })?;
-    let alive = group_alive(&marker);
-
-    let patience = Patience::new("runner_kill_group_timeout");
-    while parent.kill().is_err() {
-        patience.nap()?;
-    }
-    alive
-}
-
 /// A process that has ended does no work, so its group is not alive, also before the system has
 /// collected it. `sym` sees it so. The probe of the simulator asks `kill -0`, which on Linux still
 /// finds such a process, so tracks can say by chance that a cancel left a group alive.
@@ -786,9 +760,15 @@ fn probe_group_of_ended_process() -> Result<bool, SimError> {
 #[test]
 #[cfg_attr(target_os = "linux", should_panic(expected = "the group of an ended process is alive"))]
 fn the_group_of_an_ended_process_is_not_alive() {
-    let alive = probe_group_of_ended_process();
+    let alive = stop::with_group_of_one("0", true, pid_group_alive);
     assert!(alive.is_ok(), "the probe failed: {alive:?}");
     assert_eq!(alive, Ok(false), "the group of an ended process is alive");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn the_group_of_a_running_process_is_alive() {
+    assert_eq!(stop::with_group_of_one("300", false, pid_group_alive), Ok(true));
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

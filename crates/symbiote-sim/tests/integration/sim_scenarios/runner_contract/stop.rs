@@ -147,6 +147,28 @@ impl Drop for Member {
     }
 }
 
+/// Runs `probe` on a group whose only member is a `sleep` of `seconds`, which this test starts
+/// itself and collects only after `probe`. With `ended`, waits until the member has ended.
+pub(super) fn with_group_of_one<T>(
+    seconds: &str,
+    ended: bool,
+    probe: impl FnOnce(u32) -> Result<T, SimError>,
+) -> Result<T, SimError> {
+    let mut member = Member(
+        Command::new("/bin/sleep")
+            .arg(seconds)
+            .process_group(0)
+            .spawn()
+            .map_err(|_| fail("group_of_one_spawn"))?,
+    );
+    let pid = member.0.id();
+    let group_id = i32::try_from(pid).map_err(|_| fail("group_of_one_pid"))?;
+    until("group_of_one_state_timeout", || in_group(pid, group_id, ended).then_some(()))?;
+    let result = probe(pid);
+    member.cleanup()?;
+    result
+}
+
 struct Prepared(Option<SharedLeader>);
 
 impl ProcessControlPort for Prepared {
