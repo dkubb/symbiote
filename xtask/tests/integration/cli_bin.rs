@@ -225,3 +225,63 @@ fn checks_do_not_pass_for_another_checkout() {
         "xtask passed a checkout that it did not look at"
     );
 }
+
+/// Every build and verification job in `.github/workflows/ci.yml` must wait for the
+/// `merge-conflict` gate so conflicting pull requests fail immediately.
+#[test]
+fn ci_workflow_jobs_need_merge_conflict_gate() -> Result<(), String> {
+    use std::path::Path;
+
+    use yaml_rust2::{Yaml, YamlLoader};
+
+    const GATE_JOB: &str = "merge-conflict";
+
+    let ci_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| "xtask manifest has no parent repository directory".to_owned())?
+        .join(".github/workflows/ci.yml");
+    let content = std::fs::read_to_string(&ci_path)
+        .map_err(|err| format!("failed to read `{}`: {err}", ci_path.display()))?;
+    let docs = YamlLoader::load_from_str(&content)
+        .map_err(|err| format!("failed to parse `{}`: {err}", ci_path.display()))?;
+    let [Yaml::Hash(root)] = docs.as_slice() else {
+        return Err(format!("expected a single YAML mapping in `{}`", ci_path.display()));
+    };
+    let Some(Yaml::Hash(jobs)) = root.get(&Yaml::String("jobs".to_owned())) else {
+        return Err(format!("missing `jobs` mapping in `{}`", ci_path.display()));
+    };
+
+    let first_job = jobs
+        .iter()
+        .next()
+        .and_then(|(key, _)| key.as_str())
+        .ok_or_else(|| format!("empty `jobs` mapping in `{}`", ci_path.display()))?;
+    assert_eq!(first_job, GATE_JOB, "expected `{GATE_JOB}` to be the first job in ci.yml");
+
+    let needs_key = Yaml::String("needs".to_owned());
+    let mut other_jobs: usize = 0;
+    for (job_key, job_val) in jobs {
+        let Some(job_id) = job_key.as_str() else {
+            return Err("ci.yml contains a non-string job key".to_owned());
+        };
+        let Yaml::Hash(job_map) = job_val else {
+            return Err(format!("ci.yml job `{job_id}` must be a YAML mapping"));
+        };
+        if job_id == GATE_JOB {
+            assert!(
+                job_map.get(&needs_key).is_none(),
+                "ci.yml gate job `{GATE_JOB}` must not depend on other jobs"
+            );
+            continue;
+        }
+        other_jobs += 1;
+        let needs_gate = match job_map.get(&needs_key) {
+            Some(Yaml::String(dep)) => dep == GATE_JOB,
+            Some(Yaml::Array(deps)) => deps.iter().any(|dep| dep.as_str() == Some(GATE_JOB)),
+            _ => false,
+        };
+        assert!(needs_gate, "ci.yml job `{job_id}` must list `{GATE_JOB}` in `needs`");
+    }
+    assert!(other_jobs > 0, "expected ci.yml to define jobs after `{GATE_JOB}`");
+    Ok(())
+}

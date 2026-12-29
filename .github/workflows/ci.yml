@@ -19,8 +19,81 @@ defaults:
     shell: bash --noprofile --norc -o errexit -o errtrace -o nounset -o pipefail {0}
 
 jobs:
+  merge-conflict:
+    name: Merge Conflict Gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Checkout pull request head
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: Check merge conflict against base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ -z "${BASE_REF:-}" ]]; then
+              printf 'Error: BASE_REF is empty; cannot determine base branch.\n' >&2
+              exit 2
+          fi
+          if [[ -z "${HEAD_SHA:-}" ]]; then
+              printf 'Error: HEAD_SHA is empty; cannot determine pull request head commit.\n' >&2
+              exit 2
+          fi
+
+          fetch_status=0
+          git fetch --no-tags -- origin "refs/heads/${BASE_REF}" || fetch_status=$?
+          if (( fetch_status != 0 )); then
+              printf 'Error: failed to fetch base branch "%s" from origin (git fetch exited with %d).\n' \
+                  "${BASE_REF}" "${fetch_status}" >&2
+              exit "${fetch_status}"
+          fi
+
+          merge_status=0
+          merge_output="$(git merge-tree --write-tree --name-only -- FETCH_HEAD "${HEAD_SHA}")" || merge_status=$?
+
+          if (( merge_status == 0 )); then
+              printf 'No merge conflicts between %s and base branch "%s".\n' "${HEAD_SHA}" "${BASE_REF}"
+              exit 0
+          fi
+
+          if (( merge_status == 1 )); then
+              printf 'This pull request has a merge conflict with base branch "%s".\n' "${BASE_REF}" >&2
+              printf 'Conflicting files:\n' >&2
+              line_index=0
+              found_files=0
+              while IFS= read -r line; do
+                  line_index=$((line_index + 1))
+                  if (( line_index == 1 )); then
+                      continue
+                  fi
+                  if [[ -z "${line}" ]]; then
+                      break
+                  fi
+                  printf '  - %s\n' "${line}" >&2
+                  found_files=1
+              done <<< "${merge_output}"
+              if (( found_files == 0 )); then
+                  printf '%s\n' "${merge_output}" >&2
+              fi
+              printf 'Rebuild the branch on the newest base ("%s") and push again.\n' "${BASE_REF}" >&2
+              exit 1
+          fi
+
+          printf 'Error: git merge-tree failed while checking %s against base branch "%s" (exit status %d).\n' \
+              "${HEAD_SHA}" "${BASE_REF}" "${merge_status}" >&2
+          if [[ -n "${merge_output}" ]]; then
+              printf '%s\n' "${merge_output}" >&2
+          fi
+          exit "${merge_status}"
+
   ci:
     name: CI Gate (fmt, check, clippy, test, docs, doc-build, verify, commit-msg, verus)
+    needs: merge-conflict
+    if: always() && !cancelled() && (needs.merge-conflict.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.merge-conflict.result == 'skipped'))
     runs-on: ubuntu-24.04
     env:
       VERUS_Z3_PATH: ${{ github.workspace }}/.tools/verus-x86-linux/z3
@@ -87,6 +160,8 @@ jobs:
 
   deny:
     name: Supply-Chain Gate (cargo-deny)
+    needs: merge-conflict
+    if: always() && !cancelled() && (needs.merge-conflict.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.merge-conflict.result == 'skipped'))
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -108,6 +183,8 @@ jobs:
 
   coverage:
     name: Coverage Gate (4-axis nightly llvm-cov)
+    needs: merge-conflict
+    if: always() && !cancelled() && (needs.merge-conflict.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.merge-conflict.result == 'skipped'))
     runs-on: ubuntu-24.04
     env:
       NEXTEST_PROFILE: ci
