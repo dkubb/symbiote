@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -38,6 +39,27 @@ impl ChildProcess for PropFailingChild {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(6))]
+
+    #[test]
+    fn preserves_explicit_git_repository_locations(git_dir in "[a-zA-Z0-9 _/-]{1,32}") {
+        let command = NullStdinCommand::new("git", GateKind::LocalHelper)
+            .env("GIT_DIR", &git_dir)
+            .env("GIT_PAGER", "cat")
+            .env_remove("GIT_PAGER")
+            .build_command();
+        prop_assert_eq!(
+            command.get_envs().find(|(key, _)| *key == "GIT_DIR"),
+            Some((OsStr::new("GIT_DIR"), Some(OsStr::new(&git_dir))))
+        );
+        prop_assert_eq!(
+            command.get_envs().find(|(key, _)| *key == "GIT_PAGER"),
+            Some((OsStr::new("GIT_PAGER"), None))
+        );
+        prop_assert_eq!(
+            command.get_envs().find(|(key, _)| *key == "GIT_INDEX_FILE"),
+            Some((OsStr::new("GIT_INDEX_FILE"), None))
+        );
+    }
 
     #[test]
     fn preserves_the_fast_flag_and_selection_without_heavy_phases(jobs in 1..128u8) {
