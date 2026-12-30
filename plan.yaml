@@ -458,8 +458,12 @@ tasks:
     Repro: create a throwaway repository, export its GIT_DIR and GIT_WORK_TREE, and run the test gate::tests::reports_invalid_inputs_without_claiming_a_pass. It fails, and git config user.name of the throwaway repository is "Gate fixture" afterwards.
 
     Fix: NullStdinCommand in xtask/src/runner.rs, the one place that starts programs for xtask, removes the variables with which Git finds another repository, index or object store. A variable that a caller sets itself still counts. Not affected: sym starts its programs with an empty environment.
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  evidence: With GIT_DIR and GIT_WORK_TREE of a throwaway repository exported, xtask commit-msg failed on that repository and a gate test set its user.name to "Gate fixture" before the change. After it, commit-msg passes on its own checkout, the test passes, and the settings and commits of the other repository are unchanged. Tests check the full list of removed variables and that an explicit GIT_DIR counts. All 652 xtask tests pass; the fixed and the property suite each cover all regions, functions, lines and branches of xtask. Clippy and fmt pass. Written by gpt-6.2-sol through sym in one try.
+  git_branch: dkubb/fix/xtask-git-environment
+  git_base_revision: e29dcd4e71bc5a5e68a9c6a9b23ed2383c7034ba
+  git_head_revision: cbda73244baa4c39da0290a884c909d44b1a8717
 - id: T-BUG-ZERO-BYTE-IN-TASK-TEXT-STOPS-AGY
   title: Let a task text with a zero byte reach agy
   description: 'Maturity: publishable. @PLAN-04 accepts escaped \0 in a task description and dry-run passes, but agy passes the prompt via argv (--print=...) which cannot carry a NUL byte, failing at runtime with spawn_failed while codex (stdin) succeeds. Repro: passes_an_escaped_nul_in_a_description_to_agy in apps/symbiote/tests/integration/task_outcome.rs (remove should_panic with the fix; keep checking successful dispatch). Minimal scope: preserve @PLAN-04 YAML parsing and persisted task text in plan_bindings.json, refuse NUL bytes in CliArg construction, and handle NUL cleanly at the agy prompt transport boundary (for example escaping or stdin transport if supported, checking prompt size afterward) without restricting other providers or adding speculative prompt-format machinery. Pass cargo xtask ci, cargo xtask coverage, and cargo xtask commit-msg.'
