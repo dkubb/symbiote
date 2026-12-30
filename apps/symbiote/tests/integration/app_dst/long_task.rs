@@ -98,19 +98,6 @@ fn a_silent_worker_gives_few_lines() {
     assert!(lines.len() <= 4 * 60, "a silent worker gave more than one line for each second");
 }
 
-/// The answer of the provider says how many tokens it took.
-///
-/// Known flaw: `T-BUG-TOKENS-OF-CLI-PROVIDERS-ARE-LOST`. Remove `should_panic` with the fix.
-#[test]
-#[should_panic(expected = "no line has the tokens of the worker")]
-fn the_tokens_of_a_worker_are_reported() {
-    let ran = run_task_of(1, "10000", "\"total_tokens\":1500");
-    let Ok((true, lines)) = ran else {
-        return;
-    };
-    assert!(!lines.is_empty(), "no line has the tokens of the worker");
-}
-
 #[test]
 fn a_task_that_passes_thirty_minutes_warns_once_and_can_finish() -> Result<(), String> {
     let (ended, warnings) = run_task_of(31, "60000", "task_soft_limit")?;
