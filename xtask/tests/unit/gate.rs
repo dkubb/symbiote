@@ -6,6 +6,7 @@ use super::{
     rti_fallback, run,
 };
 use crate::domain::GateKind;
+use crate::verus_runner::checkout_verus_dir;
 
 #[test]
 fn defaults_to_publishable_and_rejects_ambiguous_options() {
@@ -253,15 +254,15 @@ fn prefers_the_worktree_verus_but_finds_the_main_checkout_and_removes_the_caller
     let dir = repository()?;
     diff::git(&dir.path, &["worktree", "add", "--detach", "linked", "HEAD"])?;
     let linked = dir.path.join("linked");
-    assert_eq!(diff::verus_dir(&linked)?, None);
+    assert_eq!(checkout_verus_dir(&linked), None);
     let main = ".tools/verus-x86-linux";
     dir.write(&format!("{main}/cargo-verus"), "")?;
-    assert_eq!(diff::verus_dir(&linked)?, Some(dir.path.join(main).canonicalize().unwrap()));
+    assert_eq!(checkout_verus_dir(&linked), Some(dir.path.join(main).canonicalize().unwrap()));
     dir.write("linked/.tools/verus-arm64-macos/cargo-verus", "")?;
     let out = invoke(&linked, GateKind::Verus, "env", &[], &[], std::env::current_exe)?;
     let vars = String::from_utf8_lossy(&out.stdout);
-    assert!(vars.contains(&format!("PATH={}/.tools/verus-arm64-macos:", linked.display())));
-    assert!(vars.contains("VERUS_Z3_PATH="));
+    let own = linked.join(".tools/verus-arm64-macos");
+    assert_eq!(checkout_verus_dir(&linked), Some(own));
     assert!(!vars.lines().any(|line| line.starts_with("CARGO_TARGET_DIR=")));
     Ok(())
 }
@@ -288,6 +289,11 @@ fn accepts_an_ancestor_with_a_later_date_than_its_descendants() -> Result<(), St
 #[test]
 fn rejects_a_divergent_base_at_every_level() -> Result<(), String> {
     super::test_support::check_non_ancestor("other")
+}
+
+#[test]
+fn leaves_the_choice_of_verus_to_xtask() -> Result<(), String> {
+    super::test_support::check_verus_settings("/opt/chosen")
 }
 
 #[test]

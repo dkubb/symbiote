@@ -227,8 +227,10 @@ fn invoke(
             command = command.env(key, value);
         }
     }
-    if matches!(kind, GateKind::Mutation | GateKind::Verus)
-        && let Some(dir) = diff::verus_dir(root)?
+    // Commands of xtask look for Verus themselves, as when started by hand.
+    if program != "xtask"
+        && matches!(kind, GateKind::Mutation | GateKind::Verus)
+        && let Some(dir) = crate::verus_runner::checkout_verus_dir(root)
     {
         let path = env::var_os("PATH").unwrap_or_default();
         let path = env::join_paths(std::iter::once(dir.clone()).chain(env::split_paths(&path)))

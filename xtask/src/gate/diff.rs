@@ -3,14 +3,14 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 use super::{Options, checked};
 use crate::domain::{FullGitSha, GateKind};
 use crate::runner::NullStdinCommand;
-use crate::{verify_checks, verus_runner};
+use crate::verify_checks;
 
 pub(super) struct Changes {
     pub base: FullGitSha,
@@ -26,14 +26,6 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         .run_output("cannot run git")?;
     checked(&output).map_err(|err| format!("git {}: {err}", args.join(" ")))?;
     String::from_utf8(output.stdout).map_err(|err| err.to_string())
-}
-
-pub(super) fn verus_dir(root: &Path) -> Result<Option<PathBuf>, String> {
-    if let Some(dir) = verus_runner::local_verus_dir(root) {
-        return Ok(Some(dir));
-    }
-    let common = git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-    Ok(Path::new(common.trim_end()).parent().and_then(verus_runner::local_verus_dir))
 }
 
 pub(super) fn inspect(root: &Path, options: &Options) -> Result<Changes, String> {

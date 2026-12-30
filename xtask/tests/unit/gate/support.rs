@@ -169,12 +169,40 @@ pub(super) fn check_inputs(name: &str) -> Result<(), String> {
     let err =
         invoke(&broken, GateKind::Mutation, "rti", &[], &[], std::env::current_exe).unwrap_err();
     assert!(err.contains("cannot add Verus to PATH"));
-    assert!(diff::verus_dir(root)?.is_none());
+    assert!(crate::verus_runner::checkout_verus_dir(root).is_none());
     assert!(
         invoke(root, GateKind::Verus, "env", &[], &[], std::env::current_exe)?.status.success()
     );
     // A missing executable must fail before the first test.
     assert!(invoke(root, GateKind::Test, "./missing", &[], &[], std::env::current_exe).is_err());
+    Ok(())
+}
+
+/// The caller's choice of Verus reaches a command of xtask unchanged. Other
+/// programs do not look for Verus and get the one of the checkout.
+pub(super) fn check_verus_settings(chosen: &str) -> Result<(), String> {
+    use super::invoke;
+    use crate::domain::GateKind;
+
+    let dir = TestTempDir::new("gate-verus")?;
+    dir.write(".tools/verus-x86-linux/cargo-verus", "")?;
+    let tools = dir.path.join(".tools/verus-x86-linux");
+    let envs = [("VERUS_BIN_DIR".into(), chosen.into())];
+    for kind in [GateKind::Verus, GateKind::Mutation] {
+        let xtask = invoke(&dir.path, kind, "xtask", &[], &envs, || Ok("env".into()))?;
+        let vars = String::from_utf8_lossy(&xtask.stdout).into_owned();
+        assert!(vars.lines().any(|line| line == format!("VERUS_BIN_DIR={chosen}")));
+        assert!(!vars.contains(&*tools.to_string_lossy()));
+
+        let other = invoke(&dir.path, kind, "env", &[], &envs, std::env::current_exe)?;
+        let vars = String::from_utf8_lossy(&other.stdout).into_owned();
+        assert!(vars.contains(&format!("PATH={}:", tools.display())));
+        for (name, path) in [("VERUS_BIN_DIR", tools.clone()), ("VERUS_Z3_PATH", tools.join("z3"))]
+        {
+            let expected = format!("{name}={}", path.display());
+            assert!(vars.lines().any(|line| line == expected));
+        }
+    }
     Ok(())
 }
 
@@ -210,7 +238,8 @@ pub(super) fn check_discovery_failures(path: &str) -> Result<(), String> {
     assert!(diff::inspect_rust(root, path, Some("@@ malformed"), false).is_err());
     let missing = root.join("missing");
     let bad = invoke(&missing, GateKind::Mutation, "rti", &[], &[], std::env::current_exe);
-    assert!(bad.unwrap_err().contains("cannot run git"));
+    assert!(bad.unwrap_err().contains("cannot run rti"));
+    assert!(diff::git(&missing, &["status"]).unwrap_err().contains("cannot run git"));
     let no_binary =
         invoke(root, GateKind::FmtCheck, "xtask", &[], &[], || Err(std::io::Error::other("gone")));
     assert_eq!(no_binary.unwrap_err(), "cannot locate xtask: gone");

@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    VerusPackage, extract_ci_verus_pin, find_verus_dir_with, parse_verus_cli_version,
-    plan_verus_feature_sets, read_local_verus_version,
+    VerusPackage, checkout_verus_dir, extract_ci_verus_pin, find_verus_dir_with,
+    parse_verus_cli_version, plan_verus_feature_sets, read_local_verus_version,
 };
 
 static VERUS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -129,6 +129,45 @@ fn find_verus_dir_accepts_matching_local_and_sibling_versions() -> Result<(), St
         .map_err(|err| format!("canonicalize failed: {err}"))?;
     assert_eq!(found_local, Some(expected_local));
     Ok(())
+}
+
+/// A linked worktree uses the tools of its main checkout, before a sibling.
+pub(super) fn check_linked_worktree(version: &str) -> Result<(), String> {
+    let workspace = VerusTempDir::new("linked")?;
+    workspace.write("linked/.github/workflows/ci.yml", &sample_ci_yml(version))?;
+    let linked = workspace.path.join("linked");
+    // Git writes either form. A separate Git directory names no checkout.
+    let main = workspace.path.join("main");
+    for (link, found) in [
+        (format!("gitdir: {}/.git/worktrees/linked\n", main.display()), true),
+        ("gitdir: ../main/.git/worktrees/linked\n".to_owned(), true),
+        (format!("gitdir: {}/project.git/worktrees/linked\n", main.display()), false),
+        (format!("{}/.git/worktrees/linked\n", main.display()), false),
+    ] {
+        workspace.write("linked/.git", &link)?;
+        workspace.write("main/.tools/verus-x86-linux/cargo-verus", "")?;
+        let tools = main.join(".tools/verus-x86-linux").canonicalize().ok().filter(|_| found);
+        assert_eq!(checkout_verus_dir(&linked), tools, "{link}");
+        fs::remove_dir_all(&main).map_err(|err| err.to_string())?;
+        assert_eq!(checkout_verus_dir(&linked), None);
+    }
+    workspace.write("linked/.git", "gitdir: ../main/.git/worktrees/linked\n")?;
+    let json = format!(r#"{{"verus":{{"version":"{version}"}}}}"#);
+    for root in ["vs-next", "main", "linked"] {
+        workspace.write(&format!("{root}/.tools/verus-x86-linux/cargo-verus"), "")?;
+        workspace.write(&format!("{root}/.tools/verus-x86-linux/version.json"), &json)?;
+        let tools = workspace.path.join(root).join(".tools/verus-x86-linux").canonicalize();
+        assert_eq!(find_verus_dir_with(&linked, None)?, tools.ok());
+    }
+    // An explicit choice comes before all of them.
+    let chosen = workspace.path.join("vs-next/.tools/verus-x86-linux");
+    assert_eq!(find_verus_dir_with(&linked, Some(&chosen))?, chosen.canonicalize().ok());
+    Ok(())
+}
+
+#[test]
+fn find_verus_dir_uses_the_main_checkout_from_a_linked_worktree() -> Result<(), String> {
+    check_linked_worktree("0.2026.12.06.d8ac11a")
 }
 
 #[test]

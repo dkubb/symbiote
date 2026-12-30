@@ -221,6 +221,13 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(2))]
 
     #[test]
+    fn linked_worktrees_use_the_verus_of_the_main_checkout(
+        ver in "0\\.2026\\.12\\.0[1-9]\\.abcdef0",
+    ) {
+        super::tests::check_linked_worktree(&ver).map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
     fn verify_ensures_discovery_version_validation_and_runner_work_end_to_end(
         ver in "0\\.2026\\.12\\.0[1-9]\\.abcdef0",
     ) {

@@ -215,7 +215,9 @@ proptest! {
         dir.write(".tools/verus-x86-linux/cargo-verus", "").unwrap();
         let env = invoke(&dir.path, GateKind::Verus, "env", &[], &[], std::env::current_exe).map_err(TestCaseError::fail)?;
         let vars = String::from_utf8_lossy(&env.stdout);
-        prop_assert!(vars.contains("VERUS_BIN_DIR="));
+        let tools = dir.path.join(".tools/verus-x86-linux");
+        prop_assert_eq!(crate::verus_runner::checkout_verus_dir(&dir.path), Some(tools));
+        prop_assert_eq!(crate::verus_runner::checkout_verus_dir(&dir.path.join("missing")), None);
         prop_assert!(!vars.lines().any(|line| line.starts_with("CARGO_TARGET_DIR=")));
     }
 }
@@ -226,6 +228,11 @@ proptest! {
     #[test]
     fn rejects_divergent_bases_before_any_checks(branch in "other_[a-z]{1,12}") {
         super::test_support::check_non_ancestor(&branch).map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
+    fn leaves_the_choice_of_verus_to_xtask(chosen in "/[a-z]{1,12}/verus") {
+        super::test_support::check_verus_settings(&chosen).map_err(TestCaseError::fail)?;
     }
 
     #[test]

@@ -472,11 +472,24 @@ fn validate_verus_dir_version(dir: &Path, pinned_version: &str) -> Result<PathBu
     Ok(canonical)
 }
 
-pub(crate) fn local_verus_dir(root: &Path) -> Option<PathBuf> {
+fn local_verus_dir(root: &Path) -> Option<PathBuf> {
     ["verus-arm64-macos", "verus-x86-linux"]
         .map(|name| root.join(".tools").join(name))
         .into_iter()
         .find(|dir| dir.join("cargo-verus").is_file())
+}
+
+/// Find Verus in this checkout. A linked worktree without tools of its own
+/// uses those of the main checkout.
+pub(crate) fn checkout_verus_dir(root: &Path) -> Option<PathBuf> {
+    local_verus_dir(root).or_else(|| {
+        // In a linked worktree `.git` is a file that names its directory below
+        // the main checkout. Everywhere else there is no such file to read.
+        let link = fs::read_to_string(root.join(".git")).ok()?;
+        let (main, _) = link.strip_prefix("gitdir: ")?.rsplit_once("/.git/worktrees/")?;
+        // Git can write a relative path.
+        local_verus_dir(&root.join(main).canonicalize().ok()?)
+    })
 }
 
 fn find_verus_dir_with(
@@ -495,7 +508,7 @@ fn find_verus_dir_with(
         return validate_verus_dir_version(custom_dir, &pinned_version).map(Some);
     }
 
-    local_verus_dir(repo_root)
+    checkout_verus_dir(repo_root)
         .or_else(|| local_verus_dir(&repo_root.join("../vs-next")))
         .map(|dir| validate_verus_dir_version(&dir, &pinned_version))
         .transpose()
