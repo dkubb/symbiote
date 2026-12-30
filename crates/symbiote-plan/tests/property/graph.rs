@@ -211,6 +211,61 @@ mod task_graph {
         }
     }
 
+    mod filter {
+        use super::*;
+        use symbiote_plan::{TaskAssignee, TaskBranch, TaskDescription, TaskWorktreePath};
+
+        proptest! {
+            #[test]
+            fn preserves_optional_task_metadata_across_filters(
+                has_desc in any::<bool>(),
+                has_branch in any::<bool>(),
+                has_worktree in any::<bool>(),
+                has_assignee in any::<bool>(),
+                filter_idx in 0usize..3,
+            ) {
+                let filters = [PlanFilter::All, PlanFilter::Runnable, PlanFilter::PendingOnly];
+                let filter = filters[filter_idx];
+                let Ok(tid) = TaskId::from_str("T-META") else {
+                    return Err(proptest::test_runner::TestCaseError::fail("valid task id"));
+                };
+                let Ok(title) = TaskTitle::from_str("Metadata task") else {
+                    return Err(proptest::test_runner::TestCaseError::fail("valid task title"));
+                };
+                let mut task = PlanTask::new(tid.clone(), title, TaskStatus::Pending);
+                if has_desc {
+                    let Ok(desc) = TaskDescription::from_str("Check metadata") else {
+                        return Err(proptest::test_runner::TestCaseError::fail("valid description"));
+                    };
+                    task = task.with_description(desc);
+                }
+                if has_branch {
+                    let Ok(branch) = TaskBranch::from_str("dkubb/fix/meta") else {
+                        return Err(proptest::test_runner::TestCaseError::fail("valid branch"));
+                    };
+                    task = task.with_git_branch(branch);
+                }
+                if has_worktree {
+                    let Ok(wt) = TaskWorktreePath::from_str("worktrees/meta") else {
+                        return Err(proptest::test_runner::TestCaseError::fail("valid worktree"));
+                    };
+                    task = task.with_git_worktree_path(wt);
+                }
+                if has_assignee {
+                    let Ok(assignee) = TaskAssignee::from_str("worker-1") else {
+                        return Err(proptest::test_runner::TestCaseError::fail("valid assignee"));
+                    };
+                    task = task.with_assignee(assignee);
+                }
+                let Ok(graph) = TaskGraph::try_new(alloc::vec![task.clone()]) else {
+                    return Err(proptest::test_runner::TestCaseError::fail("valid graph"));
+                };
+                let filtered = graph.filter(filter);
+                prop_assert_eq!(filtered.get(&tid), Some(&task));
+            }
+        }
+    }
+
     mod compiled_budget {
         use super::*;
         use symbiote_plan::{
