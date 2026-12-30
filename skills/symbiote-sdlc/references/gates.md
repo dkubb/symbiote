@@ -11,9 +11,9 @@ binds only Symbiote's exact commands, tooling, and layouts.
 | Trigger | Run These Gates | Do Not Run Here |
 | --- | --- | --- |
 | **Inner edit loop** | `cargo xtask check`, targeted `cargo nextest run -p <PKG> ...` (or `cargo test --doc`), or single-function `cargo xtask rti --jobs 4 --function <FILE> <MOD::FN>`. | `cargo xtask ci`, full `coverage`, `rti-all`, `dst-cov`. |
-| **`provisional` / `[WIP]` / convergence `fixup!` checkpoint** (unshared branch) | `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, targeted `cargo nextest run`, `cargo xtask docs` (if Markdown changed). | `coverage`, `rti --mutate`, `rti-all`, `dst-cov`. |
-| **`publishable` commit / hardening closure** | 1. `cargo xtask fmt-check`, `cargo xtask lint`, `cargo xtask verify`, `cargo xtask docs` (if Markdown changed). 2. `cargo xtask verus` (if types/proofs changed) and sparing Lean (if Lean changed). 3. Diff-scoped `cargo xtask rti --jobs 4` (100.00% 4-axis coverage and 0 survivors per public function under unit alone and property alone). | `rti-all`, `dst-cov`, `dst-mutants` (unless explicitly requested). |
-| **Pre-push / PR / milestone `HEAD` gate** | `cargo xtask ci` (includes `fmt-check`, `lint`, `test`, `docs`, `doc-build`, `verify`, `commit-msg`, and `verus`), `cargo xtask coverage --fixed` and `cargo xtask coverage --property` (strict 100.00% 4-axis across workspace and `xtask`), `cargo xtask deny`, sparing Lean (where adopted), zero `[WIP]`/`fixup!` commits, reconciled `plan.yaml`, and pre-finalization two-tier cross-model review ([`recursive-ratchet.md`](recursive-ratchet.md) §4). Push to `dkubb/${verb}/${slug}`, watch Linux CI, and land via `cargo xtask merge-pr <PR> [--base <BRANCH>]`. | Heavy fuzzing or full-workspace mutation inside `cargo xtask ci`. |
+| **`provisional` / `[WIP]` / convergence `fixup!` checkpoint** (unshared branch, Stages 1–2) | `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, `cargo xtask verify`, targeted `cargo nextest run`, `cargo xtask docs` (if Markdown changed), `cargo xtask verus` (if types/proofs changed), plus `cargo xtask gate --level provisional` (use raw `cargo xtask rti --jobs 4 --fast --verbose` only on uncommitted edits whose verbose output confirms selection with zero skipped Rust packages). | `coverage`, `rti --mutate`, `rti-all`, `dst-cov`. |
+| **`publishable` atomic commit / hardening closure (Stage 4 — after `atomic-changes` + `git-review` pass)** | 1. `cargo xtask fmt-check`, `cargo xtask lint`, `cargo xtask verify`, `cargo xtask docs` (if Markdown changed). 2. `cargo xtask verus` (if types/proofs changed) and sparing Lean (if Lean changed). 3. Per-commit direct `cargo xtask rti --jobs 4 --verbose HEAD` (100.00% 4-axis coverage and 0 survivors per RTI-selected public function under unit alone and property alone; skipped standalone Rust packages such as `xtask` can return `NoFunctions`, and `cargo xtask gate --base HEAD^1` uses a changed-file fallback on incomplete RTI — record fallback or skipped-package evidence separately). | `rti-all`, `dst-cov`, `dst-mutants` (unless explicitly requested). |
+| **Pre-push / PR / milestone `HEAD` gate** | Provisional work stops at Stage 1 and trivial PRs follow [`recursive-ratchet.md`](recursive-ratchet.md) §4's exemption; non-trivial `publishable` PRs follow the four-stage sequence ([`workflow-nets.md`](workflow-nets.md)): (1) converged tree passing `cargo xtask gate --level provisional`, `lint`, `verify`, conditional `docs`/`verus`, (2) focused single-skill cross-model review using the other two model families ([`recursive-ratchet.md`](recursive-ratchet.md) §4), (3) `PRE_TREE == REVIEWED_TREE == POST_TREE` atomic-commit shaping + focused `git-review` (zero `[WIP]`/`fixup!` commits), and (4) per-commit `publishable` atomic-commit checks + full Stage 3 tip gates (`cargo xtask ci`, `cargo xtask coverage --fixed`, `cargo xtask coverage --property`, `cargo xtask deny`, sparing Lean where adopted) to produce executed evidence, then commit mechanical `plan.yaml` reconciliation (checking hunk atomicity, trailer, and monotonic UTC timestamp) and verify that final `HEAD` (`cargo xtask verify`, `cargo xtask commit-msg`, `dag-chart --file plan.yaml validate --repo . --baseline-ref HEAD --require-evidence`, and final-`HEAD` `cargo xtask ci` / `plan_08`). On any post-reconciliation Stage 4 failure, reset to the pre-reconciliation tip first; any edit to reviewed content (code, spec, or docs) returns to Stage 2 for affected lenses (plus a fresh full Frontier sweep and probes on Frontier PRs) and repeats Stages 3–4; history-only repairs return to Stage 3. Push to `dkubb/${verb}/${slug}`, watch Linux CI, and land via `cargo xtask merge-pr <PR> [--base <BRANCH>]`. | Heavy fuzzing or full-workspace mutation inside `cargo xtask ci`. |
 | **Periodic / explicit deep audit** (standing hunts require Dan's explicit start per [`dst-hunt-loop.md`](dst-hunt-loop.md)) | `cargo xtask rti-all`, `cargo xtask dst`, `cargo xtask dst-canary`, `cargo xtask dst-cov`, `cargo xtask dst-mutants`, `cargo xtask primitive-audit`. | Never wire into edits, `cargo xtask ci`, or `pre-push`. |
 
 Symbiote gate bindings:
@@ -65,16 +65,38 @@ Compose `sdlc` (`references/verification-and-testing.md` §8 and
 **`[WIP]`-to-Atomic**, **`trailblazer`**, and **Discovery Mode**. Target
 `<= 1,000` LOC of production changes per PR as a soft vertical-slice budget,
 and never mix commit-stack splitting or reordering into intermediate review
-rounds (accumulate `fixup!` commits until review converges, then normalize
-once). Symbiote's publication verification before pushing:
+rounds (accumulate `fixup!` commits checked with
+`cargo xtask gate --level provisional`, plus `lint`, `verify`, and conditional
+`docs`/`verus`, until Stage 2 code review converges, then normalize once in
+Stage 3). Symbiote's Stage 3–4 publication sequence before pushing:
 
-1. Assert `PRE_TREE == POST_TREE` after rewriting `[WIP]`/`fixup!` commits.
-1. Run `cargo xtask rti --jobs 4 --verbose HEAD` per rewritten commit in a
-   clean checkout (for example via `git rebase -x`) and pass full `HEAD` gates.
-1. Reconcile `plan.yaml` (`git_head_revision`, `git_prerequisites`, `evidence`),
-   verify with `dag-chart --file plan.yaml validate --repo .`
-   (`--baseline-ref origin/main --require-evidence`), and pass
-   `cargo xtask commit-msg` with zero `[WIP]`/`fixup!` subjects.
+1. Carve the final reviewed tree into canonical `atomic-changes` commits,
+   assert `PRE_TREE == REVIEWED_TREE == POST_TREE`, and pass the focused
+   Stage 3 `git-review` + `atomic-changes` lens for every required Stage 3
+   reviewer ([`workflow-nets.md`](workflow-nets.md) §3).
+1. Only **after** `atomic-changes` and `git-review` pass, run §1's `publishable`
+   atomic-commit checks (`fmt-check`, `lint`, `verify`, conditional
+   `docs`/`verus`, and per-commit direct
+   `cargo xtask rti --jobs 4 --verbose HEAD` for RTI-selected functions,
+   recording separate evidence for skipped Rust packages such as `xtask` or any
+   `cargo xtask gate --base HEAD^1` fallback) on each rewritten commit in a
+   clean checkout (for example via `git rebase -x`), plus full `HEAD` gates on
+   the Stage 3 tip (`cargo xtask ci`, `cargo xtask coverage --fixed`,
+   `cargo xtask coverage --property`, `cargo xtask deny`) to generate executed
+   evidence for that verified revision. On any post-reconciliation Stage 4
+   failure, reset to the pre-reconciliation tip first; any edit to reviewed
+   content (code, spec, or docs) returns to Stage 2 for the affected lenses
+   (plus a fresh full identical-tree Frontier sweep and probes on Frontier PRs)
+   and repeats Stages 3–4; history-only repairs return to Stage 3.
+1. Commit the mechanical `plan.yaml` reconciliation (`git_head_revision`
+   pointing to the verified Stage 3 tip, `git_prerequisites`, and executed
+   `evidence`), check that commit's atomicity, `Task:` trailer, and monotonic
+   UTC timestamp, and verify the final `HEAD` (`cargo xtask verify`,
+   `cargo xtask commit-msg`,
+   `dag-chart --file plan.yaml validate --repo . --baseline-ref HEAD --require-evidence`,
+   and final-`HEAD` `cargo xtask ci` / `plan_08`) before pushing. After landing
+   on the PR target branch, re-validate with `--baseline-ref origin/<target>`
+   (and `--baseline-ref origin/main` once a stacked branch reaches `main`).
 
 ## 3. Environment Configuration (OSS-Safe) `[L3]`
 
@@ -122,13 +144,20 @@ Keep extracted crate tests under `./tests/unit/`, `./tests/integration/`, and
 Use `--jobs 4` as Symbiote's default concurrency:
 
 ```bash
-# Uncommitted working diff vs HEAD:
+# Fast test-only pass during Stage 1-2 iteration (skips coverage and mutation;
+# prefer `cargo xtask gate --level provisional` when Rust packages such as
+# xtask may be skipped by raw RTI):
+cargo xtask rti --jobs 4 --fast --verbose                # uncommitted edits
+cargo xtask rti --jobs 4 --fast --verbose HEAD           # latest commit
+cargo xtask rti --jobs 4 --fast --verbose "${BASE_REF}.." # checkpoint range
+
+# Uncommitted working diff vs HEAD (full coverage + mutation, inner loop):
 cargo xtask rti --jobs 4
 
-# Committed revision or range (runs against current working checkout):
+# Committed revision or range (Stage 4 per-commit full coverage + mutation):
 cargo xtask rti --jobs 4 --verbose HEAD
-cargo xtask rti --jobs 4 --json <A>..<B>
-cargo xtask rti --jobs 4 --json <A>..
+cargo xtask rti --jobs 4 --json "${BASE_REF}..HEAD"
+cargo xtask rti --jobs 4 --json "${BASE_REF}.."
 
 # Single function (<REL_FILE_PATH> <MOD_PATH::FN_NAME>):
 cargo xtask rti --jobs 4 --function <REL_FILE_PATH> <MOD_PATH::FN_NAME>
@@ -165,8 +194,10 @@ For every `publishable` change and bug fix:
 1. Implement the minimal change plus regression tests (`tests/unit` and
    `tests/property`, plus integration or `.feature` tests when boundary
    behavior changed).
-1. Run every applicable §1 `publishable` commit gate in order, then commit
-   atomically per `atomic-changes`.
+1. Follow the §1–§2 four-stage convergence sequence: iterate with fast gates
+   and `rti --fast` through Stage 2 review, shape canonical commits in Stage 3
+   (`atomic-changes` + `git-review`), and pass Stage 4 per-commit full RTI and
+   `HEAD` gates before publishing.
 
 ## 7. Diagnosing RTI Failures `[L1]`
 
@@ -249,10 +280,13 @@ every provider-writable workdir with `ArtifactDigest` tamper check on
 ### Dogfooding `codex` and `agy` via `sym run-plan` (active)
 
 Run `agy` and `codex` through `sym run-plan` instead of calling them directly
-for **reviews and small code tasks**, each in its own worktree. Every real run
-should either do the work or expose what `sym` still lacks. Call `agy` or
-`codex` directly only when `sym` cannot do the job, and record why as a
-finding.
+for **reviews and small code tasks**, each in its own worktree (see
+[`workflow-nets.md`](workflow-nets.md) for reusable Petri-net YAML templates).
+For personal Claude reviews, call the unmodified `claude -p` CLI directly
+(never proxy consumer OAuth tokens through external harnesses). Every real
+`sym` run should either do the work or expose what `sym` still lacks. Call
+`agy` or `codex` directly only when `sym` cannot do the job, and record why as
+a finding.
 
 - **Setup**:
     - Build `sym` from newest `main` (`cargo build -p symbiote --bin sym`),
@@ -285,25 +319,34 @@ tasks:
 
 - **Dry-run, then run** (keep `gates.json` and `gate.sh` in a separate
   directory outside **both** the plan directory and the worktree, because `sym`
-  protects the plan's parent directory as well; pass the same gate flags to
-  `--dry-run` without `--state-dir`, and use a fresh empty `--state-dir`
-  directory containing no unrelated files; set `MODEL` from `agy models` or
-  `gpt-6.3-astra` / `gpt-6.2-sol`):
+  protects the plan's parent directory as well; pass the same live flags to
+  `--dry-run` without `--state-dir`, use a fresh empty `--state-dir` directory
+  containing no unrelated files, and redirect stdout/stderr to unique absolute
+  paths outside both the worktree and `--state-dir`; set `MODEL` from
+  `agy models` or `gpt-6.3-astra` / `gpt-6.2-sol`):
 
 ```bash
 # Gated code task (or writable fix + corrective-review chain):
 sym run-plan /path/outside-plan/plan.yaml --dry-run \
+  --provider agy --model "$MODEL" --worker-mode workspace-write \
+  --capacity 1 --catalog none \
   --gate-spec /path/outside-gates/gates.json --max-task-tries 3
 sym run-plan /path/outside-plan/plan.yaml --provider agy --model "$MODEL" \
   --worker-mode workspace-write --capacity 1 --catalog none \
   --gate-spec /path/outside-gates/gates.json --max-task-tries 3 \
-  --state-dir /path/outside-state --json > out.json 2> events.jsonl
+  --state-dir /path/outside-state --json \
+  > /path/outside-plan/stage1-out.json \
+  2> /path/outside-plan/stage1-events.jsonl
 
 # Separate read-only review (omit both --gate-spec and --max-task-tries):
-sym run-plan /path/outside-review/plan.yaml --dry-run
+sym run-plan /path/outside-review/plan.yaml --dry-run \
+  --provider codex --model "$MODEL" --worker-mode read-only \
+  --capacity 1 --catalog none
 sym run-plan /path/outside-review/plan.yaml --provider codex --model "$MODEL" \
   --worker-mode read-only --capacity 1 --catalog none \
-  --state-dir /path/outside-review-state --json > out.json 2> events.jsonl
+  --state-dir /path/outside-review-state --json \
+  > /path/outside-review/review-out.json \
+  2> /path/outside-review/review-events.jsonl
 ```
 
   `gates.json`:
@@ -332,7 +375,9 @@ sym run-plan /path/outside-review/plan.yaml --provider codex --model "$MODEL" \
     1. For `--provider agy`, instruct the worker *"use file tools only and run
        no commands"* (a denied command currently exits as an empty answer under
        `T-BUG-DENIED-ACTION-LOOKS-LIKE-NO-ANSWER`).
-    1. For a review, write the diff into a file in the checkout and ask for at
+    1. For a review, place the pinned diff outside the checkout for
+       `--provider codex`, or in a temporary file inside the checkout for
+       `--provider agy` (deleted immediately after `agy` exits), and ask for at
        most five findings in `context_delta`.
     1. Tell the worker not to commit and not to change `plan.yaml`. The parent
        checks the result, commits atomically, and takes it through normal gates

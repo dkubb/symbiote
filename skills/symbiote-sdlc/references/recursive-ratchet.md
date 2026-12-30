@@ -1,6 +1,6 @@
 # Recursive SDLC Ratchet and Provenance
 
-Compose portable `sdlc` (`2026-12-v11`, `references/architectures.md` §11 and
+Compose portable `sdlc` (`2026-12-v12`, `references/architectures.md` §11 and
 `references/recursive-improvement.md` §§ 1–8) for polling-first external signal
 plugins, three-tier service tooling, CI staging-artifact telemetry archiving,
 anti-self-grading, parent Q&A fold-back, reasoning provenance, `now`-only docs,
@@ -73,49 +73,66 @@ only Symbiote's local tools, `plan.yaml` rules, models, and crates.
 (Compose `sdlc` `references/recursive-improvement.md` §8 for stopping rules,
 circuit breakers, and trivial exemptions.)
 
-Symbiote binds the two review tiers as follows:
+Symbiote binds the two review tiers around two rules — **Stage 2 always
+reviews with the other two model families** relative to the PR author (Neon
+writes → GPT + Claude; GPT writes → Neon/Carbon + Claude; Claude writes →
+Neon/Carbon + GPT) and prefers **focused single-skill review lenses** executed
+via [`workflow-nets.md`](workflow-nets.md) (parallel Stage 2 lenses for
+code/design, specs/proofs, and scope/preferences; sequential Stage 3
+`git-review` + `atomic-changes` lens — one non-author reviewer on Standard tier
+and both non-author families on Frontier tier — only after code converges,
+immediately before Stage 4 full per-commit RTI):
 
 - **Standard tier (everyday substantive `publishable` PRs — including ordinary
   CLI, formatting, docs/skills, test helpers, and non-parser `xtask`):**
-  parallel read-only review on `<base>..<head>` pairing **Sol** (invoked via
-  `sym run-plan --provider codex --model gpt-6.2-sol --worker-mode read-only`)
-  or **Opus** (`claude` CLI) alongside a fresh **Neon** reviewer (internal
-  subagent or
-  `sym run-plan --provider agy --model <NEON_MODEL> --worker-mode read-only`).
-  Prefer routing `codex`/`agy` through `sym run-plan` rather than sidestepping
-  dogfooding.
+  parallel read-only focused-lens review on `<base>..<head>` pairing the **other
+  two model families** from **Sol** (`sym run-plan --provider codex` with
+  `--model gpt-6.2-sol --worker-mode read-only`), **Opus** (unmodified personal
+  `claude -p` CLI directly), and fresh **Neon**
+  (`sym run-plan --provider agy --model "$MODEL" --worker-mode read-only` or
+  fresh internal subagent when non-author). Prefer routing `codex`/`agy`
+  through `sym run-plan` rather than sidestepping dogfooding.
 - **Frontier tier (identical-tree dual-adversarial `VERDICT: CLEAN`
-  convergence, strict `fixup!`-only intermediate rounds before a single
-  unshared `PRE_TREE == POST_TREE` normalization pass, `<= 1,000` LOC soft
-  vertical-slice budget, zero duplicated semantic oracles, upfront OS/Git/FS
-  edge-case pre-flight checklists, `>= 2` recurrence redesign trigger, and
-  6-round hard pause):** mandatory for
+  convergence, strict `fixup!`-only intermediate rounds checked with
+  `cargo xtask gate --level provisional` plus `lint`, `verify`, and conditional
+  `docs`/`verus` before a single unshared
+  `PRE_TREE == REVIEWED_TREE == POST_TREE` Stage 3 normalization pass + Stage 4
+  full per-commit RTI, `<= 1,000` LOC soft vertical-slice budget, zero
+  duplicated semantic oracles, upfront OS/Git/FS edge-case pre-flight
+  checklists, `>= 2` recurrence redesign trigger, and 6-round hard pause):**
+  mandatory for
   `symbiote-petri`, `symbiote-event-log`, `symbiote-context`,
   `symbiote-kernel`, `symbiote-plan` (parser/compiler),
   `symbiote-provider-contract`, durability/wire modules in `symbiote-runtime`
   (such as `file_store`), and process, session-recovery, gate-loop, or
   security-boundary modules in `symbiote-adapter-cli` and `apps/symbiote`.
-  Pairs **Astra** (invoked via
-  `sym run-plan --provider codex --model gpt-6.3-astra --worker-mode read-only`,
-  or direct `codex` fallback logged per [`gates.md`](gates.md) §9 only if
-  `--worker-mode read-only` blocks temp-dir probe execution) or **Fable**
-  (`claude` CLI) as Adversary A (empirical/generative probes in a temp dir)
-  with a fresh **Carbon** internal subagent as Adversary B
-  (analytical/grammar, sibling, and full rubric audit).
+  Pairs the **other two model families** at frontier effort from **Astra**
+  (`sym run-plan --provider codex` with
+  `--model gpt-6.3-astra --worker-mode read-only`, or direct `codex` fallback
+  logged per [`gates.md`](gates.md) §9 only if `--worker-mode read-only`
+  blocks temp-dir probe execution), **Fable**
+  (unmodified personal `claude -p` CLI directly, analytical Adversary B only),
+  and fresh **Carbon** (internal subagent with temp-dir command access when
+  non-author, filling empirical Adversary A on GPT-authored Frontier PRs),
+  splitting Adversary A (empirical/generative probes in a temp dir on the same
+  tree as the final sweep) and Adversary B (analytical/grammar, sibling, and
+  focused rubric audit).
 - **Dogfooding `codex` and `agy` via `sym run-plan` (active):** Follow the
-  full setup, external plan YAML (with absolute `git_worktree_path`),
-  `--dry-run`, dedicated empty `--state-dir`, no `--liveness-timeout-secs` on
-  `agy`, field-proven rules, fallback/repro protocol, and post-run telemetry
-  note in [`gates.md`](gates.md) §9 (standardized 10-line review templates,
-  token metrics, and unconditional default routing through `sym` are
+  full setup, reusable workflow nets ([`workflow-nets.md`](workflow-nets.md)),
+  external plan YAML (with absolute `git_worktree_path`), `--dry-run`,
+  dedicated empty `--state-dir`, no `--liveness-timeout-secs` on `agy`,
+  field-proven rules, fallback/repro protocol, and post-run telemetry note in
+  [`gates.md`](gates.md) §9 (standardized 10-line review templates, token
+  metrics, and unconditional default routing through `sym` are
   `planned (T-WORKFLOW-REVIEWS-THROUGH-SYM)`).
-- **Review focus & triage**: apply `code-review`, `git-review`,
-  `atomic-changes`, `daas`, `sdlc`, `data-modelling`, `.feature`/Verus
-  contracts, `spec/GLOSSARY.md`, and `spec/PREFERENCES.md`. Apply `sdlc`
-  `references/verification-and-testing.md` §6 (reverse spec-completeness) to
-  `spec/features/*.feature` or `spec/GLOSSARY.md` (as applicable). For
-  every bug fix, audit the bug-fix shift-left gate and twins check
-  (`spec/PREFERENCES.md` §1: `Types -> Proofs -> Lints -> Tests -> Prose`):
+- **Review focus & triage**: run Stage 2 lenses focused on `code-review`,
+  `daas`, `data-modelling`, `.feature`/Verus contracts, `spec/GLOSSARY.md`,
+  `spec/PREFERENCES.md`, and `sdlc`
+  `references/verification-and-testing.md` §6 (reverse spec-completeness),
+  reserving `git-review` and `atomic-changes` for the dedicated Stage 3
+  [`workflow-nets.md`](workflow-nets.md) §3 history pass once code stops
+  changing. For every bug fix, audit the bug-fix shift-left gate and twins
+  check (`spec/PREFERENCES.md` §1: `Types -> Proofs -> Lints -> Tests -> Prose`):
   *"Which leftmost practical rung makes this bug unrepresentable (Types), proves
   its invariant (Proofs), blocks it statically (Lints), or verifies the
   remaining runtime behavior with regression tests (Tests) while reserving Prose
@@ -128,7 +145,7 @@ Symbiote binds the two review tiers as follows:
   stereotype). File out-of-scope **bugs** in existing features in `plan.yaml`,
   and surface unproposed feature ideas to Dan in `Outputs` §5 instead of filing
   them as `T-BUG-*`. Fix unshared findings and re-verify with the reporting
-  reviewer before `cargo xtask merge-pr`.
+  lens/reviewer before Stage 3–4 publication and `cargo xtask merge-pr`.
 
 ## 5. Preferences union, lint automation, and `dylint`/`ast-grep` policy `[L4]`
 
