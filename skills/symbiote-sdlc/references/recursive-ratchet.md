@@ -1,6 +1,6 @@
 # Recursive SDLC Ratchet and Provenance
 
-Compose portable `sdlc` (`2026-12-v10`, `references/architectures.md` §11 and
+Compose portable `sdlc` (`2026-12-v11`, `references/architectures.md` §11 and
 `references/recursive-improvement.md` §§ 1–8) for polling-first external signal
 plugins, three-tier service tooling, CI staging-artifact telemetry archiving,
 anti-self-grading, parent Q&A fold-back, reasoning provenance, `now`-only docs,
@@ -122,9 +122,13 @@ Symbiote binds the two review tiers as follows:
   for residual judgment, and did you update all twin stores, readers, or callers
   together?"* For `xtask`,
   audit the parsing hierarchy (`syn`/`serde_json` → `regex-lite` `LazyLock`
-  with `regex-review` → hand scanning). File out-of-scope discoveries
-  immediately in `plan.yaml`. Fix unshared findings and re-verify with the
-  reporting reviewer before `cargo xtask merge-pr`.
+  with `regex-review` → hand scanning). Audit `T-BUG-*` additions against
+  `spec/PREFERENCES.md` §4 (confirm each cites an existing feature failing its
+  intended contract rather than an unproposed capability or imperative-harness
+  stereotype). File out-of-scope **bugs** in existing features in `plan.yaml`,
+  and surface unproposed feature ideas to Dan in `Outputs` §5 instead of filing
+  them as `T-BUG-*`. Fix unshared findings and re-verify with the reporting
+  reviewer before `cargo xtask merge-pr`.
 
 ## 5. Preferences union, lint automation, and `dylint`/`ast-grep` policy `[L4]`
 

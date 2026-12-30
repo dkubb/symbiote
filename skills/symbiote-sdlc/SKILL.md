@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v15"
+  version: "2026-12-v16"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -22,7 +22,7 @@ triggers:
 
 # Symbiote SDLC (`symbiote-sdlc`)
 
-Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v10`) and
+Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v11`) and
 `daas`. Portable rules live in `sdlc`. This SOP binds only Symbiote's crates,
 `dag-chart` and `plan.yaml` workflow, `verin`/Verus laws, and `cargo xtask`
 gates.
@@ -63,7 +63,7 @@ contradictions to Dan instead of choosing silently):
 
 ## Utilities and Local References
 
-Compose focused skills for their owned methods: `sdlc` (`2026-12-v10`), `daas`,
+Compose focused skills for their owned methods: `sdlc` (`2026-12-v11`), `daas`,
 `dag-chart`, `code-review`, `data-modelling`, `state-space-minimization`,
 `state-space-minimization-formal`, `asd-ste100`
 (<https://github.com/danyuchn/asd-ste100-skill>, Strict for specs, docstrings,
@@ -97,16 +97,23 @@ Load only the local references required for your Work Stratum:
 Fresh workers load **Authority Order**, **Outputs**, these compact hard
 constraints (`#![forbid(unsafe_code)]`, zero Python, zero Verus escapes,
 product-vs-SDLC commit separation, `Task:` trailers, `now`-only docs on `main`,
-five-rung shift-left ladder `Types -> Proofs -> Lints -> Tests -> Prose` per
-`spec/PREFERENCES.md` §1, sequential `rti --mutate` per checkout, never treat
-`rti` exit `2` as pass, pre-finalization two-tier cross-model review per
+strict Bug vs. Missing Feature scope (`spec/PREFERENCES.md` §4: a bug is
+strictly an existing feature failing an intended contract — never an unproposed
+capability or imperative-harness stereotype; Symbiote targets the minimum
+declarative Petri-net primitive set, simpler by design than model-driven
+imperative loops; exhaust the current featureset first and align new features
+with Dan's intent), five-rung shift-left ladder
+`Types -> Proofs -> Lints -> Tests -> Prose` per `spec/PREFERENCES.md` §1,
+sequential `rti --mutate` per checkout, never treat `rti` exit `2` as pass,
+pre-finalization two-tier cross-model review per
 [`references/recursive-ratchet.md`](references/recursive-ratchet.md) §4, and
 dogfooding `codex`/`agy` reviews and small code tasks through `sym run-plan`
 instead of calling `codex`/`agy` directly — attempting `sym run-plan` first
 unless a verified live `sym` defect blocks the capability, falling back
 directly only when `sym` cannot do the job, and logging every fallback
 (command, exit code, and why — or the blocking known defect ID) in `Outputs` §5
-plus filing a repro and `plan.yaml` task if untracked per
+plus filing a repro and `T-BUG-*` task only for an untracked bug in an existing
+`sym` feature (escalating missing capabilities to Dan) per
 [`references/gates.md`](references/gates.md) §9), plus their active Work
 Stratum (and one adjacent stratum if crossing a boundary):
 
@@ -125,14 +132,18 @@ Stratum (and one adjacent stratum if crossing a boundary):
   encode smallest verifiable tasks in `plan.yaml` via `dag-chart` with explicit
   maturity (`provisional` or `publishable`) and hard dependencies only.
 - Prioritize ready work using `sdlc` (`references/recursive-improvement.md` §1)
-  and `spec/PREFERENCES.md` (Tier 1 regressions/security/data-loss → Tier 2
-  feedback-loop tightening → Tier 3 representation/proof hardening → Tier 4
-  remaining bugs → Tier 5 refactoring → Tier 6 features, with `atomic-changes`
-  verb tie-breaker).
-- Funnel multi-angle discoveries into `plan.yaml` via `dag-chart` locking
+  and `spec/PREFERENCES.md` §4 (enforce the strict Bug vs. Missing Feature
+  boundary, Symbiote's declarative Petri-net identity, current-featureset-first
+  discipline, and Dan-intent gate for new Tier 6 features; prioritize Tier 1
+  regressions/security/data-loss → Tier 2 feedback-loop tightening → Tier 3
+  representation/proof hardening → Tier 4 remaining bugs → Tier 5 refactoring
+  → Tier 6 features, with `atomic-changes` verb tie-breaker).
+- Funnel confirmed bugs in existing features and authorized work into
+  `plan.yaml` via `dag-chart` locking
   ([`references/recursive-ratchet.md`](references/recursive-ratchet.md) §3) and
-  commit external plan additions in dedicated atomic commits. Dispatch one
-  bounded task per fresh subagent with no hidden chat history.
+  commit external plan additions in dedicated atomic commits (route unproposed
+  feature ideas to Dan in `Outputs` §5 instead of filing them in `plan.yaml`).
+  Dispatch one bounded task per fresh subagent with no hidden chat history.
 
 ### 2. Claim and orient (Fresh subagent) `[L1]`
 
@@ -182,7 +193,8 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   mechanical gate; never edit `spec/PREFERENCES.md` inside a product PR). Keep
   checked-in docs describing only current `main` (`plan.yaml` holds planned
   work, Git holds history, and `docs/plan-archive.yaml` is a machine manifest
-  only). File every verified discovery immediately in `plan.yaml`, and escalate
+  only). File confirmed bugs in existing features immediately in `plan.yaml`,
+  route unproposed feature ideas to Dan in `Outputs` §5, and escalate
   cross-surface disagreements instead of bending one surface silently.
 
 ### 4. Verify and shape history `[L1]`

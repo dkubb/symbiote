@@ -257,9 +257,10 @@ finding.
 - **Setup**:
     - Build `sym` from newest `main` (`cargo build -p symbiote --bin sym`),
       copy the binary to a folder outside every worktree, and run that copy.
-    - While `T-BUG-PLAN-TASK-HAS-FIVE-MINUTES` is pending on `main`, `sym`
-      stops each worker after 300 seconds; give it work taking under 4 minutes,
-      and rebuild `sym` once that task lands.
+    - Configure per-try and `--gate-cmd` limits with `--task-timeout <DURATION>`
+      (whole-second ISO 8601 `PT1S`–`PT1H`, default `PT1H`; warns once per
+      worker try at half the limit; omit on `--resume` to preserve the saved
+      limit).
     - Model lookup: run `agy models` for the newest Neon (`medium` or `high`,
       by difficulty); use `gpt-6.3-astra` (or `gpt-6.2-sol` for Standard-tier
       reviews) with `--provider codex`.
@@ -339,18 +340,26 @@ sym run-plan /path/outside-review/plan.yaml --provider codex --model "$MODEL" \
     1. Never wrap `sym` in `timeout` or kill it hard (`kill -9`); the paid
        worker keeps running.
 - **When `sym` itself blocks the job**:
-    1. Attempt `sym run-plan` first unless a verified live defect blocks the
-       specific capability (for example `T-BUG-PLAN-TASK-HAS-FIVE-MINUTES`,
-       `T-ADD-REASONING-EFFORT-OPTION`, or
-       `T-BUG-DENIED-ACTION-LOOKS-LIKE-NO-ANSWER`). Check `plan.yaml` for an
-       existing task covering the failure.
+    1. Attempt `sym run-plan` first unless a verified live `sym` defect blocks
+       that exact run (for example `T-BUG-DENIED-ACTION-LOOKS-LIKE-NO-ANSWER`
+       only when an `agy` task genuinely requires shell commands beyond Rule 6).
+       Check `plan.yaml` for an existing task covering the failure.
     1. Log **every** direct fallback in `Outputs` §5 — exact `sym` command,
-       exit code, and why/error (or the blocking tracked task ID when a known
-       defect made an attempt unnecessary). If the defect is untracked, also
-       add a repro plus a `plan.yaml` entry in a PR of its own.
-    1. When fixing a `sym` blocker, make the smallest fix in a worktree, prove
-       it with the real `sym` binary (not only a simulated test), rebuild `sym`
-       from it, and let that `sym` finish the rest.
+       exit code, and why (or the blocking tracked defect ID when a verified
+       live defect made an attempt unnecessary).
+    1. Classify the blocker strictly per `spec/PREFERENCES.md` §4 (Bug vs.
+       Missing Feature): for an **existing feature that is broken (bug)**, add
+       a repro and `T-BUG-*` entry in a PR of its own if untracked; for a
+       **missing capability** (whether approved-unimplemented like
+       `T-ADD-REASONING-EFFORT-OPTION` or unproposed), push hard to make the
+       end-to-end flow work with the **current featureset** first (existing
+       flags, external gate scripts, or Petri-net task composition), never file
+       a missing capability as `T-BUG-*` or implement unproposed `sym` scope
+       without Dan's explicit intent, and escalate genuine new-feature needs to
+       Dan in `Outputs` §5.
+    1. When fixing an authorized `sym` blocker, make the smallest fix in a
+       worktree, prove it with the real `sym` binary (not only a simulated
+       test), rebuild `sym` from it, and let that `sym` finish the rest.
 - **Post-run telemetry note (`Outputs` §5)**: after each run, record provider,
   model, elapsed time, tries, what the gate caught, what required manual work,
   and what `sym` should have done instead. Add complexity one step at a time

@@ -179,7 +179,7 @@ After stopping any hunt or canary run, verify zero lingering scratch state:
 
 ## 4. Finding Triage and Resolution Pipeline `[L2]`
 
-Process every DST failure in this exact four-step order, keeping triage and
+Process every DST failure in this exact five-step order, keeping triage and
 `plan.yaml` registration strictly separate from task-worktree code fixes:
 
 1. **Deduplicate by normalized failure signature:** group raw `DST-FAILURE`
@@ -205,17 +205,28 @@ Process every DST failure in this exact four-step order, keeping triage and
     host-load artifacts. If the defect no longer reproduces on current `main`,
     record the stale disposition (for example via `sym babl-f decide`) and do
     not open a stale fix task.
+1. **Verify Bug vs. Missing Feature (`spec/PREFERENCES.md` §4):** before filing
+    any `T-BUG-*` task, confirm that an **existing** Symbiote feature is
+    failing its intended contract (citing the violated `.feature` `@TAG`,
+    formal invariant, docstring/CLI contract, or ratified Dan intent). Never
+    file an unproposed capability or a difference from conventional imperative
+    tool-call harnesses as a bug — Symbiote intentionally encodes workflows
+    declaratively in a Petri net so required processes are baked into the net
+    rather than left to the model. If an end-to-end flow hits a gap that no
+    existing feature promises, exhaust the current featureset first and surface
+    any genuinely new capability to Dan as a Tier 6 proposal instead of filing
+    `T-BUG-*`.
 1. **Register the confirmed bug in `plan.yaml` via `dag-chart`:**
-    - Add a tracked `Fix` task to `plan.yaml` exclusively via `dag-chart` CLI
-        commands (never hand-editing `plan.yaml` directly).
+    - Add a tracked `Fix` task (`T-BUG-*`) to `plan.yaml` exclusively via
+        `dag-chart` CLI commands (never hand-editing `plan.yaml` directly).
     - Commit external `plan.yaml` additions in a dedicated atomic commit
         ([`recursive-ratchet.md`](recursive-ratchet.md) § 3). Never piggyback
         `plan.yaml` edits onto code commits and never commit an expected-fail
         repro test directly onto `main`.
-    - Record the track name, failing seed, trial count, exact replay command,
-        and normalized failure class in the task contract. Never leak local
-        scratch/worktree paths or ephemeral hunter commit SHAs into `plan.yaml`
-        or commit messages.
+    - Record the violated existing feature/contract, track name, failing seed,
+        trial count, exact replay command, and normalized failure class in the
+        task contract. Never leak local scratch/worktree paths or ephemeral
+        hunter commit SHAs into `plan.yaml` or commit messages.
 1. **Claim the task in its dedicated `dag-chart` worktree and fix it with
     `symbiote-sdlc` bug-to-class rules:** follow `surface-hardening`,
     [`../SKILL.md`](../SKILL.md) Process § 3, [`gates.md`](gates.md) § 6, and

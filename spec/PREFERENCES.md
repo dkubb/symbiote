@@ -96,8 +96,8 @@ stratum rubric plus compact hard constraints:
       `.feature` before code) (`active`).
     - `Revisit when:` behavioral contracts migrate to another executable
       specification format that preserves 100% scenario-to-test binding.
-- **Reverse spec-completeness audit:** Apply `sdlc` (`2026-12-v8`,
-    `references/verification-and-testing.md` §6) during PR review so observable
+- **Reverse spec-completeness audit:** Apply `sdlc`
+    (`references/verification-and-testing.md` §6) during PR review so observable
     boundary distinctions stay captured in `spec/features/*.feature` or
     `spec/GLOSSARY.md` (as applicable) alongside rolling clean-room rebuild
     drills.
@@ -399,6 +399,43 @@ stratum rubric plus compact hard constraints:
 
 ## 4. Planning and Task Prioritization
 
+- **Strict bug vs. missing feature scope:** Enforce a strict boundary between
+    bugs and missing features so bug hunting, reviews, and dogfooding never
+    expand scope silently:
+    1. **Bug vs. Missing Feature:** A **bug** (`T-BUG-*` / `Fix`, Tier 1 or
+       Tier 4) is an **existing** feature that fails to work as intended
+       (against a living `.feature` spec, formal invariant, documented
+       contract, or ratified intent). If a capability was never proposed or
+       promised, its absence is **not** a bug — never file it as `T-BUG-*` or
+       let it jump ahead of real defects and hardening.
+    1. **Declarative Petri-net identity and deliberate minimalism
+       (anti-stereotype rule):** Symbiote is **not** a conventional imperative
+       tool-call / next-LLM-call loop harness. It intentionally targets the
+       **minimum** primitive set needed to execute declarative **Petri-net**
+       workflows cleanly — staying simpler by design than conventional
+       harnesses so we can do more with a simpler architecture (plan further
+       ahead, bake mandatory verification gates, retries, and process steps
+       into the net rather than leaving them to model discretion, and verify
+       them rigorously). Never classify a difference from imperative-harness
+       stereotypes as a Symbiote bug; real defects inside existing worker
+       adapters or runners (`agy`/`codex` adapters) remain bugs only when they
+       violate an existing Symbiote contract.
+    1. **Current-featureset-first and explicit user-intent gate:** When an
+       end-to-end process hits a gap, work hard to make it succeed cleanly with
+       the **current featureset** first (existing flags, workflow composition,
+       or fixing a real defect in an existing feature). If a genuinely new
+       feature is still needed, classify it honestly as a Tier 6 `Add` proposal
+       and align it with Dan's explicit intent before adding or implementing
+       it.
+    - `stratum`: `L4 Governance`.
+    - `origin_task`: `T-SDLC-STRICT-BUG-VS-FEATURE-SCOPE`.
+    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/dst-hunt-loop.md` §4,
+      `skills/symbiote-sdlc/references/gates.md` §9, and
+      `skills/symbiote-sdlc/references/recursive-ratchet.md` §4) (`active`).
+    - `Revisit when:` automated plan-triage checks validate that every
+      `T-BUG-*` entry links to an existing `@TAG` scenario, invariant, or
+      ratified contract and reject unproposed feature scope automatically.
 - **Prevention-first work prioritization:** Stabilize and harden existing
     functionality before extending the system with new features, prioritizing
     prevention and faster detection ahead of point-by-point fixes in this exact
