@@ -270,9 +270,11 @@ fn a_task_that_passes_thirty_minutes_warns_once_and_can_finish() -> Result<(), S
 fn the_default_poll_budget_allows_the_worker_to_reach_the_hard_limit() -> Result<(), String> {
     let (ended, failures) = run_task_of(61, "50", "job_failed")?;
     assert!(!ended);
-    assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(failures[0].contains("\"reason\":\"timed_out\""));
-    assert!(failures[0].contains("--task-timeout PT1H"));
+    assert_eq!(failures.len(), 3, "{failures:?}");
+    for failure in failures {
+        assert!(failure.contains("\"reason\":\"timed_out\""));
+        assert!(failure.contains("--task-timeout PT1H"));
+    }
     Ok(())
 }
 

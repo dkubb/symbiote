@@ -62,7 +62,7 @@ pub enum StatusDisposition {
     /// Durable event log contains zero accepted `SessionStarted` facts.
     #[verin(wire = "not_started")]
     NotStarted,
-    /// `Session` has admitted live `Job`s, auto-finalizing `CancelObserved` `Job`s, queued `Created` `Job`s, ready transitions, or pending `Splice`s.
+    /// The session has work to do or a live writer waiting to retry a task.
     #[verin(wire = "active")]
     Active,
     /// `Session` is stranded on `InDoubt` `Job`s with zero live admitted `Job`s or ready work and requires `sym reconcile`.
@@ -678,7 +678,19 @@ fn classify_status_disposition(
     {
         return StatusDisposition::Corrupt;
     }
-    match classify_capacity_progress(view, plan.scheduler_policy()) {
+    let capacity = classify_capacity_progress(view, plan.scheduler_policy());
+    // Retry timers belong to the writer and leave no event in the log.
+    if matches!(
+        capacity,
+        CapacityProgressState::BlockedByAdmitted
+            | CapacityProgressState::Stuck
+            | CapacityProgressState::Idle
+    ) && writer_lock == WriterLockState::Active
+        && jobs.iter().any(|job| job.phase == JobPhase::Failed)
+    {
+        return StatusDisposition::Active;
+    }
+    match capacity {
         CapacityProgressState::NotStarted => StatusDisposition::NotStarted,
         CapacityProgressState::CanProgress => StatusDisposition::Active,
         CapacityProgressState::BlockedByAdmitted => {

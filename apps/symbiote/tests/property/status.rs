@@ -155,10 +155,10 @@ mod inspect_session_status {
             };
             let expected = match scenario {
                 0 if drop_writer => StatusDisposition::InDoubt,
-                0 | 2 => StatusDisposition::Active,
                 1 => StatusDisposition::InDoubt,
                 3 => StatusDisposition::Completed,
-                4 => StatusDisposition::Idle,
+                4 if drop_writer => StatusDisposition::Idle,
+                0 | 2 | 4 => StatusDisposition::Active,
                 _ => StatusDisposition::Stuck,
             };
             prop_assert_eq!(summary.session_id, Some(session_id));

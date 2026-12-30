@@ -2008,10 +2008,15 @@ fn scenario_temp_dir_preserves_preexisting_marker_on_collision_and_early_error()
 
 fn run_failed_plan_job_ndjson(opts: &RunPlanOptions, runner: FakeProcessRunner) -> Option<Value> {
     let mut lines = Vec::new();
-    let res = execute_plan_with_spawner(
+    let clock = ManualClock::new();
+    let res = execute_plan_with_spawner_and_clock(
         opts,
         ThreadedProcessSpawner::new(runner),
-        std::thread::sleep,
+        &clock,
+        |delay| {
+            std::thread::yield_now();
+            let _ = clock.advance(delay);
+        },
         |line| lines.push(line.to_owned()),
     );
     assert_eq!(res, Err(AppError::SessionHalted(HaltKind::Idle)));
@@ -4277,6 +4282,54 @@ fn verify_app_26_other_cli_json_subcommands(
     Some(())
 }
 
+struct GoldenSpawner(FakeProcessRunner);
+
+impl symbiote_adapter_cli::ProcessSpawner for GoldenSpawner {
+    type Handle = PromptCaptureHandle;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        self.0.run(spec).map(|output| PromptCaptureHandle(Some(output)))
+    }
+}
+
+fn run_app_26_retry(
+    opts: &RunPlanOptions,
+    mut on_line: impl FnMut(&str),
+) -> Option<PlanExecutionOutput> {
+    let clock = ManualClock::new();
+    let mut run = |opts: &RunPlanOptions, runner| {
+        execute_plan_with_spawner_and_clock(
+            opts,
+            GoldenSpawner(runner),
+            &clock,
+            |duration| {
+                let _ = clock.advance(duration);
+            },
+            &mut on_line,
+        )
+    };
+    let mut exhausted = FakeProcessRunner::new();
+    for _ in 0..3 {
+        exhausted.push_stdout("");
+    }
+    let limit = run(&RunPlanOptions { state_dir: None, ..opts.clone() }, exhausted);
+    assert!(matches!(limit, Err(AppError::InvalidConfig { field: "run-plan", .. })));
+
+    let mut runner = FakeProcessRunner::new();
+    runner.push_stdout("");
+    runner.push_stdout(
+        json!({
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": json!({ "outcome": 1, "context_delta": ["done:t1"] }).to_string()
+            }
+        })
+        .to_string(),
+    );
+    assert_executed(run(opts, runner), "app_26 live run")
+}
+
 /// Bound to `spec/features/app.feature` (`@APP-26`).
 #[test]
 fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_fixtures() {
@@ -4296,14 +4349,14 @@ fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_f
         // 2. Checked-in run_plan_ndjson_v1.jsonl golden fixture matches every Fact NDJSON variant.
         let ndjson_golden_lines: Vec<&str> =
             include_str!("../fixtures/run_plan_ndjson_v1.jsonl").lines().collect();
-        assert_eq!(ndjson_golden_lines.len(), 24);
-        let mut golden_keys_by_event = std::collections::BTreeMap::<String, Vec<String>>::new();
+        assert_eq!(ndjson_golden_lines.len(), 27);
+        let mut golden_shapes = std::collections::BTreeSet::new();
         for line in &ndjson_golden_lines {
             let val: Value = serde_json::from_str(line).ok()?;
             assert_eq!(val["format_version"].as_u64(), Some(expected_version));
             let event_name = val["event"].as_str()?.to_owned();
-            let _ =
-                golden_keys_by_event.entry(event_name).or_insert_with(|| sorted_json_keys(&val));
+            // Both job_retried and halted have two distinct shapes.
+            let _ = golden_shapes.insert((event_name, sorted_json_keys(&val)));
         }
 
         let dir = ScenarioTempDir::new("app-26-cli-versioning").ok()?;
@@ -4322,17 +4375,6 @@ fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_f
         // 3. Live durable run-plan execution + sym status --json match v1 golden fixture schemas.
         let state_path = dir.0.join("state");
         let state_dir = StateDirPath::try_new(state_path.to_str()?.to_owned()).ok()?;
-        let mut runner = FakeProcessRunner::new();
-        runner.push_stdout(
-            json!({
-                "type": "item.completed",
-                "item": {
-                    "type": "agent_message",
-                    "text": json!({ "outcome": 1, "context_delta": ["done:t1"] }).to_string()
-                }
-            })
-            .to_string(),
-        );
         let opts = RunPlanOptions {
             plan_path: plan_path.clone(),
             provider: CliProviderChoice::Codex,
@@ -4355,19 +4397,31 @@ fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_f
             format: OutputFormat::Json,
         };
         let mut live_ndjson = Vec::new();
-        let output = run_tracked_plan_with_manual_clock(
-            &opts,
-            runner,
-            |line| live_ndjson.push(line.to_owned()),
-            "app_26 live run",
-        )?;
-        assert_ne!(live_ndjson.len(), 0);
+        let output = run_app_26_retry(&opts, |line| live_ndjson.push(line.to_owned()))?;
+        let mut retries = Vec::new();
         for line in &live_ndjson {
             let val: Value = serde_json::from_str(line).ok()?;
             assert_eq!(val["format_version"].as_u64(), Some(expected_version));
             let event_name = val["event"].as_str()?;
-            assert_eq!(golden_keys_by_event.get(event_name), Some(&sorted_json_keys(&val)));
+            if matches!(event_name, "retry_wait" | "job_retried" | "retry_limit_reached") {
+                assert_eq!(val["task_id"], "T-1");
+                retries.push(event_name.to_owned());
+            }
+            let shape = (event_name.to_owned(), sorted_json_keys(&val));
+            assert!(golden_shapes.contains(&shape), "{line}");
         }
+        assert_eq!(
+            retries,
+            [
+                "retry_wait",
+                "job_retried",
+                "retry_wait",
+                "job_retried",
+                "retry_limit_reached",
+                "retry_wait",
+                "job_retried"
+            ]
+        );
 
         let live_plan_json: Value = serde_json::from_str(&symbiote::format_plan_execution_output(
             &output,

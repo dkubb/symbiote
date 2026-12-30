@@ -11,7 +11,7 @@
 //!
 //! After each run and reconcile:
 //! - each event that was ever printed before a fault is in the log;
-//! - an attempt ends once and only a provider failure from a prior run may be retried;
+//! - an attempt ends once and only transient provider failures can be retried in the same run;
 //! - `sym status` says completed only if each task ended well, idle only if a task failed, and
 //!   that nothing started only if the log is empty and no event was printed. It never says
 //!   corrupt or stuck.
@@ -175,12 +175,18 @@ impl World {
         &mut self,
         before: &BTreeSet<String>,
         seen: &BTreeMap<String, u32>,
+        first_line: usize,
     ) -> Result<(), String> {
         let ids = self.log_ids()?;
         if let Some(gone) = self.printed.difference(&ids).next() {
             return Err(format!("event {gone} was printed, and is lost"));
         }
-        let mut ends = ends_in_log(&self.session.state_dir, &self.session.model, before)?;
+        let mut ends = ends_in_log(
+            &self.session.state_dir,
+            &self.session.model,
+            before,
+            &self.session.trace[first_line..],
+        )?;
         for (task, end) in &mut ends {
             let now = starts_of(&self.session.world, task);
             // A power loss can take an end that no one saw. Then the task may start again.
@@ -249,7 +255,7 @@ impl World {
                 return Err("a reconcile lost events that were in the log".to_owned());
             }
         }
-        self.check_log(&before, &BTreeMap::new())
+        self.check_log(&before, &BTreeMap::new(), self.session.trace.len())
     }
 
     /// Run or resume the session. `None` is a fault.
@@ -260,6 +266,7 @@ impl World {
         power_fails: bool,
     ) -> Result<Option<Result<Vec<String>, AppError>>, String> {
         let before = self.log_ids()?;
+        let first_line = self.session.trace.len();
         let settings = self.settings.clone();
         let power = Rc::clone(&self.power);
         let mut printed = Vec::new();
@@ -289,7 +296,7 @@ impl World {
         self.tell(format_args!("; {} events", printed.len()));
         printed.truncate(lost.unwrap_or(usize::MAX));
         self.printed.extend(printed);
-        self.check_log(&before, &seen)?;
+        self.check_log(&before, &seen, first_line)?;
         if lost.is_some() {
             return Ok(None);
         }

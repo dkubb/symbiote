@@ -1,25 +1,54 @@
-//! Restore replacement prompts and retry the failures present at resume.
+//! Retry failed plan steps in this run and restore replacements on resume.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::OccupiedEntry;
 
-use symbiote_adapter_cli::{CapabilityTaskRouter, ProcessSpawner, TaskRouteKey};
+use symbiote_adapter_cli::{CapabilityTaskRouter, CliFailureClass, ProcessSpawner, TaskRouteKey};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
     ExecutionView, Fact, FailureKind, JobId, JobRecord, ROOT_SCOPE_ID, SessionId,
 };
 use symbiote_plan::TaskId;
-use symbiote_runtime::{ClockPort, EventLogStore, TempIdPort};
+use symbiote_runtime::{ClockPort, EventLogStore, MonotonicInstant, TempIdPort};
 
-use super::execution::{PlanCoordinator, PlanLoopParams};
+use super::execution::{LoopMode, PlanCoordinator, PlanLoopParams, TelemetryEmissionTracker};
 use super::ndjson::{default_failure_summary, plan_fact_progress_json};
 use super::routing::{
     checked_prompt_text, insert_plan_route, render_task_instructions, task_route,
 };
 use super::types::CompiledStepSummary;
+use crate::format::CliOutputFormatVersion;
 use crate::session::AppError;
 
+/// The pause after the first and after the second failure of a step.
+const RETRY_DELAYS_MS: [u64; 2] = [30_000, 120_000];
+
 /// Independent of the work and verification steps unrolled by the plan compiler.
-const MAX_FAILED_TRIES: usize = 3;
+const MAX_FAILED_TRIES: usize = RETRY_DELAYS_MS.len() + 1;
+
+/// The coordinator can reject a report for a different reason, for example
+/// when the context is full. Only the accepted failure can authorize a retry.
+/// The durable report metadata in `failed_steps` also rules out "not done".
+pub(super) fn transient(class: CliFailureClass, accepted: FailureKind) -> bool {
+    if class.failure_kind() != accepted {
+        return false;
+    }
+    match class {
+        CliFailureClass::ProcessExit
+        | CliFailureClass::ProviderError
+        | CliFailureClass::EmptyOutput
+        | CliFailureClass::MalformedOutput
+        | CliFailureClass::MissingAssistantText
+        | CliFailureClass::TimedOut
+        | CliFailureClass::LivenessTimedOut => true,
+        CliFailureClass::UnroutedJob
+        | CliFailureClass::PromptTooLarge
+        | CliFailureClass::SpawnFailed
+        | CliFailureClass::PollFailed
+        | CliFailureClass::ValidationRejected
+        | CliFailureClass::Cancelled => false,
+    }
+}
 
 pub(super) fn plan_step<'a>(
     record: &JobRecord,
@@ -31,7 +60,7 @@ pub(super) fn plan_step<'a>(
     })
 }
 
-struct FailedStep<'a> {
+pub(super) struct FailedStep<'a> {
     step: &'a CompiledStepSummary,
     task: &'a TaskId,
     job: JobId,
@@ -42,6 +71,10 @@ struct FailedStep<'a> {
 }
 
 impl FailedStep<'_> {
+    const fn eligible(&self) -> bool {
+        self.can_retry && self.failures < MAX_FAILED_TRIES
+    }
+
     /// Rebuild even after a crash between replacement and dispatch. Only the
     /// route changes. The task binding and the context from dependencies stay intact.
     fn restore_prompt(&self, router: &mut CapabilityTaskRouter) -> Result<(), AppError> {
@@ -105,10 +138,106 @@ fn failed_steps<'a, S: EventLogStore>(
     failures.into_values()
 }
 
+/// Only the wake time is local to this run. Until the replacement is
+/// accepted the last durable event for this attempt is still `JobFailed`.
+/// Equal deadlines must retain every sibling, in job order.
+#[derive(Default)]
+pub(super) struct RetryQueue<'a>(BTreeMap<(MonotonicInstant, JobId), FailedStep<'a>>);
+
+impl<'a> RetryQueue<'a> {
+    pub(super) fn schedule<S, C, SP, Clk, T, A>(
+        &mut self,
+        coord: &PlanCoordinator<S, C, SP, Clk, T, A>,
+        session: SessionId,
+        steps: &'a [CompiledStepSummary],
+        job: JobId,
+        mode: LoopMode,
+    ) -> Option<String>
+    where
+        S: EventLogStore,
+        SP: ProcessSpawner,
+        Clk: ClockPort + Clone,
+        T: TempIdPort,
+    {
+        let worker = coord.worker();
+        let failure = failed_steps(coord.view(), coord.store(), session, steps)
+            .find(|failure| failure.job == job)
+            .filter(|failure| failure.can_retry)?;
+        let diagnostic = worker.cli_inner().failure_diagnostic(job);
+        let mut notice = serde_json::json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+            "task_id": failure.task.as_str(),
+            "job_id": job.as_u64(),
+            "reason": failure.reason.as_str(),
+            "failure_class": diagnostic.map_or(failure.reason.as_str(), |d| d.class().as_str()),
+            "diagnostic": diagnostic.map_or(default_failure_summary(failure.reason), |d| d.summary()),
+        });
+        let Some(&delay) = RETRY_DELAYS_MS.get(failure.failures - 1) else {
+            notice["event"] = "retry_limit_reached".into();
+            notice["attempts"] = failure.failures.into();
+            notice["max_tries"] = MAX_FAILED_TRIES.into();
+            return Some(notice.to_string());
+        };
+        if !transient(diagnostic?.class(), failure.reason) {
+            return None;
+        }
+        let clock = worker.clock();
+        let deadline = clock.now().saturating_add_millis(delay);
+        let _ = self.0.insert((deadline, job), failure);
+        // Draining leaves the retry for resume. Announce only waits this run can start.
+        matches!(mode, LoopMode::Normal).then(|| {
+            let until = clock.now_epoch_millis().saturating_add_millis(delay);
+            notice["event"] = "retry_wait".into();
+            notice["delay_ms"] = delay.into();
+            notice["retry_at_epoch_ms"] = until.as_millis().into();
+            notice.to_string()
+        })
+    }
+
+    pub(super) fn deadline(&self) -> Option<MonotonicInstant> {
+        self.0.first_key_value().map(|(&(deadline, _), _)| deadline)
+    }
+
+    pub(super) fn pop_due(&mut self, now: MonotonicInstant) -> Option<FailedStep<'a>> {
+        self.0
+            .first_entry()
+            .filter(|entry| now.has_reached(entry.key().0))
+            .map(OccupiedEntry::remove)
+    }
+}
+
+pub(super) fn retry_step<S, C, SP, Clk, T, A>(
+    coord: &mut PlanCoordinator<S, C, SP, Clk, T, A>,
+    failure: &FailedStep<'_>,
+    params: &PlanLoopParams<'_>,
+    telemetry: &mut TelemetryEmissionTracker,
+) -> Result<String, AppError>
+where
+    S: EventLogStore,
+    SP: ProcessSpawner,
+    Clk: ClockPort + Clone,
+    T: TempIdPort,
+{
+    failure
+        .restore_prompt(coord.worker_mut().task_router_mut())
+        .and_then(|()| coord.retry_job(failure.job, failure.event).map_err(AppError::from))
+        .map(|accepted| {
+            telemetry.observe_fact(coord.worker().clock().now(), accepted.payload(), None, None);
+            let mut line = plan_fact_progress_json(&accepted, params.compiled, None, None);
+            line["task_id"] = failure.task.as_str().into();
+            line["reason"] = failure.reason.as_str().into();
+            line["diagnostic"] = default_failure_summary(failure.reason).into();
+            line["attempt"] = (failure.failures + 1).into();
+            line["max_tries"] = MAX_FAILED_TRIES.into();
+            line.to_string()
+        })
+}
+
 pub(super) fn retry_failed_steps<S, C, SP, Clk, T, A>(
     coord: &mut PlanCoordinator<S, C, SP, Clk, T, A>,
     session: SessionId,
     params: &PlanLoopParams<'_>,
+    telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(), AppError>
 where
@@ -118,20 +247,11 @@ where
     T: TempIdPort,
 {
     failed_steps(coord.view(), coord.store(), session, params.steps).try_for_each(|failure| {
-        failure.restore_prompt(coord.worker_mut().task_router_mut()).and_then(|()| {
-            if !failure.can_retry || failure.failures >= MAX_FAILED_TRIES {
-                return Ok(());
-            }
-            coord.retry_job(failure.job, failure.event).map_err(AppError::from).map(|accepted| {
-                let mut line = plan_fact_progress_json(&accepted, params.compiled, None, None);
-                line["task_id"] = failure.task.as_str().into();
-                line["reason"] = failure.reason.as_str().into();
-                line["diagnostic"] = default_failure_summary(failure.reason).into();
-                line["attempt"] = (failure.failures + 1).into();
-                line["max_tries"] = MAX_FAILED_TRIES.into();
-                progress(&line.to_string());
-            })
-        })
+        if failure.eligible() {
+            retry_step(coord, &failure, params, telemetry).map(|line| progress(&line))
+        } else {
+            failure.restore_prompt(coord.worker_mut().task_router_mut())
+        }
     })
 }
 
@@ -144,7 +264,7 @@ pub(super) fn limit_error(
     let failure = failed_steps(view, store, session, steps)
         .find(|failure| failure.can_retry && failure.failures >= MAX_FAILED_TRIES)?;
     Some(AppError::InvalidConfig {
-        field: "resume",
+        field: "run-plan",
         detail: format!(
             "Task `{}` reached the retry limit of {MAX_FAILED_TRIES} attempts. Last failure: {}.",
             failure.task.as_str(),

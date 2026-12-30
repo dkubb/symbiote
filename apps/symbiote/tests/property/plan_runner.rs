@@ -5214,19 +5214,22 @@ mod complete_execution_and_runner {
                     }
                 },
             );
-            prop_assert!(matches!(result, Err(AppError::SessionHalted(HaltKind::Idle))));
+            let exhausted = matches!(result, Err(AppError::InvalidConfig { field: "run-plan", .. }));
+            prop_assert!(exhausted, "{result:?}");
             let half_ms = u64::from(seconds) * 500;
-            prop_assert_eq!(warnings.len(), 1);
-            prop_assert_eq!(warnings[0].0, half_ms);
-            prop_assert_eq!(&warnings[0].1["task_id"], "T-A");
-            prop_assert_eq!(&warnings[0].1["hard_limit"], hard.as_str());
+            prop_assert_eq!(warnings.len(), 3);
+            prop_assert_eq!(failures.len(), 3);
             let soft = format!("PT{}S", f64::from(seconds) / 2.0);
-            prop_assert_eq!(&warnings[0].1["soft_limit"], soft.as_str());
-            prop_assert_eq!(failures.len(), 1);
-            prop_assert_eq!(failures[0].0, half_ms * 2);
-            prop_assert_eq!(&failures[0].1["reason"], "timed_out");
             let diagnostic = format!("worker stopped at the hard limit (--task-timeout {hard})");
-            prop_assert_eq!(&failures[0].1["diagnostic"], diagnostic.as_str());
+            for (i, start) in [0, half_ms * 2 + 30_000, half_ms * 4 + 150_000].into_iter().enumerate() {
+                prop_assert_eq!(warnings[i].0, start + half_ms);
+                prop_assert_eq!(&warnings[i].1["task_id"], "T-A");
+                prop_assert_eq!(&warnings[i].1["hard_limit"], hard.as_str());
+                prop_assert_eq!(&warnings[i].1["soft_limit"], soft.as_str());
+                prop_assert_eq!(failures[i].0, start + half_ms * 2);
+                prop_assert_eq!(&failures[i].1["reason"], "timed_out");
+                prop_assert_eq!(&failures[i].1["diagnostic"], diagnostic.as_str());
+            }
         }
 
         #[test]
@@ -5655,15 +5658,17 @@ tasks:
                         String::new(),
                         "boom".to_owned(),
                     ));
+                    let clock = ManualClock::new();
                     let fail_res = crate::execute_plan_with_spawner_clock_and_temp_id(
                         &opts_fail,
-                        ThreadedProcessSpawner::new(fail_runner),
-                        ManualClock::new(),
+                        crate::SyncRunnerSpawner(&mut fail_runner),
+                        &clock,
                         OsTempIdPort::new(),
-                        |_| {},
+                        |duration| { let _ = clock.advance(duration); },
                         |_| {},
                     );
                     prop_assert!(fail_res.is_err());
+                    prop_assert_eq!(fail_runner.recorded().len(), 2);
 
                     // Pre-set interrupt flag on Transient AND Durable runs -> covers handle_interrupt_dyn + finish_interrupt_emission!
                     let mut opts_int_tr = opts_base.clone();
@@ -6187,6 +6192,7 @@ tasks:
                         &sw_compiled,
                         sw_policy,
                         StatePersistenceMode::Transient,
+                        &LoopProgress::default(),
                     );
                     let is_bs_stranded = matches!(bs_unrec, BudgetStopDisposition::Stranded(_));
                     prop_assert!(is_bs_stranded);
@@ -6223,8 +6229,7 @@ tasks:
                             LoopMode::Normal,
                             &mut sw_counts,
                             &mut sw_consec,
-                            &mut |_, _| {},
-                            &mut |_, _| {},
+                            &mut |_, _| Ok(()),
                             &mut |_| {},
                         );
                         let is_blk_id_err = matches!(blk_id, Err(AppError::JobsInDoubt(_)));
@@ -6369,7 +6374,7 @@ tasks:
                             },
                         )));
                         prop_assert_eq!(classify_terminal_view(sst.view()), Some(TerminalViewOutcome::Halted(HaltKind::Stuck)));
-                        let bs_stuck = classify_budget_stop(sst.view(), &compiled, policy, StatePersistenceMode::Transient);
+                        let bs_stuck = classify_budget_stop(sst.view(), &compiled, policy, StatePersistenceMode::Transient, &LoopProgress::default());
                         let is_bs_stuck = matches!(bs_stuck, BudgetStopDisposition::Halted(HaltKind::Stuck));
                         prop_assert!(is_bs_stuck);
                     }
@@ -6429,6 +6434,7 @@ tasks:
                                 &compiled,
                                 *c_par.policy(),
                                 StatePersistenceMode::Durable,
+                                &LoopProgress::default(),
                             );
                             let is_two_stranded = matches!(bs_two, BudgetStopDisposition::Stranded(ref l) if l.len() == 2);
                             prop_assert!(is_two_stranded);
@@ -6501,8 +6507,7 @@ tasks:
                             LoopMode::Normal,
                             &mut counts,
                             &mut consec,
-                            &mut |_, _| {},
-                            &mut |_, _| {},
+                            &mut |_, _| Ok(()),
                             &mut |s| lines.push(s.to_owned()),
                         );
                         prop_assert!(r_ref.is_ok());
@@ -6520,8 +6525,7 @@ tasks:
                             LoopMode::Normal,
                             &mut counts,
                             &mut consec,
-                            &mut |_, _| {},
-                            &mut |_, _| {},
+                            &mut |_, _| Ok(()),
                             &mut |s| lines.push(s.to_owned()),
                         );
                         prop_assert!(r_drop.is_ok());
@@ -6535,8 +6539,7 @@ tasks:
                             LoopMode::Normal,
                             &mut counts,
                             &mut consec,
-                            &mut |_, _| {},
-                            &mut |_, _| {},
+                            &mut |_, _| Ok(()),
                             &mut |s| lines.push(s.to_owned()),
                         );
                         let is_blk_err = matches!(blk_lim, Ok(Some(Err(_))));
@@ -6551,8 +6554,7 @@ tasks:
                             LoopMode::Normal,
                             &mut counts,
                             &mut consec,
-                            &mut |_, _| {},
-                            &mut |_, _| {},
+                            &mut |_, _| Ok(()),
                             &mut |s| lines.push(s.to_owned()),
                         );
                         prop_assert!(blk_ovf.is_err());
@@ -6565,8 +6567,7 @@ tasks:
                             LoopMode::Normal,
                             &mut counts,
                             &mut consec,
-                            &mut |_, _| {},
-                            &mut |_, _| {},
+                            &mut |_, _| Ok(()),
                             &mut |s| lines.push(s.to_owned()),
                         );
                         prop_assert!(r_stuck.is_err());
@@ -6578,8 +6579,7 @@ tasks:
                             LoopMode::Normal,
                             &mut counts,
                             &mut consec,
-                            &mut |_, _| {},
-                            &mut |_, _| {},
+                            &mut |_, _| Ok(()),
                             &mut |s| lines.push(s.to_owned()),
                         );
                         prop_assert!(r_idle.is_err());
@@ -6591,7 +6591,10 @@ tasks:
 }
 
 mod failure_retries {
-    use super::super::tests::failure_retries::{check_limit, check_not_done, check_parallel};
+    use super::super::tests::failure_retries::{
+        check_backoff, check_budget, check_classes, check_frozen_clock, check_limit,
+        check_not_done, check_parallel,
+    };
     use super::PropPlanDir;
     use proptest::prelude::*;
 
@@ -6601,6 +6604,77 @@ mod failure_retries {
         #[test]
         fn resumes_tasks_that_had_not_started_at_a_signal(ms in 1u64..=60_000) {
             super::super::tests::failure_retries::check_resume_after_signal(&PropPlanDir::new()?.0, ms)?;
+        }
+
+        #[test]
+        fn resumes_a_failure_on_either_side_of_the_tick_limit(delta in "[a-z]{1,32}", poll in 30_001u16..=60_000) {
+            for ticks in [3, 4] {
+                check_budget(&PropPlanDir::new()?.0, ticks, &delta)?;
+            }
+            super::super::tests::failure_retries::check_drain(&PropPlanDir::new()?.0, poll)?;
+        }
+
+        #[cfg(feature = "sim")]
+        #[test]
+        fn retries_before_reporting_a_stranded_sibling(code in 1u8..=255) {
+            for exhaust in [false, true] {
+                super::super::tests::failure_retries::check_in_doubt(&PropPlanDir::new()?.0, code, exhaust)?;
+            }
+        }
+
+        #[test]
+        fn reports_both_the_limit_and_a_sibling_gate_trial(code in 1u8..=255) {
+            super::super::tests::failure_retries::check_trial_and_limit(&PropPlanDir::new()?.0, code)?;
+        }
+
+        #[test]
+        fn reports_the_limit_even_when_the_budget_expires(prose in "[A-Za-z]{1,32}") {
+            super::super::tests::failure_retries::check_limit_during_drain(&PropPlanDir::new()?.0, &prose)?;
+        }
+
+        #[test]
+        fn stops_waiting_on_a_frozen_clock(start in 0u64..=u64::MAX - 30_000) {
+            check_frozen_clock(&PropPlanDir::new()?.0, start)?;
+        }
+
+        #[test]
+        fn uses_elapsed_time_when_a_wait_returns_early_or_late(step in 1u64..50) {
+            use super::super::tests::failure_retries::check_short_waits;
+            let dir = PropPlanDir::new()?;
+            check_short_waits(&dir.0, step)?;
+            check_short_waits(&dir.0, step + 50)?;
+        }
+
+        #[test]
+        fn uses_the_same_retry_times_for_every_poll_interval(poll in 1u16..=60_000) {
+            check_classes();
+            check_backoff(&PropPlanDir::new()?.0, poll)?;
+        }
+
+        #[test]
+        fn wakes_for_a_retry_while_polling_a_sibling(poll in 5_000u16..=60_000) {
+            super::super::tests::failure_retries::check_siblings(&PropPlanDir::new()?.0, poll)?;
+        }
+
+        #[cfg(feature = "sim")]
+        #[test]
+        fn counts_fork_recovery_separately_from_failed_attempts(code in 1u8..=255) {
+            super::super::tests::failure_retries::check_fork_resume(&PropPlanDir::new()?.0, code)?;
+        }
+
+        #[cfg(feature = "sim")]
+        #[test]
+        fn resumes_exactly_once_after_a_pause_is_cut_short(ms in 1u64..=29_999) {
+            use super::super::tests::failure_retries::check_stopped_wait;
+            check_stopped_wait(&PropPlanDir::new()?.0, ms, true)?;
+            check_stopped_wait(&PropPlanDir::new()?.0, ms + 30_000, false)?;
+        }
+
+        #[test]
+        fn retries_exactly_once_after_a_failed_log_sync(delta in "[a-z]{1,64}") {
+            for on_resume in [false, true] {
+                super::super::tests::failure_retries::check_unsynced_retry(&PropPlanDir::new()?.0, &delta, on_resume)?;
+            }
         }
 
         #[test]

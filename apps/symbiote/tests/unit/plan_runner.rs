@@ -66,6 +66,7 @@ impl SteppingTestClock {
 impl symbiote_runtime::ClockPort for SteppingTestClock {
     fn now(&self) -> symbiote_runtime::MonotonicInstant {
         let idx = self.calls.fetch_add(1, Ordering::AcqRel);
+        assert!(idx < 10_000, "runner polled the clock without making progress");
         if idx % 2 == 1 && self.step_ms > 0 {
             let _ = self.clock.advance_millis(self.step_ms);
         }
@@ -342,8 +343,7 @@ mod blocked_poll_count {
                     crate::plan_runner::execution::LoopMode::Normal,
                     &mut counts,
                     &mut consecutive,
-                    &mut |_, _| {},
-                    &mut |_, _| {},
+                    &mut |_, _| Ok(()),
                     &mut |_| {},
                 );
                 assert!(matches!(err, Err(AppError::InvalidConfig { field: "blocked_polls", .. })));
@@ -617,7 +617,7 @@ mod format_fact_progress_ndjson {
         let checked = (|| -> Option<()> {
             let golden_lines: Vec<&str> =
                 include_str!("../fixtures/run_plan_ndjson_v1.jsonl").lines().collect();
-            assert_eq!(golden_lines.len(), 24);
+            assert_eq!(golden_lines.len(), 27);
 
             let e19 = symbiote_event_log::EventId::try_new(1, 19).ok()?;
             let in_doubt = InDoubtJobList::try_new(vec![InDoubtJobSummary {
@@ -1387,11 +1387,13 @@ mod execute_plan_with_spawner_and_clock {
                 }
             },
         );
-        assert!(matches!(result, Err(AppError::SessionHalted(HaltKind::Idle))));
-        assert_eq!(clock.now().as_millis(), 1_000);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0]["failure_class"], "liveness_timed_out");
-        assert_eq!(messages[0]["diagnostic"], "local CLI subprocess produced no activity for 1s");
+        assert!(matches!(result, Err(AppError::InvalidConfig { field: "run-plan", .. })));
+        assert_eq!(clock.now().as_millis(), 153_000);
+        assert_eq!(messages.len(), 3);
+        for message in messages {
+            assert_eq!(message["failure_class"], "liveness_timed_out");
+            assert_eq!(message["diagnostic"], "local CLI subprocess produced no activity for 1s");
+        }
     }
 
     #[test]
@@ -1426,24 +1428,25 @@ mod execute_plan_with_spawner_and_clock {
                 }
             },
         );
-        assert!(matches!(result, Err(AppError::SessionHalted(HaltKind::Idle))));
-        assert_eq!(
-            warnings,
-            [(
-                500,
+        assert!(matches!(result, Err(AppError::InvalidConfig { field: "run-plan", .. })));
+        assert_eq!(warnings.len(), 3);
+        assert_eq!(failures.len(), 3);
+        for (index, start) in [0, 31_000, 152_000].into_iter().enumerate() {
+            assert_eq!(warnings[index].0, start + 500);
+            assert_eq!(
+                warnings[index].1,
                 json!({
-                    "format_version": 1, "event": "task_soft_limit", "job_id": 1, "task_id": "T-A",
+                    "format_version": 1, "event": "task_soft_limit", "job_id": index + 1, "task_id": "T-A",
                     "try_number": 1, "soft_limit": "PT0.5S", "hard_limit": "PT1S",
                 })
-            )]
-        );
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].0, 1_000);
-        assert_eq!(failures[0].1["failure_class"], "timed_out");
-        assert_eq!(
-            failures[0].1["diagnostic"],
-            "worker stopped at the hard limit (--task-timeout PT1S)"
-        );
+            );
+            assert_eq!(failures[index].0, start + 1_000);
+            assert_eq!(failures[index].1["failure_class"], "timed_out");
+            assert_eq!(
+                failures[index].1["diagnostic"],
+                "worker stopped at the hard limit (--task-timeout PT1S)"
+            );
+        }
     }
 
     #[test]
@@ -6988,6 +6991,7 @@ tasks:
                 &ext_compiled,
                 policy,
                 crate::plan_runner::execution::StatePersistenceMode::Durable,
+                &crate::plan_runner::execution::LoopProgress::default(),
             );
             assert!(matches!(
                 ext_stop,
@@ -7013,6 +7017,7 @@ tasks:
                 &fork_compiled,
                 policy,
                 crate::plan_runner::execution::StatePersistenceMode::Durable,
+                &crate::plan_runner::execution::LoopProgress::default(),
             );
             assert!(matches!(
                 fork_stop,
@@ -7084,6 +7089,7 @@ tasks:
                 &three_compiled,
                 policy3,
                 crate::plan_runner::execution::StatePersistenceMode::Durable,
+                &crate::plan_runner::execution::LoopProgress::default(),
             );
             assert!(matches!(
                 spare_stop,
@@ -7095,6 +7101,7 @@ tasks:
                 &three_compiled,
                 policy3,
                 crate::plan_runner::execution::StatePersistenceMode::Transient,
+                &crate::plan_runner::execution::LoopProgress::default(),
             );
             assert!(matches!(
                 transient_stop,
@@ -7914,8 +7921,7 @@ tasks:
                 super::super::execution::LoopMode::Normal,
                 &mut counts,
                 &mut consecutive_blocked,
-                &mut |_, _| {},
-                &mut |_, _| {},
+                &mut |_, _| Ok(()),
                 &mut |line| lines.push(line.to_owned()),
             )
             .ok()?;
@@ -7929,8 +7935,7 @@ tasks:
                 super::super::execution::LoopMode::Normal,
                 &mut counts,
                 &mut consecutive_blocked,
-                &mut |_, _| {},
-                &mut |_, _| {},
+                &mut |_, _| Ok(()),
                 &mut |line| lines.push(line.to_owned()),
             )
             .ok()?;
@@ -7990,8 +7995,7 @@ tasks:
                 super::super::execution::LoopMode::Normal,
                 &mut counts,
                 &mut consecutive_blocked,
-                &mut |_, _| {},
-                &mut |_, _| {},
+                &mut |_, _| Ok(()),
                 &mut |line| lines.push(line.to_owned()),
             )
             .ok()?;
@@ -8231,6 +8235,7 @@ tasks:
                 &fork_compiled,
                 policy2,
                 crate::plan_runner::execution::StatePersistenceMode::Durable,
+                &crate::plan_runner::execution::LoopProgress::default(),
             );
             assert!(matches!(
                 two_stop,
@@ -10740,6 +10745,7 @@ pub(super) mod execute_plan_with_ports {
         let first = 16 * u64::from(poll_ms);
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0]["elapsed_ms"], first);
+        assert_eq!(notices[0]["remaining_blocked_polls"], opts.max_blocked_polls.as_usize() - 17);
         assert_eq!(notices[0]["deadline_epoch_ms"], 3_600_000);
         assert_eq!(notices[0]["last_error"], denied);
         assert_eq!(notices[0]["answer_held"], exited);
@@ -11521,8 +11527,13 @@ mod execute_plan_with_ports_tests {
 
 pub(super) mod failure_retries {
     use super::*;
+    use core::sync::atomic::AtomicBool;
     use symbiote::SyncRunnerSpawner;
-    use symbiote_adapter_cli::{CliTimeoutSecs, ExitCode};
+    use symbiote_adapter_cli::{CliFailureClass, CliTimeoutSecs, ExitCode};
+    use symbiote_runtime::{ClockPort as _, EpochMillis, ManualClock, MonotonicInstant};
+
+    const SINGLE: &str = "tasks:\n- id: T-A\n  title: Work\n  status: pending\n";
+    const PARALLEL: &str = "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n";
 
     fn fixture(dir: &Path, plan: &str) -> io::Result<RunPlanOptions> {
         let path = dir.join("tasks.yaml");
@@ -11542,13 +11553,18 @@ pub(super) mod failure_retries {
         runner: &mut FakeProcessRunner,
         retries: &mut Vec<Value>,
     ) -> Result<PlanExecutionOutput, AppError> {
-        execute_plan_with_spawner(
+        let clock = ManualClock::new();
+        execute_plan_with_spawner_and_clock(
             opts,
             SyncRunnerSpawner(runner),
-            |_| {},
+            &clock,
+            |duration| {
+                let _ = clock.advance(duration);
+                assert!(clock.now().as_millis() <= 150_000);
+            },
             |line| {
                 let value: Value = serde_json::from_str(line).expect("progress");
-                if value["event"] == "job_retried" {
+                if matches!(value["event"].as_str(), Some("job_retried" | "retry_limit_reached")) {
                     retries.push(value);
                 }
             },
@@ -11599,9 +11615,803 @@ pub(super) mod failure_retries {
         Ok(())
     }
 
+    pub(crate) fn check_budget(dir: &Path, ticks: usize, delta: &str) -> io::Result<()> {
+        let mut opts = fixture(dir, SINGLE)?;
+        opts.max_ticks = MaxTicks::try_from_usize(ticks).expect("tick limit");
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout("");
+        runner.push_stdout(agy_ok(delta));
+        let clock = ManualClock::new();
+        let mut events = Vec::new();
+        let stopped = execute_plan_with_spawner_and_clock(
+            &opts,
+            SyncRunnerSpawner(&mut runner),
+            &clock,
+            |duration| {
+                let _ = clock.advance(duration);
+            },
+            |line| events.push(serde_json::from_str::<Value>(line).expect("progress")),
+        );
+        assert_eq!(
+            stopped,
+            Err(AppError::TickBudgetExceeded {
+                limit: opts.max_ticks,
+                resumability: BudgetStopResumability::Resumable,
+            })
+        );
+        assert_eq!(clock.now(), MonotonicInstant::ZERO);
+        assert_eq!(runner.recorded().len(), 1);
+        assert!(events.iter().any(|e| e["event"] == "job_failed"));
+        assert_eq!(events.iter().any(|e| e["event"] == "retry_wait"), ticks == 4);
+        assert!(!events.iter().any(|e| e["event"] == "halted" || e["event"] == "job_retried"));
+        opts.max_ticks = MaxTicks::const_new::<32>();
+        opts.resume = ResumeMode::Resume;
+        let mut retries = Vec::new();
+        let result = run(&opts, &mut runner, &mut retries);
+        let Ok(PlanExecutionOutput::Executed(summary)) = result else {
+            return Err(io::Error::other(format!("resume: {result:?}")));
+        };
+        assert_eq!(&summary.final_context.items()[1..], [delta]);
+        assert_eq!(runner.recorded().len(), 2);
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0]["attempt"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stops_at_the_tick_budget_for_a_failure_before_or_during_drain() -> io::Result<()> {
+        for ticks in [2, 3, 4] {
+            check_budget(&TempPlanDir::new("retry-budget")?.path, ticks, "done")?;
+        }
+        check_drain(&TempPlanDir::new("retry-drain")?.path, 60_000)
+    }
+
+    pub(crate) fn check_limit_during_drain(dir: &Path, invalid: &str) -> io::Result<()> {
+        let mut opts = fixture(dir, PARALLEL)?;
+        let mut runner = FakeProcessRunner::new();
+        for _ in 0..2 {
+            runner.push_stdout(invalid);
+            runner.push_stdout(invalid);
+            assert_eq!(
+                run(&opts, &mut runner, &mut Vec::new()),
+                Err(AppError::SessionHalted(HaltKind::Idle))
+            );
+            opts.resume = ResumeMode::Resume;
+        }
+        // Only the first replacement is submitted before the budget runs out.
+        opts.max_ticks = MaxTicks::const_new::<1>();
+        runner.push_stdout("");
+        let mut notices = Vec::new();
+        let result = run(&opts, &mut runner, &mut notices);
+
+        assert_eq!(
+            result,
+            Err(AppError::TickBudgetExceeded {
+                limit: opts.max_ticks,
+                resumability: BudgetStopResumability::Resumable,
+            })
+        );
+        assert_eq!(runner.recorded().len(), 5);
+        assert_eq!(notices.len(), 3);
+        assert_eq!(notices[2]["event"], "retry_limit_reached");
+        assert_eq!(notices[2]["task_id"], "T-A");
+        assert_eq!(notices[2]["job_id"], notices[0]["replacement_job_id"]);
+        Ok(())
+    }
+
+    #[test]
+    fn reports_the_third_failure_while_draining_at_the_tick_limit() -> io::Result<()> {
+        check_limit_during_drain(&TempPlanDir::new("limit-drain")?.path, "refused")
+    }
+
+    pub(crate) fn check_drain(dir: &Path, poll: u16) -> io::Result<()> {
+        let mut opts = fixture(dir, PARALLEL)?;
+        opts.max_ticks = MaxTicks::const_new::<10>();
+        opts.poll_ms = poll.to_string().parse().expect("poll");
+        let clock = ManualClock::new();
+        let mut starts = Vec::new();
+        let mut notices = Vec::new();
+        let stopped = execute_plan_with_spawner_and_clock(
+            &opts,
+            Siblings { clock: &clock, starts: &mut starts },
+            &clock,
+            |duration| {
+                let _ = clock.advance(duration);
+            },
+            |line| {
+                let event: Value = serde_json::from_str(line).expect("progress");
+                if event["event"] == "retry_wait" {
+                    notices.push(event["task_id"].clone());
+                }
+            },
+        );
+        assert_eq!(
+            stopped,
+            Err(AppError::TickBudgetExceeded {
+                limit: opts.max_ticks,
+                resumability: BudgetStopResumability::Resumable,
+            })
+        );
+        assert_eq!(notices, ["T-A"]);
+        assert_eq!(starts, [("T-A", 0), ("T-B", 0)]);
+        assert_eq!(clock.now().as_millis(), u64::from(poll));
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    pub(crate) fn check_in_doubt(dir: &Path, code: u8, exhaust: bool) -> io::Result<()> {
+        use symbiote_sim::{run_until_simulated_crash, simulate_crash};
+
+        let mut opts = fixture(dir, PARALLEL)?;
+        opts.max_blocked_polls = MaxBlockedPolls::const_new::<1>();
+        let clock = ManualClock::new();
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(agy_ok("lost"));
+        let crashed = run_until_simulated_crash(|| {
+            execute_plan_with_spawner_and_clock(
+                &opts,
+                SyncRunnerSpawner(&mut runner),
+                &clock,
+                |_| {},
+                |line| {
+                    let event: Value = serde_json::from_str(line).expect("progress");
+                    if event["event"] == "job_submitted" && event["job_id"] == 2 {
+                        simulate_crash();
+                    }
+                },
+            )
+        });
+        assert!(crashed.is_err());
+        assert_eq!(runner.recorded().len(), 1);
+        opts.resume = ResumeMode::Resume;
+        runner.push_output(ProcessOutput::new(ProcessExit::Exited(ExitCode::new(code)), "", ""));
+        if exhaust {
+            runner.push_stdout("");
+            runner.push_stdout("");
+        } else {
+            runner.push_stdout(agy_ok("finished"));
+        }
+        let mut events = Vec::new();
+        let state = opts.state_dir.as_ref().expect("durable session");
+        let stopped = execute_plan_with_spawner_and_clock(
+            &opts,
+            SyncRunnerSpawner(&mut runner),
+            &clock,
+            |duration| {
+                let _ = clock.advance(duration);
+                assert!(clock.now().as_millis() <= 150_000);
+            },
+            |line| {
+                let event: Value = serde_json::from_str(line).expect("progress");
+                if event["event"] == "retry_wait" {
+                    let status = crate::inspect_session_status(state).expect("waiting session");
+                    assert_eq!(status.disposition, crate::StatusDisposition::Active);
+                }
+                if event["event"] == "halted" {
+                    let status = crate::inspect_session_status(state).expect("halted session");
+                    let expected = if exhaust {
+                        crate::StatusDisposition::Active
+                    } else {
+                        crate::StatusDisposition::InDoubt
+                    };
+                    assert_eq!(status.disposition, expected);
+                }
+                if event["event"] == "retry_limit_reached" {
+                    assert_eq!(event["task_id"], "T-B");
+                    assert_eq!(event["job_id"], 5);
+                }
+                if let Some(
+                    name @ ("retry_wait"
+                    | "job_retried"
+                    | "job_succeeded"
+                    | "job_failed"
+                    | "retry_limit_reached"
+                    | "halted"),
+                ) = event["event"].as_str()
+                {
+                    events.push((name.to_owned(), clock.now().as_millis()));
+                }
+            },
+        );
+        assert!(
+            matches!(&stopped, Err(AppError::JobsInDoubt(jobs))
+            if jobs.len() == 1 && jobs[0].job_id.as_u64() == 2),
+            "{stopped:?}"
+        );
+        assert_eq!(runner.recorded().len(), if exhaust { 4 } else { 3 });
+        let status = crate::inspect_session_status(state).expect("stranded session");
+        assert_eq!(status.disposition, crate::StatusDisposition::InDoubt);
+        let mut expected = vec![("job_failed", 0), ("retry_wait", 0), ("job_retried", 30_000)];
+        if exhaust {
+            expected.extend([
+                ("job_failed", 30_000),
+                ("retry_wait", 30_000),
+                ("job_retried", 150_000),
+                ("job_failed", 150_000),
+                ("retry_limit_reached", 150_000),
+                ("halted", 150_000),
+            ]);
+        } else {
+            expected.extend([("job_succeeded", 30_000), ("halted", 30_000)]);
+        }
+        assert!(events.iter().map(|(name, at)| (name.as_str(), *at)).eq(expected), "{events:?}");
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn uses_the_free_slot_for_a_retry_before_reporting_the_unowned_job() -> io::Result<()> {
+        check_in_doubt(&TempPlanDir::new("retry-in-doubt")?.path, 1, false)
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn reports_the_limit_before_halting_for_an_unowned_job() -> io::Result<()> {
+        check_in_doubt(&TempPlanDir::new("limit-in-doubt")?.path, 1, true)
+    }
+
+    pub(crate) fn check_trial_and_limit(dir: &Path, code: u8) -> io::Result<()> {
+        fs::create_dir(dir.join("work"))?;
+        let plan = dir.join("work/tasks.yaml");
+        fs::write(&plan, PARALLEL)?;
+        let gates = dir.join("checks.json");
+        fs::write(
+            &gates,
+            json!({"format_version": 1, "gates": [
+                {"program": "check", "fails_before_work": true}
+            ]})
+            .to_string(),
+        )?;
+        let opts = super::execute_plan_with_ports::options(&[
+            "run-plan",
+            &plan.to_string_lossy(),
+            "--state-dir",
+            &dir.join("state").to_string_lossy(),
+            "--capacity",
+            "2",
+            "--gate-spec",
+            &gates.to_string_lossy(),
+            "--max-task-tries",
+            "1",
+        ])?;
+        let state = opts.state_dir.as_ref().expect("durable session");
+        let mut runner = FakeProcessRunner::new();
+        // T-A's trial passes without work. T-B's trial fails, then its worker fails three times.
+        runner.push_stdout("");
+        for _ in 0..4 {
+            runner.push_output(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::new(code)),
+                "",
+                "",
+            ));
+        }
+        let clock = ManualClock::new();
+        let mut waits = Vec::new();
+        let mut limits = Vec::new();
+        let result = execute_plan_with_spawner_and_clock(
+            &opts,
+            SyncRunnerSpawner(&mut runner),
+            &clock,
+            |duration| {
+                let _ = clock.advance(duration);
+                assert!(clock.now().as_millis() <= 150_000);
+            },
+            |line| {
+                let value: Value = serde_json::from_str(line).expect("progress");
+                if value["event"] == "retry_wait" {
+                    waits.push(crate::inspect_session_status(state).expect("waiting").disposition);
+                }
+                if value["event"] == "retry_limit_reached" {
+                    limits.push(value["task_id"].clone());
+                }
+            },
+        );
+
+        assert_eq!(
+            result,
+            Err(AppError::InvalidConfig {
+                field: "gate_spec",
+                detail: "Gate `check` for task `T-A` passes without any work.".to_owned(),
+            })
+        );
+        assert_eq!(runner.recorded().len(), 5);
+        assert_eq!(clock.now().as_millis(), 150_000);
+        assert_eq!(waits, [crate::StatusDisposition::Active; 2]);
+        assert_eq!(limits, ["T-B"]);
+        assert_eq!(
+            crate::inspect_session_status(state).expect("halted").disposition,
+            crate::StatusDisposition::Stuck
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stays_active_during_retries_and_reports_the_gate_trial_at_halt() -> io::Result<()> {
+        check_trial_and_limit(&TempPlanDir::new("retry-trial")?.path, 1)
+    }
+
+    pub(crate) fn check_frozen_clock(dir: &Path, start: u64) -> io::Result<()> {
+        let mut opts = fixture(dir, SINGLE)?;
+        opts.state_dir = None;
+        let clock = ManualClock::frozen(MonotonicInstant::from_millis(start));
+        // A signal during the last wait is an interruption, not a broken clock.
+        for signal in [false, true] {
+            let mut runner = FakeProcessRunner::new();
+            runner.push_stdout("");
+            runner.push_stdout(agy_ok("too soon"));
+            let interrupt = AtomicBool::new(false);
+            let mut waits = 0;
+            let stopped = symbiote::execute_plan_with_spawner_clock_and_interrupt(
+                &opts,
+                SyncRunnerSpawner(&mut runner),
+                &clock,
+                &interrupt,
+                |_| {
+                    waits += 1;
+                    assert!(waits <= 600);
+                    interrupt.store(signal && waits == 600, Ordering::Release);
+                },
+                |_| {},
+            );
+            if signal {
+                assert!(matches!(stopped, Err(AppError::Interrupted { .. })), "{stopped:?}");
+            } else {
+                assert!(matches!(stopped, Err(AppError::InvalidConfig { field: "clock", .. })));
+            }
+            assert_eq!(waits, 600);
+            assert_eq!(runner.recorded().len(), 1);
+        }
+
+        let mut opts = fixture(dir, PARALLEL)?;
+        opts.state_dir = None;
+        opts.poll_ms = PollIntervalMs::const_new::<51>();
+        let clock = ManualClock::frozen(MonotonicInstant::ZERO);
+        let mut starts = Vec::new();
+        let mut polls = Vec::new();
+        let stopped = execute_plan_with_spawner_and_clock(
+            &opts,
+            Siblings { clock: &clock, starts: &mut starts },
+            &clock,
+            |duration| {
+                polls.push(duration.as_millis());
+                assert!(polls.len() <= 2);
+            },
+            |_| {},
+        );
+        assert!(matches!(stopped, Err(AppError::InvalidConfig { field: "clock", .. })));
+        assert_eq!(starts, [("T-A", 0), ("T-B", 0)]);
+        assert_eq!(polls, [50, 50]);
+        Ok(())
+    }
+
+    pub(crate) fn check_short_waits(dir: &Path, step_ms: u64) -> io::Result<()> {
+        let mut opts = fixture(dir, SINGLE)?;
+        opts.state_dir = None;
+        let clock = ManualClock::new();
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout("");
+        runner.push_stdout(agy_ok("done"));
+        let result = execute_plan_with_spawner_and_clock(
+            &opts,
+            SyncRunnerSpawner(&mut runner),
+            &clock,
+            |duration| {
+                assert!(!duration.is_zero());
+                let _ = clock.advance_millis(step_ms);
+            },
+            |_| {},
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(clock.now().as_millis(), 30_000_u64.div_ceil(step_ms) * step_ms);
+        assert_eq!(runner.recorded().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn bounds_waits_when_the_retry_clock_stops() -> io::Result<()> {
+        check_frozen_clock(&TempPlanDir::new("retry-stalled")?.path, 0)
+    }
+
+    #[test]
+    fn rechecks_the_deadline_after_early_and_late_wakes() -> io::Result<()> {
+        let dir = TempPlanDir::new("retry-wake")?;
+        check_short_waits(&dir.path, 49)?;
+        check_short_waits(&dir.path, 51)
+    }
+
+    pub(crate) fn check_classes() {
+        use super::super::retry::transient;
+        use symbiote_kernel::FailureKind;
+        for class in [
+            CliFailureClass::ProcessExit,
+            CliFailureClass::ProviderError,
+            CliFailureClass::EmptyOutput,
+            CliFailureClass::MalformedOutput,
+            CliFailureClass::MissingAssistantText,
+            CliFailureClass::TimedOut,
+            CliFailureClass::LivenessTimedOut,
+        ] {
+            for reason in [
+                FailureKind::CapabilityError,
+                FailureKind::ValidationRejected,
+                FailureKind::TimedOut,
+                FailureKind::Cancelled,
+            ] {
+                assert_eq!(transient(class, reason), class.failure_kind() == reason, "{class}");
+            }
+        }
+        for class in [
+            CliFailureClass::UnroutedJob,
+            CliFailureClass::PromptTooLarge,
+            CliFailureClass::SpawnFailed,
+            CliFailureClass::PollFailed,
+            CliFailureClass::ValidationRejected,
+            CliFailureClass::Cancelled,
+        ] {
+            assert!(!transient(class, class.failure_kind()), "{class}");
+        }
+    }
+
+    pub(crate) fn check_backoff(dir: &Path, poll: u16) -> io::Result<()> {
+        let mut opts = fixture(dir, SINGLE)?;
+        opts.state_dir = None;
+        opts.poll_ms = poll.to_string().parse().expect("poll");
+        opts.max_blocked_polls = MaxBlockedPolls::const_new::<1>();
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(r#"{"status":"ERROR","error":"private detail"}"#);
+        runner.push_stdout("{");
+        runner.push_stdout(r#"{"status":"SUCCESS"}"#);
+        runner.push_stdout(agy_ok("unexpected fourth start"));
+        let clock = Arc::new(ManualClock::at_epoch(
+            MonotonicInstant::ZERO,
+            EpochMillis::from_millis(1_700_000_000_000),
+        ));
+        let checked = SteppingTestClock::new(Arc::clone(&clock), 0);
+        let mut notices = Vec::new();
+        let mut failures = Vec::new();
+        let result = execute_plan_with_spawner_and_clock(
+            &opts,
+            SyncRunnerSpawner(&mut runner),
+            &checked,
+            |duration| {
+                assert!(!duration.is_zero() && duration.as_millis() <= 50);
+                let _ = clock.advance(duration);
+                assert!(clock.now().as_millis() <= 150_000);
+            },
+            |line| {
+                let value: Value = serde_json::from_str(line).expect("progress");
+                match value["event"].as_str() {
+                    Some("retry_wait" | "job_retried" | "retry_limit_reached") => {
+                        notices.push(value);
+                    }
+                    Some("job_failed") => {
+                        failures.push(clock.now().as_millis());
+                        // A slow progress sink consumes part of the wait.
+                        let _ = clock.advance_millis(20_000);
+                    }
+                    _ => {}
+                }
+            },
+        );
+        assert_eq!(result, Err(AppError::InvalidConfig {
+            field: "run-plan",
+            detail: "Task `T-A` reached the retry limit of 3 attempts. Last failure: validation_rejected.".to_owned(),
+        }));
+        assert_eq!(runner.recorded().len(), 3);
+        assert_eq!(failures, [0, 30_000, 150_000]);
+        // The first replacement has task fields that synthetic retries do not have.
+        let golden: Vec<_> =
+            include_str!("../fixtures/run_plan_ndjson_v1.jsonl").lines().skip(24).collect();
+        assert_eq!(notices.len(), 5);
+        assert_eq!(
+            [notices[0].to_string(), notices[1].to_string(), notices[4].to_string()],
+            golden.as_slice()
+        );
+        assert_eq!(notices[2]["failure_class"], "malformed_output");
+        assert_eq!(notices[2]["delay_ms"], 120_000);
+        assert_eq!(notices[2]["retry_at_epoch_ms"], 1_700_000_150_000_u64);
+        assert_eq!(notices[3]["task_id"], "T-A");
+        assert_eq!(notices[3]["superseded_job_id"], 2);
+        assert_eq!(notices[3]["replacement_job_id"], 3);
+        assert_eq!(notices[3]["reason"], "validation_rejected");
+        assert_eq!(notices[3]["diagnostic"], "job rejected by validation rules");
+        assert_eq!(notices[3]["attempt"], 3);
+        assert_eq!(notices[3]["max_tries"], 3);
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    pub(crate) fn check_stopped_wait(dir: &Path, stop_ms: u64, crash: bool) -> io::Result<()> {
+        use symbiote_sim::{run_until_simulated_crash, simulate_crash};
+
+        let mut opts = fixture(dir, SINGLE)?;
+        opts.poll_ms = PollIntervalMs::const_new::<60_000>();
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout("");
+        runner.push_stdout("");
+        runner.push_stdout(agy_ok("finished"));
+        let clock = ManualClock::new();
+        let interrupt = AtomicBool::new(false);
+        let mut retries = Vec::new();
+        let state = opts.state_dir.as_ref().expect("durable session");
+        let stopped = run_until_simulated_crash(|| {
+            symbiote::execute_plan_with_spawner_clock_and_interrupt(
+                &opts,
+                SyncRunnerSpawner(&mut runner),
+                &clock,
+                &interrupt,
+                |duration| {
+                    assert!(!interrupt.load(Ordering::Acquire), "another wait after SIGINT");
+                    let _ = clock.advance(duration);
+                    if clock.now().as_millis() >= stop_ms {
+                        if crash {
+                            simulate_crash();
+                        }
+                        interrupt.store(true, Ordering::Release);
+                    }
+                },
+                |line| {
+                    let value: Value = serde_json::from_str(line).expect("progress");
+                    if value["event"] == "retry_wait" {
+                        let status = crate::inspect_session_status(state).expect("live session");
+                        assert_eq!(status.disposition, crate::StatusDisposition::Active);
+                    }
+                    if value["event"] == "job_retried" {
+                        retries.push(value);
+                    }
+                },
+            )
+        });
+        if crash {
+            assert!(stopped.is_err());
+        } else {
+            assert!(matches!(
+                stopped,
+                Ok(Err(AppError::Interrupted { resumability: BudgetStopResumability::Resumable }))
+            ));
+        }
+        assert!(clock.now().as_millis() < stop_ms + 50);
+        let status = crate::inspect_session_status(state).expect("stopped session");
+        assert_eq!(status.disposition, crate::StatusDisposition::Idle);
+        let attempts = if stop_ms > 30_000 { 2 } else { 1 };
+        assert_eq!(runner.recorded().len(), attempts);
+        assert_eq!(retries.len(), attempts - 1);
+        opts.resume = ResumeMode::Resume;
+        let resumed = run(&opts, &mut runner, &mut retries);
+        let Ok(PlanExecutionOutput::Executed(summary)) = resumed else {
+            return Err(io::Error::other(format!("resume: {resumed:?}")));
+        };
+        assert_eq!(&summary.final_context.items()[1..], ["finished"]);
+        assert_eq!(runner.recorded().len(), 3);
+        assert_eq!(retries.len(), 2);
+        assert_eq!(retries[0]["attempt"], 2);
+        assert_eq!(retries[1]["attempt"], 3);
+        assert_eq!(retries[1]["superseded_job_id"], retries[0]["replacement_job_id"]);
+        let signals = fs::read_to_string(
+            dir.join("state").join(symbiote_runtime::BABL_SIGNAL_LOG_FILE_NAME),
+        )?;
+        for (old, new) in [(1, 2), (2, 3)] {
+            let summary =
+                format!("retry/in-doubt episode: job {old} retried as replacement job {new}");
+            assert_eq!(signals.matches(&summary).count(), 1, "{signals}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn resumes_a_task_that_had_not_started_at_the_signal() -> io::Result<()> {
         check_resume_after_signal(&TempPlanDir::new("signal-resume")?.path, 1)
+    }
+
+    #[test]
+    fn retries_only_transient_failures_at_the_announced_times() -> io::Result<()> {
+        check_classes();
+        check_backoff(&TempPlanDir::new("backoff")?.path, 60_000)
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn resumes_after_a_signal_or_crash_during_a_pause_without_spending_a_try() -> io::Result<()> {
+        check_stopped_wait(&TempPlanDir::new("signal")?.path, 101, false)?;
+        check_stopped_wait(&TempPlanDir::new("crash")?.path, 37_500, true)
+    }
+
+    pub(crate) fn check_unsynced_retry(dir: &Path, delta: &str, on_resume: bool) -> io::Result<()> {
+        let mut opts = fixture(dir, SINGLE)?;
+        let mut runner = FakeProcessRunner::new();
+        if on_resume {
+            runner.push_stdout("refused");
+            assert_eq!(
+                run(&opts, &mut runner, &mut Vec::new()),
+                Err(AppError::SessionHalted(HaltKind::Idle))
+            );
+            opts.resume = ResumeMode::Resume;
+        } else {
+            runner.push_stdout("");
+        }
+        runner.push_stdout(agy_ok(delta));
+        let clock = Arc::new(ManualClock::new());
+        let observed = Arc::clone(&clock);
+        let recovered = std::rc::Rc::new(core::cell::Cell::new(false));
+        let after_recovery = std::rc::Rc::clone(&recovered);
+        let fail_retry = std::rc::Rc::new(move |file: &fs::File| {
+            if after_recovery.get() || observed.now().as_millis() == 30_000 {
+                return Err(io::Error::other("cannot sync replacement"));
+            }
+            file.sync_data()
+        });
+        let result = symbiote_runtime::sync_probe::with_sync(fail_retry, || {
+            execute_plan_with_spawner_and_clock(
+                &opts,
+                SyncRunnerSpawner(&mut runner),
+                &clock,
+                |duration| {
+                    let _ = clock.advance(duration);
+                },
+                |line| {
+                    if line.contains("\"event\":\"session_recovered\"") {
+                        recovered.set(true);
+                    }
+                    assert!(!line.contains("\"event\":\"job_retried\""));
+                },
+            )
+        });
+        assert!(matches!(result, Err(AppError::Runtime(_))), "{result:?}");
+        assert_eq!(recovered.get(), on_resume);
+        assert_eq!(clock.now().as_millis(), if on_resume { 0 } else { 30_000 });
+        assert_eq!(runner.recorded().len(), 1);
+
+        opts.resume = ResumeMode::Resume;
+        let result = run(&opts, &mut runner, &mut Vec::new());
+        let Ok(PlanExecutionOutput::Executed(summary)) = result else {
+            return Err(io::Error::other(format!("resume: {result:?}")));
+        };
+        assert_eq!(runner.recorded().len(), 2);
+        assert_eq!(&summary.final_context.items()[1..], [delta]);
+        Ok(())
+    }
+
+    #[test]
+    fn leaves_the_replacement_for_resume_when_logging_it_fails() -> io::Result<()> {
+        check_unsynced_retry(&TempPlanDir::new("retry-sync")?.path, "done", false)?;
+        check_unsynced_retry(&TempPlanDir::new("resume-sync")?.path, "done", true)
+    }
+
+    /// The second worker runs until the first task's retry is due.
+    struct Siblings<'a> {
+        clock: &'a ManualClock,
+        starts: &'a mut Vec<(&'static str, u64)>,
+    }
+
+    struct Answer<'a> {
+        clock: &'a ManualClock,
+        ready: u64,
+        text: String,
+    }
+
+    impl SpawnedProcess for Answer<'_> {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok((self.clock.now().as_millis() >= self.ready).then(|| {
+                ProcessOutput::new(ProcessExit::SUCCESS, std::mem::take(&mut self.text), "")
+            }))
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    impl<'a> ProcessSpawner for Siblings<'a> {
+        type Handle = Answer<'a>;
+
+        fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            let prompt = spec.args.as_slice().join(" ");
+            let task = ["T-A", "T-B"].into_iter().find(|task| prompt.contains(task)).expect("task");
+            self.starts.push((task, self.clock.now().as_millis()));
+            let (ready, text) = match self.starts.len() {
+                1 => (0, String::new()),
+                2 => (30_000, agy_ok("sibling")),
+                _ => (0, agy_ok("replacement")),
+            };
+            Ok(Answer { clock: self.clock, ready, text })
+        }
+    }
+
+    pub(crate) fn check_siblings(dir: &Path, poll: u16) -> io::Result<()> {
+        let mut opts = fixture(dir, PARALLEL)?;
+        opts.state_dir = None;
+        opts.poll_ms = poll.to_string().parse().expect("poll");
+        for stop in [false, true] {
+            let clock = ManualClock::new();
+            let mut starts = Vec::new();
+            let interrupt = AtomicBool::new(false);
+            let mut cancelled = None;
+            let result = symbiote::execute_plan_with_spawner_clock_and_interrupt(
+                &opts,
+                Siblings { clock: &clock, starts: &mut starts },
+                &clock,
+                &interrupt,
+                |duration| {
+                    let _ = clock.advance(duration);
+                    assert!(clock.now().as_millis() <= 30_000);
+                    interrupt.store(stop, Ordering::Release);
+                },
+                |line| {
+                    let value: Value = serde_json::from_str(line).expect("progress");
+                    if value["event"] == "interrupted" {
+                        cancelled = Some(value["cancelled_job_ids"].clone());
+                    }
+                },
+            );
+            if stop {
+                assert_eq!(
+                    result,
+                    Err(AppError::Interrupted { resumability: BudgetStopResumability::Transient })
+                );
+                assert_eq!(starts, [("T-A", 0), ("T-B", 0)]);
+                // The split is job 1, followed by T-A and T-B.
+                assert_eq!(cancelled, Some(serde_json::json!([3])));
+            } else {
+                let Ok(PlanExecutionOutput::Executed(summary)) = result else {
+                    return Err(io::Error::other(format!("siblings: {result:?}")));
+                };
+                assert_eq!(starts, [("T-A", 0), ("T-B", 0), ("T-A", 30_000)]);
+                assert_eq!(summary.ticks.into_inner() + 1, summary.accepted_events.into_inner());
+                assert_eq!(cancelled, None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn runs_a_ready_sibling_and_wakes_before_a_long_poll_ends() -> io::Result<()> {
+        check_siblings(&TempPlanDir::new("retry-poll")?.path, 60_000)
+    }
+
+    #[cfg(feature = "sim")]
+    pub(crate) fn check_fork_resume(dir: &Path, code: u8) -> io::Result<()> {
+        use symbiote_sim::{run_until_simulated_crash, simulate_crash};
+
+        let mut opts = fixture(dir, PARALLEL)?;
+        let mut runner = FakeProcessRunner::new();
+        let stopped = run_until_simulated_crash(|| {
+            execute_plan_with_spawner(
+                &opts,
+                SyncRunnerSpawner(&mut runner),
+                |_| {},
+                |line| {
+                    if line.contains("\"event\":\"job_submitted\"") {
+                        simulate_crash();
+                    }
+                },
+            )
+        });
+        assert!(stopped.is_err());
+        assert_eq!(runner.recorded().len(), 0);
+
+        opts.resume = ResumeMode::Resume;
+        runner.push_output(ProcessOutput::new(ProcessExit::Exited(ExitCode::new(code)), "", ""));
+        runner.push_stdout(agy_ok("second"));
+        runner.push_stdout(agy_ok("first"));
+        let mut retries = Vec::new();
+        let result = run(&opts, &mut runner, &mut retries);
+        let Ok(PlanExecutionOutput::Executed(summary)) = result else {
+            return Err(io::Error::other(format!("fork resume: {result:?}")));
+        };
+        // Session start and creation and submission of the fork preceded this run.
+        assert_eq!(summary.ticks.into_inner() + 3, summary.accepted_events.into_inner());
+        assert_eq!(runner.recorded().len(), 3);
+        assert_eq!(retries.len(), 2);
+        assert_eq!(retries[0]["superseded_job_id"], 1);
+        assert_eq!(retries[1]["task_id"], "T-A");
+        assert_eq!(retries[1]["attempt"], 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn recovers_a_fork_before_retrying_a_failed_task() -> io::Result<()> {
+        check_fork_resume(&TempPlanDir::new("retry-fork")?.path, 1)
     }
 
     pub(crate) fn check_parallel(dir: &Path, code: u8) -> io::Result<()> {
@@ -11630,14 +12440,6 @@ pub(super) mod failure_retries {
         runner.push_output(ProcessOutput::new(ProcessExit::Exited(ExitCode::new(code)), "", ""));
         runner.push_error(ProcessError::TimedOut { timeout: CliTimeoutSecs::const_new::<1>() });
         let mut retries = Vec::new();
-        assert_eq!(
-            run(&opts, &mut runner, &mut retries),
-            Err(AppError::SessionHalted(HaltKind::Idle))
-        );
-        assert_eq!(retries, Vec::<Value>::new());
-        assert_eq!(runner.recorded().len(), 3);
-
-        opts.resume = ResumeMode::Resume;
         runner.push_stdout(agy_ok("second-result"));
         runner.push_stdout(agy_ok("third-result"));
         let result = run(&opts, &mut runner, &mut retries);
@@ -11676,6 +12478,7 @@ pub(super) mod failure_retries {
             }
         }
         assert_eq!(&summary.final_context.items()[1..], expected_context);
+        opts.resume = ResumeMode::Resume;
         assert!(run(&opts, &mut runner, &mut retries).is_ok());
         assert_eq!(runner.recorded().len(), 5);
         assert_eq!(retries.len(), 2);
@@ -11683,7 +12486,7 @@ pub(super) mod failure_retries {
     }
 
     pub(crate) fn check_limit(dir: &Path, invalid: &str) -> io::Result<()> {
-        let mut opts = fixture(dir, "tasks:\n- id: T-A\n  title: Work\n  status: pending\n")?;
+        let mut opts = fixture(dir, SINGLE)?;
         let mut runner = FakeProcessRunner::new();
         let mut retries = Vec::new();
         for turn in 1..=4 {
@@ -11693,22 +12496,27 @@ pub(super) mod failure_retries {
                 AppError::SessionHalted(HaltKind::Idle)
             } else {
                 AppError::InvalidConfig {
-                    field: "resume",
+                    field: "run-plan",
                     detail: "Task `T-A` reached the retry limit of 3 attempts. Last failure: validation_rejected.".to_owned(),
                 }
             };
             assert_eq!(result, Err(expected));
             assert_eq!(runner.recorded().len(), turn.min(3));
-            assert_eq!(retries.len(), turn.min(3) - 1);
+            assert_eq!(retries.len(), if turn < 3 { turn - 1 } else { 3 });
             opts.resume = ResumeMode::Resume;
         }
         assert_eq!(retries[1]["superseded_job_id"], retries[0]["replacement_job_id"]);
         assert_eq!(retries[1]["attempt"], 3);
+        assert_eq!(retries[2]["event"], "retry_limit_reached");
+        assert_eq!(retries[2]["job_id"], retries[1]["replacement_job_id"]);
+        assert_eq!(retries[2]["task_id"], "T-A");
+        assert_eq!(retries[2]["attempts"], 3);
+        assert_eq!(retries[2]["max_tries"], 3);
         Ok(())
     }
 
     pub(crate) fn check_not_done(dir: &Path, delta: &str) -> io::Result<()> {
-        let mut opts = fixture(dir, "tasks:\n- id: T-A\n  title: Work\n  status: pending\n")?;
+        let mut opts = fixture(dir, SINGLE)?;
         let mut runner = FakeProcessRunner::new();
         runner.push_stdout("");
         runner.push_stdout("");
@@ -11738,7 +12546,7 @@ pub(super) mod failure_retries {
         use symbiote_adapter_cli::worker_log::MAX_WORKER_LOG_BYTES;
         use symbiote_sim::{run_until_simulated_crash, simulate_crash};
 
-        let mut opts = fixture(dir, "tasks:\n- id: T-A\n  title: Work\n  status: pending\n")?;
+        let mut opts = fixture(dir, SINGLE)?;
         opts.provider = CliProviderChoice::Codex;
         opts.worker_mode = CliExecutionMode::WorkspaceWrite;
         let mut runner = FakeProcessRunner::new();
@@ -11811,7 +12619,7 @@ pub(super) mod failure_retries {
 
     #[test]
     fn stops_after_three_failed_tries_across_resumes() -> io::Result<()> {
-        check_limit(&TempPlanDir::new("retry-limit")?.path, "")
+        check_limit(&TempPlanDir::new("retry-limit")?.path, "refused")
     }
 
     #[test]
@@ -11947,7 +12755,7 @@ pub(super) mod gate_trials {
             // A nonzero exit on retry permits work. A later provider failure
             // must not be attributed to the earlier timeout or launch failure.
             runner.push_output(ProcessOutput::new(ProcessExit::Exited(ExitCode::new(1)), "", ""));
-            runner.push_stdout("");
+            runner.push_stdout("refused");
             let resumed =
                 execute_plan_with_spawner(&opts, SyncRunnerSpawner(&mut runner), |_| {}, |_| {});
             if reason == "passes without any work" {

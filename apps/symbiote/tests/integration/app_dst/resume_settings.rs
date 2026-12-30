@@ -172,7 +172,7 @@ pub(super) struct Session {
     pub(super) model: PlanModel,
     pub(super) world: Arc<Mutex<AppWorldState>>,
     pub(super) ports: AppDstPorts,
-    pub(super) trace: Vec<String>,
+    pub(super) trace: Vec<super::TraceLine>,
 }
 
 impl Session {
@@ -219,7 +219,7 @@ impl Session {
                 &ports.drain_wait,
                 &ports.interrupt,
                 |line| {
-                    trace.push(line.to_owned());
+                    trace.push(super::observed(&ports.clock, line));
                     see(line);
                     if trace.len() >= last {
                         simulate_crash();
