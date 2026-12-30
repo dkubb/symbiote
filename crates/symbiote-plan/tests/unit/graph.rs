@@ -91,115 +91,6 @@ mod task_graph_error {
     }
 }
 
-mod validation {
-    use super::*;
-
-    #[test]
-    fn accepts_empty_and_sorts_diamond_in_canonical_order() -> TestResult {
-        let empty = TaskGraph::try_new(Vec::new())?;
-        assert!(empty.is_empty());
-        assert_eq!(empty.len(), 0);
-        assert_eq!(empty.compiled_budget(), None);
-
-        // Supply in reverse order to prove canonical Kahn-lexicographic output order.
-        let g = TaskGraph::try_new(vec![
-            make_task("T-D", TaskStatus::Pending, &["T-C", "T-B"])?,
-            make_task("T-C", TaskStatus::Pending, &["T-A"])?,
-            make_task("T-B", TaskStatus::Pending, &["T-A"])?,
-            make_task("T-A", TaskStatus::Completed, &[])?,
-        ])?;
-        let ids: Vec<&str> = g.tasks().iter().map(|t| t.id().as_str()).collect();
-        assert_eq!(ids, vec!["T-A", "T-B", "T-C", "T-D"]);
-        assert_eq!(g.len(), 4);
-        assert!(!g.is_empty());
-        assert_eq!(g.get(&id("T-D")?).map(|t| t.depends_on().len()), Some(2));
-        assert_eq!(g.get(&id("T-NOPE")?), None);
-        assert_eq!(g.index_of(&id("T-A")?), Some(0));
-        let tb = id("T-B")?;
-        let tc = id("T-C")?;
-        assert_eq!(g.dependents(&id("T-A")?), vec![&tb, &tc]);
-        assert_eq!(g.compiled_budget().map(|b| (*b.places(), *b.transitions())), Some((6, 4)));
-
-        #[cfg(feature = "serde")]
-        {
-            let encoded = serde_json::to_string(&g)?;
-            assert_eq!(serde_json::from_str::<TaskGraph>(&encoded)?, g);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_duplicates_self_deps_unknown_deps_cycles_and_overflows() -> TestResult {
-        assert_eq!(
-            TaskGraph::try_new(vec![
-                make_task("T-1", TaskStatus::Pending, &[])?,
-                make_task("T-1", TaskStatus::Pending, &[])?,
-            ]),
-            Err(TaskGraphError::DuplicateTaskId(id("T-1")?))
-        );
-
-        assert_eq!(
-            TaskGraph::try_new(vec![make_task("T-1", TaskStatus::Pending, &["T-1"])?]),
-            Err(TaskGraphError::SelfDependency(id("T-1")?))
-        );
-
-        assert_eq!(
-            TaskGraph::try_new(vec![
-                make_task("T-1", TaskStatus::Pending, &[])?,
-                make_task("T-2", TaskStatus::Pending, &["T-1", "T-1"])?,
-            ]),
-            Err(TaskGraphError::DuplicateDependency {
-                task_id: id("T-2")?,
-                dependency: id("T-1")?,
-            })
-        );
-
-        assert_eq!(
-            TaskGraph::try_new(vec![make_task("T-2", TaskStatus::Pending, &["T-MISSING"])?]),
-            Err(TaskGraphError::UnknownDependency {
-                task_id: id("T-2")?,
-                dependency: id("T-MISSING")?,
-            })
-        );
-
-        assert_eq!(
-            TaskGraph::try_new(vec![
-                make_task("T-B", TaskStatus::Pending, &["T-A"])?,
-                make_task("T-A", TaskStatus::Pending, &["T-B"])?,
-            ]),
-            Err(TaskGraphError::CycleDetected { cycle_members: vec![id("T-A")?, id("T-B")?] })
-        );
-
-        let mut too_many = Vec::with_capacity(MAX_PLAN_TASKS + 1);
-        for i in 0..=MAX_PLAN_TASKS {
-            too_many.push(make_task(&format!("T-{i}"), TaskStatus::Pending, &[])?);
-        }
-        assert_eq!(
-            TaskGraph::try_new(too_many),
-            Err(TaskGraphError::TooManyTasks { count: MAX_PLAN_TASKS + 1, max: MAX_PLAN_TASKS })
-        );
-
-        let mut dep_tasks = Vec::with_capacity(MAX_DEPENDS_PER_TASK + 2);
-        for i in 0..=MAX_DEPENDS_PER_TASK {
-            dep_tasks.push(make_task(&format!("D-{i}"), TaskStatus::Completed, &[])?);
-        }
-        let many_dep_ids: Vec<TaskId> = dep_tasks.iter().map(|t| t.id().clone()).collect();
-        let heavy =
-            PlanTask::new(id("T-HEAVY")?, TaskTitle::from_str("Heavy")?, TaskStatus::Pending)
-                .with_depends_on(many_dep_ids);
-        dep_tasks.push(heavy);
-        assert_eq!(
-            TaskGraph::try_new(dep_tasks),
-            Err(TaskGraphError::TooManyDependencies {
-                task_id: id("T-HEAVY")?,
-                count: MAX_DEPENDS_PER_TASK + 1,
-                max: MAX_DEPENDS_PER_TASK,
-            })
-        );
-        Ok(())
-    }
-}
-
 mod filtering {
     use super::*;
 
@@ -409,6 +300,118 @@ mod arb_task_graph {
 
 mod task_graph {
     use super::*;
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn accepts_empty_and_sorts_diamond_in_canonical_order() -> TestResult {
+            let empty = TaskGraph::try_new(Vec::new())?;
+            assert!(empty.is_empty());
+            assert_eq!(empty.len(), 0);
+            assert_eq!(empty.compiled_budget(), None);
+
+            // Supply in reverse order to prove canonical Kahn-lexicographic output order.
+            let g = TaskGraph::try_new(vec![
+                make_task("T-D", TaskStatus::Pending, &["T-C", "T-B"])?,
+                make_task("T-C", TaskStatus::Pending, &["T-A"])?,
+                make_task("T-B", TaskStatus::Pending, &["T-A"])?,
+                make_task("T-A", TaskStatus::Completed, &[])?,
+            ])?;
+            let ids: Vec<&str> = g.tasks().iter().map(|t| t.id().as_str()).collect();
+            assert_eq!(ids, vec!["T-A", "T-B", "T-C", "T-D"]);
+            assert_eq!(g.len(), 4);
+            assert!(!g.is_empty());
+            assert_eq!(g.get(&id("T-D")?).map(|t| t.depends_on().len()), Some(2));
+            assert_eq!(g.get(&id("T-NOPE")?), None);
+            assert_eq!(g.index_of(&id("T-A")?), Some(0));
+            let tb = id("T-B")?;
+            let tc = id("T-C")?;
+            assert_eq!(g.dependents(&id("T-A")?), vec![&tb, &tc]);
+            assert_eq!(g.compiled_budget().map(|b| (*b.places(), *b.transitions())), Some((6, 4)));
+
+            #[cfg(feature = "serde")]
+            {
+                let encoded = serde_json::to_string(&g)?;
+                assert_eq!(serde_json::from_str::<TaskGraph>(&encoded)?, g);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_duplicates_self_deps_unknown_deps_cycles_and_overflows() -> TestResult {
+            assert_eq!(
+                TaskGraph::try_new(vec![
+                    make_task("T-1", TaskStatus::Pending, &[])?,
+                    make_task("T-1", TaskStatus::Pending, &[])?,
+                ]),
+                Err(TaskGraphError::DuplicateTaskId(id("T-1")?))
+            );
+
+            assert_eq!(
+                TaskGraph::try_new(vec![make_task("T-1", TaskStatus::Pending, &["T-1"])?]),
+                Err(TaskGraphError::SelfDependency(id("T-1")?))
+            );
+
+            assert_eq!(
+                TaskGraph::try_new(vec![
+                    make_task("T-1", TaskStatus::Pending, &[])?,
+                    make_task("T-2", TaskStatus::Pending, &["T-1", "T-1"])?,
+                ]),
+                Err(TaskGraphError::DuplicateDependency {
+                    task_id: id("T-2")?,
+                    dependency: id("T-1")?,
+                })
+            );
+
+            assert_eq!(
+                TaskGraph::try_new(vec![make_task("T-2", TaskStatus::Pending, &["T-MISSING"])?]),
+                Err(TaskGraphError::UnknownDependency {
+                    task_id: id("T-2")?,
+                    dependency: id("T-MISSING")?,
+                })
+            );
+
+            assert_eq!(
+                TaskGraph::try_new(vec![
+                    make_task("T-B", TaskStatus::Pending, &["T-A"])?,
+                    make_task("T-A", TaskStatus::Pending, &["T-B"])?,
+                ]),
+                Err(TaskGraphError::CycleDetected { cycle_members: vec![id("T-A")?, id("T-B")?] })
+            );
+
+            let mut too_many = Vec::with_capacity(MAX_PLAN_TASKS + 1);
+            for i in 0..=MAX_PLAN_TASKS {
+                too_many.push(make_task(&format!("T-{i}"), TaskStatus::Pending, &[])?);
+            }
+            assert_eq!(
+                TaskGraph::try_new(too_many),
+                Err(TaskGraphError::TooManyTasks {
+                    count: MAX_PLAN_TASKS + 1,
+                    max: MAX_PLAN_TASKS,
+                })
+            );
+
+            let mut dep_tasks = Vec::with_capacity(MAX_DEPENDS_PER_TASK + 2);
+            for i in 0..=MAX_DEPENDS_PER_TASK {
+                dep_tasks.push(make_task(&format!("D-{i}"), TaskStatus::Completed, &[])?);
+            }
+            let many_dep_ids: Vec<TaskId> = dep_tasks.iter().map(|t| t.id().clone()).collect();
+            let heavy =
+                PlanTask::new(id("T-HEAVY")?, TaskTitle::from_str("Heavy")?, TaskStatus::Pending)
+                    .with_depends_on(many_dep_ids);
+            dep_tasks.push(heavy);
+            assert_eq!(
+                TaskGraph::try_new(dep_tasks),
+                Err(TaskGraphError::TooManyDependencies {
+                    task_id: id("T-HEAVY")?,
+                    count: MAX_DEPENDS_PER_TASK + 1,
+                    max: MAX_DEPENDS_PER_TASK,
+                })
+            );
+            Ok(())
+        }
+    }
 
     mod compiled_budget {
         use super::*;
