@@ -1073,4 +1073,63 @@ mod compile_with_gate_trials {
         );
         Ok(())
     }
+
+    #[test]
+    fn invokes_trial_count_once_per_selected_task_in_topological_order_even_on_port_overflow()
+    -> TestResult {
+        let seen = core::cell::RefCell::new(Vec::new());
+        let record = |tid: &TaskId| {
+            seen.borrow_mut().push(tid.clone());
+            1
+        };
+
+        // 65 independent roots trigger PlanFork overflow, yet trial_count must still run once
+        // per selected task in topological order.
+        let mut fork_tasks = Vec::with_capacity(MAX_OUTPUT_PLACES + 1);
+        for i in (0..=MAX_OUTPUT_PLACES).rev() {
+            fork_tasks.push(make_task(&format!("R-{i:03}"), TaskStatus::Pending, &[])?);
+        }
+        let g_fork = TaskGraph::try_new(fork_tasks)?;
+        let expected_fork_order: Vec<TaskId> =
+            g_fork.tasks().iter().map(|t| t.id().clone()).collect();
+        assert_eq!(
+            g_fork.compile_with_gate_trials(PlanFilter::All, MaxTaskTries::ONE, record),
+            Err(CompileError::OutputPortLimitExceeded {
+                task_id: None,
+                count: MAX_OUTPUT_PLACES + 1,
+                max: MAX_OUTPUT_PLACES,
+            })
+        );
+        assert_eq!(*seen.borrow(), expected_fork_order);
+
+        // Task output-port overflow also invokes trial_count once per selected task in
+        // topological order.
+        seen.borrow_mut().clear();
+        let mut fanout_tasks = vec![make_task("T-ROOT", TaskStatus::Pending, &[])?];
+        for i in 0..=MAX_OUTPUT_PLACES {
+            fanout_tasks.push(make_task(&format!("L-{i:03}"), TaskStatus::Pending, &["T-ROOT"])?);
+        }
+        let g_fanout = TaskGraph::try_new(fanout_tasks)?;
+        let expected_fanout_order: Vec<TaskId> =
+            g_fanout.tasks().iter().map(|t| t.id().clone()).collect();
+        assert_eq!(
+            g_fanout.compile_with_gate_trials(PlanFilter::All, MaxTaskTries::ONE, record),
+            Err(CompileError::OutputPortLimitExceeded {
+                task_id: Some(id("T-ROOT")?),
+                count: MAX_OUTPUT_PLACES + 1,
+                max: MAX_OUTPUT_PLACES,
+            })
+        );
+        assert_eq!(*seen.borrow(), expected_fanout_order);
+
+        // Empty selection invokes trial_count zero times and fails with EmptySubgraph.
+        seen.borrow_mut().clear();
+        let g_done = TaskGraph::try_new(vec![make_task("T-DONE", TaskStatus::Completed, &[])?])?;
+        assert_eq!(
+            g_done.compile_with_gate_trials(PlanFilter::Runnable, MaxTaskTries::ONE, record),
+            Err(CompileError::EmptySubgraph { filter: PlanFilter::Runnable })
+        );
+        assert!(seen.borrow().is_empty());
+        Ok(())
+    }
 }
