@@ -124,16 +124,17 @@ proptest! {
     ) {
         let diff = changes(&["README.md", "xtask/src/main.rs"], false, true);
         let body = format!("noise\nerror: {detail}\ntrailer\n");
-        for (failing_label, expected_calls) in [
-            ("fmt-check", 1usize),
-            ("verify", 2),
-            ("docs", 3),
-            ("verus", 6),
+        for (failing_label, expected_kind, expected_calls) in [
+            ("fmt-check", GateKind::FmtCheck, 1usize),
+            ("verify", GateKind::Check, 2),
+            ("docs", GateKind::Docs, 3),
+            ("verus", GateKind::Verus, 6),
         ] {
             let mut calls = 0usize;
-            let result = execute(Path::new("."), &diff, Level::Publishable, &mut |_, _, args, _| {
+            let result = execute(Path::new("."), &diff, Level::Publishable, &mut |kind, _, args, _| {
                 calls += 1;
                 if args == [failing_label] {
+                    assert_eq!(kind, expected_kind);
                     return Ok(output(code, &body));
                 }
                 Ok(output(0, if args == ["verus"] { "verus floor: xtask" } else { COMPLETE }))

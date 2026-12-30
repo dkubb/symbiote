@@ -221,17 +221,26 @@ fn refuses_incomplete_superseded_and_failed_rti_even_with_a_zero_exit() {
 fn stops_on_first_failure_and_keeps_the_full_diagnostic_outside_the_checkout() {
     let diff = changes(&["a.md", "xtask/src/main.rs"], false, false);
     let mut calls = Vec::new();
-    let err = execute(Path::new("."), &diff, Level::Publishable, &mut |_, _, args, _| {
-        calls.push(args.join(" "));
+
+    let err = execute(Path::new("."), &diff, Level::Publishable, &mut |kind, _, args, _| {
+        calls.push((kind, args.join(" ")));
         if args == ["docs"] {
             return Ok(output(1, "log\nerror: broken link\nmore\n"));
         }
         Ok(output(0, ""))
     })
     .unwrap_err();
-    assert!(err.starts_with("docs: error: broken link\n"));
+
+    assert!(err.starts_with("docs: error: broken link\nrerun: cargo xtask docs\nfull output: "));
     assert!(read_log(&err).ends_with("log\nerror: broken link\nmore\n"));
-    assert_eq!(calls, ["fmt-check", "verify", "docs"]);
+    assert_eq!(
+        calls,
+        [
+            (GateKind::FmtCheck, "fmt-check".to_owned()),
+            (GateKind::Check, "verify".to_owned()),
+            (GateKind::Docs, "docs".to_owned()),
+        ]
+    );
     let text = "🦀".repeat(900);
     let msg = failure("lint", &text);
     assert!(msg.len() + 60 <= 1400);

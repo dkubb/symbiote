@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use super::{Changes, CheckRunner, checked, package_dir, rust_path};
+use super::{Changes, CheckRunner, checked, failure, package_dir, rust_path};
 use crate::coverage::{self, CoverageSuite, LlvmCovFileDto};
 use crate::domain::GateKind;
 use crate::{runner, verify_checks};
@@ -63,13 +63,15 @@ pub(super) fn run(
     run: CheckRunner<'_>,
     toolchain: Option<&OsStr>,
 ) -> Result<String, String> {
-    let scopes = scopes(root, changes)?;
+    let setup_failed = |err: String| failure("coverage setup", &err);
+    let scopes = scopes(root, changes).map_err(setup_failed)?;
     if scopes.is_empty() {
         return Ok("rti incomplete: no changed source files to cover or mutate".into());
     }
-    let toolchain = coverage::resolve_coverage_toolchain(toolchain)?;
+    let toolchain = coverage::resolve_coverage_toolchain(toolchain).map_err(setup_failed)?;
     for scope in &scopes {
         for suite in [CoverageSuite::Fixed, CoverageSuite::Property] {
+            let failed = |err: String| failure(&format!("{} coverage", suite.as_str()), &err);
             let mut report = Vec::new();
             for spec in coverage::gate_commands(
                 &toolchain,
@@ -82,14 +84,14 @@ pub(super) fn run(
                 let args: Vec<_> = args.iter().map(AsRef::as_ref).collect();
                 let output = run(GateKind::Coverage, "cargo", &args, &spec.envs)
                     .and_then(|out| checked(&out).map(|()| out))
-                    .map_err(|err| format!("{} cargo llvm-cov: {err}", suite.as_str()))?;
+                    .map_err(failed)?;
                 report = output.stdout;
             }
-            check_coverage(root, &scope.files, &report)
-                .map_err(|err| format!("{} coverage: {err}", suite.as_str()))?;
+            check_coverage(root, &scope.files, &report).map_err(failed)?;
         }
     }
-    let count = mutants::run(root, changes, &scopes, run, &mut super::diff::git)?;
+    let count = mutants::run(root, changes, &scopes, run, &mut super::diff::git)
+        .map_err(|err| failure("cargo mutants", &err))?;
     let result =
         if count == 0 { "no mutations".into() } else { format!("{count} mutations passed") };
     Ok(format!("rti incomplete: fixed and property coverage passed, cargo mutants: {result}"))

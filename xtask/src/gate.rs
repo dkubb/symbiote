@@ -342,6 +342,24 @@ fn rti_evidence(report: &serde_json::Value, fast: bool) -> Result<RtiVerdict, &'
 type CheckRunner<'a> =
     &'a mut dyn FnMut(GateKind, &str, &[&str], &[(OsString, OsString)]) -> Result<Output, String>;
 
+fn xtask_check(check: Check, run: CheckRunner<'_>) -> Result<(), String> {
+    let kind = match check {
+        Check::Format => GateKind::FmtCheck,
+        Check::Docs => GateKind::Docs,
+        Check::Verus => GateKind::Verus,
+        _ => GateKind::Check,
+    };
+    let args: Vec<_> = check.as_str().split_ascii_whitespace().collect();
+    let out = run(kind, "xtask", &args, &[])?;
+    checked(&out)?;
+    if check == Check::Verus
+        && !String::from_utf8_lossy(&out.stdout).lines().any(|s| s.starts_with("verus floor:"))
+    {
+        return Err(format!("no Verus results\n{}", transcript(&out)));
+    }
+    Ok(())
+}
+
 fn execute(
     root: &Path,
     changes: &Changes,
@@ -353,25 +371,6 @@ fn execute(
     for check in plan.checks {
         let label = check.as_str();
         let fallback = match check {
-            Check::Format | Check::Verify | Check::Docs | Check::Verus => {
-                let kind = match check {
-                    Check::Format => GateKind::FmtCheck,
-                    Check::Docs => GateKind::Docs,
-                    Check::Verus => GateKind::Verus,
-                    _ => GateKind::Check,
-                };
-                let out = run(kind, "xtask", &[label], &[]).map_err(|err| failure(label, &err))?;
-                checked(&out).map_err(|err| failure(label, &err))?;
-                if check == Check::Verus
-                    && !String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .any(|s| s.starts_with("verus floor:"))
-                {
-                    return Err(failure(label, &format!("no Verus results\n{}", transcript(&out))));
-                }
-                passed.push(format!("{label} passed"));
-                continue;
-            }
             Check::Rti | Check::Fast => {
                 let range = format!("{}..", changes.base.as_str());
                 let mut extra = vec!["--jobs", "4", "--fail-fast", "--json", &range];
@@ -381,14 +380,14 @@ fn execute(
                 let fallback =
                     run(GateKind::Mutation, "rti", &runner::rti_args(false, &extra), &[])
                         .and_then(|out| rti_fallback(&out, check == Check::Fast))
-                        .map_err(|err| failure(label, &err))?;
+                        .map_err(|err| {
+                            let command = format!("cargo xtask rti {}", extra.join(" "));
+                            failure_with(label, &err, Some(&command))
+                        })?;
                 match fallback {
                     RtiVerdict::Incomplete => {
                         let toolchain = env::var_os(crate::coverage::COVERAGE_TOOLCHAIN_ENV);
-                        let result = judge::run(root, changes, run, toolchain.as_deref()).map_err(
-                            |err| failure("coverage + cargo mutants (rti incomplete)", &err),
-                        )?;
-                        passed.push(result);
+                        passed.push(judge::run(root, changes, run, toolchain.as_deref())?);
                         continue;
                     }
                     RtiVerdict::Passed => {
@@ -405,6 +404,13 @@ fn execute(
             }
             Check::Nextest if level == Level::Provisional => Some("uncommitted changes"),
             Check::Lint | Check::Nextest => None,
+            _ => {
+                xtask_check(check, run).map_err(|err| {
+                    failure_with(label, &err, Some(&format!("cargo xtask {label}")))
+                })?;
+                passed.push(format!("{label} passed"));
+                continue;
+            }
         };
         let lint = check == Check::Lint;
         let kind = if lint { GateKind::Lint } else { GateKind::Test };
@@ -416,9 +422,9 @@ fn execute(
             cargo_commands(root, &plan.packages, lint).map_err(|err| failure(&label, &err))?
         {
             let args: Vec<_> = args.iter().map(String::as_str).collect();
-            run(kind, "cargo", &args, &[])
-                .and_then(|out| checked(&out))
-                .map_err(|err| failure(&label, &err))?;
+            run(kind, "cargo", &args, &[]).and_then(|out| checked(&out)).map_err(|err| {
+                failure_with(&label, &err, Some(&format!("cargo {}", args.join(" "))))
+            })?;
         }
         passed.push(format!("{label} passed"));
     }
@@ -426,13 +432,17 @@ fn execute(
 }
 
 fn failure(check: &str, full: &str) -> String {
+    failure_with(check, full, None)
+}
+
+fn failure_with(check: &str, full: &str, command: Option<&str>) -> String {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let id = SERIAL.fetch_add(1, Ordering::Relaxed);
     let path = log_dir().join(format!("symbiote-gate-{}-{id}.log", std::process::id()));
-    failure_at(check, full, &path)
+    failure_at(check, full, command, &path)
 }
 
-fn failure_at(check: &str, full: &str, path: &Path) -> String {
+fn failure_at(check: &str, full: &str, command: Option<&str>, path: &Path) -> String {
     let log = match File::create_new(path).and_then(|mut file| file.write_all(full.as_bytes())) {
         Ok(()) => format!("full output: {}", path.display()),
         Err(err) => format!("cannot save output: {err}"),
@@ -448,11 +458,23 @@ fn failure_at(check: &str, full: &str, path: &Path) -> String {
         })
         .or_else(|| full.lines().find(|line| line.starts_with("xtask `")))
         .unwrap_or_else(|| full.trim());
-    // Leave room for the level and the CLI prefix in sym's 1,400 byte excerpt.
-    let log = &log[..log.floor_char_boundary(700)];
+    // Package names come from the changed manifests. Only suggest plain shell words.
+    let repeat = match command {
+        Some(cmd)
+            if cmd.len() <= 512
+                && cmd.bytes().all(|b| b.is_ascii_alphanumeric() || b" -_.,/".contains(&b)) =>
+        {
+            format!("rerun: {cmd}")
+        }
+        _ => format!("failed check: {check}"),
+    };
+    let log = if log.len() > 500 { "see docs/verification.md" } else { &log };
     let mut message = format!("{check}: {reason}");
-    message.truncate(message.floor_char_boundary(1330_usize.saturating_sub(log.len())));
-    format!("{message}\n{log}")
+    // A hidden gate of sym shows only the start of each stream. Keep the whole
+    // message, with the level and the CLI prefix, below 1,400 bytes.
+    message
+        .truncate(message.floor_char_boundary(1100_usize.saturating_sub(repeat.len() + log.len())));
+    format!("{message}\n{repeat}\n{log}")
 }
 
 pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {

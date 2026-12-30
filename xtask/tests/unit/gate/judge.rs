@@ -45,6 +45,10 @@ pub(in crate::gate) fn check_coverage_inputs(name: &str) -> Result<(), String> {
             &mut |_, _, args, _| Err(format!("unexpected command: {args:?}")),
             Some("".as_ref()),
         )
+        .map_err(|err| {
+            assert_eq!(err.lines().rev().nth(1), Some("failed check: coverage setup"));
+            read_log(&err)
+        })
     };
 
     assert_eq!(check(), Ok("rti incomplete: no changed source files to cover or mutate".into()));
@@ -308,7 +312,11 @@ pub(in crate::gate) fn check_gaps(line: u64) -> Result<(), String> {
             Ok(output(0, &report()))
         })
         .unwrap_err();
-        assert!(err.contains(suite) && err.contains(reason), "{err}");
+        assert_eq!(
+            err.lines().rev().nth(1),
+            Some(format!("failed check: {suite} coverage").as_str())
+        );
+        assert!(err.contains(reason), "{err}");
         assert!(!err.contains("other.rs"));
         assert!(read_log(&err).contains(reason));
     }
@@ -399,6 +407,7 @@ pub(in crate::gate) fn check_mutations(line: u64) -> Result<(), String> {
 
     let timeout = report("Timeout");
     let survivor = trial(&name, 2, &report("MissedMutant"), "").unwrap_err();
+    assert_eq!(survivor.lines().rev().nth(1), Some("failed check: cargo mutants"));
     assert!(survivor.contains(&name) && survivor.contains("rewrite"), "{survivor}");
     let no_log =
         json!({"outcomes":[{"scenario":{"Mutant":{"name":name}},"summary":"Timeout"}]}).to_string();

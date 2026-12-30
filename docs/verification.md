@@ -107,6 +107,10 @@ mutation. A timeout needs evidence that a test already failed.
 If a surviving mutation preserves behavior, rewrite the code to remove the
 mutation opportunity. Run `cargo xtask ci` before pushing to check dependents too.
 
+On failure, the last two lines identify the failed check and point to the
+full log or this guide. When one command failed, the first of these lines
+usually shows how to rerun it.
+
 A worker editing `xtask` can change its own gate. Build `xtask` from the
 trusted base and run that binary with `gate --base <REV>` from the changed
 checkout's root. Have a person review the change.

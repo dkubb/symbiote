@@ -120,8 +120,24 @@ pub(super) fn check_inputs(name: &str) -> Result<(), String> {
     let error =
         execute(root, &diff, Level::Publishable, &mut |_, _, _, _| Ok(output(0, ""))).unwrap_err();
     assert!(read_log(&error).contains("missing package name"));
-    let error = failure_at("nextest", "start\n   FAIL case", root);
-    assert!(error.starts_with("nextest:    FAIL case\ncannot save output"));
+    let error = failure_at("nextest", "start\n   FAIL case", None, root);
+    assert!(
+        error.starts_with("nextest:    FAIL case\nfailed check: nextest\ncannot save output: ")
+    );
+    for cmd in ["cargo test\nother", &"x".repeat(513)] {
+        let error = super::failure_with("lint", name, Some(cmd));
+        assert_eq!(error.lines().rev().nth(1), Some("failed check: lint"));
+        assert_eq!(read_log(&error), name);
+    }
+    let segment = "x".repeat((500 - format!("full output: {}/", root.display()).len()) / 3);
+    let long = root.join(&segment).join(&segment);
+    std::fs::create_dir_all(&long).unwrap();
+    let prefix = format!("full output: {}/", long.display());
+    let file = "x".repeat(500 - prefix.len());
+    let error = failure_at("lint", name, None, &long.join(&file));
+    assert_eq!(error.lines().last(), Some(format!("{prefix}{file}").as_str()));
+    let error = failure_at("lint", name, None, &long.join(format!("{file}x")));
+    assert!(error.ends_with("failed check: lint\nsee docs/verification.md"));
 
     let broken = root.join("bad:path");
     dir.write("bad:path/.tools/verus-x86-linux/cargo-verus", "")?;
