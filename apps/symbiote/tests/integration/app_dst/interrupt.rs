@@ -89,9 +89,7 @@ fn interrupted() -> &'static Interrupted {
     seen.as_ref().unwrap_or(&NONE)
 }
 
-/// Known flaw: `T-BUG-RESUME-KEEPS-PAUSE-OF-SIGNAL`. Remove `should_panic` with the fix.
 #[test]
-#[should_panic(expected = "a resume starts no job after a signal")]
 fn a_resume_goes_on_after_a_signal_between_jobs() {
     let seen = interrupted();
     let stuck = &seen.stuck_without_a_job;

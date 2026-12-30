@@ -612,7 +612,6 @@ trait PlanCoordinatorOps: SyntheticInDoubtRecoveryOps {
     fn policy(&self) -> SchedulerPolicy<CausalFifoRanker>;
     fn steering_state(&self) -> symbiote_kernel::CoordinatorSteeringState;
     fn pending_guidance_len(&self) -> usize;
-    fn pause_admissions(&mut self) -> Result<Accepted<Fact>, RuntimeError>;
     fn request_cancel(&mut self, job_id: JobId) -> Result<Accepted<Fact>, RuntimeError>;
     fn tick_with_mode(&mut self, tick_mode: TickMode) -> Result<TickOutcome, RuntimeError>;
     fn send_cancel(&mut self, job_id: JobId, signal: symbiote_runtime::CancelSignal);
@@ -650,10 +649,6 @@ where
 
     fn pending_guidance_len(&self) -> usize {
         Self::pending_guidance(self).len()
-    }
-
-    fn pause_admissions(&mut self) -> Result<Accepted<Fact>, RuntimeError> {
-        Self::pause_admissions(self)
     }
 
     fn request_cancel(&mut self, job_id: JobId) -> Result<Accepted<Fact>, RuntimeError> {
@@ -1042,72 +1037,65 @@ fn handle_interrupt_dyn(
     telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
 ) -> Result<AppError, AppError> {
-    let pause_res = if coord.steering_state().is_paused() {
-        Ok(())
-    } else {
-        coord.pause_admissions().map_err(AppError::from).map(|paused| {
-            progress(&format_fact_progress_ndjson(&paused, params.compiled));
-        })
-    };
-    pause_res.and_then(|()| {
-        progress(&format_steering_applied_ndjson(
-            coord.steering_state(),
-            coord.pending_guidance_len(),
-            None,
-        ));
-        let admitted = classify_admitted_jobs(coord.view(), params.compiled);
-        let actions = plan_interrupt_cancellations(&admitted);
-        let mut cancelled_job_ids = Vec::with_capacity(actions.len());
-        actions
-            .into_iter()
-            .try_for_each(|(job_id, already_requested)| {
-                cancelled_job_ids.push(job_id);
-                if already_requested {
-                    let signal = coord.view().cancel_requested_event(job_id).map_or(
-                        symbiote_runtime::CancelSignal::FenceRetired,
-                        symbiote_runtime::CancelSignal::Requested,
-                    );
-                    coord.send_cancel(job_id, signal);
-                    Ok(())
-                } else {
-                    coord.request_cancel(job_id).map_err(AppError::from).map(|accepted| {
-                        progress(&format_fact_progress_ndjson(&accepted, params.compiled));
-                    })
-                }
-            })
-            .and_then(|()| {
-                let drain_cap = cancelled_job_ids.len().saturating_mul(3).saturating_add(4);
-                let mut draining = true;
-                (0..drain_cap).try_for_each(|_| {
-                    if !draining {
-                        return Ok(());
-                    }
-                    coord.tick_with_mode(TickMode::DrainOnly).map_err(AppError::from).and_then(
-                        |outcome| {
-                            let TickOutcome::Progressed(accepted) = outcome else {
-                                draining = false;
-                                return Ok(());
-                            };
-                            WorktreeProvenanceTracker::on_progressed_fact_opt(
-                                worktree_tracker.as_deref_mut(),
-                                coord.view(),
-                                accepted.payload(),
-                            )
-                            .map(|()| {
-                                emit_progressed_fact_dyn(
-                                    &accepted,
-                                    params.compiled,
-                                    coord,
-                                    telemetry,
-                                    progress,
-                                );
-                            })
-                        },
-                    )
+    // DrainOnly blocks submissions until this run exits. A saved pause would
+    // also block the next run on --resume.
+    progress(&format_steering_applied_ndjson(
+        coord.steering_state(),
+        coord.pending_guidance_len(),
+        None,
+    ));
+    let admitted = classify_admitted_jobs(coord.view(), params.compiled);
+    let actions = plan_interrupt_cancellations(&admitted);
+    let mut cancelled_job_ids = Vec::with_capacity(actions.len());
+    actions
+        .into_iter()
+        .try_for_each(|(job_id, already_requested)| {
+            cancelled_job_ids.push(job_id);
+            if already_requested {
+                let signal = coord.view().cancel_requested_event(job_id).map_or(
+                    symbiote_runtime::CancelSignal::FenceRetired,
+                    symbiote_runtime::CancelSignal::Requested,
+                );
+                coord.send_cancel(job_id, signal);
+                Ok(())
+            } else {
+                coord.request_cancel(job_id).map_err(AppError::from).map(|accepted| {
+                    progress(&format_fact_progress_ndjson(&accepted, params.compiled));
                 })
+            }
+        })
+        .and_then(|()| {
+            let drain_cap = cancelled_job_ids.len().saturating_mul(3).saturating_add(4);
+            let mut draining = true;
+            (0..drain_cap).try_for_each(|_| {
+                if !draining {
+                    return Ok(());
+                }
+                coord.tick_with_mode(TickMode::DrainOnly).map_err(AppError::from).and_then(
+                    |outcome| {
+                        let TickOutcome::Progressed(accepted) = outcome else {
+                            draining = false;
+                            return Ok(());
+                        };
+                        WorktreeProvenanceTracker::on_progressed_fact_opt(
+                            worktree_tracker.as_deref_mut(),
+                            coord.view(),
+                            accepted.payload(),
+                        )
+                        .map(|()| {
+                            emit_progressed_fact_dyn(
+                                &accepted,
+                                params.compiled,
+                                coord,
+                                telemetry,
+                                progress,
+                            );
+                        })
+                    },
+                )
             })
-            .map(|()| finish_interrupt_emission(persistence, &cancelled_job_ids, progress))
-    })
+        })
+        .map(|()| finish_interrupt_emission(persistence, &cancelled_job_ids, progress))
 }
 
 pub(super) fn check_normal_in_doubt_halt(

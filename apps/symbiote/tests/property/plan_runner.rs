@@ -5532,9 +5532,7 @@ tasks:
                         );
                         prop_assert!(is_bp_err);
 
-                        // Durable runs with hanging job:
-                        // - pre_cancel=false -> hits already_requested == false (L864 F, L872-874)
-                        // - pre_cancel=true  -> hits already_requested == true  (L864 T, L865-870)!
+                        // A signal preserves the operator's steering even during cancellation.
                         for pre_cancel in [false, true] {
                             let state_ic = tmp.0.join(if pre_cancel { "state_ic_yes" } else { "state_ic_no" });
                             if let Ok(sd_ic) = StateDirPath::try_new(state_ic.to_string_lossy().into_owned()) {
@@ -5557,11 +5555,13 @@ tasks:
                                     prop_assert!(c_ic.tick().is_ok()); // JobSubmitted
                                     if pre_cancel {
                                         prop_assert!(c_ic.request_cancel(JobId::const_new::<1>()).is_ok());
+                                        prop_assert!(c_ic.pause_admissions().is_ok());
                                     }
                                 }
                                 let mut opts_ic2 = opts_base.clone();
                                 opts_ic2.state_dir = Some(sd_ic);
                                 opts_ic2.resume = ResumeMode::Resume;
+                                let mut steering = None;
                                 let ic_res = crate::execute_plan_with_ports(
                                     &opts_ic2,
                                     NeverExitSpawner,
@@ -5569,7 +5569,12 @@ tasks:
                                     &OsTempIdPort::new(),
                                     &PropDrainWait,
                                     &AtomicBool::new(true),
-                                    |_| {},
+                                    |line| {
+                                        let event: serde_json::Value = serde_json::from_str(line).expect("progress");
+                                        if event["event"] == "steering_applied" {
+                                            steering = Some(event["steering_state"].clone());
+                                        }
+                                    },
                                 );
                                 let is_ic_int = matches!(
                                     ic_res,
@@ -5578,6 +5583,8 @@ tasks:
                                     })
                                 );
                                 prop_assert!(is_ic_int);
+                                let expected = if pre_cancel { "paused" } else { "running" };
+                                prop_assert_eq!(steering, Some(serde_json::json!(expected)));
                             }
                         }
 
@@ -5679,11 +5686,13 @@ tasks:
                         );
                         prop_assert!(is_dur_int);
 
-                        // Resume with interrupt=true ALREADY paused (admissions already paused by first interrupt -> line 845)!
+                        // Interrupt the resumed run again before its first submission.
                         let mut opts_int_res = opts_int_dur;
                         opts_int_res.resume = ResumeMode::Resume;
                         let int_res2 = run_ports(&opts_int_res, FakeProcessRunner::new(), true);
-                        prop_assert!(int_res2.is_err());
+                        prop_assert_eq!(int_res2, Err(AppError::Interrupted {
+                            resumability: crate::session::BudgetStopResumability::Resumable
+                        }));
                     }
 
                     // 3. validate_fresh_dir_empty, validate_fresh_state_readonly, validate_resume_state_readonly,
@@ -6588,6 +6597,11 @@ mod failure_retries {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn resumes_tasks_that_had_not_started_at_a_signal(ms in 1u64..=60_000) {
+            super::super::tests::failure_retries::check_resume_after_signal(&PropPlanDir::new()?.0, ms)?;
+        }
 
         #[test]
         fn retries_only_failed_steps(code in 1u8..=255, prose in "[A-Za-z]{1,32}") {
