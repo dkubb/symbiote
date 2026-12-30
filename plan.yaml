@@ -476,6 +476,21 @@ tasks:
   git_branch: dkubb/fix/xtask-git-environment
   git_base_revision: e29dcd4e71bc5a5e68a9c6a9b23ed2383c7034ba
   git_head_revision: cbda73244baa4c39da0290a884c909d44b1a8717
+- id: T-BUG-XTASK-TIME-LIMIT-LEAVES-PROCESSES
+  title: End every process at a time limit of xtask and keep the output
+  description: |-
+    When a time limit of xtask ends a program (NullStdinCommand in xtask/src/runner.rs), three things go wrong. This was proven with sh and sleep on main:
+    1. Only the direct child is killed. Its own children keep running: after a stopped cargo, the compiler, a test or Verus still works, holds the build lock and slows down the next run.
+    2. run_output_with_timeout reads stdout and stderr until every process that holds them has ended. If a process is left behind, the call has no limit: a program that ended at once held it for 60 seconds, as long as its background sleep ran.
+    3. The error says only that the program did not end within its limit. The output so far is dropped, so nobody sees at which step it hung.
+
+    Wanted, all in the one place that starts programs for xtask:
+    - A time limit ends the whole tree below the child, also grandchildren. The same holds when waiting for the child fails.
+    - After the child has ended, the call waits only for a short, bounded time for the rest of the output. It returns what has arrived.
+    - The error for a time limit keeps its first line and adds the output so far: at most the last 64 KiB of each stream. cargo xtask gate writes it to its log.
+    - Ctrl-C in a terminal must still reach the programs as today. So do not move them into their own process group or session; find the children with ps (pid and ppid) instead, and look again until no new one appears, at most a few times. Call ps and kill by their absolute paths in /bin, with a bound of their own.
+  status: pending
+  assignee: https://github.com/dkubb
 - id: T-BUG-ZERO-BYTE-IN-TASK-TEXT-STOPS-AGY
   title: Let a task text with a zero byte reach agy
   description: 'Maturity: publishable. @PLAN-04 accepts escaped \0 in a task description and dry-run passes, but agy passes the prompt via argv (--print=...) which cannot carry a NUL byte, failing at runtime with spawn_failed while codex (stdin) succeeds. Repro: passes_an_escaped_nul_in_a_description_to_agy in apps/symbiote/tests/integration/task_outcome.rs (remove should_panic with the fix; keep checking successful dispatch). Minimal scope: preserve @PLAN-04 YAML parsing and persisted task text in plan_bindings.json, refuse NUL bytes in CliArg construction, and handle NUL cleanly at the agy prompt transport boundary (for example escaping or stdin transport if supported, checking prompt size afterward) without restricting other providers or adding speculative prompt-format machinery. Pass cargo xtask ci, cargo xtask coverage, and cargo xtask commit-msg.'
