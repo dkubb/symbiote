@@ -6387,7 +6387,7 @@ fn assert_app_38_sigterm_drains_live_sym_process(dir: &std::path::Path) -> Optio
     assert!(ndjson_values.iter().any(|val| {
         val["format_version"] == json!(1)
             && val["event"] == json!("steering_applied")
-            && val["steering_state"] == json!("paused")
+            && val["steering_state"] == json!("running")
     }));
     assert!(ndjson_values.iter().any(|val| {
         val["format_version"] == json!(1)

@@ -9666,7 +9666,7 @@ mod streaming_telemetry_and_interrupt {
             )?;
             let opts = base_options(plan_path);
 
-            // 1. Cooperative interrupt during transient run pauses admissions and kills in-flight job.
+            // A transient interrupt stops the worker without changing admission steering.
             let transient_killed = Arc::new(AtomicBool::new(false));
             let transient_interrupt = Arc::new(AtomicBool::new(false));
             let trigger_flag = Arc::clone(&transient_interrupt);
@@ -9693,9 +9693,10 @@ mod streaming_telemetry_and_interrupt {
             );
             assert!(transient_killed.load(Ordering::Acquire));
             assert!(transient_lines.iter().any(|l| l.contains("\"event\":\"steering_applied\"")));
+            assert!(transient_lines.iter().any(|l| l.contains("\"steering_state\":\"running\"")));
             assert!(transient_lines.iter().any(|l| l.contains("\"event\":\"interrupted\"")));
 
-            // 3. Cooperative interrupt during durable run returns Resumable and persists cancellation.
+            // A durable interrupt returns Resumable and persists cancellation.
             let mut durable_opts = opts;
             durable_opts.state_dir = Some(tmp.state_dir("durable-interrupt")?);
             let durable_killed = Arc::new(AtomicBool::new(false));
@@ -9808,24 +9809,24 @@ mod streaming_telemetry_and_interrupt {
                 poll_ms: opts.poll_ms,
                 max_blocked_polls: opts.max_blocked_polls,
             };
-            let interrupt = AtomicBool::new(true);
             let mut events = Vec::new();
-            let mut warnings = Vec::new();
             let err = super::super::execution::drive_plan_coordinator(
                 &mut coord,
                 session_id,
                 &params,
                 None,
-                &interrupt,
+                &AtomicBool::new(true),
                 &mut |_, _| {},
                 &mut |line| events.push(line.to_owned()),
-                &mut warnings,
+                &mut io::sink(),
             );
             assert_eq!(
                 err,
                 Err(AppError::Interrupted { resumability: BudgetStopResumability::Transient })
             );
             assert!(killed.load(Ordering::Acquire));
+            assert_eq!(coord.steering_state(), CoordinatorSteeringState::Paused);
+            assert!(events.iter().any(|l| l.contains("\"steering_state\":\"paused\"")));
             assert!(events.iter().any(|l| l.contains("\"event\":\"interrupted\"")));
             Some(())
         })();
@@ -11552,6 +11553,55 @@ pub(super) mod failure_retries {
                 }
             },
         )
+    }
+
+    pub(crate) fn check_resume_after_signal(dir: &Path, wait_ms: u64) -> io::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use symbiote_kernel::Fact;
+        use symbiote_runtime::{FileEventLogStore, ManualClock};
+
+        // T-A holds the only slot at the signal, so T-B has yet to start.
+        let mut opts = fixture(
+            dir,
+            "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n",
+        )?;
+        opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<1>());
+        opts.max_blocked_polls = MaxBlockedPolls::const_new::<3>();
+        let clock = ManualClock::new();
+        let interrupt = AtomicBool::new(false);
+        let stopped = symbiote::execute_plan_with_spawner_clock_and_interrupt(
+            &opts,
+            HangingSpawner,
+            &clock,
+            &interrupt,
+            |_| {
+                let _ = clock.advance(Duration::from_millis(wait_ms));
+                interrupt.store(true, Ordering::Release);
+            },
+            |_| {},
+        );
+        assert_eq!(
+            stopped,
+            Err(AppError::Interrupted { resumability: BudgetStopResumability::Resumable })
+        );
+        let log = FileEventLogStore::load_snapshot_readonly(dir.join("state")).expect("event log");
+        assert!(!log.accepted.iter().any(|e| matches!(e.payload(), Fact::AdmissionsPaused { .. })));
+
+        opts.resume = ResumeMode::Resume;
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(agy_ok("second"));
+        let resumed = run(&opts, &mut runner, &mut Vec::new());
+        // The stopped T-A stays cancelled and still prevents the end of the plan.
+        assert_eq!(resumed, Err(AppError::SessionHalted(HaltKind::Idle)));
+        assert_eq!(runner.recorded().len(), 1);
+        assert!(runner.recorded()[0].args.as_slice().join(" ").contains("T-B"));
+        Ok(())
+    }
+
+    #[test]
+    fn resumes_a_task_that_had_not_started_at_the_signal() -> io::Result<()> {
+        check_resume_after_signal(&TempPlanDir::new("signal-resume")?.path, 1)
     }
 
     pub(crate) fn check_parallel(dir: &Path, code: u8) -> io::Result<()> {
