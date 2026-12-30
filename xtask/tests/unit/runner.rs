@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -425,6 +427,37 @@ impl ChildProcess for FailingChildProcess {
     fn kill_and_reap(&mut self) {
         self.killed = true;
     }
+}
+
+#[test]
+fn removes_inherited_git_repository_locations_from_subprocesses() {
+    let command = NullStdinCommand::new("sh", GateKind::LocalHelper).build_command();
+    let expected = [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_QUARANTINE_PATH",
+        "GIT_REFERENCE_BACKEND",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    ];
+    assert_eq!(
+        command.get_envs().collect::<BTreeMap<_, _>>(),
+        BTreeMap::from(expected.map(|key| (OsStr::new(key), None)))
+    );
+
+    let command = NullStdinCommand::new("git", GateKind::LocalHelper)
+        .env("GIT_DIR", "explicit.git")
+        .build_command();
+    assert_eq!(
+        command.get_envs().find(|(key, _)| *key == "GIT_DIR"),
+        Some((OsStr::new("GIT_DIR"), Some(OsStr::new("explicit.git"))))
+    );
 }
 
 #[test]

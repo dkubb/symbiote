@@ -184,6 +184,24 @@ impl NullStdinCommand {
         if let Some(dir) = &self.cwd {
             command.current_dir(dir);
         }
+        // Git hooks can export repository paths that override the child's working directory.
+        // Clear those paths before applying any explicit environment overrides.
+        for key in [
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG",
+            "GIT_DIR",
+            "GIT_GRAFT_FILE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_QUARANTINE_PATH",
+            "GIT_REFERENCE_BACKEND",
+            "GIT_SHALLOW_FILE",
+            "GIT_WORK_TREE",
+        ] {
+            command.env_remove(key);
+        }
         for (key, value) in &self.envs {
             if let Some(value) = value {
                 command.env(key, value);
