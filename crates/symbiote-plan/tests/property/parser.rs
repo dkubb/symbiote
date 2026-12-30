@@ -949,6 +949,12 @@ mod parse_plan_yaml {
             prop_assert!(parse_str(
                 "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: .a/ab#1\n"
             ).is_ok());
+            prop_assert!(parse_str(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: aZ09-._/zA90_.a#10\n"
+            ).is_ok());
+            prop_assert!(parse_str(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: .../a.#09\n"
+            ).is_ok());
             let owner_252 = "a".repeat(252);
             let max_pr_doc = alloc::format!(
                 "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: {owner_252}/b#1\n"
@@ -964,9 +970,10 @@ mod parse_plan_yaml {
             );
             prop_assert!(is_over_pr);
             for bad_pr in [
-                "''", "a/b#0", "a/b#", "a/b#-1", "\"a/b#1 \"", "./b#1", "../b#1", "a/.#1",
-                "a/..#1", "/b#1", "a/#1", "a//b#1", "a/b#1#2", "a/b#1a", "a/b", "ab#1",
-                "a@b/c#1", "a/b@c#1", "a~b/c#1",
+                "''", "a/b#0", "a/b#00", "a/b#", "a/b#-1", "\"a/b#1 \"", "./b#1", "../b#1",
+                "a/.#1", "a/..#1", "/b#1", "a/#1", "a//b#1", "a/b#1#2", "a/b#1a", "a/b#1/",
+                "'a/b#1:'", "a/b", "ab#1", "a@b/c#1", "'a[b/c#1'", "'a`b/c#1'", "'a{b/c#1'",
+                "'a:b/c#1'", "a/b@c#1", "a~b/c#1",
             ] {
                 let raw = alloc::format!(
                     "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: {bad_pr}\n"
