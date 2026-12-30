@@ -354,7 +354,13 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
         let started = self.clock.now();
         let env_policy = ChildEnvPolicy::minimal();
         let command = GateCommand { route, cmd_index, started, limit };
-        match self.gate_spawner.spawn_with_env_policy(&spec, &env_policy, Some(timeout), None) {
+        let mut start =
+            self.gate_spawner.spawn_with_env_policy(&spec, &env_policy, Some(timeout), None);
+        // A spawner can label an error terminal even when the program may still run.
+        if let Err(ProcessFailure::Terminal(error)) = start {
+            start = Err(ProcessFailure::from_error(error));
+        }
+        match start {
             Ok(handle) => {
                 drop(self.gate_jobs.insert(job, ActiveGateJob::Running { command, handle }));
             }

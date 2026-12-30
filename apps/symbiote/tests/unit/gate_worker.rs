@@ -792,9 +792,23 @@ pub(super) fn check_unconfirmed_gate(polls: u8) {
 
     let job = JobId::const_new::<40>();
     let error = ProcessError::NoScriptedResponse;
+    let clock = Rc::new(ManualClock::new());
     for (outcome, reason) in [
         (SpawnOutcome::Unconfirmed(error.clone(), Confirmation::Never), SpawnFailed),
         (SpawnOutcome::UnconfirmedNoHandle(error.clone()), SpawnFailed),
+        (SpawnOutcome::SpawnErr(ProcessError::RunnerPanicked), SpawnFailed),
+        (
+            SpawnOutcome::SpawnErr(ProcessError::UnconfirmedTermination("private".to_owned())),
+            SpawnFailed,
+        ),
+        (
+            SpawnOutcome::FailedAfter(
+                Rc::clone(&clock),
+                60_000,
+                ProcessFailure::Terminal(ProcessError::RunnerPanicked),
+            ),
+            TimedOut,
+        ),
         (SpawnOutcome::Delayed(Some(error), Confirmation::Never), PollFailed),
         (SpawnOutcome::Delayed(None, Confirmation::Never), Cancelled),
         (
@@ -805,10 +819,14 @@ pub(super) fn check_unconfirmed_gate(polls: u8) {
             TimedOut,
         ),
     ] {
-        let missing = matches!(outcome, SpawnOutcome::UnconfirmedNoHandle(_));
-        let clock = ManualClock::new();
+        let missing = matches!(
+            outcome,
+            SpawnOutcome::UnconfirmedNoHandle(_)
+                | SpawnOutcome::SpawnErr(_)
+                | SpawnOutcome::FailedAfter(..)
+        );
         let routes = BTreeMap::from([gate_route(vec![gate_cmd("gate", None)])]);
-        let mut port = make_port_with_clock(vec![outcome], routes, &clock);
+        let mut port = make_port_with_clock(vec![outcome], routes, clock.as_ref());
         port.dispatch(make_job(40, 2, 2025)).expect("dispatch");
         assert_eq!(port.unconfirmed_gate_stops().len(), usize::from(missing));
         if reason == Cancelled {
