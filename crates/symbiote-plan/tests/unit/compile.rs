@@ -327,6 +327,110 @@ mod compilation {
     }
 
     #[test]
+    fn enforces_port_limit_order_and_exact_boundaries_across_all_modes() -> TestResult {
+        use symbiote_plan::{CompileMode, MaxTaskTries};
+
+        let one_try = MaxTaskTries::ONE;
+
+        // Exact 64-root PlanFork boundary succeeds in Direct, GateLoop, and gate-trials modes.
+        let mut exact_roots = Vec::with_capacity(MAX_OUTPUT_PLACES);
+        for i in 0..MAX_OUTPUT_PLACES {
+            exact_roots.push(make_task(&format!("R-{i:03}"), TaskStatus::Pending, &[])?);
+        }
+        let g_exact_roots = TaskGraph::try_new(exact_roots)?;
+        assert!(g_exact_roots.compile_with_mode(PlanFilter::All, CompileMode::Direct).is_ok());
+        assert!(
+            g_exact_roots
+                .compile_with_mode(PlanFilter::All, CompileMode::GateLoop(one_try))
+                .is_ok()
+        );
+        assert!(g_exact_roots.compile_with_gate_trials(PlanFilter::All, one_try, |_| 1).is_ok());
+
+        // Exact 64-dependent task boundary succeeds in Direct, GateLoop, and gate-trials modes.
+        let mut exact_fanout = vec![make_task("A-ROOT", TaskStatus::Pending, &[])?];
+        for i in 0..MAX_OUTPUT_PLACES {
+            exact_fanout.push(make_task(&format!("L-{i:03}"), TaskStatus::Pending, &["A-ROOT"])?);
+        }
+        let g_exact_fanout = TaskGraph::try_new(exact_fanout)?;
+        assert!(g_exact_fanout.compile_with_mode(PlanFilter::All, CompileMode::Direct).is_ok());
+        assert!(
+            g_exact_fanout
+                .compile_with_mode(PlanFilter::All, CompileMode::GateLoop(one_try))
+                .is_ok()
+        );
+        assert!(g_exact_fanout.compile_with_gate_trials(PlanFilter::All, one_try, |_| 1).is_ok());
+
+        // Simultaneous PlanFork (65 roots) + task R-000 (65 dependents) + PlanJoin (>64 leaves)
+        // must report PlanFork first in every compilation mode.
+        let mut fork_and_task = Vec::new();
+        for i in 0..=MAX_OUTPUT_PLACES {
+            fork_and_task.push(make_task(&format!("R-{i:03}"), TaskStatus::Pending, &[])?);
+            fork_and_task.push(make_task(&format!("L-{i:03}"), TaskStatus::Pending, &["R-000"])?);
+        }
+        let g_fork_and_task = TaskGraph::try_new(fork_and_task)?;
+        let expected_fork = Err(CompileError::OutputPortLimitExceeded {
+            task_id: None,
+            count: MAX_OUTPUT_PLACES + 1,
+            max: MAX_OUTPUT_PLACES,
+        });
+        assert_eq!(
+            g_fork_and_task.compile_with_mode(PlanFilter::All, CompileMode::Direct),
+            expected_fork
+        );
+        assert_eq!(
+            g_fork_and_task.compile_with_mode(PlanFilter::All, CompileMode::GateLoop(one_try)),
+            expected_fork
+        );
+        assert_eq!(
+            g_fork_and_task.compile_with_gate_trials(PlanFilter::All, one_try, |_| 1),
+            expected_fork
+        );
+
+        // Two overflowing tasks where the lexically earlier and earlier-declared task `T-A`
+        // (66 dependents) depends on the lexically later and later-declared task `T-Z`
+        // (65 dependents: `T-A` plus 64 leaves). Topological order must pick `T-Z` before
+        // `T-A` and before `PlanJoin` (130 leaves).
+        let mut multi_task_overflow = vec![
+            make_task("T-A", TaskStatus::Pending, &["T-Z"])?,
+            make_task("T-Z", TaskStatus::Pending, &[])?,
+        ];
+        for i in 0..MAX_OUTPUT_PLACES {
+            multi_task_overflow.push(make_task(
+                &format!("LZ-{i:03}"),
+                TaskStatus::Pending,
+                &["T-Z"],
+            )?);
+        }
+        for i in 0..=(MAX_OUTPUT_PLACES + 1) {
+            multi_task_overflow.push(make_task(
+                &format!("LA-{i:03}"),
+                TaskStatus::Pending,
+                &["T-A"],
+            )?);
+        }
+        let g_multi = TaskGraph::try_new(multi_task_overflow)?;
+        assert!(g_multi.index_of(&id("T-Z")?) < g_multi.index_of(&id("T-A")?));
+        let expected_first_task = Err(CompileError::OutputPortLimitExceeded {
+            task_id: Some(id("T-Z")?),
+            count: MAX_OUTPUT_PLACES + 1,
+            max: MAX_OUTPUT_PLACES,
+        });
+        assert_eq!(
+            g_multi.compile_with_mode(PlanFilter::All, CompileMode::Direct),
+            expected_first_task
+        );
+        assert_eq!(
+            g_multi.compile_with_mode(PlanFilter::All, CompileMode::GateLoop(one_try)),
+            expected_first_task
+        );
+        assert_eq!(
+            g_multi.compile_with_gate_trials(PlanFilter::All, one_try, |_| 1),
+            expected_first_task
+        );
+        Ok(())
+    }
+
+    #[test]
     fn compiles_seven_independent_tasks_into_nine_bindings_with_fork_and_join() -> TestResult {
         let mut tasks = Vec::with_capacity(7);
         for idx in 0..7 {

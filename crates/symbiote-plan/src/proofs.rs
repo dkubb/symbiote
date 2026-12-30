@@ -17,7 +17,7 @@ use crate::domain::{
     LAST_GATE_PASS_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID, MAX_TASK_TRIES, TaskAttempt,
     TaskTryNumber, WORK_DONE_GUARD,
 };
-use crate::net_size::NetSize;
+use crate::net_size::{NetSize, ValidatedOutputPorts};
 
 const _: () = assert!(PETRI_MAX_PLACES == MAX_PLACES);
 const _: () = assert!(PETRI_MAX_TRANSITIONS == MAX_TRANSITIONS);
@@ -557,11 +557,19 @@ verin::verus! {
         let leaves = topology.leaves;
         let max_out_degree = topology.max_out_degree;
 
-        if tasks == 0 || max_out_degree > PETRI_MAX_OUTPUT_PLACES {
+        if tasks == 0 {
             return None;
         }
+        #[expect(
+            clippy::question_mark,
+            reason = "Verus requires explicit let-else instead of ? inside verin::verus!"
+        )]
+        let Some(output_ports) = ValidatedOutputPorts::try_from_roots_and_max(roots, max_out_degree)
+        else {
+            return None;
+        };
 
-        let Ok(size) = NetSize::try_new(tasks, edges, roots, leaves) else {
+        let Ok(size) = NetSize::try_new(tasks, edges, output_ports, leaves) else {
             return None;
         };
         let places = size.places();

@@ -22,7 +22,9 @@ use crate::domain::{
     TaskWorktreePath, WORK_DONE_GUARD,
 };
 use crate::graph::{Connections, TaskGraph};
-use crate::net_size::{GateLoopNetSize, NetSize, NetSizeError};
+use crate::net_size::{
+    GateLoopNetSize, NetSize, NetSizeError, OutputPortOverflow, ValidatedOutputPorts,
+};
 use crate::proofs::gate_trial_capability;
 
 struct OutputPortOwnerDisplay<'a>(Option<&'a TaskId>);
@@ -1112,9 +1114,6 @@ impl CompiledPlan {
 
 const fn size_error(error: NetSizeError) -> CompileError {
     match error {
-        NetSizeError::ForkOutputs(count) => {
-            CompileError::OutputPortLimitExceeded { task_id: None, count, max: MAX_OUTPUT_PLACES }
-        }
         NetSizeError::JoinInputs(count) => {
             CompileError::InputPortLimitExceeded { count, max: MAX_INPUT_PORTS }
         }
@@ -1127,26 +1126,32 @@ const fn size_error(error: NetSizeError) -> CompileError {
     }
 }
 
-/// Check every limit of the compiled net and return its size.
-fn size_subgraph(
+fn output_port_error(sub: &TaskGraph, error: OutputPortOverflow) -> CompileError {
+    match error {
+        OutputPortOverflow::Fork(count) => {
+            CompileError::OutputPortLimitExceeded { task_id: None, count, max: MAX_OUTPUT_PLACES }
+        }
+        OutputPortOverflow::Task { task_index, count } => CompileError::OutputPortLimitExceeded {
+            task_id: Some(sub.tasks()[task_index].id().clone()),
+            count,
+            max: MAX_OUTPUT_PLACES,
+        },
+    }
+}
+
+/// Validate emptiness plus output-port limits in topological emission order (`PlanFork`, then
+/// tasks) before mode-specific sizing diverges.
+fn validate_subgraph(
     sub: &TaskGraph,
-    links: &Connections,
     filter: PlanFilter,
-) -> Result<NetSize, CompileError> {
+) -> Result<(Connections, ValidatedOutputPorts), CompileError> {
     if sub.is_empty() {
         return Err(CompileError::EmptySubgraph { filter });
     }
-    for (task, &count) in sub.tasks().iter().zip(&links.dependents) {
-        if count > MAX_OUTPUT_PLACES {
-            return Err(CompileError::OutputPortLimitExceeded {
-                task_id: Some(task.id().clone()),
-                count,
-                max: MAX_OUTPUT_PLACES,
-            });
-        }
-    }
-    NetSize::try_new(sub.len(), links.edges, links.roots.len(), links.leaves.len())
-        .map_err(size_error)
+    let links = sub.connections();
+    let output_ports = ValidatedOutputPorts::try_from_plan(links.roots.len(), &links.dependents)
+        .map_err(|err| output_port_error(sub, err))?;
+    Ok((links, output_ports))
 }
 
 /// One place of the compiled net, named by the two steps it connects.
@@ -1283,34 +1288,51 @@ fn assemble_compiled_plan(
         })
 }
 
-fn size_gate_loop_subgraph(
+fn compile_gate_loop_subgraph(
+    filter: PlanFilter,
+    sub: &TaskGraph,
+    max_tries: MaxTaskTries,
+    trial_counts: &[usize],
+) -> Result<CompiledPlan, CompileError> {
+    let (links, output_ports) = validate_subgraph(sub, filter)?;
+    compile_gate_loop_prepared(filter, sub, &links, output_ports, max_tries, trial_counts)
+}
+
+fn compile_gate_loop_prepared(
+    filter: PlanFilter,
     sub: &TaskGraph,
     links: &Connections,
-    filter: PlanFilter,
+    output_ports: ValidatedOutputPorts,
     max_tries: MaxTaskTries,
-    trials: usize,
-) -> Result<GateLoopNetSize, CompileError> {
-    if sub.is_empty() {
-        return Err(CompileError::EmptySubgraph { filter });
+    trial_counts: &[usize],
+) -> Result<CompiledPlan, CompileError> {
+    let mut total = 0usize;
+    let mut trials = Vec::with_capacity(sub.len());
+    for &count in trial_counts {
+        let start = total;
+        total = total.saturating_add(count);
+        trials.push(start..total);
     }
-    for (task, &count) in sub.tasks().iter().zip(&links.dependents) {
-        if count > MAX_OUTPUT_PLACES {
-            return Err(CompileError::OutputPortLimitExceeded {
-                task_id: Some(task.id().clone()),
-                count,
-                max: MAX_OUTPUT_PLACES,
-            });
-        }
-    }
-    GateLoopNetSize::try_new(
+    let size = GateLoopNetSize::try_new(
         sub.len(),
         links.edges,
-        links.roots.len(),
+        output_ports,
         links.leaves.len(),
         max_tries,
-        trials,
+        total,
     )
-    .map_err(size_error)
+    .map_err(size_error)?;
+    let wired = connect_gate_loop(sub, links, size, max_tries, &trials);
+    let bodies = list_gate_loop_bodies(sub, links, size, max_tries, &trials);
+    assemble_compiled_plan(
+        filter,
+        sub,
+        size.has_fork(),
+        size.has_join(),
+        Some(max_tries),
+        wired,
+        bodies,
+    )
 }
 
 fn connect_gate_loop(
@@ -1528,26 +1550,8 @@ impl TaskGraph {
         trial_count: impl Fn(&TaskId) -> usize,
     ) -> Result<CompiledPlan, CompileError> {
         let sub = self.filter(filter);
-        let links = sub.connections();
-        let mut total = 0usize;
-        let mut trials = Vec::with_capacity(sub.len());
-        for task in sub.tasks() {
-            let start = total;
-            total = total.saturating_add(trial_count(task.id()));
-            trials.push(start..total);
-        }
-        let size = size_gate_loop_subgraph(&sub, &links, filter, max_tries, total)?;
-        let wired = connect_gate_loop(&sub, &links, size, max_tries, &trials);
-        let bodies = list_gate_loop_bodies(&sub, &links, size, max_tries, &trials);
-        assemble_compiled_plan(
-            filter,
-            &sub,
-            size.has_fork(),
-            size.has_join(),
-            Some(max_tries),
-            wired,
-            bodies,
-        )
+        let counts: Vec<usize> = sub.tasks().iter().map(|task| trial_count(task.id())).collect();
+        compile_gate_loop_subgraph(filter, &sub, max_tries, &counts)
     }
 
     /// Filter this `TaskGraph` with `filter` and compile it under `mode`.
@@ -1561,11 +1565,13 @@ impl TaskGraph {
         filter: PlanFilter,
         mode: CompileMode,
     ) -> Result<CompiledPlan, CompileError> {
+        let sub = self.filter(filter);
+        let (links, output_ports) = validate_subgraph(&sub, filter)?;
         match mode {
             CompileMode::Direct => {
-                let sub = self.filter(filter);
-                let links = sub.connections();
-                let size = size_subgraph(&sub, &links, filter)?;
+                let size =
+                    NetSize::try_new(sub.len(), links.edges, output_ports, links.leaves.len())
+                        .map_err(size_error)?;
                 let wired = connect_wires(list_wires(&sub, &links, size), size.transitions());
                 assemble_compiled_plan(
                     filter,
@@ -1578,7 +1584,8 @@ impl TaskGraph {
                 )
             }
             CompileMode::GateLoop(max_tries) => {
-                self.compile_with_gate_trials(filter, max_tries, |_| 0)
+                let counts = vec![0usize; sub.len()];
+                compile_gate_loop_prepared(filter, &sub, &links, output_ports, max_tries, &counts)
             }
         }
     }

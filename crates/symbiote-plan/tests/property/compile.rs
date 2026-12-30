@@ -822,4 +822,94 @@ mod binding_and_compile_error_laws {
             prop_assert_eq!(checked, Some(()));
         }
     }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn port_limit_order_and_boundaries_hold_across_compile_modes(
+            roots in prop_oneof![Just(1usize), Just(MAX_OUTPUT_PLACES), (MAX_OUTPUT_PLACES + 1)..=(MAX_OUTPUT_PLACES + 2)],
+            fanout in prop_oneof![Just(0usize), Just(MAX_OUTPUT_PLACES), (MAX_OUTPUT_PLACES + 1)..=(MAX_OUTPUT_PLACES + 2)],
+            use_second_root in any::<bool>(),
+            trials in 0usize..=1,
+        ) {
+            let mut tasks = Vec::with_capacity(roots + fanout);
+            let owner_idx = usize::from(use_second_root && roots > 1);
+            let owner_name = format!("R-{owner_idx:03}");
+            let owner = TaskId::from_str(&owner_name);
+            prop_assert!(owner.is_ok());
+            let Ok(owner) = owner else {
+                return Ok(());
+            };
+            for i in 0..roots {
+                let tid = TaskId::from_str(&format!("R-{i:03}"));
+                let title = TaskTitle::from_str(&format!("Root {i}"));
+                prop_assert!(tid.is_ok() && title.is_ok());
+                if let (Ok(tid), Ok(title)) = (tid, title) {
+                    tasks.push(PlanTask::new(tid, title, TaskStatus::Pending));
+                }
+            }
+            for i in 0..fanout {
+                let tid = TaskId::from_str(&format!("L-{i:03}"));
+                let title = TaskTitle::from_str(&format!("Leaf {i}"));
+                prop_assert!(tid.is_ok() && title.is_ok());
+                if let (Ok(tid), Ok(title)) = (tid, title) {
+                    tasks.push(
+                        PlanTask::new(tid, title, TaskStatus::Pending)
+                            .with_depends_on(vec![owner.clone()]),
+                    );
+                }
+            }
+
+            let graph = TaskGraph::try_new(tasks);
+            prop_assert!(graph.is_ok());
+            let Ok(graph) = graph else {
+                return Ok(());
+            };
+
+            let leaves = if fanout == 0 { roots } else { (roots - 1) + fanout };
+            let one_try = MaxTaskTries::ONE;
+            let direct = graph.compile_with_mode(PlanFilter::All, symbiote_plan::CompileMode::Direct);
+            let gate_loop = graph.compile_with_mode(
+                PlanFilter::All,
+                symbiote_plan::CompileMode::GateLoop(one_try),
+            );
+            let gate_trials = graph.compile_with_gate_trials(PlanFilter::All, one_try, |_| trials);
+
+            if roots > MAX_OUTPUT_PLACES {
+                let expected = CompileError::OutputPortLimitExceeded {
+                    task_id: None,
+                    count: roots,
+                    max: MAX_OUTPUT_PLACES,
+                };
+                prop_assert_eq!(direct.as_ref().err(), Some(&expected));
+                prop_assert_eq!(gate_loop.as_ref().err(), Some(&expected));
+                prop_assert_eq!(gate_trials.as_ref().err(), Some(&expected));
+            } else if fanout > MAX_OUTPUT_PLACES {
+                let expected = CompileError::OutputPortLimitExceeded {
+                    task_id: Some(owner),
+                    count: fanout,
+                    max: MAX_OUTPUT_PLACES,
+                };
+                prop_assert_eq!(direct.as_ref().err(), Some(&expected));
+                prop_assert_eq!(gate_loop.as_ref().err(), Some(&expected));
+                prop_assert_eq!(gate_trials.as_ref().err(), Some(&expected));
+            } else if leaves > MAX_INPUT_PORTS {
+                let expected = CompileError::InputPortLimitExceeded {
+                    count: leaves,
+                    max: MAX_INPUT_PORTS,
+                };
+                prop_assert_eq!(direct.as_ref().err(), Some(&expected));
+                prop_assert_eq!(gate_loop.as_ref().err(), Some(&expected));
+                prop_assert_eq!(gate_trials.as_ref().err(), Some(&expected));
+            } else {
+                prop_assert!(direct.is_ok(), "direct compile should succeed: {direct:?}");
+                prop_assert!(gate_loop.is_ok(), "gate-loop compile should succeed: {gate_loop:?}");
+                prop_assert!(
+                    gate_trials.is_ok(),
+                    "gate-trials compile should succeed: {gate_trials:?}"
+                );
+            }
+        }
+    }
 }

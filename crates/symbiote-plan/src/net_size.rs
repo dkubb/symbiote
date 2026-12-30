@@ -14,11 +14,121 @@ use crate::proofs::{
 };
 
 verin::verus! {
-    /// Limit that a compiled net would exceed, with the count it would require.
+    /// Output-port limit rejection in topological emission order (`PlanFork`, then tasks).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum OutputPortOverflow {
+        /// Synthetic `PlanFork` output places exceed [`PETRI_MAX_OUTPUT_PLACES`].
+        Fork(usize),
+        /// Task at topological index `task_index` exceeds [`PETRI_MAX_OUTPUT_PLACES`] dependents.
+        Task {
+            /// Topological index of the first overflowing task.
+            task_index: usize,
+            /// Required output place count of that task.
+            count: usize,
+        },
+    }
+
+    /// Bounded root-count witness produced after validating output-port limits against
+    /// [`PETRI_MAX_OUTPUT_PLACES`].
+    ///
+    /// Its verified guarantees are separate by construction:
+    /// - The type invariant retains only `self.roots <= PETRI_MAX_OUTPUT_PLACES`.
+    /// - [`Self::try_from_roots_and_max`] verifies summary counts (`roots` and `max_out_degree`).
+    /// - [`Self::try_from_plan`] verifies `roots` before `dependents` and reports the first
+    ///   overflow in the supplied `dependents` slice order.
+    ///
+    /// That `roots` and `dependents` come from the filtered `TaskGraph`'s topologically ordered
+    /// `Connections` is runtime linkage enforced by the compiler and covered by unit, integration,
+    /// and property tests rather than by this struct's type invariant.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ValidatedOutputPorts {
+        /// Validated root count (`<= PETRI_MAX_OUTPUT_PLACES`).
+        roots: usize,
+    }
+
+    impl ValidatedOutputPorts {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.roots <= PETRI_MAX_OUTPUT_PLACES
+        }
+
+        /// Validated root count.
+        pub(crate) closed spec fn spec_roots(self) -> usize {
+            self.roots
+        }
+
+        /// Validate `PlanFork` (`roots`) and per-task direct dependent counts (`dependents`)
+        /// in topological emission order (`PlanFork`, then tasks `0..dependents.len()`).
+        pub(crate) fn try_from_plan(
+            roots: usize,
+            dependents: &[usize],
+        ) -> (out: Result<Self, OutputPortOverflow>)
+            ensures
+                out is Ok <==> (
+                    roots <= PETRI_MAX_OUTPUT_PLACES
+                    && forall|i: int|
+                        0 <= i < dependents@.len()
+                            ==> (#[trigger] dependents@[i]) <= PETRI_MAX_OUTPUT_PLACES
+                ),
+                out matches Ok(ports) ==> ports.spec_roots() == roots,
+                out matches Err(OutputPortOverflow::Fork(count)) ==> (
+                    count == roots && count > PETRI_MAX_OUTPUT_PLACES
+                ),
+                out matches Err(OutputPortOverflow::Task { task_index, count }) ==> (
+                    roots <= PETRI_MAX_OUTPUT_PLACES
+                    && task_index < dependents@.len()
+                    && count == dependents@[task_index as int]
+                    && count > PETRI_MAX_OUTPUT_PLACES
+                    && forall|j: int|
+                        0 <= j < task_index
+                            ==> (#[trigger] dependents@[j]) <= PETRI_MAX_OUTPUT_PLACES
+                ),
+        {
+            if roots > PETRI_MAX_OUTPUT_PLACES {
+                return Err(OutputPortOverflow::Fork(roots));
+            }
+            let mut task_index: usize = 0;
+            while task_index < dependents.len()
+                invariant
+                    roots <= PETRI_MAX_OUTPUT_PLACES,
+                    task_index <= dependents@.len(),
+                    forall|j: int|
+                        0 <= j < task_index
+                            ==> (#[trigger] dependents@[j]) <= PETRI_MAX_OUTPUT_PLACES,
+                decreases dependents@.len() - task_index,
+            {
+                let count = dependents[task_index];
+                if count > PETRI_MAX_OUTPUT_PLACES {
+                    return Err(OutputPortOverflow::Task { task_index, count });
+                }
+                task_index += 1;
+            }
+            Ok(Self { roots })
+        }
+
+        /// Validate `roots` and summary `max_out_degree` for [`crate::proofs::compiled_net_budget`].
+        pub(crate) const fn try_from_roots_and_max(
+            roots: usize,
+            max_out_degree: usize,
+        ) -> (out: Option<Self>)
+            ensures
+                out is Some <==> (
+                    roots <= PETRI_MAX_OUTPUT_PLACES
+                    && max_out_degree <= PETRI_MAX_OUTPUT_PLACES
+                ),
+                out matches Some(ports) ==> ports.spec_roots() == roots,
+        {
+            if roots > PETRI_MAX_OUTPUT_PLACES || max_out_degree > PETRI_MAX_OUTPUT_PLACES {
+                return None;
+            }
+            Some(Self { roots })
+        }
+    }
+
+    /// Limit that a compiled net would exceed after output-port validation, with the count it
+    /// would require.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum NetSizeError {
-        /// `PlanFork` output places exceed [`PETRI_MAX_OUTPUT_PLACES`].
-        ForkOutputs(usize),
         /// `PlanJoin` input ports exceed [`PETRI_MAX_INPUT_PORTS`].
         JoinInputs(usize),
         /// `Transition` count exceeds [`PETRI_MAX_TRANSITIONS`].
@@ -161,53 +271,57 @@ verin::verus! {
         }
 
         /// Size the net for `tasks` tasks joined by `edges` dependencies, or report the first
-        /// limit it exceeds. Total: any counts are accepted.
+        /// remaining limit it exceeds after output-port validation. Total: any counts are accepted.
         pub(crate) fn try_new(
             tasks: usize,
             edges: usize,
-            roots: usize,
+            output_ports: ValidatedOutputPorts,
             leaves: usize,
         ) -> (out: Result<Self, NetSizeError>)
             ensures
                 out is Ok <==> (
-                    spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
-                    && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
-                    && spec_net_transitions(tasks, roots, leaves) <= PETRI_MAX_TRANSITIONS
-                    && spec_net_places(edges, roots, leaves) <= PETRI_MAX_PLACES
+                    spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
+                    && spec_net_transitions(tasks, output_ports.spec_roots(), leaves)
+                        <= PETRI_MAX_TRANSITIONS
+                    && spec_net_places(edges, output_ports.spec_roots(), leaves) <= PETRI_MAX_PLACES
                 ),
                 out matches Ok(size) ==> (
-                    size.spec_places() == spec_net_places(edges, roots, leaves)
+                    size.spec_places()
+                        == spec_net_places(edges, output_ports.spec_roots(), leaves)
                     && size.spec_tasks() == tasks
-                    && size.spec_transitions() == spec_net_transitions(tasks, roots, leaves)
-                    && size.spec_has_fork() == (roots > 1)
+                    && size.spec_transitions()
+                        == spec_net_transitions(tasks, output_ports.spec_roots(), leaves)
+                    && size.spec_has_fork() == (output_ports.spec_roots() > 1)
                     && size.spec_has_join() == (leaves > 1)
-                ),
-                out matches Err(NetSizeError::ForkOutputs(count)) ==> (
-                    count == roots && count > PETRI_MAX_OUTPUT_PLACES
                 ),
                 out matches Err(NetSizeError::JoinInputs(count)) ==> (
                     count == leaves && count > PETRI_MAX_INPUT_PORTS
-                    && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
                 ),
                 out matches Err(NetSizeError::Transitions(count)) ==> (
-                    count == spec_reported(spec_net_transitions(tasks, roots, leaves))
+                    count
+                        == spec_reported(spec_net_transitions(
+                            tasks,
+                            output_ports.spec_roots(),
+                            leaves,
+                        ))
                     && count > PETRI_MAX_TRANSITIONS
-                    && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
                     && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
                 ),
                 out matches Err(NetSizeError::Places(count)) ==> (
-                    count == spec_reported(spec_net_places(edges, roots, leaves))
+                    count
+                        == spec_reported(spec_net_places(edges, output_ports.spec_roots(), leaves))
                     && count > PETRI_MAX_PLACES
-                    && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
                     && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
-                    && spec_net_transitions(tasks, roots, leaves) <= PETRI_MAX_TRANSITIONS
+                    && spec_net_transitions(tasks, output_ports.spec_roots(), leaves)
+                        <= PETRI_MAX_TRANSITIONS
                 ),
         {
+            proof {
+                vstd::prelude::use_type_invariant(&output_ports);
+            }
+            let roots = output_ports.roots;
             let has_fork = roots > 1;
             let has_join = leaves > 1;
-            if has_fork && roots > PETRI_MAX_OUTPUT_PLACES {
-                return Err(NetSizeError::ForkOutputs(roots));
-            }
             if has_join && leaves > PETRI_MAX_INPUT_PORTS {
                 return Err(NetSizeError::JoinInputs(leaves));
             }
@@ -387,60 +501,99 @@ verin::verus! {
         }
 
         /// Size the unrolled gate-loop net for `tasks` tasks with `max_tries` attempts each,
-        /// or report the first `symbiote-petri` limit exceeded. Total: any counts are accepted.
+        /// or report the first remaining `symbiote-petri` limit exceeded after output-port
+        /// validation. Total: any counts are accepted.
         pub(crate) fn try_new(
             tasks: usize,
             edges: usize,
-            roots: usize,
+            output_ports: ValidatedOutputPorts,
             leaves: usize,
             max_tries: MaxTaskTries,
             trials: usize,
         ) -> (out: Result<Self, NetSizeError>)
             ensures
                 out is Ok <==> (
-                    spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
-                    && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
-                    && spec_gate_loop_transitions(tasks, roots, leaves, max_tries, trials)
-                        <= PETRI_MAX_TRANSITIONS
-                    && spec_gate_loop_places(edges, roots, leaves, tasks, max_tries, trials)
-                        <= PETRI_MAX_PLACES
+                    spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
+                    && spec_gate_loop_transitions(
+                        tasks,
+                        output_ports.spec_roots(),
+                        leaves,
+                        max_tries,
+                        trials,
+                    ) <= PETRI_MAX_TRANSITIONS
+                    && spec_gate_loop_places(
+                        edges,
+                        output_ports.spec_roots(),
+                        leaves,
+                        tasks,
+                        max_tries,
+                        trials,
+                    ) <= PETRI_MAX_PLACES
                 ),
                 out matches Ok(size) ==> (
                     size.spec_places()
-                        == spec_gate_loop_places(edges, roots, leaves, tasks, max_tries, trials)
+                        == spec_gate_loop_places(
+                            edges,
+                            output_ports.spec_roots(),
+                            leaves,
+                            tasks,
+                            max_tries,
+                            trials,
+                        )
                     && size.spec_total_tries_field() == spec_total_tries(tasks, max_tries)
                     && size.spec_transitions()
-                        == spec_gate_loop_transitions(tasks, roots, leaves, max_tries, trials)
-                    && size.spec_has_fork() == (roots > 1)
+                        == spec_gate_loop_transitions(
+                            tasks,
+                            output_ports.spec_roots(),
+                            leaves,
+                            max_tries,
+                            trials,
+                        )
+                    && size.spec_has_fork() == (output_ports.spec_roots() > 1)
                     && size.spec_has_join() == (leaves > 1)
-                ),
-                out matches Err(NetSizeError::ForkOutputs(count)) ==> (
-                    count == roots && count > PETRI_MAX_OUTPUT_PLACES
                 ),
                 out matches Err(NetSizeError::JoinInputs(count)) ==> (
                     count == leaves && count > PETRI_MAX_INPUT_PORTS
-                    && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
                 ),
                 out matches Err(NetSizeError::Transitions(count)) ==> (
-                    count == spec_reported(spec_gate_loop_transitions(tasks, roots, leaves, max_tries, trials))
+                    count
+                        == spec_reported(spec_gate_loop_transitions(
+                            tasks,
+                            output_ports.spec_roots(),
+                            leaves,
+                            max_tries,
+                            trials,
+                        ))
                     && count > PETRI_MAX_TRANSITIONS
-                    && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
                     && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
                 ),
                 out matches Err(NetSizeError::Places(count)) ==> (
-                    count == spec_reported(spec_gate_loop_places(edges, roots, leaves, tasks, max_tries, trials))
+                    count
+                        == spec_reported(spec_gate_loop_places(
+                            edges,
+                            output_ports.spec_roots(),
+                            leaves,
+                            tasks,
+                            max_tries,
+                            trials,
+                        ))
                     && count > PETRI_MAX_PLACES
-                    && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
                     && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
-                    && spec_gate_loop_transitions(tasks, roots, leaves, max_tries, trials)
-                        <= PETRI_MAX_TRANSITIONS
+                    && spec_gate_loop_transitions(
+                        tasks,
+                        output_ports.spec_roots(),
+                        leaves,
+                        max_tries,
+                        trials,
+                    ) <= PETRI_MAX_TRANSITIONS
                 ),
         {
+            proof {
+                vstd::prelude::use_type_invariant(&output_ports);
+            }
+            let roots = output_ports.roots;
             let has_fork = roots > 1;
             let has_join = leaves > 1;
-            if has_fork && roots > PETRI_MAX_OUTPUT_PLACES {
-                return Err(NetSizeError::ForkOutputs(roots));
-            }
             if has_join && leaves > PETRI_MAX_INPUT_PORTS {
                 return Err(NetSizeError::JoinInputs(leaves));
             }
