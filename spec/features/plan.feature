@@ -75,6 +75,7 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
       When TaskGraph compilation runs on each case
       Then empty subgraphs fail with an empty-subgraph rejection
       And oversized inputs fail closed across the closed 8-variant CompileError with port limits validated in topological emission order (PlanFork, then tasks, then PlanJoin)
+      And reporting only the first overflow, a PlanFork overflow reports how many tasks can start at once, the maximum, and advice to add a dependency, while a task output-port overflow names the task, its direct-dependent count, and the maximum
 
   Rule: Live repository plan.yaml compiles and executes end-to-end
 

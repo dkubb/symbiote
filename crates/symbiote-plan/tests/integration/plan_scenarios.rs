@@ -1422,12 +1422,14 @@ fn excludes_blocked_dependents_from_the_reported_cycle() {
     );
 }
 
-/// Known flaw: `T-BUG-PLAN-NAMES-WRONG-PORT-ERROR-FIRST`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/plan.feature` (`@PLAN-07`).
 ///
-/// @PLAN-07 checks output ports in emission order in both compilation modes.
+/// `@PLAN-07` checks port limits in topological emission order (`PlanFork`, then tasks, then
+/// `PlanJoin`), reports only the first overflow across all compilation modes, and phrases a
+/// `PlanFork` overflow in plan terms (how many tasks can start at once, the maximum, and advice to
+/// add a dependency).
 #[test]
-#[should_panic(expected = "PlanFork must report overflow before R0")]
-fn reports_fork_overflow_before_task_overflow() {
+fn reports_fork_overflow_before_task_overflow() -> TestResult {
     let entry = |i: usize| {
         [
             "- id: R",
@@ -1440,17 +1442,28 @@ fn reports_fork_overflow_before_task_overflow() {
         .concat()
     };
     let yaml = ["tasks:\n".to_owned(), (0..=MAX_OUTPUT_PLACES).map(entry).collect()].concat();
-    let Ok(graph) = TaskGraph::from_str(&yaml) else {
-        return;
-    };
-    let modes = [CompileMode::Direct, CompileMode::GateLoop(MaxTaskTries::const_new::<1>())];
+    let graph = TaskGraph::from_str(&yaml)?;
+    let one_try = MaxTaskTries::const_new::<1>();
+    let modes = [CompileMode::Direct, CompileMode::GateLoop(one_try)];
     let errors = modes.map(|mode| graph.compile_with_mode(PlanFilter::All, mode).err());
+    let trial_error = graph.compile_with_gate_trials(PlanFilter::All, one_try, |_| 1).err();
     let fork = Some(CompileError::OutputPortLimitExceeded {
         task_id: None,
         count: MAX_OUTPUT_PLACES + 1,
         max: MAX_OUTPUT_PLACES,
     });
-    assert_eq!(errors, [fork.clone(), fork], "PlanFork must report overflow before R0");
+    assert_eq!(errors, [fork.clone(), fork.clone()], "PlanFork must report overflow before R0");
+    assert_eq!(trial_error, fork, "gate-trials mode must report PlanFork overflow before R0");
+    let display = trial_error.ok_or("missing fork overflow error")?.to_string();
+    assert_eq!(
+        display,
+        format!(
+            "{} tasks can start at once, maximum is {}; add a dependency",
+            MAX_OUTPUT_PLACES + 1,
+            MAX_OUTPUT_PLACES
+        )
+    );
+    Ok(())
 }
 
 /// Compiles a plan of `count` tasks that wait for nothing.
