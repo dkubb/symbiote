@@ -248,3 +248,13 @@ Feature: Local CLI provider adapter for agy and codex
       And once process-group termination is confirmed, both synchronous executions and concurrent worker polls return the finished answer intact
       And if live process-group members remain past the bounded retry limit, execution fails closed with unconfirmed termination without releasing output
       And if the wall-clock deadline expires while confirming process-group termination, execution still fails as timed out
+
+  Rule: CLI workers quote control characters and multiline entries in operator steering guidance across providers
+
+    @ACLI-27
+    Scenario: Steering guidance with embedded NUL bytes or line breaks renders quoted and uniformly across agy and codex
+      Given CLI worker ports configured for agy and codex
+      When a job dispatches with single-line plain steering guidance, multiline steering guidance, and steering guidance containing an embedded NUL byte and an escape byte
+      Then single-line plain steering guidance renders verbatim without quoting for both providers
+      And multiline or control-bearing steering guidance renders losslessly quoted on one line without raw NUL bytes for both providers
+      And steering guidance lists containing a raw NUL byte stay distinct from literal backslash-zero, plain quoted-prefix, and multiline lookalike entries

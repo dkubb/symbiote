@@ -4449,3 +4449,106 @@ fn corrected_job_counts_output_from_both_asks() {
         "job telemetry must count both answers"
     );
 }
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-27`).
+#[test]
+fn acli_27_worker_quotes_control_steering_guidance_uniformly() {
+    use symbiote_runtime::WorkerPort as _;
+
+    let job = DispatchedJob {
+        job_id: JobId::const_new::<1>(),
+        scope: ROOT_SCOPE_ID,
+        transition: TransitionId::const_new::<1>(),
+        input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+        deadline_epoch_ms: None,
+    };
+    let plain = symbiote_runtime::SteeringGuidance::try_new(r"Keep a\0b literal".to_owned())
+        .expect("plain steering");
+    let ctrl =
+        symbiote_runtime::SteeringGuidance::try_new("Handle a\0b and \\0 and \x1b".to_owned())
+            .expect("control steering");
+    let raw_nul = symbiote_runtime::SteeringGuidance::try_new("\0".to_owned()).expect("raw nul");
+    let plain_quoted_like =
+        symbiote_runtime::SteeringGuidance::try_new(r#"(quoted) "\0""#.to_owned())
+            .expect("plain quoted prefix");
+    let multiline_forged =
+        symbiote_runtime::SteeringGuidance::try_new("a\n* (quoted) \"\\0\"".to_owned())
+            .expect("multiline forged");
+    let guidance = [plain, ctrl, raw_nul.clone(), plain_quoted_like, multiline_forged.clone()];
+
+    let mut agy_runner = FakeProcessRunner::new();
+    agy_runner.push_stdout(
+        r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[]}}"#,
+    );
+    let mut agy_worker = CliWorkerPort::new(CliProviderConfig::agy(), agy_runner, Vec::new());
+    assert_eq!(agy_worker.dispatch_with_guidance(job.clone(), &guidance), Ok(()));
+    assert!(agy_worker.poll_report().is_some());
+    assert!(agy_worker.poll_report().is_some());
+    let agy_spec = &agy_worker.runner().recorded()[0];
+    for arg in agy_spec.args.as_slice() {
+        assert!(!arg.contains('\0'), "agy argv must not contain raw NUL: {arg:?}");
+    }
+    let agy_prompt = agy_spec
+        .args
+        .as_slice()
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--print="))
+        .expect("agy --print= prompt");
+
+    let mut codex_runner = FakeProcessRunner::new();
+    codex_runner.push_stdout(
+        r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[]}"}}"#,
+    );
+    let mut codex_worker = CliWorkerPort::new(CliProviderConfig::codex(), codex_runner, Vec::new());
+    assert_eq!(codex_worker.dispatch_with_guidance(job.clone(), &guidance), Ok(()));
+    assert!(codex_worker.poll_report().is_some());
+    assert!(codex_worker.poll_report().is_some());
+    let codex_prompt = codex_worker.runner().recorded()[0].stdin.as_str();
+
+    let expected_tail = "\n\n## Operator Steering Guidance\n- Keep a\\0b literal\n* (quoted) \"Handle a\\0b and \\\\0 and \\u{001b}\"\n* (quoted) \"\\0\"\n- (quoted) \"\\0\"\n* (quoted) \"a\\n* (quoted) \\\"\\\\0\\\"\"\n";
+    assert!(agy_prompt.ends_with(expected_tail), "{agy_prompt}");
+    assert!(codex_prompt.ends_with(expected_tail), "{codex_prompt}");
+    assert!(!agy_prompt.contains('\0'));
+    assert!(!codex_prompt.contains('\0'));
+
+    // Explicitly verify ["a", "\0"] and ["a\n* (quoted) \"\\0\""] stay distinct on both providers.
+    let entry_a = symbiote_runtime::SteeringGuidance::try_new("a".to_owned()).expect("a");
+    let pair = [entry_a, raw_nul];
+    let single = [multiline_forged];
+    let mut agy_cmp = FakeProcessRunner::new();
+    for _ in 0..2 {
+        agy_cmp.push_stdout(
+            r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[]}}"#,
+        );
+    }
+    let mut agy_cmp_worker = CliWorkerPort::new(CliProviderConfig::agy(), agy_cmp, Vec::new());
+    assert_eq!(agy_cmp_worker.dispatch_with_guidance(job.clone(), &pair), Ok(()));
+    assert!(agy_cmp_worker.poll_report().is_some());
+    assert!(agy_cmp_worker.poll_report().is_some());
+    assert_eq!(agy_cmp_worker.dispatch_with_guidance(job.clone(), &single), Ok(()));
+    assert!(agy_cmp_worker.poll_report().is_some());
+    assert!(agy_cmp_worker.poll_report().is_some());
+    assert_ne!(
+        agy_cmp_worker.runner().recorded()[0].args,
+        agy_cmp_worker.runner().recorded()[1].args
+    );
+
+    let mut codex_cmp = FakeProcessRunner::new();
+    for _ in 0..2 {
+        codex_cmp.push_stdout(
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"outcome\":1,\"context_delta\":[]}"}}"#,
+        );
+    }
+    let mut codex_cmp_worker =
+        CliWorkerPort::new(CliProviderConfig::codex(), codex_cmp, Vec::new());
+    assert_eq!(codex_cmp_worker.dispatch_with_guidance(job.clone(), &pair), Ok(()));
+    assert!(codex_cmp_worker.poll_report().is_some());
+    assert!(codex_cmp_worker.poll_report().is_some());
+    assert_eq!(codex_cmp_worker.dispatch_with_guidance(job, &single), Ok(()));
+    assert!(codex_cmp_worker.poll_report().is_some());
+    assert!(codex_cmp_worker.poll_report().is_some());
+    assert_ne!(
+        codex_cmp_worker.runner().recorded()[0].stdin,
+        codex_cmp_worker.runner().recorded()[1].stdin
+    );
+}
