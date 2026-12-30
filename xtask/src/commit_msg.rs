@@ -220,6 +220,10 @@ fn short_commit_sha(sha: &str) -> &str {
     sha.get(..8).unwrap_or(sha)
 }
 
+pub(crate) fn is_wip(subject: &str) -> bool {
+    subject.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("[WIP]"))
+}
+
 fn validate_commit_message(
     sha: &str,
     raw_message: &str,
@@ -239,7 +243,7 @@ fn validate_commit_message(
     if subject_trimmed.is_empty() {
         return Err(format!("commit `{short_sha}` has an empty subject line"));
     }
-    if subject_trimmed.len() >= 5 && subject_trimmed[..5].eq_ignore_ascii_case("[wip]") {
+    if is_wip(subject_trimmed) {
         return Err(format!(
             "commit `{short_sha}` retains a `[WIP]` subject prefix (`{subject_trimmed}`); rewrite checkpoints into atomic commits before publishing"
         ));

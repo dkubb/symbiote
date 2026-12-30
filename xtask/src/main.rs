@@ -211,7 +211,7 @@ fn print_usage() {
     for &variant in TaskCommand::members() {
         if variant == TaskCommand::Gate {
             eprintln!(
-                "  gate [--base <REV>] [--level provisional|publishable] [--allow-should-panic]"
+                "  gate [--base <REV>] [--level provisional|publishable|pre-push] [--allow-should-panic]"
             );
         } else if variant == TaskCommand::Verify {
             eprintln!("  verify [--check <NAME>]");

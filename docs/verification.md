@@ -79,13 +79,13 @@ or specialized mirror, bridged to runtime code via tests and DST).
 
 ## 4. Test Execution
 
-### Check one change
+### Check a change or branch
 
 `cargo xtask gate` checks the working tree against the merge base of `HEAD`
 and `origin/main`. Use `--base <REV>` to compare with another ancestor of
 `HEAD`; other revisions are refused. The diff includes committed, staged,
 unstaged and new non-ignored files.
-Both levels reject added Rust uses of `unsafe`, `allow`, `ignore`,
+All levels reject added Rust uses of `unsafe`, `allow`, `ignore`,
 `coverage(off)` and `should_panic`, then check formatting. Use
 `--allow-should-panic` only for a commit that reproduces a bug.
 
@@ -106,7 +106,21 @@ The tests of a mutation may take three times as long as those of the unchanged
 code, and at least 180 seconds. A failed test or a build failure closes a
 mutation. A timeout needs evidence that a test already failed.
 If a surviving mutation preserves behavior, rewrite the code to remove the
-mutation opportunity. Run `cargo xtask ci` before pushing to check dependents too.
+mutation opportunity.
+
+Run `cargo xtask gate --level pre-push` before a push, PR or milestone. It
+requires a clean working tree and rejects `[WIP]`, `fixup!`, `squash!` and
+`amend!` subjects in `BASE..HEAD`. It checks that `Cargo.lock` and
+`xtask/Cargo.lock` match their manifests without updating either file. It
+then runs `ci` (which must report a `verus floor:` line), fixed and property
+coverage separately, and deny. Afterwards it checks again that the working
+tree is clean and that `HEAD` has not moved. Do not edit, stage or commit
+while it runs.
+
+The gate leaves per-commit RTI, plan reconciliation, Lean where applicable
+and two-tier cross-model review open. CI still checks for merge conflicts
+with the latest base, verifies `.github/workflows/actions.lock` online and
+runs the checks on Linux.
 
 On failure, the last two lines identify the failed check and point to the
 full log or this guide. When one command failed, the first of these lines

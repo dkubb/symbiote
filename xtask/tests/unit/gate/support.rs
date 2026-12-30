@@ -29,6 +29,7 @@ pub(super) fn repository() -> Result<TestTempDir, String> {
     git(&["config", "user.email", "fixture@example.org"])?;
     git(&["config", "user.name", "Gate fixture"])?;
     git(&["config", "commit.gpgsign", "false"])?;
+    git(&["config", "status.renames", "true"])?;
     dir.write("Cargo.toml", "[workspace]\nmembers = ['crates/*', 'apps/*']\n")?;
     dir.write("crates/a/Cargo.toml", "[package]\nname='alpha'\n[features]\nserde=[]\n")?;
     dir.write("crates/a/src/lib.rs", "#[ignore]\nfn old() {}\n")?;
@@ -65,7 +66,7 @@ pub(super) fn check_non_ancestor(branch: &str) -> Result<(), String> {
     git(&["checkout", "-q", "--detach", "HEAD^"])?;
     // At first the base is ahead of HEAD, then both have commits of their own.
     for message in ["Add current change", "Add next change"] {
-        for level in ["provisional", "publishable"] {
+        for level in ["provisional", "publishable", "pre-push"] {
             let args = [format!("--level={level}"), format!("--base={branch}")];
             let error = super::run(&dir.path, &args).unwrap_err();
             assert!(error.contains("forbidden additions / diff"));
@@ -77,6 +78,213 @@ pub(super) fn check_non_ancestor(branch: &str) -> Result<(), String> {
     let earlier = super::parse(&["--base=HEAD~2".to_owned()])?;
     let base = diff::inspect(&dir.path, &earlier)?.base;
     assert_eq!(base.as_str(), git(&["rev-parse", "HEAD~2"])?.trim());
+    Ok(())
+}
+
+pub(super) fn check_pre_push_refusals(name: &str) -> Result<(), String> {
+    let dir = repository()?;
+    let git = |args: &[&str]| diff::git(&dir.path, args);
+    let args = ["--level=pre-push".to_owned()];
+    for (index, lock) in ["Cargo.lock", "xtask/Cargo.lock"].iter().enumerate() {
+        let mut calls = 0;
+        let error = super::run_with(&dir.path, &args, &mut |_, program, args, _| {
+            assert_eq!(program, "cargo");
+            assert_eq!(args[0], "metadata");
+            calls += 1;
+            if calls == index + 1 { Err(name.to_owned()) } else { Ok(output(0, "")) }
+        })
+        .unwrap_err();
+
+        assert!(error.starts_with(&format!("{lock}: {name}\nrerun: cargo metadata --locked ")));
+        assert_eq!(read_log(&error), name);
+        assert_eq!(calls, index + 1);
+    }
+
+    let mut calls = 0;
+    let mut attempt = || {
+        super::run_with(&dir.path, &args, &mut |_, _, _, _| {
+            calls += 1;
+            Err("unexpected subprocess".to_owned())
+        })
+    };
+    let mut rejected = Vec::new();
+    for prefix in ["[WIP]", "[wip]", "fixup!", "squash!", "amend!"] {
+        let subject = format!("{prefix} {name}");
+        git(&["commit", "--allow-empty", "-qm", &subject])?;
+        let sha = git(&["rev-parse", "HEAD"])?;
+        rejected.push(format!("{} {subject}", sha.trim()));
+    }
+    git(&["commit", "--allow-empty", "-qm", "Add 🦀 notes about fixup!", "-m", "[WIP] body"])?;
+    rejected.reverse();
+    let expected = format!("unfinished commits:\n{}", rejected.join("\n"));
+
+    let error = attempt().unwrap_err();
+
+    assert!(
+        error.starts_with(&format!("commit subjects: {expected}\nfailed check: commit subjects\n"))
+    );
+    assert_eq!(read_log(&error), expected);
+
+    // An unfinished commit is allowed at a checkpoint.
+    let error = super::run_with(&dir.path, &["--level=provisional".into()], &mut |_, _, _, _| {
+        Err(name.to_owned())
+    })
+    .unwrap_err();
+    assert!(error.starts_with(&format!("fmt-check: {name}\nrerun: cargo xtask fmt-check\n")));
+    assert_eq!(read_log(&error), name);
+    let passed = super::run_with(&dir.path, &["--level=provisional".into()], &mut |_, _, _, _| {
+        Ok(output(0, ""))
+    })?;
+    assert_eq!(passed, ["forbidden additions passed", "fmt-check passed"]);
+
+    dir.write("Cargo.toml", "staged")?;
+    git(&["add", "Cargo.toml"])?;
+    dir.write("Cargo.toml", "[workspace]\nmembers = ['crates/*', 'apps/*']\n")?;
+    dir.write("apps/b/Cargo.toml", "unstaged")?;
+    dir.write(&format!("notes/{name}.rs"), "fn broken(")?;
+    git(&["mv", "crates/a/src/lib.rs", "crates/a/src/moved.rs"])?;
+    let paths = format!(
+        "MM Cargo.toml\n M apps/b/Cargo.toml\nR  crates/a/src/lib.rs -> crates/a/src/moved.rs\n?? notes/{name}.rs"
+    );
+
+    let error = attempt().unwrap_err();
+
+    assert!(error.starts_with(&format!(
+        "working tree: uncommitted changes:\n{paths}\nfailed check: working tree\n"
+    )));
+    assert_eq!(read_log(&error), format!("uncommitted changes:\n{paths}"));
+    assert_eq!(calls, 0);
+    Ok(())
+}
+
+pub(super) fn check_pre_push_commands(name: &str, code: i32) -> Result<(), String> {
+    use super::Level;
+    use crate::domain::GateKind;
+
+    let dir = repository()?;
+    let git = |args: &[&str]| diff::git(&dir.path, args);
+    git(&["commit", "--allow-empty", "-qm", "fixup! outside the range"])?;
+    dir.write("xtask/src/main.rs", &format!("// {name}\n"))?;
+    git(&["add", "."])?;
+    git(&["commit", "-qm", "Add a note about [WIP]"])?;
+    let args = ["--level", "pre-push", "--base=HEAD^"].map(str::to_owned);
+    let mut manifests = ["Cargo.toml", "xtask/Cargo.toml"].into_iter();
+    let commands: &[&[&str]] =
+        &[&["ci"], &["coverage", "--fixed"], &["coverage", "--property"], &["deny"]];
+    let mut expected = commands.iter();
+
+    let lines = super::run_with(&dir.path, &args, &mut |kind, program, args, _| {
+        if let Some(manifest) = manifests.next() {
+            assert_eq!(program, "cargo");
+            assert_eq!(
+                args,
+                ["metadata", "--locked", "--format-version", "1", "--manifest-path", manifest]
+            );
+            return Ok(output(0, ""));
+        }
+        assert_eq!(program, "xtask");
+        assert_eq!(expected.next(), Some(&args));
+        // The limit of `ci` only ends a hang. The other limits have to leave
+        // room for the limits of the steps inside.
+        let steps = if args == ["ci"] {
+            None
+        } else if args == ["deny"] {
+            let mut audits = std::time::Duration::ZERO;
+            crate::runner::run_deny_with(&dir.path, |_, audit, _, _, _| {
+                audits += audit.timeout().as_duration();
+                Ok(())
+            })?;
+            Some(audits)
+        } else {
+            // Clean, test and report for both the workspace and xtask.
+            Some(GateKind::Coverage.timeout().as_duration() * 6)
+        };
+        let limit = kind.timeout().as_duration();
+        assert!(steps.map_or(kind == GateKind::Mutation, |steps| limit > steps), "{args:?}");
+        Ok(output(0, "verus floor: xtask"))
+    })?;
+
+    assert_eq!(
+        lines,
+        [
+            "working tree clean",
+            "forbidden additions passed",
+            "commit subjects passed",
+            "ci passed",
+            "coverage --fixed passed",
+            "coverage --property passed",
+            "deny passed",
+            "open: plan.yaml, Lean, two-tier cross-model review, per-commit RTI, CI (merge conflicts with latest base, online actions.lock, Linux)",
+        ]
+    );
+    assert_eq!(expected.next(), None);
+    let change = changes(&[], false, false);
+    let diagnostic = format!("error: {} {name}", "🦀".repeat(400));
+    for (index, args) in commands.iter().enumerate() {
+        let mut count = 0;
+        let label = args.join(" ");
+
+        let error = super::execute(&dir.path, &change, Level::PrePush, &mut |_, _, _, _| {
+            count += 1;
+            Ok(if count == index + 1 {
+                output(code, &diagnostic)
+            } else {
+                output(0, "verus floor: xtask")
+            })
+        })
+        .unwrap_err();
+
+        assert_eq!(
+            error.lines().rev().nth(1),
+            Some(format!("rerun: cargo xtask {label}").as_str())
+        );
+        let passed = lines[1..3 + index].join("\n");
+        let open = lines.last().unwrap();
+        let excerpt =
+            format!("gate level: pre-push\n{passed}\n{open}\nxtask `gate` failed: {error}\n");
+        assert!(excerpt.len() <= 1400);
+        assert!(read_log(&error).ends_with(&diagnostic));
+        assert_eq!(count, index + 1);
+    }
+    Ok(())
+}
+
+pub(super) fn check_final_tree(path: &str) -> Result<(), String> {
+    let dir = repository()?;
+    let mut calls = Vec::new();
+
+    let error = super::run_with(&dir.path, &["--level=pre-push".into()], &mut |_, _, args, _| {
+        calls.push(args[0].to_owned());
+        if args == ["deny"] {
+            dir.write(path, "changed during deny")?;
+        }
+        Ok(output(0, "verus floor: xtask"))
+    })
+    .unwrap_err();
+
+    assert!(error.starts_with("working tree: uncommitted changes:"));
+    assert!(read_log(&error).contains(path));
+    assert_eq!(calls, ["metadata", "metadata", "ci", "coverage", "coverage", "deny"]);
+    Ok(())
+}
+
+/// A commit during the last check leaves a clean tree, but nobody judged it.
+pub(super) fn check_moved_head(subject: &str) -> Result<(), String> {
+    let dir = repository()?;
+    let git = |args: &[&str]| diff::git(&dir.path, args);
+    let judged = git(&["rev-parse", "HEAD"])?;
+
+    let error = super::run_with(&dir.path, &["--level=pre-push".into()], &mut |_, _, args, _| {
+        if args == ["deny"] {
+            git(&["commit", "--allow-empty", "-qm", subject])?;
+        }
+        Ok(output(0, "verus floor: xtask"))
+    })
+    .unwrap_err();
+
+    let head = git(&["rev-parse", "HEAD"])?;
+    assert!(error.starts_with("commits: HEAD moved from "));
+    assert_eq!(read_log(&error), format!("HEAD moved from {} to {}", judged.trim(), head.trim()));
     Ok(())
 }
 
@@ -237,6 +445,9 @@ pub(super) fn check_discovery_failures(path: &str) -> Result<(), String> {
     assert!(diff::inspect_with(root, &options, &mut |_, _| Ok("bad sha".to_owned())).is_err());
     assert!(diff::inspect_rust(root, path, Some("@@ malformed"), false).is_err());
     let missing = root.join("missing");
+    assert!(diff::check_clean(&missing).unwrap_err().contains("cannot run git"));
+    let base = FullGitSha::try_new(revision).unwrap();
+    assert!(diff::check_commits(&missing, &base).unwrap_err().contains("cannot run git"));
     let bad = invoke(&missing, GateKind::Mutation, "rti", &[], &[], std::env::current_exe);
     assert!(bad.unwrap_err().contains("cannot run rti"));
     assert!(diff::git(&missing, &["status"]).unwrap_err().contains("cannot run git"));
@@ -334,6 +545,15 @@ pub(super) fn check_proof_and_test_reports(path: &str) -> Result<(), String> {
         read_log(&empty.unwrap_err()),
         "no Verus results\nexit status: 0\n\nverus: no crates"
     );
+    let mut calls = Vec::new();
+    let error = execute(Path::new("."), &change, Level::PrePush, &mut |_, _, args, _| {
+        calls.push(args.join(" "));
+        Ok(output(0, "no verus floor: xtask"))
+    })
+    .unwrap_err();
+    assert!(error.starts_with("ci: no Verus results\n"));
+    assert_eq!(read_log(&error), "no Verus results\nexit status: 0\n\nno verus floor: xtask");
+    assert_eq!(calls, ["ci"]);
 
     let passed = execute(Path::new("."), &change, Level::Publishable, &mut |_, _, args, _| {
         Ok(output(

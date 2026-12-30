@@ -1,4 +1,4 @@
-//! Diff-scoped checks for one checkpoint or publishable change.
+//! Checks for a checkpoint, a publishable change or a branch before push.
 
 mod diff;
 mod judge;
@@ -28,6 +28,8 @@ enum Level {
     Provisional,
     #[verin(wire = "publishable")]
     Publishable,
+    #[verin(wire = "pre-push")]
+    PrePush,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,7 +58,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--level" if level.is_none() => {
                 level = Some(
                     Level::parse(value()?)
-                        .map_err(|_| "expected --level provisional or publishable")?,
+                        .map_err(|_| "expected --level provisional, publishable or pre-push")?,
                 );
             }
             "--allow-should-panic" if inline.is_none() && !allow_should_panic => {
@@ -87,6 +89,14 @@ enum Check {
     Rti,
     #[verin(wire = "rti --fast")]
     Fast,
+    #[verin(wire = "ci")]
+    Ci,
+    #[verin(wire = "coverage --fixed")]
+    FixedCoverage,
+    #[verin(wire = "coverage --property")]
+    PropertyCoverage,
+    #[verin(wire = "deny")]
+    Deny,
 }
 
 fn rust_path(path: &str) -> bool {
@@ -113,6 +123,12 @@ fn package_dir(file: &Path) -> PathBuf {
 // Forbidden additions are checked while reading the diff, before any subprocess gate.
 fn plan(level: Level, changes: &Changes) -> Plan {
     let mut packages = BTreeSet::new();
+    if level == Level::PrePush {
+        return Plan {
+            checks: vec![Check::Ci, Check::FixedCoverage, Check::PropertyCoverage, Check::Deny],
+            packages,
+        };
+    }
     let mut markdown = false;
     for path in &changes.paths {
         markdown |= Path::new(path).extension().is_some_and(|ext| {
@@ -220,8 +236,11 @@ fn invoke(
         .env_remove("CARGO_TARGET_DIR")
         // Color codes would hide the line that says what failed.
         .env("CARGO_TERM_COLOR", "never")
-        .env("NO_COLOR", "1")
-        .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1");
+        .env("NO_COLOR", "1");
+    // Commands of xtask also replay saved failures, as when started by hand.
+    if program != "xtask" {
+        command = command.env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1");
+    }
     for (key, value) in envs {
         command = command.env(key, value);
     }
@@ -352,12 +371,18 @@ fn xtask_check(check: Check, run: CheckRunner<'_>) -> Result<(), String> {
         Check::Format => GateKind::FmtCheck,
         Check::Docs => GateKind::Docs,
         Check::Verus => GateKind::Verus,
+        // Four hours leave room for the limits of six coverage steps (clean,
+        // test, report for the workspace and xtask). A usual `ci` ends within
+        // one hour; here the limit only ends a hang.
+        Check::Ci | Check::FixedCoverage | Check::PropertyCoverage => GateKind::Mutation,
+        // The outer xtask must outlast both sequential cargo deny audits.
+        // GateKind::Deny bounds each manifest separately.
         _ => GateKind::Check,
     };
     let args: Vec<_> = check.as_str().split_ascii_whitespace().collect();
     let out = run(kind, "xtask", &args, &[])?;
     checked(&out)?;
-    if check == Check::Verus
+    if matches!(check, Check::Verus | Check::Ci)
         && !String::from_utf8_lossy(&out.stdout).lines().any(|s| s.starts_with("verus floor:"))
     {
         return Err(format!("no Verus results\n{}", transcript(&out)));
@@ -371,8 +396,14 @@ fn execute(
     level: Level,
     run: CheckRunner<'_>,
 ) -> Result<Vec<String>, String> {
+    const OPEN: &str = "open: plan.yaml, Lean, two-tier cross-model review, per-commit RTI, \
+                        CI (merge conflicts with latest base, online actions.lock, Linux)";
     let plan = plan(level, changes);
+    let pre_push = level == Level::PrePush;
     let mut passed = vec!["forbidden additions passed".to_owned()];
+    if pre_push {
+        passed.push("commit subjects passed".into());
+    }
     for check in plan.checks {
         let label = check.as_str();
         let fallback = match check {
@@ -411,6 +442,9 @@ fn execute(
             Check::Lint | Check::Nextest => None,
             _ => {
                 xtask_check(check, run).map_err(|err| {
+                    if pre_push {
+                        println!("{}\n{OPEN}", passed.join("\n"));
+                    }
                     failure_with(label, &err, Some(&format!("cargo xtask {label}")))
                 })?;
                 passed.push(format!("{label} passed"));
@@ -432,6 +466,9 @@ fn execute(
             })?;
         }
         passed.push(format!("{label} passed"));
+    }
+    if pre_push {
+        passed.push(OPEN.into());
     }
     Ok(passed)
 }
@@ -483,15 +520,51 @@ fn failure_at(check: &str, full: &str, command: Option<&str>, path: &Path) -> St
 }
 
 pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
-    let options = parse(args).map_err(|err| failure("arguments", &err))?;
-    println!("gate level: {}", options.level.as_str());
-    let changes =
-        diff::inspect(root, &options).map_err(|err| failure("forbidden additions / diff", &err))?;
-    let passed = execute(root, &changes, options.level, &mut |kind, program, args, envs| {
+    let result = run_with(root, args, &mut |kind, program, args, envs| {
         invoke(root, kind, program, args, envs, env::current_exe)
     })?;
-    println!("{}", passed.join("\n"));
+    println!("{}", result.join("\n"));
     Ok(())
+}
+
+fn run_with(root: &Path, args: &[String], run: CheckRunner<'_>) -> Result<Vec<String>, String> {
+    let options = parse(args).map_err(|err| failure("arguments", &err))?;
+    println!("gate level: {}", options.level.as_str());
+    let judged = if options.level == Level::PrePush {
+        // Read HEAD first here and last at the end, so that a commit made
+        // while Git looks at the files counts as moved.
+        let judged = diff::head(root).and_then(|head| diff::check_clean(root).map(|()| head));
+        Some(judged.map_err(|err| failure("working tree", &err))?)
+    } else {
+        None
+    };
+    let changes =
+        diff::inspect(root, &options).map_err(|err| failure("forbidden additions / diff", &err))?;
+    if options.level == Level::PrePush {
+        diff::check_commits(root, &changes.base).map_err(|err| failure("commit subjects", &err))?;
+        for (manifest, lock) in
+            [("Cargo.toml", "Cargo.lock"), ("xtask/Cargo.toml", "xtask/Cargo.lock")]
+        {
+            let args =
+                ["metadata", "--locked", "--format-version", "1", "--manifest-path", manifest];
+            run(GateKind::LocalHelper, "cargo", &args, &[]).and_then(|out| checked(&out)).map_err(
+                |err| failure_with(lock, &err, Some(&format!("cargo {}", args.join(" ")))),
+            )?;
+        }
+    }
+    let mut passed = execute(root, &changes, options.level, run)?;
+    if let Some(judged) = judged {
+        // The checks take long enough for someone to commit in the meantime.
+        let head = diff::check_clean(root)
+            .and_then(|()| diff::head(root))
+            .map_err(|err| failure("working tree", &err))?;
+        if head != judged {
+            let moved = format!("HEAD moved from {judged} to {head}");
+            return Err(failure("commits", &moved));
+        }
+        passed.insert(0, "working tree clean".into());
+    }
+    Ok(passed)
 }
 
 #[cfg(test)]
