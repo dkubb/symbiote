@@ -218,6 +218,9 @@ fn invoke(
         .current_dir(root)
         .args(args)
         .env_remove("CARGO_TARGET_DIR")
+        // Color codes would hide the line that says what failed.
+        .env("CARGO_TERM_COLOR", "never")
+        .env("NO_COLOR", "1")
         .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1");
     for (key, value) in envs {
         command = command.env(key, value);

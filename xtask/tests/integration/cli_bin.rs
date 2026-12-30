@@ -87,6 +87,8 @@ fn provisional_gate(package: &str) -> std::io::Result<()> {
 set -eu
 test -z "${CARGO_TARGET_DIR+x}"
 test "$PROPTEST_DISABLE_FAILURE_PERSISTENCE" = 1
+test "$CARGO_TERM_COLOR" = never
+test "$NO_COLOR" = 1
 test "${PATH%%:*}" = "$VERUS_BIN_DIR"
 test -f "$VERUS_BIN_DIR/cargo-verus"
 test "$VERUS_Z3_PATH" = "$VERUS_BIN_DIR/z3"
@@ -119,7 +121,7 @@ echo "$REPORT"
 
     let xtask = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
-        command.current_dir(&dir).env("TMPDIR", &temp);
+        command.current_dir(&dir).env("TMPDIR", &temp).env("CARGO_TERM_COLOR", "always");
         command
     };
     let mut gate = xtask();
