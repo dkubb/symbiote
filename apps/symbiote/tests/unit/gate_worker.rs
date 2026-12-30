@@ -26,6 +26,8 @@ use crate::session::build_cli_provider_config;
 struct ScriptHandle {
     result: Option<Result<ProcessOutput, ProcessError>>,
     killed: bool,
+    /// Nobody can stop it, or tell if it still runs.
+    stuck: bool,
 }
 
 impl SpawnedProcess for ScriptHandle {
@@ -39,7 +41,7 @@ impl SpawnedProcess for ScriptHandle {
 
     fn kill(&mut self) -> Result<(), ProcessError> {
         self.killed = true;
-        Ok(())
+        if self.stuck { Err(ProcessError::NoScriptedResponse) } else { Ok(()) }
     }
 }
 
@@ -49,6 +51,10 @@ enum SpawnOutcome {
     SpawnErr(ProcessError),
     Unconfirmed(ProcessError),
     UnconfirmedNoHandle(ProcessError),
+    /// The start fails, and the process that came of it cannot be stopped.
+    StuckAtStart,
+    /// It cannot be stopped, and the first look at it gives this.
+    Stuck(Option<ProcessError>),
 }
 
 struct MockSpawner {
@@ -70,11 +76,16 @@ impl ProcessSpawner for MockSpawner {
 
     fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
         match self.queue.pop_front().unwrap_or(SpawnOutcome::Pending) {
-            SpawnOutcome::Ready(res) => Ok(ScriptHandle { result: Some(res), killed: false }),
-            SpawnOutcome::Pending => Ok(ScriptHandle { result: None, killed: false }),
+            SpawnOutcome::Ready(res) => {
+                Ok(ScriptHandle { result: Some(res), killed: false, stuck: false })
+            }
+            SpawnOutcome::Pending => Ok(ScriptHandle { result: None, killed: false, stuck: false }),
             SpawnOutcome::SpawnErr(err)
             | SpawnOutcome::Unconfirmed(err)
             | SpawnOutcome::UnconfirmedNoHandle(err) => Err(err),
+            SpawnOutcome::StuckAtStart | SpawnOutcome::Stuck(_) => {
+                Err(ProcessError::NoScriptedResponse)
+            }
         }
     }
 
@@ -86,18 +97,32 @@ impl ProcessSpawner for MockSpawner {
         _budget_ms: Option<u64>,
     ) -> Result<Self::Handle, ProcessFailure> {
         match self.queue.pop_front().unwrap_or(SpawnOutcome::Pending) {
-            SpawnOutcome::Ready(res) => Ok(ScriptHandle { result: Some(res), killed: false }),
-            SpawnOutcome::Pending => Ok(ScriptHandle { result: None, killed: false }),
+            SpawnOutcome::Ready(res) => {
+                Ok(ScriptHandle { result: Some(res), killed: false, stuck: false })
+            }
+            SpawnOutcome::Pending => Ok(ScriptHandle { result: None, killed: false, stuck: false }),
             SpawnOutcome::SpawnErr(err) => Err(ProcessFailure::Terminal(err)),
             SpawnOutcome::Unconfirmed(err) => Err(ProcessFailure::Unconfirmed {
                 error: err,
                 stop_handle: Some(BoxedSpawnedProcess::new(Box::new(ScriptHandle {
                     result: None,
                     killed: false,
+                    stuck: false,
                 }))),
             }),
             SpawnOutcome::UnconfirmedNoHandle(err) => {
                 Err(ProcessFailure::Unconfirmed { error: err, stop_handle: None })
+            }
+            SpawnOutcome::StuckAtStart => Err(ProcessFailure::Unconfirmed {
+                error: ProcessError::NoScriptedResponse,
+                stop_handle: Some(BoxedSpawnedProcess::new(Box::new(ScriptHandle {
+                    result: None,
+                    killed: false,
+                    stuck: true,
+                }))),
+            }),
+            SpawnOutcome::Stuck(first) => {
+                Ok(ScriptHandle { result: first.map(Err), killed: false, stuck: true })
             }
         }
     }
@@ -703,4 +728,42 @@ fn gate_worker_poll_durable_does_not_wedge_after_cursor_restore_clears_unacked()
     ));
     port.acknowledge_report(JobId::const_new::<78>());
     assert!(port.poll_durable_report().is_none());
+}
+
+/// Known flaw: `T-BUG-GATE-FORGETS-UNCONFIRMED-STOP`. Remove `should_panic` with the fix.
+///
+/// `SpawnedProcess::poll_stop_status` stays `Inconclusive` for each of these gates. So the `Job`
+/// must keep its place, or end as in doubt. Any other end lets the next writer start beside it.
+#[test]
+#[should_panic(
+    expected = "gates that may still run are reported as ended: [\"start\", \"look\", \"cancel\"]"
+)]
+fn a_gate_that_may_still_run_is_not_reported_as_ended() {
+    let job = JobId::const_new::<40>();
+    let cases = [
+        ("start", SpawnOutcome::StuckAtStart, false),
+        ("look", SpawnOutcome::Stuck(Some(ProcessError::NoScriptedResponse)), false),
+        ("cancel", SpawnOutcome::Stuck(None), true),
+    ];
+    let ended: Vec<_> = cases
+        .into_iter()
+        .filter_map(|(name, outcome, cancel)| {
+            let mut port = make_port(
+                vec![outcome],
+                BTreeMap::from([gate_route(vec![gate_cmd("gate", None)])]),
+            );
+            port.dispatch(make_job(40, 2, 2025)).expect("dispatch");
+            if cancel {
+                let asked = EventId::try_new(1, 9).expect("event id");
+                port.send_cancel(job, CancelSignal::Requested(asked));
+            }
+            (0..8)
+                .filter_map(|_| port.poll_report())
+                .any(|report| {
+                    matches!(report, WorkerReport::Failed { .. } | WorkerReport::Succeeded { .. })
+                })
+                .then_some(name)
+        })
+        .collect();
+    assert!(ended.is_empty(), "gates that may still run are reported as ended: {ended:?}");
 }
