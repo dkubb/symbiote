@@ -2174,6 +2174,42 @@ tasks:
     }
 
     #[test]
+    fn accepts_and_rejects_gh_pull_request_ascii_and_slug_boundaries() -> TestResult {
+        let valid = parse_str(
+            "\
+tasks:
+- id: T-1
+  title: ASCII endpoints in owner, repository, and number
+  status: pending
+  gh_pull_request: aZ09-._/zA90_.a#10
+- id: T-2
+  title: Multi-dot and trailing-dot slugs with leading zero number
+  status: pending
+  gh_pull_request: .../a.#09
+",
+        )?;
+        assert_eq!(valid.len(), 2);
+
+        for bad in ["a/b#1/", "'a/b#1:'", "'a[b/c#1'", "'a`b/c#1'", "'a{b/c#1'", "'a:b/c#1'"] {
+            let raw = alloc::format!(
+                "tasks:\n- id: T-1\n  title: Ok\n  status: pending\n  gh_pull_request: {bad}\n"
+            );
+            assert!(
+                matches!(
+                    parse_str(&raw),
+                    Err(PlanParseError::InvalidFieldValue {
+                        line: 5,
+                        field: "gh_pull_request",
+                        ..
+                    })
+                ),
+                "expected InvalidFieldValue for gh_pull_request={bad}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_known_unsupported_dag_chart_task_fields_and_top_level_keys() {
         for field in
             ["baseline_gates", "edge_decision", "functional_checkpoint", "provisional_prerequisite"]
