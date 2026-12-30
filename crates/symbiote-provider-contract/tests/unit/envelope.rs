@@ -544,6 +544,21 @@ mod parse_provider_response {
                 })
         );
 
+        let embedded_code =
+            r#"{"outcome":1,"context_delta":["README:\n```sh\ncargo test\n```","inline ```x```"]}"#;
+        let expected_code = parse_provider_response(embedded_code);
+        assert!(expected_code.is_ok());
+        for wrapped in [
+            format!("```json\n{embedded_code}\n```"),
+            format!(
+                "Here is the output with ```inline``` prose:\r\n  ```JSON  \r\n  {embedded_code}\r\n  ```  \r\n"
+            ),
+            format!("```json\r{embedded_code}\r```"),
+            "```\n{\n  \"outcome\": 1,\n  \"context_delta\": [\n    \"README:\\n```sh\\ncargo test\\n```\",\n    \"inline ```x```\"\n  ]\n}\n```".to_owned(),
+        ] {
+            assert_eq!(parse_provider_response(&wrapped), expected_code, "failed on {wrapped:?}");
+        }
+
         let wf = sequence(vec![CapabilityId::const_new::<7>()]);
         let inline_check = wf.ok().and_then(|workflow| {
             let wf_val = serde_json::to_value(&workflow).ok()?;
@@ -582,6 +597,21 @@ mod parse_provider_response {
             ),
             Err(ParseError::MalformedCodeFence)
         );
+        for bad_fence in [
+            "```json\n{\"outcome\":1,\"context_delta\":[]}\n``` trailing",
+            "```json\n{\"outcome\":1,\"context_delta\":[]}\n```json",
+            "```json\n{\"outcome\":1,\"context_delta\":[]}\n````",
+            "```json\n{\"outcome\":1,\"context_delta\":[]}\n```\ntrailing text",
+            "```json\r\n{\"outcome\":1,\"context_delta\":[]}\r\n```\r\nextra",
+            "```json\r{\"outcome\":1,\"context_delta\":[]}\r```\rextra",
+            "````json\n{\"outcome\":1,\"context_delta\":[]}\n````",
+        ] {
+            assert_eq!(
+                parse_provider_response(bad_fence),
+                Err(ParseError::MalformedCodeFence),
+                "expected MalformedCodeFence for {bad_fence:?}"
+            );
+        }
 
         assert_eq!(
             parse_provider_response("not json at all"),
@@ -652,6 +682,41 @@ mod parse_provider_response {
             parse_provider_response(bad_inline),
             Err(ParseError::InvalidInlineWorkflow("json data error".to_owned()))
         );
+    }
+
+    #[test]
+    fn rejects_same_line_prose_before_opening_fence_while_accepting_preceding_prose_lines() {
+        let valid_json = r#"{"outcome":1,"context_delta":[]}"#;
+        let expected = parse_provider_response(valid_json);
+        assert!(expected.is_ok());
+
+        for accepted in [
+            format!("Here is the JSON:\n```json\n{valid_json}\n```"),
+            format!("Note with ```inline``` prose:\n  ```json\n{valid_json}\n  ```"),
+        ] {
+            assert_eq!(parse_provider_response(&accepted), expected, "failed on {accepted:?}");
+        }
+
+        for rejected in [
+            format!("Here is the JSON: ```json\n{valid_json}\n```"),
+            format!("Here is the JSON: ```\n{valid_json}\n```"),
+        ] {
+            assert_eq!(
+                parse_provider_response(&rejected),
+                Err(ParseError::MalformedCodeFence),
+                "expected MalformedCodeFence for {rejected:?}"
+            );
+        }
+
+        for invalid_json in [
+            format!("Here is the JSON:\n{valid_json}"),
+            format!("Here is the JSON: ```json {valid_json} ```"),
+        ] {
+            assert!(
+                matches!(parse_provider_response(&invalid_json), Err(ParseError::InvalidJson(_))),
+                "expected InvalidJson for {invalid_json:?}"
+            );
+        }
     }
 
     #[test]

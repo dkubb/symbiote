@@ -4,6 +4,9 @@
 use core::fmt;
 use core::fmt::Write as _;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 use symbiote_atlas::{PatternId, PatternVersion, pattern_json_schema};
 use symbiote_context::{Context, MAX_CONTEXT_ITEMS};
 use symbiote_kernel::CapabilityId;
@@ -607,9 +610,11 @@ pub fn provider_response_openai_strict_schema() -> serde_json::Value {
 
 /// Extract, decode, and validate a provider response through the Anti-Corruption Layer.
 ///
-/// Accepts either raw JSON or a single fenced ```` ```json ```` block, then
-/// enforces [`GuardTag`], [`MAX_CONTEXT_ITEMS`], [`PatternId`],
-/// [`PatternVersion`], and [`WorkflowNet`] invariants fail-closed.
+/// Accepts either raw JSON or a single fenced ```` ```json ```` (or bare
+/// ```` ``` ````) block whose opening and closing fences begin a line modulo
+/// leading whitespace, then enforces [`GuardTag`], [`MAX_CONTEXT_ITEMS`],
+/// [`PatternId`], [`PatternVersion`], and [`WorkflowNet`] invariants
+/// fail-closed.
 ///
 /// # Errors
 ///
@@ -763,6 +768,201 @@ pub fn render_job_prompt(job: &DispatchedJob<String>, catalog_ids: &[PatternId])
     render_job_prompt_for_profile(job, catalog_ids, ResponseSchemaProfile::Standard)
 }
 
+verin::verus! {
+    /// Classification of one trimmed line while scanning a fenced JSON response.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FenceLineKind {
+        /// Line does not begin with three backticks.
+        Plain,
+        /// Line is strictly three backticks with no info string or trailing text.
+        BareFence,
+        /// Line begins with three backticks followed by the `json` info string.
+        JsonFence,
+        /// Line begins with three backticks followed by an unsupported info string or trailing text.
+        OtherFence,
+    }
+
+    /// Single-pass scanner state while locating at most one fenced JSON block.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FenceScanState {
+        /// No opening fence line has been seen yet.
+        BeforeFence,
+        /// Inside an open JSON code fence whose body begins at `body_start`.
+        InFence { body_start: usize },
+    }
+
+    /// Outcome of advancing [`FenceScanState`] across one classified line.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FenceStep {
+        /// Continue scanning subsequent lines in the returned state.
+        Continue(FenceScanState),
+        /// Valid closing fence reached at EOF with body slice `body_start..body_end`.
+        Closed { body_start: usize, body_end: usize },
+        /// Malformed opening info string, trailing text on closing line, or content after closing fence.
+        Malformed,
+    }
+
+    spec fn spec_step_fence_line(
+        state: FenceScanState,
+        kind: FenceLineKind,
+        line_start: usize,
+        next_pos: usize,
+        total_len: usize,
+    ) -> FenceStep {
+        match (state, kind) {
+            (state, FenceLineKind::Plain) => FenceStep::Continue(state),
+            (FenceScanState::BeforeFence, FenceLineKind::BareFence | FenceLineKind::JsonFence) => {
+                FenceStep::Continue(FenceScanState::InFence { body_start: next_pos })
+            }
+            (FenceScanState::InFence { body_start }, FenceLineKind::BareFence) => {
+                if next_pos == total_len {
+                    FenceStep::Closed { body_start, body_end: line_start }
+                } else {
+                    FenceStep::Malformed
+                }
+            }
+            (
+                FenceScanState::BeforeFence | FenceScanState::InFence { .. },
+                FenceLineKind::OtherFence,
+            )
+            | (FenceScanState::InFence { .. }, FenceLineKind::JsonFence) => FenceStep::Malformed,
+        }
+    }
+
+    /// Advance one line in `bytes` starting at `pos`, handling LF, CRLF, and bare CR endings.
+    fn next_line_span(bytes: &[u8], pos: usize) -> (out: (usize, usize))
+        requires
+            pos < bytes.len(),
+        ensures
+            pos <= out.0 && out.0 <= out.1 && out.1 <= bytes.len(),
+            out.1 > pos,
+            forall|k: int| pos <= k < out.0 ==> #[trigger] bytes[k] != b'\n' && bytes[k] != b'\r',
+            out.0 < bytes.len() ==> (bytes[out.0 as int] == b'\n' || bytes[out.0 as int] == b'\r'),
+            out.0 < bytes.len() ==> out.1 == out.0 + 1,
+            out.0 == bytes.len() ==> out.1 == bytes.len(),
+    {
+        let len = bytes.len();
+        let mut end = pos;
+        while end < len && bytes[end] != b'\n' && bytes[end] != b'\r'
+            invariant
+                len == bytes.len(),
+                pos <= end <= len,
+                forall|k: int| pos <= k < end ==> #[trigger] bytes[k] != b'\n' && bytes[k] != b'\r',
+            decreases len - end,
+        {
+            end += 1;
+        }
+        let next = if end < len { end + 1 } else { len };
+        (end, next)
+    }
+
+    /// Advance the single-pass fenced-block scanner across one classified line.
+    const fn step_fence_line(
+        state: FenceScanState,
+        kind: FenceLineKind,
+        line_start: usize,
+        next_pos: usize,
+        total_len: usize,
+    ) -> (out: FenceStep)
+        requires
+            line_start <= next_pos && next_pos <= total_len,
+            match state {
+                FenceScanState::BeforeFence => true,
+                FenceScanState::InFence { body_start } => body_start <= line_start,
+            },
+        ensures
+            out == spec_step_fence_line(state, kind, line_start, next_pos, total_len),
+            match out {
+                FenceStep::Closed { body_start, body_end } => {
+                    body_start <= body_end && body_end <= total_len
+                }
+                FenceStep::Continue(_) | FenceStep::Malformed => true,
+            },
+    {
+        match (state, kind) {
+            (state, FenceLineKind::Plain) => FenceStep::Continue(state),
+            (FenceScanState::BeforeFence, FenceLineKind::BareFence | FenceLineKind::JsonFence) => {
+                FenceStep::Continue(FenceScanState::InFence { body_start: next_pos })
+            }
+            (FenceScanState::InFence { body_start }, FenceLineKind::BareFence) => {
+                if next_pos == total_len {
+                    FenceStep::Closed { body_start, body_end: line_start }
+                } else {
+                    FenceStep::Malformed
+                }
+            }
+            (
+                FenceScanState::BeforeFence | FenceScanState::InFence { .. },
+                FenceLineKind::OtherFence,
+            )
+            | (FenceScanState::InFence { .. }, FenceLineKind::JsonFence) => FenceStep::Malformed,
+        }
+    }
+
+    proof fn lemma_plain_line_never_closes_open_fence(
+        body_start: usize,
+        line_start: usize,
+        next_pos: usize,
+        total_len: usize,
+    )
+        requires
+            body_start <= line_start,
+            line_start <= next_pos,
+            next_pos <= total_len,
+        ensures
+            spec_step_fence_line(
+                FenceScanState::InFence { body_start },
+                FenceLineKind::Plain,
+                line_start,
+                next_pos,
+                total_len,
+            ) == FenceStep::Continue(FenceScanState::InFence { body_start }),
+    {
+    }
+
+    proof fn lemma_closing_fence_requires_bare_eof(
+        state: FenceScanState,
+        kind: FenceLineKind,
+        line_start: usize,
+        next_pos: usize,
+        total_len: usize,
+    )
+        requires
+            line_start <= next_pos && next_pos <= total_len,
+            match state {
+                FenceScanState::BeforeFence => true,
+                FenceScanState::InFence { body_start } => body_start <= line_start,
+            },
+        ensures
+            match spec_step_fence_line(state, kind, line_start, next_pos, total_len) {
+                FenceStep::Closed { body_start, body_end } => {
+                    state == FenceScanState::InFence { body_start }
+                        && kind == FenceLineKind::BareFence
+                        && next_pos == total_len
+                        && body_start <= body_end
+                        && body_end <= total_len
+                }
+                FenceStep::Continue(_) | FenceStep::Malformed => true,
+            },
+    {
+    }
+}
+
+fn classify_fence_line(line: &str) -> FenceLineKind {
+    let trimmed = line.trim();
+    let Some(after) = trimmed.strip_prefix("```") else {
+        return FenceLineKind::Plain;
+    };
+    let info = after.trim_start();
+    if info.is_empty() {
+        FenceLineKind::BareFence
+    } else if info.eq_ignore_ascii_case("json") {
+        FenceLineKind::JsonFence
+    } else {
+        FenceLineKind::OtherFence
+    }
+}
+
 fn extract_json_payload(raw_text: &str) -> Result<&str, ParseError> {
     let trimmed = raw_text.trim();
     if trimmed.is_empty() {
@@ -771,28 +971,31 @@ fn extract_json_payload(raw_text: &str) -> Result<&str, ParseError> {
     if trimmed.starts_with('{') {
         return Ok(trimmed);
     }
-    if let Some(open_idx) = trimmed.find("```") {
-        let after_open = &trimmed[open_idx + 3..];
-        let Some(nl_idx) = after_open.find('\n') else {
-            return Err(ParseError::MalformedCodeFence);
-        };
-        let lang = after_open[..nl_idx].trim();
-        if !lang.is_empty() && !lang.eq_ignore_ascii_case("json") {
-            return Err(ParseError::MalformedCodeFence);
+    let bytes = trimmed.as_bytes();
+    let total_len = bytes.len();
+    let mut pos = 0usize;
+    let mut state = FenceScanState::BeforeFence;
+    while pos != total_len {
+        let line_start = pos;
+        let (line_end, next_pos) = next_line_span(bytes, pos);
+        let kind = classify_fence_line(&trimmed[line_start..line_end]);
+        match step_fence_line(state, kind, line_start, next_pos, total_len) {
+            FenceStep::Continue(next_state) => {
+                state = next_state;
+                pos = next_pos;
+            }
+            FenceStep::Closed { body_start, body_end } => {
+                let payload = trimmed[body_start..body_end].trim();
+                if payload.is_empty() {
+                    return Err(ParseError::EmptyResponse);
+                }
+                return Ok(payload);
+            }
+            FenceStep::Malformed => return Err(ParseError::MalformedCodeFence),
         }
-        let body_start = &after_open[nl_idx + 1..];
-        let Some(close_idx) = body_start.find("```") else {
-            return Err(ParseError::MalformedCodeFence);
-        };
-        let trailing = &body_start[close_idx + 3..];
-        if trailing.contains("```") {
-            return Err(ParseError::MalformedCodeFence);
-        }
-        let payload = body_start[..close_idx].trim();
-        if payload.is_empty() {
-            return Err(ParseError::EmptyResponse);
-        }
-        return Ok(payload);
     }
-    Ok(trimmed)
+    match state {
+        FenceScanState::BeforeFence => Ok(trimmed),
+        FenceScanState::InFence { .. } => Err(ParseError::MalformedCodeFence),
+    }
 }

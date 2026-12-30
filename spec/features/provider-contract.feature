@@ -40,10 +40,12 @@ Feature: Shared provider wire contract, strict JSON Schemas, instruction renderi
 
     @PC-04
     Scenario: Strict JSON and fence extraction accept raw, json-fenced, and bare-fenced responses while rejecting malformed fences and duplicate keys
-      Given raw JSON, json-fenced, bare-fenced, non-JSON-fenced, unclosed, multi-fenced, empty, duplicate-key, unknown-field, and multi-variant payloads
+      Given raw JSON, raw JSON preceded by prose lines, json-fenced, bare-fenced, indented or CRLF/CR fenced JSON with optional preceding prose lines and string values embedding triple-backtick code blocks, same-line prose before an opening fence, non-JSON-fenced, unclosed, trailing-text, multi-fenced, empty, duplicate-key, unknown-field, and multi-variant payloads
       When strict JSON parsing and provider response parsing evaluate each payload
-      Then raw JSON, json-fenced, and bare-fenced valid responses decode cleanly into typed provider outputs
-      And empty text, empty fences, non-JSON language fences, unclosed fences, and multiple fences fail closed
+      Then raw JSON, json-fenced, and bare-fenced valid responses decode cleanly into typed provider outputs even when JSON string values contain triple backticks and escaped newlines
+      And separate preceding prose lines are accepted only before a line-starting opening code fence while raw JSON preceded by prose fails closed
+      And both the opening json or bare triple-backtick fence and the closing bare triple-backtick fence must start their own line after optional whitespace
+      And same-line prose before an opening fence, empty text, empty fences, non-JSON language fences, unclosed fences, trailing text on the closing-fence line, trailing non-whitespace content after the closing fence, and multiple fences fail closed
       And duplicate keys at top level, inside pattern references, or inside inline workflows fail closed along with unknown fields and multi-variant expansions
 
   Rule: Anti-Corruption Layer enforces domain bounds and normalizes strict-mode null guards in inline workflows
