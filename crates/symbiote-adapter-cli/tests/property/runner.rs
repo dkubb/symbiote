@@ -4469,7 +4469,7 @@ mod command_args {
             #[test]
             fn preserves_exact_elements_in_order(a in "[a-z0-9_-]{1,16}", b in "[a-z0-9_-]{1,16}") {
                 let args = CommandArgs::from_array([a.clone(), b.clone()]);
-                prop_assert_eq!(args.as_slice(), &[a, b]);
+                prop_assert_eq!(args.as_ref().map(CommandArgs::as_slice), Ok(&[a, b][..]));
             }
         }
     }
@@ -5047,13 +5047,16 @@ mod batch_c2_runner_leaf_contracts {
                 prop_assert_eq!(pj.as_deref().and_then(|s| serde_json::from_str::<ProgramName>(s).ok()), Some(pn));
                 prop_assert!(schemars::schema_for!(ProgramName).as_object().is_some());
 
-                let args = CommandArgs::from_array(["--flag".to_owned()]);
-                let aslice: &[String] = &args;
-                prop_assert_eq!(aslice.len(), 1);
-                prop_assert!(CommandArgs::empty().is_empty());
-                let aj = serde_json::to_string(&args).ok();
-                prop_assert_eq!(aj.as_deref().and_then(|s| serde_json::from_str::<CommandArgs>(s).ok()), Some(args));
-                prop_assert!(schemars::schema_for!(CommandArgs).as_object().is_some());
+                let args_res = CommandArgs::from_array(["--flag".to_owned()]);
+                prop_assert!(args_res.is_ok(), "{args_res:?}");
+                if let Ok(args) = args_res {
+                    let aslice: &[String] = &args;
+                    prop_assert_eq!(aslice.len(), 1);
+                    prop_assert!(CommandArgs::empty().is_empty());
+                    let aj = serde_json::to_string(&args).ok();
+                    prop_assert_eq!(aj.as_deref().and_then(|s| serde_json::from_str::<CommandArgs>(s).ok()), Some(args));
+                    prop_assert!(schemars::schema_for!(CommandArgs).as_object().is_some());
+                }
 
                 if let Ok(vcs) = ValidCommandStdin::try_new("secret".to_owned()) {
                     let vdbg = format!("{vcs:?}");
@@ -5066,8 +5069,11 @@ mod batch_c2_runner_leaf_contracts {
                 let cs_borrow = CommandStdin::from_prompt(&prompt);
                 prop_assert_eq!(cs_owned.clone(), cs_ref);
                 prop_assert_eq!(cs_borrow.as_str(), prompt.as_str());
-                let arr_args = CommandArgs::from_array([prompt.as_str().to_owned()]);
-                prop_assert_eq!(arr_args.len(), 1);
+                let arr_args_res = CommandArgs::from_array([prompt.as_str().to_owned()]);
+                prop_assert!(arr_args_res.is_ok(), "{arr_args_res:?}");
+                if let Ok(arr_args) = arr_args_res {
+                    prop_assert_eq!(arr_args.len(), 1);
+                }
                 prop_assert!(CommandArgs::try_new(vec![String::new(); crate::runner::MAX_COMMAND_ARGS + 1]).is_err());
                 prop_assert!(CommandStdin::try_new("x".repeat(crate::runner::MAX_COMMAND_STDIN_BYTES + 1)).is_err());
                 let model = symbiote_provider_contract::ModelName::try_new("test-model".to_owned()).ok();
@@ -5089,7 +5095,11 @@ mod batch_c2_runner_leaf_contracts {
                     prompt.as_str().to_owned(),
                     &crate::provider::ExtraCliArgs::empty(),
                 );
-                prop_assert!(prov_full.len() > prov_min.len());
+                prop_assert!(prov_full.is_ok(), "{prov_full:?}");
+                prop_assert!(prov_min.is_ok(), "{prov_min:?}");
+                if let (Ok(prov_full), Ok(prov_min)) = (prov_full, prov_min) {
+                    prop_assert!(prov_full.len() > prov_min.len());
+                }
                 let sref: &str = &cs_owned;
                 prop_assert_eq!(sref, prompt.as_str());
                 let cdbg = format!("{cs_owned:?}");

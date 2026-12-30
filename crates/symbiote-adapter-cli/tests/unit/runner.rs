@@ -168,7 +168,11 @@ mod command_args {
         #[test]
         fn builds_bounded_args_from_compile_time_array() {
             let args = CommandArgs::from_array(["-q".to_owned(), "-sS".to_owned()]);
-            assert_eq!(args.as_slice(), &["-q".to_owned(), "-sS".to_owned()]);
+            assert_eq!(
+                args.as_ref().map(CommandArgs::as_slice),
+                Ok(&["-q".to_owned(), "-sS".to_owned()][..])
+            );
+            assert!(CommandArgs::from_array(["-q".to_owned(), "bad\0arg".to_owned()]).is_err());
         }
     }
 }

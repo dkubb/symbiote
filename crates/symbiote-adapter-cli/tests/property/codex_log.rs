@@ -125,7 +125,7 @@ mod capture {
                 extra in 1usize..4096,
             ) {
                 let (mut runner, mut spec) = worker(b"", &vec![b'a'; 4_194_304 + extra], width);
-                spec.args = CommandArgs::from_array(["diff".to_owned()]);
+                spec.args = CommandArgs::from_array(["diff".to_owned()]).expect("valid arg");
 
                 let result = runner.run(&spec);
 

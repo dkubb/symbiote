@@ -5,6 +5,8 @@ use core::num::{NonZeroU16, NonZeroU32};
 use std::fs::File;
 use std::io;
 
+use symbiote_adapter_cli::CommandArg;
+use symbiote_babl::GitOid;
 use symbiote_runtime::LogTailHealth;
 use symbiote_runtime::sync_probe::truncate_and_sync_file;
 #[cfg(verus_keep_ghost)]
@@ -16,6 +18,15 @@ use crate::error::RunnerError;
 #[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PlanPath(String);
+
+/// Convert a validated lowercase hexadecimal [`GitOid`] into a NUL-free [`CommandArg`].
+#[must_use]
+pub(crate) fn git_oid_command_arg(oid: &GitOid) -> CommandArg {
+    match oid {
+        GitOid::Sha1(sha1) => CommandArg::from_domain(sha1),
+        GitOid::Sha256(sha256) => CommandArg::from_domain(sha256),
+    }
+}
 
 /// Bounded polling interval in milliseconds (`1..=60_000`).
 ///

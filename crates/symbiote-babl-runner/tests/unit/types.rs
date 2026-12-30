@@ -32,11 +32,15 @@ fn validates_shared_domains_and_exclusive_file_locking() {
     let poll = NonZeroU16::new(50).and_then(|n| PollIntervalMs::try_new(n).ok());
     assert_eq!(poll.map(PollIntervalMs::as_u16), Some(50));
     assert_eq!(poll.map(PollIntervalMs::as_u64), Some(50));
+    assert_eq!(PollIntervalMs::from_str("50").ok(), poll);
+    assert!(PollIntervalMs::from_str("0").is_err());
     assert!(NonZeroU16::new(60_001).is_some_and(|n| PollIntervalMs::try_new(n).is_err()));
 
     let seeds = NonZeroU32::new(25).and_then(|n| SeedCount::try_new(n).ok());
     assert_eq!(seeds.map(SeedCount::as_u32), Some(25));
     assert_eq!(seeds.map(SeedCount::as_u64), Some(25));
+    assert_eq!(SeedCount::from_str("25").ok(), seeds);
+    assert!(SeedCount::from_str("0").is_err());
     assert!(NonZeroU32::new(100_001).is_some_and(|n| SeedCount::try_new(n).is_err()));
 
     let n = TYPES_UNIT_TMP.fetch_add(1, Ordering::Relaxed);

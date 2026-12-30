@@ -98,7 +98,7 @@ mod capture {
         #[test]
         fn preserves_full_capture_limits_for_other_commands() {
             let (mut runner, mut spec) = worker(&vec![b'a'; 4_194_305], b"", 8192);
-            spec.args = CommandArgs::from_array(["diff".to_owned()]);
+            spec.args = CommandArgs::from_array(["diff".to_owned()]).expect("valid arg");
 
             let result = runner.run(&spec);
 

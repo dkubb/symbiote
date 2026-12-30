@@ -782,7 +782,9 @@ mod helper_edges {
             run_readonly_git_with_program(
                 &mut runner,
                 "",
-                CommandArgs::from_array(["status".to_owned()])
+                CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!(
+                    "status"
+                )])
             )
             .is_err()
         );
@@ -3006,6 +3008,14 @@ mod pinned_range {
                         "--",
                     ]
                 );
+                let sha256_base_hex = "a".repeat(64);
+                let sha256_head_hex = "b".repeat(64);
+                let sha256_pinned = PinnedRange::new(
+                    GitOid::try_new(&sha256_base_hex).ok()?,
+                    GitOid::try_new(&sha256_head_hex).ok()?,
+                );
+                let sha256_expected = format!("{sha256_base_hex}..{sha256_head_hex}");
+                assert_eq!(sha256_pinned.name_status_diff_args().as_slice()[6], sha256_expected);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -3668,7 +3678,7 @@ mod run_readonly_git_with_program {
         let err = run_readonly_git_with_program(
             &mut runner,
             "git",
-            CommandArgs::from_array(["diff".to_owned()]),
+            CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!("diff")]),
         );
         assert!(matches!(
             err,
@@ -3684,7 +3694,7 @@ mod run_readonly_git_with_program {
         let other_err = run_readonly_git_with_program(
             &mut other_runner,
             "git",
-            CommandArgs::from_array(["diff".to_owned()]),
+            CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!("diff")]),
         );
         assert!(matches!(
             other_err,
@@ -3700,7 +3710,9 @@ mod run_readonly_git_with_program {
             run_readonly_git_with_program(
                 &mut ok_runner,
                 "git",
-                CommandArgs::from_array(["status".to_owned()]),
+                CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!(
+                    "status"
+                )]),
             ),
             Ok("ok\n".to_owned())
         );
@@ -3715,7 +3727,9 @@ mod run_readonly_git_with_program {
             run_readonly_git_with_program(
                 &mut bad_exit_runner,
                 "git",
-                CommandArgs::from_array(["rev-parse".to_owned()]),
+                CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!(
+                    "rev-parse"
+                )]),
             ),
             Err(RunnerError::InvalidConfig { field: "rev", ref detail })
                 if detail.contains("fatal: bad revision")
@@ -3725,7 +3739,9 @@ mod run_readonly_git_with_program {
             run_readonly_git_with_program(
                 &mut FakeProcessRunner::new(),
                 "",
-                CommandArgs::from_array(["status".to_owned()]),
+                CommandArgs::from_validated_array([symbiote_adapter_cli::static_command_arg!(
+                    "status"
+                )]),
             ),
             Err(RunnerError::InvalidConfig { field: "rev", .. })
         ));

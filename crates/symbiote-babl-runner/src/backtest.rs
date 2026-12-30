@@ -18,8 +18,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProcessExit,
-    ProcessOutput, ProcessRunner, ProgramName, SharedBuildCacheMode, WorkingDir,
+    ChildEnvPolicy, CliTimeoutSecs, CommandArg, CommandArgs, CommandArgsError, CommandChar,
+    CommandSpec, CommandStdin, ProcessExit, ProcessOutput, ProcessRunner, ProgramName,
+    SharedBuildCacheMode, WorkingDir, static_command_arg,
 };
 use symbiote_babl::{
     AffectedCrates, AutofixToolKind, BacktestEventParams, BacktestVerdict, BurndownGateStatus,
@@ -30,7 +31,7 @@ use symbiote_babl::{
     format_backtest_summary_text, latest_rule_proposal,
 };
 use symbiote_event_log::EventId;
-use symbiote_kernel::sha256_hex;
+use symbiote_kernel::{sha256, sha256_hex};
 use symbiote_runtime::{ClockPort, TempIdPort, encode_babl_signal_record};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, int};
@@ -1578,19 +1579,49 @@ pub fn derive_default_rule_id_with_prefix(
     derive_default_rule_id_with_content(prefix, kind, candidate, None)
 }
 
+fn slugify_rule_id_upper_arg(rule_id: &RuleId, max_len: usize) -> CommandArg {
+    let dash = static_command_arg!("-");
+    let mut out = static_command_arg!("");
+    let mut prev_dash = true;
+    for ch in CommandArg::from_domain(rule_id).chars() {
+        if out.as_str().len() >= max_len {
+            break;
+        }
+        if ch.as_char().is_ascii_alphanumeric() {
+            out.push_char(ch.to_ascii_uppercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out = CommandArg::concat([out, dash.clone()]);
+            prev_dash = true;
+        }
+    }
+    while out.as_str().ends_with('-') {
+        let _ = out.pop();
+    }
+    if out.as_str().is_empty() { static_command_arg!("CANDIDATE") } else { out }
+}
+
+fn derive_burndown_task_id_arg(rule_id: &RuleId) -> CommandArg {
+    let slug = slugify_rule_id_upper_arg(rule_id, BURNDOWN_TASK_ID_SLUG_MAX_LEN);
+    let mut preimage = Vec::new();
+    preimage.extend_from_slice(BURNDOWN_TASK_DIGEST_DOMAIN);
+    preimage.extend_from_slice(rule_id.as_str().as_bytes());
+    let digest_bytes = sha256(&preimage);
+    let hex_chars: Vec<CommandChar> = static_command_arg!("0123456789ABCDEF").chars().collect();
+    let mut digest = static_command_arg!("");
+    for &byte in &digest_bytes[..(BACKTEST_SHORT_DIGEST_HEX_LEN / 2)] {
+        digest.push_char(hex_chars[usize::from(byte >> 4)]);
+        digest.push_char(hex_chars[usize::from(byte & 0x0f)]);
+    }
+    CommandArg::concat([static_command_arg!("T-BURNDOWN-"), slug, static_command_arg!("-"), digest])
+}
+
 /// Derive a deterministic `dag-chart` burn-down task ID from `rule_id`, pairing
 /// a readable uppercase prefix with a 16-character uppercase SHA-256 short digest
 /// so distinct rules never collide after slugification or truncation.
 #[must_use]
 pub fn derive_burndown_task_id(rule_id: &RuleId) -> String {
-    let slug =
-        slugify_ascii_token(rule_id.as_str(), BURNDOWN_TASK_ID_SLUG_MAX_LEN).to_ascii_uppercase();
-    let mut preimage = Vec::new();
-    preimage.extend_from_slice(BURNDOWN_TASK_DIGEST_DOMAIN);
-    preimage.extend_from_slice(rule_id.as_str().as_bytes());
-    let hex = sha256_hex(&preimage);
-    let digest = hex[..BACKTEST_SHORT_DIGEST_HEX_LEN].to_ascii_uppercase();
-    format!("T-BURNDOWN-{slug}-{digest}")
+    derive_burndown_task_id_arg(rule_id).into_inner()
 }
 
 fn is_short_hex_digest(token: &str) -> bool {
@@ -2116,13 +2147,7 @@ fn is_yaml_rule_path(spec: &str) -> bool {
 }
 
 /// Build a single-rule JSON document (valid YAML 1.2) for `ast-grep scan --inline-rules`.
-///
-/// Encoding the rule as JSON ensures that no pattern string (quotes, backslashes,
-/// colons, `#`, `---`, or other YAML metacharacters) can inject extra YAML
-/// documents or alter `id`, `language`, or `severity`, and guarantees the
-/// argument starts with `{` rather than `-`.
-#[must_use]
-pub fn build_ast_grep_inline_pattern_rule(pattern: &CandidateSpec) -> String {
+fn build_ast_grep_inline_pattern_rule_value(pattern: &CandidateSpec) -> Value {
     let rule = serde_json::Map::from_iter([(
         "pattern".to_owned(),
         Value::String(pattern.as_str().to_owned()),
@@ -2133,7 +2158,19 @@ pub fn build_ast_grep_inline_pattern_rule(pattern: &CandidateSpec) -> String {
         ("severity".to_owned(), Value::String("error".to_owned())),
         ("rule".to_owned(), Value::Object(rule)),
     ]);
-    Value::Object(root).to_string()
+    Value::Object(root)
+}
+
+/// Build the single-document JSON `ast-grep scan --inline-rules` rule payload
+/// for a validated inline Rust pattern [`CandidateSpec`].
+///
+/// Encoding the rule as JSON ensures that no pattern string (quotes, backslashes,
+/// colons, `#`, `---`, or other YAML metacharacters) can inject extra YAML
+/// documents or alter `id`, `language`, or `severity`, and guarantees the
+/// argument starts with `{` rather than `-`.
+#[must_use]
+pub fn build_ast_grep_inline_pattern_rule(pattern: &CandidateSpec) -> String {
+    build_ast_grep_inline_pattern_rule_value(pattern).to_string()
 }
 
 /// Build the bounded [`CommandSpec`] for evaluating `kind` against `worktree_dir`.
@@ -2148,31 +2185,34 @@ pub fn detector_command_spec(
     let (program, args) = match kind {
         CandidateDetectorKind::ClippyConfig => (
             programs.cargo.clone(),
-            CommandArgs::from_array([
-                "clippy".to_owned(),
-                "--workspace".to_owned(),
-                "--all-targets".to_owned(),
-                "--message-format=json".to_owned(),
-                "--".to_owned(),
-                "-D".to_owned(),
-                spec.to_owned(),
+            CommandArgs::from_validated_array([
+                static_command_arg!("clippy"),
+                static_command_arg!("--workspace"),
+                static_command_arg!("--all-targets"),
+                static_command_arg!("--message-format=json"),
+                static_command_arg!("--"),
+                static_command_arg!("-D"),
+                CommandArg::from_domain(candidate),
             ]),
         ),
         CandidateDetectorKind::AstGrepRule => {
             let (rule_flag, rule_arg) = if is_yaml_rule_path(spec) {
-                ("--rule", spec.to_owned())
+                (static_command_arg!("--rule"), CommandArg::from_domain(candidate))
             } else {
-                ("--inline-rules", build_ast_grep_inline_pattern_rule(candidate))
+                (
+                    static_command_arg!("--inline-rules"),
+                    CommandArg::from_json(&build_ast_grep_inline_pattern_rule_value(candidate)),
+                )
             };
             (
                 programs.ast_grep.clone(),
-                CommandArgs::from_array([
-                    "scan".to_owned(),
-                    rule_flag.to_owned(),
+                CommandArgs::from_validated_array([
+                    static_command_arg!("scan"),
+                    rule_flag,
                     rule_arg,
-                    "--error".to_owned(),
-                    "--json=stream".to_owned(),
-                    ".".to_owned(),
+                    static_command_arg!("--error"),
+                    static_command_arg!("--json=stream"),
+                    static_command_arg!("."),
                 ]),
             )
         }
@@ -2180,23 +2220,30 @@ pub fn detector_command_spec(
             if spec == "verify" {
                 (
                     programs.cargo.clone(),
-                    CommandArgs::from_array(["xtask".to_owned(), "verify".to_owned()]),
+                    CommandArgs::from_validated_array([
+                        static_command_arg!("xtask"),
+                        static_command_arg!("verify"),
+                    ]),
                 )
             } else {
                 (
                     programs.cargo.clone(),
-                    CommandArgs::from_array([
-                        "xtask".to_owned(),
-                        "verify".to_owned(),
-                        "--check".to_owned(),
-                        spec.to_owned(),
+                    CommandArgs::from_validated_array([
+                        static_command_arg!("xtask"),
+                        static_command_arg!("verify"),
+                        static_command_arg!("--check"),
+                        CommandArg::from_domain(candidate),
                     ]),
                 )
             }
         }
         CandidateDetectorKind::GeneratorImprovement => (
             programs.cargo.clone(),
-            CommandArgs::from_array(["test".to_owned(), "--workspace".to_owned(), spec.to_owned()]),
+            CommandArgs::from_validated_array([
+                static_command_arg!("test"),
+                static_command_arg!("--workspace"),
+                CommandArg::from_domain(candidate),
+            ]),
         ),
     };
     CommandSpec { program, args, stdin: CommandStdin::empty(), working_dir: Some(worktree_dir) }
@@ -2217,32 +2264,31 @@ pub fn autofix_command_spec(
     worktree_dir: WorkingDir,
     programs: &BacktestPrograms,
 ) -> CommandSpec {
-    let spec = candidate.as_str();
     let (program, args) = match tool {
         AutofixToolKind::ClippyFix => (
             programs.cargo.clone(),
-            CommandArgs::from_array([
-                "clippy".to_owned(),
-                "--fix".to_owned(),
-                "--allow-dirty".to_owned(),
-                "--allow-staged".to_owned(),
-                "--workspace".to_owned(),
-                "--all-targets".to_owned(),
-                "--".to_owned(),
-                "-A".to_owned(),
-                "warnings".to_owned(),
-                "--force-warn".to_owned(),
-                spec.to_owned(),
+            CommandArgs::from_validated_array([
+                static_command_arg!("clippy"),
+                static_command_arg!("--fix"),
+                static_command_arg!("--allow-dirty"),
+                static_command_arg!("--allow-staged"),
+                static_command_arg!("--workspace"),
+                static_command_arg!("--all-targets"),
+                static_command_arg!("--"),
+                static_command_arg!("-A"),
+                static_command_arg!("warnings"),
+                static_command_arg!("--force-warn"),
+                CommandArg::from_domain(candidate),
             ]),
         ),
         AutofixToolKind::AstGrepRewrite => (
             programs.ast_grep.clone(),
-            CommandArgs::from_array([
-                "scan".to_owned(),
-                "--rule".to_owned(),
-                spec.to_owned(),
-                "--update-all".to_owned(),
-                ".".to_owned(),
+            CommandArgs::from_validated_array([
+                static_command_arg!("scan"),
+                static_command_arg!("--rule"),
+                CommandArg::from_domain(candidate),
+                static_command_arg!("--update-all"),
+                static_command_arg!("."),
             ]),
         ),
     };
@@ -2953,10 +2999,41 @@ pub fn resolve_backtest_plan_file(
         .map_err(|err| backtest_err("plan_file", err.to_string()))
 }
 
+fn format_burndown_task_title_arg(rule_id: &RuleId) -> CommandArg {
+    CommandArg::concat([
+        static_command_arg!("Burn down ratified rule "),
+        CommandArg::from_domain(rule_id),
+    ])
+}
+
 /// Format the canonical `dag-chart` task title for a burn-down task of `rule_id`.
 #[must_use]
 pub fn format_burndown_task_title(rule_id: &RuleId) -> String {
-    format!("Burn down ratified rule {}", rule_id.as_str())
+    format_burndown_task_title_arg(rule_id).into_inner()
+}
+
+fn detector_kind_command_arg(kind: CandidateDetectorKind) -> CommandArg {
+    match kind {
+        CandidateDetectorKind::ClippyConfig => static_command_arg!("clippy_config"),
+        CandidateDetectorKind::AstGrepRule => static_command_arg!("ast_grep_rule"),
+        CandidateDetectorKind::XtaskVerifyCheck => static_command_arg!("xtask_verify_check"),
+        CandidateDetectorKind::GeneratorImprovement => static_command_arg!("generator_improvement"),
+    }
+}
+
+fn format_burndown_task_description_arg(
+    detector_kind: CandidateDetectorKind,
+    candidate: &CandidateSpec,
+    fix_commit: &GitOid,
+) -> CommandArg {
+    CommandArg::concat([
+        static_command_arg!("Apply ratified "),
+        detector_kind_command_arg(detector_kind),
+        static_command_arg!(" candidate `"),
+        CommandArg::from_domain(candidate),
+        static_command_arg!("` from fix commit "),
+        crate::types::git_oid_command_arg(fix_commit),
+    ])
 }
 
 /// Format the canonical `dag-chart` task description for a burn-down task.
@@ -2966,60 +3043,105 @@ pub fn format_burndown_task_description(
     candidate: &CandidateSpec,
     fix_commit: &GitOid,
 ) -> String {
-    format!(
-        "Apply ratified {} candidate `{}` from fix commit {}",
-        detector_kind.as_str(),
-        candidate.as_str(),
-        fix_commit.as_str(),
-    )
+    format_burndown_task_description_arg(detector_kind, candidate, fix_commit).into_inner()
+}
+
+fn dag_chart_add_command_spec_validated(
+    programs: &BacktestPrograms,
+    plan_file: &PlanPath,
+    task_id: CommandArg,
+    title: CommandArg,
+    description: CommandArg,
+) -> CommandSpec {
+    CommandSpec {
+        program: programs.dag_chart.clone(),
+        args: CommandArgs::from_validated_array([
+            static_command_arg!("--file"),
+            CommandArg::from_domain(plan_file),
+            static_command_arg!("add"),
+            static_command_arg!("--title"),
+            title,
+            static_command_arg!("--description"),
+            description,
+            task_id,
+        ]),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    }
+}
+
+fn dag_chart_show_command_spec_validated(
+    programs: &BacktestPrograms,
+    plan_file: &PlanPath,
+    task_id: CommandArg,
+) -> CommandSpec {
+    CommandSpec {
+        program: programs.dag_chart.clone(),
+        args: CommandArgs::from_validated_array([
+            static_command_arg!("--file"),
+            CommandArg::from_domain(plan_file),
+            static_command_arg!("show"),
+            task_id,
+        ]),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    }
 }
 
 /// Build the bounded [`CommandSpec`] for adding a pending burn-down task via
 /// `dag-chart --file <plan> add --title <title> --description <description> <id>`.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`CommandArgsError`] if any argument contains an embedded NUL (`\0`) byte.
 pub fn dag_chart_add_command_spec(
     programs: &BacktestPrograms,
     plan_file: &PlanPath,
     task_id: &str,
     title: &str,
     description: &str,
-) -> CommandSpec {
-    CommandSpec {
+) -> Result<CommandSpec, CommandArgsError> {
+    let args = CommandArgs::from_array([
+        "--file".to_owned(),
+        plan_file.as_str().to_owned(),
+        "add".to_owned(),
+        "--title".to_owned(),
+        title.to_owned(),
+        "--description".to_owned(),
+        description.to_owned(),
+        task_id.to_owned(),
+    ])?;
+    Ok(CommandSpec {
         program: programs.dag_chart.clone(),
-        args: CommandArgs::from_array([
-            "--file".to_owned(),
-            plan_file.as_str().to_owned(),
-            "add".to_owned(),
-            "--title".to_owned(),
-            title.to_owned(),
-            "--description".to_owned(),
-            description.to_owned(),
-            task_id.to_owned(),
-        ]),
+        args,
         stdin: CommandStdin::empty(),
         working_dir: None,
-    }
+    })
 }
 
 /// Build the bounded [`CommandSpec`] for inspecting an existing plan task via
 /// `dag-chart --file <plan> show <id>`.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`CommandArgsError`] if any argument contains an embedded NUL (`\0`) byte.
 pub fn dag_chart_show_command_spec(
     programs: &BacktestPrograms,
     plan_file: &PlanPath,
     task_id: &str,
-) -> CommandSpec {
-    CommandSpec {
+) -> Result<CommandSpec, CommandArgsError> {
+    let args = CommandArgs::from_array([
+        "--file".to_owned(),
+        plan_file.as_str().to_owned(),
+        "show".to_owned(),
+        task_id.to_owned(),
+    ])?;
+    Ok(CommandSpec {
         program: programs.dag_chart.clone(),
-        args: CommandArgs::from_array([
-            "--file".to_owned(),
-            plan_file.as_str().to_owned(),
-            "show".to_owned(),
-            task_id.to_owned(),
-        ]),
+        args,
         stdin: CommandStdin::empty(),
         working_dir: None,
-    }
+    })
 }
 
 /// Return `true` iff `stderr` from `dag-chart add` reports that `task_id` already exists.
@@ -3080,11 +3202,18 @@ fn execute_queue_plan_task_burndown(
     plan_file: &PlanPath,
     rule_id: &RuleId,
 ) -> Result<BurndownReport, RunnerError> {
-    let task_id = derive_burndown_task_id(rule_id);
-    let title = format_burndown_task_title(rule_id);
-    let description =
-        format_burndown_task_description(opts.detector_kind, &opts.candidate, &opts.fix_commit);
-    let add_spec = dag_chart_add_command_spec(programs, plan_file, &task_id, &title, &description);
+    let task_id_arg = derive_burndown_task_id_arg(rule_id);
+    let task_id = task_id_arg.as_str().to_owned();
+    let title_arg = format_burndown_task_title_arg(rule_id);
+    let description_arg =
+        format_burndown_task_description_arg(opts.detector_kind, &opts.candidate, &opts.fix_commit);
+    let add_spec = dag_chart_add_command_spec_validated(
+        programs,
+        plan_file,
+        task_id_arg.clone(),
+        title_arg,
+        description_arg,
+    );
     let add_output = runner.run_with_timeout(&add_spec, opts.timeout_secs).map_err(|err| {
         RunnerError::Io { operation: "run dag-chart burn-down task queue", detail: err.to_string() }
     })?;
@@ -3094,7 +3223,7 @@ fn execute_queue_plan_task_burndown(
         !add_succeeded && is_dag_chart_duplicate_task_stderr(&add_output.stderr, &task_id);
     let mut failure_detail = String::new();
     let existing_matches = if duplicate_reported {
-        let show_spec = dag_chart_show_command_spec(programs, plan_file, &task_id);
+        let show_spec = dag_chart_show_command_spec_validated(programs, plan_file, task_id_arg);
         match runner.run_with_timeout(&show_spec, opts.timeout_secs) {
             Ok(show_output) if show_output.exit.is_success() => {
                 let matches = existing_burndown_task_matches_json(

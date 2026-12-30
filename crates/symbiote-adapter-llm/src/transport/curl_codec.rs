@@ -4,9 +4,9 @@ use core::fmt::Write as _;
 use core::num::NonZeroU16;
 
 use symbiote_adapter_cli::{
-    CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, MAX_CLI_TIMEOUT_SECS,
-    MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessOutput, ProcessStopStatus,
-    ProgramName,
+    CliTimeoutSecs, CommandArg, CommandArgs, CommandSpec, CommandStdin, ExitCode,
+    MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessOutput,
+    ProcessStopStatus, ProgramName, static_command_arg,
 };
 use symbiote_runtime::{ClockPort, MonotonicInstant};
 #[cfg(verus_keep_ghost)]
@@ -49,30 +49,38 @@ pub(super) fn encode_curl_stdin_with_limit(
         .map_err(|_| TransportError::RequestBodyTooLarge { actual, max: MAX_COMMAND_STDIN_BYTES })
 }
 
-pub(super) fn format_curl_max_time(remaining_request_ms: u64) -> String {
+pub(super) fn format_curl_max_time(remaining_request_ms: u64) -> CommandArg {
     if remaining_request_ms.is_multiple_of(1_000) {
-        (remaining_request_ms / 1_000).to_string()
+        CommandArg::from(remaining_request_ms / 1_000)
     } else {
-        format!("{}.{:03}", remaining_request_ms / 1_000, remaining_request_ms % 1_000)
+        let secs = remaining_request_ms / 1_000;
+        let millis = remaining_request_ms % 1_000;
+        CommandArg::concat([
+            CommandArg::from(secs),
+            static_command_arg!("."),
+            CommandArg::from(millis / 100),
+            CommandArg::from((millis / 10) % 10),
+            CommandArg::from(millis % 10),
+        ])
     }
 }
 
 pub(super) fn build_curl_command_spec_with_max_time(
     program: &ProgramName,
     stdin: CommandStdin,
-    max_time_arg: String,
+    max_time_arg: CommandArg,
 ) -> CommandSpec {
-    let args = CommandArgs::from_array([
-        "-q".to_owned(),
-        "-sS".to_owned(),
-        "-X".to_owned(),
-        "POST".to_owned(),
-        "--max-time".to_owned(),
+    let args = CommandArgs::from_validated_array([
+        static_command_arg!("-q"),
+        static_command_arg!("-sS"),
+        static_command_arg!("-X"),
+        static_command_arg!("POST"),
+        static_command_arg!("--max-time"),
         max_time_arg,
-        "--write-out".to_owned(),
-        "\n%{http_code}".to_owned(),
-        "-K".to_owned(),
-        "-".to_owned(),
+        static_command_arg!("--write-out"),
+        static_command_arg!("\n%{http_code}"),
+        static_command_arg!("-K"),
+        static_command_arg!("-"),
     ]);
     CommandSpec { program: program.clone(), args, stdin, working_dir: None }
 }
@@ -88,7 +96,7 @@ pub(super) fn build_curl_command_spec_with_limit(
     Ok(build_curl_command_spec_with_max_time(
         program,
         stdin,
-        request.timeout_secs.into_inner().to_string(),
+        CommandArg::from(u64::from(request.timeout_secs.into_inner().get())),
     ))
 }
 

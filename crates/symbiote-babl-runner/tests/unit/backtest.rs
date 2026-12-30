@@ -2995,6 +2995,20 @@ mod derive_burndown_task_id {
         assert!(
             ta.starts_with(&format!("T-BURNDOWN-{}-", "A".repeat(BURNDOWN_TASK_ID_SLUG_MAX_LEN)))
         );
+
+        let r_punct_edges =
+            RuleId::try_new("rule::unwrap:".to_owned()).map_err(|e| e.to_string())?;
+        let t_edges = derive_burndown_task_id(&r_punct_edges);
+        let mut edges_preimage = Vec::new();
+        edges_preimage.extend_from_slice(b"symbiote-burndown-task-v1\0");
+        edges_preimage.extend_from_slice(r_punct_edges.as_str().as_bytes());
+        let edges_hex = symbiote_kernel::sha256_hex(&edges_preimage)[..16].to_ascii_uppercase();
+        assert_eq!(t_edges, format!("T-BURNDOWN-RULE-UNWRAP-{edges_hex}"));
+        assert!(!t_edges.contains("--"), "{t_edges}");
+        let r_only_punct = RuleId::try_new("---".to_owned()).map_err(|e| e.to_string())?;
+        let t_only_punct = derive_burndown_task_id(&r_only_punct);
+        assert!(t_only_punct.starts_with("T-BURNDOWN-CANDIDATE-"));
+        assert!(!t_only_punct.contains("--"), "{t_only_punct}");
         Ok(())
     }
 }
@@ -4743,12 +4757,19 @@ mod format_burndown_task_description {
         let candidate =
             CandidateSpec::try_new("clippy::unwrap_used".to_owned()).map_err(|e| e.to_string())?;
         let fix = GitOid::try_new(FIX_OID).map_err(|e| e.to_string())?;
-        assert_eq!(
-            format_burndown_task_description(CandidateDetectorKind::ClippyConfig, &candidate, &fix),
-            format!(
-                "Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit {FIX_OID}"
-            )
-        );
+        for (kind, label) in [
+            (CandidateDetectorKind::ClippyConfig, "clippy_config"),
+            (CandidateDetectorKind::AstGrepRule, "ast_grep_rule"),
+            (CandidateDetectorKind::XtaskVerifyCheck, "xtask_verify_check"),
+            (CandidateDetectorKind::GeneratorImprovement, "generator_improvement"),
+        ] {
+            assert_eq!(
+                format_burndown_task_description(kind, &candidate, &fix),
+                format!(
+                    "Apply ratified {label} candidate `clippy::unwrap_used` from fix commit {FIX_OID}"
+                )
+            );
+        }
         Ok(())
     }
 }
@@ -4767,7 +4788,8 @@ mod dag_chart_add_command_spec {
             "T-BURNDOWN-RULE-UNWRAP",
             "Burn down ratified rule rule:unwrap",
             "Apply ratified clippy_config candidate `clippy::unwrap_used` from fix commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        );
+        )
+        .map_err(|e| e.to_string())?;
         assert_eq!(spec.program.as_str(), "dag-chart");
         assert!(spec.working_dir.is_none());
         assert_eq!(
@@ -4783,6 +4805,9 @@ mod dag_chart_add_command_spec {
                 "T-BURNDOWN-RULE-UNWRAP".to_owned(),
             ]
         );
+        let nul_err =
+            dag_chart_add_command_spec(&programs, &plan, "T-BAD", "Title", "secret\0description");
+        assert!(nul_err.as_ref().is_err_and(|err| !err.to_string().contains("secret")));
         Ok(())
     }
 }
@@ -4795,7 +4820,8 @@ mod dag_chart_show_command_spec {
         let programs =
             BacktestPrograms::try_new(BacktestRuntimeBins::DEFAULT).map_err(|e| e.to_string())?;
         let plan = PlanPath::try_new("/repo/plan.yaml".to_owned()).map_err(|e| e.to_string())?;
-        let spec = dag_chart_show_command_spec(&programs, &plan, "T-BURNDOWN-RULE-UNWRAP");
+        let spec = dag_chart_show_command_spec(&programs, &plan, "T-BURNDOWN-RULE-UNWRAP")
+            .map_err(|e| e.to_string())?;
         assert_eq!(spec.program.as_str(), "dag-chart");
         assert!(spec.working_dir.is_none());
         assert_eq!(
@@ -4807,6 +4833,8 @@ mod dag_chart_show_command_spec {
                 "T-BURNDOWN-RULE-UNWRAP".to_owned(),
             ]
         );
+        let nul_err = dag_chart_show_command_spec(&programs, &plan, "secret\0id");
+        assert!(nul_err.as_ref().is_err_and(|err| !err.to_string().contains("secret")));
         Ok(())
     }
 }

@@ -37,12 +37,16 @@ proptest! {
         {
             prop_assert_eq!(p.as_u16(), poll_raw);
             prop_assert_eq!(p.as_u64(), u64::from(poll_raw));
+            prop_assert_eq!(PollIntervalMs::from_str(&poll_raw.to_string()).ok(), Some(p));
+            prop_assert!(PollIntervalMs::from_str("0").is_err());
         }
         if let Some(nz) = NonZeroU32::new(seed_raw)
             && let Ok(s) = SeedCount::try_new(nz)
         {
             prop_assert_eq!(s.as_u32(), seed_raw);
             prop_assert_eq!(s.as_u64(), u64::from(seed_raw));
+            prop_assert_eq!(SeedCount::from_str(&seed_raw.to_string()).ok(), Some(s));
+            prop_assert!(SeedCount::from_str("0").is_err());
         }
 
         let n = TYPES_PROP_TMP.fetch_add(1, Ordering::Relaxed);
