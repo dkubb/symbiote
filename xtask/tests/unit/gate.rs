@@ -266,6 +266,30 @@ fn prefers_the_worktree_verus_but_finds_the_main_checkout_and_removes_the_caller
     Ok(())
 }
 
+/// Git walks commits by date, so older dates on newer commits can mislead it.
+#[test]
+fn accepts_an_ancestor_with_a_later_date_than_its_descendants() -> Result<(), String> {
+    let dir = repository()?;
+    let git = |args: &[&str]| diff::git(&dir.path, args).map(|out| out.trim().to_owned());
+    let (tree, base) = (git(&["rev-parse", "HEAD^{tree}"])?, git(&["rev-parse", "HEAD"])?);
+    let mut head = base.clone();
+    for day in 1..=8 {
+        let who = format!("Gate fixture <fixture@example.org> {day}00000 +0000");
+        let text = format!("tree {tree}\nparent {head}\nauthor {who}\ncommitter {who}\n\nNext\n");
+        dir.write("commit", &text)?;
+        head = git(&["hash-object", "-t", "commit", "-w", "commit"])?;
+    }
+    git(&["reset", "-q", "--soft", &head])?;
+    let options = parse(&[format!("--base={base}")])?;
+    assert_eq!(diff::inspect(&dir.path, &options)?.base.as_str(), base);
+    Ok(())
+}
+
+#[test]
+fn rejects_a_divergent_base_at_every_level() -> Result<(), String> {
+    super::test_support::check_non_ancestor("other")
+}
+
 #[test]
 fn reports_invalid_inputs_without_claiming_a_pass() -> Result<(), String> {
     super::test_support::check_inputs("sample")

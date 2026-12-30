@@ -53,6 +53,15 @@ pub(super) fn inspect_with(
         git(root, &["merge-base", "HEAD", "origin/main"])?
     };
     let base = crate::merge_pr::parse_fetched_sha(&revision, "gate base")?;
+    if options.base.is_some() {
+        // `rev-list` can miscount when commits carry wrong dates.
+        if git(root, &["merge-base", "HEAD", base.as_str()])?.trim_end() != base.as_str() {
+            return Err(format!(
+                "base `{}` is not an ancestor of `HEAD` in the local history",
+                base.as_str()
+            ));
+        }
+    }
     let tracked = git(root, &["diff", "--no-renames", "--name-only", "-z", base.as_str(), "--"])?;
     let new = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let new: BTreeSet<_> = new.split_terminator('\0').collect();

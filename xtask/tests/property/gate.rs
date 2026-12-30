@@ -224,6 +224,11 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(3))]
 
     #[test]
+    fn rejects_divergent_bases_before_any_checks(branch in "other_[a-z]{1,12}") {
+        super::test_support::check_non_ancestor(&branch).map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
     fn keeps_invalid_inputs_separate_from_test_failures(name in "case_[a-z0-9]{1,12}") {
         super::test_support::check_inputs(&name).map_err(TestCaseError::fail)?;
         super::test_support::check_discovery_failures(&name).map_err(TestCaseError::fail)?;
