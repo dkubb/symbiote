@@ -387,7 +387,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       When AdmissionsResumed is persisted and the operator invokes run-plan with --resume again
       Then the second Task executes with the queued SteeringGuidance delivered into its outbound worker Context, clears PendingSteeringGuidance, and finishes with exit code 0
 
-  Rule: A compiled PlanTask counts as done only when its provider answers outcome 1
+  Rule: Of the provider's answers for a compiled PlanTask, only outcome 1 means done
 
     @APP-40
     Scenario: run-plan asks once more after an outcome that is neither done nor not done, never starts a dependent PlanTask without outcome 1, and preserves multi-outcome expansion Transitions
@@ -423,6 +423,18 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then reconciliation resolves only the second Session's InDoubt Job with zero remaining InDoubt Jobs while preserving the completed first Session intact
 
   Rule: run-plan executes configured immutable external verification gates in a bounded work-gates-feedback loop
+
+    @APP-52
+    Scenario: Verify the work left when a worker reaches its task time limit
+      Given a PlanTask with external gates and a bounded number of tries
+      When the worker reaches --task-timeout
+      Then run-plan waits for confirmation that the worker stopped before it runs the gates
+      And progress and the Context of the work event say that the worker timed out without reporting done
+      And a pass completes the task
+      But a refusal gives the next worker the gate output and instructions to continue the work
+      And a refusal on the last try reports both the timeout and the refusal without another try
+      And other worker failures and inactivity timeouts do not start gates
+      And without a gate the timeout fails the task and a resume can retry it
 
     @APP-49
     Scenario: A gate for a fix must fail before work starts

@@ -3,14 +3,162 @@
 use std::fs;
 use std::sync::Arc;
 
-use serde_json::json;
-use symbiote::execute_plan_with_ports;
+use serde_json::{Value, json};
+use symbiote::{AppError, PlanExecutionOutput, execute_plan_with_ports};
 use symbiote_adapter_cli::{
-    CommandSpec, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner, SpawnedProcess,
+    CommandSpec, ExitCode, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner, SpawnedProcess,
 };
 use symbiote_runtime::{ClockPort as _, ManualClock};
 
 use super::{AppDstPorts, ScratchDir, parse_run_plan_opts};
+
+/// Each worker leaves a change but hangs. The first stop request is inconclusive.
+struct HangingWorkers<'a> {
+    prompts: &'a mut Vec<String>,
+    confirmed: Arc<std::sync::atomic::AtomicUsize>,
+    pass_on: usize,
+}
+
+struct DelayedStop {
+    gate: Option<ProcessOutput>,
+    confirmed: Arc<std::sync::atomic::AtomicUsize>,
+    stopping: bool,
+}
+
+impl SpawnedProcess for DelayedStop {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        Ok(self.gate.take())
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        if !self.stopping {
+            self.stopping = true;
+            return Err(ProcessError::UnconfirmedTermination("still writing".to_owned()));
+        }
+        self.confirmed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl ProcessSpawner for HangingWorkers<'_> {
+    type Handle = DelayedStop;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<DelayedStop, ProcessError> {
+        let stopped = self.confirmed.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(stopped, self.prompts.len(), "the previous worker still owns the directory");
+        let gate = match spec.program.as_str() {
+            "agy" => {
+                self.prompts.push(format!(
+                    "{}\n{}",
+                    spec.args.as_slice().join(" "),
+                    spec.stdin.as_str()
+                ));
+                None
+            }
+            "check" if stopped == self.pass_on => {
+                Some(ProcessOutput::new(ProcessExit::SUCCESS, "", ""))
+            }
+            "check" => Some(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::new(1)),
+                "incomplete",
+                "missing test",
+            )),
+            _ => return Err(ProcessError::NoScriptedResponse),
+        };
+        Ok(DelayedStop { gate, confirmed: Arc::clone(&self.confirmed), stopping: false })
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-52`).
+#[test]
+fn the_gate_waits_for_the_worker_and_spends_only_the_configured_tries() -> Result<(), String> {
+    for pass_on in 1..=3 {
+        let scratch = ScratchDir::new("timeout-gate")?;
+        let plan = scratch.path().join("plan.yaml");
+        let state = scratch.path().join("state");
+        fs::write(&plan, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")
+            .map_err(|e| e.to_string())?;
+        let opts = parse_run_plan_opts(&[
+            "run-plan",
+            plan.to_str().ok_or("plan")?,
+            "--state-dir",
+            state.to_str().ok_or("state")?,
+            "--poll-ms",
+            "5000",
+            "--task-timeout",
+            "PT4S",
+            "--gate-cmd",
+            "check",
+            "--max-task-tries",
+            "2",
+        ])?;
+        let ports = AppDstPorts::new(scratch.path(), 1_700_000_000_000);
+        let mut prompts = Vec::new();
+        let mut notices = Vec::new();
+        let result = execute_plan_with_ports(
+            &opts,
+            HangingWorkers { prompts: &mut prompts, confirmed: Arc::default(), pass_on },
+            ports.clock.as_ref(),
+            &ports.temp_id,
+            &ports.drain_wait,
+            &ports.interrupt,
+            |line| {
+                let event: Value = serde_json::from_str(line).expect("progress JSON");
+                if event["failure_class"] == "timed_out" {
+                    notices.push(event);
+                }
+            },
+        );
+
+        let tries = pass_on.min(2);
+        assert_eq!(prompts.len(), tries);
+        assert_eq!(notices.len(), tries);
+        assert_eq!(ports.clock.now().as_millis(), 4050 * u64::try_from(tries).expect("tries"));
+        if let Some(second) = prompts.get(1) {
+            assert!(second.contains("continue from where the previous worker stopped"));
+            assert!(second.contains("missing test"));
+            assert!(second.contains("incomplete"));
+        }
+        let notice = "Worker 1 timed out at the hard limit (--task-timeout PT4S) without reporting done. Work may be unfinished.";
+        let expected: Value =
+            serde_json::from_str(include_str!("../../fixtures/gated_timeout_v1.json"))
+                .map_err(|e| e.to_string())?;
+        assert_eq!(notices[0], expected);
+        let records = |name: &str| -> Result<Vec<Value>, String> {
+            fs::read_to_string(state.join(name))
+                .map_err(|e| e.to_string())?
+                .lines()
+                .map(|line| serde_json::from_str(line).map_err(|e| e.to_string()))
+                .collect()
+        };
+        let events = records("event_log.jsonl")?;
+        let work = &events[4]["event"]["payload"]["JobSucceeded"];
+        assert_eq!(work["job"], 1);
+        assert_eq!(work["output_context_id"], notices[0]["output_context_id"]);
+        let contexts = records("contexts.jsonl")?;
+        let context = contexts
+            .iter()
+            .find(|row| row["id"] == work["output_context_id"])
+            .ok_or("missing work context")?;
+        assert_eq!(context["context"][1], notice);
+        if pass_on <= 2 {
+            let Ok(PlanExecutionOutput::Executed(summary)) = result else {
+                return Err(format!("did not complete: {result:?}"));
+            };
+            assert_eq!(summary.final_context.items()[1], notice);
+            assert_eq!(
+                summary.final_context.items().last().expect("gate"),
+                &format!("gate_passed task=T-A try={tries}/2 commands=1")
+            );
+        } else {
+            assert!(
+                matches!(result, Err(AppError::InvalidConfig { field: "max_task_tries", detail })
+                if detail.contains("timed out") && detail.contains("gate rejected"))
+            );
+        }
+    }
+    Ok(())
+}
 
 /// A provider that answers after `minutes`.
 struct Slow {

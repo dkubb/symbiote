@@ -10778,7 +10778,7 @@ pub(super) mod execute_plan_with_ports {
     #[cfg(feature = "sim")]
     pub(crate) fn check_runner_limits(dir: &Path, seconds: u16, late_poll: bool) -> io::Result<()> {
         use std::sync::Arc;
-        use symbiote::{HaltKind, execute_plan_with_spawner_and_clock, plan_process_runner};
+        use symbiote::{execute_plan_with_spawner_and_clock, plan_process_runner};
         use symbiote_adapter_cli::StdProcessRunner;
         use symbiote_runtime::{ClockPort as _, SystemClock};
         use symbiote_sim::{SimChildScript, SimProcessControlPort};
@@ -10796,6 +10796,7 @@ pub(super) mod execute_plan_with_ports {
             worker.finalize_outcomes.push_back(Err("stop confirmation pending".to_owned()));
         }
         children.push_child(worker);
+        children.push_child(SimChildScript::completed(ProcessExit::SUCCESS, "", ""));
         let ceiling = plan_process_runner(opts.execution_mode, SystemClock::new()).timeout();
         assert_eq!(ceiling.as_u16(), 3_600);
         let runner = StdProcessRunner::with_clock_control_and_timeout(
@@ -10819,18 +10820,22 @@ pub(super) mod execute_plan_with_ports {
             },
             |line| {
                 let event: serde_json::Value = serde_json::from_str(line).expect("progress");
-                if matches!(event["event"].as_str(), Some("task_soft_limit" | "job_failed")) {
+                if event["event"] == "task_soft_limit" || event["failure_class"] == "timed_out" {
                     events.push((clock.now().as_millis(), event));
                 }
             },
         );
 
-        assert_eq!(result, Err(AppError::SessionHalted(HaltKind::Idle)));
+        let PlanExecutionOutput::Executed(summary) = result.map_err(io::Error::other)? else {
+            return Err(io::Error::other("expected a run"));
+        };
         let confirmed_at = 2 * hard_ms + if late_poll { 0 } else { 50 };
         assert_eq!(clock.now().as_millis(), confirmed_at);
         let specs = children.recorded_specs();
-        assert_eq!(specs.len(), 3);
-        assert_eq!(specs[1].program.as_str(), "true");
+        assert_eq!(
+            specs.iter().map(|s| s.program.as_str()).collect::<Vec<_>>(),
+            ["agy", "true", "agy", "true"]
+        );
         let prompt = format!("{}\n{}", specs[2].args.as_slice().join(" "), specs[2].stdin.as_str());
         assert!(
             prompt
@@ -10842,10 +10847,15 @@ pub(super) mod execute_plan_with_ports {
         assert_eq!(events[0].1["try_number"], 2);
         assert_eq!(events[0].1["hard_limit"], limit.to_string());
         assert_eq!(events[1].0, confirmed_at);
+        assert_eq!(events[1].1["event"], "job_succeeded");
         assert_eq!(events[1].1["failure_class"], "timed_out");
+        let notice = format!(
+            "Worker 3 timed out at the hard limit (--task-timeout {limit}) without reporting done. Work may be unfinished."
+        );
+        assert_eq!(events[1].1["diagnostic"], notice);
         assert_eq!(
-            events[1].1["diagnostic"],
-            format!("worker stopped at the hard limit (--task-timeout {limit})")
+            summary.final_context.items()[3..],
+            [notice, "gate_passed task=T-A try=2/2 commands=1".to_owned()]
         );
         Ok(())
     }
@@ -10862,6 +10872,115 @@ pub(super) mod execute_plan_with_ports {
     fn warns_before_the_result_when_one_poll_crosses_both_limits() -> io::Result<()> {
         let dir = TempPlanDir::new("late-poll")?;
         check_runner_limits(&dir.path, 600, true)
+    }
+
+    #[cfg(feature = "sim")]
+    pub(crate) fn check_timeout_feedback(
+        dir: &Path,
+        seconds: u16,
+        finishes: bool,
+        passes: bool,
+    ) -> io::Result<()> {
+        use std::sync::Arc;
+        use symbiote::HaltKind;
+        use symbiote_adapter_cli::{ExitCode, StdProcessRunner};
+        use symbiote_sim::{SimChildScript, SimProcessControlPort};
+
+        let mut opts = gated_task(dir, 2)?;
+        let limit = format!("PT{seconds}S").parse::<symbiote::TaskTimeout>().expect("limit");
+        opts.task_timeout = Some(limit);
+        opts.poll_ms = symbiote::PollIntervalMs::const_new::<60_000>();
+        let clock = Arc::new(ManualClock::new());
+        let mut children = SimProcessControlPort::new();
+        let refusal = SimChildScript::completed(
+            ProcessExit::Exited(ExitCode::new(1)),
+            "missing change",
+            "fix foo.rs",
+        );
+        children.push_child(SimChildScript::running());
+        children.push_child(refusal.clone());
+        children.push_child(if finishes {
+            SimChildScript::completed(ProcessExit::SUCCESS, DONE, "")
+        } else {
+            SimChildScript::running()
+        });
+        children.push_child(if passes {
+            SimChildScript::completed(ProcessExit::SUCCESS, "", "")
+        } else {
+            refusal
+        });
+        let run = |opts: &RunPlanOptions| {
+            let runner = StdProcessRunner::with_clock_control_and_timeout(
+                Arc::clone(&clock),
+                children.clone(),
+                CliTimeoutSecs::MAX,
+            );
+            execute_plan_with_ports(
+                opts,
+                runner,
+                &clock,
+                &OsTempIdPort::new(),
+                &ClockDrainWait::new(&clock),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+        };
+
+        let result = run(&opts);
+
+        let notice = format!(
+            "Worker 1 timed out at the hard limit (--task-timeout {limit}) without reporting done. Work may be unfinished."
+        );
+        let feedback = "gate_failed task=T-A try=1/2 cmd=`true` exit=code_1\nstderr:\nfix foo.rs\nstdout:\nmissing change";
+        if passes {
+            let PlanExecutionOutput::Executed(summary) = result.map_err(io::Error::other)? else {
+                return Err(io::Error::other("expected a run"));
+            };
+            assert_eq!(summary.final_context.items()[1..3], [notice.clone(), feedback.to_owned()]);
+            assert_eq!(summary.final_context.items()[4], "gate_passed task=T-A try=2/2 commands=1");
+        } else {
+            let error = if finishes {
+                AppError::SessionHalted(HaltKind::Stuck)
+            } else {
+                AppError::InvalidConfig {
+                    field: "max_task_tries",
+                    detail: format!(
+                        "Task `T-A` reached its last try (2). The worker timed out (--task-timeout {limit}) and the gate rejected the work."
+                    ),
+                }
+            };
+            assert_eq!(result, Err(error.clone()));
+            opts.resume = ResumeMode::Resume;
+            opts.task_timeout = None;
+            assert_eq!(run(&opts), Err(error));
+        }
+        let specs = children.recorded_specs();
+        assert_eq!(
+            specs.iter().map(|s| s.program.as_str()).collect::<Vec<_>>(),
+            ["agy", "true", "agy", "true"]
+        );
+        let prompt = format!("{}\n{}", specs[2].args.as_slice().join(" "), specs[2].stdin.as_str());
+        assert!(prompt.contains("Attempt: 2 of 2."));
+        assert!(prompt.contains("continue from where the previous worker stopped"));
+        assert!(prompt.contains(&notice));
+        assert!(prompt.contains(&feedback.replace('\n', "\\n")));
+        Ok(())
+    }
+
+    /// Bound to `spec/features/app.feature` (`@APP-52`).
+    #[cfg(feature = "sim")]
+    #[test]
+    fn continues_the_work_with_gate_feedback_after_a_timeout() -> io::Result<()> {
+        check_timeout_feedback(&TempPlanDir::new("feedback")?.path, 4, true, true)
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn reports_only_the_final_attempts_timeout_on_exhaustion_and_resume() -> io::Result<()> {
+        for finishes in [true, false] {
+            check_timeout_feedback(&TempPlanDir::new("exhausted")?.path, 4, finishes, false)?;
+        }
+        Ok(())
     }
 
     #[cfg(feature = "sim")]

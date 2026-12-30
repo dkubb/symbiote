@@ -125,6 +125,17 @@ mod execute_plan_with_ports {
             }
         }
 
+        #[cfg(feature = "sim")]
+        #[test]
+        fn timed_out_work_uses_the_remaining_gate_attempts(seconds in 1u16..=3_600) {
+            for (finishes, passes) in [(true, true), (true, false), (false, false)] {
+                let dir = PropPlanDir::new()?;
+                super::super::tests::execute_plan_with_ports::check_timeout_feedback(
+                    &dir.0, seconds, finishes, passes,
+                )?;
+            }
+        }
+
         #[test]
         fn liveness_does_not_shorten_the_wall_clock_budget(seconds in 1u16..=3600) {
             let opts = options(&[

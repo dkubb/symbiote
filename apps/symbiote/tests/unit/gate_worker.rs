@@ -176,6 +176,120 @@ fn make_job(job_id: u64, transition: u16, capability: u16) -> DispatchedJob<Stri
     }
 }
 
+pub(super) fn check_work_limits(job_number: u64) {
+    use symbiote_adapter_cli::{CliTaskRoute, LivenessTimeoutSecs};
+    use symbiote_runtime::ManualClock;
+
+    enum Work {
+        Gated,
+        Ungated,
+        Child,
+    }
+    use Work::{Child, Gated, Ungated};
+
+    let job = JobId::try_new(NonZeroU64::new(job_number).expect("nonzero")).expect("job");
+    let limit = CliTimeoutSecs::const_new::<60>();
+    let timeout = ProcessError::TimedOut { timeout: limit };
+    let failed = WorkerReport::Failed { job, reason: FailureKind::TimedOut };
+    let verified = WorkerReport::Succeeded {
+        job,
+        outcome: WORK_DONE_GUARD,
+        context_delta: vec![format!(
+            "Worker {job_number} timed out at the hard limit (--task-timeout PT1M) without reporting done. Work may be unfinished."
+        )],
+        expansion: None,
+    };
+    // The durable deadline can precede the process's monotonic deadline.
+    // Either one can expire while the other clock still has time left.
+    for (kind, spawn, seconds, deadline, elapsed, expected) in [
+        (Gated, SpawnOutcome::Pending, limit, Some(60_001), 60_000, &verified),
+        (Gated, SpawnOutcome::Pending, limit, Some(59_999), 59_999, &verified),
+        (Gated, SpawnOutcome::Pending, limit, Some(60_000), 1_000, &failed),
+        (
+            Gated,
+            SpawnOutcome::Pending,
+            CliTimeoutSecs::const_new::<61>(),
+            Some(60_000),
+            60_000,
+            &failed,
+        ),
+        (Gated, SpawnOutcome::Pending, limit, None, 60_000, &failed),
+        (Gated, SpawnOutcome::SpawnErr(timeout.clone()), limit, Some(60_000), 60_000, &failed),
+        (Gated, SpawnOutcome::Ready(Err(timeout)), limit, Some(60_000), 999, &failed),
+        (Ungated, SpawnOutcome::Pending, limit, Some(60_000), 60_000, &failed),
+        (Child, SpawnOutcome::Pending, limit, Some(60_000), 60_000, &failed),
+    ] {
+        let clock = ManualClock::new();
+        let shared = SharedSpawner::new(MockSpawner::new(vec![spawn]));
+        let config = build_cli_provider_config(
+            CliProviderKind::Agy,
+            None,
+            CliExecutionMode::ReadOnly,
+            &CliEnvPassthrough::default(),
+        )
+        .with_timeout_secs(seconds)
+        .with_liveness_timeout_secs(Some(LivenessTimeoutSecs::const_new::<1>()));
+        let mut work = make_job(job_number, 1, 1001);
+        work.deadline_epoch_ms = deadline.map(EpochMillis::from_millis);
+        let route = gate_route(vec![gate_cmd("check", None)]);
+        let mut router = CapabilityTaskRouter::new();
+        let cli = CliTaskRoute::with_working_dir(route.1.working_dir.clone());
+        assert_eq!(router.insert(TaskRouteKey::for_job(&work), TaskRoute::Cli(cli)), Ok(None));
+        let gates = match kind {
+            Gated => BTreeMap::from([route]),
+            Ungated => BTreeMap::new(),
+            Child => {
+                work.scope = ScopeInstanceId::const_new::<2>();
+                BTreeMap::from([route])
+            }
+        };
+        let worker = ConcurrentCliWorkerPort::with_clock_and_temp_id(
+            config,
+            PinnedWorktreeSpawner::new(shared.clone(), &clock),
+            &clock,
+            OsTempIdPort::new(),
+            Vec::new(),
+        )
+        .with_task_router(router)
+        .into_ordered();
+        let mut port = PlanGateWorkerPort::new(
+            worker,
+            PinnedWorktreeSpawner::new(shared, &clock),
+            &clock,
+            gates,
+        );
+        port.dispatch(work.clone()).expect("work");
+        if port.cli_inner().in_flight_count() == 1 {
+            assert!(matches!(port.dispatch(work), Err(WorkerError::DispatchRejected(_))));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+        }
+        let _ = clock.advance_millis(elapsed);
+
+        let report = port.poll_durable_report();
+
+        assert_eq!(report.as_ref(), Some(expected), "{seconds:?} {deadline:?} {elapsed}");
+        assert_eq!(port.unacknowledged_report(), report);
+        port.acknowledge_report(JobId::const_new::<999>());
+        let _ = clock.advance_millis(60_000);
+        assert_eq!(port.poll_durable_report(), report);
+        assert_eq!(port.poll_sequenced_report().map(|entry| entry.report), report);
+        assert_eq!(port.unacknowledged_report(), None);
+        assert_eq!(port.job_ownership(job), WorkerJobOwnership::Unknown);
+        if expected == &verified {
+            port.dispatch(make_job(999, 2, 2025)).expect("verify work");
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<999>() })
+            );
+        }
+    }
+}
+
+#[test]
+fn only_a_confirmed_task_timeout_routes_to_the_gate_until_acknowledged() {
+    check_work_limits(7);
+}
+
 #[test]
 fn gate_worker_covers_timeout_spawn_error_empty_commands_and_poll_paths() {
     let (key, route_empty) = gate_route(Vec::new());

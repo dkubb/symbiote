@@ -193,6 +193,11 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
     #[test]
+    fn only_a_confirmed_task_timeout_routes_to_the_gate_until_acknowledged(job in 1u64..=998) {
+        super::tests::check_work_limits(job);
+    }
+
+    #[test]
     fn shared_spawner_and_gate_worker_preserve_all_execution_cancel_and_session_contracts(
         fail_code in 1u8..=255u8,
         job_base in 1u64..=100u64,

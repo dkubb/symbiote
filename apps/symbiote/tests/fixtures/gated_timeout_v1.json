@@ -1,0 +1,12 @@
+{
+  "format_version": 1,
+  "event": "job_succeeded",
+  "event_id": "2:2",
+  "depth": 4,
+  "job_id": 1,
+  "outcome": 1,
+  "output_context_id": 2,
+  "has_expansion": false,
+  "failure_class": "timed_out",
+  "diagnostic": "Worker 1 timed out at the hard limit (--task-timeout PT4S) without reporting done. Work may be unfinished."
+}

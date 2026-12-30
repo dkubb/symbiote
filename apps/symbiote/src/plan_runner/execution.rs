@@ -982,6 +982,9 @@ fn emit_progressed_fact_dyn(
                 .is_some_and(|binding| binding.kind() == symbiote_plan::PlanStepKind::GateTrial);
             (coord.failure_diagnostic(*job), (!trial).then_some(coord.task_timeout()))
         }
+        Fact::JobSucceeded { job, .. } => {
+            (coord.failure_diagnostic(*job), Some(coord.task_timeout()))
+        }
         _ => (None, None),
     };
     let completed_telemetry = match accepted.payload() {
@@ -1481,6 +1484,53 @@ fn drive_plan_coordinator_dyn(
     result
 }
 
+fn succeeded(event: &Accepted<Fact>) -> Option<(JobId, GuardTag)> {
+    match event.payload() {
+        Fact::JobSucceeded { job, outcome, .. } => Some((*job, *outcome)),
+        _ => None,
+    }
+}
+
+/// Follow the final gate's input back to this try's work event. Earlier
+/// timeouts can still be in the context, including on a resumed run.
+fn refused_after_timeout(
+    view: ExecutionView<'_>,
+    contexts: &ContextStore<String>,
+    steps: &[CompiledStepSummary],
+    limit: TaskTimeout,
+) -> Option<AppError> {
+    let mut refusals = view
+        .event_log()
+        .accepted()
+        .iter()
+        .filter_map(succeeded)
+        .filter(|(_, outcome)| *outcome == symbiote_plan::GATE_FAIL_GUARD)
+        .filter_map(|(job, _)| view.job(job));
+    refusals.find_map(|record| {
+        let Some(CompiledStepSummary::Gate { gate, .. }) = super::retry::plan_step(record, steps) else {
+            return None;
+        };
+        if !gate.attempt().is_final_try() {
+            return None;
+        }
+        let timed_out = record.input_tokens.first().is_some_and(|(_, input)| {
+            let work = view.event_log().get(*input.origin()).and_then(succeeded);
+            let last = contexts.get(*input.data()).and_then(|context| context.items().last());
+            work.zip(last).is_some_and(|((worker, _), item)| {
+                item == &super::gate_worker::timeout_notice(worker, limit)
+            })
+        });
+        timed_out.then(|| AppError::InvalidConfig {
+            field: "max_task_tries",
+            detail: format!(
+                "Task `{}` reached its last try ({}). The worker timed out (--task-timeout {limit}) and the gate rejected the work.",
+                gate.task_id().as_str(),
+                gate.attempt().try_number().as_u8(),
+            ),
+        })
+    })
+}
+
 /// Recover the same diagnostic on resume, even if the trial finished before the stop.
 fn gate_trial_halt(view: ExecutionView<'_>, steps: &[CompiledStepSummary]) -> Option<AppError> {
     view.event_log().accepted().iter().find_map(|event| {
@@ -1552,6 +1602,14 @@ where
         && let Some(error) =
             super::retry::limit_error(coord.view(), coord.store(), session_id, params.steps)
                 .or_else(|| gate_trial_halt(coord.view(), params.steps))
+                .or_else(|| {
+                    refused_after_timeout(
+                        coord.view(),
+                        coord.contexts(),
+                        params.steps,
+                        coord.task_timeout(),
+                    )
+                })
     {
         return Err(error);
     }

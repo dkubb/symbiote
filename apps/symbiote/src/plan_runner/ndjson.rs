@@ -149,6 +149,12 @@ pub(super) fn format_plan_fact_progress_ndjson(
     stop_unconfirmed_ms: Option<u64>,
 ) -> String {
     let mut payload = plan_fact_progress_json(accepted, compiled, failure_diagnostic, timeout);
+    if let (Fact::JobSucceeded { job, .. }, Some(diagnostic), Some(limit)) =
+        (accepted.payload(), failure_diagnostic, timeout)
+    {
+        payload["failure_class"] = diagnostic.class().as_str().into();
+        payload["diagnostic"] = super::gate_worker::timeout_notice(*job, limit).into();
+    }
     if let Some(ms) = stop_unconfirmed_ms {
         payload["stop_unconfirmed_ms"] = ms.into();
         payload["stop_note"] = format!("Worker stop was unconfirmed for {ms} ms.").into();

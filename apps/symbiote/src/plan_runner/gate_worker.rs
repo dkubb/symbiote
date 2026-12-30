@@ -7,13 +7,13 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, CliTimeoutSecs, CommandSpec, CommandStdin, ConcurrentCliWorkerPort,
-    OrderedConcurrentCliWorkerPort, ProcessError, ProcessFailure, ProcessSpawner, SpawnedProcess,
-    WorkingDir,
+    ChildEnvPolicy, CliFailureClass, CliTimeoutSecs, CommandSpec, CommandStdin,
+    ConcurrentCliWorkerPort, OrderedConcurrentCliWorkerPort, ProcessError, ProcessFailure,
+    ProcessSpawner, SpawnedProcess, TaskRoute, TaskRouteKey, WorkingDir,
 };
 use symbiote_context::Context;
 use symbiote_kernel::{EpochMillis, FailureKind, JobId};
-use symbiote_plan::{GATE_FAIL_GUARD, GATE_PASS_GUARD, TaskAttempt, TaskId};
+use symbiote_plan::{GATE_FAIL_GUARD, GATE_PASS_GUARD, TaskAttempt, TaskId, WORK_DONE_GUARD};
 use symbiote_runtime::{
     CancelSignal, ClockPort, DispatchedJob, JobDeadlineTarget, JobReportCursor, JobReportSeq,
     MonotonicInstant, PerJobReportOrderer, ProducerProvenance, SequencedWorkerReport,
@@ -26,7 +26,13 @@ use super::gates::{
     format_gate_timeout_context, format_gate_trial_context,
 };
 use super::routing::PinnedWorktreeSpawner;
-use symbiote_adapter_cli::TaskRouteKey;
+use crate::cli::TaskTimeout;
+
+pub(super) fn timeout_notice(job: JobId, limit: TaskTimeout) -> String {
+    format!(
+        "Worker {job} timed out at the hard limit (--task-timeout {limit}) without reporting done. Work may be unfinished."
+    )
+}
 
 /// Single-threaded shared [`ProcessSpawner`] adapter allowing CLI providers and
 /// product-executed external gates to share one injected spawner seam.
@@ -121,6 +127,9 @@ pub(crate) struct PlanGateWorkerPort<S: ProcessSpawner, Clk: ClockPort, T: TempI
     gate_spawner: PinnedWorktreeSpawner<SharedSpawner<S>, Clk>,
     clock: Clk,
     gate_routes: GateRouteTable,
+    work_deadlines: BTreeMap<JobId, EpochMillis>,
+    // Keep the translated report stable until the coordinator acknowledges it.
+    timed_out_work: Option<JobId>,
     gate_jobs: BTreeMap<JobId, ActiveGateJob<S::Handle>>,
     gate_orderer: PerJobReportOrderer<String>,
     gate_next_seq: BTreeMap<JobId, JobReportSeq>,
@@ -142,6 +151,8 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
             gate_spawner,
             clock,
             gate_routes,
+            work_deadlines: BTreeMap::new(),
+            timed_out_work: None,
             gate_jobs: BTreeMap::new(),
             gate_orderer: PerJobReportOrderer::new(),
             gate_next_seq: BTreeMap::new(),
@@ -348,19 +359,48 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
     fn has_gate_retained_work(&self) -> bool {
         !self.gate_jobs.is_empty() || self.gate_orderer.has_any_pending()
     }
+
+    // Only the CLI's terminal report confirms a stop. Both inactivity and
+    // wall-clock expiry map to TimedOut in the kernel. A startup failure
+    // has no completed process telemetry.
+    fn observe_cli_report(&mut self, report: &WorkerReport<String>) {
+        if !report.is_terminal() {
+            return;
+        }
+        let job = report.job_id();
+        let Some(deadline) = self.work_deadlines.remove(&job) else { return };
+        let cli = self.cli_inner();
+        if matches!(report, WorkerReport::Failed { reason: FailureKind::TimedOut, .. })
+            && cli.failure_diagnostic(job).is_some_and(|d| d.class() == CliFailureClass::TimedOut)
+            && let Some(run) = cli.completed_job_telemetry(job)
+            && (run.elapsed_ms >= cli.config().timeout_secs.as_millis()
+                || self.clock.now_epoch_millis().has_reached(deadline))
+        {
+            self.timed_out_work = Some(job);
+        }
+    }
+
+    fn work_report(&self, report: WorkerReport<String>) -> WorkerReport<String> {
+        let job = report.job_id();
+        if self.timed_out_work != Some(job) {
+            return report;
+        }
+        // The compiled gate consumes only WORK_DONE_GUARD. This is permission
+        // to verify, not a provider answer. Its event points to this Context.
+        WorkerReport::Succeeded {
+            job,
+            outcome: WORK_DONE_GUARD,
+            context_delta: vec![timeout_notice(job, self.cli_inner().config().timeout_secs.into())],
+            expansion: None,
+        }
+    }
 }
 
 impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> WorkerPort<String>
     for PlanGateWorkerPort<S, Clk, T>
 {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
-        let key = TaskRouteKey::for_job(&job);
-        if let Some(route) = self.gate_routes.get(&key).cloned() {
-            self.start_gate_job(job.job_id, route);
-            Ok(())
-        } else {
-            self.cli_worker.dispatch(job)
-        }
+        self.dispatch_with_guidance(job, &[])
     }
 
     fn dispatch_with_guidance(
@@ -373,7 +413,22 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> WorkerPort<String
             self.start_gate_job(job.job_id, route);
             Ok(())
         } else {
-            self.cli_worker.dispatch_with_guidance(job, guidance)
+            let id = job.job_id;
+            let deadline = job.deadline_epoch_ms;
+            self.cli_worker.dispatch_with_guidance(job, guidance)?;
+            // A validated gate policy covers every compiled task. The exact
+            // CLI route excludes synthetic steps and spliced children.
+            if !self.gate_routes.is_empty()
+                && matches!(self.cli_inner().task_router().get(key), Some(TaskRoute::Cli(_)))
+                && let Some(deadline) = deadline
+                && self
+                    .gate_spawner
+                    .max_timeout()
+                    .is_none_or(|cap| cap >= self.cli_inner().config().timeout_secs)
+            {
+                let _ = self.work_deadlines.insert(id, deadline);
+            }
+            Ok(())
         }
     }
 
@@ -388,38 +443,34 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> WorkerPort<String
                 });
             }
         } else {
+            let _ = self.work_deadlines.remove(&job);
             self.cli_worker.send_cancel(job, signal);
         }
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
-        self.advance_gate_jobs();
-        if let Some(seq_rep) = self.gate_orderer.poll_sequenced() {
-            return Some(seq_rep.report);
-        }
-        self.cli_worker.poll_report()
+        self.poll_sequenced_report().map(|entry| entry.report)
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
-        if self.gate_orderer.unacknowledged_report().is_some() {
-            return self.gate_orderer.poll_durable();
-        }
-        if self.cli_worker.unacknowledged_report().is_some() {
-            return self.cli_worker.poll_durable_report();
+        if let Some(report) = self.unacknowledged_report() {
+            return Some(report);
         }
         self.advance_gate_jobs();
         if let Some(rep) = self.gate_orderer.poll_durable() {
             return Some(rep);
         }
-        self.cli_worker.poll_durable_report()
+        let report = self.cli_worker.poll_durable_report()?;
+        self.observe_cli_report(&report);
+        Some(self.work_report(report))
     }
 
     fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
-        self.advance_gate_jobs();
-        if let Some(rep) = self.gate_orderer.poll_sequenced() {
-            return Some(rep);
-        }
-        self.cli_worker.poll_sequenced_report()
+        let report = self.poll_durable_report()?;
+        self.unacknowledged_report_seq().map(|seq| {
+            self.acknowledge_report(report.job_id());
+            SequencedWorkerReport { seq, report }
+        })
     }
 
     fn acknowledge_report(&mut self, job: JobId) {
@@ -427,13 +478,14 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> WorkerPort<String
             self.gate_orderer.acknowledge(job);
         } else {
             self.cli_worker.acknowledge_report(job);
+            let _ = self.timed_out_work.take_if(|id| *id == job);
         }
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
         self.gate_orderer
             .unacknowledged_report()
-            .or_else(|| self.cli_worker.unacknowledged_report())
+            .or_else(|| self.cli_worker.unacknowledged_report().map(|r| self.work_report(r)))
     }
 
     fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {

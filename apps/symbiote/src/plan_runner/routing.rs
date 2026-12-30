@@ -399,7 +399,7 @@ pub(super) fn render_task_instructions(task: &BoundTask) -> Result<PromptText, A
         } else {
             let _ = writeln!(
                 text,
-                "Attempt: {try_num} of {max_tries}. Previous external verification gates failed; inspect the gate failure feedback in the job context, fix the underlying issue, and report outcome 1 when ready for re-verification or outcome 2 if you cannot complete the task."
+                "Attempt: {try_num} of {max_tries}. Previous external verification gates failed. Inspect the working directory and continue from where the previous worker stopped. Use the gate failure feedback in the job context to fix the underlying issue. Report outcome 1 when ready for re-verification or outcome 2 if you cannot complete the task."
             );
         }
     }
