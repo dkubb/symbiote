@@ -188,7 +188,12 @@ fn pc_04_strict_json_and_fence_extraction_enforce_fail_closed_parsing() {
         let json_fenced = format!("Here is the JSON:\n```json\n{valid_json}\n```");
         assert_eq!(parse_provider_response(&json_fenced).ok(), Some(parsed_raw.clone()));
         let bare_fenced = format!("```\n{valid_json}\n```");
-        assert_eq!(parse_provider_response(&bare_fenced).ok(), Some(parsed_raw));
+        assert_eq!(parse_provider_response(&bare_fenced).ok(), Some(parsed_raw.clone()));
+        let crlf_indented =
+            format!("Here is the JSON:\r\n  ```JSON  \r\n  {valid_json}\r\n  ```  \r\n");
+        assert_eq!(parse_provider_response(&crlf_indented).ok(), Some(parsed_raw.clone()));
+        let cr_fenced = format!("```json\r{valid_json}\r```");
+        assert_eq!(parse_provider_response(&cr_fenced).ok(), Some(parsed_raw));
 
         assert_eq!(parse_provider_response("   "), Err(ParseError::EmptyResponse));
         assert_eq!(parse_provider_response("```json\n   \n```"), Err(ParseError::EmptyResponse));
@@ -202,6 +207,42 @@ fn pc_04_strict_json_and_fence_extraction_enforce_fail_closed_parsing() {
         );
         assert_eq!(
             parse_provider_response("```json\n{\"outcome\":1,\"context_delta\":[]}\n```\n```\n"),
+            Err(ParseError::MalformedCodeFence)
+        );
+        assert!(matches!(
+            parse_provider_response("Here is the JSON:\n{\"outcome\":1,\"context_delta\":[]}"),
+            Err(ParseError::InvalidJson(_))
+        ));
+        assert_eq!(
+            parse_provider_response(
+                "Here is the JSON: ```json\n{\"outcome\":1,\"context_delta\":[]}\n```"
+            ),
+            Err(ParseError::MalformedCodeFence)
+        );
+        assert_eq!(
+            parse_provider_response(
+                "Here is the JSON: ```\n{\"outcome\":1,\"context_delta\":[]}\n```"
+            ),
+            Err(ParseError::MalformedCodeFence)
+        );
+        assert!(matches!(
+            parse_provider_response(
+                "Here is the JSON: ```json {\"outcome\":1,\"context_delta\":[]} ```"
+            ),
+            Err(ParseError::InvalidJson(_))
+        ));
+        assert_eq!(
+            parse_provider_response("```json\n{\"outcome\":1,\"context_delta\":[]}\n``` trailing"),
+            Err(ParseError::MalformedCodeFence)
+        );
+        assert_eq!(
+            parse_provider_response("```json\n{\"outcome\":1,\"context_delta\":[]}\n```json"),
+            Err(ParseError::MalformedCodeFence)
+        );
+        assert_eq!(
+            parse_provider_response(
+                "```json\n{\"outcome\":1,\"context_delta\":[]}\n```\nextra text"
+            ),
             Err(ParseError::MalformedCodeFence)
         );
 
@@ -359,9 +400,8 @@ fn pc_06_redacted_parse_error_summaries_follow_strict_allowlist_grammar() {
     ));
 }
 
-/// Known flaw: `T-BUG-CODE-IN-FENCED-ANSWER-FAILS-TASK`. Remove `should_panic` with the fix.
+/// Bound to `spec/features/provider-contract.feature` (`@PC-04`).
 #[test]
-#[should_panic(expected = "a single JSON fence must preserve Markdown in the context")]
 fn preserves_markdown_in_a_fenced_answer() {
     let raw = r#"{"outcome":1,"context_delta":["README example:\n```sh\ncargo test\n```"]}"#;
     let expected = parse_provider_response(raw);

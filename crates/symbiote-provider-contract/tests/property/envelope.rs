@@ -386,8 +386,15 @@ mod parse_provider_response {
         #[test]
         fn round_trips_valid_dto_raw_and_fenced(
             raw_outcome in 1u16..=1024,
-            delta in prop::collection::vec("[a-z0-9 _-]{0,16}", 0..=8),
-            use_fence in any::<bool>(),
+            delta in prop::collection::vec(
+                prop_oneof![
+                    "[a-z0-9 _-]{0,16}",
+                    "[a-z0-9 _-]{0,8}\n```[a-z]{0,4}\n[a-z0-9 _-]{0,8}\n```[a-z0-9 _-]{0,6}",
+                    "[a-z0-9]{0,6}```[a-z0-9]{0,6}\r\n```",
+                ],
+                0..=8,
+            ),
+            wrapper_kind in 0u8..5,
             raw_pattern in prop::option::of((
                 valid_pattern_id_strategy(),
                 prop::option::of(1u16..=u16::MAX),
@@ -404,10 +411,17 @@ mod parse_provider_response {
             };
             let json = serde_json::to_string(&dto)
                 .map_err(|err| TestCaseError::fail(format!("dto serialize failed: {err}")))?;
-            let input = if use_fence {
-                format!("```json\n{json}\n```")
-            } else {
-                json
+            let input = match wrapper_kind {
+                0 => json,
+                1 => format!("```json\n{json}\n```"),
+                2 => format!("Result:\r\n  ```JSON  \r\n  {json}\r\n  ```  \r\n"),
+                3 => format!("```json\r{json}\r```"),
+                _ => {
+                    let pretty = serde_json::to_string_pretty(&dto).map_err(|err| {
+                        TestCaseError::fail(format!("dto pretty serialize failed: {err}"))
+                    })?;
+                    format!("Here is the JSON:\n```\n{pretty}\n```")
+                }
             };
             let out = parse_provider_response(&input)
                 .map_err(|err| TestCaseError::fail(format!("parse failed: {err}")))?;
@@ -580,6 +594,56 @@ mod parse_provider_response {
             prop_assert_eq!(
                 parse_provider_response(&multi_fence),
                 Err(ParseError::MalformedCodeFence)
+            );
+            let close_with_json = format!("```json\n{valid_json}\n```json");
+            prop_assert_eq!(
+                parse_provider_response(&close_with_json),
+                Err(ParseError::MalformedCodeFence)
+            );
+            let close_with_trailing = format!("```json\n{valid_json}\n``` {plain_word}");
+            prop_assert_eq!(
+                parse_provider_response(&close_with_trailing),
+                Err(ParseError::MalformedCodeFence)
+            );
+            let trailing_after_close = format!("```json\n{valid_json}\n```\n{plain_word}");
+            prop_assert_eq!(
+                parse_provider_response(&trailing_after_close),
+                Err(ParseError::MalformedCodeFence)
+            );
+            let crlf_fence = format!("Preamble:\r\n  ```json\r\n{valid_json}\r\n  ```\r\n");
+            prop_assert_eq!(
+                parse_provider_response(&crlf_fence),
+                parse_provider_response(&valid_json)
+            );
+            let earlier_prose_fence = format!("{plain_word}:\n```json\n{valid_json}\n```");
+            prop_assert_eq!(
+                parse_provider_response(&earlier_prose_fence),
+                parse_provider_response(&valid_json)
+            );
+            let prose_before_raw_json = format!("{plain_word}:\n{valid_json}");
+            prop_assert!(matches!(
+                parse_provider_response(&prose_before_raw_json),
+                Err(ParseError::InvalidJson(_))
+            ));
+            let same_line_json_open = format!("{plain_word} ```json\n{valid_json}\n```");
+            prop_assert_eq!(
+                parse_provider_response(&same_line_json_open),
+                Err(ParseError::MalformedCodeFence)
+            );
+            let same_line_bare_open = format!("{plain_word} ```\n{valid_json}\n```");
+            prop_assert_eq!(
+                parse_provider_response(&same_line_bare_open),
+                Err(ParseError::MalformedCodeFence)
+            );
+            let same_line_inline_fence = format!("{plain_word} ```json {valid_json} ```");
+            prop_assert!(matches!(
+                parse_provider_response(&same_line_inline_fence),
+                Err(ParseError::InvalidJson(_))
+            ));
+            let cr_fence = format!("```json\r{valid_json}\r```");
+            prop_assert_eq!(
+                parse_provider_response(&cr_fence),
+                parse_provider_response(&valid_json)
             );
             prop_assert!(matches!(
                 parse_provider_response(&plain_word),
