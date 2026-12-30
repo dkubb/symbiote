@@ -94,6 +94,7 @@ launching reviewers:
 
 ```bash
 BASE_REF=$(git merge-base "$TARGET_BASE" HEAD)
+LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
 REVIEWED_HEAD=$(git rev-parse HEAD)
 REVIEWED_TREE=$(git rev-parse "${REVIEWED_HEAD}^{tree}")
 git diff "${BASE_REF}..${REVIEWED_HEAD}" > /path/outside-review/patch.diff
@@ -187,25 +188,72 @@ sym run-plan /path/outside-agy-review/plan.yaml \
 claude -p --model "$CLAUDE_MODEL" --permission-mode plan \
   --no-session-persistence --tools "Read,Grep,Glob" --strict-mcp-config \
   -- "<focused review prompt>"
+
+# Parallel independent coverage check on the exact same REVIEWED_HEAD (run on
+# a clean checkout at HEAD == REVIEWED_HEAD in the warm active worktree while
+# reviewers run; verify reported working_tree == REVIEWED_TREE; hold edits
+# until it exits; initialize LAST_VERIFIED to BASE_REF and advance it only
+# across a contiguous prefix cleared by RTI exit 0 with matching working_tree):
+LAST_VERIFIED="${LAST_VERIFIED:-$BASE_REF}"
+test "$(git rev-parse HEAD)" = "$REVIEWED_HEAD" &&
+  test -z "$(git status --porcelain)" &&
+  PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 \
+  RTI_COVERAGE_TOOLCHAIN="${RTI_COVERAGE_TOOLCHAIN:-nightly-2026-12-09}" \
+  "${RTI_BIN:-rti}" --coverage --jobs 4 --verbose \
+  "${LAST_VERIFIED}..${REVIEWED_HEAD}"
 ```
 
-Require an initial verdict from every selected lens in both non-author families.
-During intermediate `fixup!` rounds (checked with
+Start every applicable independent check (parallel `"$RTI_BIN" --coverage`,
+real-binary E2E cases, DST seed sweeps) as soon as `REVIEWED_HEAD` is pinned
+regardless of local machine load (use a separate checkout for RTI only if you
+explicitly want concurrent edits and accept cold-build cost). Preserve RTI exit
+`1` as a real workspace failure. On RTI exit `2`, inspect the diagnostic:
+invalid invocations and failed instrumented tests (`incomplete` from a test
+failure) are real failures that must be fixed and re-run (never substituted);
+on `superseded`, restore the pin or regenerate review inputs before retrying.
+Use aggregate `cargo xtask coverage --fixed` and
+`cargo xtask coverage --property` (labeled explicitly as aggregate coverage,
+run on the same clean pinned checkout while holding edits, and never advancing
+`LAST_VERIFIED`) only for confirmed evidence gaps such as watcher-registration
+timeouts or skipped standalone `xtask` per [`gates.md`](gates.md) §5.
+
+Require an initial verdict from every selected lens in both non-author
+families. During intermediate `fixup!` rounds (checked with
 `cargo xtask gate --level provisional`, plus `lint`/`verify`/`docs`/`verus`
-when applicable), update `REVIEWED_HEAD` and `REVIEWED_TREE`, **regenerate
-`patch.diff` from `"${BASE_REF}..${REVIEWED_HEAD}"`**, and re-run **every lens
-affected by the fix** (with a fresh pruned YAML, fresh empty `--state-dir`, and
-fresh output paths; reuse clean verdicts only for lenses unaffected by the
-fix):
+when applicable), follow this clean-pin order: **fix review findings first** →
+commit `fixup!` → update `REVIEWED_HEAD` and `REVIEWED_TREE` and **regenerate
+`patch.diff` from `"${BASE_REF}..${REVIEWED_HEAD}"`** → re-run **every lens
+affected by the fix** plus fresh coverage on the new clean commit (with a fresh
+pruned YAML, fresh empty `--state-dir`, and fresh output paths; reuse clean
+verdicts only for lenses unaffected by the fix, and never reuse an old coverage
+result for changed code) → if coverage gaps remain afterward, close them in a
+follow-up `fixup!`, repin, and re-verify:
 
 - **Standard-tier exit to Stage 3**: every selected lens from both non-author
-  families has an initial verdict, all findings are fixed, and every affected
-  lens has returned `<LENS-ID>: VERDICT: CLEAN` on the updated diff.
+  families has an initial verdict, all findings are fixed, every affected lens
+  has returned `<LENS-ID>: VERDICT: CLEAN` on the updated diff, every
+  applicable independent check (E2E/DST) has passed on the final
+  `REVIEWED_HEAD`, **and** Stage 2 coverage has passed on the final clean
+  `REVIEWED_HEAD` / `REVIEWED_TREE` via either **(a)** scoped RTI exit `0`
+  with matching `working_tree` (plus passing aggregate `--fixed` and
+  `--property` for any skipped standalone `xtask` paths) **or (b)** a diagnosed
+  infrastructure-gap fallback where both aggregate `cargo xtask coverage --fixed`
+  and `cargo xtask coverage --property` pass on that pinned checkout (keeping
+  RTI exit `1`, test failures, and invalid invocations strictly blocking).
 - **Frontier-tier exit to Stage 3**: finish Stage 2 with one final
   identical-tree sweep across all lenses (plus fresh empirical Adversary A
-  probe evidence) by both non-author families returning
-  `<LENS-ID>: VERDICT: CLEAN` on the final `REVIEWED_TREE` (subject to the
-  6-round hard pause in [`recursive-ratchet.md`](recursive-ratchet.md) §4).
+  probe evidence, every applicable independent E2E/DST check, **and** completed
+  Stage 2 coverage via path **(a)** or **(b)** above) by both non-author
+  families returning `<LENS-ID>: VERDICT: CLEAN` on the final `REVIEWED_TREE`
+  (subject to the 6-round hard pause in
+  [`recursive-ratchet.md`](recursive-ratchet.md) §4).
+- **Clean-prefix peel-off (`progressive-refinement`)**: if Stage 2 reviewers
+  report findings only in trailing commits and an earlier atomic prefix has
+  zero findings, is independently shippable without the tail, and stays
+  unchanged when split, peel that clean prefix off into its own PR and take it
+  straight to Stages 3–4 **without re-reviewing it** while continuing Stage 2
+  on the smaller remaining tail (re-run affected lenses on the prefix only if
+  splitting required non-trivial edits inside it).
 
 ## 3. Stage 3: `pre-publish-history-check` (Post-Convergence History Lens) `[L1/L4]`
 
@@ -289,8 +337,12 @@ the same rewritten commit range, execute **Stage 4** in this exact order so
 evidence is always executed before being recorded and the final published
 `HEAD` itself is verified:
 
-1. **Gate every rewritten commit and the Stage 3 tip**: on each rewritten
-   commit, run [`gates.md`](gates.md) §1's `publishable` atomic-commit checks
+1. **Gate every unverified PR commit and the Stage 3 tip**: on each commit in
+   the PR range whose exact SHA has not already passed the full
+   [`gates.md`](gates.md) §1 `publishable` atomic-commit row checked out at
+   that SHA (Stage 2 coverage-only, `--fast`, provisional, and range-tip
+   results never qualify; use `HEAD^1..HEAD` on merge commits instead of bare
+   `HEAD`), run [`gates.md`](gates.md) §1's `publishable` atomic-commit checks
    (`fmt-check`, `lint`, `verify`, conditional `docs`/`verus`, plus per-commit
    direct `cargo xtask rti --jobs 4 --verbose HEAD` for RTI-selected functions;
    if `cargo xtask gate --base HEAD^1` falls back on incomplete RTI or skips
@@ -322,9 +374,10 @@ evidence is always executed before being recorded and the final published
   the repaired revision and recreate the reconciliation commit after
   verification.
 - Any Stage 4 edit to **reviewed content** (code, specs, or docs) returns to
-  Stage 2 (regenerate `patch.diff`, re-run affected lenses, and for
-  Frontier-tier PRs run a fresh full identical-tree sweep plus empirical
-  Adversary A probe evidence on the replacement tree), then repeats Stages 3–4.
+  Stage 2 (regenerate `patch.diff`, re-run affected lenses + fresh Stage 2
+  coverage on the replacement commit, and for Frontier-tier PRs run a fresh
+  full identical-tree sweep plus empirical Adversary A probe evidence on the
+  replacement tree), then repeats Stages 3–4.
 - Any **history-only repair** (commit message, trailer, timestamp, or hunk
   re-split leaving `POST_TREE == REVIEWED_TREE` unchanged) returns to Stage 3
   `LENS-HISTORY` (for all required Stage 3 reviewers) and repeats the affected

@@ -10,7 +10,7 @@ description: >-
 compatibility: Unified agent skills CLI
 metadata:
   author: dkubb
-  version: "2026-12-v17"
+  version: "2026-12-v18"
 triggers:
   - "symbiote sdlc"
   - "symbiote sop"
@@ -22,7 +22,7 @@ triggers:
 
 # Symbiote SDLC (`symbiote-sdlc`)
 
-Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v12`) and
+Thin Symbiote-local overlay composing portable `sdlc` (`2026-12-v13`) and
 `daas`. Portable rules live in `sdlc`. This SOP binds only Symbiote's crates,
 `dag-chart` and `plan.yaml` workflow, `verin`/Verus laws, and `cargo xtask`
 gates.
@@ -63,7 +63,7 @@ contradictions to Dan instead of choosing silently):
 
 ## Utilities and Local References
 
-Compose focused skills for their owned methods: `sdlc` (`2026-12-v12`), `daas`,
+Compose focused skills for their owned methods: `sdlc` (`2026-12-v13`), `daas`,
 `dag-chart`, `code-review`, `data-modelling`, `state-space-minimization`,
 `state-space-minimization-formal`, `asd-ste100`
 (<https://github.com/danyuchn/asd-ste100-skill>, Strict for specs, docstrings,
@@ -109,9 +109,13 @@ speculatively, and align new features with Dan's intent), five-rung shift-left
 ladder `Types -> Proofs -> Lints -> Tests -> Prose` per `spec/PREFERENCES.md`
 §1, four-stage convergence (`cargo xtask gate --level provisional` +
 `lint`/`verify`/conditional `docs`/`verus` during Stage 1 → focused
-single-skill review with the other two model families → `atomic-changes` +
-`git-review` → full per-commit `publishable` gates including direct
-`cargo xtask rti --jobs 4 --verbose HEAD` per
+single-skill review with the other two model families **in parallel** with
+coverage-only `"$RTI_BIN" --coverage` across the unverified Stage 2 range in
+the warm active worktree → `atomic-changes` + `git-review` → full per-commit
+`publishable` gates including direct `cargo xtask rti --jobs 4 --verbose HEAD`
+(or `HEAD^1..HEAD` on merges) on every PR commit whose exact SHA has not passed
+the full [`references/gates.md`](references/gates.md) §1 `publishable` row
+(Stage 2 coverage never qualifies) per
 [`references/workflow-nets.md`](references/workflow-nets.md)), sequential
 `rti --mutate` per checkout, never treat `rti` exit `2` as pass,
 pre-finalization two-tier cross-model review per
@@ -220,13 +224,19 @@ Compose `sdlc` (`SKILL.md` §§ 2–4, `references/verification-and-testing.md`
   [`references/workflow-nets.md`](references/workflow-nets.md)): iterate with
   `cargo xtask gate --level provisional` (plus `lint`, `verify`, and
   conditional `docs`/`verus`) during Stage 1, converge code via focused
-  single-skill cross-model review with the other two model families in Stage 2,
-  shape canonical atomic commits (`PRE_TREE == REVIEWED_TREE == POST_TREE`) and
-  pass focused `git-review` + `atomic-changes` in Stage 3, and in Stage 4 run
-  per-commit `publishable` gates (including direct
-  `cargo xtask rti --jobs 4 --verbose HEAD`) plus full Stage 3 tip `HEAD` gates
-  to produce executed evidence, commit reconciled `plan.yaml`, and verify the
-  final `HEAD` before `cargo xtask merge-pr`.
+  single-skill cross-model review with the other two model families in parallel
+  with direct `"$RTI_BIN" --coverage` (plus E2E/DST checks as soon as their
+  input commit exists; fixing review findings before remaining coverage gaps)
+  in Stage 2, shape canonical atomic commits
+  (`PRE_TREE == REVIEWED_TREE == POST_TREE`) and pass focused `git-review` +
+  `atomic-changes` in Stage 3, and in Stage 4 run per-commit `publishable`
+  gates (including direct `cargo xtask rti --jobs 4 --verbose HEAD`, or
+  `HEAD^1..HEAD` on merge commits, on every PR commit whose exact SHA has not
+  already passed the full [`references/gates.md`](references/gates.md) §1
+  `publishable` row checked out at that SHA — Stage 2 coverage never
+  qualifies) plus full Stage 3 tip `HEAD` gates to produce executed evidence,
+  commit reconciled `plan.yaml`, and verify the final `HEAD` before
+  `cargo xtask merge-pr`.
 - Never weaken gates or mix product commits with SDLC/SOP commits.
 
 ### 5. Hand off, integrate, and ratchet `[L4]`

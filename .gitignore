@@ -6,3 +6,5 @@ target/
 **/fuzz/artifacts
 /.tools
 plan.yaml.lock
+.env
+.env.local

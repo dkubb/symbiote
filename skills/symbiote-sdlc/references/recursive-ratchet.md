@@ -1,6 +1,6 @@
 # Recursive SDLC Ratchet and Provenance
 
-Compose portable `sdlc` (`2026-12-v12`, `references/architectures.md` §11 and
+Compose portable `sdlc` (`2026-12-v13`, `references/architectures.md` §11 and
 `references/recursive-improvement.md` §§ 1–8) for polling-first external signal
 plugins, three-tier service tooling, CI staging-artifact telemetry archiving,
 anti-self-grading, parent Q&A fold-back, reasoning provenance, `now`-only docs,
@@ -77,11 +77,15 @@ Symbiote binds the two review tiers around two rules — **Stage 2 always
 reviews with the other two model families** relative to the PR author (Neon
 writes → GPT + Claude; GPT writes → Neon/Carbon + Claude; Claude writes →
 Neon/Carbon + GPT) and prefers **focused single-skill review lenses** executed
-via [`workflow-nets.md`](workflow-nets.md) (parallel Stage 2 lenses for
-code/design, specs/proofs, and scope/preferences; sequential Stage 3
-`git-review` + `atomic-changes` lens — one non-author reviewer on Standard tier
-and both non-author families on Frontier tier — only after code converges,
-immediately before Stage 4 full per-commit RTI):
+via [`workflow-nets.md`](workflow-nets.md) (parallel Stage 2 lenses for code/design,
+specs/proofs, and scope/preferences running alongside parallel Stage 2
+`"$RTI_BIN" --coverage` and other independent checks across the unverified
+range; sequential Stage 3 `git-review` + `atomic-changes` lens — one non-author
+reviewer on Standard tier and both non-author families on Frontier tier — only
+after code converges, immediately before Stage 4 full per-commit `publishable`
+gates on every PR commit whose exact SHA has not passed the full
+[`gates.md`](gates.md) §1 `publishable` row — Stage 2 coverage never
+qualifies):
 
 - **Standard tier (everyday substantive `publishable` PRs — including ordinary
   CLI, formatting, docs/skills, test helpers, and non-parser `xtask`):**
@@ -144,8 +148,12 @@ immediately before Stage 4 full per-commit RTI):
   intended contract rather than an unproposed capability or imperative-harness
   stereotype). File out-of-scope **bugs** in existing features in `plan.yaml`,
   and surface unproposed feature ideas to Dan in `Outputs` §5 instead of filing
-  them as `T-BUG-*`. Fix unshared findings and re-verify with the reporting
-  lens/reviewer before Stage 3–4 publication and `cargo xtask merge-pr`.
+  them as `T-BUG-*`. When findings land only in trailing commits and an earlier
+  atomic prefix has zero findings, is independently shippable, and stays
+  unchanged when split, peel that clean prefix off into its own PR without
+  re-reviewing it ([`workflow-nets.md`](workflow-nets.md) §2). Fix unshared
+  findings and re-verify with the reporting lens/reviewer before Stage 3–4
+  publication and `cargo xtask merge-pr`.
 
 ## 5. Preferences union, lint automation, and `dylint`/`ast-grep` policy `[L4]`
 
