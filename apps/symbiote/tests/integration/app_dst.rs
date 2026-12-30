@@ -1633,7 +1633,10 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
                         return Err(format!("{story}: failed task `{task}` was not retried"));
                     }
                 }
-                if previous.len() == reachable.len()
+                // Each plan task may have ended while a job that one of them started had not.
+                let nothing_left = !can_go_on && !reconciled;
+                if nothing_left
+                    && previous.len() == reachable.len()
                     && !previous.values().any(LoggedEnd::retryable)
                     && went_on
                     && !model.can_complete()
@@ -1670,6 +1673,15 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
 /// [`crash_and_resume_app`] for the seed window. The DST canary plants its defect at this call.
 fn run_app_crash_and_resume_seed(seed: u64) -> Result<(), String> {
     crash_and_resume_app(seed).map(drop)
+}
+
+/// In this seed both plan tasks had ended at the crash, but a job that one of them had started
+/// was still running. A resume has to finish it, although no plan task can go on.
+///
+/// Bound to `spec/features/app.feature` (`@APP-22`).
+#[test]
+fn a_resume_finishes_a_child_job_after_the_plan_tasks_ended() {
+    assert_eq!(crash_and_resume_app(10_041_456).map(drop), Ok(()));
 }
 
 /// The seeds of the crash track crash at different events, in each part of a session.
