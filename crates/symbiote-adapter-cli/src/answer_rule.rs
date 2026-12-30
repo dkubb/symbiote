@@ -57,7 +57,7 @@ verin::verus! {
 
 impl AnswerRule {
     /// Append outcome instructions required by this rule to `prompt`.
-    pub(crate) fn append_to(self, prompt: &mut String) {
+    pub fn append_to(self, prompt: &mut String) {
         match self {
             Self::AnyOutcome => {}
             Self::DoneOrNotDone => prompt.push_str(

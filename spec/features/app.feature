@@ -554,3 +554,14 @@ Feature: Symbiote composition root and CLI/session policy binary
       And reminders come at growing intervals, at most ten notices in an hour
       And the final Job event gives the time spent waiting for confirmation
       But a stop confirmed during the retries gives no warning
+
+  Rule: Rendered plan task prompts quote control characters uniformly across providers before size enforcement
+
+    @APP-53
+    Scenario: Task descriptions with NUL bytes and control characters reach agy and codex identically without changing persisted plan bindings
+      Given a durable run-plan Session whose PlanTask description contains an escaped NUL byte, literal backslash-zero text, or another control character
+      When run-plan renders instructions and executes the plan across agy and codex providers
+      Then both providers receive identical task instructions with control-bearing descriptions marked as quoted and plain descriptions unquoted
+      And raw NUL bytes and literal backslash-zero sequences stay distinct in the rendered prompt while zero NUL bytes reach process arguments
+      And plan_bindings.json keeps the original decoded task description unchanged so an existing Session resumes without plan drift against the same plan
+      And a description whose encoded prompt exceeds the prompt byte limit fails closed before any PlanTask runs

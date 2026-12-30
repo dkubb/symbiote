@@ -19,12 +19,12 @@ pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, CapabilityId, CompositeEntryRejectionReason,
     ConsumedGuidanceCount, CoordinatorSteeringState, DigestAlgorithm, EpochMillis, ExpansionState,
     FailureKind, INITIAL_REVISION_ID, JobId, JobLifecycle, JobPhase, KernelToken,
-    LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_LATE_NOTIFICATIONS_PER_SESSION,
-    MAX_PENDING_STEERING_GUIDANCE, MAX_RETRY_EVIDENCE_PER_JOB, MAX_STEERING_GUIDANCE_BYTES,
-    PendingSteeringGuidance, ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence,
-    RetrySafetyKind, RetryWitnessId, RetryWitnessIdError, RevisionId, ScopeDrainState,
-    ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount, SessionRunSalt,
-    SessionRunSaltError, SessionStatus, SpliceAdmissibility, SpliceRejectionReason,
+    LateNotificationCount, MAX_JOB_ID, MAX_LATE_NOTIFICATIONS_PER_JOB,
+    MAX_LATE_NOTIFICATIONS_PER_SESSION, MAX_PENDING_STEERING_GUIDANCE, MAX_RETRY_EVIDENCE_PER_JOB,
+    MAX_STEERING_GUIDANCE_BYTES, PendingSteeringGuidance, ROOT_SCOPE_ID, RetryEvidenceCount,
+    RetrySafetyEvidence, RetrySafetyKind, RetryWitnessId, RetryWitnessIdError, RevisionId,
+    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount,
+    SessionRunSalt, SessionRunSaltError, SessionStatus, SpliceAdmissibility, SpliceRejectionReason,
     SteeringGuidance, fnv1a_128, fnv1a_128_hex,
 };
 pub use crate::proofs::{

@@ -132,7 +132,7 @@ use self::resume::{
 use self::resume::{started_session_and_workflow, verify_snapshot_contexts_present};
 #[cfg(test)]
 use self::routing::build_plan_router_with_base;
-use self::routing::{PinnedWorktreeSpawner, PlanRouting};
+use self::routing::{PinnedWorktreeSpawner, PlanRouting, PromptPreflight};
 
 fn open_session_persistence_and_anchor_with_dyn<'a>(
     state_dir: &StateDirPath,
@@ -1027,7 +1027,18 @@ fn compile_plan_for_execution(
             policy.trials_for_task(id).count()
         })?;
     }
-    routing.bind(&compiled).map(|(router, gates, steps)| (compiled, routing, router, gates, steps))
+    let catalog_ids = catalog_ids_for_mode(options.catalog);
+    let profile = options.provider.to_cli_provider_kind().schema_profile();
+    initial_plan_context(options).and_then(|initial_context| {
+        let preflight = PromptPreflight {
+            initial_context: &initial_context,
+            catalog_ids: &catalog_ids,
+            profile,
+        };
+        routing
+            .bind(&compiled, &preflight)
+            .map(|(router, gates, steps)| (compiled, routing, router, gates, steps))
+    })
 }
 
 enum PlanExecutionTarget {

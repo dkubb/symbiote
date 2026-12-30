@@ -51,6 +51,9 @@ fn without_a_rule_every_outcome_is_accepted_and_the_prompt_stays() {
     let mut prompt = "work".to_owned();
     AnswerRule::AnyOutcome.append_to(&mut prompt);
     assert_eq!(prompt, "work");
+    AnswerRule::DoneOrNotDone.append_to(&mut prompt);
+    assert!(prompt.starts_with("work\n\n## Outcome\n"));
+    assert!(prompt.contains("No other `outcome` is valid.\n"));
 }
 
 #[test]
