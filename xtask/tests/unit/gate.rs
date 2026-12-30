@@ -318,6 +318,79 @@ fn rejects_moving_an_exemption_to_a_different_test() -> Result<(), String> {
     Ok(())
 }
 
+/// What the gate says about `after` when `before` is the committed text.
+fn scan_change(before: &str, after: &str) -> Result<Option<String>, String> {
+    let dir = repository()?;
+    let path = "crates/a/src/lib.rs";
+    dir.write(path, before)?;
+    diff::git(&dir.path, &["commit", "-qam", "Fixture text"])?;
+    dir.write(path, after)?;
+    Ok(diff::inspect(&dir.path, &parse(&["--base=HEAD".into()])?).err())
+}
+
+/// The next commit holds the staged text, not the text in the working tree.
+#[test]
+#[should_panic(expected = "the staged unsafe function")]
+fn sees_a_staged_change_that_the_working_tree_takes_back() {
+    let dir = repository().unwrap();
+    let path = "crates/a/src/lib.rs";
+    dir.write(path, "unsafe fn new() {}\n").unwrap();
+    diff::git(&dir.path, &["add", path]).unwrap();
+    dir.write(path, "#[ignore]\nfn old() {}\n").unwrap();
+
+    let result = diff::inspect(&dir.path, &parse(&["--base=HEAD".into()]).unwrap());
+
+    assert!(result.is_err(), "the staged unsafe function");
+}
+
+/// `core::cfg_attr` and `cfg_attr` are the same attribute.
+#[test]
+#[should_panic(expected = "an attribute with a path")]
+fn sees_a_forbidden_attribute_behind_a_path() {
+    let result = scan_change("fn f() {}\n", "#[core::cfg_attr(all(), ignore)]\nfn f() {}\n");
+
+    assert_eq!(
+        result,
+        Ok(Some("crates/a/src/lib.rs:1 adds ignore".into())),
+        "an attribute with a path"
+    );
+}
+
+/// The attribute stays on its line, but another function gets it.
+#[test]
+#[should_panic(expected = "the new owner")]
+fn sees_an_exemption_that_moves_to_a_new_function_of_the_crate() {
+    let before = "#[ignore]\npub(crate) fn old() {}\n";
+    let after = "#[ignore]\npub(crate) fn new() {}\npub(crate) fn old() {}\n";
+
+    let result = scan_change(before, after);
+
+    assert_eq!(result, Ok(Some("crates/a/src/lib.rs:1 adds ignore".into())), "the new owner");
+}
+
+/// `stringify!` makes text. It is no use of `unsafe`.
+#[test]
+#[should_panic(expected = "only text")]
+fn accepts_forbidden_words_that_become_text() {
+    let result = scan_change("", "const S: &str = stringify!(unsafe fn f() {});\n");
+
+    assert_eq!(result, Ok(None), "only text");
+}
+
+/// RTI skips the standalone xtask package. The other package does not vouch for it.
+#[test]
+#[should_panic(expected = "xtask was not measured")]
+fn does_not_pass_rust_that_rti_skipped_beside_other_rust() {
+    let mut report: serde_json::Value = serde_json::from_str(COMPLETE).unwrap();
+    report["skipped"] = serde_json::json!([
+        {"path": "xtask/src/main.rs", "reason": "standalone package"}
+    ]);
+
+    let result = rti_fallback(&output(0, &report.to_string()), false);
+
+    assert_ne!(result, Ok(super::RtiVerdict::Passed), "xtask was not measured");
+}
+
 #[test]
 fn rejects_raw_attributes_and_checks_committed_renames_and_large_diffs() -> Result<(), String> {
     let dir = repository()?;

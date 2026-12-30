@@ -315,6 +315,29 @@ pub(in crate::gate) fn check_gaps(line: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// One measured file does not vouch for another changed file.
+#[test]
+#[should_panic(expected = "more.rs was not measured")]
+fn asks_for_coverage_of_each_changed_file() {
+    let dir = repository().unwrap();
+    dir.write(SOURCE, "#[ignore]\nfn old() {}\nfn new() {}\n").unwrap();
+    dir.write("crates/a/src/more.rs", "fn more() {}\n").unwrap();
+    let change = diff::inspect(&dir.path, &parse(&[]).unwrap()).unwrap();
+
+    let error = execute(&dir.path, &change, Level::Publishable, &mut |_, program, args, _| {
+        if program == "rti" {
+            return Ok(output(2, INCOMPLETE));
+        }
+        if args[0] == "mutants" {
+            return Err("coverage passed".into());
+        }
+        Ok(output(0, &report()))
+    })
+    .unwrap_err();
+
+    assert!(error.contains("no llvm-cov data"), "more.rs was not measured: {error}");
+}
+
 pub(in crate::gate) fn check_mutations(line: u64) -> Result<(), String> {
     let dir = repository()?;
     dir.write(SOURCE, "#[ignore]\nfn old() {}\nfn new() {}\n")?;
