@@ -391,3 +391,15 @@ fn reports_the_byte_limit_for_one_oversized_context_item() {
         "the diagnostic must identify the byte limit, got {summary:?}"
     );
 }
+
+/// Bound to `spec/features/provider-contract.feature` (`@PC-07`).
+#[test]
+fn pc_07_control_character_quoting_is_lossless_and_distinguishes_nul_from_literal_escape() {
+    assert_eq!(PromptText::quote_control_text("plain text\nwith\ttabs"), None);
+    assert_eq!(PromptText::quote_control_text(r"Handle a\0b in the input"), None);
+    let quoted_nul = PromptText::quote_control_text("Handle a\0b in the input");
+    assert_eq!(quoted_nul.as_deref(), Some(r#""Handle a\0b in the input""#));
+    let quoted_both = PromptText::quote_control_text("a\0b and \\0 and \x1b and \u{2028}");
+    assert_eq!(quoted_both.as_deref(), Some(r#""a\0b and \\0 and \u{001b} and \u{2028}""#));
+    assert!(quoted_both.as_deref().is_some_and(|s| !s.contains('\0')));
+}

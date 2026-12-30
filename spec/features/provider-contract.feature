@@ -65,3 +65,13 @@ Feature: Shared provider wire contract, strict JSON Schemas, instruction renderi
       Then safe JSON category and line/column summaries and safe structural object-shape errors are preserved verbatim
       And arbitrary untrusted text in JSON or inline workflow errors is stripped to the generic category prefix
       And invalid pattern identifier errors always emit "provider response contains an invalid pattern identifier" without echoing the raw identifier
+
+  Rule: Control character quoting encodes unsafe controls losslessly and leaves plain text unchanged
+
+    @PC-07
+    Scenario: Control character quoting distinguishes NUL bytes from literal escapes losslessly
+      Given plain text, standalone literal backslash-zero text, text with newlines and tabs, and text with control characters or Unicode line separators
+      When control character quoting formats each text value
+      Then plain text, standalone literal backslash-zero text, and text with only ordinary newlines or tabs remain unquoted
+      And text with NUL bytes, other control characters, or Unicode line separators produces a NUL-free double-quoted string
+      And quoted control-bearing text escapes literal backslashes so raw NUL bytes and literal backslash-zero sequences stay distinct and reversible
