@@ -208,6 +208,76 @@ mod task_graph {
                     prop_assert!(is_too_many);
                 }
             }
+
+            #[test]
+            fn cycle_detection_matches_exact_self_reachability_oracle(
+                n in 2usize..=9,
+                threshold in prop_oneof![Just(12u8), Just(20u8), Just(30u8), Just(45u8)],
+                rolls in prop::collection::vec(0u8..100u8, 72),
+            ) {
+                use symbiote_plan::TaskGraphError;
+
+                let mut adj = alloc::vec![alloc::vec![false; n]; n];
+                let mut roll_idx = 0usize;
+                for (task_idx, row) in adj.iter_mut().enumerate() {
+                    for (dep_idx, cell) in row.iter_mut().enumerate() {
+                        if task_idx != dep_idx {
+                            *cell = rolls[roll_idx % rolls.len()] < threshold;
+                            roll_idx += 1;
+                        }
+                    }
+                }
+
+                let mut tasks = Vec::with_capacity(n);
+                let mut ids = Vec::with_capacity(n);
+                for i in 0..n {
+                    let Ok(tid) = TaskId::from_str(&format!("N-{i:02}")) else {
+                        return Err(proptest::test_runner::TestCaseError::fail("valid task id"));
+                    };
+                    ids.push(tid);
+                }
+                for i in 0..n {
+                    let Ok(title) = TaskTitle::from_str(&format!("Node {i}")) else {
+                        return Err(proptest::test_runner::TestCaseError::fail("valid task title"));
+                    };
+                    let deps: Vec<TaskId> =
+                        (0..n).filter(|&dep| adj[i][dep]).map(|dep| ids[dep].clone()).collect();
+                    tasks.push(PlanTask::new(ids[i].clone(), title, TaskStatus::Pending).with_depends_on(deps));
+                }
+
+                // Independent non-circular transitive closure oracle: `reach[u][v]` holds iff
+                // `u` can reach `v` via a non-empty directed path of dependencies.
+                let mut reach = adj;
+                for k in 0..n {
+                    for i in 0..n {
+                        if reach[i][k] {
+                            for j in 0..n {
+                                if reach[k][j] {
+                                    reach[i][j] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut expected_cycle_members: Vec<TaskId> =
+                    (0..n).filter(|&i| reach[i][i]).map(|i| ids[i].clone()).collect();
+                expected_cycle_members.sort();
+
+                let mut reversed_tasks = tasks.clone();
+                reversed_tasks.reverse();
+                let fwd_result = TaskGraph::try_new(tasks);
+                let rev_result = TaskGraph::try_new(reversed_tasks);
+                prop_assert_eq!(&fwd_result, &rev_result);
+
+                if expected_cycle_members.is_empty() {
+                    prop_assert!(fwd_result.is_ok());
+                } else {
+                    prop_assert_eq!(
+                        fwd_result,
+                        Err(TaskGraphError::CycleDetected { cycle_members: expected_cycle_members })
+                    );
+                }
+            }
         }
     }
 

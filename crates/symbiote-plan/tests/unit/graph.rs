@@ -411,6 +411,88 @@ mod task_graph {
             );
             Ok(())
         }
+
+        #[test]
+        fn cycle_detection_excludes_prerequisites_blocked_dependents_and_inter_cycle_chains()
+        -> TestResult {
+            // Upstream prerequisite + 2-node cycle + blocked downstream dependents (with cross-edge).
+            let with_blocked = vec![
+                make_task("T-ROOT", TaskStatus::Completed, &[])?,
+                make_task("T-A", TaskStatus::Pending, &["T-ROOT", "T-B"])?,
+                make_task("T-B", TaskStatus::Pending, &["T-A"])?,
+                make_task("T-WAIT-1", TaskStatus::Pending, &["T-B"])?,
+                make_task("T-WAIT-2", TaskStatus::Pending, &["T-WAIT-1", "T-A"])?,
+            ];
+            let mut with_blocked_rev = with_blocked.clone();
+            with_blocked_rev.reverse();
+            let expected_ab =
+                Err(TaskGraphError::CycleDetected { cycle_members: vec![id("T-A")?, id("T-B")?] });
+            assert_eq!(TaskGraph::try_new(with_blocked), expected_ab);
+            assert_eq!(TaskGraph::try_new(with_blocked_rev), expected_ab);
+
+            // Two cycles connected by a directed chain: C and D belong to neither cycle.
+            let bridged = vec![
+                make_task("T-A", TaskStatus::Pending, &["T-B"])?,
+                make_task("T-B", TaskStatus::Pending, &["T-A"])?,
+                make_task("T-C", TaskStatus::Pending, &["T-B"])?,
+                make_task("T-D", TaskStatus::Pending, &["T-C"])?,
+                make_task("T-E", TaskStatus::Pending, &["T-D", "T-F"])?,
+                make_task("T-F", TaskStatus::Pending, &["T-E"])?,
+            ];
+            let mut bridged_rev = bridged.clone();
+            bridged_rev.reverse();
+            let expected_bridged = Err(TaskGraphError::CycleDetected {
+                cycle_members: vec![id("T-A")?, id("T-B")?, id("T-E")?, id("T-F")?],
+            });
+            assert_eq!(TaskGraph::try_new(bridged), expected_bridged);
+            assert_eq!(TaskGraph::try_new(bridged_rev), expected_bridged);
+
+            // Overlapping figure-8 cycles share a single strongly connected component of size 3.
+            let figure_eight = vec![
+                make_task("T-A", TaskStatus::Pending, &["T-M"])?,
+                make_task("T-B", TaskStatus::Pending, &["T-M"])?,
+                make_task("T-M", TaskStatus::Pending, &["T-A", "T-B"])?,
+                make_task("T-TAIL", TaskStatus::Pending, &["T-B"])?,
+            ];
+            assert_eq!(
+                TaskGraph::try_new(figure_eight),
+                Err(TaskGraphError::CycleDetected {
+                    cycle_members: vec![id("T-A")?, id("T-B")?, id("T-M")?],
+                })
+            );
+
+            // 4-task SCC of overlapping cycles with blocked sink exercises low-link propagation across depth >= 3.
+            let four_task_scc = vec![
+                make_task("T-1", TaskStatus::Pending, &["T-3"])?,
+                make_task("T-2", TaskStatus::Pending, &["T-1"])?,
+                make_task("T-3", TaskStatus::Pending, &["T-2", "T-4"])?,
+                make_task("T-4", TaskStatus::Pending, &["T-2"])?,
+                make_task("T-SINK", TaskStatus::Pending, &["T-3", "T-4"])?,
+            ];
+            assert_eq!(
+                TaskGraph::try_new(four_task_scc),
+                Err(TaskGraphError::CycleDetected {
+                    cycle_members: vec![id("T-1")?, id("T-2")?, id("T-3")?, id("T-4")?],
+                })
+            );
+
+            // 1024-task chain at MAX_PLAN_TASKS depth extending from a 2-task cycle.
+            let mut deep_chain = Vec::with_capacity(MAX_PLAN_TASKS);
+            deep_chain.push(make_task("T-0000", TaskStatus::Pending, &["T-0001"])?);
+            deep_chain.push(make_task("T-0001", TaskStatus::Pending, &["T-0000"])?);
+            for idx in 2..MAX_PLAN_TASKS {
+                let prev = format!("T-{:04}", idx - 1);
+                deep_chain.push(make_task(&format!("T-{idx:04}"), TaskStatus::Pending, &[&prev])?);
+            }
+            let mut deep_chain_rev = deep_chain.clone();
+            deep_chain_rev.reverse();
+            let expected_deep = Err(TaskGraphError::CycleDetected {
+                cycle_members: vec![id("T-0000")?, id("T-0001")?],
+            });
+            assert_eq!(TaskGraph::try_new(deep_chain), expected_deep);
+            assert_eq!(TaskGraph::try_new(deep_chain_rev), expected_deep);
+            Ok(())
+        }
     }
 
     mod compiled_budget {
