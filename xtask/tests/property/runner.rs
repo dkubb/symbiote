@@ -11,14 +11,13 @@ use super::{
     ChildProcess, ISOLATED_LIB_CHECK_FEATURES, NullStdinCommand, UNIFIED_CHECK_FEATURES,
     collect_isolated_manifest_features, collect_manifest_feature_flags,
     discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
-    discover_package_dirs, discover_unified_check_features, drain_optional_pipe, format_timeout,
-    has_library_crates, has_manifest_feature, join_or_empty, parse_manifest_table,
-    parse_package_name, plan_lint_invocations, plan_test_invocations, resolve_rti_mutants_bin,
-    rti_env_vars, rti_env_vars_with, run_check, run_check_with, run_deny, run_deny_with,
-    run_doc_build, run_docs, run_fmt_check, run_fmt_check_with, run_isolated_check,
-    run_isolated_check_with, run_lint, run_lint_with, run_rti, run_rti_with, run_status,
-    run_status_with_timeout, run_test, run_test_with, table_has_verus_verify,
-    wait_child_with_timeout_inner,
+    discover_package_dirs, discover_unified_check_features, format_timeout, has_library_crates,
+    has_manifest_feature, parse_manifest_table, parse_package_name, plan_lint_invocations,
+    plan_test_invocations, resolve_rti_mutants_bin, rti_env_vars, rti_env_vars_with, run_check,
+    run_check_with, run_deny, run_deny_with, run_doc_build, run_docs, run_fmt_check,
+    run_fmt_check_with, run_isolated_check, run_isolated_check_with, run_lint, run_lint_with,
+    run_rti, run_rti_with, run_status, run_status_with_timeout, run_test, run_test_with,
+    table_has_verus_verify, wait_child_with_timeout_inner,
 };
 use crate::coverage::DEFAULT_COVERAGE_TOOLCHAIN;
 use crate::domain::GateKind;
@@ -32,13 +31,24 @@ impl ChildProcess for PropFailingChild {
         Err(io::Error::other("prop try_wait error"))
     }
 
-    fn kill_and_reap(&mut self) {
+    fn kill_and_reap(&mut self) -> Result<(), String> {
         self.killed = true;
+        Err("descendants may still be running".to_owned())
     }
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(6))]
+
+    #[test]
+    fn discovers_descendants_for_varied_root_pids(root in 1u32..100_000) {
+        super::timeout_support::check_process_scans(root);
+    }
+
+    #[test]
+    fn stops_reading_after_capture_is_dropped(byte in any::<u8>()) {
+        super::timeout_support::check_reader_errors(byte);
+    }
 
     #[test]
     fn preserves_explicit_git_repository_locations(git_dir in "[a-zA-Z0-9 _/-]{1,32}") {
@@ -145,22 +155,14 @@ proptest! {
         prop_assert!(run_status(&repo, GateKind::LocalHelper, "/nonexistent/symbiote-missing-bin", &[], &[]).is_err());
         prop_assert_eq!(format_timeout(Duration::from_secs(3)), "3s");
         prop_assert_eq!(format_timeout(Duration::from_millis(25)), "25ms");
-        let empty_pipe = drain_optional_pipe::<io::Empty>(None);
-        prop_assert_eq!(join_or_empty(empty_pipe.join()), Vec::<u8>::new());
-        let some_empty_pipe = drain_optional_pipe(Some(io::empty()));
-        prop_assert_eq!(join_or_empty(some_empty_pipe.join()), Vec::<u8>::new());
-        prop_assert_eq!(join_or_empty(Ok(vec![1u8])), vec![1u8]);
-        prop_assert_eq!(join_or_empty(Err(Box::new("err"))), Vec::<u8>::new());
         let mut failing_child = PropFailingChild { killed: false };
-        prop_assert!(
-            wait_child_with_timeout_inner(
-                &mut failing_child,
-                &pkg_slug,
-                Duration::from_secs(1),
-                Duration::from_millis(5),
-            )
-            .is_err()
+        let wait_error = wait_child_with_timeout_inner(
+            &mut failing_child,
+            &pkg_slug,
+            Duration::from_secs(1),
+            Duration::from_millis(5),
         );
+        prop_assert!(wait_error.is_err_and(|err| err.ends_with("\ndescendants may still be running")));
         prop_assert!(failing_child.killed);
         let null_status = NullStdinCommand::new("true", GateKind::LocalHelper)
             .current_dir(&repo)
@@ -357,4 +359,19 @@ proptest! {
 
         drop(fs::remove_dir_all(&tmp));
     }
+}
+
+#[test]
+fn kills_children_and_grandchildren_on_timeout() -> Result<(), String> {
+    super::timeout_support::check_tree_timeout()
+}
+
+#[test]
+fn caps_output_drain_and_preserves_both_timeout_tails() -> Result<(), String> {
+    super::timeout_support::check_output_limits("property")
+}
+
+#[test]
+fn captures_large_output_from_reopened_pipes() -> Result<(), String> {
+    super::timeout_support::check_large_output()
 }

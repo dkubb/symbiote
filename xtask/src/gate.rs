@@ -489,14 +489,21 @@ fn failure_at(check: &str, full: &str, command: Option<&str>, path: &Path) -> St
         Ok(()) => format!("full output: {}", path.display()),
         Err(err) => format!("cannot save output: {err}"),
     };
-    let reason = full
-        .lines()
-        .find(|line| {
-            let line = line.trim_start();
-            line.starts_with("error")
-                || line.starts_with("FAIL")
-                || line.starts_with("fatal:")
-                || line.starts_with("Diff in ")
+    // Only the runner itself, or an inner xtask, reports a limit. A failed test can print the words.
+    let timeout = full.lines().enumerate().find_map(|(index, line)| {
+        line.find(runner::TIMEOUT_PREFIX)
+            .filter(|&start| (index == 0 && start == 0) || line.starts_with("xtask `"))
+            .map(|start| &line[start..])
+    });
+    let reason = timeout
+        .or_else(|| {
+            full.lines().find(|line| {
+                let line = line.trim_start();
+                line.starts_with("error")
+                    || line.starts_with("FAIL")
+                    || line.starts_with("fatal:")
+                    || line.starts_with("Diff in ")
+            })
         })
         .or_else(|| full.lines().find(|line| line.starts_with("xtask `")))
         .unwrap_or_else(|| full.trim());

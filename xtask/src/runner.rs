@@ -1,11 +1,16 @@
 //! Subprocess runner and workspace Cargo / docs / deny / RTI command drivers.
 
+use std::collections::{BTreeMap, BTreeSet, hash_map::RandomState};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read};
+use std::hash::BuildHasher;
+use std::io::{self, Read, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,23 +19,141 @@ use crate::domain::GateKind;
 
 type StatusRunner<'a> =
     &'a mut dyn FnMut(&Path, GateKind, &str, &[&str], &[(&str, String)]) -> Result<(), String>;
+type ProcessSignal<'a> = &'a mut dyn FnMut(&str, &[u32]) -> Result<(), String>;
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
+const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+const PROCESS_SCAN_LIMIT: usize = 4;
+const OUTPUT_TAIL_BYTES: usize = 65_536;
+pub(crate) const TIMEOUT_PREFIX: &str = "time limit reached: ";
 
 trait ChildProcess {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
-    fn kill_and_reap(&mut self);
+    fn kill_and_reap(&mut self) -> Result<(), String>;
 }
 
-impl ChildProcess for Child {
+#[derive(Clone, Copy)]
+enum Cleanup {
+    Tree,
+    Direct,
+}
+
+struct ManagedChild {
+    child: Child,
+    cleanup: Cleanup,
+}
+
+impl ChildProcess for ManagedChild {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        Self::try_wait(self)
+        self.child.try_wait()
     }
 
-    fn kill_and_reap(&mut self) {
-        drop(self.kill());
-        drop(self.wait());
+    fn kill_and_reap(&mut self) -> Result<(), String> {
+        let scan_result = match self.cleanup {
+            Cleanup::Tree => terminate_descendants(
+                self.child.id(),
+                &mut || run_system_helper("/bin/ps", ["-ax", "-o", "pid=", "-o", "ppid="]),
+                &mut signal_processes,
+            ),
+            Cleanup::Direct => Ok(()),
+        };
+        drop(self.child.kill());
+        let reap_result = confirm_reaped(REAP_TIMEOUT, &mut || self.try_wait());
+        merge_cleanup_results(scan_result, reap_result)
     }
+}
+
+fn signal_processes(signal: &str, pids: &[u32]) -> Result<(), String> {
+    let args = ["-s".to_owned(), signal.to_owned(), "--".to_owned()];
+    run_system_helper("/bin/kill", args.into_iter().chain(pids.iter().map(u32::to_string)))
+        .and_then(|output| check_signals(&output))
+}
+
+fn check_signals(output: &Output) -> Result<(), String> {
+    // A process can exit between the snapshot and the signal.
+    let text = String::from_utf8_lossy(&output.stderr);
+    match text.lines().find(|line| !line.ends_with("No such process")) {
+        None if output.status.success() || (!text.is_empty() && output.status.code().is_some()) => {
+            Ok(())
+        }
+        Some("") => Err("/bin/kill failed: empty stderr line".to_owned()),
+        Some(line) => Err(format!("/bin/kill failed: {line}")),
+        None => Err(format!("/bin/kill failed: {}", output.status)),
+    }
+}
+
+fn run_system_helper(
+    program: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<Output, String> {
+    // A failed helper must never start more helpers during its own cleanup.
+    NullStdinCommand::new(program, GateKind::LocalHelper)
+        .env("LC_ALL", "C")
+        .args(args)
+        .run_captured(program, HELPER_TIMEOUT, Cleanup::Direct)
+}
+
+fn terminate_descendants(
+    root: u32,
+    snapshot: &mut dyn FnMut() -> Result<Output, String>,
+    signal: ProcessSignal<'_>,
+) -> Result<(), String> {
+    let mut tree = vec![root];
+    let mut seen = BTreeSet::from([root]);
+    // Freeze newly found processes so they cannot fork between later scans and KILL.
+    let mut errors: Vec<_> = signal("STOP", &tree).err().into_iter().collect();
+    for scan in 1..=PROCESS_SCAN_LIMIT {
+        let table = match snapshot().and_then(|table| {
+            if table.status.success() {
+                Ok(table)
+            } else {
+                Err(format!("exited with {}", table.status))
+            }
+        }) {
+            Ok(table) => table,
+            Err(err) => {
+                errors.push(format!("/bin/ps failed: {err}"));
+                break;
+            }
+        };
+        let first_new = tree.len();
+        let mut children = BTreeMap::<u32, Vec<u32>>::new();
+        for (pid, parent) in
+            String::from_utf8_lossy(&table.stdout).lines().filter_map(parse_process_row)
+        {
+            children.entry(parent).or_default().push(pid);
+        }
+        let mut index = 0;
+        while let Some(&pid) = tree.get(index) {
+            tree.extend(children.remove(&pid).into_iter().flatten().filter(|id| seen.insert(*id)));
+            index += 1;
+        }
+        let new = &tree[first_new..];
+        if new.is_empty() {
+            break;
+        }
+        errors.extend(signal("STOP", new).err());
+        if scan == PROCESS_SCAN_LIMIT {
+            errors.push(format!("process tree still growing after {PROCESS_SCAN_LIMIT} scans"));
+        }
+    }
+    if tree.len() > 1 {
+        errors.extend(signal("KILL", &tree[1..]).err());
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Descendant processes may still be running.\n{}", errors.join("\n")))
+    }
+}
+
+fn parse_process_row(line: &str) -> Option<(u32, u32)> {
+    let mut fields = line.split_ascii_whitespace();
+    let pid = fields.next()?.parse::<NonZeroU32>().ok()?;
+    let parent = fields.next()?.parse().ok()?;
+    Some((pid.get(), parent))
 }
 
 fn format_timeout(timeout: Duration) -> String {
@@ -45,48 +168,186 @@ fn format_timeout(timeout: Duration) -> String {
     clippy::disallowed_methods,
     reason = "centralized xtask subprocess timeout waiter uses wall-clock Instant and short poll sleep"
 )]
+fn poll_until<T>(
+    timeout: Duration,
+    poll_interval: Duration,
+    poll: &mut dyn FnMut() -> Option<T>,
+) -> Option<T> {
+    let start = Instant::now();
+    loop {
+        if let Some(result) = poll() {
+            return Some(result);
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return None;
+        }
+        thread::sleep(remaining.min(poll_interval));
+    }
+}
+
+fn confirm_reaped(
+    timeout: Duration,
+    try_wait: &mut dyn FnMut() -> io::Result<Option<ExitStatus>>,
+) -> Result<(), String> {
+    match poll_until(timeout, DEFAULT_POLL_INTERVAL, &mut || try_wait().transpose()) {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(err)) => Err(format!("Child process may still be running. Wait failed: {err}")),
+        None => Err(format!(
+            "Child process may still be running. Wait exceeded {}.",
+            format_timeout(timeout)
+        )),
+    }
+}
+
+fn merge_cleanup_results(
+    scan_result: Result<(), String>,
+    reap_result: Result<(), String>,
+) -> Result<(), String> {
+    match (scan_result, reap_result) {
+        (Err(scan_error), Err(reap_error)) => Err(format!("{scan_error}\n{reap_error}")),
+        (scan_result, reap_result) => scan_result.and(reap_result),
+    }
+}
+
 fn wait_child_with_timeout_inner(
     child: &mut dyn ChildProcess,
     program_label: &str,
     timeout: Duration,
     poll_interval: Duration,
 ) -> Result<ExitStatus, String> {
-    let deadline = Instant::now() + timeout;
+    let (mut error, timed_out) =
+        match poll_until(timeout, poll_interval, &mut || child.try_wait().transpose()) {
+            Some(Ok(status)) => return Ok(status),
+            Some(Err(err)) => (format!("failed while waiting for `{program_label}`: {err}"), false),
+            None => (
+                format!(
+                    "{TIMEOUT_PREFIX}`{program_label}` did not end within {}",
+                    format_timeout(timeout)
+                ),
+                true,
+            ),
+        };
+    match child.kill_and_reap() {
+        Ok(()) if timed_out => error.push_str(" and was terminated"),
+        Ok(()) => (),
+        Err(cleanup_error) => {
+            error.push('\n');
+            error.push_str(&cleanup_error);
+        }
+    }
+    Err(error)
+}
+
+type EndMarker = [u8; 8];
+
+fn end_marker() -> EndMarker {
+    RandomState::new().hash_one(()).to_ne_bytes()
+}
+
+struct CapturedStream {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    reached_marker: Arc<AtomicBool>,
+}
+
+impl CapturedStream {
+    fn start(mut reader: io::PipeReader, marker: EndMarker, reading: mpsc::Sender<()>) -> Self {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let buffer = Arc::downgrade(&bytes);
+        let reached_marker = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&reached_marker);
+        thread::spawn(move || {
+            done.store(read_pipe(&mut reader, &buffer, marker), Ordering::Release);
+            drop(reading);
+        });
+        Self { bytes, reached_marker }
+    }
+
+    fn finish(self) -> (Vec<u8>, bool) {
+        let complete = self.reached_marker.load(Ordering::Acquire);
+        let bytes = std::mem::take(&mut *self.bytes.lock().unwrap_or_else(PoisonError::into_inner));
+        (bytes, complete)
+    }
+}
+
+fn read_pipe(reader: &mut dyn Read, buffer: &Weak<Mutex<Vec<u8>>>, marker: EndMarker) -> bool {
+    let mut chunk = [0; 8192];
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    child.kill_and_reap();
-                    return Err(format!(
-                        "`{program_label}` did not end within {} and was terminated",
-                        format_timeout(timeout)
-                    ));
+        match reader.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(len) => {
+                let Some(bytes) = buffer.upgrade() else { return false };
+                let mut bytes = bytes.lock().unwrap_or_else(PoisonError::into_inner);
+                // Check new bytes and the previous suffix where a split marker may start.
+                let start = bytes.len().saturating_sub(marker.len());
+                bytes.extend_from_slice(&chunk[..len]);
+                if let Some(offset) = bytes[start..].windows(marker.len()).position(|w| w == marker)
+                {
+                    bytes.truncate(start + offset);
+                    return true;
                 }
-                let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(remaining.min(poll_interval));
             }
-            Err(err) => {
-                child.kill_and_reap();
-                return Err(format!("failed while waiting for `{program_label}`: {err}"));
-            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+            Err(_) => return false,
         }
     }
 }
 
-fn drain_optional_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut reader) = pipe {
-            drop(reader.read_to_end(&mut buf));
-        }
-        buf
-    })
+fn output_tail(bytes: &[u8]) -> String {
+    let bytes = &bytes[bytes.len().saturating_sub(OUTPUT_TAIL_BYTES)..];
+    let text = String::from_utf8_lossy(bytes);
+    text[text.ceil_char_boundary(text.len().saturating_sub(OUTPUT_TAIL_BYTES))..].to_owned()
 }
 
-fn join_or_empty(result: thread::Result<Vec<u8>>) -> Vec<u8> {
-    result.unwrap_or_default()
+fn capture_pipe() -> io::Result<(io::PipeReader, io::PipeWriter, io::PipeWriter)> {
+    io::pipe().and_then(|(reader, writer)| writer.try_clone().map(|child| (reader, writer, child)))
+}
+
+fn spawn_captured(
+    mut command: Command,
+    marker: EndMarker,
+    reading: mpsc::Sender<()>,
+) -> io::Result<(Child, [CapturedStream; 2], [io::PipeWriter; 2])> {
+    capture_pipe().and_then(|stdout| capture_pipe().map(|stderr| (stdout, stderr))).and_then(
+        |((stdout, stdout_writer, child_stdout), (stderr, stderr_writer, child_stderr))| {
+            let child = command.stdout(child_stdout).stderr(child_stderr).spawn()?;
+            Ok((
+                child,
+                [
+                    CapturedStream::start(stdout, marker, reading.clone()),
+                    CapturedStream::start(stderr, marker, reading),
+                ],
+                [stdout_writer, stderr_writer],
+            ))
+        },
+    )
+}
+
+fn finish_capture(
+    streams: [CapturedStream; 2],
+    readers: &mpsc::Receiver<()>,
+    timeout: Duration,
+) -> [(Vec<u8>, bool); 2] {
+    // The channel disconnects when both readers finish. Each records whether it saw the marker.
+    let _ = readers.recv_timeout(timeout);
+    streams.map(CapturedStream::finish)
+}
+
+fn captured_output(
+    label: &str,
+    status: Result<ExitStatus, String>,
+    [(stdout, stdout_complete), (stderr, stderr_complete)]: [(Vec<u8>, bool); 2],
+) -> Result<Output, String> {
+    let complete = stdout_complete & stderr_complete;
+    let mut error = match status {
+        Ok(status) if complete => return Ok(Output { status, stdout, stderr }),
+        Ok(status) => format!("`{label}` exited with {status}"),
+        Err(err) => err,
+    };
+    if !complete {
+        error = format!("{error}\n`{label}` output could not be read in full");
+    }
+    Err(format!("{error}\nstdout:\n{}\nstderr:\n{}", output_tail(&stdout), output_tail(&stderr)))
 }
 
 /// Centralized subprocess builder that unconditionally gives no input
@@ -231,12 +492,13 @@ impl NullStdinCommand {
         if self.suppress_stdio {
             command.stdout(Stdio::null()).stderr(Stdio::null());
         }
-        let mut child = command.spawn().map_err(|err| format!("{spawn_context}: {err}"))?;
+        let child = command.spawn().map_err(|err| format!("{spawn_context}: {err}"))?;
+        let mut child = ManagedChild { child, cleanup: Cleanup::Tree };
         wait_child_with_timeout_inner(&mut child, &label, timeout, DEFAULT_POLL_INTERVAL)
     }
 
     /// Spawn the command with `Stdio::null()` stdin and piped stdout/stderr,
-    /// wait up to `gate.timeout()`, and return its captured [`Output`].
+    /// wait up to `gate.timeout()`, and return its complete captured [`Output`].
     pub(crate) fn run_output(self, spawn_context: &str) -> Result<Output, String> {
         let timeout = self.gate.timeout().as_duration();
         self.run_output_with_timeout(spawn_context, timeout)
@@ -244,22 +506,35 @@ impl NullStdinCommand {
 
     /// Spawn the command with `Stdio::null()` stdin and piped stdout/stderr,
     /// wait up to `timeout`, killing and reaping the child if it exceeds `timeout`.
+    /// Return an error if either stream cannot be read in full.
     pub(crate) fn run_output_with_timeout(
         self,
         spawn_context: &str,
         timeout: Duration,
     ) -> Result<Output, String> {
+        self.run_captured(spawn_context, timeout, Cleanup::Tree)
+    }
+
+    fn run_captured(
+        self,
+        spawn_context: &str,
+        timeout: Duration,
+        cleanup: Cleanup,
+    ) -> Result<Output, String> {
         let label = self.display_label();
-        let mut command = self.build_command();
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|err| format!("{spawn_context}: {err}"))?;
-        let stdout_handle = drain_optional_pipe(child.stdout.take());
-        let stderr_handle = drain_optional_pipe(child.stderr.take());
+        let marker = end_marker();
+        let (reading, readers) = mpsc::channel();
+        let (child, streams, writers) = spawn_captured(self.build_command(), marker, reading)
+            .map_err(|err| format!("{spawn_context}: {err}"))?;
+        let mut child = ManagedChild { child, cleanup };
         let status =
-            wait_child_with_timeout_inner(&mut child, &label, timeout, DEFAULT_POLL_INTERVAL)?;
-        let stdout = join_or_empty(stdout_handle.join());
-        let stderr = join_or_empty(stderr_handle.join());
-        Ok(Output { status, stdout, stderr })
+            wait_child_with_timeout_inner(&mut child, &label, timeout, DEFAULT_POLL_INTERVAL);
+        for mut writer in writers {
+            // A surviving process can hold the pipe open. The marker fits in one
+            // atomic pipe write, which can block if the pipe is full.
+            thread::spawn(move || drop(writer.write_all(&marker)));
+        }
+        captured_output(&label, status, finish_capture(streams, &readers, CAPTURE_TIMEOUT))
     }
 }
 
@@ -758,6 +1033,10 @@ pub(crate) fn has_manifest_feature(cargo_toml: &str, feature_name: &str) -> bool
 pub(crate) fn parse_package_name(cargo_toml: &str) -> Option<String> {
     parse_manifest_table(cargo_toml).ok().and_then(|table| table_package_name(&table))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/runner/timeout_support.rs"]
+mod timeout_support;
 
 #[cfg(test)]
 #[path = "../tests/unit/runner.rs"]

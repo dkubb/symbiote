@@ -11,12 +11,11 @@ use super::{
     ChildProcess, ISOLATED_LIB_CHECK_FEATURES, NullStdinCommand, UNIFIED_CHECK_FEATURES,
     collect_isolated_manifest_features, collect_manifest_feature_flags,
     discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
-    discover_unified_check_features, drain_optional_pipe, format_timeout, has_library_crates,
-    join_or_empty, plan_test_invocations, read_manifest_file, resolve_rti_mutants_bin,
-    rti_env_vars, run_check, run_check_with, run_deny, run_doc_build, run_docs, run_fmt_check,
-    run_fmt_check_with, run_isolated_check, run_isolated_check_with, run_lint, run_lint_with,
-    run_rti, run_rti_with, run_status, run_status_with_timeout, run_test, run_test_with,
-    wait_child_with_timeout_inner,
+    discover_unified_check_features, format_timeout, has_library_crates, plan_test_invocations,
+    read_manifest_file, resolve_rti_mutants_bin, rti_env_vars, run_check, run_check_with, run_deny,
+    run_doc_build, run_docs, run_fmt_check, run_fmt_check_with, run_isolated_check,
+    run_isolated_check_with, run_lint, run_lint_with, run_rti, run_rti_with, run_status,
+    run_status_with_timeout, run_test, run_test_with, wait_child_with_timeout_inner,
 };
 use crate::domain::GateKind;
 
@@ -424,8 +423,9 @@ impl ChildProcess for FailingChildProcess {
         Err(io::Error::other("simulated try_wait failure"))
     }
 
-    fn kill_and_reap(&mut self) {
+    fn kill_and_reap(&mut self) -> Result<(), String> {
         self.killed = true;
+        Err("descendants may still be running".to_owned())
     }
 }
 
@@ -466,13 +466,6 @@ fn timeout_and_null_stdin_command_kill_hanging_subprocesses_and_handle_errors() 
     assert_eq!(format_timeout(Duration::from_secs(60)), "60s");
     assert_eq!(format_timeout(Duration::from_millis(50)), "50ms");
 
-    let empty_handle = drain_optional_pipe::<io::Empty>(None);
-    assert_eq!(join_or_empty(empty_handle.join()), Vec::<u8>::new());
-    let some_empty_handle = drain_optional_pipe(Some(io::empty()));
-    assert_eq!(join_or_empty(some_empty_handle.join()), Vec::<u8>::new());
-    assert_eq!(join_or_empty(Ok(b"ok".to_vec())), b"ok".to_vec());
-    assert_eq!(join_or_empty(Err(Box::new("thread panicked"))), Vec::<u8>::new());
-
     let mut failing_child = FailingChildProcess { killed: false };
     let wait_err = wait_child_with_timeout_inner(
         &mut failing_child,
@@ -482,7 +475,8 @@ fn timeout_and_null_stdin_command_kill_hanging_subprocesses_and_handle_errors() 
     );
     assert!(failing_child.killed, "wait error must kill and reap child");
     assert!(wait_err.as_ref().is_err_and(|m| m.contains("failed while waiting for `fake-gate`")
-        && m.contains("simulated try_wait failure")));
+        && m.contains("simulated try_wait failure")
+        && m.ends_with("\ndescendants may still be running")));
 
     let dir = RunnerTempDir::new("timeout-and-stdin")?;
 
@@ -509,11 +503,11 @@ fn timeout_and_null_stdin_command_kill_hanging_subprocesses_and_handle_errors() 
             "sh",
             &["-c", "printf '%s' \"$$\" > \"$1\"; exec sleep 10", "_", &pid_file.to_string_lossy()],
             &[],
-            Duration::from_millis(250),
+            Duration::from_millis(1500),
         );
         assert!(
             status_timeout_err.as_ref().is_err_and(
-                |m| m.contains("exec sleep 10") && m.contains("did not end within 250ms")
+                |m| m.contains("exec sleep 10") && m.contains("did not end within 1500ms")
             ),
             "unexpected status timeout error: {status_timeout_err:?}"
         );
@@ -556,4 +550,29 @@ fn timeout_and_null_stdin_command_kill_hanging_subprocesses_and_handle_errors() 
     ok_md_dir.write("good.md", "# Heading\n\nClean paragraph.\n")?;
     assert_eq!(run_docs(&ok_md_dir.path), Ok(()));
     Ok(())
+}
+
+#[test]
+fn discovers_and_signals_descendants_until_the_tree_stabilizes() {
+    super::timeout_support::check_process_scans(100);
+}
+
+#[test]
+fn kills_children_and_grandchildren_on_timeout() -> Result<(), String> {
+    super::timeout_support::check_tree_timeout()
+}
+
+#[test]
+fn caps_output_drain_and_preserves_both_timeout_tails() -> Result<(), String> {
+    super::timeout_support::check_output_limits("fixed")
+}
+
+#[test]
+fn captures_large_output_from_reopened_pipes() -> Result<(), String> {
+    super::timeout_support::check_large_output()
+}
+
+#[test]
+fn stops_reading_on_io_error_or_after_capture_is_dropped() {
+    super::timeout_support::check_reader_errors(b'x');
 }
