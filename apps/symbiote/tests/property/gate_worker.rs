@@ -44,6 +44,14 @@ impl SpawnedProcess for PropGateHandle {
         self.killed = true;
         Ok(())
     }
+
+    fn poll_stop_status(&mut self) -> symbiote_adapter_cli::ProcessStopStatus {
+        if self.killed {
+            super::tests::gate_stop::confirmed()
+        } else {
+            symbiote_adapter_cli::ProcessStopStatus::StillRunning
+        }
+    }
 }
 
 enum PropSpawnOutcome {
@@ -198,6 +206,18 @@ proptest! {
     }
 
     #[test]
+    fn keeps_the_gate_until_a_retry_or_later_status_confirms_the_stop(
+        attempt in 2u8..=16, look in 2u8..=32,
+    ) {
+        super::tests::check_delayed_stop(attempt, look);
+    }
+
+    #[test]
+    fn reports_a_trial_result_only_for_an_exit_code(nonzero in 1u8..=255) {
+        super::tests::check_trial_exit(nonzero);
+    }
+
+    #[test]
     fn shared_spawner_and_gate_worker_preserve_all_execution_cancel_and_session_contracts(
         fail_code in 1u8..=255u8,
         job_base in 1u64..=100u64,
@@ -314,7 +334,7 @@ proptest! {
                     }),
                     // Job D: cmd1 unconfirmed with handle -> CapabilityError
                     PropSpawnOutcome::UnconfirmedWithHandle(ProcessError::NoScriptedResponse),
-                    // Job E: cmd1 unconfirmed without handle -> CapabilityError
+                    // Job E: without a handle, the stop can never be confirmed.
                     PropSpawnOutcome::UnconfirmedNoHandle(ProcessError::NoScriptedResponse),
                     // Job F: cmd1 ok, cmd2 spawn timeout -> GATE_FAIL_GUARD
                     PropSpawnOutcome::Ready(Ok(ok_out.clone())),
@@ -386,7 +406,10 @@ proptest! {
                     let is_started = matches!(st, Some(WorkerReport::Started { .. }));
                     prop_assert!(is_started);
                     let fin = port.poll_report();
-                    if expect_fail_guard {
+                    if jid_raw == 14 {
+                        prop_assert_eq!(fin, None);
+                        prop_assert_eq!(port.job_ownership(JobId::const_new::<14>()), WorkerJobOwnership::Owned);
+                    } else if expect_fail_guard {
                         let ok = matches!(
                             fin,
                             Some(WorkerReport::Succeeded { outcome, .. }) if outcome == GATE_FAIL_GUARD

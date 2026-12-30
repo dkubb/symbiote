@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, CliFailureClass, CliTimeoutSecs, CommandSpec, CommandStdin,
-    ConcurrentCliWorkerPort, OrderedConcurrentCliWorkerPort, ProcessError, ProcessFailure,
-    ProcessSpawner, SpawnedProcess, TaskRoute, TaskRouteKey, WorkingDir,
+    BoxedSpawnedProcess, ChildEnvPolicy, CliFailureClass, CliTimeoutSecs, CommandSpec,
+    CommandStdin, ConcurrentCliWorkerPort, LastStop, OrderedConcurrentCliWorkerPort, ProcessError,
+    ProcessFailure, ProcessSpawner, SpawnedProcess, TaskRoute, TaskRouteKey, WorkingDir,
 };
 use symbiote_context::Context;
 use symbiote_kernel::{EpochMillis, FailureKind, JobId};
@@ -112,11 +112,53 @@ pub(crate) struct GateTaskRoute {
 /// Deterministic lookup table of product-executed external gate routes.
 pub(crate) type GateRouteTable = BTreeMap<TaskRouteKey, GateTaskRoute>;
 
-struct ActiveGateJob<H> {
+struct GateCommand {
     route: GateTaskRoute,
     cmd_index: usize,
-    deadline: MonotonicInstant,
-    handle: H,
+}
+
+enum ActiveGateJob<H> {
+    Running { command: GateCommand, handle: H, deadline: MonotonicInstant },
+    Stopping { handle: GateStopHandle<H>, reason: GateStopReason, attempts_left: u8 },
+}
+
+enum GateStopReason {
+    Error(GateCommand, ProcessError),
+    Cancelled(CancelSignal),
+}
+
+enum GateStopHandle<H> {
+    Started(H),
+    FailedStart(LastStop<BoxedSpawnedProcess>),
+}
+
+// Match the CLI worker's bounded stop attempts. Zero leaves only status checks.
+const GATE_STOP_ATTEMPTS: u8 = 16;
+
+impl<H: SpawnedProcess> GateStopHandle<H> {
+    fn try_confirm_stop(&mut self, attempts_left: u8) -> bool {
+        fn poll(handle: &mut impl SpawnedProcess, attempts_left: u8) -> bool {
+            if attempts_left == 0 {
+                return handle.poll_stop_status_after_kill_exhaustion().is_confirmed();
+            }
+            // The status decides even when kill succeeded or the program exited on its own.
+            let _tried = handle.kill();
+            handle.poll_stop_status().is_confirmed()
+        }
+
+        match self {
+            Self::Started(handle) => poll(handle, attempts_left),
+            Self::FailedStart(stop) => {
+                // Like ConcurrentCliWorkerPort, keep the place indefinitely if there
+                // is no handle. Nothing can confirm that the program stopped.
+                if stop.as_mut().is_some_and(|handle| poll(handle, attempts_left)) {
+                    stop.drop_stopped();
+                    return true;
+                }
+                false
+            }
+        }
+    }
 }
 
 /// Composite [`WorkerPort`] routing gate and trial jobs to product-executed
@@ -176,9 +218,18 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
     /// The runner checks for a timeout on poll. Wake for each command, even
     /// when several commands share a gate job with a later overall deadline.
     pub(super) fn next_gate_wait(&self) -> Duration {
-        self.gate_jobs.values().map(|job| job.deadline).min().map_or(Duration::MAX, |deadline| {
-            Duration::from_millis(deadline.saturating_duration_since(self.clock.now()).max(1))
-        })
+        self.gate_jobs
+            .values()
+            .map(|job| match job {
+                ActiveGateJob::Running { deadline, .. } => Duration::from_millis(
+                    deadline.saturating_duration_since(self.clock.now()).max(1),
+                ),
+                ActiveGateJob::Stopping { .. } => {
+                    Duration::from_millis(u64::from(crate::cli::DEFAULT_POLL_INTERVAL_MS))
+                }
+            })
+            .min()
+            .unwrap_or(Duration::MAX)
     }
 
     fn enqueue_gate_report(&mut self, report: WorkerReport<String>) {
@@ -188,37 +239,6 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
         let next = seq.next().unwrap_or(seq);
         let _ = self.gate_next_seq.insert(job, next);
         let _ = self.gate_orderer.enqueue(SequencedWorkerReport { seq, report });
-    }
-
-    fn spawn_gate_command(
-        &mut self,
-        route: &GateTaskRoute,
-        cmd_index: usize,
-    ) -> Result<(S::Handle, MonotonicInstant), ProcessError> {
-        let cmd = &route.commands[cmd_index];
-        let spec = CommandSpec {
-            program: cmd.program.clone(),
-            args: cmd.args.clone(),
-            stdin: CommandStdin::empty(),
-            working_dir: Some(route.working_dir.clone()),
-        };
-        let timeout = cmd.timeout_secs.unwrap_or(CliTimeoutSecs::DEFAULT);
-        let limit = timeout.min(self.gate_spawner.max_timeout().unwrap_or(CliTimeoutSecs::MAX));
-        let deadline = self.clock.now().saturating_add_millis(limit.as_millis());
-        let env_policy = ChildEnvPolicy::minimal();
-        let handle = self
-            .gate_spawner
-            .spawn_with_env_policy(&spec, &env_policy, Some(timeout), None)
-            .map_err(|failure| match failure {
-                ProcessFailure::Terminal(err) => err,
-                ProcessFailure::Unconfirmed { error, mut stop_handle } => {
-                    if let Some(handle) = stop_handle.as_mut() {
-                        drop(handle.kill());
-                    }
-                    error
-                }
-            })?;
-        Ok((handle, deadline))
     }
 
     fn start_gate_job(&mut self, job_id: JobId, route: GateTaskRoute) {
@@ -234,24 +254,65 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
     }
 
     fn start_gate_command(&mut self, job: JobId, route: GateTaskRoute, cmd_index: usize) {
-        match self.spawn_gate_command(&route, cmd_index) {
-            Ok((handle, deadline)) => {
+        let cmd = &route.commands[cmd_index];
+        let spec = CommandSpec {
+            program: cmd.program.clone(),
+            args: cmd.args.clone(),
+            stdin: CommandStdin::empty(),
+            working_dir: Some(route.working_dir.clone()),
+        };
+        let timeout = cmd.timeout_secs.unwrap_or(CliTimeoutSecs::DEFAULT);
+        let limit = timeout.min(self.gate_spawner.max_timeout().unwrap_or(CliTimeoutSecs::MAX));
+        let deadline = self.clock.now().saturating_add_millis(limit.as_millis());
+        let env_policy = ChildEnvPolicy::minimal();
+        let command = GateCommand { route, cmd_index };
+        match self.gate_spawner.spawn_with_env_policy(&spec, &env_policy, Some(timeout), None) {
+            Ok(handle) => {
                 drop(
                     self.gate_jobs
-                        .insert(job, ActiveGateJob { route, cmd_index, deadline, handle }),
+                        .insert(job, ActiveGateJob::Running { command, handle, deadline }),
                 );
             }
-            Err(error) => self.report_gate_error(job, &route, cmd_index, &error),
+            Err(ProcessFailure::Terminal(error)) => self.report_gate_error(job, &command, &error),
+            Err(ProcessFailure::Unconfirmed { error, stop_handle }) => self.poll_gate_stop(
+                job,
+                GateStopHandle::FailedStart(LastStop::new(stop_handle)),
+                GateStopReason::Error(command, error),
+                GATE_STOP_ATTEMPTS,
+            ),
         }
     }
 
-    fn report_gate_error(
+    fn poll_gate_stop(
         &mut self,
         job: JobId,
-        route: &GateTaskRoute,
-        index: usize,
-        error: &ProcessError,
+        mut handle: GateStopHandle<S::Handle>,
+        reason: GateStopReason,
+        attempts_left: u8,
     ) {
+        if !handle.try_confirm_stop(attempts_left) {
+            let attempts_left = attempts_left.saturating_sub(1);
+            drop(
+                self.gate_jobs
+                    .insert(job, ActiveGateJob::Stopping { handle, reason, attempts_left }),
+            );
+            return;
+        }
+        match reason {
+            GateStopReason::Error(command, error) => self.report_gate_error(job, &command, &error),
+            GateStopReason::Cancelled(CancelSignal::Requested(cancel_event)) => {
+                self.enqueue_gate_report(WorkerReport::CancelAcknowledged { job, cancel_event });
+                self.enqueue_gate_report(WorkerReport::Failed {
+                    job,
+                    reason: FailureKind::Cancelled,
+                });
+            }
+            GateStopReason::Cancelled(CancelSignal::FenceRetired) => {}
+        }
+    }
+
+    fn report_gate_error(&mut self, job: JobId, command: &GateCommand, error: &ProcessError) {
+        let route = &command.route;
         let report = match (error, route.attempt) {
             (ProcessError::TimedOut { timeout }, Some(attempt)) => WorkerReport::Succeeded {
                 job,
@@ -259,7 +320,7 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
                 context_delta: vec![format_gate_timeout_context(
                     &route.task_id,
                     attempt,
-                    &route.commands[index],
+                    &route.commands[command.cmd_index],
                     *timeout,
                 )],
                 expansion: None,
@@ -275,7 +336,7 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
     fn handle_completed_gate_command(
         &mut self,
         job_id: JobId,
-        finished: ActiveGateJob<S::Handle>,
+        finished: GateCommand,
         output: &symbiote_adapter_cli::ProcessOutput,
     ) {
         let Some(attempt) = finished.route.attempt else {
@@ -340,18 +401,26 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
     }
 
     fn advance_gate_jobs(&mut self) {
+        use ActiveGateJob::{Running, Stopping};
+
         let active_jobs = core::mem::take(&mut self.gate_jobs);
-        for (job_id, mut active) in active_jobs {
-            match active.handle.try_wait() {
-                Ok(None) => {
-                    drop(self.gate_jobs.insert(job_id, active));
+        for (job, active) in active_jobs {
+            match active {
+                Stopping { handle, reason, attempts_left } => {
+                    self.poll_gate_stop(job, handle, reason, attempts_left);
                 }
-                Ok(Some(output)) => {
-                    self.handle_completed_gate_command(job_id, active, &output);
-                }
-                Err(error) => {
-                    self.report_gate_error(job_id, &active.route, active.cmd_index, &error);
-                }
+                Running { command, mut handle, deadline } => match handle.try_wait() {
+                    Ok(None) => {
+                        drop(self.gate_jobs.insert(job, Running { command, handle, deadline }));
+                    }
+                    Ok(Some(output)) => self.handle_completed_gate_command(job, command, &output),
+                    Err(error) => self.poll_gate_stop(
+                        job,
+                        GateStopHandle::Started(handle),
+                        GateStopReason::Error(command, error),
+                        GATE_STOP_ATTEMPTS,
+                    ),
+                },
             }
         }
     }
@@ -410,6 +479,12 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> WorkerPort<String
     ) -> Result<(), WorkerError> {
         let key = TaskRouteKey::for_job(&job);
         if let Some(route) = self.gate_routes.get(&key).cloned() {
+            if self.gate_jobs.contains_key(&job.job_id) {
+                return Err(WorkerError::DispatchRejected(format!(
+                    "job {} is already in flight",
+                    job.job_id
+                )));
+            }
             self.start_gate_job(job.job_id, route);
             Ok(())
         } else {
@@ -433,18 +508,26 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> WorkerPort<String
     }
 
     fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
-        if let Some(mut active) = self.gate_jobs.remove(&job) {
-            drop(active.handle.kill());
-            if let CancelSignal::Requested(cancel_event) = signal {
-                self.enqueue_gate_report(WorkerReport::CancelAcknowledged { job, cancel_event });
-                self.enqueue_gate_report(WorkerReport::Failed {
-                    job,
-                    reason: FailureKind::Cancelled,
-                });
-            }
-        } else {
+        let Some(mut active) = self.gate_jobs.remove(&job) else {
             let _ = self.work_deadlines.remove(&job);
             self.cli_worker.send_cancel(job, signal);
+            return;
+        };
+        match active {
+            ActiveGateJob::Running { handle, .. } => self.poll_gate_stop(
+                job,
+                GateStopHandle::Started(handle),
+                GateStopReason::Cancelled(signal),
+                GATE_STOP_ATTEMPTS,
+            ),
+            ActiveGateJob::Stopping { ref mut reason, .. } => {
+                let signal = match reason {
+                    GateStopReason::Cancelled(held) => held.merge(signal),
+                    GateStopReason::Error(..) => signal,
+                };
+                *reason = GateStopReason::Cancelled(signal);
+                drop(self.gate_jobs.insert(job, active));
+            }
         }
     }
 

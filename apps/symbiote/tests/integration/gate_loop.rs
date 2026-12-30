@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../support/gate_stop.rs"]
+mod gate_stop;
+
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fs;
@@ -18,7 +21,8 @@ use symbiote::{
     format_plan_execution_output, inspect_session_status, parse_cli_args, reconcile_session_jobs,
 };
 use symbiote_adapter_cli::{
-    CommandSpec, ExitCode, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner, SpawnedProcess,
+    CommandSpec, ExitCode, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner,
+    ProcessStopStatus, SpawnedProcess,
 };
 use symbiote_runtime::SystemClock;
 
@@ -62,6 +66,10 @@ impl SpawnedProcess for ReadyHandle {
     fn kill(&mut self) -> Result<(), ProcessError> {
         Ok(())
     }
+
+    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        gate_stop::confirmed()
+    }
 }
 
 struct HangingHandle {
@@ -76,6 +84,14 @@ impl SpawnedProcess for HangingHandle {
     fn kill(&mut self) -> Result<(), ProcessError> {
         self.killed.store(true, Ordering::Release);
         Ok(())
+    }
+
+    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        if self.killed.load(Ordering::Acquire) {
+            gate_stop::confirmed()
+        } else {
+            ProcessStopStatus::StillRunning
+        }
     }
 }
 
@@ -538,6 +554,13 @@ impl SpawnedProcess for EitherHandle {
             Self::Hang(h) => h.kill(),
         }
     }
+
+    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        match self {
+            Self::Ready(h) => h.poll_stop_status(),
+            Self::Hang(h) => h.poll_stop_status(),
+        }
+    }
 }
 
 impl ProcessSpawner for CancelGateSpawner {
@@ -582,6 +605,10 @@ impl SpawnedProcess for GateOrWorkHandle {
 
     fn kill(&mut self) -> Result<(), ProcessError> {
         Ok(())
+    }
+
+    fn poll_stop_status(&mut self) -> ProcessStopStatus {
+        gate_stop::confirmed()
     }
 }
 

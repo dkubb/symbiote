@@ -572,6 +572,18 @@ Feature: Symbiote composition root and CLI/session policy binary
       And the final Job event gives the time spent waiting for confirmation
       But a stop confirmed during the retries gives no warning
 
+    @APP-54
+    Scenario: A gate or gate trial keeps its place until its program has stopped
+      Given a gate or gate trial whose program may still change files
+      When the program fails to start, a check for its exit fails, or the Job is cancelled
+      Then run-plan keeps the Job and starts no further command of the gate until it confirms the stop
+      And it retries the stop a bounded number of times, then keeps checking for confirmation
+      And a successful request to stop the program alone does not confirm the stop
+      When the stop is confirmed
+      Then run-plan reports the original error unless it received a cancellation request
+      And it acknowledges a requested cancellation before reporting the Job as cancelled
+      But it reports nothing for a Job retired without a cancellation request
+
   Rule: Rendered plan task prompts quote control characters uniformly across providers before size enforcement
 
     @APP-53
