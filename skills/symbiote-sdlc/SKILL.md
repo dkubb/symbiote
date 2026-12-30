@@ -101,8 +101,8 @@ strict Bug vs. Missing Feature scope (`spec/PREFERENCES.md` §4: a bug is
 strictly an existing feature failing an intended contract — never an unproposed
 capability or imperative-harness stereotype; Symbiote targets the minimum
 declarative Petri-net primitive set, simpler by design than model-driven
-imperative loops; exhaust the current featureset first and align new features
-with Dan's intent), five-rung shift-left ladder
+imperative loops; exhaust the current featureset first, never add features
+speculatively, and align new features with Dan's intent), five-rung shift-left ladder
 `Types -> Proofs -> Lints -> Tests -> Prose` per `spec/PREFERENCES.md` §1,
 sequential `rti --mutate` per checkout, never treat `rti` exit `2` as pass,
 pre-finalization two-tier cross-model review per

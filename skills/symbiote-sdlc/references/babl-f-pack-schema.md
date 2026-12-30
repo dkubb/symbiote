@@ -51,7 +51,7 @@ hard_constraints:
     rule: "Keep product commits and SDLC/SOP commits strictly separate."
     detector: manual-review
   - id: strict-bug-vs-feature
-    rule: "File only broken existing features as T-BUG-*; exhaust the current featureset and align new features with owner intent."
+    rule: "File only broken existing features as T-BUG-*; exhaust the current featureset, never add speculative features without a concrete blocking use case, and align new features with owner intent."
     detector: manual-review
 
 principles:
