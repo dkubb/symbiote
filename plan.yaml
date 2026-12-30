@@ -11,7 +11,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/add/worker-log-simulation
   git_base_revision: 1843cd6a25d5c92012214831b75cf91d914240c3
-  git_head_revision: 72da978b9d9cd083216a9f19934a5488226abc96
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Written by GPT through sym run-plan with a hidden gate that passed on the second try. The gate planted nine bugs in codex_log.rs, one at a time, and the track noticed each; the unit tests of symbiote-adapter-cli had shown before that all nine are real bugs, and the simulation before the change noticed none. The gate did not allow xtask/src/dst.rs, so the track was first registered by a workaround; that was replaced by hand with one line in the list of tracks, and the whole gate passed again. The seed window alone, without the fixed tests, notices three planted bugs that need the large cases. 3000 further seeds pass and no bug in the reader showed. cargo xtask dst-cov: the simulation missed 158 of 200 regions of codex_log.rs before, and 6 now. The tests of symbiote-sim and xtask, clippy, docs, verify and commit-msg passed on macOS arm64; CI runs the rest.'
 - id: T-ADD-EDITS-OF-TASKS-THAT-DID-NOT-START
   title: Let people edit plan tasks until they start
@@ -40,7 +40,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/add/gate-judge-without-rti
   git_base_revision: 33c18dc483f3096184559ac2e7e5b95ba0710f69
-  git_head_revision: 4ff6e64c615b1b2bc9358fcf03b50fe558c87ba4
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'sym drove GPT on this in three runs: the work, the tests for places that no test reached, and the tests for six mutations that survived. With the real cargo xtask gate on a small change of symbiote-event-log and an answer of rti that it cannot judge: a good change passes, and the last line says that coverage and mutants judged it; tests that do not look at the result are refused with file, line and mutation; a gap in the property tests alone is refused with file and suite; a failure that rti reports stays a failure, without further checks. On this change itself rti ended as incomplete, and the new way found the six surviving mutations of 78 in 45 minutes; after the new tests none of them survives. All tests of xtask pass, and each suite alone reaches all of xtask. Lint, verify and docs pass on macOS arm64.'
 - id: T-ADD-GATE-TRIAL-BEFORE-WORK
   title: Run the gate of a fix before the work and expect it to fail
@@ -59,7 +59,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/add/gate-trial-before-work
   git_base_revision: 4cec47511628a7aa75b48a933942f842ad32d2e9
-  git_head_revision: 621b38f50e96b322758329732be5c3f79ed49dd8
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Written by GPT through sym run-plan with a hidden gate that passed on the second try, after 101 minutes and without help. The gate ran the real sym with a stand-in for codex: a marked gate that fails before the work lets the worker start and its message reaches the prompt; one that passes or runs out of time stops the task, and no worker starts; a gate without the mark runs only after the work. The version before the change failed that gate. The fixed tests alone and the property tests alone each reach every region, function, line and branch of the changed files of symbiote-plan and symbiote. cargo mutants made 128 mutations: 69 did not compile, 57 were caught and 2 survived. New tests in both suites now catch these: a good trial is not blamed when the work fails later, and a gate file in the worktree of a task is refused. The tests of symbiote-plan, symbiote and symbiote-sim, clippy, docs, verify, verus and commit-msg passed on macOS arm64; CI runs the rest.'
 - id: T-ADD-XTASK-GATE
   title: Check a change with one command
@@ -68,7 +68,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/add/xtask-gate
   git_base_revision: 98b17684bce212af4814ad9c8fd50ca4013ec203
-  git_head_revision: fcac318dc57809be47a3f5ed92332f499b6cde09
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Written by GPT through sym run-plan and corrected by a second pass that tried to break it. A hidden gate ran the command in a copy of the repository: it refused bad formatting, a new ignore, new files that are bad, an unknown base and an unknown level; it passed a tree without changes and a change of Markdown, also with CARGO_TARGET_DIR set; it changed no file. Neon closed the last gaps in coverage through sym: the fixed tests alone and the property tests alone each reach every region, function, line and branch of xtask. The tests of xtask, clippy, docs, verify and commit-msg passed on macOS arm64; CI runs the rest.'
 - id: T-ARCH-EXTERNAL-EVENT-CONTRACT
   title: Define vendor-neutral external signal contract and plugin port
@@ -89,7 +89,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/fix/app-power-track-skips-reconcile
   git_base_revision: c51d8b339198e5ef4b0675275758011c09cbe273
-  git_head_revision: 334d8d50fb81ea2db59cf708b16d6260c3fb7cdc
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Fixed verify_app_power_crash_snapshot and sibling run_app_crash_and_resume_seed in apps/symbiote/tests/integration/app_dst.rs (334d8d50f): added exhaustive can_become_in_doubt_on_resume(JobPhase) and reconcile_and_resume_after_crash validating that any post-Active AppError::JobsInDoubt stop is non-empty and names only jobs that were Submitted, Running, or InDoubt in the crash snapshot, running sym reconcile --all once, resuming once more, and rejecting any second stop or mismatch; removed #[should_panic] from app_power_loss_track_reconciles_a_session_that_asks_for_it and added app_resume_reconcile_guard_negative_controls_reject_wrong_or_repeated_stops; independent repo-wide sibling sweep confirmed zero remaining status-gated reconcile-before-resume loops; stress_app_dst_deep_sweep 1..=24 passed 24/24 crash-and-resume and 23/24 power-loss (0 reconcile failures; only seed 14 fails due to T-BUG-STATUS-OF-UNSTARTED-SESSION). Verified: cargo xtask fmt-check, clippy (--all-targets, --all-features, --no-default-features), nextest -p symbiote (632 passed), independent 4-axis coverage on symbiote (0R/0F/0L/0B on both fixed and seed-0 property suites), cargo xtask docs, doc-build, verify, deny, and commit-msg PASS.'
 - id: T-BUG-CI-TESTS-MERGE-OF-GITHUB
   title: Let CI test the head commit of a pull request
@@ -123,7 +123,7 @@ tasks:
   assignee: claude-code://primary/1
   git_branch: dkubb/fix/dst-seed-window
   git_base_revision: c36357065195108811d8f63adf2a82f4bf4a09b9
-  git_head_revision: 050244afdb9d3ea20242196fa3abae36f93ccdaa
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 050244afdb9d3ea20242196fa3abae36f93ccdaa, macOS (arm64). With an assertion planted at seeds 5000..5025, cargo xtask dst --start-seed 5000 --seeds 25 fails and names seeds, the printed replay command for seed 5000 fails the same way, and seeds 1..26 pass with all 17 tracks proven. A sweep of seeds 100000..100300 with 4 trials passed on all 17 tracks. Verified: fmt-check, lint, verify, commit-msg, 552 xtask tests, and 100.00% 4-axis coverage from the fixed suite and from the property suite, each alone. Mutation: rti cannot qualify this change (it reports no qualification for .config/nextest.toml and no library or binary that declares xtask/src/dst.rs), so cargo-mutants ran on the changed lines of xtask/src/dst.rs; each suite alone caught all 9 viable mutants of 14. The 0-survivor rti gate is replaced by that result. The full cargo xtask ci and cargo xtask verus gates run in the pull request CI. One run of the symbiote tests had 1 failure of 1147, app_36, on a busy machine; it passes alone and this change does not touch it.'
 - id: T-BUG-FORK-RUNS-NEXT-TASK-TWICE
   title: Run the task after a fork once with all results
@@ -151,7 +151,7 @@ tasks:
   - T-ADD-GATE-JUDGE-WITHOUT-RTI
   git_branch: dkubb/fix/gate-mutation-limit
   git_base_revision: 2e16a27a28ae621fe4b097f2b055bf490a3379c1
-  git_head_revision: 91134d3bc38372c3eeb9a7dbe5efb942f5c24faf
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: A unit test of the gate refuses a fixed limit and asks for the derived one. With the real cargo mutants and a small crate with a slow test, the old options tested nothing and the new ones caught all 4 mutations. Clippy, all tests of xtask, docs, verify and commit-msg passed on macOS arm64; CI runs the rest.
 - id: T-BUG-KILLED-BACKTEST-LEAVES-DIRECTORIES
   title: Remove the directories that a killed backtest left
@@ -177,7 +177,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/add/repro-long-worker-log
   git_base_revision: e8042390cf2e16294cf354396a76c854ad85dafe
-  git_head_revision: 9a74596d3768a25541753f2891b77e99ee100ecb
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Written by GPT through sym run-plan in several tries, the first of which was ended by this flaw; a sym built from the unfinished fix let it finish. A hidden gate ran the real sym with a stand-in for codex: 30 MB of log in short lines and one line of 6 MB passed with less than 120 MB of memory, and a log without an end was stopped with the limit named. After that only the type of one parameter and tests changed. A new property test compares the answer from the kept event with the answer from the whole log; 60000 random sequences agreed, and it found both of two planted bugs. The fixed tests alone and the property tests alone each reach every region, function, line and branch of the changed files. rti could not finish, because its file watcher got no events; cargo mutants checked the change instead: of 94 mutations, 41 did not compile, 51 were caught and 2 survived. A new test in each suite now catches both of these. The tests of symbiote-adapter-cli, symbiote and symbiote-sim, clippy, docs, verify, verus and commit-msg passed on macOS arm64; CI runs the rest.'
 - id: T-BUG-MERGE-PR-PUSH-IS-NOT-BOUND
   title: Bind the push of merge-pr to what it checked
@@ -199,7 +199,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/fix/resume-failed-task
   git_base_revision: 2e16a27a28ae621fe4b097f2b055bf490a3379c1
-  git_head_revision: 0452bad24dd203cc297bf46c750df0b5fb408731
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Written by GPT through sym run-plan with a hidden gate that runs the real sym with a stand-in for codex. The version before the fix could not go on after one failure. The fixed one tries the failed task again in a resume, after a failed exit and after a time limit, tells the worker to continue, and starts a provider that always fails once in each resume. The gate refused all four tries because of its own mistake: it measured coverage in directories with old test programs. In fresh directories, the fixed tests alone and the property tests alone each reach every region, function, line and branch of the changed files of symbiote, symbiote-kernel, symbiote-runtime and symbiote-adapter-cli. cargo mutants made 50 mutations: 20 were caught, 30 did not compile, none survived. Verus proves that only an eligible job is replaced, and only once. Clippy and all tests passed for each commit of the preparation on macOS arm64; CI runs the rest. Suggestions (2) and (3) moved to T-ADD-RETRY-IN-SAME-RUN and T-ADD-RETRY-TASK-OPTION, as the project owner decided on 2026-12-29.'
 - id: T-ADD-GATES-AFTER-TIME-LIMIT
   title: Run the gates of a task when its worker runs out of time
@@ -210,7 +210,7 @@ tasks:
   - T-BUG-ONE-FAILED-TASK-ENDS-SESSION
   git_branch: dkubb/add/gates-after-time-limit
   git_base_revision: 94302489a436872e37cac837dd3d447ed2af1755
-  git_head_revision: 08e786c427b1dd27ba6708bda3a907f36725a6a1
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Written by GPT through sym run-plan in one try of one hour, with a hidden gate that failed before the work. The gate ran the real sym with a stand-in for codex and a limit of four seconds: finished work passes, unfinished work leads to a second try whose prompt holds the gate output and the word continue, work that never ends fails after the last try, a task without a gate fails as before, and a failed exit starts no gate. Then cargo xtask gate --level publishable passed: clippy, tests, docs, full coverage of the changed files by each suite alone, and cargo mutants without a survivor. The gate ran on macOS arm64; CI runs the rest.'
 - id: T-ADD-RETRY-IN-SAME-RUN
   title: Try a task again in the same run after a failure that can pass
@@ -244,7 +244,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/fix/slow-ps-ends-task
   git_base_revision: 800fb08a2c2927a6ba35fe8775522f3c797c3838
-  git_head_revision: 1b324e2e5dfdf95da4bc89540b23279f741aed73
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Written by GPT through sym run-plan with a hidden gate that passed on the third try. The gate ran the real sym with a stand-in for codex that works for 4 seconds: with ps refused by the system (sandbox-exec), the version before the fix ended the worker at once, and the fixed one let it finish. The fixed tests alone and the property tests alone each reach every region, function, line and branch of the changed file. cargo mutants made 6 mutations: 2 did not compile, 2 hung and ran into the time limit, and 2 survived because they change nothing (| and ^ on flags that share no bit). After the gate only tests changed: longer deadlines, and tests of other files were taken out. The tests of symbiote-adapter-cli, symbiote and symbiote-sim, clippy, docs, verify, verus, deny and commit-msg passed on macOS arm64; CI runs the rest, on Linux.'
 - id: T-BUG-ANSWER-IS-HELD-WITHOUT-PS
   title: Take the answer of a worker without the help of ps
@@ -269,7 +269,7 @@ tasks:
   - T-BUG-ONE-SLOW-PS-ENDS-TASK
   git_branch: dkubb/fix/answer-without-ps
   git_base_revision: 61c13a04aecbe8546f080b2a1539703c7cb5dbb8
-  git_head_revision: 8e82223b846b36fff4072d3c43e4a4d04dde4662
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: sym drove GPT on this fix in one try. The real sym with a stand-in for codex takes the answer in a macOS sandbox in which /bin/ps cannot start, and a child that the worker left in its group is stopped, in and out of the sandbox. The same check failed before the fix. The repro an_answer_is_taken_without_ps passes without its mark. Both suites alone reach all of the changed files; cargo mutants on the changed lines leaves no survivor. Clippy, tests of symbiote-adapter-cli, symbiote-sim and symbiote, verify, docs and Verus pass on macOS arm64.
 - id: T-BUG-PLAN-NAMES-WRONG-PORT-ERROR-FIRST
   title: Name the first problem of a plan with too many links
@@ -295,7 +295,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/fix/plan-task-stopped-after-five-minutes
   git_base_revision: 9f29b31bb0449914d822046cfccd4afd310bb05d
-  git_head_revision: 4cee88eff0fe1d4493232703a6a64159fc5c138c
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: The job and the process runner both get the maximum of the adapter, one hour. The real sym finished a stand-in worker that took 320 seconds. does_not_end_a_worker_before_the_limit_of_its_task checks the limit of the real runner. GPT wrote the tests of both suites through sym run-plan with rti as the gate. a_task_may_take_twenty_minutes in apps/symbiote/tests/integration/app_dst/long_task.rs passes without should_panic, and failed before. The tests of symbiote, clippy, docs, verify, commit-msg and rti passed on macOS arm64; CI runs the rest. The option, the soft limit and the limit of gates moved to T-ADD-TASK-TIMEOUT-OPTION.
 - id: T-ADD-TASK-TIMEOUT-OPTION
   title: Let the user set the time limit of a plan task
@@ -306,7 +306,7 @@ tasks:
   - T-BUG-PLAN-TASK-HAS-FIVE-MINUTES
   git_branch: dkubb/add/task-timeout-option
   git_base_revision: 09302fa288f289c64c8370d8cd5cda61f58da8eb
-  git_head_revision: f5e2c5aca4c1105b15c5d782d25f467eb38371d0
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Written by GPT through sym run-plan with a gate, and corrected by a second pass that tried to break it. With the real sym and stand-in processes: a worker of 30 seconds with PT6S was stopped after 7 seconds and left no process, a worker of 6 seconds with PT10S got one warning and ended well, a gate of 30 seconds with PT6S was stopped after 6 seconds, PT2H was refused, and a resume with another limit was refused with both values. The fixed tests alone and the property tests alone each reach every region, function, line and branch of apps/symbiote/src. The tests of symbiote, clippy, docs, verify and commit-msg passed on macOS arm64; CI runs the rest. rti could not judge the change, because older test modules in the changed files have no public owner; cargo mutants checked it instead: of 93 mutations, 54 did not compile, 34 were caught, 3 failed tests and then ran into the time limit, and 2 survived. Tests in both suites now catch each of these 2.'
 - id: T-BUG-RESUME-BLAMES-PLAN-FOR-CHANGED-GATES
   title: Name the gates in the error of a resume if they changed
@@ -335,7 +335,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/fix/review-proptest-axiom-fn
   git_base_revision: 25a2bf7bf8f1f28270bcd14fe6cb20170ec06b4e
-  git_head_revision: 96c156fe915488ef660260235416551871b553f9
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: Verified on macOS arm64 at 96c156fe915488ef660260235416551871b553f9. Reproduced ident="fn" collision under PROPTEST_CASES=30000 before fix. Audited all 6 files in crates/symbiote-babl-runner/tests/property/ and fixed keyword collisions in is_added_verus_escape_line and is_added_unsafe_code_line by prefixing standalone benign identifiers with id_, added unit boundary tests for bare axiom modifiers (fn, proof, spec, broadcast) and non-keyword forms, and passed PROPTEST_CASES=5000 across 5 seeds plus PROPTEST_CASES=30000. Passed cargo xtask ci (16/16 Verus crates, 0 errors), cargo xtask deny, 100.00% 4-axis fixed and seed-0 property coverage, diff-scoped cargo xtask rti (exit 0), and dual sym run-plan cross-model reviews (gpt-6.3-astra and gemini-4-neon-medium, both VERDICT CLEAN).
 - id: T-BUG-REVIEW-READS-DO-NOT-USE-AS-USE
   title: Read a rule not to use a thing as a rule against it
@@ -385,7 +385,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/fix/status-of-unstarted-session
   git_base_revision: cbc4ca6c9516fe0e7022073100f4ff4717c74d46
-  git_head_revision: 4fbd7e3ce1e60d95c203c2d684763dc57c3ad493
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Fixed sym status, run-plan --resume, and sym reconcile on unstarted state directories missing event_log.jsonl (4fbd7e3ce): added Verus-verified EventLogTailHealth (Clean/TornTrailingLine/Missing, +16 obligations -> symbiote floor 1068) and unified missing-log classification into validate_session_state_readonly with fail-closed allowlist is_unstarted_dir_without_event_log (empty dir or 0-byte regular contexts.jsonl only; missing event_log.jsonl beside plan_bindings.json, artifacts/, provenance.jsonl, or non-empty/non-regular contexts.jsonl fails closed as damage across all three commands) plus require_non_empty_event_snapshot(EmptyStateAction::{Resume, Reconcile}); removed #[should_panic] from status_explains_a_session_that_never_started, added lockstep @APP-43 in spec/features/app.feature, tightened app_dst.rs power-loss zero-event acceptance to require StatusDisposition::NotStarted and EventLogTailHealth::Missing with seeds 14/26/32 passing; sibling sweep confirmed zero other existing-session readers in apps/symbiote/src. Verified: Verus symbiote 1068/1068 (0 errors/escapes/auto-triggers), 635 passed symbiote nextest + 19 verus_runner tests, independent 4-axis coverage on symbiote (0R/0F/0L/0B on both fixed and seed-0 property suites across all 25 files), cargo mutants --in-diff 5/5 viable caught / 0 missed independently on both fixed and seed-0 property suites, clippy (--all-targets, --all-features, --no-default-features), fmt-check, docs, doc-build, verify, deny, and commit-msg PASS.'
 - id: T-ADD-DST-APP-SEED-WINDOWS
   title: Add app crash, resume, and power-loss tracks to DST seed windows
@@ -398,7 +398,7 @@ tasks:
   - T-BUG-STATUS-OF-UNSTARTED-SESSION
   git_branch: dkubb/add/dst-app-seed-windows
   git_base_revision: 6a2c26aa4a478cdf19aa94fa7cfc0b6f8c023f0d
-  git_head_revision: 0dd152db41e1e4ddb8d47a7992f3a05862232a24
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Extracted shared symbiote-sim::seed_window runner with injectable ClockPort elapsed_ms receipts, added seed_window::app_crash_and_resume and seed_window::app_power_loss tracks (@APP-44) in apps/symbiote/tests/integration/app_dst.rs, and wired all 34 tracks (32 sim + 2 app) with slowest-first throughput reporting into cargo xtask dst. Verified fmt-check, verify (including check_blackbox_unit_prop_imports with public symbiote_sim:: imports), clippy, nextest across symbiote-sim/symbiote/xtask, live bounded cargo xtask dst --start-seed 1 --seeds 2 --trials 1 across all 34 tracks, 100.00% independent fixed & seed-0 property coverage, and 0 missed mutants (26/26 caught in seed_window.rs, 21/21 caught in dst.rs).'
 - id: T-BUG-TELEMETRY-FLOODS-OUTPUT
   title: Print fewer progress lines for a running worker
@@ -428,7 +428,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/fix/silent-stop
   git_base_revision: 33c18dc483f3096184559ac2e7e5b95ba0710f69
-  git_head_revision: 2b11c2831e803bc503e1023500b7f90a803f9334
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: sym drove GPT on this in two runs; the first one ran out of time. With the real sym in a macOS sandbox that refuses /bin/kill, a worker that ended by itself gives the event worker_stop_unconfirmed with the task, the reason and the last error, and no further worker_telemetry; without --json one plain line says it; a usual run gives no such event. Before the fix the same check found about 340 worker_telemetry lines in 20 seconds and no message. The repro a_stop_that_nothing_confirms_is_reported passes without its mark and checks nine notices in an hour of simulated time. Clippy, all tests of the workspace, verify and docs pass on macOS arm64, each suite alone reaches all of the changed files, and cargo mutants on the changed lines leaves no survivor.
 - id: T-BUG-WATCH-DOES-NOT-SYNC-DIRECTORIES
   title: Keep the log and artifacts of sym watch when the power is lost
@@ -444,7 +444,7 @@ tasks:
   - T-BUG-DST-SEED-WINDOW-IGNORED
   git_branch: dkubb/fix/watch-dst-failure-witness
   git_base_revision: 7014de371616451df6a3daf50ea81f77e69238de
-  git_head_revision: 192d92f876323e0ee1a94bd03d5c071a358d41ae
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Fixed sym watch losing DST failure witnesses and pass outputs (19f4d20ed..192d92f87): added closed DstFailureScope (SingleSeed/WholeWindow) and DstFailureWitness parsing raw stdout/stderr DST-FAILURE lines before truncation, replaced non-exhaustive witness serialization with exhaustive encode_repro_witness_json (also serializing affected_crates and linked_tags), added Verus-verified bounded_output_split_budgets persisting atomic SHA-256 pass outputs to <signal_log_dir>/artifacts/sha256_<64-hex> after scratch worktree cleanup, attached ReproWitness::DstSeed linked to @SIM-30 with ArtifactDigest, removed #[should_panic] from a_failed_sweep_records_the_failing_seed, added lockstep @WATCH-10 in spec/features/watch.feature and golden fixture watch_dst_failure_witness_v1.jsonl, ratcheted symbiote Verus floor to 1052, and verified zero remaining non-exhaustive ReproWitness encoders or truncated-before-parse failure sites via backtested sibling-sweep probe. Verified: Verus symbiote 1052/1052 (0 errors/escapes/auto-triggers), 634 passed symbiote nextest + 19 verus_runner tests, 100.00% 4-axis coverage (0R/0F/0L/0B) independently on both fixed and seed-0 property suites across all 25 apps/symbiote/src files, clippy (--all-targets, --all-features, --no-default-features), fmt-check, docs, doc-build, verify, deny, and commit-msg PASS.'
 - id: T-BUG-WATCH-PASSES-BECOME-WEAKNESSES
   title: Make no proposals from checks of sym watch that passed
@@ -463,7 +463,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/fix/watch-non-ascii-output
   git_base_revision: 19d2bc0360693d0fe57ecc2b2a451ec28191b318
-  git_head_revision: 4e2a9859ddb4291ed70747b8abb3354a65b59eff
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Commit 1 ff21e0126d034ce842f233f83844636f3e39b264 (tree 23af7d0d3d320db5ff41cf56617dbafc530af987: preserved verin::domain SignalSummary with Verus-verified try_from_lossy and total from_lossy_with_fallback proving self-contained spec_is_maximal_bounded_summary escape-before-truncation without splitting escapes, total watch::format_pass_summary and telemetry::sanitize_signal_summary, mapped embedded control characters to spaces in watch::parse_dst_failure_line, delegated review::bounded_signal_summary, updated @WATCH-15 and @BABL-10 specs clarifying Unicode C1 control-character spaces vs non-control non-ASCII escaping in active voice, docs/verification.md, unlocked a_failure_with_an_accented_letter_does_not_stop_the_watch, added exact 508-byte overlong witness and structured C1-control regression assertions, and unit, property, and integration tests covering all hex digits 0..=f) and Commit 2 4e2a9859ddb4291ed70747b8abb3354a65b59eff (PRODUCT_TREE 63be89d95dc994aa8046ed87b7d7be82b8a2c210: symbiote-babl Verus obligation floor 581 to 598 in xtask/src/verus_runner.rs). Per-commit RTI on macOS arm64: Commit 1 working_tree 23af7d0d3d320db5ff41cf56617dbafc530af987 PASS (8/8 exit 0, 8/8 unit=true property=true combined=true, 23/23 mutants closed, 0 survivors: domain::SignalSummary::try_from_lossy run-enEnFK 0/0, domain::SignalSummary::from_lossy_with_fallback run-rEGK5t 2/2 proof, review::bounded_signal_summary run-D1vVQJ 1/1 structure, telemetry::sanitize_signal_summary run-lba1z7 1/1 structure, telemetry::build_operational_signal_event run-nQzvlE 2/2, watch::parse_dst_failure_line run-fa2p9s 12/12, watch::format_pass_summary run-xdGOHp 4/4, watch::emit_signal_record_from_parts run-Qv4lbF 1/1 structure), Commit 2 range Commit1..Commit2 run-B9oXmG PASS (0 selected workspace functions, skipped xtask/src/verus_runner.rs non-workspace Cargo package, working_tree 63be89d95dc994aa8046ed87b7d7be82b8a2c210), and Commit 2 PRODUCT_TREE 63be89d95dc994aa8046ed87b7d7be82b8a2c210 PASS (8/8 exit 0, 8/8 unit=true property=true combined=true, 23/23 mutants closed, 0 survivors: domain::SignalSummary::try_from_lossy run-Z1IFiu 0/0, domain::SignalSummary::from_lossy_with_fallback run-hBnsdY 2/2 proof, review::bounded_signal_summary run-vnG2lz 1/1 structure, telemetry::sanitize_signal_summary run-jXjUCF 1/1 structure, telemetry::build_operational_signal_event run-yJVuir 2/2, watch::parse_dst_failure_line run-fj5GDd 12/12, watch::format_pass_summary run-NDs8kO 4/4, watch::emit_signal_record_from_parts run-00UdqL 1/1 structure). Gates PASS on PRODUCT_TREE 63be89d95dc994aa8046ed87b7d7be82b8a2c210 and final HEAD: cargo xtask ci PASS (all 16 Verus packages 6524 verified, 0 errors, 0 escapes, 0 auto-chosen triggers, symbiote-babl 598 >= 598, symbiote-babl-runner 877 >= 877), cargo xtask deny PASS (advisories, bans, licenses, sources ok), cargo xtask coverage --fixed PASS (workspace 73162/9598/75573/8636 100.00%, xtask 21879/1803/20021/5006 100.00%, 0 misses), and PROPTEST_RNG_SEED=0 cargo xtask coverage --property PASS (workspace 73162/9598/75573/8636 100.00%, xtask 21879/1803/20021/5006 100.00%, 0 misses). Follow-up tasks T-SWEEP-NON-ASCII-SIGNAL-SUMMARIES and T-RATCHET-NON-ASCII-SIGNAL-SUMMARIES registered in plan.yaml.'
 - id: T-BUG-WRITERS-SHARE-NESTED-DIRECTORIES
   title: Refuse concurrent writers in nested directories
@@ -478,8 +478,12 @@ tasks:
 - id: T-BUG-ZERO-BYTE-IN-TASK-TEXT-STOPS-AGY
   title: Let a task text with a zero byte reach agy
   description: 'Maturity: publishable. @PLAN-04 accepts escaped \0 in a task description and dry-run passes, but agy passes the prompt via argv (--print=...) which cannot carry a NUL byte, failing at runtime with spawn_failed while codex (stdin) succeeds. Repro: passes_an_escaped_nul_in_a_description_to_agy in apps/symbiote/tests/integration/task_outcome.rs (remove should_panic with the fix; keep checking successful dispatch). Minimal scope: preserve @PLAN-04 YAML parsing and persisted task text in plan_bindings.json, refuse NUL bytes in CliArg construction, and handle NUL cleanly at the agy prompt transport boundary (for example escaping or stdin transport if supported, checking prompt size afterward) without restricting other providers or adding speculative prompt-format machinery. Pass cargo xtask ci, cargo xtask coverage, and cargo xtask commit-msg.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  evidence: 'Enforced NUL-free CommandArg and CommandArgs with compile-time and runtime validation, added lossless Verus-verified control-character quoting on PromptText, updated render_task_instructions and steering guidance rendering with post-quoting prompt size enforcement and preserved plan_bindings.json compatibility, removed should_panic on passes_an_escaped_nul_in_a_description_to_agy, added @APP-53 and @ACLI-06 scenarios, filed T-SWEEP-NUL-SAFE-PROCESS-AND-PROMPT-BOUNDARIES, passed dual cross-model reviews (Codex + Agy CLEAN), cargo xtask ci, Verus, strict 100.00% 4-axis fixed and seed-0 property coverage, per-commit publishable gate, and commit-msg.'
+  git_branch: dkubb/fix/zero-byte-task-text-agy
+  git_base_revision: 7cb919dcb3777d780cba8d6f79c07cd57c226dfd
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
 - id: T-CHANGE-DETECTOR-RESULTS-TO-PROVE-THE-RUN
   title: Let a clean detector run say what it checked
   description: 'Maturity: publishable. Structural task: three open flaws are one problem, that nothing found looks the same as did not look. DetectorRunOutcome in crates/symbiote-babl-runner/src/backtest.rs has DidNotRun, but Clean has no content, so a scan of no files, an unknown lint and a build that broke half way all end as Clean or Findings. A wrong verdict then becomes evidence for or against a rule. Goal: a run can only be clean if it says what it checked. Suggested design: (1) Give Clean and Findings a value that proves the run: what was looked at (number of files, crates or tests, never zero) and that the requested rule was known to the tool. Make it possible to build only from the output of the tool, not from an exit code. (2) Replace classify_detector_run by one reader for each tool (Clippy, ast-grep, tests, dst) that returns this value or a reason why there is none, and show the user that reason. (3) Model the type with verin and state in Verus that no verdict follows without such a value for both commits, next to the present proofs for BacktestEvaluation. (4) Look at sym watch for the same: a pass that covered nothing must not count as passed. T-BUG-WATCH-PASSES-BECOME-WEAKNESSES is a neighbour, not a part of this. (5) Write the rule into @BABL-21. Old records of verdicts stay readable. After this, T-BUG-BACKTEST-ACCEPTS-SCAN-OF-NO-FILES, T-BUG-BACKTEST-ACCEPTS-UNKNOWN-LINT and T-BUG-BACKTEST-ACCEPTS-BROKEN-BUILD are small; they depend on this task and keep their tests and their notes about each tool. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verus and cargo xtask commit-msg.'
@@ -590,7 +594,7 @@ tasks:
   git_branch: dkubb/add/symbiote-context
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-context
   git_base_revision: 81dc2c79f81075ebd67164724db606acffffc07b
-  git_head_revision: f6b1e6eed9fe3dfd807116a81b481567c87881e1
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD f6b1e6e: cargo xtask ci PASS, Verus 67 verified/0 errors/0 triggers, llvm-cov 100.00% (488/488 regions, 58/58 fns, 286/286 lines, 0 missed branches), 17 Gherkin scenarios.'
 - id: T-DRILL-CLEAN-ROOM-REBUILD-PROVIDER-CONTRACT
   title: Run Mode-A clean-room rebuild rehearsal on provider-contract
@@ -605,7 +609,7 @@ tasks:
   git_branch: dkubb/add/symbiote-event-log
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-event-log
   git_base_revision: 81dc2c79f81075ebd67164724db606acffffc07b
-  git_head_revision: 9373a60bd4e25eb6c308943cd6eb4ed0c11f6d0f
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 9373a60: 13 atomic commits, cargo xtask ci PASS, Verus 60 verified/0 errors/0 triggers, llvm-cov 100.00% (338/338 regions, 47/47 fns, 284/284 lines, 0 missed branches), 12 Gherkin scenarios.'
 - id: T-MODEL-BABLF-SIGNAL-EVENT-SCHEMA
   title: Add Tier-2 crates/symbiote-babl with Verus-verified signal, claim-lifecycle, and trade-off event schema
@@ -614,7 +618,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/add/babl-signal-event-schema
   git_base_revision: f02582af003d87a3d69e16086c8b4449895c558e
-  git_head_revision: 988121ba98a9b260521bd066c06a360706a38e96
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Added Tier-2 #![no_std] Sans-I/O crate crates/symbiote-babl (c0c33f7cf..988121ba9) with verin-bounded, Verus-verified closed sets (WorkStratum, ClaimStatus, PreventionLayer, SignalSource, HumanVerdict, SignalBodyKind), bounded domains, BoundedUniqueList (#[verifier::type_invariant]), ReproWitness, PreferenceTension, TradeOffCaseStudy, typed SignalEvent with explicit FormatVersion wire discrimination, golden V1 JSON fixtures, SignalLog over symbiote-event-log, lockstep spec/features/babl.feature (@BABL-01..@BABL-08), and Verus obligation floor (207). Verified: Verus 207 verified / 0 errors (0 escapes, 0 auto-triggers), 100.00% 4-axis coverage (0 missed regions/functions/lines/branches) independently on both cargo xtask coverage --fixed and cargo xtask coverage --property across all 14 workspace crates and xtask, cargo xtask lint, test, doc-build, docs, deny, verify, cargo-mutants on symbiote-babl (131 tested: 29 caught, 102 unviable, 0 missed), and cargo xtask rti --function on all 7 proofs::check_* functions (unit=true, property=true, combined=true, 0 survivors).'
 - id: T-ADD-LIVE-TELEMETRY-SIGNAL-EMITTER
   title: Wire SoftLimitObserver and run-plan telemetry into append-only babl-f Observed signal log
@@ -625,7 +629,7 @@ tasks:
   - T-MODEL-BABLF-SIGNAL-EVENT-SCHEMA
   git_branch: dkubb/add/live-telemetry-signal-emitter
   git_base_revision: 86124377e0b482c203b7abe7883a28e13d3d8ba1
-  git_head_revision: c1e6f24d48faab9e420bba46d3eeab4540ee0826
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Implemented EventLogSoftLimitObserver and FileSignalLog in crates/symbiote-runtime/src/babl_signal.rs, RunPlanTelemetryEmitter in apps/symbiote/src/telemetry.rs wired into plan_runner/execution.rs and session.rs, deterministic simulator coverage in crates/symbiote-sim/src/babl_telemetry.rs, FormatVersion::V1 JSONL golden fixtures, and lockstep @BABL-09..@BABL-12 scenarios in spec/features/babl.feature (60ad3e49c..c1e6f24d4, merged via 88e650c3e). Verified: Verus 0 errors/escapes/auto-triggers (symbiote-runtime 635, symbiote-sim 44, symbiote 916 combined), 100.00% 4-axis coverage (0 missed regions/functions/lines/branches) independently on both cargo xtask coverage --fixed and cargo xtask coverage --property across all 14 workspace crates and xtask, cargo xtask fmt-check, docs, doc-build, verify, deny, and commit-msg PASS.'
 - id: T-ADD-SYM-WATCH-CORE-LOOP
   title: Add v0 sym watch local post-push listener over immutable detached worktrees
@@ -636,7 +640,7 @@ tasks:
   - T-MODEL-BABLF-SIGNAL-EVENT-SCHEMA
   git_branch: dkubb/add/sym-watch-core-loop
   git_base_revision: 86124377e0b482c203b7abe7883a28e13d3d8ba1
-  git_head_revision: e2e57572883bcd81a6b540f00e923c99676d4dcb
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Added v0 sym watch post-push listener in apps/symbiote/src/watch.rs (50cedd574..e2e575728) with verin-bounded domain types and closed sets, injectable ProcessRunner/ClockPort/TempIdPort/DrainWaitPort/interrupt seams, detached immutable worktrees with isolated CARGO_TARGET_DIR, budgeted verify and bounded dst passes, FormatVersion::V1 append-only babl-f JSONL signal log with causal chaining, mid-cycle preemption and deterministic scratch cleanup, CLI --json output with checked-in V1 fixtures, and lockstep spec/features/watch.feature (@WATCH-01..@WATCH-05). Verified: Verus 751 verified / 0 errors (0 escapes, 0 auto-triggers), 529 passed nextest tests, 100.00% 4-axis coverage (0 missed regions/functions/lines/branches) independently on both fixed and seed-0 property suites on symbiote, cargo xtask fmt-check, docs, doc-build, verify, deny, and commit-msg PASS.'
 - id: T-ADD-SYM-WATCH-CONTINUOUS-EXPLORATION
   title: Add persistent seed cursors, dst-cov plateau detection, and diff-scoped dst-mutants to sym watch
@@ -648,7 +652,7 @@ tasks:
   - T-ADD-SYM-WATCH-CORE-LOOP
   git_branch: dkubb/add/sym-watch-continuous-exploration
   git_base_revision: 9d68f596f16f8e53412aa3bb1e8269d345425b89
-  git_head_revision: 1300f42aaaeb4a5ea2f34f319cdaaec360c46327
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Extended sym watch in apps/symbiote/src/watch.rs (756d679ce..1300f42aa) with Verus-verified non-overlapping per-commit SeedWindow cursors rehydrated from babl-f-signals.jsonl (lemma_consecutive_seed_windows_disjoint), continuous --continuous mode with WatchExplorationMode/WatchProbeCadence/WatchWindowBudgetMs/DstCovReading types, periodic dst-cov plateau probes (SignalSource::DstCov), diff-scoped dst-mutants surviving mutant probes (SignalSource::DstMutants, ReproWitness::SurvivingMutant), strict per-cycle budgets and clean push preemption via injectable ClockPort/ProcessRunner seams, checked-in V1 continuous JSON/JSONL golden fixtures, lockstep spec/features/watch.feature (@WATCH-06..@WATCH-08), and ratcheted symbiote Verus obligation floor to 991. Verified: Verus symbiote 991 verified / 0 errors (0 escapes, 0 auto-triggers), 582 passed symbiote nextest tests + 19 verus_runner tests, 100.00% 4-axis coverage (0 missed regions/functions/lines/branches) independently on both fixed and seed-0 property suites on symbiote, clippy (--all-targets, --all-features, --no-default-features), cargo xtask fmt-check, docs, doc-build, verify, deny, and commit-msg PASS.'
 - id: T-PETRI
   title: Implement symbiote-petri Colored Hierarchical WorkflowNet with Verus proofs
@@ -658,7 +662,7 @@ tasks:
   git_branch: dkubb/add/symbiote-petri
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-petri
   git_base_revision: 81dc2c79f81075ebd67164724db606acffffc07b
-  git_head_revision: af453778cecbfb7d8021003935eb26591ac0629e
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD af45377: 11 atomic commits, cargo xtask ci PASS, Verus 73 verified/0 errors/0 triggers, llvm-cov 100.00% (1037/1037 regions, 110/110 fns, 862/862 lines, 0 missed branches), 12 Gherkin scenarios.'
 - id: T-ATLAS
   title: Implement symbiote-atlas externalized Pattern catalog and JSON Schema export
@@ -670,7 +674,7 @@ tasks:
   git_branch: dkubb/add/symbiote-atlas
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-atlas
   git_base_revision: e4947db947cd8b965653c990387899c193d6bfbb
-  git_head_revision: 3010b8c3debe1aabffb54a068c35c3278926f218
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-PETRI
     revision: af453778cecbfb7d8021003935eb26591ac0629e
@@ -688,7 +692,7 @@ tasks:
   git_branch: dkubb/add/symbiote-kernel
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-kernel
   git_base_revision: d70878ab1444f6543025652cc6d74440caf26eeb
-  git_head_revision: 7a597c90338f537a9ae67c060e2a1a00f20b7452
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-PETRI
     revision: af453778cecbfb7d8021003935eb26591ac0629e
@@ -812,7 +816,7 @@ tasks:
   git_branch: dkubb/add/symbiote-scheduler
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-scheduler
   git_base_revision: b65a592a50f0606a7d6a945fd73e862d2d85172b
-  git_head_revision: 5bf061fb6571d44ad16c721f1c9ac9f90baeeab2
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-KERNEL
     revision: 7a597c90338f537a9ae67c060e2a1a00f20b7452
@@ -830,7 +834,7 @@ tasks:
   git_branch: dkubb/add/symbiote-runtime
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-runtime
   git_base_revision: 5bf061fb6571d44ad16c721f1c9ac9f90baeeab2
-  git_head_revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-KERNEL
     revision: 7a597c90338f537a9ae67c060e2a1a00f20b7452
@@ -852,7 +856,7 @@ tasks:
   git_branch: dkubb/add/symbiote-adapter-cli
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-adapter-cli
   git_base_revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
-  git_head_revision: 91c29bf588fc63c20c5e638e064cc0d6f6e6f505
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-RUNTIME
     revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
@@ -869,7 +873,7 @@ tasks:
   git_branch: dkubb/add/symbiote-adapter-llm
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-adapter-llm
   git_base_revision: 14836e025205ef676699b5e602dd4ee25a6e7c5e
-  git_head_revision: 5c21705754c7e12ed36e63c218ed33cdc1eeb699
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-RUNTIME
     revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
@@ -940,7 +944,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/add/xtask-preferences-union
   git_base_revision: efd811695d37cbf0c19f1701ee1e83d13d4d4257
-  git_head_revision: c1b88d297f01ba220076a1c412942f8f407c9f45
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Added Verus-verified WorkStratum closed set in xtask/src/domain.rs; extended VerifyCheckDescriptor (30 verify checks) with stratum, rule, and distinction prose; added 1:1 WORKSPACE_LINT_DESCRIPTORS (18 rustc/clippy lints) and CARGO_DENY_RULE_DESCRIPTORS (6 deny rules) plus structured note: prose metadata across all 15 rules in rules/ast-grep/primitive-obsession.yml enforced by check_preferences_union_provenance; added cargo xtask preferences [--stratum <L4|L3|L2|L1>] printing the complete Deterministic Tools U Residual Prose union; graduated 13 100%-mechanized preferences out of spec/PREFERENCES.md (-177 lines); updated skills/symbiote-sdlc/ (separate SDLC commit) for per-iteration capture, shift-left graduation, and periodic full-union alignment/contradiction audits. Verified: Verus xtask 627 verified / 0 errors, xtask 392/392 tests, xtask 4-axis llvm-cov 100.00% (0/0/0/0 missed), cargo xtask docs, cargo xtask verify, cargo xtask deny, and cargo xtask commit-msg PASS.'
 - id: T-SDLC-STRATIFY-AND-DISCOVERY-LANE
   title: Stratify symbiote-sdlc and PREFERENCES into L4-L1, add Discovery Mode, and define babl-f pack schema
@@ -949,7 +953,7 @@ tasks:
   assignee: https://github.com/dkubb
   git_branch: dkubb/add/sdlc-stratify-and-discovery-lane
   git_base_revision: 749ec8227e07e411ee1737731020f04876cd9c4c
-  git_head_revision: 536d7fa5068e2394997df526f981c866bdcce54a
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Tagged all 35 spec/PREFERENCES.md entries and every rubric/checklist section across skills/symbiote-sdlc/ with L4-L1 Work Strata (L4 Governance, L3 Architecture and Boundaries, L2 Contracts and Data Models, L1 Concrete Execution and Triage) plus a Stratum Loading Index validated via lower-power flash_lite read-back probe; added the three-stage Discovery Mode lane (provisional Explore -> Extract -> Clean-Room Regenerate) to skills/symbiote-sdlc/references/triad-and-glossary.md; defined the minimal portable babl-f SDLC Pack manifest schema in skills/symbiote-sdlc/references/babl-f-pack-schema.md with skills/symbiote-sdlc/ as the seeded reference pack and bumped metadata.version to 2026-12-v4. Verified: cargo xtask docs, cargo xtask verify, and cargo xtask commit-msg PASS.'
 - id: T-ADD-FOREIGN-BABLF-CROSS-REVIEW-RUNNER
   title: Add read-only sym review --pack cross-review runner for pluggable babl-f SDLC packs
@@ -961,7 +965,7 @@ tasks:
   - T-MODEL-BABLF-SIGNAL-EVENT-SCHEMA
   git_branch: dkubb/add/foreign-bablf-cross-review-runner
   git_base_revision: 86124377e0b482c203b7abe7883a28e13d3d8ba1
-  git_head_revision: 96afaa456bd8820e2225b3ec463a7286ef91405e
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Added read-only sym review --pack cross-review runner in apps/symbiote/src/review.rs (a6bbed102..96afaa456, merged via 0b805e638) with fail-closed yaml-rust2 babl-f.pack.yaml validation, selective active-stratum rubric loading, read-only pinned BASE..HEAD Git inspection, FormatVersion::V1 Observed/Inferred findings with source_pack provenance, local preference conflict detection emitting first-class ClaimStatus::Contested PreferenceTension events, checked-in V1 JSON/JSONL golden fixtures, and lockstep spec/features/review.feature (@REVIEW-01..@REVIEW-05). Verified: Verus symbiote 916 verified / 0 errors (0 escapes, 0 auto-triggers), 100.00% 4-axis coverage (0 missed regions/functions/lines/branches) independently on both cargo xtask coverage --fixed and cargo xtask coverage --property across all 14 workspace crates and xtask, cargo xtask fmt-check, docs, doc-build, verify, deny, and commit-msg PASS.'
 - id: T-ADD-BABLF-PROMOTION-AND-COMPACTION-ENGINE
   title: Add deterministic babl-f clustering, prevention-ladder promotion, compaction, and human ruling CLI
@@ -974,7 +978,7 @@ tasks:
   - T-ADD-FOREIGN-BABLF-CROSS-REVIEW-RUNNER
   git_branch: dkubb/add/bablf-promotion-and-compaction-engine
   git_base_revision: ad5a354e8ffeba6cd7460b2fde003e648e9ef126
-  git_head_revision: 350348c65cb73218f99d7c09b9c4b10aca912a97
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Added pure no_std Sans-I/O babl-f promotion, clustering, alignment, and compaction engine in crates/symbiote-babl (99bf4fadd..350348c65) and CLI subcommands sym babl-f report, propose (fail-closed DryRun default + explicit --record), and decide in apps/symbiote/src/babl_f.rs with Verus-verified monotone prevention-ladder routing, non-suppressed Orthogonal Challenges lane, cross-preference alignment checks and mutation-gated CompactionProposal generation, human ruling application with trade-off case studies and preference supersession/retirement transitions, checked-in V1 JSON golden fixtures (babl_f_report_v1.json, babl_f_propose_v1.json, babl_f_decide_v1.json), lockstep spec/GLOSSARY.md + spec/features/babl.feature (@BABL-13..@BABL-19), and ratcheted Verus obligation floors (symbiote-babl 207 -> 315, symbiote 991 -> 1026). Verified: Verus full workspace 14/14 packages PASS (symbiote-babl 315/315, symbiote 1026/1026, 0 errors, 0 escapes, 0 auto-triggers), 681 passed nextest tests + 19 verus_runner tests, 100.00% 4-axis coverage (0 missed regions/functions/lines/branches) independently on both fixed and seed-0 property suites across all files in symbiote-babl and symbiote, cargo-mutants on proofs.rs 19 caught / 0 missed, clippy (--all-targets, --all-features, --no-default-features), cargo xtask fmt-check, docs, doc-build, verify, deny, and commit-msg PASS.'
 - id: T-ADD-HISTORICAL-BACKTEST-AND-TOOL-SYNTHESIS
   title: Add automated <fix-commit>~1 backtest harness and opt-in sandboxed autofix burn-down
@@ -985,7 +989,7 @@ tasks:
   - T-ADD-BABLF-PROMOTION-AND-COMPACTION-ENGINE
   git_branch: dkubb/add/historical-backtest-and-tool-synthesis
   git_base_revision: 8eb1c096e6aad433ad7de53d4128e956ebfe660b
-  git_head_revision: e9a9e863a96b884a8dfc661956dfdecf4ff494a8
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Added pure no_std Sans-I/O historical backtest and burn-down domain types and Verus proofs in crates/symbiote-babl/src/backtest.rs and proofs.rs (be7c68d98..e9a9e863a) plus sym babl-f backtest harness and opt-in sandboxed burn-down in apps/symbiote/src/backtest.rs reusing injectable ProcessRunner, ClockPort, and TempIdPort seams: spins up temporary detached worktrees at <fix-commit>~1 and <fix-commit> with isolated CARGO_TARGET_DIR and guaranteed cleanup, measures pre-fix catch witness, post-fix false positives, and MaintenanceFootprint, logs FormatVersion::V1 ToolCandidateBacktested SignalEvents, enforces Verus-verified BurndownGateStatus requiring ClaimStatus::Accepted ratification and rejecting protected/invalid branches before queueing dag-chart plan tasks or running cargo clippy --fix / ast-grep --rewrite on an isolated draft branch without mutating main, includes checked-in V1 golden JSON fixtures (babl_f_backtest_v1.json, babl_f_backtest_burndown_v1.json), lockstep spec/GLOSSARY.md + spec/features/babl.feature (@BABL-20..@BABL-22), and ratcheted Verus obligation floors (symbiote-babl 315 -> 491, symbiote 1026 -> 1038). Verified: Verus full workspace 14/14 packages PASS (symbiote-babl 491/491, symbiote 1038/1038, 0 errors, 0 escapes, 0 auto-triggers), 716 passed nextest tests + 19 verus_runner tests, 100.00% 4-axis coverage (0 missed regions/functions/lines/branches) independently on both fixed and seed-0 property suites across all files in symbiote-babl and symbiote, cargo-mutants on proofs.rs 19 caught / 0 missed, cargo xtask rti --function PASS on all 4 new proofs::check_* wrappers, clippy (--all-targets, --all-features, --no-default-features), cargo xtask fmt-check, docs, doc-build, verify, deny, and commit-msg PASS.'
 - id: T-ARCH-TELEMETRY-AND-SELF-LEARNED-TOOLS
   title: Add telemetry plugins and three-tier self-learned service tooling
@@ -1005,7 +1009,7 @@ tasks:
   - T-ADD-HISTORICAL-BACKTEST-AND-TOOL-SYNTHESIS
   git_branch: dkubb/fix/babl-lifecycle-and-superseded
   git_base_revision: 7014de371616451df6a3daf50ea81f77e69238de
-  git_head_revision: 68b0ce470b994451f2d7b57f4221d1ab21da91bc
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'macOS (arm64): allowed mod admit outside macros in xtask/src/hygiene.rs, fixed SignalLog::admit to enforce check_claim_transition against replay-projected effective_status(EventId) with canonical mod admit RTI layout, added active_contested_tensions() and twin projection fixes in engine.rs and preference.rs, proved BoundedUniqueList pairwise distinctness in Verus (symbiote-babl 501 verified, 0 errors, floor bumped 491->501), added HumanVerdict::Superseded across babl/proofs/engine/preference/CLI/specs, added GlossaryScope::Babl moving all 22 symbiote-babl terms out of core (including review.feature and watch.feature), and registered async sibling-sweep T-SWEEP-BABL-PROJECTION-LIFECYCLE. Verified on 68b0ce470: cargo xtask coverage --fixed PASS (workspace 61671/8108/64013/6644 100.00% 0 missed; xtask 19922/1643/18185/4702 100.00% 0 missed), cargo xtask coverage --property (seed 0) PASS (workspace 61671/8108/64013/6644 100.00% 0 missed; xtask 19922/1643/18185/4702 100.00% 0 missed), isolated per-public-function cargo xtask rti 0 survivors across effective_status/active_contested_tensions/effective_claim_status/check_cross_preference_alignment/check_human_verdict_status/resolve_preference_states/parse_human_verdict_arg and SignalLog::admit covered (unit=true, property=true, combined=true; 0 viable survivors, 2 unviable E0624 private-constructor mutants VMR-3c4cdb720dc3b589 and VMR-ec9275494352f5c2 on sealed Accepted::new), cargo xtask ci (including fmt-check, lint, check, tests, docs, verify, commit-msg, verus 14/14 packages) PASS.'
 - id: T-ARCH-WAVE-BC-SEAMS-AND-SIGNAL-STORE
   title: Extract SignalLogStore port and Tier 2/3 orchestration out of Tier 5 apps/symbiote
@@ -1016,7 +1020,7 @@ tasks:
   - T-BUG-BABL-LIFECYCLE-AND-SUPERSEDED
   git_branch: dkubb/refactor/arch-wave-bc-seams-and-signal-store
   git_base_revision: 0d3fb193601db32679159938b8d9b2058fe7fb63
-  git_head_revision: e20185b18de5d5685609837832070e02d4b98799
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'macOS (arm64): (1) 10feb0523: Defined injectable SignalLogStore port in crates/symbiote-runtime/src/babl_signal.rs with FileSignalLogStore (exclusive OS file lock, atomic rollback, torn-tail recovery, LockHeld/Poisoned variants), InMemorySignalLogStore, allocate_next_signal_id, EventLogSoftLimitObserver::from_store, released telemetry FileSignalLogStore lock before finalize_plan_summary_dyn on both normal completion and finish_budget_stop_dyn (with LockHeld regression test), registered SignalLogStore in PUBLIC_TRAIT_MANIFEST + composition_root + docs/architecture.md + spec/GLOSSARY.md, added SimSignalLogStore with seeded fault injection in crates/symbiote-sim/src/babl_telemetry.rs, and added STE-Strict @BABL-23..@BABL-25 @DST scenarios in spec/features/babl.feature bound in sim_scenarios.rs; (2) 41f7c98d6: Extracted Wave B/C orchestration (watch preserving 750cef68d seed-cursor harness-failure protection and a08b02987 per-commit CommitBuildCache reuse, review, babl_f, backtest, telemetry) out of Tier 5 apps/symbiote into dedicated Tier 3 crate crates/symbiote-babl-runner (tier=3, verus.verify=true, #![forbid(unsafe_code)]) behind injectable SignalLogStore/ClockPort/ProcessRunner/TempIdPort ports, wired run_babl_runner_orchestration_scenario into Tier 4 symbiote-sim, shrunk BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST by 10 entries with zero new entries, routed GlossaryScope::Babl + Runtime in glossary.rs, updated docs/architecture.md + docs/verification.md + README.md, and conserved Verus floors across origin/main 0d3fb1936 (symbiote 1103->582, symbiote-babl-runner 521, 582+521=1103, symbiote-adapter-cli 678, symbiote-adapter-llm 298, xtask 745); (3) e20185b18: Split apps/symbiote/src/cli.rs (2,465 LOC) into focused apps/symbiote/src/cli/{mod,types,run,babl_f,watch,review}.rs submodules preserving exact CLI grammar, help text, exit codes, and V1/V2 goldens. Verified on e20185b18: cargo xtask coverage --fixed PASS (workspace and xtask 100.00% 4-axis, 0 missed), cargo xtask coverage --property (seed 0) PASS (workspace and xtask 100.00% 4-axis, 0 missed), cargo xtask deny PASS, cargo xtask ci PASS (fmt-check, lint, check, test, docs, doc-build 16 crates, verify, commit-msg, verus 16/16 packages 0 errors: symbiote 582>=582, symbiote-babl-runner 521>=521, symbiote-adapter-cli >=678, symbiote-adapter-llm >=298, symbiote-runtime >=240, symbiote-sim >=14, xtask >=745), and isolated per-public-function cargo xtask rti PASS (0 survivors, unit=true, property=true, combined=true) across 10 newly added public functions (allocate_next_signal_id, lock_exclusive_file, record_review_signals_to_store, persist_soft_limit_crossings_with_store, execute_babl_f_report_with_store, execute_babl_f_propose_with_store, open_durable_telemetry_emitter, persist_soft_limit_crossings, run_babl_signal_store_fault_scenario, run_babl_runner_orchestration_scenario).'
 - id: T-Q-UNWIRED-ROUTING-AND-GEMINI
   title: 'Question: Wire or prune unwired symbiote-atlas/routing, GeminiWorkerPort, and CurlHttpTransport lateral debt'
@@ -1035,7 +1039,7 @@ tasks:
   git_branch: dkubb/add/symbiote-sim
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-sim
   git_base_revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
-  git_head_revision: 461a274e560e823cd810d007e9987b3704aa3d6f
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-RUNTIME
     revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
@@ -1054,7 +1058,7 @@ tasks:
   git_branch: dkubb/add/symbiote-app
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-app
   git_base_revision: 5c21705754c7e12ed36e63c218ed33cdc1eeb699
-  git_head_revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-RUNTIME
     revision: 5654f5255e6849cab23cb7cc6ac56d9b9f448b51
@@ -1086,7 +1090,7 @@ tasks:
   git_branch: dkubb/add/primitive-obsession-audit
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-audit-verin
   git_base_revision: d209b107c2cd87153c6a2ef3d8c6b538fbda8839
-  git_head_revision: 2d211a6dd0f63cea7c1b2e20436af847114f482a
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-APP
     revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
@@ -1109,7 +1113,7 @@ tasks:
   git_branch: dkubb/add/continuous-dst-expansion
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-dst-continuous
   git_base_revision: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
-  git_head_revision: 78596b6d9995f0d6a33aa83a9e325f58a4aeaf56
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-APP
     revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
@@ -1206,7 +1210,7 @@ tasks:
   git_branch: dkubb/change/harden-primitives
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-harden-primitives
   git_base_revision: 33f2a9c5b7618d25033906c2bef4a319cea74051
-  git_head_revision: 6625bfed60cc55abf2f7f20b8c18db22e7e82821
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-AUDIT-VERIN
     revision: 2d211a6dd0f63cea7c1b2e20436af847114f482a
@@ -1222,7 +1226,7 @@ tasks:
   git_branch: dkubb/fix/async-blocked
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-async-blocked
   git_base_revision: 22559a4e732766013c2705f8c26ba6e16eb9053c
-  git_head_revision: 011d12accfc90c9bff748ec571931f7d189c86c3
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 011d12accfc90c9bff748ec571931f7d189c86c3: 3 atomic commits introducing HaltKind closed set (Stuck|Idle) so SessionHalted(Blocked) is compile-time unrepresentable, fixing one_poll_late (@APP-09), keeping apps/symbiote at 0 primitive-audit findings; sibling audit identified adapter_chaos.rs:484 Blocked handling -> folded into T-SIM-STORE-FAULTS; cargo xtask ci + deny PASS.'
 - id: T-KERNEL-CAUSAL
   title: Harden kernel replay causality and ExecutionView ergonomics
@@ -1234,7 +1238,7 @@ tasks:
   git_branch: dkubb/change/kernel-replay-causality
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-kernel-causal
   git_base_revision: d8c83ca35c3b490e99ed639d3762e4e4ffc1b5ad
-  git_head_revision: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-APP
     revision: 443bf5a1239b9840be9aa1148d8b371e4773e7b6
@@ -1250,7 +1254,7 @@ tasks:
   git_branch: dkubb/fix/cancel-confluence-sweep
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-sweep-cancel-confluence
   git_base_revision: b4d8b5ab6a7a19ddb99c63a3551b6f280c666282
-  git_head_revision: 5867359373fa8eb545a802d630dfb438f8def2a3
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 5867359373fa8eb545a802d630dfb438f8def2a3: un-ignored submitted_phase_cancel_replays_confluently_across_concurrent_job_running (passes cleanly after T-KERNEL-CAUSAL 369094a); independent 16-variant Fact audit uncovered 3 sibling replay-confluence classes with 5 verified failing reproducers in symbiote-sim/src/oracle.rs -> linked Sibling Bug 1 (child-scope exit vs concurrent ops) to T-BUG-SCOPE-RETIREMENT, added T-BUG-SPLICE-CAUSALITY and T-BUG-LATE-NOTIF-CONFLUENCE.'
 - id: T-BUG-PERSIST-ATOMICITY
   title: Fix split-brain live state on EventLogStore write failure
@@ -1262,7 +1266,7 @@ tasks:
   git_branch: dkubb/fix/persist-atomicity
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-persist-atomicity
   git_base_revision: 43b1093e408ea03a3cda9609faba4e9192b90676
-  git_head_revision: db64536eb436ce5d9024c1c570a8e539b91f00f0
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   git_prerequisites:
   - id: T-KERNEL-CAUSAL
     revision: 80bb2dc77061cff1ab4b7b65bfb1d534b4cc03c7
@@ -1278,7 +1282,7 @@ tasks:
   git_branch: dkubb/fix/scope-retirement
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-scope-retirement
   git_base_revision: 7ed676a081313f9650da9d6635bf3b02376288b5
-  git_head_revision: 22559a4e732766013c2705f8c26ba6e16eb9053c
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 22559a4e732766013c2705f8c26ba6e16eb9053c: 4 atomic commits introducing Verus-verified ScopeOutputState and ScopeDrainState, fixing audit_nested_terminal (@RT-10, @KERNEL-12) and un-ignoring all 3 child_scope_exit_replays_confluently_* tests in oracle.rs; symbiote-kernel Verus proofs grew to 156 verified/0 errors (582 total across workspace); cargo xtask ci + deny PASS; 100.00% fn / 100.00% line kernel coverage.'
 - id: T-BUG-SPLICE-ADMISSION
   title: Prevent permanently pending invalid expansion splice refusal loops
@@ -1290,7 +1294,7 @@ tasks:
   git_branch: dkubb/fix/splice-admission
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-splice-admission
   git_base_revision: 88691578d50e227b22d317886a4e677e1829db5a
-  git_head_revision: ab654e0a74549e5843ea0a4af37af265e2f4a974
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD ab654e0a74549e5843ea0a4af37af265e2f4a974: 6 atomic commits adding Verus-verified ExpansionState/SpliceAdmissibility/SpliceRejectionReason, Command::RejectSplice, Fact::SpliceRejected, and rejected_splices_at_current_revision causal tracking; fixed audit_splice_too_large (@KERNEL-13, @RT-11) with pure-causal replay confluence; symbiote-kernel Verus proofs grew to 208 verified/0 errors (634 total); 100.00% line/fn coverage on state/proofs/protocol; cargo xtask ci + deny + primitive-audit PASS.'
 - id: T-BUG-SPLICE-CAUSALITY
   title: Fix pre-splice JobCreated/CompositeEntered pure-causes replay confluence
@@ -1302,7 +1306,7 @@ tasks:
   git_branch: dkubb/fix/splice-causality
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-splice-causality
   git_base_revision: 7719eb8d525021b244f793f8645f946a653ace5d
-  git_head_revision: 0551a5d945083d665622988ef11e3f78790a83a1
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 0551a5d945083d665622988ef11e3f78790a83a1: 4 atomic commits generalizing ScopeState structural_readers_at_current_revision (JobCreated/CompositeEntered/SpliceRejected) cited by SpliceAdmitted in BTreeSet order, removing synthetic Section 2 from oracle.rs, upgrading dedup_causes to O(n log n); 500-seed sweep passed 30000 pure-Fact::causes() confluence trials; symbiote-kernel 100.00% line/fn coverage; cargo xtask ci + deny PASS.'
 - id: T-BUG-LATE-NOTIF-CONFLUENCE
   title: Canonicalize concurrent LateNotificationRecorded ordering in ExecutionState
@@ -1314,7 +1318,7 @@ tasks:
   git_branch: dkubb/fix/late-notif-confluence
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-late-notif
   git_base_revision: cdf3d152af9e7d91391f168de7aac1a499678d87
-  git_head_revision: 5e6219ca2cf6fc42dfd7940714bd369bc2c9eee8
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 5e6219ca2cf6fc42dfd7940714bd369bc2c9eee8: 2 atomic commits encapsulating JobState::late_notifications in SortedEventIds (binary-search canonical ascending EventId order), adding late_notifications directly to StateFingerprint, and un-ignoring concurrent_late_notifications_converge_to_identical_view (0 ignored bug reproducers left); symbiote-kernel 100.00% fn/line coverage; cargo xtask ci + deny PASS.'
 - id: T-BUG-MARKING-CANONICAL
   title: Canonicalize Marking<T> as sorted multiset and harden StateFingerprint oracle
@@ -1326,7 +1330,7 @@ tasks:
   git_branch: dkubb/fix/marking-canonical
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-marking-canonical
   git_base_revision: 8fa739266493fdffebd3aa328bf8580b3036af4e
-  git_head_revision: 9a37d69dda23279454dc81107c5139c489cd3912
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 9a37d69: 2 atomic commits enforcing canonical sorted-multiset Marking<T> (including serde normalization) and upgrading StateFingerprint to an exhaustive 15-field ExecutionView-equivalence oracle with zero local sorting; 500-seed sweep (6000 sessions, 30000 confluence trials) PASS; symbiote-petri 100.00% coverage and 0 primitive-audit findings; cargo xtask ci + deny PASS.'
 - id: T-BUG-REPORT-DURABILITY
   title: Fix Coordinator report buffering, pre-flight input check, and repeat refusal persistence
@@ -1338,7 +1342,7 @@ tasks:
   git_branch: dkubb/fix/report-durability
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-report-durability
   git_base_revision: 06804411b8361630752ed73b0a5a86d3135a0ce6
-  git_head_revision: 74d7afc87f3ba63727a6f4f43ee2cc9b9c21ebc9
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 74d7afc87f3ba63727a6f4f43ee2cc9b9c21ebc9: 5 atomic commits skipping persist on repeat refusals (@EL-04, @KERNEL-02), buffering pending_report across transient StoreError (@RT-09), pre-flighting derive_effective_input with Created->ValidationRejected retirement on overflow (@RT-12), and guarding translate_worker_success on Running phase (@RT-13); 99.93% line coverage across event-log/kernel/runtime; cargo xtask ci + deny + primitive-audit PASS.'
 - id: T-BUG-COMPOSITE-JOIN-OVERFLOW
   title: Fix Coordinator wedge on multi-input Composite join ContextError::LimitExceeded
@@ -1350,7 +1354,7 @@ tasks:
   git_branch: dkubb/fix/composite-join-overflow
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-composite-join-overflow
   git_base_revision: 704c4b5f2589004e52bff0dfdeee518c076c646d
-  git_head_revision: a59ca05aaf97edf3abb6a4b402b70e190a235016
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD a59ca05aaf97edf3abb6a4b402b70e190a235016: 4 atomic commits adding CompositeEntryRejectionReason, Verus ScopeAction::RejectCompositeEntry proofs (symbiote-kernel 223 verified/0 errors, 649 total), Command::RejectCompositeEntry / Fact::CompositeEntryRejected with structural-reader causal tracking, and Coordinator isolation of overflowing composite joins (@KERNEL-14, @RT-14); 100% production line coverage; cargo xtask ci + deny + primitive-audit PASS.'
 - id: T-BUG-KERNEL-CODEX
   title: 'Fix Codex kernel/petri findings: factorial matching, replay integrity, revision exhaustion, PETRI-10'
@@ -1362,7 +1366,7 @@ tasks:
   git_branch: dkubb/fix/kernel-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-kernel-codex
   git_base_revision: 6fce561c4d8f1ed4e26919bfb84ccb5e6c077fda
-  git_head_revision: 4ee3bb4182e387a2595146f1c9bf514352027a78
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 4ee3bb4182e387a2595146f1c9bf514352027a78: 6 atomic commits replacing factorial find_matching_indices with polynomial guard-reservation matcher, enforcing CausalDepth + replay_with_max_events, proving RevisionSpaceExhausted Verus law (kernel 226 verified), tightening PETRI-10 commutation, and proving fresh-ID pigeonhole cardinality (petri 83 verified, eliminating all 5 unwrap_or fallbacks); 662 total Verus proofs/0 errors; petri 100% cov & 0 primitive-audit findings; cargo xtask ci + deny PASS.'
 - id: T-BUG-RUNTIME-CODEX
   title: 'Fix Codex runtime/adapter/app findings: recovery context check, dispatch leak, report guards, bounds'
@@ -1374,7 +1378,7 @@ tasks:
   git_branch: dkubb/fix/runtime-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-runtime-codex
   git_base_revision: 3b1ed279e6f079b1016a5e83a5d5b100f5297942
-  git_head_revision: 7b4762bd40cc13cd6ccf6524b7336d10d6cb4785
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 7b4762bd40cc13cd6ccf6524b7336d10d6cb4785: 10 atomic commits fixing Coordinator::recover IncompleteContextRecovery (@RT-15), fallible translate_worker_success, DispatchRejected cleanup with pending_dispatch_failure (@RT-16), Created-phase WorkerReport::Failed guard (@RT-13), CapacityExceeded retaining pending_report, compile-time cross-layer HttpBody/CommandStdin/ScopeRollupList bounds, eager responses_url() validation, and multi-exit-token Context::join (@APP-10); coordinator.rs 100% fn / 0 uncovered prod lines; apps/symbiote 0 primitive-audit findings; cargo xtask ci + deny PASS.'
 - id: T-ADAPTER-ASYNC
   title: Make CliWorkerPort and OpenResponsesWorkerPort non-blocking with concurrent dispatch
@@ -1386,7 +1390,7 @@ tasks:
   git_branch: dkubb/change/adapter-async
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-adapter-async
   git_base_revision: f42392b63fc1e35636e0077e86dedb3dfd9aeab9
-  git_head_revision: 49bdf082df9a5ec05dd60639dbef4b565958d3d4
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 49bdf082df9a5ec05dd60639dbef4b565958d3d4: 6 atomic commits adding ProcessSpawner/StdSpawnedProcess (non-blocking try_wait, pipe threads, real Child::kill() proven on sleep 30 in @ACLI-10), CapabilityTaskRouter (SyntheticOutcome + isolated WorkingDir in @ACLI-11), ConcurrentCliWorkerPort (@ACLI-09), HttpTransportSpawner/CurlSpawnedRequest, and ConcurrentOpenResponsesWorkerPort (@ALLM-09..10); #![forbid(unsafe_code)], zero new primitive-audit warnings, 96.92% line coverage across both adapters; cargo xtask ci + deny PASS.'
 - id: T-BUG-ADAPTER-ASYNC-HARDEN
   title: Harden async adapter pipe polling, cancel failures, context framing, and BlockedCounts
@@ -1398,7 +1402,7 @@ tasks:
   git_branch: dkubb/fix/adapter-async-harden
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-adapter-async-harden
   git_base_revision: a51741b37df42b8998dcd80329858cacac6cf01b
-  git_head_revision: 0cfc07da0712c34c0ad1f96caba3b44728c7dffc
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'WAIVED (pre-2026-12-v3 historical completion): HEAD 0cfc07da (9 atomic commits); per-task gate receipts were not recorded in plan.yaml or Git commit trailers at completion time. Audited under T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY.'
 - id: T-BUG-ADAPTER-KILL-CODEX
   title: Fix StdSpawnedProcess kill state loss, overflow polling, and cancel retry
@@ -1410,7 +1414,7 @@ tasks:
   git_branch: dkubb/fix/adapter-kill-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-adapter-kill-codex
   git_base_revision: 1733245725937ec077d9cc66e41f98e56c2d1661
-  git_head_revision: 86749e76ecaf13907a1d9b8f81fa67ca6bab6af1
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'WAIVED (pre-2026-12-v3 historical completion): HEAD 86749e76 (7 atomic commits); per-task gate receipts were not recorded in plan.yaml or Git commit trailers at completion time. Audited under T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY.'
 - id: T-DDD-SEMANTIC-AUDIT
   title: Tighten core DDD abstractions and simplify public interfaces
@@ -1431,7 +1435,7 @@ tasks:
   git_branch: dkubb/change/ddd-semantic-audit
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-ddd-semantic-audit
   git_base_revision: e29bdaa3270372e661801a4500d361eb84fe3261
-  git_head_revision: f42392b63fc1e35636e0077e86dedb3dfd9aeab9
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD f42392b63fc1e35636e0077e86dedb3dfd9aeab9: 17 atomic commits sealing WitnessedTransition pub(crate) non-Clone, wrapping RetrySafetyEvidence in NonZeroU64 RetryWitnessId with compile-time Option niche proofs and snake_case wire tags, unifying derive_composite_entry_input in kernel, forwarding all child exit tokens (monotone Pending->Returned), introducing Verus-verified BlockedCounts (symbiote-scheduler 0 primitive-audit findings), explicit is_all_scopes_drained gate, and Codex Pass #2 fixes; 689 Verus proofs/0 errors; 100% production line coverage in kernel and runtime; cargo xtask ci + deny PASS.'
 - id: T-BUG-COMPOSITE-ENTRY-AUTH
   title: Enforce authoritative composite entry outcome and context in kernel
@@ -1443,7 +1447,7 @@ tasks:
   git_branch: dkubb/fix/composite-entry-auth
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-composite-entry-auth
   git_base_revision: 0ff7b1d2ec200cf8e3efe04dc0d604ce9ce578a2
-  git_head_revision: 8e5325d23ee11df50b277f6aa8d3c4e55ccecb23
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'WAIVED (pre-2026-12-v3 historical completion): HEAD 8e5325d2 (8 atomic commits); per-task gate receipts were not recorded in plan.yaml or Git commit trailers at completion time. Audited under T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY.'
 - id: T-OPT-SIM-SWEEP-PROPTEST-RUNTIME
   title: Reduce slow symbiote-sim sweep property test runtime in CI
@@ -1467,7 +1471,7 @@ tasks:
   git_branch: dkubb/add/plan-to-petri
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-plan-to-petri
   git_base_revision: e5571ccd3041c05bd01fa6b757d81715de1fbef1
-  git_head_revision: 7b3e6e6eb881e8c6b305abe22a062ba639cc4984
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'HEAD 7b3e6e6eb881e8c6b305abe22a062ba639cc4984: 7 atomic commits adding #![no_std]+alloc zero-new-dep crate crates/symbiote-plan (strict YAML parser, acyclic TaskGraph + PlanFilter, WorkflowNet compiler with 1-in/1-out edge places + PlanStepKind, @PLAN-01..08 including live plan.yaml dogfood); 148 Verus proofs/0 errors (837 total across workspace), 100% fn & prod line coverage, 0 primitive-audit findings; cargo xtask ci + deny PASS.'
 - id: T-BUG-PLAN-PARSER-CODEX
   title: Fix Codex symbiote-plan parser and PlanTopology findings
@@ -1479,7 +1483,7 @@ tasks:
   git_branch: dkubb/fix/plan-parser-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-plan-parser
   git_base_revision: 509fd371bae3697e2d3565450daa4187f2db2eb3
-  git_head_revision: fbec6863a60235f95c38aa68c4b1a4c7b606b2bb
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'WAIVED (pre-2026-12-v3 historical completion): HEAD fbec6863 (10 atomic commits); per-task gate receipts were not recorded in plan.yaml or Git commit trailers at completion time. Audited under T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY.'
 - id: T-BUG-PLAN-PARSER-W2
   title: Fix bare-CR line splitting, blank-line block indent, NBSP trim, and DAG edge bound in symbiote-plan
@@ -1491,7 +1495,7 @@ tasks:
   git_branch: dkubb/fix/plan-parser-w2
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-plan-parser-w2
   git_base_revision: 8b59f294750311ab51c97874724ca31d965cf4cd
-  git_head_revision: c8701ae265507b9fa3b2e100b34c5207528b7084
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'WAIVED (pre-2026-12-v3 historical completion): HEAD c8701ae2 (14 atomic commits); per-task gate receipts were not recorded in plan.yaml or Git commit trailers at completion time. Audited under T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY.'
 - id: T-STORE-DURABLE
   title: Add durable on-disk EventLogStore and ContextStore for crash-safe CLI sessions
@@ -1503,7 +1507,7 @@ tasks:
   git_branch: dkubb/add/store-durable
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-store-durable
   git_base_revision: e5571ccd3041c05bd01fa6b757d81715de1fbef1
-  git_head_revision: 0ff7b1d2ec200cf8e3efe04dc0d604ce9ce578a2
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'WAIVED (pre-2026-12-v3 historical completion): HEAD 0ff7b1d2 (7 atomic commits); per-task gate receipts were not recorded in plan.yaml or Git commit trailers at completion time. Audited under T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY.'
 - id: T-BUG-STORE-DURABLE-CODEX
   title: Harden durable store atomicity, deny_unknown_fields, locks, and coordinator pre-checks
@@ -1515,7 +1519,7 @@ tasks:
   git_branch: dkubb/fix/store-durable-codex
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-store-durable-codex
   git_base_revision: 30dd786718d1acc2a9309fb084ce7853f7e42fb5
-  git_head_revision: fbb5cf34c40d9ce1ebc588c0297653b0e9a85422
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'WAIVED (pre-2026-12-v3 historical completion): HEAD fbb5cf34 (20 atomic commits); per-task gate receipts were not recorded in plan.yaml or Git commit trailers at completion time. Audited under T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY.'
 - id: T-BUG-REPORT-ACK-RECOVERY
   title: Fix stranded completed jobs after failed terminal write and restart
@@ -1530,7 +1534,7 @@ tasks:
   git_branch: dkubb/fix/report-ack-recovery
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-bug-report-ack-recovery
   git_base_revision: 8e5325d23ee11df50b277f6aa8d3c4e55ccecb23
-  git_head_revision: 65c5f4b4cde4483be4829a68efc9c1906a20558e
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'WAIVED (pre-2026-12-v3 historical completion): HEAD 65c5f4b4 (10 atomic commits); per-task gate receipts were not recorded in plan.yaml or Git commit trailers at completion time. Audited under T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY.'
 - id: T-RUN-PLAN-CLI
   title: Add symbiote run-plan and status CLI commands for self-hosted agy DAG execution
@@ -1549,7 +1553,7 @@ tasks:
   git_branch: dkubb/add/run-plan-cli
   git_worktree_path: /Users/dkubb/workspace/dkubb/symbiote-2026-dec-wt-run-plan-cli
   git_base_revision: 748b954443f5b60418bef97765ce0ccbe1860cca
-  git_head_revision: 81c54f47fbeb6406f0bd948acc40b8b979b2d03c
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'WAIVED (pre-2026-12-v3 historical completion): HEAD 81c54f47 (13 atomic commits); per-task gate receipts were not recorded in plan.yaml or Git commit trailers at completion time. Audited under T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY.'
 - id: T-SWEEP-NON-ASCII-SIGNAL-SUMMARIES
   title: Fix non-ASCII summary and mutant spec siblings found in T-BUG-WATCH-STOPS-AT-NON-ASCII-OUTPUT sweep
@@ -1607,7 +1611,7 @@ tasks:
   - T-BUG-BABL-LIFECYCLE-AND-SUPERSEDED
   git_branch: dkubb/add/verify-blackbox-unit-prop-imports
   git_base_revision: 549a713b5ad24707a4e7367ea502c5ed877216f5
-  git_head_revision: a4697becbfb966b1192b7bfdf5ddcd7aa87d751c
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'macOS (arm64): cleaned all 14 crates/symbiote-babl/tests/{unit,property}/*.rs files to public symbiote_babl:: imports (enabled under #[cfg(test)] via extern crate self as symbiote_babl; dead empty-input fallbacks removed from pub(crate) bounded_rule_id/bounded_summary/bounded_rationale and covered via public APIs, leaving zero allowlist entries for symbiote-babl); added native syn AST + macro-token check check_blackbox_unit_prop_imports in xtask/src/verify_checks/blackbox_imports.rs with sorted 296-entry shrinking allowlist BLACKBOX_UNIT_PROP_IMPORT_ALLOWLIST and provenance in VERIFY_CHECK_DESCRIPTORS/ALLOWLIST_PROVENANCE_DESCRIPTORS; documented active check in separate atomic commit across skills/symbiote-sdlc/references/gates.md and spec/PREFERENCES.md. Verified on 2108dabf2: cargo xtask ci PASS (4695 workspace + 558 xtask tests, fmt-check, lint, check, docs, doc-build, verify, commit-msg); cargo xtask verus PASS (14/14 workspace packages + xtask, 0 errors; symbiote-babl 501>=501, xtask 657>=419); cargo xtask coverage --fixed PASS (workspace 62048/8142/64374/6702 100.00% 0 missed; xtask 20357/1675/18583/4812 100.00% 0 missed); cargo xtask coverage --property (PROPTEST_RNG_SEED=0) PASS (workspace 62048/8142/64374/6702 100.00% 0 missed; xtask 20357/1675/18583/4812 100.00% 0 missed); isolated per-public-function cargo xtask rti PASS with 0 survivors on preference::check_cross_preference_alignment and preference::resolve_preference_states (unit=true, property=true, combined=true; engine::apply_human_ruling covered unit=true/property=true/combined=true with 0 viable survivors and 2 unviable Rust 2024 let-chain `||` syntax mutants VMR-62e5ff43e1eb3f3c and VMR-7fbdd63b80e57575).'
 - id: T-REFACTOR-EXTERNAL-BLACKBOX-RTI-TESTS
   title: 'Remove #[path] test mounts from src/ using external black-box unit and property [[test]] binaries'
@@ -1640,7 +1644,7 @@ tasks:
   - T-ADD-DST-APP-SEED-WINDOWS
   git_branch: dkubb/add/dst-hunter-canary
   git_base_revision: 131afe3b4c7521fa89c1e68498e5536e0fc5f385
-  git_head_revision: ab73d13cfbbeb63c96fc5f52b635e63dace4bbbb
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Added strictly opt-in cargo xtask dst-canary (excluded from cargo xtask ci, guarded by unit test) with Verus-verified DstCanaryTarget/DstCanarySelection/CanaryWindowSize/CanaryPassBudgetSecs (xtask Verus floor raised 674 -> 745, 0 errors/escapes/auto-triggers), @SIM-37 spec + executable bindings across symbiote-sim and apps/symbiote, docs/verification.md, justfile, and AGENTS.md. Executed live end-to-end canaries across all three planted-defect tracks (kernel_commands, durable_worlds, app_crash_and_resume at seed 3 in window 2 [2..4), plus live post-PR-#83 kernel canary in 5m11s): all three passed window 1 [0..2), failed window 2 (oracle_failed) with DstSeed ReproWitness + SHA-256 artifact, reproduced identically via logged replay command, surfaced in sym babl-f report --json (clusters + orthogonal_challenges), and cleaned up unconditionally. Verified fmt-check, clippy, nextest, 100.00% independent 4-axis fixed & seed-0 property coverage across xtask, 54/54 viable mutants caught (0 missed) in dst_canary.rs and 0 missed in domain.rs, docs, doc-build, verify, deny, and commit-msg.'
 - id: T-SDLC-DST-HUNT-OPERATING-LOOP
   title: Add the DST hunt operating loop to symbiote-sdlc
@@ -1651,7 +1655,7 @@ tasks:
   - T-VERIFY-DST-HUNTER-CANARY
   git_branch: dkubb/add/dst-hunter-canary
   git_base_revision: 30b11520ac34ebec30a7b5b138f3fd660d7a4d47
-  git_head_revision: 82468c1794fc9b1cff2f7e0bb65380d5af724ed0
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: Added SDLC-only skills/symbiote-sdlc/references/dst-hunt-loop.md (explicit Dan start/restart authority gate, pre-flight cargo xtask dst-canary check, starting/observing/stopping sym watch, 4-step triage-and-bug-to-class pipeline, dst-cov + independent 4-axis fixed/property round coverage readings, and CPU/memory/disk bounds), wired into SKILL.md (2026-12-v6), gates.md (also fixing stale --confluence flag), and babl-f-pack-schema.md. Validated with lower-power read-back probe (6 clarity/stratum findings resolved before commit), cargo xtask docs, cargo xtask verify, cargo xtask fmt-check, cargo xtask commit-msg, and zero-clue audit PASS.
 - id: T-HARDEN-WATCH-EXECUTION-RECEIPTS-AND-CANARY
   title: Require versioned execution receipts in sym watch and verify canary digests
@@ -1670,7 +1674,7 @@ tasks:
   - T-SDLC-DST-HUNT-OPERATING-LOOP
   git_branch: dkubb/add/sdlc-current-state-docs
   git_base_revision: 5a5c2f88af1ce10632e9b371dc4a7b32f30017dd
-  git_head_revision: 8bfad99a946fa83c4678961d4e03fda6fbce83a6
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'macOS (arm64): bound portable sdlc section 7 current-state documentation rule as a thin Symbiote-local overlay in skills/symbiote-sdlc/SKILL.md (2026-12-v7), skills/symbiote-sdlc/references/recursive-ratchet.md, and spec/PREFERENCES.md (L4 Governance with full constraint provenance). Validated with lower-power (flash) read-back probe (clarified planned-task provenance tags, compact hard constraints visibility across L4-L1, and check_doc_repo_path_references link scope), dag-chart validate PASS, cargo xtask fmt-check PASS, cargo xtask docs PASS, cargo xtask verify PASS, and cargo test --manifest-path xtask/Cargo.toml (561/561 unit+property + 2/2 integration PASS).'
 - id: T-DOC-RETIRE-VERIN-FEATURE-REQUESTS
   title: Retire resolved docs/verin-feature-requests.md and remove verin_pin doc check
@@ -1696,7 +1700,7 @@ tasks:
   - T-SDLC-CURRENT-STATE-DOCS
   git_branch: dkubb/change/sdlc-rti-workflow
   git_base_revision: 6c77863cd96dd54c49724123ab5c45afff49ed9d
-  git_head_revision: 66833a9815995f3a054d23d1687ce1bb4ce23658
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'macOS (arm64): synced skills/symbiote-sdlc/SKILL.md (2026-12-v8) and skills/symbiote-sdlc/references/gates.md (§§ 3–5) as a thin overlay composing portable sdlc (2026-12-v4, references/verification-and-testing.md §§ 3, 5, 8) for the consolidated rti workflow. Validated with lower-power (flash) read-back probe (resolved 5 in-scope clarity findings: cargo xtask rti env/arg forwarding vs direct RTI_BIN, explicit #[path] mount and pub(crate) visibility bridge, gates.md §3 in L1 stratum index, PROPTEST_RNG_SEED=0 vs cargo xtask coverage --fixed reconciliation, and --capture-parent parent-checkout mechanics), dag-chart validate PASS, cargo xtask fmt-check PASS, cargo xtask docs PASS, cargo xtask verify PASS, cargo test -p symbiote-plan --test plan_scenarios plan_08 PASS, and cargo test -p symbiote --test app_scenarios app_11 PASS.'
 - id: T-EFF-LOCAL-XTASK-PACKAGE-FILTER-AND-RTI-EXIT
   title: Add -p crate filter to xtask test/verus and preserve rti exit codes
@@ -1714,7 +1718,7 @@ tasks:
   - T-SDLC-CONSOLIDATED-RTI-WORKFLOW
   git_branch: dkubb/change/sdlc-adversarial-review
   git_base_revision: 44539bbc23e7fd573c8091338eae0d458ff5332f
-  git_head_revision: 543e44eec8b9ea73f328cf7824e6d1f683ddf32b
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'macOS (arm64): synced skills/symbiote-sdlc/SKILL.md (2026-12-v9), skills/symbiote-sdlc/references/recursive-ratchet.md (§5), and skills/symbiote-sdlc/references/gates.md (§§ 1–5) with portable sdlc (2026-12-v5) two-tier pre-finalization adversarial cross-model review and finalized public rust-test-isolator (rti 0.1.0, 2a631a86) details (commits 2511ff5d2, 543e44eec). Validated with lower-power (flash) read-back probe (resolved 6 clarity findings), pre-finalization cross-model review (fresh internal Neon + external Codex gpt-6.3-astra; both returned VERDICT: CLEAN on 44539bbc2..543e44eec after resolving canonical commit ordering, atomic split, workspace-wide frontier triggers, RTI_PARENT_EVIDENCE/exit-code/clean-checkout accuracy, and phased wave consistency), skill git-review check-messages and check-dates PASS, dag-chart validate PASS, cargo xtask fmt-check PASS, cargo xtask docs PASS, cargo xtask verify PASS, cargo xtask commit-msg PASS, plan_08 PASS, and app_11 PASS.'
 - id: T-SDLC-BUG-SHIFT-LEFT-LADDER
   title: Codify shift-left bug-prevention ladder in PREFERENCES and symbiote-sdlc
@@ -1725,7 +1729,7 @@ tasks:
   - T-SDLC-ADVERSARIAL-REVIEW-AND-RTI-POLISH
   git_branch: dkubb/change/sdlc-bug-shift-left-ladder
   git_base_revision: d744b0d01c7485fe450b9d5b8e0dc4a41ff4fd3e
-  git_head_revision: db30db231d09cec57d1a91efaf46efdc96a09a7f
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Codified Dan''s ratified shift-left bug-prevention ladder (surface-hardening -> Type system -> Proofs -> Tests -> Lints) in spec/PREFERENCES.md (Section 1 L2 entry with full provenance and Section 4 cross-reference), skills/symbiote-sdlc/SKILL.md (bumped to 2026-12-v10), and skills/symbiote-sdlc/references/recursive-ratchet.md (distinguishing bug shift-left from prose-preference graduation) in db30db231. Validated with a flash read-back probe and pre-finalization cross-model review (Codex and fresh internal reviewer), folding all wording, active-voice, punctuation, checklist, and commit-message findings. Verified on macOS arm64: cargo xtask fmt-check, docs, verify, preferences --stratum L2, commit-msg, dag-chart validate, plan_08, and app_11 PASS. RTI/Verus/coverage N/A for SDLC/docs-only diff with zero Rust edits (full CI, coverage, and Verus gates run in PR CI). Recorded head: db30db231d09cec57d1a91efaf46efdc96a09a7f.'
 - id: T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER
   title: Unify shift-left ladder to Types, Proofs, Lints, Tests, Prose
@@ -1736,7 +1740,7 @@ tasks:
   - T-SDLC-BUG-SHIFT-LEFT-LADDER
   git_branch: dkubb/change/sdlc-five-rung-shift-left-ladder
   git_base_revision: 08f03121520a137f94e0f630f147d8394477b1e4
-  git_head_revision: 7bd88e5b47a86ffc0e4f14cb93061c341a2ca697
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Unified the split bug-prevention and prose-graduation ladders into Dan''s ratified five-rung shift-left ladder (Types -> Proofs -> Lints -> Tests -> Prose, converging with portable sdlc 2026-12-v6) across spec/PREFERENCES.md (preserving RuleId local:shift-left-bug-prevention-ladder and splitting stale test/proof owners so sym babl-f classifies test-only rules as Evaluation), skills/symbiote-sdlc/SKILL.md (bumped to 2026-12-v11), and skills/symbiote-sdlc/references/{recursive-ratchet,gates,dst-hunt-loop}.md in 663141088, and updated all 17 pending T-AUDIT-DATA-MODEL-* task contracts in plan.yaml in 7bd88e5b4. Validated with fresh flash read-back and pre-finalization cross-model review (fresh internal Neon VERDICT: CLEAN; Codex gpt-6.3-astra xhigh Round 3 VERDICT: CLEAN on exact tree 5ef1ad28ca586d5285ae5d47b542b971e87f32d8). Verified locally on macOS arm64: dag-chart validate, skill git-review check-messages/check-dates, cargo xtask docs, cargo xtask verify, cargo xtask commit-msg, and cargo xtask preferences --stratum L2 PASS (zero Rust changes; full CI runs on PR). Recorded head: 7bd88e5b47a86ffc0e4f14cb93061c341a2ca697.'
 - id: T-SDLC-ARCHIVE-COMPLETED-PLAN-TASKS-W4
   title: Archive completed plan.yaml tasks into docs/plan-archive.yaml (wave 4)
@@ -1747,7 +1751,7 @@ tasks:
   - T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER
   git_branch: dkubb/move/plan-archive-w4-ci-fail-fast
   git_base_revision: 9f29b31bb7521d1a385f9982c01f0772a30a4526
-  git_head_revision: 0951d0093fb9011f9294f1eb666bdb93c8fb20cc
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Host: macOS arm64. Losslessly moved 7 completed tasks (T-ADD-CI-CONFLICT-CHECK, T-BUG-MERGE-PR-PUSHES-REPLACED-HEAD, T-BUG-README-PLAN-EXAMPLE-IS-REFUSED, T-SDLC-ARCHIVE-COMPLETED-PLAN-TASKS-W3, T-SDLC-CONVERGENCE-AND-THINNING, T-SDLC-V14-CONVERGENCE-AND-TELEMETRY, T-SDLC-DOGFOOD-REVIEWS-VIA-SYM) with verified HEAD-ancestor git_head_revision, non-empty evidence, and zero pending or active transitive dependents from plan.yaml to docs/plan-archive.yaml in 0951d0093fb9011f9294f1eb666bdb93c8fb20cc (+71/-71 verbatim), freeing 3 PlanFork root slots and 6 PlanJoin leaf slots while preserving T-RUN-PLAN-CLI, T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER, and all transitive dependency closures. Verified dag-chart validate, cargo xtask verify, cargo xtask commit-msg, plan_08 live repository plan compile test, and skill git-review check-messages and check-dates.'
 - id: T-SDLC-PRUNE-SPECULATIVE-PLAN-FRONTIER
   title: Prune and tighten frontier plan.yaml tasks to strict bug and minimal scope
@@ -1758,7 +1762,7 @@ tasks:
   - T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER
   git_branch: dkubb/change/plan-frontier-scope
   git_base_revision: 1522088ccf51418a8ce9b5476661cc77556d001b
-  git_head_revision: 27fd8d5abf1d3ec1800c561d39e99f6e12a14765
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Pruned and tightened frontier plan.yaml tasks per Dan''s 2026-12-29 strict Bug vs. Missing Feature, deliberate Petri-net minimalism, and no-speculative-features rules: removed 5 speculative should_panic repro tests (27fd8d5abf1d3ec1800c561d39e99f6e12a14765), closed/deferred and archived 6 speculative/non-bug tasks to docs/plan-archive.yaml (T-BUG-LONG-PLAN-OUTGROWS-PROMPT, T-BUG-LONG-PLAN-OUTGROWS-CONTEXT, T-BUG-TOKENS-OF-CLI-PROVIDERS-ARE-LOST, T-BUG-REJECTED-PROPOSAL-BLOCKS-LATER-ONES, T-BUG-LONG-MODEL-STREAM-IS-REFUSED, T-ADD-PASSIVE-MULTI-DST-AND-PROPTEST-FLEET) while removing their 2 stale dependency edges and aligning T-TEST-REVIEW-AND-BABL-F-TOGETHER with terminal @BABL-02, and rewrote pending frontier tasks to strip unproposed scope creep (retaining origin/main''s completed T-BUG-ONE-FAILED-TASK-ENDS-SESSION and T-ADD-GATES-AFTER-TIME-LIMIT). Verified: Neon + Sol (via sym run-plan) reviews (Round 2 VERDICT: CLEAN), cargo fmt/clippy/nextest, dag-chart validate --require-evidence, cargo xtask docs, cargo xtask verify, cargo xtask commit-msg, and plan_08 PASS.'
 - id: T-SDLC-STRICT-BUG-VS-FEATURE-SCOPE
   title: Enforce strict bug vs missing feature boundary in symbiote-sdlc
@@ -1769,7 +1773,7 @@ tasks:
   - T-SDLC-FIVE-RUNG-SHIFT-LEFT-LADDER
   git_branch: dkubb/change/strict-bug-vs-feature-scope
   git_base_revision: b28ca33a90bcc4c195e6261fa8a08880698466a4
-  git_head_revision: a18e46507c31e341f338894b2b10ea3d1be405a6
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
   evidence: 'Updated spec/PREFERENCES.md section 4, AGENTS.md, and skills/symbiote-sdlc/ to 2026-12-v16 composing portable sdlc 2026-12-v11 (a18e46507c31e341f338894b2b10ea3d1be405a6): codified Dan''s strict Bug vs. Missing Feature boundary (only broken existing features with an established spec/invariant/contract/ratified intent qualify as T-BUG-*), Symbiote''s deliberately minimal declarative Petri-net identity vs imperative-harness stereotypes, current-featureset-first discipline for end-to-end workflows, and explicit Dan-intent gate for new Tier 6 feature proposals across spec/PREFERENCES.md section 4, AGENTS.md, SKILL.md, dst-hunt-loop.md section 4, gates.md section 9 (also refreshing whole-second ISO 8601 --task-timeout for completed T-BUG-PLAN-TASK-HAS-FIVE-MINUTES and T-ADD-TASK-TIMEOUT-OPTION), recursive-ratchet.md section 4, and babl-f-pack-schema.md. Verified: flash read-back, Neon Standard-tier review (4 findings resolved), Sol Standard-tier review dogfooded via sym run-plan --provider codex --model gpt-6.2-sol --worker-mode read-only (Round 1 2m10s 5 findings resolved; Round 2 41s VERDICT: CLEAN), mado check, cargo xtask docs, cargo xtask preferences --stratum L4, cargo xtask verify, cargo xtask commit-msg, plan_08 live repository plan compile test, and dag-chart validate --require-evidence PASS.'
 - id: T-VERIFY-SHIFT-LEFT-CLIPPY-AND-HONESTY
   title: Graduate allow_attributes and Result unwrap_or bans and fix verify honesty
