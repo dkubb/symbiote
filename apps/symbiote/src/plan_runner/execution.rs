@@ -37,7 +37,7 @@ use crate::session::{
     store_err_to_app,
 };
 
-use super::gate_worker::PlanGateWorkerPort;
+use super::gate_worker::{PlanGateWorkerPort, StopNotice};
 use super::ndjson::{
     WorkerTelemetryEvent, format_completed_ndjson, format_fact_progress_ndjson,
     format_halted_ndjson, format_in_doubt_halted_ndjson, format_interrupted_ndjson,
@@ -649,6 +649,7 @@ trait PlanCoordinatorOps: SyntheticInDoubtRecoveryOps {
     fn send_cancel(&mut self, job_id: JobId, signal: symbiote_runtime::CancelSignal);
     fn task_timeout(&self) -> TaskTimeout;
     fn next_gate_wait(&self) -> Duration;
+    fn unconfirmed_gate_stops(&self) -> Vec<StopNotice<'static>>;
     fn active_job_telemetry(&self) -> Vec<symbiote_adapter_cli::WorkerProgressTelemetry>;
     fn unconfirmed_stop(&self, job: JobId) -> Option<UnconfirmedStop<'_>>;
     fn failure_diagnostic(
@@ -722,6 +723,10 @@ where
 
     fn next_gate_wait(&self) -> Duration {
         self.worker().next_gate_wait()
+    }
+
+    fn unconfirmed_gate_stops(&self) -> Vec<StopNotice<'static>> {
+        self.worker().unconfirmed_gate_stops()
     }
 
     fn active_job_telemetry(&self) -> Vec<symbiote_adapter_cli::WorkerProgressTelemetry> {
@@ -900,40 +905,64 @@ impl TelemetryEmissionTracker {
                 continue;
             };
             // Keep the previous poll for soft-limit accounting without emitting a heartbeat.
-            let now = snapshot.elapsed_ms;
-            let _ = self.last_emitted.insert(job, (now, snapshot.bytes_observed));
-            let wait =
-                self.stops.entry(job).or_insert(StopWait { since_ms: now, next_notice_ms: now });
-            if now < wait.next_notice_ms {
-                continue;
-            }
-            // At 0, 10, 30, 70, ... seconds. A late poll skips missed reminders.
-            let waited_ms = now.saturating_sub(wait.since_ms);
-            wait.next_notice_ms = now.saturating_add(waited_ms).saturating_add(10_000);
-            let record = coord.view().job(job);
-            let task = record
-                .and_then(|record| {
-                    compiled_binding_for_job(
-                        params.compiled,
-                        record.scope,
-                        record.transition,
-                        Some(record.capability),
-                    )
-                })
-                .and_then(TaskBinding::task);
-            let (event, line) = format_worker_stop_unconfirmed(
-                snapshot,
-                &stop,
-                task,
-                record.and_then(|record| record.deadline_epoch_ms),
-                coord.task_timeout(),
-                waited_ms,
-                polls_left,
-            );
-            progress(&event);
-            if params.options.format == OutputFormat::Text {
-                drop(writeln!(warning_sink, "{line}"));
-            }
+            let elapsed_ms = snapshot.elapsed_ms;
+            let _ = self.last_emitted.insert(job, (elapsed_ms, snapshot.bytes_observed));
+            let notice = StopNotice {
+                job,
+                now_ms: elapsed_ms,
+                elapsed_ms,
+                timeout: coord.task_timeout(),
+                reason: stop.reason.class(),
+                diagnostic: stop.reason.summary(),
+                last_error: stop.last_error,
+                answer_held: stop.answer_held,
+                can_confirm: true,
+            };
+            self.emit_stop_notice(&notice, coord, params, polls_left, progress, warning_sink);
+        }
+        for gate in coord.unconfirmed_gate_stops() {
+            self.emit_stop_notice(&gate, coord, params, polls_left, progress, warning_sink);
+        }
+    }
+
+    fn emit_stop_notice(
+        &mut self,
+        notice: &StopNotice<'_>,
+        coord: &dyn PlanCoordinatorOps,
+        params: &PlanLoopParams<'_>,
+        polls_left: usize,
+        progress: &mut dyn FnMut(&str),
+        warning_sink: &mut dyn std::io::Write,
+    ) {
+        // Workers have a final elapsed sample. Gates use the run clock through confirmation.
+        let now = notice.now_ms;
+        let job = notice.job;
+        let wait = self.stops.entry(job).or_insert(StopWait { since_ms: now, next_notice_ms: now });
+        if now < wait.next_notice_ms {
+            return;
+        }
+        // At 0, 10, 30, 70, ... seconds. A late poll skips missed reminders.
+        let waited_ms = now.saturating_sub(wait.since_ms);
+        wait.next_notice_ms = now.saturating_add(waited_ms).saturating_add(10_000);
+        let record = coord.view().job(job);
+        let binding = record.and_then(|record| {
+            compiled_binding_for_job(
+                params.compiled,
+                record.scope,
+                record.transition,
+                Some(record.capability),
+            )
+        });
+        let (event, line) = format_worker_stop_unconfirmed(
+            notice,
+            binding,
+            record.and_then(|record| record.deadline_epoch_ms),
+            waited_ms,
+            polls_left,
+        );
+        progress(&event);
+        if params.options.format == OutputFormat::Text {
+            drop(writeln!(warning_sink, "{line}"));
         }
     }
 
@@ -1006,12 +1035,13 @@ fn emit_progressed_fact_dyn(
         }
         _ => (None, None),
     };
-    let completed_telemetry = match accepted.payload() {
+    let completed_job = match accepted.payload() {
         Fact::JobSucceeded { job, .. }
         | Fact::JobFailed { job, .. }
-        | Fact::JobCancelled { job, .. } => coord.completed_job_telemetry(*job),
+        | Fact::JobCancelled { job, .. } => Some(*job),
         _ => None,
     };
+    let completed_telemetry = completed_job.and_then(|job| coord.completed_job_telemetry(job));
     if let Some(snapshot) = &completed_telemetry {
         let _ = telemetry.observe_soft_limit(snapshot, coord, compiled, progress);
     }
@@ -1021,27 +1051,25 @@ fn emit_progressed_fact_dyn(
         failure_diagnostic,
         completed_telemetry,
     );
-    let waited_ms = completed_telemetry.and_then(|snapshot| {
-        telemetry
-            .stops
-            .remove(&snapshot.job_id)
-            .map(|wait| snapshot.elapsed_ms.saturating_sub(wait.since_ms))
+    let stop_wait = completed_job.and_then(|job| telemetry.stops.remove(&job)).map(|wait| {
+        let (name, now) = match completed_telemetry {
+            Some(snapshot) => ("Worker", snapshot.elapsed_ms),
+            None => ("Gate", coord.clock_now().as_millis()),
+        };
+        (name, now.saturating_sub(wait.since_ms))
     });
     progress(&format_plan_fact_progress_ndjson(
         accepted,
         compiled,
         failure_diagnostic,
         timeout,
-        waited_ms,
+        stop_wait,
     ));
     if let Some(line) = retry_notice {
         progress(line);
     }
-    if let Fact::JobSucceeded { job, .. }
-    | Fact::JobFailed { job, .. }
-    | Fact::JobCancelled { job, .. } = accepted.payload()
-    {
-        telemetry.emit_completed(*job, completed_telemetry, progress);
+    if let Some(job) = completed_job {
+        telemetry.emit_completed(job, completed_telemetry, progress);
     }
 }
 

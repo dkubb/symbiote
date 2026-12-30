@@ -213,6 +213,11 @@ proptest! {
     }
 
     #[test]
+    fn holds_unconfirmed_gates_and_only_wakes_to_poll_a_handle(polls in 16u8..=64) {
+        super::tests::check_unconfirmed_gate(polls);
+    }
+
+    #[test]
     fn reports_a_trial_result_only_for_an_exit_code(nonzero in 1u8..=255) {
         super::tests::check_trial_exit(nonzero);
     }

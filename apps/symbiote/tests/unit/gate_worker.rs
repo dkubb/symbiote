@@ -13,9 +13,10 @@ use symbiote_kernel::{CapabilityId, FailureKind, JobId, ScopeInstanceId, Session
 use symbiote_petri::TransitionId;
 use symbiote_plan::{GATE_FAIL_GUARD, MaxTaskTries, TaskAttempt, TaskId, TaskTryNumber};
 use symbiote_runtime::{
-    CancelSignal, DispatchedJob, JobDeadlineTarget, JobReportCursor, JobReportSeq, OsTempIdPort,
-    ProducerProvenance, SessionBinding, SessionOriginDigest, SteeringGuidance, SystemClock,
-    WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError,
+    CancelSignal, DispatchedJob, JobDeadlineTarget, JobReportCursor, JobReportSeq, ManualClock,
+    OsTempIdPort, ProducerProvenance, SessionBinding, SessionOriginDigest, SteeringGuidance,
+    SystemClock, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+    WorkerSessionError,
 };
 
 use super::*;
@@ -61,7 +62,8 @@ impl SpawnedProcess for ScriptHandle {
             Confirmation::OnAttempt(n) if n == self.kills => Ok(()),
             // A successful kill is insufficient without confirmation.
             Confirmation::AfterExhaustion(_) => Ok(()),
-            _ => Err(ProcessError::NoScriptedResponse),
+            Confirmation::Never => Err(ProcessError::IoFailed("private kill error".to_owned())),
+            Confirmation::OnAttempt(_) => Err(ProcessError::NoScriptedResponse),
         }
     }
 
@@ -158,7 +160,14 @@ fn make_port(
     outcomes: Vec<SpawnOutcome>,
     routes: GateRouteTable,
 ) -> PlanGateWorkerPort<MockSpawner, SystemClock, OsTempIdPort> {
-    let clock = SystemClock::new();
+    make_port_with_clock(outcomes, routes, SystemClock::new())
+}
+
+fn make_port_with_clock<C: ClockPort + Copy>(
+    outcomes: Vec<SpawnOutcome>,
+    routes: GateRouteTable,
+    clock: C,
+) -> PlanGateWorkerPort<MockSpawner, C, OsTempIdPort> {
     let shared = SharedSpawner::new(MockSpawner::new(outcomes));
     let cli_spawner = PinnedWorktreeSpawner::new(shared.clone(), clock);
     let gate_spawner = PinnedWorktreeSpawner::new(shared, clock);
@@ -229,7 +238,6 @@ fn make_job(job_id: u64, transition: u16, capability: u16) -> DispatchedJob<Stri
 
 pub(super) fn check_work_limits(job_number: u64) {
     use symbiote_adapter_cli::{CliTaskRoute, LivenessTimeoutSecs};
-    use symbiote_runtime::ManualClock;
 
     enum Work {
         Gated,
@@ -771,27 +779,63 @@ fn gate_worker_poll_durable_does_not_wedge_after_cursor_restore_clears_unacked()
 /// Bound to `spec/features/app.feature` (`@APP-54`).
 #[test]
 fn a_gate_that_may_still_run_is_not_reported_as_ended() {
+    check_unconfirmed_gate(32);
+}
+
+pub(super) fn check_unconfirmed_gate(polls: u8) {
+    use CliFailureClass::{Cancelled, PollFailed, SpawnFailed, TimedOut};
+
     let job = JobId::const_new::<40>();
     let error = ProcessError::NoScriptedResponse;
-    for (outcome, cancel) in [
-        (SpawnOutcome::Unconfirmed(error.clone(), Confirmation::Never), false),
-        (SpawnOutcome::UnconfirmedNoHandle(error.clone()), false),
-        (SpawnOutcome::Delayed(Some(error), Confirmation::Never), false),
-        (SpawnOutcome::Delayed(None, Confirmation::Never), true),
+    for (outcome, reason) in [
+        (SpawnOutcome::Unconfirmed(error.clone(), Confirmation::Never), SpawnFailed),
+        (SpawnOutcome::UnconfirmedNoHandle(error.clone()), SpawnFailed),
+        (SpawnOutcome::Delayed(Some(error), Confirmation::Never), PollFailed),
+        (SpawnOutcome::Delayed(None, Confirmation::Never), Cancelled),
+        (
+            SpawnOutcome::Delayed(
+                Some(ProcessError::TimedOut { timeout: CliTimeoutSecs::DEFAULT }),
+                Confirmation::Never,
+            ),
+            TimedOut,
+        ),
     ] {
-        let mut port =
-            make_port(vec![outcome], BTreeMap::from([gate_route(vec![gate_cmd("gate", None)])]));
+        let missing = matches!(outcome, SpawnOutcome::UnconfirmedNoHandle(_));
+        let clock = ManualClock::new();
+        let routes = BTreeMap::from([gate_route(vec![gate_cmd("gate", None)])]);
+        let mut port = make_port_with_clock(vec![outcome], routes, &clock);
         port.dispatch(make_job(40, 2, 2025)).expect("dispatch");
-        if cancel {
+        assert_eq!(port.unconfirmed_gate_stops().len(), usize::from(missing));
+        if reason == Cancelled {
+            assert_eq!(port.next_gate_wait(), Duration::from_secs(60));
             let asked = EventId::try_new(1, 9).expect("event id");
             port.send_cancel(job, CancelSignal::Requested(asked));
         }
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
-        for _ in 0..32 {
+        let wait = if missing { Duration::MAX } else { Duration::from_millis(50) };
+        for _ in 0..polls {
+            assert_eq!(port.next_gate_wait(), wait);
             assert_eq!(port.poll_report(), None);
             assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
             assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
         }
+        let notices = port.unconfirmed_gate_stops();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].job, job);
+        assert_eq!(notices[0].reason, reason);
+        let (_, line) = crate::plan_runner::ndjson::format_worker_stop_unconfirmed(
+            &notices[0],
+            None,
+            None,
+            0,
+            7,
+        );
+        assert_eq!(line.contains("Waiting for confirmation with 7 polls left"), !missing);
+        assert_eq!(line.contains("Interrupt the run"), missing);
+        assert_eq!(
+            notices[0].last_error,
+            if missing { "no stop handle" } else { "process stop I/O failed" }
+        );
     }
 }
 
@@ -807,13 +851,14 @@ pub(super) fn check_delayed_stop(attempt: u8, look: u8) {
         let start = SpawnOutcome::Unconfirmed(ProcessError::NoScriptedResponse, confirmation);
         let trial = SpawnOutcome::Delayed(Some(timeout.clone()), confirmation);
         let pending = || SpawnOutcome::Delayed(None, confirmation);
-        let failed = SpawnOutcome::Delayed(Some(ProcessError::NoScriptedResponse), confirmation);
+        let failed = || SpawnOutcome::Delayed(Some(ProcessError::NoScriptedResponse), confirmation);
         for (outcome, is_trial, cancel, expected) in [
             (start, false, None, Some(FailureKind::CapabilityError)),
             (trial, true, None, Some(FailureKind::TimedOut)),
             (pending(), false, Some(request), Some(FailureKind::Cancelled)),
             (pending(), false, Some(CancelSignal::FenceRetired), None),
-            (failed, false, Some(request), Some(FailureKind::Cancelled)),
+            (failed(), false, Some(request), Some(FailureKind::Cancelled)),
+            (failed(), false, Some(CancelSignal::FenceRetired), None),
         ] {
             let (key, mut route) = gate_route(vec![gate_cmd("gate", None)]);
             if is_trial {
@@ -834,7 +879,8 @@ pub(super) fn check_delayed_stop(attempt: u8, look: u8) {
                 port.send_cancel(job, CancelSignal::FenceRetired);
             }
 
-            for _ in tried..checks - 1 {
+            for count in tried..checks - 1 {
+                assert_eq!(port.unconfirmed_gate_stops().len(), usize::from(count >= 16));
                 assert_eq!(port.poll_report(), None);
                 assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
                 assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);

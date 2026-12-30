@@ -579,8 +579,15 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then run-plan keeps the Job and starts no further command of the gate until it confirms the stop
       And it retries the stop a bounded number of times, then keeps checking for confirmation
       And a successful request to stop the program alone does not confirm the stop
+      When the retries end without confirmation or there is no handle to stop the program
+      Then run-plan emits worker_stop_unconfirmed for the gate at the same growing intervals as for a worker
+      And it gives the task, try, Job, reason, last safe error, remaining polls and time waited
+      And without --json it writes one line about the gate for each notice
+      And without a handle that line says to interrupt the run instead of waiting for confirmation
+      And the notice contains no program output or raw error text
+      But a stop confirmed during the retries gives no notice
       When the stop is confirmed
-      Then run-plan reports the original error unless it received a cancellation request
+      Then run-plan reports the error unless it received a cancellation request
       And it acknowledges a requested cancellation before reporting the Job as cancelled
       But it reports nothing for a Job retired without a cancellation request
 

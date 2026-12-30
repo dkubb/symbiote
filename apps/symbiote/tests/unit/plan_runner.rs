@@ -10744,6 +10744,7 @@ pub(super) mod execute_plan_with_ports {
         }
         let first = 16 * u64::from(poll_ms);
         assert_eq!(notices.len(), 1);
+        assert!(notices[0].get("step_kind").is_none());
         assert_eq!(notices[0]["elapsed_ms"], first);
         assert_eq!(notices[0]["remaining_blocked_polls"], opts.max_blocked_polls.as_usize() - 17);
         assert_eq!(notices[0]["deadline_epoch_ms"], 3_600_000);
@@ -10778,6 +10779,124 @@ pub(super) mod execute_plan_with_ports {
         check_unconfirmed_stop(&dir.path, 50, 16, true, Text)?;
         check_unconfirmed_stop(&dir.path, 50, 24, false, Text)?;
         check_unconfirmed_stop(&dir.path, 50, 24, true, Json)
+    }
+
+    /// Bound to `spec/features/app.feature` (`@APP-54`).
+    #[cfg(feature = "sim")]
+    pub(crate) fn check_gate_notice(
+        dir: &Path,
+        polls: usize,
+        format: symbiote::OutputFormat,
+    ) -> io::Result<()> {
+        use std::sync::Arc;
+        use symbiote::{HaltKind, OutputFormat, execute_plan_with_ports_and_warnings};
+        use symbiote_adapter_cli::{ExitCode, LeaderPollStatus, StdProcessRunner};
+        use symbiote_runtime::ClockPort as _;
+        use symbiote_sim::{SimChildScript, SimProcessControlPort};
+
+        let mut opts = gated_task(dir, 2)?;
+        opts.format = format;
+        opts.state_dir = None;
+        opts.task_timeout = Some("PT1S".parse().expect("limit"));
+        opts.poll_ms = symbiote::PollIntervalMs::const_new::<60_000>();
+        let clock = Arc::new(ManualClock::new());
+        let mut children = SimProcessControlPort::new();
+        let work = SimChildScript::completed(ProcessExit::SUCCESS, DONE, "");
+        children.push_child(work.clone());
+        children.push_child(SimChildScript::completed(
+            ProcessExit::Exited(ExitCode::new(1)),
+            "",
+            "",
+        ));
+        children.push_child(work);
+        let mut gate = SimChildScript::completed(ProcessExit::SUCCESS, "private output", "");
+        gate.leader_polls = [
+            Err("private poll error".to_owned()),
+            Ok(LeaderPollStatus::Running),
+            Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS)),
+        ]
+        .into();
+        gate.group_kill_outcomes =
+            std::iter::repeat_n(Err("private kill".to_owned()), 16).collect();
+        gate.group_probe_outcomes =
+            std::iter::repeat_n(Err("private probe".to_owned()), polls).collect();
+        children.push_child(gate);
+        let runner = StdProcessRunner::with_clock_control_and_timeout(
+            Arc::clone(&clock),
+            children,
+            CliTimeoutSecs::MAX,
+        );
+        let mut warnings = Vec::new();
+        let mut notices = Vec::new();
+        let mut failure = None;
+
+        let result = execute_plan_with_ports_and_warnings(
+            &opts,
+            runner,
+            &clock,
+            &OsTempIdPort::new(),
+            &ClockDrainWait::new(&clock),
+            &AtomicBool::new(false),
+            |line| {
+                assert!(!line.contains("private"));
+                let event: serde_json::Value = serde_json::from_str(line).expect("progress");
+                match event["event"].as_str() {
+                    Some("worker_stop_unconfirmed") => notices.push(event),
+                    Some("job_failed") => failure = Some(event),
+                    Some("worker_telemetry" | "task_soft_limit") => assert_ne!(event["job_id"], 4),
+                    _ => {}
+                }
+            },
+            &mut warnings,
+        );
+
+        assert_eq!(result, Err(AppError::SessionHalted(HaltKind::Idle)));
+        let failure = failure.expect("gate failed");
+        assert_eq!(failure["job_id"], 4);
+        if polls < 16 {
+            assert_eq!(notices, Vec::<serde_json::Value>::new());
+            assert_eq!(warnings, b"");
+            assert!(failure.get("stop_unconfirmed_ms").is_none());
+            return Ok(());
+        }
+        let first = &notices[0];
+        assert_eq!(first["task_id"], "T-A");
+        assert_eq!(first["try_number"], 2);
+        assert_eq!(first["job_id"], 4);
+        assert_eq!(first["step_kind"], "gate");
+        assert_eq!(first["reason"], "poll_failed");
+        assert_eq!(first["last_error"], "process stop I/O failed");
+        assert_eq!(first["hard_limit"], "PT1S");
+        assert_eq!(first["elapsed_ms"], 700);
+        assert_eq!(first["remaining_blocked_polls"], opts.max_blocked_polls.as_usize() - 15);
+        let waits = notices.iter().map(|n| n["stop_unconfirmed_ms"].as_u64().expect("wait"));
+        assert_eq!(waits.collect::<Vec<_>>(), [0, 10_000, 30_000]);
+        let waited = clock.now().as_millis() - first["elapsed_ms"].as_u64().expect("elapsed");
+        assert_eq!(failure["stop_unconfirmed_ms"], waited);
+        assert_eq!(failure["stop_note"], format!("Gate stop was unconfirmed for {waited} ms."));
+        let text = String::from_utf8(warnings).expect("warnings");
+        if format == OutputFormat::Text {
+            assert_eq!(text.lines().count(), notices.len());
+            for line in text.lines() {
+                assert!(line.contains("Task T-A, job 4, try 2"));
+                assert!(line.contains("gate processes"));
+                assert!(!line.contains("worker"));
+                assert!(!line.contains("private"));
+            }
+        } else {
+            assert_eq!(text, "");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn warns_only_after_the_gate_exhausts_stop_attempts() -> io::Result<()> {
+        use symbiote::OutputFormat::{Json, Text};
+        let dir = TempPlanDir::new("gate-stop")?;
+        check_gate_notice(&dir.path, 3, Text)?;
+        check_gate_notice(&dir.path, 630, Text)?;
+        check_gate_notice(&dir.path, 630, Json)
     }
 
     /// Use the production runner with a virtual clock and scripted children. The first
