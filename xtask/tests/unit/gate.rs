@@ -377,6 +377,20 @@ fn accepts_forbidden_words_that_become_text() {
     assert_eq!(result, Ok(None), "only text");
 }
 
+/// RTI skips the standalone xtask package. The other package does not vouch for it.
+#[test]
+#[should_panic(expected = "xtask was not measured")]
+fn does_not_pass_rust_that_rti_skipped_beside_other_rust() {
+    let mut report: serde_json::Value = serde_json::from_str(COMPLETE).unwrap();
+    report["skipped"] = serde_json::json!([
+        {"path": "xtask/src/main.rs", "reason": "standalone package"}
+    ]);
+
+    let result = rti_fallback(&output(0, &report.to_string()), false);
+
+    assert_ne!(result, Ok(super::RtiVerdict::Passed), "xtask was not measured");
+}
+
 #[test]
 fn rejects_raw_attributes_and_checks_committed_renames_and_large_diffs() -> Result<(), String> {
     let dir = repository()?;
