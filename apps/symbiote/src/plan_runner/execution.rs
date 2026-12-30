@@ -45,6 +45,7 @@ use super::ndjson::{
     format_steering_applied_ndjson, format_task_soft_limit_ndjson, format_worker_stop_unconfirmed,
     format_worker_telemetry_ndjson,
 };
+use super::retry::{FailedStep, RetryQueue};
 use super::routing::compiled_binding_for_job;
 use super::types::{
     BlockedPollCount, CompiledStepSummary, InDoubtJobList, InDoubtJobSummary,
@@ -472,11 +473,14 @@ pub(super) fn classify_budget_stop(
     compiled: &CompiledPlan,
     policy: SchedulerPolicy<CausalFifoRanker>,
     persistence: StatePersistenceMode,
+    progress: &LoopProgress<'_>,
 ) -> BudgetStopDisposition {
-    match classify_terminal_view(view) {
-        Some(TerminalViewOutcome::Completed) => return BudgetStopDisposition::Completed,
-        Some(TerminalViewOutcome::Halted(kind)) => return BudgetStopDisposition::Halted(kind),
-        None => {}
+    if progress.retry_at_rest(view, compiled).is_none() {
+        match classify_terminal_view(view) {
+            Some(TerminalViewOutcome::Completed) => return BudgetStopDisposition::Completed,
+            Some(TerminalViewOutcome::Halted(kind)) => return BudgetStopDisposition::Halted(kind),
+            None => {}
+        }
     }
     if let Some(in_doubt) = unrecoverable_in_doubt_at_budget(view, compiled, policy) {
         return BudgetStopDisposition::Stranded(in_doubt);
@@ -503,10 +507,24 @@ pub(super) fn has_drain_work(
         || !view.ready_composite_exits().is_empty()
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct LoopProgress {
+#[derive(Default)]
+pub(super) struct LoopProgress<'a> {
     ticks: usize,
     pub(super) blocked_polls: BlockedPollCount,
+    retries: RetryQueue<'a>,
+}
+
+impl LoopProgress<'_> {
+    /// A failure freed a slot. Once workers drain, even a run blocked on
+    /// unowned jobs can use that slot for the next try. At the budget the
+    /// same work is left for resume.
+    fn retry_at_rest(
+        &self,
+        view: ExecutionView<'_>,
+        compiled: &CompiledPlan,
+    ) -> Option<symbiote_runtime::MonotonicInstant> {
+        self.retries.deadline().filter(|_| !has_drain_work(view, compiled))
+    }
 }
 
 pub(super) type PlanCoordinator<S, C, SP, Clk, T, A = InMemoryArtifactStore> = Coordinator<
@@ -609,6 +627,20 @@ where
 }
 
 trait PlanCoordinatorOps: SyntheticInDoubtRecoveryOps {
+    fn schedule_retry<'a>(
+        &self,
+        retries: &mut RetryQueue<'a>,
+        session: SessionId,
+        steps: &'a [CompiledStepSummary],
+        job: JobId,
+        mode: LoopMode,
+    ) -> Option<String>;
+    fn retry_step(
+        &mut self,
+        failure: &FailedStep<'_>,
+        params: &PlanLoopParams<'_>,
+        telemetry: &mut TelemetryEmissionTracker,
+    ) -> Result<String, AppError>;
     fn policy(&self) -> SchedulerPolicy<CausalFifoRanker>;
     fn steering_state(&self) -> symbiote_kernel::CoordinatorSteeringState;
     fn pending_guidance_len(&self) -> usize;
@@ -639,6 +671,26 @@ where
     T: TempIdPort,
     A: ArtifactStore,
 {
+    fn schedule_retry<'a>(
+        &self,
+        retries: &mut RetryQueue<'a>,
+        session: SessionId,
+        steps: &'a [CompiledStepSummary],
+        job: JobId,
+        mode: LoopMode,
+    ) -> Option<String> {
+        retries.schedule(self, session, steps, job, mode)
+    }
+
+    fn retry_step(
+        &mut self,
+        failure: &FailedStep<'_>,
+        params: &PlanLoopParams<'_>,
+        telemetry: &mut TelemetryEmissionTracker,
+    ) -> Result<String, AppError> {
+        super::retry::retry_step(self, failure, params, telemetry)
+    }
+
     fn policy(&self) -> SchedulerPolicy<CausalFifoRanker> {
         *Self::policy(self)
     }
@@ -708,7 +760,7 @@ fn finish_budget_stop_dyn(
     session_id: SessionId,
     params: &PlanLoopParams<'_>,
     trigger: BudgetTrigger,
-    counts: LoopProgress,
+    counts: &LoopProgress<'_>,
     telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
     warning_sink: &mut dyn std::io::Write,
@@ -720,6 +772,7 @@ fn finish_budget_stop_dyn(
         params.compiled,
         coord.policy(),
         StatePersistenceMode::from_state_dir(params.options.state_dir.as_ref()),
+        counts,
     ) {
         BudgetStopDisposition::Completed => {
             let exit_tokens = view.root_exit_tokens();
@@ -923,41 +976,12 @@ impl TelemetryEmissionTracker {
     }
 }
 
-fn emit_progressed_fact_inner(
-    accepted: &Accepted<Fact>,
-    compiled: &CompiledPlan,
-    timeout: Option<TaskTimeout>,
-    failure_diagnostic: Option<&symbiote_adapter_cli::CliFailureDiagnostic>,
-    completed_telemetry: Option<symbiote_adapter_cli::WorkerProgressTelemetry>,
-    telemetry: &mut TelemetryEmissionTracker,
-    progress: &mut dyn FnMut(&str),
-) {
-    let waited_ms = completed_telemetry.and_then(|snapshot| {
-        telemetry
-            .stops
-            .remove(&snapshot.job_id)
-            .map(|wait| snapshot.elapsed_ms.saturating_sub(wait.since_ms))
-    });
-    progress(&format_plan_fact_progress_ndjson(
-        accepted,
-        compiled,
-        failure_diagnostic,
-        timeout,
-        waited_ms,
-    ));
-    if let Fact::JobSucceeded { job, .. }
-    | Fact::JobFailed { job, .. }
-    | Fact::JobCancelled { job, .. } = accepted.payload()
-    {
-        telemetry.emit_completed(*job, completed_telemetry, progress);
-    }
-}
-
 fn emit_progressed_fact_dyn(
     accepted: &Accepted<Fact>,
     compiled: &CompiledPlan,
     coord: &dyn PlanCoordinatorOps,
     telemetry: &mut TelemetryEmissionTracker,
+    retry_notice: Option<&str>,
     progress: &mut dyn FnMut(&str),
 ) {
     let (failure_diagnostic, timeout) = match accepted.payload() {
@@ -997,15 +1021,28 @@ fn emit_progressed_fact_dyn(
         failure_diagnostic,
         completed_telemetry,
     );
-    emit_progressed_fact_inner(
+    let waited_ms = completed_telemetry.and_then(|snapshot| {
+        telemetry
+            .stops
+            .remove(&snapshot.job_id)
+            .map(|wait| snapshot.elapsed_ms.saturating_sub(wait.since_ms))
+    });
+    progress(&format_plan_fact_progress_ndjson(
         accepted,
         compiled,
-        timeout,
         failure_diagnostic,
-        completed_telemetry,
-        telemetry,
-        progress,
-    );
+        timeout,
+        waited_ms,
+    ));
+    if let Some(line) = retry_notice {
+        progress(line);
+    }
+    if let Fact::JobSucceeded { job, .. }
+    | Fact::JobFailed { job, .. }
+    | Fact::JobCancelled { job, .. } = accepted.payload()
+    {
+        telemetry.emit_completed(*job, completed_telemetry, progress);
+    }
 }
 
 fn plan_interrupt_cancellations(admitted: &AdmittedJobClassification) -> Vec<(JobId, bool)> {
@@ -1088,6 +1125,7 @@ fn handle_interrupt_dyn(
                                 params.compiled,
                                 coord,
                                 telemetry,
+                                None,
                                 progress,
                             );
                         })
@@ -1117,7 +1155,6 @@ pub(super) fn check_normal_in_doubt_halt(
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::type_complexity,
     reason = "internal helper handles non-generic tick outcome transitions without extra declarations"
 )]
 pub(super) fn apply_tick_outcome(
@@ -1125,19 +1162,17 @@ pub(super) fn apply_tick_outcome(
     view: symbiote_kernel::ExecutionView<'_>,
     params: &PlanLoopParams<'_>,
     mode: LoopMode,
-    counts: &mut LoopProgress,
+    counts: &mut LoopProgress<'_>,
     consecutive_blocked: &mut usize,
-    emit_progressed: &mut dyn FnMut(&Accepted<Fact>, &mut dyn FnMut(&str)),
-    wait: &mut dyn FnMut(DrainWaitKind, Duration),
+    wait: &mut dyn FnMut(DrainWaitKind, Duration) -> Result<(), AppError>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Option<Result<Vec<symbiote_kernel::KernelToken>, BudgetTrigger>>, AppError> {
     let blocked_limit = params.max_blocked_polls.as_usize();
     let poll_duration = Duration::from_millis(params.poll_ms.as_u64());
     match outcome {
-        TickOutcome::Progressed(accepted) => {
+        TickOutcome::Progressed(_) => {
             counts.ticks += 1;
             *consecutive_blocked = 0;
-            emit_progressed(&accepted, progress);
             Ok(None)
         }
         TickOutcome::ReportRefused { id, reason } => {
@@ -1176,7 +1211,7 @@ pub(super) fn apply_tick_outcome(
                 LoopMode::Normal => DrainWaitKind::BlockedPoll,
                 LoopMode::Draining(_) => DrainWaitKind::WorkerDrain,
             };
-            wait(wait_kind, poll_duration);
+            wait(wait_kind, poll_duration)?;
             Ok(None)
         }
         TickOutcome::Completed(exit_tokens) => Ok(Some(Ok(exit_tokens))),
@@ -1210,16 +1245,49 @@ fn next_worker_wait(
     })
 }
 
+fn worker_poll_delay(
+    coord: &dyn PlanCoordinatorOps,
+    params: &PlanLoopParams<'_>,
+    consecutive_blocked: &mut usize,
+    telemetry: &mut TelemetryEmissionTracker,
+    progress: &mut dyn FnMut(&str),
+    warning_sink: &mut dyn std::io::Write,
+) -> Duration {
+    let active = coord.active_job_telemetry();
+    let mut task_wait = coord.next_gate_wait();
+    let timeout = coord.task_timeout();
+    let mut early_wake = false;
+    for snapshot in &active {
+        early_wake |= telemetry
+            .observe_soft_limit(snapshot, coord, params.compiled, progress)
+            .is_some_and(|elapsed| elapsed < params.poll_ms.as_u64());
+        task_wait = task_wait.min(next_worker_wait(
+            snapshot,
+            timeout,
+            params.options.liveness_timeout_secs,
+        ));
+    }
+    // An extra wake for the soft limit must not consume a full poll
+    // from the budget, even when several workers cross together.
+    if early_wake {
+        *consecutive_blocked = consecutive_blocked.saturating_sub(1);
+    }
+    let polls_left = params.max_blocked_polls.as_usize().saturating_sub(*consecutive_blocked + 1);
+    telemetry.emit_worker_progress(&active, coord, params, polls_left, progress, warning_sink);
+    task_wait
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper threads coordinator, trackers, and callbacks for one tick"
 )]
-fn step_plan_tick_dyn(
+fn step_plan_tick_dyn<'a>(
     coord: &mut dyn PlanCoordinatorOps,
     session_id: SessionId,
-    params: &PlanLoopParams<'_>,
+    params: &PlanLoopParams<'a>,
     mode: LoopMode,
-    counts: &mut LoopProgress,
+    interrupt: &AtomicBool,
+    counts: &mut LoopProgress<'a>,
     consecutive_blocked: &mut usize,
     worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
     telemetry: &mut TelemetryEmissionTracker,
@@ -1237,48 +1305,49 @@ fn step_plan_tick_dyn(
         tick_mode,
     );
     coord.tick_with_mode(tick_mode).map_err(AppError::from).and_then(|outcome| {
-        let mut task_wait = Duration::MAX;
-        if matches!(outcome, TickOutcome::Blocked(_)) {
-            let active = coord.active_job_telemetry();
-            task_wait = coord.next_gate_wait();
-            let timeout = coord.task_timeout();
-            let mut early_wake = false;
-            for snapshot in &active {
-                early_wake |= telemetry
-                    .observe_soft_limit(snapshot, coord, params.compiled, progress)
-                    .is_some_and(|elapsed| elapsed < params.poll_ms.as_u64());
-                task_wait = task_wait.min(next_worker_wait(
-                    snapshot,
-                    timeout,
-                    params.options.liveness_timeout_secs,
-                ));
-            }
-            // An extra wake for the soft limit must not consume a full poll
-            // from the budget, even when several workers cross together.
-            if early_wake {
-                *consecutive_blocked = consecutive_blocked.saturating_sub(1);
-            }
-            let polls_left =
-                params.max_blocked_polls.as_usize().saturating_sub(*consecutive_blocked + 1);
-            telemetry.emit_worker_progress(
-                &active,
-                coord,
-                params,
-                polls_left,
-                progress,
-                warning_sink,
-            );
+        // A waiting step owns no worker slot. Only wait when the scheduler
+        // has no other work, and never charge an idle timer to a poll budget.
+        if matches!(outcome, TickOutcome::Idle | TickOutcome::Stuck(_) | TickOutcome::Blocked(_))
+            && let Some(deadline) = counts.retry_at_rest(coord.view(), params.compiled)
+        {
+            wait_for_retry(coord, interrupt, deadline, Duration::MAX, wait)?;
+            return Ok(None);
         }
+        let task_wait = if matches!(outcome, TickOutcome::Blocked(_)) {
+            worker_poll_delay(coord, params, consecutive_blocked, telemetry, progress, warning_sink)
+        } else {
+            Duration::MAX
+        };
         let track_res = if let TickOutcome::Progressed(ref accepted) = outcome {
+            // Start the timer before provenance or progress output can delay the next tick.
+            let notice = if let Fact::JobFailed { job, .. } = *accepted.payload() {
+                coord.schedule_retry(&mut counts.retries, session_id, params.steps, job, mode)
+            } else {
+                None
+            };
             WorktreeProvenanceTracker::on_progressed_fact_opt(
                 tracker,
                 coord.view(),
                 accepted.payload(),
             )
+            .map(|()| {
+                emit_progressed_fact_dyn(
+                    accepted,
+                    params.compiled,
+                    coord,
+                    telemetry,
+                    notice.as_deref(),
+                    progress,
+                );
+            })
         } else {
             Ok(())
         };
         track_res.and_then(|()| {
+            let wake = match mode {
+                LoopMode::Normal => counts.retries.deadline(),
+                LoopMode::Draining(_) => None,
+            };
             apply_tick_outcome(
                 outcome,
                 coord.view(),
@@ -1286,16 +1355,15 @@ fn step_plan_tick_dyn(
                 mode,
                 counts,
                 consecutive_blocked,
-                &mut |accepted, progress_out| {
-                    emit_progressed_fact_dyn(
-                        accepted,
-                        params.compiled,
-                        coord,
-                        telemetry,
-                        progress_out,
-                    );
+                &mut |kind, duration| {
+                    let delay = duration.min(task_wait);
+                    if let Some(deadline) = wake {
+                        wait_for_retry(coord, interrupt, deadline, delay, wait)
+                    } else {
+                        wait(kind, delay);
+                        Ok(())
+                    }
                 },
-                &mut |kind, duration| wait(kind, duration.min(task_wait)),
                 progress,
             )
             .and_then(|step| match step {
@@ -1305,7 +1373,7 @@ fn step_plan_tick_dyn(
                     session_id,
                     params,
                     trigger,
-                    *counts,
+                    counts,
                     telemetry,
                     progress,
                     warning_sink,
@@ -1328,6 +1396,41 @@ fn step_plan_tick_dyn(
             })
         })
     })
+}
+
+/// A long poll must still notice an interrupt during backoff. Recheck
+/// monotonic time after each wait, since the host can wake us late. Bound
+/// the number of waits independently of the injected clock.
+fn wait_for_retry(
+    coord: &dyn PlanCoordinatorOps,
+    interrupt: &AtomicBool,
+    deadline: symbiote_runtime::MonotonicInstant,
+    poll: Duration,
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
+) -> Result<(), AppError> {
+    let start = coord.clock_now();
+    let interval = Duration::from_millis(u64::from(crate::cli::DEFAULT_POLL_INTERVAL_MS));
+    let delay = poll.min(Duration::from_millis(deadline.saturating_duration_since(start)));
+    let mut left = delay;
+    for _ in 0..delay.as_millis().div_ceil(interval.as_millis()) {
+        if interrupt.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        wait(DrainWaitKind::BlockedPoll, left.min(interval));
+        let elapsed = coord.clock_now().saturating_duration_since(start);
+        left = delay.saturating_sub(Duration::from_millis(elapsed));
+        if left.is_zero() {
+            break;
+        }
+    }
+    // A signal during the last wait goes first, also if the clock stands still.
+    if !left.is_zero() && left == delay && !interrupt.load(Ordering::Acquire) {
+        return Err(AppError::InvalidConfig {
+            field: "clock",
+            detail: "monotonic clock did not advance during retry wait".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 #[expect(
@@ -1364,7 +1467,7 @@ fn drive_plan_coordinator_loop_dyn(
             .and_then(Err);
         }
 
-        let step = match mode {
+        match mode {
             LoopMode::Normal if counts.ticks >= tick_limit => {
                 let trigger = BudgetTrigger::Tick(params.max_ticks);
                 if persistence == StatePersistenceMode::Durable
@@ -1379,97 +1482,68 @@ fn drive_plan_coordinator_loop_dyn(
                     session_id,
                     params,
                     trigger,
-                    counts,
+                    &counts,
                     telemetry,
                     progress,
                     warning_sink,
                 );
             }
-            LoopMode::Normal => step_synthetic_in_doubt_recovery_dyn(coord, params.compiled)
-                .and_then(|recovered| match recovered {
-                    Some(accepted) => {
-                        counts.ticks += 1;
-                        consecutive_blocked = 0;
-                        telemetry.observe_fact(coord.clock_now(), accepted.payload(), None, None);
-                        progress(&format_fact_progress_ndjson(&accepted, params.compiled));
-                        Ok(None)
+            LoopMode::Normal => {
+                let recovery = match counts.retries.pop_due(coord.clock_now()) {
+                    Some(failure) => coord.retry_step(&failure, params, telemetry).map(Some),
+                    None => {
+                        step_synthetic_in_doubt_recovery_dyn(coord, params.compiled).map(|event| {
+                            event.map(|accepted| {
+                                telemetry.observe_fact(
+                                    coord.clock_now(),
+                                    accepted.payload(),
+                                    None,
+                                    None,
+                                );
+                                format_fact_progress_ndjson(&accepted, params.compiled)
+                            })
+                        })
                     }
-                    None => step_plan_tick_dyn(
-                        coord,
-                        session_id,
-                        params,
-                        mode,
-                        &mut counts,
-                        &mut consecutive_blocked,
-                        worktree_tracker.as_deref_mut(),
-                        telemetry,
-                        wait,
-                        progress,
-                        warning_sink,
-                    ),
-                })?,
+                }?;
+                if let Some(line) = recovery {
+                    counts.ticks += 1;
+                    consecutive_blocked = 0;
+                    progress(&line);
+                    continue;
+                }
+            }
             LoopMode::Draining(trigger) if !has_drain_work(coord.view(), params.compiled) => {
                 return finish_budget_stop_dyn(
                     coord,
                     session_id,
                     params,
                     trigger,
-                    counts,
+                    &counts,
                     telemetry,
                     progress,
                     warning_sink,
                 );
             }
-            LoopMode::Draining(_) => step_plan_tick_dyn(
-                coord,
-                session_id,
-                params,
-                mode,
-                &mut counts,
-                &mut consecutive_blocked,
-                worktree_tracker.as_deref_mut(),
-                telemetry,
-                wait,
-                progress,
-                warning_sink,
-            )?,
-        };
+            LoopMode::Draining(_) => {}
+        }
+        let step = step_plan_tick_dyn(
+            coord,
+            session_id,
+            params,
+            mode,
+            interrupt,
+            &mut counts,
+            &mut consecutive_blocked,
+            worktree_tracker.as_deref_mut(),
+            telemetry,
+            wait,
+            progress,
+            warning_sink,
+        )?;
         if let Some(summary) = step {
             return Ok(summary);
         }
     }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper initializes and releases telemetry emitter around the plan loop"
-)]
-fn drive_plan_coordinator_dyn(
-    coord: &mut dyn PlanCoordinatorOps,
-    session_id: SessionId,
-    params: &PlanLoopParams<'_>,
-    worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
-    interrupt: &AtomicBool,
-    wait: &mut dyn FnMut(DrainWaitKind, Duration),
-    progress: &mut dyn FnMut(&str),
-    warning_sink: &mut dyn std::io::Write,
-) -> Result<PlanRunSummary, AppError> {
-    let mut telemetry = TelemetryEmissionTracker::for_state_dir(
-        params.options.state_dir.as_ref().map(|s| Path::new(s.as_str())),
-    );
-    let result = drive_plan_coordinator_loop_dyn(
-        coord,
-        session_id,
-        params,
-        worktree_tracker,
-        &mut telemetry,
-        interrupt,
-        wait,
-        progress,
-        warning_sink,
-    );
-    telemetry.release_signal_emitter(warning_sink);
-    result
 }
 
 fn succeeded(event: &Accepted<Fact>) -> Option<(JobId, GuardTag)> {
@@ -1576,28 +1650,39 @@ where
     T: TempIdPort,
     A: ArtifactStore,
 {
-    let result = drive_plan_coordinator_dyn(
-        coord,
-        session_id,
-        params,
-        worktree_tracker,
-        interrupt,
-        wait,
-        progress,
-        warning_sink,
+    let mut telemetry = TelemetryEmissionTracker::for_state_dir(
+        params.options.state_dir.as_ref().map(|s| Path::new(s.as_str())),
     );
+    let result = (|| {
+        if params.options.resume == crate::cli::ResumeMode::Resume {
+            super::retry::retry_failed_steps(coord, session_id, params, &mut telemetry, progress)?;
+        }
+        drive_plan_coordinator_loop_dyn(
+            coord,
+            session_id,
+            params,
+            worktree_tracker,
+            &mut telemetry,
+            interrupt,
+            wait,
+            progress,
+            warning_sink,
+        )
+    })();
+    telemetry.release_signal_emitter(warning_sink);
     if matches!(result, Err(AppError::SessionHalted(_)))
-        && let Some(error) =
-            super::retry::limit_error(coord.view(), coord.store(), session_id, params.steps)
-                .or_else(|| gate_trial_halt(coord.view(), params.steps))
-                .or_else(|| {
-                    refused_after_timeout(
-                        coord.view(),
-                        coord.contexts(),
-                        params.steps,
-                        coord.task_timeout(),
-                    )
-                })
+        && let Some(error) = gate_trial_halt(coord.view(), params.steps)
+            .or_else(|| {
+                super::retry::limit_error(coord.view(), coord.store(), session_id, params.steps)
+            })
+            .or_else(|| {
+                refused_after_timeout(
+                    coord.view(),
+                    coord.contexts(),
+                    params.steps,
+                    coord.task_timeout(),
+                )
+            })
     {
         return Err(error);
     }

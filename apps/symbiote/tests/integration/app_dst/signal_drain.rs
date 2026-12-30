@@ -33,6 +33,7 @@ const KILL_LINES: usize = 6;
 struct Drained {
     /// The plan ended before the signal.
     in_time: usize,
+    at_limit: bool,
     interrupted: usize,
     /// Programs that never end by themselves, and were stopped.
     stopped: usize,
@@ -82,6 +83,16 @@ fn check_after_a_kill(session: &Session, seen: &mut Drained) -> Result<(), Strin
     }
 }
 
+/// Whether the run ended by itself because a task had failed three times, before the signal came.
+fn ended_at_the_limit(error: &AppError, timings: &[(String, u64, Option<u64>, bool)]) -> bool {
+    let AppError::InvalidConfig { field: "run-plan", detail } = error else { return false };
+    detail.contains("retry limit")
+        && timings.iter().any(|(task, ..)| {
+            detail.contains(&format!("`{task}`"))
+                && timings.iter().filter(|(other, ..)| other == task).count() == 3
+        })
+}
+
 fn run_app_signal_drain_seed(seed: u64) -> Result<Drained, String> {
     let mut rng = SimRng::from_u64(seed ^ 0x5167_0a11);
     let scratch = ScratchDir::new(&format!("signal-{seed}"))?;
@@ -109,13 +120,17 @@ fn run_app_signal_drain_seed(seed: u64) -> Result<Drained, String> {
     if session.status()?.0 == StatusDisposition::Corrupt {
         return Err("the signal damaged the session".to_owned());
     }
-    let last = session.trace.last().ok_or("no progress")?;
+    let (_, last) = session.trace.last().ok_or("no progress")?;
     match end {
         None => return check_after_a_kill(&session, &mut drained).map(|()| drained),
         Some(Err(AppError::Interrupted { .. })) if last.contains("\"interrupted\"") => {
             drained.interrupted = 1;
         }
         Some(Ok(()) | Err(AppError::SessionHalted(_))) if is_the_end(last) => drained.in_time = 1,
+        Some(Err(error)) if is_the_end(last) && ended_at_the_limit(&error, &timings) => {
+            drained.in_time = 1;
+            drained.at_limit = true;
+        }
         Some(other) => return Err(format!("{other:?} after the line {last}")),
     }
     for (task, _, stopped_at, hangs) in &timings {
@@ -156,4 +171,12 @@ fn signals_come_at_many_points_of_a_session() {
     }
     let counts = [all.in_time, all.interrupted, all.stopped, all.killed, all.in_doubt];
     assert!(counts.iter().all(|count| *count >= 2), "a case is rare: {all:?}");
+}
+
+/// In this seed a task fails three times in one run, which then ends before the signal comes.
+///
+/// Bound to `spec/features/app.feature` (`@APP-48`, `@APP-51`).
+#[test]
+fn a_run_can_end_at_the_retry_limit_before_the_signal() {
+    assert_eq!(run_seed(10_042_062).map(|seen| seen.at_limit), Ok(true));
 }

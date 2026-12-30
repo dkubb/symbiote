@@ -92,6 +92,13 @@ impl Drop for ScratchDir {
     }
 }
 
+/// Observe the time at emission, independently of the deadline in the notice.
+type TraceLine = (u64, String);
+
+fn observed(clock: &ManualClock, line: &str) -> TraceLine {
+    (clock.now_epoch_millis().as_millis(), line.to_owned())
+}
+
 /// Independent model and strict oracle for `run-plan` NDJSON progress streams
 /// and final `PlanRunSummary` outputs.
 ///
@@ -245,8 +252,30 @@ mod outcome {
         place: Option<PlaceKey>,
         task_id: Option<String>,
         is_plan_task: bool,
+        attempt: usize,
         outcome: Option<u64>,
-        failed_reason: Option<String>,
+        failure: Option<Failure>,
+    }
+
+    impl JobTrace {
+        fn created(place: PlaceKey, task_id: Option<String>, is_plan_task: bool) -> Self {
+            Self { place: Some(place), task_id, is_plan_task, attempt: 1, ..Self::default() }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct Failure {
+        reason: String,
+        retry: Retry,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Retry {
+        ReportedAt(u64),
+        WaitingUntil(u64),
+        Replaced,
+        EarlierRun,
+        LimitReached,
     }
 
     const KNOWN_EVENTS: &[&str] = &[
@@ -260,6 +289,8 @@ mod outcome {
         "job_failed",
         "job_cancelled",
         "job_retried",
+        "retry_wait",
+        "retry_limit_reached",
         "cancel_requested",
         "cancel_acknowledged",
         "retry_evidence_recorded",
@@ -304,8 +335,10 @@ mod outcome {
                             place: template.place,
                             task_id: template.task_id,
                             is_plan_task: template.is_plan_task,
+                            // Reconciliation can replace a lost job without a failure.
+                            attempt: template.attempt + usize::from(template.failure.is_some()),
                             outcome: None,
-                            failed_reason: None,
+                            failure: None,
                         },
                     ));
                     break;
@@ -368,11 +401,13 @@ mod outcome {
         retried_from: &BTreeMap<u64, u64>,
         model: &PlanModel,
         val: &Value,
-    ) -> Result<(), String> {
+        now: u64,
+    ) -> Result<Option<u64>, String> {
         let jid = val["job_id"].as_u64().ok_or("job_failed missing job_id")?;
         let reason = val["reason"].as_str().ok_or("job_failed missing reason")?.to_owned();
         let entry = resolve_job_entry(jobs, retried_from, jid)
             .ok_or_else(|| format!("unknown job_id {jid} failed"))?;
+        let mut limit_due = None;
         if entry.is_plan_task
             && let Some(tid) = entry.task_id.as_deref()
             && let Some(spec) = model.task_spec(tid)
@@ -403,8 +438,88 @@ mod outcome {
                 | ExpectedTaskOutcome::AskAgainThenFail
                 | ExpectedTaskOutcome::Timeout => {}
             }
+            if entry.attempt == 3 && spec.expected != ExpectedTaskOutcome::StopNotDone {
+                limit_due = Some(jid);
+            }
         }
-        entry.failed_reason = Some(reason);
+        entry.failure = Some(Failure { reason, retry: Retry::ReportedAt(now) });
+        Ok(limit_due)
+    }
+
+    fn check_retry_wait(
+        jobs: &mut BTreeMap<u64, JobTrace>,
+        model: &PlanModel,
+        val: &Value,
+    ) -> Result<(), String> {
+        let job = val["job_id"].as_u64().ok_or("missing waiting job")?;
+        let task = val["task_id"].as_str().ok_or("missing waiting task")?;
+        let entry = jobs.get_mut(&job).ok_or("unknown waiting job")?;
+        let failure = entry.failure.as_mut().ok_or("retry without failure")?;
+        let Retry::ReportedAt(at) = failure.retry else {
+            return Err(format!("unexpected retry notice: {val}"));
+        };
+        if entry.task_id.as_deref() != Some(task) || val["reason"] != failure.reason {
+            return Err(format!("wrong task or failure: {val}"));
+        }
+        if val["event"] == "retry_limit_reached" {
+            if entry.attempt != 3 || val["attempts"] != 3 || val["max_tries"] != 3 {
+                return Err(format!("wrong retry limit: {val}"));
+            }
+            failure.retry = Retry::LimitReached;
+            return Ok(());
+        }
+        let delay = super::retry_delay(entry.attempt)?;
+        let due = at.saturating_add(delay);
+        if val["delay_ms"] != delay
+            || val["retry_at_epoch_ms"] != due
+            || !model.task_spec(task).is_some_and(|spec| {
+                matches!(
+                    spec.expected,
+                    ExpectedTaskOutcome::FailCapability | ExpectedTaskOutcome::Timeout
+                )
+            })
+        {
+            return Err(format!("unexpected retry wait: {val}"));
+        }
+        failure.retry = Retry::WaitingUntil(due);
+        Ok(())
+    }
+
+    fn check_replacement(
+        jobs: &mut BTreeMap<u64, JobTrace>,
+        retried_from: &mut BTreeMap<u64, u64>,
+        val: &Value,
+        now: u64,
+    ) -> Result<(), String> {
+        let old = val["superseded_job_id"].as_u64().ok_or("job_retried missing superseded")?;
+        let new = val["replacement_job_id"].as_u64().ok_or("job_retried missing replacement")?;
+        let job = resolve_job_entry(jobs, retried_from, old)
+            .ok_or_else(|| format!("unknown superseded job {old}"))?;
+        // Recovery of an unowned synthetic job does not replace a failed task.
+        if job.is_plan_task {
+            let task = job.task_id.as_deref().ok_or("missing superseded task")?;
+            let failure = job.failure.as_mut().ok_or("replaced a task without a failure")?;
+            match failure.retry {
+                Retry::WaitingUntil(due) if now >= due => {}
+                Retry::EarlierRun => {}
+                Retry::ReportedAt(_)
+                | Retry::WaitingUntil(_)
+                | Retry::Replaced
+                | Retry::LimitReached => {
+                    return Err(format!("invalid replacement of job {old} at {now}: {job:?}"));
+                }
+            }
+            if val["task_id"] != task
+                || val["reason"] != failure.reason
+                || val["attempt"] != job.attempt + 1
+                || val["max_tries"] != 3
+                || job.attempt >= 3
+            {
+                return Err(format!("replacement disagrees with job {old}: {val}"));
+            }
+            failure.retry = Retry::Replaced;
+        }
+        let _ = retried_from.insert(new, old);
         Ok(())
     }
 
@@ -419,7 +534,7 @@ mod outcome {
     pub(super) fn verify_plan_trace(
         model: &PlanModel,
         initial_item: &str,
-        lines: &[String],
+        lines: &[super::TraceLine],
         hints: &DurableJobHints,
         observed_final_context: Option<&[String]>,
     ) -> Result<(), String> {
@@ -428,30 +543,40 @@ mod outcome {
         let mut atomic_places: BTreeSet<PlaceKey> = BTreeSet::new();
         for (jid, place, task_id, is_plan_task) in &hints.created {
             let _ = atomic_places.insert(*place);
-            drop(jobs.insert(
-                *jid,
-                JobTrace {
-                    place: Some(*place),
-                    task_id: task_id.clone(),
-                    is_plan_task: *is_plan_task,
-                    outcome: None,
-                    failed_reason: None,
-                },
-            ));
+            let job = JobTrace::created(*place, task_id.clone(), *is_plan_task);
+            drop(jobs.insert(*jid, job));
         }
         for &(superseded, replacement) in &hints.retries {
             let _ = retried_from.insert(replacement, superseded);
         }
         let mut succeeded_tasks: BTreeSet<String> = BTreeSet::new();
+        let mut limit_due = None;
 
-        for (idx, line) in lines.iter().enumerate() {
+        for (idx, (now, line)) in lines.iter().enumerate() {
             let val: Value =
                 serde_json::from_str(line).map_err(|e| format!("line {idx} invalid JSON: {e}"))?;
             let event = val["event"].as_str().ok_or_else(|| format!("line {idx} missing event"))?;
             if !KNOWN_EVENTS.contains(&event) {
                 return Err(format!("unknown progress event `{event}` at line {idx}"));
             }
+            // A crash can cut the stream between the failure and its notice.
+            let expected = limit_due.take();
+            if event == "retry_limit_reached" {
+                if expected.is_none() || expected != val["job_id"].as_u64() {
+                    return Err(format!("unexpected retry limit: {val}"));
+                }
+            } else if expected.is_some() && event != "session_recovered" {
+                return Err(format!("missing retry limit before {val}"));
+            }
             match event {
+                "session_recovered" => {
+                    // A crash loses timers. Keep the failures for the three-try limit.
+                    for failure in jobs.values_mut().filter_map(|job| job.failure.as_mut()) {
+                        if !matches!(failure.retry, Retry::Replaced | Retry::LimitReached) {
+                            failure.retry = Retry::EarlierRun;
+                        }
+                    }
+                }
                 "job_created" => {
                     let jid = val["job_id"].as_u64().ok_or("job_created missing job_id")?;
                     let scope_id =
@@ -463,26 +588,9 @@ mod outcome {
                     let step_kind = val["step_kind"].as_str();
                     let task_id = val["task_id"].as_str().map(str::to_owned);
                     let is_plan_task = step_kind == Some("task");
-                    drop(jobs.insert(
-                        jid,
-                        JobTrace {
-                            place: Some(place),
-                            task_id,
-                            is_plan_task,
-                            outcome: None,
-                            failed_reason: None,
-                        },
-                    ));
+                    drop(jobs.insert(jid, JobTrace::created(place, task_id, is_plan_task)));
                 }
-                "job_retried" => {
-                    let superseded = val["superseded_job_id"]
-                        .as_u64()
-                        .ok_or("job_retried missing superseded")?;
-                    let replacement = val["replacement_job_id"]
-                        .as_u64()
-                        .ok_or("job_retried missing replacement")?;
-                    let _ = retried_from.insert(replacement, superseded);
-                }
+                "job_retried" => check_replacement(&mut jobs, &mut retried_from, &val, *now)?,
                 "job_succeeded" => check_job_succeeded(
                     &mut jobs,
                     &retried_from,
@@ -490,7 +598,10 @@ mod outcome {
                     model,
                     &val,
                 )?,
-                "job_failed" => check_job_failed(&mut jobs, &retried_from, model, &val)?,
+                "job_failed" => {
+                    limit_due = check_job_failed(&mut jobs, &retried_from, model, &val, *now)?;
+                }
+                "retry_wait" | "retry_limit_reached" => check_retry_wait(&mut jobs, model, &val)?,
                 "composite_entry_rejected" => {
                     let scope_id = val["parent_scope_id"]
                         .as_u64()
@@ -508,6 +619,9 @@ mod outcome {
             }
         }
 
+        if let Some(job) = limit_due {
+            return Err(format!("missing retry limit after job {job}"));
+        }
         if let Some(actual_ctx) = observed_final_context {
             if actual_ctx.len() > MAX_CONTEXT_ITEMS {
                 return Err(format!(
@@ -928,6 +1042,7 @@ struct LoggedEnd {
     job: u64,
     attempt: usize,
     provider_failure: bool,
+    transient: bool,
     well: bool,
     /// How often the task had been started by then.
     starts: u32,
@@ -944,8 +1059,11 @@ impl LoggedEnd {
 }
 
 fn expected_halt(error: &AppError, ends: &BTreeMap<String, LoggedEnd>) -> bool {
+    if ends.values().any(|end| end.transient && end.retryable()) {
+        return false;
+    }
     if ends.values().any(LoggedEnd::at_limit) {
-        matches!(error, AppError::InvalidConfig { field: "resume", detail }
+        matches!(error, AppError::InvalidConfig { field: "run-plan", detail }
             if detail.contains("retry limit") && ends.iter().any(|(task, end)| end.at_limit() && detail.contains(task)))
     } else {
         matches!(error, AppError::SessionHalted(HaltKind::Idle))
@@ -969,11 +1087,44 @@ fn task_names(state_dir: &Path) -> Result<BTreeMap<u64, String>, String> {
     Ok(tasks)
 }
 
+fn retry_delay(attempt: usize) -> Result<u64, String> {
+    match attempt {
+        1 => Ok(30_000),
+        2 => Ok(120_000),
+        _ => Err(format!("unexpected retry after {attempt} failures")),
+    }
+}
+
+/// Check time independently of any deadline announced in progress. Both events
+/// must belong to this run because a restart discards the previous timer.
+fn check_retry_time(
+    lines: &[TraceLine],
+    failure: &LoggedEnd,
+    replacement: &str,
+) -> Result<(), String> {
+    let time = |id: &str| {
+        lines
+            .iter()
+            .find_map(|(at, line)| {
+                let progress: Value = serde_json::from_str(line).ok()?;
+                (progress["event_id"] == id).then_some(*at)
+            })
+            .ok_or_else(|| format!("no time for event {id}"))
+    };
+    let due = time(&failure.event)?.saturating_add(retry_delay(failure.attempt)?);
+    let at = time(replacement)?;
+    if at < due {
+        return Err(format!("job {} replaced at {at} before {due}", failure.job));
+    }
+    Ok(())
+}
+
 /// The plan tasks that ended according to the log.
 fn ends_in_log(
     state_dir: &Path,
     model: &PlanModel,
     before: &BTreeSet<String>,
+    lines: &[TraceLine],
 ) -> Result<BTreeMap<String, LoggedEnd>, String> {
     let path = state_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
     let mut ends = BTreeMap::<String, LoggedEnd>::new();
@@ -993,12 +1144,20 @@ fn ends_in_log(
             && let Some(task) = tasks.get(&old)
             && let Some(end) = ends.remove(task)
         {
-            // An in-doubt replacement has no end. A failure must predate this run
-            // and be the superseded job's own evidence, even across power loss.
+            // A validation refusal still needs a new run. Every replacement
+            // of a failed attempt must cite its own failure, even across power loss.
             let evidence = &retry["evidence_event"];
             let id = format!("{}:{}", evidence["producer"], evidence["seq"]);
-            if end.job != old || end.event != id || !before.contains(&id) || !end.retryable() {
+            if end.job != old
+                || end.event != id
+                || !(end.transient || before.contains(&id))
+                || !end.retryable()
+            {
                 return Err(format!("invalid replacement of task `{task}` after {end:?}"));
+            }
+            if !before.contains(&id) {
+                let replacement = format!("{}:{}", event["id"]["producer"], event["id"]["seq"]);
+                check_retry_time(lines, &end, &replacement)?;
             }
         }
         for (kind, well) in [("JobSucceeded", true), ("JobFailed", false)] {
@@ -1008,13 +1167,13 @@ fn ends_in_log(
             if let Some(task) = tasks.get(&job) {
                 let id = format!("{}:{}", event["id"]["producer"], event["id"]["seq"]);
                 let spec = model.task_spec(task).ok_or("unknown task ended")?;
-                let provider_failure = !well
+                let transient = !well
                     && matches!(
                         spec.expected,
-                        ExpectedTaskOutcome::FailCapability
-                            | ExpectedTaskOutcome::AskAgainThenFail
-                            | ExpectedTaskOutcome::Timeout
+                        ExpectedTaskOutcome::FailCapability | ExpectedTaskOutcome::Timeout
                     );
+                let provider_failure =
+                    transient || (!well && spec.expected == ExpectedTaskOutcome::AskAgainThenFail);
                 let count = attempts.entry(task.clone()).or_default();
                 *count += 1;
                 let end = LoggedEnd {
@@ -1024,6 +1183,7 @@ fn ends_in_log(
                     starts: 0,
                     attempt: *count,
                     provider_failure,
+                    transient,
                 };
                 if ends.insert(task.clone(), end).is_some() {
                     return Err(format!("task `{task}` ended twice"));
@@ -1066,10 +1226,10 @@ fn app_outcome_oracle_negative_controls_reject_injected_defects() {
         ],
     };
     let good_lines = vec![
-        json!({"event":"job_created","job_id":1,"scope_id":1,"transition_id":1,"step_kind":"task","task_id":"T-L"}).to_string(),
-        json!({"event":"job_succeeded","job_id":1,"outcome":1}).to_string(),
-        json!({"event":"job_created","job_id":2,"scope_id":1,"transition_id":2,"step_kind":"task","task_id":"T-R"}).to_string(),
-        json!({"event":"job_succeeded","job_id":2,"outcome":1}).to_string(),
+        (0, json!({"event":"job_created","job_id":1,"scope_id":1,"transition_id":1,"step_kind":"task","task_id":"T-L"}).to_string()),
+        (0, json!({"event":"job_succeeded","job_id":1,"outcome":1}).to_string()),
+        (0, json!({"event":"job_created","job_id":2,"scope_id":1,"transition_id":2,"step_kind":"task","task_id":"T-R"}).to_string()),
+        (0, json!({"event":"job_succeeded","job_id":2,"outcome":1}).to_string()),
     ];
     let empty_hints = DurableJobHints::default();
     let good_ctx = vec!["plan-start".to_owned(), "left".to_owned(), "right".to_owned()];
@@ -1080,7 +1240,7 @@ fn app_outcome_oracle_negative_controls_reject_injected_defects() {
 
     // 1. Unknown progress event must fail closed.
     let mut bad_unknown = good_lines.clone();
-    bad_unknown.push(json!({"event":"future_unknown_event"}).to_string());
+    bad_unknown.push((0, json!({"event":"future_unknown_event"}).to_string()));
     assert!(
         verify_plan_trace(&model, "plan-start", &bad_unknown, &empty_hints, Some(&good_ctx))
             .is_err()
@@ -1095,13 +1255,13 @@ fn app_outcome_oracle_negative_controls_reject_injected_defects() {
 
     // 3. Plan task succeeding with outcome != 1 must fail closed (including on retried jobs).
     let bad_outcome = vec![
-        json!({"event":"job_created","job_id":1,"scope_id":1,"transition_id":1,"step_kind":"task","task_id":"T-L"}).to_string(),
-        json!({"event":"job_succeeded","job_id":1,"outcome":2}).to_string(),
+        (0, json!({"event":"job_created","job_id":1,"scope_id":1,"transition_id":1,"step_kind":"task","task_id":"T-L"}).to_string()),
+        (0, json!({"event":"job_succeeded","job_id":1,"outcome":2}).to_string()),
     ];
     assert!(verify_plan_trace(&model, "plan-start", &bad_outcome, &empty_hints, None).is_err());
     let bad_retried_outcome = vec![
-        json!({"event":"job_created","job_id":1,"scope_id":1,"transition_id":1,"step_kind":"task","task_id":"T-L"}).to_string(),
-        json!({"event":"job_succeeded","job_id":9,"outcome":2}).to_string(),
+        (0, json!({"event":"job_created","job_id":1,"scope_id":1,"transition_id":1,"step_kind":"task","task_id":"T-L"}).to_string()),
+        (0, json!({"event":"job_succeeded","job_id":9,"outcome":2}).to_string()),
     ];
     let retry_hints = DurableJobHints { created: vec![], retries: vec![(1, 9)] };
     assert!(
@@ -1111,8 +1271,8 @@ fn app_outcome_oracle_negative_controls_reject_injected_defects() {
     // 4. CompositeEntryRejected emitted on an atomic transition must fail closed.
     let mut bad_composite = good_lines.clone();
     bad_composite.push(
-        json!({"event":"composite_entry_rejected","parent_scope_id":1,"transition_id":1,"reason":"cap"})
-            .to_string(),
+        (0, json!({"event":"composite_entry_rejected","parent_scope_id":1,"transition_id":1,"reason":"cap"})
+            .to_string()),
     );
     assert!(
         verify_plan_trace(&model, "plan-start", &bad_composite, &empty_hints, Some(&good_ctx))
@@ -1139,8 +1299,8 @@ fn app_outcome_oracle_negative_controls_reject_injected_defects() {
         ],
     };
     let premature = vec![
-        json!({"event":"job_created","job_id":2,"scope_id":1,"transition_id":2,"step_kind":"task","task_id":"T-B"}).to_string(),
-        json!({"event":"job_succeeded","job_id":2,"outcome":1}).to_string(),
+        (0, json!({"event":"job_created","job_id":2,"scope_id":1,"transition_id":2,"step_kind":"task","task_id":"T-B"}).to_string()),
+        (0, json!({"event":"job_succeeded","job_id":2,"outcome":1}).to_string()),
     ];
     assert!(verify_plan_trace(&dep_model, "plan-start", &premature, &empty_hints, None).is_err());
 
@@ -1150,6 +1310,126 @@ fn app_outcome_oracle_negative_controls_reject_injected_defects() {
         verify_plan_trace(&model, "plan-start", &good_lines, &empty_hints, Some(&too_many))
             .is_err()
     );
+}
+
+fn failing_plan() -> PlanModel {
+    PlanModel {
+        tasks: vec![PlanTaskSpec {
+            id: "T-A".to_owned(),
+            deps: vec![],
+            expected: ExpectedTaskOutcome::FailCapability,
+            answer_delta: String::new(),
+            splice_child_delta: None,
+        }],
+    }
+}
+
+#[test]
+fn retry_oracle_rejects_missing_duplicate_wrong_and_early_waits() {
+    let model = failing_plan();
+    let verify = |lines: &[TraceLine]| {
+        verify_plan_trace(&model, "start", lines, &DurableJobHints::default(), None)
+    };
+    let wait = |job, delay, deadline| {
+        json!({
+            "event": "retry_wait", "job_id": job, "task_id": "T-A",
+            "reason": "capability_error", "delay_ms": delay, "retry_at_epoch_ms": deadline
+        })
+        .to_string()
+    };
+    let replacement = |old, new| {
+        json!({
+            "event":"job_retried", "superseded_job_id":old, "replacement_job_id":new,
+            "task_id":"T-A", "reason":"capability_error", "attempt":new, "max_tries":3
+        })
+        .to_string()
+    };
+    let mut lines = vec![
+        (0, json!({"event":"job_created","job_id":1,"scope_id":1,"transition_id":1,"step_kind":"task","task_id":"T-A"}).to_string()),
+        (0, json!({"event":"job_failed","job_id":1,"reason":"capability_error"}).to_string()),
+        (20_000, wait(1, 30_000, 30_000)),
+        (30_000, replacement(1, 2)),
+        (30_000, json!({"event":"job_failed","job_id":2,"reason":"capability_error"}).to_string()),
+        (30_000, wait(2, 120_000, 150_000)),
+        (150_000, replacement(2, 3)),
+        (150_000, json!({"event":"job_failed","job_id":3,"reason":"capability_error"}).to_string()),
+        (150_000, json!({
+            "event":"retry_limit_reached", "job_id":3, "task_id":"T-A",
+            "reason":"capability_error", "attempts":3, "max_tries":3
+        }).to_string()),
+    ];
+    assert_eq!(verify(&lines), Ok(()));
+    assert!(verify(&lines[..8]).is_err());
+    let mut duplicate = lines.clone();
+    duplicate.push(lines[8].clone());
+    assert!(verify(&duplicate).is_err());
+    let mut early = lines.clone();
+    early.swap(7, 8);
+    assert!(verify(&early).is_err());
+    for (index, key) in
+        [(3, "task_id"), (6, "reason"), (6, "attempt"), (8, "attempts"), (8, "job_id")]
+    {
+        let mut wrong = lines.clone();
+        let mut event: Value = serde_json::from_str(&wrong[index].1).expect("valid event");
+        event[key] = Value::Null;
+        wrong[index].1 = event.to_string();
+        assert!(verify(&wrong).is_err(), "accepted a missing {key}");
+    }
+    for index in [2, 5] {
+        let mut missing = lines.clone();
+        drop(missing.remove(index));
+        assert!(verify(&missing).is_err());
+        let mut duplicate = lines.clone();
+        duplicate.insert(index, lines[index].clone());
+        assert!(verify(&duplicate).is_err());
+        let mut twice = lines.clone();
+        twice.insert(index + 1, lines[index + 1].clone());
+        assert!(verify(&twice).is_err());
+        let mut early = lines.clone();
+        early[index + 1].0 -= 1;
+        assert!(verify(&early).is_err());
+    }
+    let mut unknown = lines.clone();
+    unknown[6].1 = replacement(9, 3);
+    assert!(verify(&unknown).is_err());
+    lines[5].1 = wait(2, 30_000, 150_000);
+    assert!(verify(&lines).is_err());
+    lines[5].1 = wait(2, 120_000, 149_999);
+    assert!(verify(&lines).is_err());
+    lines[5].1 = json!({"event":"session_recovered"}).to_string();
+    lines[6].0 = 30_000;
+    assert_eq!(verify(&lines), Ok(()));
+}
+
+#[test]
+fn history_rejects_an_early_replacement_after_a_resumed_attempt_fails() -> Result<(), String> {
+    let scratch = ScratchDir::new("retry-time")?;
+    let mut session = state_damage::new_session(&scratch, failing_plan())?;
+    let settings = resume_settings::Settings::new();
+    let stopped = session.run_with(&settings, false, usize::MAX, &mut |line| {
+        if line.contains(r#""event":"retry_wait""#) {
+            simulate_crash();
+        }
+    })?;
+    assert!(stopped.is_none());
+    let before = read_event_log_ids(&session.state_dir)?;
+    session.trace.clear();
+    let resumed = session.run(&settings, true, usize::MAX)?;
+    assert!(matches!(resumed, Some(Err(AppError::InvalidConfig { field: "run-plan", .. }))));
+    let check =
+        |lines: &[TraceLine]| ends_in_log(&session.state_dir, &session.model, &before, lines);
+    drop(check(&session.trace)?);
+
+    let (time, _) = session
+        .trace
+        .iter_mut()
+        .find(|(_, line)| {
+            line.contains(r#""event":"job_retried""#) && line.contains(r#""attempt":3"#)
+        })
+        .ok_or("third attempt missing")?;
+    *time -= 1;
+    assert!(check(&session.trace).is_err());
+    Ok(())
 }
 
 fn verify_corrupt_bindings_rejected(
@@ -1503,7 +1783,7 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
     args.push("--resume");
     let resume_opts = parse_run_plan_opts(&args)?;
 
-    let mut trace: Vec<String> = Vec::new();
+    let mut trace: Vec<TraceLine> = Vec::new();
     let mut finished = FinishedTasks::default();
     let mut ends = BTreeMap::<String, LoggedEnd>::new();
     // What happened so far, for the message of a failure.
@@ -1526,7 +1806,7 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
                 inspect_session_status(&dir).map_err(|e| format!("{story} status: {e}"))?;
             in_flight = crash_snapshot_in_flight_jobs(status.jobs.as_slice());
             let all_ended = finished.starts.len() == reachable.len();
-            let told_the_end = trace.last().is_some_and(|line| is_the_end(line));
+            let told_the_end = trace.last().is_some_and(|(_, line)| is_the_end(line));
             check_status_after_stop(status.disposition, &model, all_ended, told_the_end)
                 .map_err(|e| format!("{story}: {e}"))?;
             can_go_on = status.disposition == StatusDisposition::Active;
@@ -1547,7 +1827,7 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
         }
         let prior_ids = read_event_log_ids(&state_dir)?;
         let before: Vec<u32> = model.tasks.iter().map(|task| starts_of(&world, &task.id)).collect();
-        let mut lines: Vec<String> = Vec::new();
+        let mut lines = Vec::new();
         let run = run_until_simulated_crash(|| {
             execute_plan_with_ports(
                 &opts,
@@ -1561,7 +1841,7 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
                 &ports.drain_wait,
                 &ports.interrupt,
                 |line| {
-                    lines.push(line.to_owned());
+                    lines.push(observed(&ports.clock, line));
                     finished.note(line, &world);
                     let at_end = crash_at_end && is_the_end(line);
                     if at_end || lines.len() >= crash_after {
@@ -1573,7 +1853,7 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
         opts = resume_opts.clone();
         let _ = write!(story, "; run {round} gave {} lines", lines.len());
         let previous = ends;
-        ends = ends_in_log(&state_dir, &model, &prior_ids)?;
+        ends = ends_in_log(&state_dir, &model, &prior_ids, &lines)?;
         finished
             .learn_ends(&ends, &model, &world)
             .and_then(|()| finished.check(&world))
@@ -1583,23 +1863,29 @@ fn crash_and_resume_app(seed: u64) -> Result<AppCrashReport, String> {
             let wrong_first = task.expected == ExpectedTaskOutcome::AskAgainThenSucceed;
             report.asked_again += usize::from(twice && wrong_first);
             // A task that began and ended in one run was asked as often as its answers need.
+            if before != 0 || !finished.starts.contains_key(&task.id) {
+                continue;
+            }
             let starts = starts_of(&world, &task.id);
-            let needed = if wrong_first || task.expected == ExpectedTaskOutcome::AskAgainThenFail {
-                2
-            } else {
-                1
+            let needed = match task.expected {
+                ExpectedTaskOutcome::AskAgainThenSucceed
+                | ExpectedTaskOutcome::AskAgainThenFail => 2,
+                ExpectedTaskOutcome::FailCapability | ExpectedTaskOutcome::Timeout => {
+                    u32::try_from(ends[&task.id].attempt).map_err(|e| e.to_string())?
+                }
+                ExpectedTaskOutcome::Succeed | ExpectedTaskOutcome::StopNotDone => 1,
             };
-            if before == 0 && finished.starts.contains_key(&task.id) && starts != needed {
+            if starts != needed {
                 return Err(format!("{story}: `{}` was asked {starts} times", task.id));
             }
         }
-        let went_on = lines.iter().any(|line| !only_recovers(line));
+        let went_on = lines.iter().any(|(_, line)| !only_recovers(line));
         trace.extend(lines);
         match run {
             Err(_) => {
                 let last: Value = trace
                     .last()
-                    .and_then(|line| serde_json::from_str(line).ok())
+                    .and_then(|(_, line)| serde_json::from_str(line).ok())
                     .ok_or_else(|| format!("{story}: a crash without a progress line"))?;
                 report.crashed_at.push(last["event"].as_str().unwrap_or_default().to_owned());
                 let done = finished.starts.len();
@@ -1770,7 +2056,7 @@ fn app_in_process_execution_crashes_damage_and_reconcile_track() {
             &temp_id,
             &drain_wait,
             &interrupt,
-            |line| lines.push(line.to_owned()),
+            |line| lines.push(observed(&clock, line)),
         );
         assert_eq!(out.is_ok(), should_succeed, "case {label}: {out:?}");
         let ctx_opt = out.ok().and_then(|o| extract_final_context(&o).ok());
@@ -1833,12 +2119,12 @@ fn run_live_timeout_subtrack(
         &temp,
         &drain,
         &interrupt,
-        |line| lines.push(line.to_owned()),
+        |line| lines.push(observed(&clock, line)),
     );
-    if !matches!(res, Err(AppError::SessionHalted(HaltKind::Idle)))
-        || !lines
-            .iter()
-            .any(|line| line.contains("worker stopped at the hard limit (--task-timeout PT5M1S)"))
+    if !matches!(&res, Err(AppError::InvalidConfig { field: "run-plan", detail }) if detail.contains("retry limit"))
+        || !lines.iter().any(|(_, line)| {
+            line.contains("worker stopped at the hard limit (--task-timeout PT5M1S)")
+        })
     {
         return Err(format!("seed {seed}: missing hard timeout diagnostic: {res:?}"));
     }
@@ -1850,14 +2136,15 @@ fn run_live_timeout_subtrack(
         None,
     )?;
     if let Ok(guard) = world.lock() {
-        if guard.timings.len() != 1 {
-            return Err(format!("expected 1 dispatch, got {}", guard.timings.len()));
+        if guard.timings.len() != 3 {
+            return Err(format!("expected 3 dispatches, got {}", guard.timings.len()));
         }
-        let (_, spawned_ms, killed_ms, was_hang) = &guard.timings[0];
-        if !*was_hang || !killed_ms.is_some_and(|k| k.saturating_sub(*spawned_ms) == 301_000) {
-            return Err(format!(
-                "hanging task missed its deadline: spawned={spawned_ms}, killed={killed_ms:?}"
-            ));
+        for ((_, start, stop, hanging), due) in guard.timings.iter().zip([0, 331_000, 752_000]) {
+            if !hanging || *start != due || *stop != Some(due + 301_000) {
+                return Err(format!(
+                    "expected start at {due} and timeout after 301s: {start}..{stop:?}"
+                ));
+            }
         }
     }
     if drain.total_wait_count() == 0 {
@@ -2157,7 +2444,7 @@ fn run_app_power_loss_seed(seed: u64) -> Result<(), String> {
     ])?;
     let world = Arc::new(Mutex::new(AppWorldState::default()));
     let mut printed_event_ids: Vec<String> = Vec::new();
-    let mut live_lines: Vec<String> = Vec::new();
+    let mut live_lines = Vec::new();
 
     let live_out = recorder
         .run(|| {
@@ -2173,7 +2460,7 @@ fn run_app_power_loss_seed(seed: u64) -> Result<(), String> {
                 &ports.drain_wait,
                 &ports.interrupt,
                 |line| {
-                    live_lines.push(line.to_owned());
+                    live_lines.push(observed(&ports.clock, line));
                     if let Ok(val) = serde_json::from_str::<Value>(line)
                         && let Some(eid) = val["event_id"].as_str()
                     {

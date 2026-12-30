@@ -64,7 +64,7 @@ fn interrupt_at_each_line() -> Result<Interrupted, String> {
             Err(AppError::Interrupted { .. }) => {}
             Err(error) => return Err(format!("line {at}: {error}")),
         }
-        let stopped = session.trace.iter().any(|line| line.contains("\"job_cancelled\""));
+        let stopped = session.trace.iter().any(|(_, line)| line.contains("\"job_cancelled\""));
         let _new = match (goes_on(&mut session)?, stopped) {
             (true, _) => seen.done.insert(at),
             (false, true) => seen.stuck_with_a_job.insert(at),

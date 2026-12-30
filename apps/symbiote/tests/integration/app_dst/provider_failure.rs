@@ -4,12 +4,12 @@ use std::fs;
 use std::path::Path;
 
 use serde_json::json;
-use symbiote::{AppError, execute_plan_with_spawner};
+use symbiote::{AppError, execute_plan_with_ports};
 use symbiote_adapter_cli::{
     CommandSpec, ExitCode, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner, SpawnedProcess,
 };
 
-use super::{ScratchDir, parse_run_plan_opts};
+use super::{AppDstPorts, ScratchDir, parse_run_plan_opts};
 
 const PLAN: &str = "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Bravo\n  status: pending\n  depends_on:\n  - T-A\n";
 
@@ -71,10 +71,20 @@ fn run_with_failure<T>(
         state.to_str().ok_or("non-utf8 state")?,
     ];
     let mut starts = 0;
+    let ports = AppDstPorts::new(scratch.path(), 1_700_000_000_000);
     let mut run = |extra: &[&str]| -> Result<Result<(), AppError>, String> {
         let opts = parse_run_plan_opts(&[&args, extra].concat())?;
         let provider = Fails { times, reason, starts: &mut starts };
-        Ok(execute_plan_with_spawner(&opts, provider, |_| {}, |_| {}).map(drop))
+        Ok(execute_plan_with_ports(
+            &opts,
+            provider,
+            &ports.clock,
+            &ports.temp_id,
+            &ports.drain_wait,
+            &ports.interrupt,
+            |_| {},
+        )
+        .map(drop))
     };
     let mut ended = run(&[])?;
     for _ in 0..resumes {
@@ -88,10 +98,10 @@ fn run_with_failure<T>(
 /// Bound to `spec/features/app.feature` (`@APP-51`).
 #[test]
 fn a_plan_can_end_after_its_provider_failed_once() {
-    let ran = run_with_failure("rate limit reached, try again in 30 seconds", 1, 1, |_| Ok(()));
+    let ran = run_with_failure("rate limit reached, try again in 30 seconds", 1, 0, |_| Ok(()));
     assert!(ran.is_ok(), "setup: {ran:?}");
     let ended = matches!(ran, Ok((3, Ok(()), ())));
-    assert!(ended, "no resume can end a plan after one failure of its provider");
+    assert!(ended, "the plan did not finish in the same run: {ran:?}");
 }
 
 /// Whether a file below `dir` holds `text`.

@@ -181,6 +181,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then run-plan stops submitting new Jobs, drains the in-flight Jobs in DrainOnly TickMode, and exits with code 3 while sym status reports "active"
       And plain run-plan --resume completes with code 0 with every Task dispatched exactly once
       And when a single-Task Session finishes during drain, run-plan returns Completed with code 0
+      And when a Task waits for another try at the tick limit or at the end of the drain, run-plan exits with code 3 and --resume makes the next try
       And when an in-flight worker hangs past the bounded quiesce limit, run-plan never returns code 3 and halts honestly with in-doubt Jobs and code 4
 
   Rule: Durable run-plan persists Scheduler capacity and status evaluates disposition with it
@@ -269,6 +270,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       Given a durable run-plan Session started with explicit capacity 3 and a parallel TaskGraph alongside a Session interrupted on a synthetic PlanFork Job
       When two external Jobs become InDoubt while one Job remains Created and plain run-plan --resume runs without --capacity
       Then plain run-plan --resume restores persisted capacity 3, submits the Created Job in agreement with sym status "active", and exits with code 4 instead of resumable code 3 because unowned external InDoubt Jobs remain
+      And with a free place, run-plan waits for another try of a failed Task and exits with code 4 only when no more work can proceed
       And resuming with an explicit mismatched --capacity fails closed without mutating the state directory
       And sym status reports "active" for a non-cancelled InDoubt synthetic PlanFork Job that plain run-plan --resume retries automatically
       And corrupt, truncated, deleted, or versioned bindings omitting capacity fail closed across sym status, sym reconcile, and run-plan --resume without appending Facts
@@ -406,14 +408,24 @@ Feature: Symbiote composition root and CLI/session policy binary
       And independent plan outcome checks track Jobs by scope and transition place, preserve exact declared Context order without sorting, and fail closed on unknown progress events
 
     @APP-51
-    Scenario: Resume a plan after a provider failure
-      Given an active durable plan with failed work
-      When the user resumes the plan
-      Then each failed step gets one new Job with the same input and working directory
+    Scenario: Try failed work again in the same run or on resume
+      Given an active plan
+      When a provider exits unsuccessfully, reports an error, gives an empty or unreadable answer, or times out without going to gates
+      And the accepted failure agrees with the provider failure
+      Then run-plan waits 30 seconds from acceptance of the first failure of that step and 2 minutes from acceptance of the second
+      And progress names the task, the failure and the time of the next try
+      And other ready tasks can run during the wait
+      And sym status reports "active" during the wait while run-plan holds the writer lock
+      And without a writer, sym status reports the disposition from the log
+      And a signal stops the wait at once
+      When the wait ends or the user resumes a durable plan after an interruption during the wait
+      Then the failed step gets one new Job with the same input and working directory
       And progress names the task and the earlier failure
       And the prompt explains the earlier failure and asks the worker to continue unfinished work
-      And a failure in this run waits for another resume
-      And after three failed tries the user sees the limit and no new Job starts for that step
+      And when the third failure is accepted, progress reports "retry_limit_reached" once after "job_failed", even if the Session halts for another reason
+      And the notice names the task, Job, failure, number of attempts and limit, and no new Job starts for that step
+      And if a gate trial halts the Session, its diagnostic takes precedence over the retry limit
+      But an unrouted Job, a prompt that is too large, a failure to start or poll the program, a validation refusal and a cancellation do not start another try in the same run
       But an explicit answer of not done stays final even on resume
 
   Rule: CLI status inspection and operator reconciliation surface and isolate multiple concurrent Sessions in one durable directory
@@ -438,7 +450,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       But a refusal gives the next worker the gate output and instructions to continue the work
       And a refusal on the last try reports both the timeout and the refusal without another try
       And other worker failures and inactivity timeouts do not start gates
-      And without a gate the timeout fails the task and a resume can retry it
+      And without a gate the timeout fails the Job and the same run can try the task again
 
     @APP-49
     Scenario: A gate for a fix must fail before work starts
@@ -528,11 +540,12 @@ Feature: Symbiote composition root and CLI/session policy binary
     Scenario: A Session that loses its process or its power again and again keeps what it printed and ends with the result of its plan
       Given a run-plan Session that goes through up to eight runs that end in a process crash or a power loss, with power losses also during sym reconcile, and each run goes on with the disk that is left
       When sym status, sym reconcile and run-plan --resume work on that disk after each fault
-      Then each event that was printed before any of the faults is in the event log
+      Then each event ID printed before any of the faults is in the event log
       And sym status reports completed only if each PlanTask succeeded, and idle only if a PlanTask failed
-      And only an eligible provider failure from a previous run permits one more attempt at a PlanTask that ended in the log
+      And only an eligible provider failure permits one more attempt at a PlanTask that ended in the log, in the same run after the wait or on resume
       And a Session that sym status reports as not_started can be started
-      And once the faults stop, the Session ends within three runs with the Context of its plan, or halts because a PlanTask of the plan failed
+      And the third accepted failure of a step produces one "retry_limit_reached" notice after "job_failed", including on resume
+      And once the faults stop, the Session ends within three runs with the Context of its plan, or halts because a PlanTask failed or reached the retry limit
 
   Rule: A signal to stop ends the programs of run-plan and leaves a session that can be read
 
