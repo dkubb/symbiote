@@ -33,7 +33,7 @@ Fresh workers load:
 ```yaml
 schema_version: 1
 pack_id: symbiote-sdlc
-version: "2026-12-v15"
+version: "2026-12-v16"
 authority_order:
   - explicit_owner_intent_and_preferences
   - living_behavioral_specs
@@ -49,6 +49,9 @@ hard_constraints:
     detector: no-python
   - id: no-self-grading
     rule: "Keep product commits and SDLC/SOP commits strictly separate."
+    detector: manual-review
+  - id: strict-bug-vs-feature
+    rule: "File only broken existing features as T-BUG-*; exhaust the current featureset and align new features with owner intent."
     detector: manual-review
 
 principles:

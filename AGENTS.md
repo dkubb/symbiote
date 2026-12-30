@@ -16,14 +16,27 @@
     `spec/PREFERENCES.md`, `spec/features/*.feature`, Verus/sparing Lean, and
     Rust), handoffs, and SDLC ratcheting.
 - Keep product commits and SDLC/SOP commits strictly separate.
+- Enforce a strict **Bug vs. Missing Feature** boundary (`spec/PREFERENCES.md`
+    §4): a bug (`T-BUG-*`) is strictly an **existing** feature that fails to
+    work as intended against an established spec, invariant, contract, or
+    ratified intent — never an unproposed capability or a difference from
+    conventional imperative tool-call harnesses. Symbiote intentionally targets
+    the minimum declarative Petri-net primitive set (simpler by design than
+    conventional harnesses so required processes are baked into the net, not
+    left to the model). Make end-to-end workflows work with the current
+    featureset first, and align any genuinely new Tier 6 `Add` feature with
+    Dan's explicit intent before filing or implementing it.
 - For reviews and small code tasks invoking `codex` or `agy`, dogfood them
     through `sym run-plan` (each in its own worktree, using a `sym` binary
     copied outside every worktree) rather than calling `codex` or `agy`
     directly. Call `codex` or `agy` directly only when `sym` cannot do the job;
     log every fallback in `Outputs` §5 (exact `sym` command, exit code, and why
     — or the blocking tracked task ID when a verified live defect makes an
-    attempt unnecessary), and file a repro and bug task in `plan.yaml` (in its
-    own PR) if untracked (see
+    attempt unnecessary). If the blocker is an untracked **bug in an existing
+    `sym` feature**, file a repro and `T-BUG-*` task in `plan.yaml` (in its own
+    PR); if it is an unproposed missing capability, exhaust the current
+    featureset first and escalate a Tier 6 feature proposal to Dan instead of
+    filing it as a bug (see
     [skills/symbiote-sdlc/references/gates.md](skills/symbiote-sdlc/references/gates.md)
     §9 and
     [skills/symbiote-sdlc/references/recursive-ratchet.md](skills/symbiote-sdlc/references/recursive-ratchet.md)
