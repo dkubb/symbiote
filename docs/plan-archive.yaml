@@ -6569,3 +6569,79 @@ tasks:
   git_base_revision: 1522088ccf51418a8ce9b5476661cc77556d001b
   git_head_revision: 27fd8d5abf1d3ec1800c561d39e99f6e12a14765
   evidence: DEFERRED / CLOSED (not implemented — speculative CLI token-usage parsing never promised by @ACLI-* (optional in @APP-38) with no concrete blocking use case; per Dan's 2026-12-29 strict bug vs. missing feature and no-speculative-features ruling; repro removed in 27fd8d5abf1d3ec1800c561d39e99f6e12a14765 where present).
+- id: T-ADD-DST-WORKER-LOG-TRACK
+  title: Simulate the reader of long worker logs
+  description: |-
+    Maturity: publishable. The simulation never runs the reader of long worker logs. In round 31 (1460b631f) it reached 42 of 200 regions in crates/symbiote-adapter-cli/src/runner/codex_log.rs, and the total fell from 84.42% to 83.92%.
+
+    Add the scenario worker_log to sim_scenarios and to the seed windows. For each seed, build a Codex log and, without calling the code under test, the answer that it must give. Send it through StdProcessRunner with a simulated child that writes stdout and stderr in chunks of any size. Compare the result with the expected one.
+    Vary these: several turns, a retried error, a failed turn, an answer as agent_message and as item.completed with agent_message or message, a plain-text answer, broken events, CRLF, empty lines, a last line without a line end, and noise on stderr. In a small share of the seeds, use a command line above 4 MiB with escaped quotes and backslashes in its output, an answer above 4 MiB (refused), and a log above 40 MiB in both streams together (refused with the limit named).
+    The same seed gives the same log, and a failure names the seed. Pass cargo xtask ci, cargo xtask dst and cargo xtask commit-msg.
+  status: completed
+  assignee: https://github.com/dkubb
+  git_branch: dkubb/add/worker-log-simulation
+  git_base_revision: 1843cd6a25d5c92012214831b75cf91d914240c3
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
+  evidence: 'Written by GPT through sym run-plan with a hidden gate that passed on the second try. The gate planted nine bugs in codex_log.rs, one at a time, and the track noticed each; the unit tests of symbiote-adapter-cli had shown before that all nine are real bugs, and the simulation before the change noticed none. The gate did not allow xtask/src/dst.rs, so the track was first registered by a workaround; that was replaced by hand with one line in the list of tracks, and the whole gate passed again. The seed window alone, without the fixed tests, notices three planted bugs that need the large cases. 3000 further seeds pass and no bug in the reader showed. cargo xtask dst-cov: the simulation missed 158 of 200 regions of codex_log.rs before, and 6 now. The tests of symbiote-sim and xtask, clippy, docs, verify and commit-msg passed on macOS arm64; CI runs the rest.'
+- id: T-ADD-GATE-TRIAL-BEFORE-WORK
+  title: Run the gate of a fix before the work and expect it to fail
+  description: |-
+    Maturity: publishable. A gate that cannot see the flaw passes any work, and nobody notices. On 2026-12-29 the gate for T-BUG-ONE-SLOW-PS-ENDS-TASK looked from outside if sym starts /bin/ps. It never saw one, because each ps runs for 3 ms, so it would have passed the unfixed version. Only a trial by hand on the unfixed version showed that.
+
+    Let sym run-plan make this trial itself. A gate that proves a fix is marked in the gate file, for example with "fails_before_work": true. Before the first try of a task, sym runs each marked gate in the worktree of the task.
+    1. If a marked gate fails, that is right, and the worker starts. Its message goes to the first try as context.
+    2. If it passes, the task does not start. sym names the gate and says that it passes without any work.
+    3. If it ends by its time limit or cannot start, the task does not start either: such a gate proves nothing.
+    4. A gate without the mark runs only after the work, as today. Checks such as lint and all tests pass before the work too, so they stay without the mark.
+    5. A resume does not repeat the trial if the event log has its result for the same gate.
+
+    Make it a step of the net, like gate and gate_pass, so that its result is in the event log and in the output. The time limit for a gate holds here too. Write the format of the gate file, docs, spec/GLOSSARY.md, spec/features and the proofs for the kinds of steps in lockstep. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage and cargo xtask commit-msg.
+  status: completed
+  assignee: https://github.com/dkubb
+  git_branch: dkubb/add/gate-trial-before-work
+  git_base_revision: 4cec47511628a7aa75b48a933942f842ad32d2e9
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
+  evidence: 'Written by GPT through sym run-plan with a hidden gate that passed on the second try, after 101 minutes and without help. The gate ran the real sym with a stand-in for codex: a marked gate that fails before the work lets the worker start and its message reaches the prompt; one that passes or runs out of time stops the task, and no worker starts; a gate without the mark runs only after the work. The version before the change failed that gate. The fixed tests alone and the property tests alone each reach every region, function, line and branch of the changed files of symbiote-plan and symbiote. cargo mutants made 128 mutations: 69 did not compile, 57 were caught and 2 survived. New tests in both suites now catch these: a good trial is not blamed when the work fails later, and a gate file in the worktree of a task is refused. The tests of symbiote-plan, symbiote and symbiote-sim, clippy, docs, verify, verus and commit-msg passed on macOS arm64; CI runs the rest.'
+- id: T-BUG-LONG-WORKER-LOG-ENDS-TASK
+  title: Let a worker write a long log
+  description: 'Maturity: publishable. High severity: a plan task fails after its work if the worker wrote more than 4 MiB to its log. codex exec --json prints each command with its output, so a task that builds and tests code gets there within half an hour. On 2026-12-29 a real run with GPT ended after 24 minutes, at 4,194,840 bytes, with capability_error and failed to poll local CLI subprocess. The changes stayed in the worktree, but the task had failed, its result was lost, the gate did not run, and the plan halted. Since the limits for time went up, this one comes first. Cause: MAX_PROCESS_OUTPUT_BYTES in crates/symbiote-adapter-cli/src/runner/types.rs counts the whole output, although extract_codex_stdout needs only the last message and the state of the turn. Repro: a_long_log_of_a_worker_does_not_end_its_task in apps/symbiote/tests/integration/app_scenarios/long_log.rs, marked should_panic; remove the mark with the fix. It runs the real sym with a stand-in for codex; a log of 1 MB passes and one of 6 MB fails. Suggestions: (1) Read the events of codex line by line while they come, keep only what the answer needs, and count the limit for memory per line and for what is kept. Then the length of the log does not matter for memory. (2) Keep a limit for the whole log as well, since everything is bounded: measure real runs, set a soft limit that logs at the expected size and a hard limit at about twice the worst case. One GPT task made 4 MiB in 24 minutes, and a task may take 60 minutes. (3) Other callers, such as git and curl, need all of their output, so their limit stays, and MAX_HTTP_RESPONSE_BODY_BYTES depends on it. (4) If a limit ends a worker, say that and name the limit, not that polling failed. (5) A line longer than the limit for one line must not end a task if it is only the output of a command; skip it. Look also at stderr. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage and cargo xtask commit-msg.'
+  status: completed
+  assignee: https://github.com/dkubb
+  git_branch: dkubb/add/repro-long-worker-log
+  git_base_revision: e8042390cf2e16294cf354396a76c854ad85dafe
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
+  evidence: 'Written by GPT through sym run-plan in several tries, the first of which was ended by this flaw; a sym built from the unfinished fix let it finish. A hidden gate ran the real sym with a stand-in for codex: 30 MB of log in short lines and one line of 6 MB passed with less than 120 MB of memory, and a log without an end was stopped with the limit named. After that only the type of one parameter and tests changed. A new property test compares the answer from the kept event with the answer from the whole log; 60000 random sequences agreed, and it found both of two planted bugs. The fixed tests alone and the property tests alone each reach every region, function, line and branch of the changed files. rti could not finish, because its file watcher got no events; cargo mutants checked the change instead: of 94 mutations, 41 did not compile, 51 were caught and 2 survived. A new test in each suite now catches both of these. The tests of symbiote-adapter-cli, symbiote and symbiote-sim, clippy, docs, verify, verus and commit-msg passed on macOS arm64; CI runs the rest.'
+- id: T-BUG-REVIEW-PROPTEST-AXIOM-FN
+  title: Fix benign axiom-fn generation in review property test
+  description: 'Maturity: publishable. Random-seed CI flake in crates/symbiote-babl-runner/tests/property/review.rs (around line 2580): the benign array includes format!("axiom {ident}") where ident is an arbitrary Rust identifier; when ident generates "fn", the resulting string "axiom fn" is a genuine Verus escape and triggers a false-negative assertion failure in is_added_verus_escape_line (repro seed: cc a5df7a9f5100199f5cdbd8f26b97711e4b23efc7912d50fda07a54a28b53ee2a). Fix the benign generator to exclude Verus axiom modifier/fn keywords (fn, proof, spec, broadcast) or generate a structurally non-keyword identifier for the benign axiom case, add a deterministic unit boundary test pinning "axiom fn" as an escape and non-keyword "axiom foo" as benign, and audit sibling property test generators in review.rs for keyword collisions. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, cargo xtask commit-msg, and diff-scoped cargo xtask rti.'
+  status: completed
+  assignee: https://github.com/dkubb
+  git_branch: dkubb/fix/review-proptest-axiom-fn
+  git_base_revision: 25a2bf7bf8f1f28270bcd14fe6cb20170ec06b4e
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
+  evidence: Verified on macOS arm64 at 96c156fe915488ef660260235416551871b553f9. Reproduced ident="fn" collision under PROPTEST_CASES=30000 before fix. Audited all 6 files in crates/symbiote-babl-runner/tests/property/ and fixed keyword collisions in is_added_verus_escape_line and is_added_unsafe_code_line by prefixing standalone benign identifiers with id_, added unit boundary tests for bare axiom modifiers (fn, proof, spec, broadcast) and non-keyword forms, and passed PROPTEST_CASES=5000 across 5 seeds plus PROPTEST_CASES=30000. Passed cargo xtask ci (16/16 Verus crates, 0 errors), cargo xtask deny, 100.00% 4-axis fixed and seed-0 property coverage, diff-scoped cargo xtask rti (exit 0), and dual sym run-plan cross-model reviews (gpt-6.3-astra and gemini-4-neon-medium, both VERDICT CLEAN).
+- id: T-BUG-UNCONFIRMED-STOP-IS-SILENT
+  title: Say that run-plan waits for a stop that nothing confirms
+  description: |-
+    Maturity: publishable. If a worker is to be stopped and nothing confirms that its processes are gone, sym run-plan waits up to an hour and does not say so. Seen twice on 2026-12-29, both times because the system refused to start /bin/ps. The second time the worker had ended by itself with a good answer after 1 MB of log; T-BUG-ANSWER-IS-HELD-WITHOUT-PS removes that cause, but others stay, such as a process that does not react to a signal. sym wrote 50887 worker_telemetry lines in 53 minutes, and none had the reason. Nobody can tell this from a worker that is still at work.
+
+    It is right to wait: the worker could still change files, so its place must stay taken. What is missing is the message.
+
+    Repro: a_stop_that_nothing_confirms_is_reported in apps/symbiote/tests/integration/app_dst/silent_stop.rs, marked should_panic; remove the mark with the fix.
+
+    Suggested fix:
+    1. Give one event, for example worker_stop_unconfirmed, as soon as a worker enters LiveProcessState::UnconfirmedStop: with the task, the job, the try, why the worker is stopped, the last error of the system, and until when sym waits. Repeat it at growing intervals, at most ten times in an hour.
+    2. Without --json, print one line that says the same in plain words, and what the user can do.
+    3. If the worker had ended by itself, say that too, and that its answer is held back.
+    4. Let worker_telemetry stop during that time, or say in it that the job is stopping.
+    5. The error can come from the system or a provider. Keep to the rules for what may be shown.
+    6. When the job ends in the end, its message says that the stop was not confirmed for a time.
+    Do not shorten the wait here. If a worker that ended by itself should get a limit of its own, ask first.
+
+    Pass cargo xtask ci, cargo xtask coverage and cargo xtask commit-msg.
+  status: completed
+  assignee: https://github.com/dkubb
+  git_branch: dkubb/fix/silent-stop
+  git_base_revision: 33c18dc483f3096184559ac2e7e5b95ba0710f69
+  git_head_revision: edbae9c11ac4bf68ab27130240cab1758d06f623
+  evidence: sym drove GPT on this in two runs; the first one ran out of time. With the real sym in a macOS sandbox that refuses /bin/kill, a worker that ended by itself gives the event worker_stop_unconfirmed with the task, the reason and the last error, and no further worker_telemetry; without --json one plain line says it; a usual run gives no such event. Before the fix the same check found about 340 worker_telemetry lines in 20 seconds and no message. The repro a_stop_that_nothing_confirms_is_reported passes without its mark and checks nine notices in an hour of simulated time. Clippy, all tests of the workspace, verify and docs pass on macOS arm64, each suite alone reaches all of the changed files, and cargo mutants on the changed lines leaves no survivor.
