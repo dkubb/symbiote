@@ -28,6 +28,26 @@ fn defaults_to_publishable_and_rejects_ambiguous_options() {
 }
 
 #[test]
+fn rejects_a_tracked_file_changed_by_the_last_check() -> Result<(), String> {
+    super::test_support::check_final_tree("Cargo.toml")
+}
+
+#[test]
+fn rejects_a_commit_made_during_the_checks() -> Result<(), String> {
+    super::test_support::check_moved_head("fixup! Add a note")
+}
+
+#[test]
+fn refuses_dirty_paths_before_listing_all_unfinished_commits() -> Result<(), String> {
+    super::test_support::check_pre_push_refusals("sample")
+}
+
+#[test]
+fn runs_each_branch_check_once_and_leaves_review_open() -> Result<(), String> {
+    super::test_support::check_pre_push_commands("sample", 1)
+}
+
+#[test]
 fn chooses_only_the_checks_for_the_level_and_changed_files() {
     let docs = changes(&["a.md", "other"], true, false);
     let mixed = changes(

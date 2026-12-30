@@ -236,6 +236,26 @@ proptest! {
     }
 
     #[test]
+    fn rejects_files_left_by_the_last_check(path in "new_[a-z]{1,12}") {
+        super::test_support::check_final_tree(&path).map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
+    fn rejects_commits_made_during_the_checks(subject in "Add [a-z]{1,12}") {
+        super::test_support::check_moved_head(&subject).map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
+    fn identifies_uncommitted_files_and_unfinished_subjects(name in "note_[a-z]{1,12}") {
+        super::test_support::check_pre_push_refusals(&name).map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
+    fn stops_at_the_failed_branch_check(name in "[a-z]{1,12}", code in 1..=255i32) {
+        super::test_support::check_pre_push_commands(&name, code).map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
     fn keeps_invalid_inputs_separate_from_test_failures(name in "case_[a-z0-9]{1,12}") {
         super::test_support::check_inputs(&name).map_err(TestCaseError::fail)?;
         super::test_support::check_discovery_failures(&name).map_err(TestCaseError::fail)?;

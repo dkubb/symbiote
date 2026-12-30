@@ -14,7 +14,10 @@ fn xtask_binary_prints_usage_when_invoked_without_arguments() -> Result<(), Stri
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Usage: cargo xtask <command>"), "unexpected stderr: {stderr}");
     assert!(stderr.contains("verify [--check <NAME>]"), "missing verify usage: {stderr}");
-    assert!(stderr.contains("gate [--base <REV>]"), "missing gate usage: {stderr}");
+    assert!(
+        stderr.contains("gate [--base <REV>] [--level provisional|publishable|pre-push]"),
+        "missing gate usage: {stderr}"
+    );
     Ok(())
 }
 
@@ -57,29 +60,68 @@ fn xtask_binary_supports_verify_check_and_refuses_unknown_or_stray_args() -> Res
     Ok(())
 }
 
+#[cfg(unix)]
+fn lockfile(name: &str, version: &str) -> String {
+    format!("version = 4\n\n[[package]]\nname = '{name}'\nversion = '{version}'\n")
+}
+
+#[cfg(unix)]
+fn write_stale_package(dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+    use std::fs;
+
+    fs::create_dir_all(dir.join("src"))?;
+    fs::write(dir.join("Cargo.toml"), format!("[package]\nname = '{name}'\nversion = '0.1.0'\n"))?;
+    fs::write(dir.join("Cargo.lock"), lockfile(name, "0.0.0"))?;
+    fs::write(dir.join("src/lib.rs"), "pub fn old() {}\n")
+}
+
+/// Commands of xtask replay saved failures of property tests, as when started
+/// by hand; other commands do not. A stand-in for cargo checks its own call and
+/// tells what the first command of `ci` received.
+#[cfg(unix)]
+fn check_replay(mut xtask: Command, tools: &std::path::Path) -> std::io::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::create_dir(tools)?;
+    let cargo = tools.join("cargo");
+    fs::write(
+        &cargo,
+        r#"#!/bin/sh
+[ "$1" = metadata ] && exec test "$PROPTEST_DISABLE_FAILURE_PERSISTENCE" = 1
+echo "error: persistence ${PROPTEST_DISABLE_FAILURE_PERSISTENCE-unchanged}" >&2
+exit 1
+"#,
+    )?;
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
+    let path = std::env::var("PATH").unwrap_or_default();
+
+    let out = xtask
+        .args(["gate", "--level=pre-push", "--base=HEAD"])
+        .env("PATH", format!("{}:{path}", tools.display()))
+        .output()?;
+
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(error.contains("ci: error: persistence unchanged"), "{error}");
+    Ok(())
+}
+
 /// Run the already-built binary in a different repository. The RTI fixture
 /// validates the environment and arguments it actually receives.
 #[cfg(unix)]
-fn provisional_gate(package: &str) -> std::io::Result<()> {
+fn check_gate(package: &str) -> std::io::Result<()> {
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
     let temp = std::env::temp_dir().join(format!("gate-cli-{}-{package}", std::process::id()));
     fs::create_dir(&temp)?;
     let dir = temp.join("repo");
-    fs::create_dir(&dir)?;
+    write_stale_package(&dir, package)?;
+    write_stale_package(&dir.join("xtask"), "xtask")?;
     fs::write(dir.join("rust-toolchain.toml"), include_str!("../../../rust-toolchain.toml"))?;
-    fs::create_dir_all(dir.join("xtask/src"))?;
-    fs::create_dir_all(dir.join("src"))?;
     fs::create_dir_all(dir.join(".tools/verus-x86-linux"))?;
     fs::write(dir.join(".tools/verus-x86-linux/cargo-verus"), "")?;
-    fs::write(
-        dir.join("Cargo.toml"),
-        format!("[package]\nname = '{package}'\nversion = '0.1.0'\n"),
-    )?;
-    fs::write(dir.join("xtask/Cargo.toml"), "[package]\nname = 'xtask'\nversion = '0.1.0'\n")?;
-    fs::write(dir.join("xtask/src/main.rs"), "fn main() {}\n")?;
-    fs::write(dir.join("src/lib.rs"), "pub fn old() {}\n")?;
     let rti = dir.join("rti");
     fs::write(
         &rti,
@@ -87,6 +129,8 @@ fn provisional_gate(package: &str) -> std::io::Result<()> {
 set -eu
 test -z "${CARGO_TARGET_DIR+x}"
 test "$PROPTEST_DISABLE_FAILURE_PERSISTENCE" = 1
+test "$CARGO_TERM_COLOR" = never
+test "$NO_COLOR" = 1
 test "${PATH%%:*}" = "$VERUS_BIN_DIR"
 test -f "$VERUS_BIN_DIR/cargo-verus"
 test "$VERUS_Z3_PATH" = "$VERUS_BIN_DIR/z3"
@@ -114,14 +158,30 @@ echo "$REPORT"
     git(&["init", "-q"])?;
     git(&["add", "."])?;
     git(&["commit", "-qm", "Fixture base"])?;
-    fs::write(dir.join("src/lib.rs"), "pub fn new() {}\n")?;
-    git(&["commit", "-qam", "Fixture change"])?;
 
     let xtask = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
-        command.current_dir(&dir).env("TMPDIR", &temp);
+        command
+            .current_dir(&dir)
+            .env("TMPDIR", &temp)
+            .env("CARGO_TERM_COLOR", "always")
+            .env_remove("PROPTEST_DISABLE_FAILURE_PERSISTENCE");
         command
     };
+    for (path, name) in [("Cargo.lock", package), ("xtask/Cargo.lock", "xtask")] {
+        let failed = xtask().args(["gate", "--level=pre-push", "--base=HEAD"]).output()?;
+
+        assert_gate_failure(&failed, &format!("{path}: error:"))?;
+        assert_eq!(failed.stdout, b"gate level: pre-push\n");
+        git(&["diff", "--exit-code", "HEAD"])?;
+        fs::write(dir.join(path), lockfile(name, "0.1.0"))?;
+        git(&["commit", "-qam", "Update lockfile"])?;
+    }
+
+    check_replay(xtask(), &temp.join("bin"))?;
+
+    fs::write(dir.join("src/lib.rs"), "pub fn new() {}\n")?;
+    git(&["commit", "-qam", "Fixture change"])?;
     let mut gate = xtask();
     gate.args(["gate", "--level", "provisional", "--base", "HEAD^"])
         .env_remove("RUSTUP_TOOLCHAIN")
@@ -140,7 +200,10 @@ echo "$REPORT"
     // A successful process exit alone cannot certify an incomplete RTI run.
     gate.env("REPORT", r#"{"status":"incomplete","error":"watch failed"}"#);
     assert_gate_failure(&gate.output()?, "rti --fast: incomplete watch failed")?;
-    for (argument, reason) in [("--level=unknown", "arguments"), ("--base=missing", "diff")] {
+    for (argument, reason) in [
+        ("--level=unknown", "arguments: expected --level provisional, publishable or pre-push"),
+        ("--base=missing", "diff"),
+    ] {
         let failed = xtask().args(["gate", argument]).output()?;
         assert_gate_failure(&failed, reason)?;
     }
@@ -170,7 +233,7 @@ fn assert_gate_failure(out: &std::process::Output, reason: &str) -> std::io::Res
 #[cfg(unix)]
 #[test]
 fn xtask_binary_runs_the_gate_in_the_callers_worktree() -> std::io::Result<()> {
-    provisional_gate("fixture")
+    check_gate("fixture")
 }
 
 mod proptests {
@@ -184,7 +247,7 @@ mod proptests {
 
         #[test]
         fn xtask_binary_keeps_the_gate_independent_of_the_callers_build_directory(package in "pkg[a-z]{1,10}") {
-            super::provisional_gate(&package).map_err(|err| TestCaseError::fail(err.to_string()))?;
+            super::check_gate(&package).map_err(|err| TestCaseError::fail(err.to_string()))?;
         }
     }
 

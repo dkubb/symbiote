@@ -28,6 +28,47 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|err| err.to_string())
 }
 
+pub(super) fn head(root: &Path) -> Result<String, String> {
+    git(root, &["rev-parse", "HEAD"]).map(|head| head.trim_end().to_owned())
+}
+
+pub(super) fn check_clean(root: &Path) -> Result<(), String> {
+    // A staged change and its unstaged inverse cancel out in `git diff HEAD`.
+    let status = git(
+        root,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if status.is_empty() {
+        return Ok(());
+    }
+    // Git's own marks also explain renames and conflicts.
+    Err(format!("uncommitted changes:\n{}", status.trim_end()))
+}
+
+pub(super) fn check_commits(root: &Path, base: &FullGitSha) -> Result<(), String> {
+    let range = format!("{}..HEAD", base.as_str());
+    let log = git(root, &["log", "--no-show-signature", "--format=%H %s", &range, "--"])?;
+    let unfinished: Vec<_> = log
+        .lines()
+        .filter(|line| {
+            let subject = line.split_once(' ').map_or("", |(_, subject)| subject.trim_start());
+            crate::commit_msg::is_wip(subject)
+                || ["fixup!", "squash!", "amend!"].iter().any(|prefix| subject.starts_with(prefix))
+        })
+        .collect();
+    if unfinished.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("unfinished commits:\n{}", unfinished.join("\n")))
+    }
+}
+
 pub(super) fn inspect(root: &Path, options: &Options) -> Result<Changes, String> {
     inspect_with(root, options, &mut git)
 }
