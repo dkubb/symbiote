@@ -21,7 +21,7 @@ use symbiote_adapter_cli::{
 };
 use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
 use symbiote_sim::{
-    OracleError, ProcessGroupProbeStatus, SimError, SimRng, probe_process_group_alive,
+    OracleError, ProbePgid, ProcessGroupProbeStatus, SimError, SimRng, probe_process_group_alive,
 };
 
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
@@ -562,8 +562,9 @@ fn group_alive(pid_file: &std::path::Path) -> Result<bool, SimError> {
 }
 
 fn pid_group_alive(pid: u32) -> Result<bool, SimError> {
-    probe_process_group_alive("/bin/sh", pid)
-        .map(|status| status == ProcessGroupProbeStatus::Alive)
+    let group_id = ProbePgid::try_from_u32(pid).ok_or_else(|| fail("runner_group_no_pid"))?;
+    probe_process_group_alive("/bin/ps", group_id)
+        .map(ProcessGroupProbeStatus::is_alive)
         .map_err(|_| fail("runner_group_probe"))
 }
 
@@ -751,24 +752,37 @@ fn runner_contract_seeded_sweep() {
     assert_eq!(total.cancelled_mid_flight, 3);
 }
 
-/// A process that has ended does no work, so its group is not alive, also before the system has
-/// collected it. `sym` sees it so. The probe of the simulator asks `kill -0`, which on Linux still
-/// finds such a process, so tracks can say by chance that a cancel left a group alive.
-///
-/// Known flaw: `T-BUG-SIM-PROBE-SEES-ENDED-PROCESS-ALIVE`. Remove `should_panic` with the fix.
+/// A process that has ended does no work, so its group is not alive even before
+/// its parent collects it. Bound to `spec/features/sim.feature` (`@SIM-57`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[cfg_attr(target_os = "linux", should_panic(expected = "the group of an ended process is alive"))]
 fn the_group_of_an_ended_process_is_not_alive() {
     let alive = stop::with_group_of_one("0", true, pid_group_alive);
     assert!(alive.is_ok(), "the probe failed: {alive:?}");
     assert_eq!(alive, Ok(false), "the group of an ended process is alive");
 }
 
+/// A running process keeps its process group alive. Bound to
+/// `spec/features/sim.feature` (`@SIM-57`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_group_of_a_running_process_is_alive() {
     assert_eq!(stop::with_group_of_one("300", false, pid_group_alive), Ok(true));
+}
+
+/// A living member beside an ended member keeps the process group alive, and
+/// once that living member ends the group counts as dead even while both ended
+/// members remain uncollected. Bound to `spec/features/sim.feature` (`@SIM-57`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_group_with_a_living_member_beside_an_ended_one_is_alive() {
+    let outcome = stop::with_mixed_group(pid_group_alive);
+    assert!(outcome.is_ok(), "the mixed-group probe failed: {outcome:?}");
+    assert_eq!(
+        outcome,
+        Ok((true, false)),
+        "expected alive with living member beside zombie, then dead after living member ended"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

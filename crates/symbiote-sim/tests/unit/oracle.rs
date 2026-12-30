@@ -5326,54 +5326,10 @@ mod strict_default_oracles {
     }
 
     #[test]
-    fn process_group_probe_and_scoped_path_leak_oracles_isolate_errors_and_unrelated_writes() {
+    fn scoped_path_leak_oracles_isolate_errors_and_unrelated_writes() {
         use std::path::PathBuf;
 
-        use crate::oracle::{
-            ProcessGroupProbeStatus, check_scoped_paths_not_created,
-            classify_process_group_probe_exit, collect_absent_relative_paths,
-        };
-
-        assert_eq!(classify_process_group_probe_exit(Some(0)), Ok(ProcessGroupProbeStatus::Alive));
-        assert_eq!(classify_process_group_probe_exit(Some(1)), Ok(ProcessGroupProbeStatus::Dead));
-        // Negative controls: usage error (e.g. dash exit 2) or signal death NEVER reads as Dead.
-        assert_eq!(
-            classify_process_group_probe_exit(Some(2)),
-            Err(OracleError::StateMismatch { field: "process_group_probe_error" })
-        );
-        assert_eq!(
-            classify_process_group_probe_exit(None),
-            Err(OracleError::StateMismatch { field: "process_group_probe_error" })
-        );
-
-        #[cfg(all(feature = "adapters", unix))]
-        {
-            use core::time::Duration;
-
-            use crate::oracle::{
-                probe_process_group_alive, probe_process_group_alive_with_timeout,
-            };
-
-            // Missing shell fails closed with spawn error instead of Dead.
-            assert_eq!(
-                probe_process_group_alive("/nonexistent-symbiote-probe-shell", 0),
-                Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
-            );
-            // POSIX `kill -0 -0` checks our own process group and reports Alive.
-            assert_eq!(probe_process_group_alive("/bin/sh", 0), Ok(ProcessGroupProbeStatus::Alive));
-            // Exit status 1 reports Dead.
-            let false_bin = if std::path::Path::new("/usr/bin/false").exists() {
-                "/usr/bin/false"
-            } else {
-                "/bin/false"
-            };
-            assert_eq!(probe_process_group_alive(false_bin, 0), Ok(ProcessGroupProbeStatus::Dead));
-            // Bounded deadline kills and rejects a slow/hanging probe helper instead of blocking.
-            assert_eq!(
-                probe_process_group_alive_with_timeout("/bin/sh", 0, Duration::ZERO),
-                Err(OracleError::StateMismatch { field: "process_group_probe_timeout" })
-            );
-        }
+        use crate::oracle::{check_scoped_paths_not_created, collect_absent_relative_paths};
 
         // Scoped path-leak checks ignore unrelated existing paths and catch targeted creations.
         let pid = std::process::id();

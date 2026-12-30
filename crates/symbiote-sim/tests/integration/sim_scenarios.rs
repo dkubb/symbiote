@@ -2028,9 +2028,9 @@ fn verify_real_grandchild_cancel_and_descendant_pipe(
         CommandArgs, CommandSpec, CommandStdin, ProcessExit, ProcessRunner, ProgramName,
     };
     use symbiote_runtime::{ClockPort as _, SystemClock};
-    use symbiote_sim::{ProcessGroupProbeStatus, probe_process_group_alive};
+    use symbiote_sim::{ProbePgid, ProcessGroupProbeStatus, probe_process_group_alive};
 
-    let clock = SystemClock::new();
+    // Immediate single-read post-stop check bound to `spec/features/sim.feature` (`@SIM-57`).
     let marker = dir.join("grandchild.pgid");
     let hang_script = dir.join("fake-hang-grandchild.sh");
     let hang_body =
@@ -2045,7 +2045,7 @@ fn verify_real_grandchild_cancel_and_descendant_pipe(
             let mut observed_pgid = None;
             for _ in 0..200 {
                 if let Ok(text) = std::fs::read_to_string(&marker_bg)
-                    && let Ok(parsed) = text.trim().parse::<u32>()
+                    && let Ok(parsed) = text.trim().parse::<ProbePgid>()
                 {
                     observed_pgid = Some(parsed);
                     break;
@@ -2053,7 +2053,7 @@ fn verify_real_grandchild_cancel_and_descendant_pipe(
                 bg_clock.sleep(Duration::from_millis(10));
             }
             let alive = observed_pgid
-                .map(|pgid| probe_process_group_alive("/bin/sh", pgid).map(|s| (pgid, s)));
+                .map(|pgid| probe_process_group_alive("/bin/ps", pgid).map(|s| (pgid, s)));
             cancel_bg.store(true, Ordering::Release);
             alive
         });
@@ -2071,15 +2071,11 @@ fn verify_real_grandchild_cancel_and_descendant_pipe(
             "watcher must confirm live process group before cancel: {probe_outcome:?}"
         );
         if let Ok(Some(Ok((pgid, _)))) = probe_outcome {
-            let mut dead = false;
-            for _ in 0..100 {
-                if probe_process_group_alive("/bin/sh", pgid) == Ok(ProcessGroupProbeStatus::Dead) {
-                    dead = true;
-                    break;
-                }
-                clock.sleep(Duration::from_millis(10));
-            }
-            assert!(dead, "cancelled process group {pgid} must be dead after stop confirmation");
+            assert_eq!(
+                probe_process_group_alive("/bin/ps", pgid),
+                Ok(ProcessGroupProbeStatus::Dead),
+                "cancelled process group {pgid} must be dead immediately after stop confirmation"
+            );
         }
     }
 

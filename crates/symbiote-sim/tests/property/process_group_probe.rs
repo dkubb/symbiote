@@ -32,6 +32,33 @@ fn arb_scan_state() -> impl Strategy<Value = PsRowScanState> {
     ]
 }
 
+#[cfg(all(feature = "adapters", unix))]
+fn own_pgid() -> Option<ProbePgid> {
+    use core::time::Duration;
+
+    let pid = std::process::id().to_string();
+    let (code, stdout) = symbiote_adapter_cli::probe_helper_stdout(
+        "/bin/ps",
+        &["-o", "pgid=", "-p", &pid],
+        Duration::from_secs(5),
+    )
+    .ok()?;
+    if code != Some(0) {
+        return None;
+    }
+    stdout.trim().parse::<ProbePgid>().ok()
+}
+
+#[cfg(all(feature = "adapters", unix))]
+fn false_bin() -> &'static str {
+    if std::path::Path::new("/usr/bin/false").exists() { "/usr/bin/false" } else { "/bin/false" }
+}
+
+#[cfg(all(feature = "adapters", unix))]
+fn true_bin() -> &'static str {
+    if std::path::Path::new("/usr/bin/true").exists() { "/usr/bin/true" } else { "/bin/true" }
+}
+
 mod process_group_probe_status {
     use super::*;
 
@@ -358,6 +385,8 @@ mod classify_probe_helper_error {
     }
 }
 
+/// Bound to `spec/features/sim.feature` (`@SIM-57`) for row-order invariance
+/// and fail-closed classification across BSD and Linux `ps` dialects.
 mod classify_ps_process_group_probe {
     use super::arb_dialect;
     use super::*;
@@ -594,6 +623,120 @@ mod classify_ps_process_group_probe {
                     ProbePgid::MAX
                 ),
                 Ok(ProcessGroupProbeStatus::Alive)
+            );
+        }
+    }
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-57`) for live process-group
+/// probing across live, absent, and fail-closed error paths.
+#[cfg(all(feature = "adapters", unix))]
+mod probe_process_group_alive {
+    use proptest::prelude::*;
+    use symbiote_sim::{
+        OracleError, ProbePgid, ProcessGroupProbeStatus, probe_process_group_alive,
+    };
+
+    use super::{false_bin, own_pgid, true_bin};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2))]
+
+        #[test]
+        fn probes_live_dead_and_error_paths(use_max in any::<bool>()) {
+            let Some(own) = own_pgid() else {
+                return Err(TestCaseError::fail("must determine own pgid"));
+            };
+            let target = if use_max { ProbePgid::MAX } else { own };
+            let expected = if use_max {
+                ProcessGroupProbeStatus::Dead
+            } else {
+                ProcessGroupProbeStatus::Alive
+            };
+            prop_assert_eq!(probe_process_group_alive("/bin/ps", target), Ok(expected));
+            prop_assert_eq!(
+                probe_process_group_alive("/nonexistent-symbiote-probe-ps", own),
+                Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
+            );
+            prop_assert_eq!(
+                probe_process_group_alive("/bin/sh/not-a-dir", own),
+                Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
+            );
+            prop_assert_eq!(
+                probe_process_group_alive("/nonexistent/wrote too much/ps", own),
+                Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
+            );
+            prop_assert_eq!(
+                probe_process_group_alive(false_bin(), own),
+                Err(OracleError::StateMismatch { field: "process_group_probe_error" })
+            );
+            prop_assert_eq!(
+                probe_process_group_alive(true_bin(), own),
+                Err(OracleError::StateMismatch { field: "process_group_probe_empty_output" })
+            );
+        }
+    }
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-57`) for bounded deadline
+/// enforcement across live, absent, timeout, and error paths.
+#[cfg(all(feature = "adapters", unix))]
+mod probe_process_group_alive_with_timeout {
+    use core::time::Duration;
+
+    use proptest::prelude::*;
+    use symbiote_sim::{
+        OracleError, ProbePgid, ProcessGroupProbeStatus, probe_process_group_alive_with_timeout,
+    };
+
+    use super::{false_bin, own_pgid, true_bin};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2))]
+
+        #[test]
+        fn probes_deadline_live_dead_and_error_paths(use_max in any::<bool>()) {
+            let Some(own) = own_pgid() else {
+                return Err(TestCaseError::fail("must determine own pgid"));
+            };
+            let generous = Duration::from_secs(5);
+            let target = if use_max { ProbePgid::MAX } else { own };
+            let expected = if use_max {
+                ProcessGroupProbeStatus::Dead
+            } else {
+                ProcessGroupProbeStatus::Alive
+            };
+            prop_assert_eq!(
+                probe_process_group_alive_with_timeout("/bin/ps", target, generous),
+                Ok(expected)
+            );
+            prop_assert_eq!(
+                probe_process_group_alive_with_timeout("/bin/ps", own, Duration::ZERO),
+                Err(OracleError::StateMismatch { field: "process_group_probe_timeout" })
+            );
+            prop_assert_eq!(
+                probe_process_group_alive_with_timeout("/nonexistent-symbiote-probe-ps", own, generous),
+                Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
+            );
+            prop_assert_eq!(
+                probe_process_group_alive_with_timeout("/bin/sh/not-a-dir", own, generous),
+                Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
+            );
+            prop_assert_eq!(
+                probe_process_group_alive_with_timeout(
+                    "/nonexistent/wrote too much/ps",
+                    own,
+                    generous,
+                ),
+                Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
+            );
+            prop_assert_eq!(
+                probe_process_group_alive_with_timeout(false_bin(), own, generous),
+                Err(OracleError::StateMismatch { field: "process_group_probe_error" })
+            );
+            prop_assert_eq!(
+                probe_process_group_alive_with_timeout(true_bin(), own, generous),
+                Err(OracleError::StateMismatch { field: "process_group_probe_empty_output" })
             );
         }
     }

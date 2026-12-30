@@ -775,6 +775,50 @@ pub fn classify_ps_process_group_probe(
     })
 }
 
+/// Probe whether any living member of the Unix process group `pgid` remains by
+/// reading the OS process table (`ps -e -o pgid= -o stat=` on macOS/BSD or
+/// `ps -e -o pgid= -o nlwp= -o stat=` on Linux) with a bounded 5 s deadline.
+///
+/// A member whose leading `stat` character is `Z` (zombie) or `X` (dead) counts
+/// as ended on macOS/BSD, and on Linux counts as ended only when `nlwp == 1`
+/// (multi-threaded `Zsl` remains alive). Non-zero exit, spawn failure, output
+/// cap, stuck-helper limit, timeout, empty output, unterminated output, or any
+/// malformed row fail closed with `Err`.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] if `ps_program` cannot spawn,
+/// exceeds the deadline or helper limits, exits non-zero, or emits empty or
+/// malformed output.
+#[cfg(all(feature = "adapters", unix))]
+pub fn probe_process_group_alive(
+    ps_program: &str,
+    pgid: ProbePgid,
+) -> Result<ProcessGroupProbeStatus, OracleError> {
+    probe_process_group_alive_with_timeout(ps_program, pgid, core::time::Duration::from_secs(5))
+}
+
+/// Bounded implementation of [`probe_process_group_alive`] with an explicit
+/// wall-clock deadline.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] if `ps_program` cannot spawn,
+/// exceeds `timeout` or helper limits, exits non-zero, or emits empty or
+/// malformed output.
+#[cfg(all(feature = "adapters", unix))]
+pub fn probe_process_group_alive_with_timeout(
+    ps_program: &str,
+    pgid: ProbePgid,
+    timeout: core::time::Duration,
+) -> Result<ProcessGroupProbeStatus, OracleError> {
+    let dialect = HOST_PS_DIALECT;
+    let (exit_code, stdout) =
+        symbiote_adapter_cli::probe_helper_stdout(ps_program, dialect.ps_args(), timeout)
+            .map_err(classify_probe_helper_error)?;
+    classify_ps_process_group_probe(dialect, exit_code, &stdout, pgid)
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/process_group_probe.rs"]
 mod tests;

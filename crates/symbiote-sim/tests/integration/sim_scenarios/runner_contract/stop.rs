@@ -169,6 +169,65 @@ pub(super) fn with_group_of_one<T>(
     result
 }
 
+/// Spawns a direct group leader and a direct second member in the same process
+/// group without an intermediate shell. Kills only the leader (leaving it
+/// uncollected), calls `probe` while the second member is live, kills the
+/// second member (leaving both uncollected), calls `probe` again, and then
+/// deterministically reaps both direct children.
+pub(super) fn with_mixed_group<T>(
+    mut probe: impl FnMut(u32) -> Result<T, SimError>,
+) -> Result<(T, T), SimError> {
+    let mut leader = Member(
+        Command::new("/bin/sleep")
+            .arg("300")
+            .process_group(0)
+            .spawn()
+            .map_err(|_| fail("mixed_group_leader_spawn"))?,
+    );
+    let leader_pid = leader.0.id();
+    let group_id = i32::try_from(leader_pid).map_err(|_| fail("mixed_group_leader_pid"))?;
+    until("mixed_group_leader_live_timeout", || {
+        in_group(leader_pid, group_id, false).then_some(())
+    })?;
+
+    let mut member = Member(
+        Command::new("/bin/sleep")
+            .arg("300")
+            .process_group(group_id)
+            .spawn()
+            .map_err(|_| fail("mixed_group_member_spawn"))?,
+    );
+    let member_pid = member.0.id();
+    until("mixed_group_member_live_timeout", || {
+        in_group(member_pid, group_id, false).then_some(())
+    })?;
+
+    leader.0.kill().map_err(|_| fail("mixed_group_leader_kill"))?;
+    until("mixed_group_leader_zombie_timeout", || {
+        in_group(leader_pid, group_id, true).then_some(())
+    })?;
+    check(in_group(member_pid, group_id, false), "mixed_group_member_not_live")?;
+    let while_member_alive = probe(leader_pid);
+
+    let after_member_ended = match while_member_alive {
+        Ok(first) => {
+            member.0.kill().map_err(|_| fail("mixed_group_member_kill"))?;
+            until("mixed_group_member_zombie_timeout", || {
+                in_group(member_pid, group_id, true).then_some(())
+            })?;
+            probe(leader_pid).map(|second| (first, second))
+        }
+        Err(err) => Err(err),
+    };
+
+    let member_clean = member.cleanup();
+    let leader_clean = leader.cleanup();
+    let result = after_member_ended?;
+    member_clean?;
+    leader_clean?;
+    Ok(result)
+}
+
 struct Prepared(Option<SharedLeader>);
 
 impl ProcessControlPort for Prepared {

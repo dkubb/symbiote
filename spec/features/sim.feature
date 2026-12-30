@@ -578,3 +578,17 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then the last answer of the last turn or the reason it failed agrees with the generated case
       And a command longer than 4 MiB can be skipped but an answer that long is refused
       And the reader counts both streams including skipped commands and names the limit above 40 MiB
+
+  Rule: A simulator process-group probe treats ended members as dead and fails closed on broken output
+
+    @SIM-57 @DST
+    Scenario: The process-group probe separates living members from ended ones and rejects unreadable output
+      Given a valid process-group identifier from 1 through 2147483647
+      And process table rows with living, ended, multi-thread Z or X, zero-thread, other-group, vanished, or malformed entries
+      When the simulator probes the process group with one immediate process table read
+      Then a group with no members or only single-thread Z or X members counts as dead
+      And a group with any living member, or multi-thread Linux Z or X, counts as alive
+      And valid rows for other groups or vanished processes do not change the verdict
+      And changing the row order does not change the probe result
+      And any row with zero threads, a wrong dialect modifier, or broken format returns a probe error
+      And empty output, a missing line ending, a timeout, or a helper error fails closed beside living members

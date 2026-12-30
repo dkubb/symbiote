@@ -343,18 +343,6 @@ mod strict_default_oracles {
             let res = check_no_partial_secret_echo(&[leaked.as_str()], &[secret.as_str()], 6);
             prop_assert!(res.is_err());
         }
-
-        #[test]
-        fn process_group_probe_exit_classification_fails_closed_on_errors(code in -10i32..=10) {
-            use super::super::{ProcessGroupProbeStatus, classify_process_group_probe_exit};
-
-            let res = classify_process_group_probe_exit(Some(code));
-            match code {
-                0 => prop_assert_eq!(res, Ok(ProcessGroupProbeStatus::Alive)),
-                1 => prop_assert_eq!(res, Ok(ProcessGroupProbeStatus::Dead)),
-                _ => prop_assert!(res.is_err()),
-            }
-        }
     }
 }
 
@@ -1350,12 +1338,11 @@ mod comprehensive_oracle_invariants {
         check_no_stranded_jobs, check_scoped_paths_not_created, check_splice_isolation,
         check_splice_isolation_facts, check_step_invariants, check_store_parity,
         check_view_projection_parity, check_worker_clean_on_completion,
-        check_worker_ownership_on_completion, classify_process_group_probe_exit,
-        collect_absent_relative_paths, is_enospc_store_error, panic_payload_text,
-        run_until_simulated_crash, simulate_crash, verify_context_entries_bijection,
-        verify_enospc_probe_outcome, verify_producer_artifact, verify_producer_provenance,
-        verify_replay_confluence, verify_session_context_audit, verify_submitted_record,
-        verify_view_projection_against_facts,
+        check_worker_ownership_on_completion, collect_absent_relative_paths, is_enospc_store_error,
+        panic_payload_text, run_until_simulated_crash, simulate_crash,
+        verify_context_entries_bijection, verify_enospc_probe_outcome, verify_producer_artifact,
+        verify_producer_provenance, verify_replay_confluence, verify_session_context_audit,
+        verify_submitted_record, verify_view_projection_against_facts,
     };
     use super::*;
     use crate::fault::{FaultProfile, Percent};
@@ -1793,34 +1780,6 @@ mod comprehensive_oracle_invariants {
             prop_assert!(e_retry.is_err());
             let e_reopen = verify_enospc_probe_outcome(EnospcProbeOutcome { reopen_parity_ok: false, ..ok_enospc });
             prop_assert!(e_reopen.is_err());
-
-            prop_assert_eq!(
-                classify_process_group_probe_exit(None),
-                Err(OracleError::StateMismatch { field: "process_group_probe_error" })
-            );
-            #[cfg(all(feature = "adapters", unix))]
-            {
-                use core::time::Duration;
-                use super::super::{
-                    ProcessGroupProbeStatus, probe_process_group_alive,
-                    probe_process_group_alive_with_timeout,
-                };
-                prop_assert_eq!(
-                    probe_process_group_alive("/nonexistent-symbiote-probe-shell", 0),
-                    Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
-                );
-                prop_assert_eq!(probe_process_group_alive("/bin/sh", 0), Ok(ProcessGroupProbeStatus::Alive));
-                let false_bin = if std::path::Path::new("/usr/bin/false").exists() {
-                    "/usr/bin/false"
-                } else {
-                    "/bin/false"
-                };
-                prop_assert_eq!(probe_process_group_alive(false_bin, 0), Ok(ProcessGroupProbeStatus::Dead));
-                prop_assert_eq!(
-                    probe_process_group_alive_with_timeout("/bin/sh", 0, Duration::ZERO),
-                    Err(OracleError::StateMismatch { field: "process_group_probe_timeout" })
-                );
-            }
 
             let pid = std::process::id();
             let rel = format!("symbiote-prop-absent-{pid}-{seed}.tmp");
